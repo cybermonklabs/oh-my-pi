@@ -36,8 +36,8 @@ export type MySqlTestIsolation = "READ COMMITTED" | "REPEATABLE READ";
 // MySQL applies an unscoped SET TRANSACTION only to the next transaction on that connection.
 // Reserve before setting it; leave raw reserve() callers free to select their own snapshot level.
 // The store also opens transactions of its own on a reserved connection, one to a reservation (every journal write on
-// MySQL and MariaDB, r6 section 4): so each connection reserve() gives comes with that level set for its next
-// transaction, as on a server whose default level is `isolation`. A read's snapshot sets its own level after it.
+// MySQL and MariaDB): so each connection reserve() gives comes with that level set for its next transaction, as on a
+// server whose default level is `isolation`. A read's snapshot sets its own level after it.
 export function mysqlTestClient(
 	client: SqlSessionStorageClient,
 	isolation: MySqlTestIsolation | undefined,
@@ -223,7 +223,7 @@ export async function readOnlyDefault(client: SqlClient): Promise<{ setting: str
  * `client` handing the next title update the store sends (`UPDATE <table> SET title = …`, in a transaction or not)
  * to `race`, once, with its statement and bound values: `race` runs the update itself through `update` when it is
  * due, so another client's write lands right before or right after it, before the store's next statement. Its
- * `reserve()` (CHAIN9 section 4: a MySQL journal write runs on a reserved connection) hands it over the same way.
+ * `reserve()` (a MySQL journal write runs on a reserved connection) hands it over the same way.
  */
 export function racingTitleUpdate(
 	client: SqlSessionStorageClient,

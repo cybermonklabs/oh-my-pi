@@ -604,11 +604,12 @@ describe("omp gc --blobs under SQL session storage", () => {
 	}
 });
 
-// CHAIN9 design section 9: garbage collection takes a fresh-pass contract, and gc's backfill retries a stale reference.
+// Garbage collection takes no receipt: after a lost reply, a retry is a fresh pass that reports only its own counts,
+// and gc's backfill re-reads a session whose reference answered stale and retries it.
 describe("omp gc --blobs after a lost reply", () => {
 	for (const { adapter, url } of LEASE_BACKENDS) {
 		test.skipIf(!url)(
-			`OK8: a sweep whose reply is lost reports the table counts unknown; the next run reports its own pass, on ${adapter}`,
+			`a sweep whose reply is lost reports the table counts unknown; the next run reports its own pass, on ${adapter}`,
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const fault = lostReplyFault(

@@ -8,7 +8,7 @@ import { FILE, HEADER, ID, mustObserve } from "./sql-lease-commit-gate";
 import { ROW_LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 
 const mysql = ROW_LEASE_BACKENDS.find(backend => backend.adapter === "mysql");
-const otherId = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e51";
+const otherId = "claim-connection-other";
 const otherFile = `/sessions/probe/2026-01-01T00-00-00-000Z_${otherId}.jsonl`;
 
 // A claim whose COMMIT reply never comes: the MySQL claim runs on a connection the store reserved, so the

@@ -1190,8 +1190,8 @@ describe("session blobs in the SQL session storage", () => {
 				expect(await blobHashes(db)).toEqual([sha256(image)]);
 			});
 
-			// Lines a writer queues on a path in one tick: each `appendSync` call is its own request (CHAIN9 r6 section 13,
-			// U4: no cross-call gathering, so each call's handle binds its own line), and each line's append references
+			// Lines a writer queues on a path in one tick: each `appendSync` call is its own request (no request gathers
+			// the lines of several calls, so each call's handle binds its own line), and each line's append references
 			// the blobs it names.
 			it("references the blobs every line of a batch of appends names, so deleting another session that names them keeps them", async () => {
 				// If this regresses, a session whose lines were stored in one batch (a busy session's, or a copy of
@@ -1219,8 +1219,8 @@ describe("session blobs in the SQL session storage", () => {
 				// Queued in one tick: they join the path's batch before its append operation starts.
 				for (const line of lines) appendSync(line);
 				await writer.close();
-				// One append a line (U4): one statement inserted each line's part (PostgreSQL's append statement inserts it
-				// inside its `WITH`).
+				// One append a line (one request per call): one statement inserted each line's part (PostgreSQL's append
+				// statement inserts it inside its `WITH`).
 				expect(queries.filter(query => /\bINSERT INTO \S*_parts \(/.test(query))).toHaveLength(lines.length);
 				expect((await db.row(batched))?.content).toBe(lines.join(""));
 
@@ -2184,10 +2184,10 @@ describe("session blobs in the SQL session storage", () => {
 			// are, paused just before its UPDATE: on MySQL and MariaDB a destination with no row is not locked, and
 			// PostgreSQL locks no row that is not there, so the UPDATE meets the new row on the primary key (1062,
 			// 23505). The first attempt captured the destination as "absent" under its locks, and every later attempt
-			// compares that frozen expectation (CHAIN9 r6 section 3): the next attempt finds the other client's row and
+			// compares that frozen expectation: the next attempt finds the other client's row and
 			// is refused (`SessionWriteConflictError`, not sent), so both rows stay.
 			it.skipIf(adapter === "sqlite")(
-				"refuses, through rename, a destination another client creates after the rename read which rows there are: the retry compares the frozen absent (CHAIN9 r6 section 3)",
+				"refuses, through rename, a destination another client creates after the rename read which rows there are: the retry compares the destination's frozen absence",
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
@@ -3067,7 +3067,7 @@ function mysqlStub(
 		if (answered) return answered;
 		if (sql.includes(" AS column_name FROM ")) {
 			const table = String(values?.[0]);
-			// The receipt table (CHAIN9 r6 section 4): one row per request.
+			// The receipt table: one row per request, with its state and result.
 			if (table.endsWith("_reqs")) return ["request_id", "state", "result"].map(column_name => ({ column_name }));
 			return (table.endsWith("_ids") ? ["path", "session_id"] : columns).map(column_name => ({ column_name }));
 		}
@@ -3091,8 +3091,7 @@ function mysqlStub(
 		options: { adapter: "mysql" },
 		unsafe: executor.unsafe,
 		transaction: callback => callback(executor),
-		// Every journal write on MySQL runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 r6
-		// section 4).
+		// Every journal write on MySQL runs on a reserved connection, its COMMIT handed over by the store.
 		reserve: async () => ({ unsafe: executor.unsafe, release: () => {}, close: async () => {} }),
 	};
 }

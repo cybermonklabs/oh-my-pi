@@ -1,8 +1,9 @@
 /**
- * CHAIN9 (design r6, chain9-request-identity.r6.md) section 12 rows that the other CHAIN9 files did not hold: the
- * rows carried from r2 and r3 and the oracle's rows. Each runs on SQLite, PostgreSQL, MySQL and MariaDB (MariaDB where
- * the MySQL URL names one) unless it names fewer, through the real store, with the lost-reply fault of
- * `sql-lost-reply-fault.ts`.
+ * Rows for request identity and durable receipts that the other receipt test files do not hold: a settle that reads
+ * history, replays that give no pin authority, admission at the `COMMIT` hand-off, the commit proof, the same lines
+ * under different request histories, frozen payloads against an adoption, and the receipt rows through the real store.
+ * Each runs on SQLite, PostgreSQL, MySQL and MariaDB (MariaDB where the MySQL URL names one) unless it names fewer,
+ * through the real store, with the lost-reply fault of `sql-lost-reply-fault.ts`.
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as journalRevision from "@oh-my-pi/pi-coding-agent/session/journal-revision";
@@ -49,7 +50,7 @@ function pinState(pin: { size: number; tag: string } | undefined, revision?: Jou
 	return `${pin.size}, a revision`;
 }
 
-/** The receipt result statement of a journal write (r6 section 4, step 4), on every dialect. */
+/** The statement that records a journal write's receipt result, its last before the `COMMIT`, on every dialect. */
 function receiptResult(query: string): boolean {
 	return (
 		query.includes("_reqs") &&
@@ -107,11 +108,12 @@ interface LateCommit {
 }
 
 /**
- * `client` whose reserved connections can hold one `COMMIT` back (r6 section 4, S1). Once `late` is armed, the
- * `COMMIT` of the next transaction that ran a statement `late.match` accepts is not sent: the store gets a lost
- * connection at once, as when the connection drops after the `COMMIT` went out and before the server ran it. The
- * server keeps that transaction open, with its locks and its uncommitted rows, until `late.send()` sends the `COMMIT`.
- * The store's close of that connection answers at once; the connection closes after the held `COMMIT` answered.
+ * `client` whose reserved connections can hold one `COMMIT` back, for the overlap row: a settle waits for an attempt
+ * that still holds its request id's lock or key. Once `late` is armed, the `COMMIT` of the next transaction that ran a
+ * statement `late.match` accepts is not sent: the store gets a lost connection at once, as when the connection drops
+ * after the `COMMIT` went out and before the server ran it. The server keeps that transaction open, with its locks and
+ * its uncommitted rows, until `late.send()` sends the `COMMIT`. The store's close of that connection answers at once;
+ * the connection closes after the held `COMMIT` answered.
  */
 function lateCommitClient(
 	client: SqlSessionStorageClient,
@@ -166,16 +168,16 @@ function lateCommitClient(
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 section 12 rows (${adapter})`, () => {
+	describe.skipIf(!url)(`Receipts: settles, replays, admission, the commit proof, late attempts (${adapter})`, () => {
 		/**
-		 * The immediate settle is historical (r6 section 12): the settle of a write whose answer was lost runs after
-		 * the commit, so what it reads is history. The settle is held; another store appends; the settle answers `done`,
-		 * so the call answers `replayed`, and the index marks the path unconfirmed (r6 section 5) until a reconcile reads
-		 * the row with the other store's line. SQLite runs every store of one process in one queue (`#exclusive`), so no
-		 * other store can append while the settle is held there: the row skips SQLite.
+		 * The immediate settle is historical: the settle of a write whose answer was lost runs after the commit, so what
+		 * it reads is history. The settle is held; another store appends; the settle answers `done`, so the call answers
+		 * `replayed`, and the index marks the path unconfirmed until a reconcile reads the row with the other store's
+		 * line. SQLite runs every store of one process in one queue (`#exclusive`), so no other store can append while
+		 * the settle is held there: the row skips SQLite.
 		 */
 		it.skipIf(adapter === "sqlite")(
-			"The immediate settle is historical (r6 section 12): the settle held after the commit, another store appends, the settle answers done: replayed, the path unconfirmed, and a reconcile reads the other store's line",
+			"The immediate settle is historical: the settle held after the commit, another store appends, the settle answers done: replayed, the path unconfirmed, and a reconcile reads the other store's line",
 			async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(201);
@@ -225,13 +227,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		/**
-		 * Replay installs no authority, read on the owner's slot (r6 section 12; section 7): an append whose answer is
-		 * lost and whose settle at once answers `done` ends `replayed`. With no pin the slot stays empty; a tag-only pin
-		 * becomes one that names no revision, so the owner's next pinned whole write is refused and the row stays; a pin
-		 * that holds the bytes it names (proved) becomes a pin of the new revision with those bytes and the line.
+		 * Replay installs no authority, read on the owner's slot (no outcome gives the owner overwrite authority it did
+		 * not hold before the request): an append whose answer is lost and whose settle at once answers `done` ends
+		 * `replayed`. With no pin the slot stays empty; a tag-only pin becomes one that names no revision, so the owner's
+		 * next pinned whole write is refused and the row stays; a pin that holds the bytes it names (proved) becomes a
+		 * pin of the new revision with those bytes and the line.
 		 */
 		for (const arm of ["no pin", "tag-only pin", "proved pin"] as const) {
-			it(`Replay installs no authority (r6 section 12), ${arm}: ${arm === "no pin" ? "no pin stays no pin" : arm === "tag-only pin" ? "the pin names no revision, and the owner's pinned whole write is refused" : "the pin names the new revision with its bytes, and the owner's whole write lands"}`, async () => {
+			it(`Replay installs no authority, ${arm}: ${arm === "no pin" ? "no pin stays no pin" : arm === "tag-only pin" ? "the pin names no revision, and the owner's pinned whole write is refused" : "the pin names the new revision with its bytes, and the owner's whole write lands"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(arm === "no pin" ? 202 : arm === "tag-only pin" ? 203 : 204);
 				const seeded = await seed(db, s.file, s.id);
@@ -299,12 +302,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * Admission is one synchronous step (r6 section 12, m40; section 7): `admit()` and the `COMMIT` hand-off run
-		 * with no await between them. A restore of the owner's pin queued as a microtask when `admit()` returns true runs
-		 * after the `COMMIT` went: the recorder shows the `COMMIT` first, the write commits, and the restored pin stays
-		 * (the write's pin update skips a slot whose token changed).
+		 * Admission is one synchronous step: `admit()` and the `COMMIT` hand-off run with no await between them, so a
+		 * store with one `await` there fails this row. A restore of the owner's pin queued as a microtask when `admit()`
+		 * returns true runs after the `COMMIT` went: the recorder shows the `COMMIT` first, the write commits, and the
+		 * restored pin stays (the write's pin update skips a slot whose token changed).
 		 */
-		it("Admission is one synchronous step (r6 section 12, m40): a restore queued as a microtask when admit() returns true runs after the COMMIT hand-off; the write commits and the restored pin stays", async () => {
+		it("Admission is one synchronous step: a restore queued as a microtask when admit() returns true runs after the COMMIT hand-off; the write commits and the restored pin stays", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(205);
 			const seeded = await seed(db, s.file, s.id);
@@ -348,13 +351,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		/**
-		 * A restore at the callback-to-COMMIT barrier (r6 section 12, r2 row; r2 item 5): the owner's pin is restored while
-		 * the write's last statement before its `COMMIT` (the receipt result) is on its way, after every statement of its
-		 * work. Admission reads the new token, so the write rolls back as a pinned refusal: not sent, the row and the
-		 * receipt table without it, the restored pin kept. r6 names MySQL and MariaDB (the store's callback transaction
-		 * there, now the reserved connection's `START TRANSACTION ... COMMIT`); the same step holds on every engine.
+		 * A restore at the callback-to-COMMIT barrier: the owner's pin is restored while the write's last statement
+		 * before its `COMMIT` (the receipt result) is on its way, after every statement of its work. Admission reads the
+		 * new token, so the write rolls back as a pinned refusal: not sent, the row and the receipt table without it, the
+		 * restored pin kept. The name comes from MySQL and MariaDB, where the store's work ran in a callback transaction
+		 * (now the reserved connection's `START TRANSACTION ... COMMIT`); the same step holds on every engine.
 		 */
-		it("A restore at the callback-to-COMMIT barrier (r6 section 12, r2 row): the pin restored after the write's work and before its COMMIT rolls it back as a pinned refusal; the row, the receipts and the restored pin stay", async () => {
+		it("A restore at the callback-to-COMMIT barrier: the pin restored after the write's work and before its COMMIT rolls it back as a pinned refusal; the row, the receipts and the restored pin stay", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(206);
 			const seeded = await seed(db, s.file, s.id);
@@ -389,25 +392,24 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		/**
-		 * The commit proof is the `COMMIT` query, never a completion tag (r6 section 12; section 4; PostgreSQL): a
-		 * deferred constraint trigger raises at the commit for a row that holds a marker. The append of a marked line
-		 * runs every statement to its completion, and its `COMMIT` answers the error: the call is not `written`; the
-		 * settle answers `void`; the row holds no line, no `done` receipt exists, and the path stays unconfirmed until a
-		 * reconcile. Settle arm: a second deferred trigger raises at the commit of the settle's `void` row, so the settle
-		 * answers `unknown` (never `void` or `done`); with that trigger gone, the retry's settle answers `void`. Control:
-		 * an unmarked line is `written`. The one-message arm r6 names (the `COMMIT` in the same message as the other
-		 * statements) has no journal write in CHAIN9: only the lease heartbeat sends a one-shot
-		 * (sql-session-storage.ts `#postgres`, `work === undefined`).
+		 * The commit proof is the `COMMIT` query, never a completion tag (PostgreSQL): a deferred constraint trigger
+		 * raises at the commit for a row that holds a marker. The append of a marked line runs every statement to its
+		 * completion, and its `COMMIT` answers the error: the call is not `written`; the settle answers `void`; the row
+		 * holds no line, no `done` receipt exists, and the path stays unconfirmed until a reconcile. Settle arm: a second
+		 * deferred trigger raises at the commit of the settle's `void` row, so the settle answers `unknown` (never `void`
+		 * or `done`); with that trigger gone, the retry's settle answers `void`. Control: an unmarked line is `written`.
+		 * No journal write sends its `COMMIT` in the same message as its other statements, so that form has no arm here:
+		 * only the lease heartbeat sends a one-shot (sql-session-storage.ts `#postgres`, `work === undefined`).
 		 */
 		for (const arm of ["marked", "settle refused at its commit", "control"] as const) {
 			it.skipIf(adapter !== "postgres")(
-				`The commit proof is the COMMIT query (r6 section 12), ${arm}: ${arm === "marked" ? "the COMMIT answers the trigger's error after every statement completed: void, the row and the receipts without it, unconfirmed until a reconcile" : arm === "control" ? "an unmarked line is written" : "the settle's own COMMIT answers the error: unknown; without that trigger the retry settles void"}`,
+				`The commit proof is the COMMIT query, ${arm}: ${arm === "marked" ? "the COMMIT answers the trigger's error after every statement completed: void, the row and the receipts without it, unconfirmed until a reconcile" : arm === "control" ? "an unmarked line is written" : "the settle's own COMMIT answers the error: unknown; without that trigger the retry settles void"}`,
 				async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const s = session(arm === "marked" ? 207 : arm === "control" ? 208 : 209);
 					const seeded = await seed(db, s.file, s.id);
-					// The triggers go in after the store opened: its start-up check refuses a table that has one (r6 section 13,
-					// 00:42Z), as it should.
+					// The triggers go in after the store opened: its start-up check refuses a table that has one (the
+					// receipt table included), as it should.
 					const { store, fault } = await faulted(db, adapter, s.file);
 					const marker = "COMMIT-PROOF-MARKER";
 					const fn = `${db.table}_proof`;
@@ -491,14 +493,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The oracle's paired row (r6 section 12): the same input lines `[A, B, C]` through one writer under three request
-		 * histories. Every answer is heard; `B`'s answer is lost after its commit, and its settle answers `done`
-		 * (`replayed`); `B` is rolled back with its answer lost, and its settle answers `void`. Each history's bytes are
-		 * its own (`B` is stored only where it committed), the index marks the path unconfirmed after a `replayed` or
-		 * `void` `B` (r6 section 5), and after `C` the index holds the row's length.
+		 * The same lines under three request histories: the input lines `[A, B, C]` through one writer. Every answer is
+		 * heard; `B`'s answer is lost after its commit, and its settle answers `done` (`replayed`); `B` is rolled back
+		 * with its answer lost, and its settle answers `void`. Each history's bytes are its own (`B` is stored only where
+		 * it committed), the index marks the path unconfirmed after a `replayed` or `void` `B`, and after `C` the index
+		 * holds the row's length.
 		 */
 		for (const history of ["every answer heard", "B replayed", "B void"] as const) {
-			it(`The oracle's paired row (r6 section 12), ${history}: the row holds ${history === "B void" ? "the seed, A and C" : "the seed, A, B and C"}; the index ${history === "every answer heard" ? "follows each line" : "is unconfirmed after B"} and holds the row's length after C`, async () => {
+			it(`The same lines under three request histories, ${history}: the row holds ${history === "B void" ? "the seed, A and C" : "the seed, A, B and C"}; the index ${history === "every answer heard" ? "follows each line" : "is unconfirmed after B"} and holds the row's length after C`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const n = history === "every answer heard" ? 210 : history === "B replayed" ? 211 : 212;
 				const s = session(n);
@@ -549,11 +551,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The first equal line and the index (r6 section 12, the oracle's section-5 row; section 6): `X`'s answer is lost
-		 * after its commit and its settle answers `done`. A new call with the same `X` and no handle is a new request: it
-		 * is written, the row holds `X` twice, and the index holds the row's length with no reconcile called by the case.
+		 * The first equal line and the index: `X`'s answer is lost after its commit and its settle answers `done`. A new
+		 * call with the same `X` and no handle is a new request (a store that takes receipts never matches a write by its
+		 * bytes): it is written, the row holds `X` twice, and the index holds the row's length with no reconcile called
+		 * by the case.
 		 */
-		it("The first equal line and the index (r6 section 12, oracle section 5): a replayed X, then a new call with the same X: written, X twice, the index the row's length", async () => {
+		it("The first equal line and the index: a replayed X, then a new call with the same X: written, X twice, the index the row's length", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(213);
 			const seeded = await seed(db, s.file, s.id);
@@ -583,12 +586,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		/**
-		 * Another path's receipt (r6 section 12, the oracle's section-5 row; sections 1 and 4): on `Q`, `X`'s answer is
-		 * lost after its commit and its settle answers `done`. A new call with the same `X` on `P` is its own request:
-		 * written, and `P`'s row holds `X`. An id derived from the payload would meet `Q`'s receipt and answer `replayed`
-		 * with nothing written to `P`.
+		 * Another path's receipt (a request id is random, never derived from the payload, and the receipt gate reads the
+		 * receipt by that id): on `Q`, `X`'s answer is lost after its commit and its settle answers `done`. A new call
+		 * with the same `X` on `P` is its own request: written, and `P`'s row holds `X`. An id derived from the payload
+		 * would meet `Q`'s receipt and answer `replayed` with nothing written to `P`.
 		 */
-		it("Another path's receipt (r6 section 12, oracle section 5): X replayed on Q, then the same X on P: written, and P's row holds X", async () => {
+		it("Another path's receipt: X replayed on Q, then the same X on P: written, and P's row holds X", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const P = session(214);
 			const Q = session(215);
@@ -622,19 +625,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		/**
-		 * A frozen payload with an adoption during the settle (r6 section 12, r2 row; section 7): the owner pins the seed;
-		 * its append `E1` commits, its answer is lost, and its settle is held. While it is held, the owner makes one pinned
-		 * call of the path (one arm per store-API kind, and the writer's next append); a peer stores a change of the same
-		 * length, and the owner adopts the peer's revision (`pinRevision`). A store-API call takes its tokens at call
-		 * time, and there is no rebase of a frozen payload onto a new pin: the call is a pinned refusal, the peer's row
-		 * stays where it is, the move's destination stays absent, and the adopted pin stays. SQLite runs every store of
-		 * one process in one queue (`#exclusive`), so the peer cannot write while the settle is held there: the row skips
-		 * SQLite.
+		 * A frozen payload with an adoption during the settle: the owner pins the seed; its append `E1` commits, its
+		 * answer is lost, and its settle is held. While it is held, the owner makes one pinned call of the path (one arm
+		 * per store-API kind, and the writer's next append); a peer stores a change of the same length, and the owner
+		 * adopts the peer's revision (`pinRevision`). A store-API call takes its tokens at call time, and there is no
+		 * rebase of a frozen payload onto a new pin: the call is a pinned refusal, the peer's row stays where it is, the
+		 * move's destination stays absent, and the adopted pin stays. SQLite runs every store of one process in one queue
+		 * (`#exclusive`), so the peer cannot write while the settle is held there: the row skips SQLite.
 		 */
 		const frozenArms = ["whole write", "append", "title", "move", "unlink", "delete"] as const;
 		for (const [index, arm] of frozenArms.entries()) {
 			it.skipIf(adapter === "sqlite")(
-				`A frozen payload with an adoption during the settle (r6 section 12, r2 row), ${arm}: the owner's ${arm} called while the settle is held, then a peer's change of the same length and the owner's adoption: a pinned refusal, the peer's row and the adopted pin stay`,
+				`A frozen payload with an adoption during the settle, ${arm}: the owner's ${arm} called while the settle is held, then a peer's change of the same length and the owner's adoption: a pinned refusal, the peer's row and the adopted pin stay`,
 				async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const n = 216 + index * 2;
@@ -717,14 +719,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * A held publication whose body a peer stored meanwhile (r6 section 12, r2 row; section 6): a whole write is
-		 * rolled back with its answer lost, and its settle is held. While it is held, a peer stores the same body. The
-		 * settle answers `void`, so the call answers `SessionWriteVoidError` although the row equals the body: no
-		 * failure is read back by bytes on a store that takes receipts. The path stays unconfirmed. SQLite skips the row,
-		 * as above.
+		 * A held publication whose body a peer stored meanwhile: a whole write is rolled back with its answer lost, and
+		 * its settle is held. While it is held, a peer stores the same body. The settle answers `void`, so the call
+		 * answers `SessionWriteVoidError` although the row equals the body: no failure is read back by bytes on a store
+		 * that takes receipts. The path stays unconfirmed. SQLite skips the row, as above.
 		 */
 		it.skipIf(adapter === "sqlite")(
-			"A held publication whose body a peer stored meanwhile (r6 section 12, r2 row): the whole write rolled back with its answer lost and its settle held, a peer stores the same body: void, the row the peer's, the path unconfirmed",
+			"A held publication whose body a peer stored meanwhile: the whole write rolled back with its answer lost and its settle held, a peer stores the same body: void, the row the peer's, the path unconfirmed",
 			async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(218);
@@ -763,14 +764,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		/**
-		 * The manager never sends an ambiguous chunk again (r6 section 12, general mutants; section 8): a turn's append
-		 * commits, its answer is lost, and the immediate settle cannot run (`blockSettle`), so the chunk's outcome is
-		 * unknown and the flush reports it. The manager keeps the chunk's lines waiting for that request's outcome; it
-		 * forms no new request for them. A settle by id (`settleRequests`, as the manager's own recovery calls it) then
-		 * answers `done`: the row holds the turn once, and the next turn lands once after it. A manager that sent the
-		 * chunk's lines again in a new request would store the turn twice.
+		 * The manager never sends an ambiguous chunk again (an ambiguous request is settlement only: every path that
+		 * would send it again runs its settle instead): a turn's append commits, its answer is lost, and the immediate
+		 * settle cannot run (`blockSettle`), so the chunk's outcome is unknown and the flush reports it. The manager
+		 * keeps the chunk's lines waiting for that request's outcome; it forms no new request for them. A settle by id
+		 * (`settleRequests`, as the manager's own recovery calls it) then answers `done`: the row holds the turn once,
+		 * and the next turn lands once after it. A manager that sent the chunk's lines again in a new request would store
+		 * the turn twice.
 		 */
-		it("The manager never sends an ambiguous chunk again (r6 section 12, section 8): a turn's append commits with its answer lost and its settle blocked; a settle by id answers done; the turn stored once, and the next turn once after it", async () => {
+		it("The manager never sends an ambiguous chunk again: a turn's append commits with its answer lost and its settle blocked; a settle by id answers done; the turn stored once, and the next turn once after it", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const fault = lostReplyFault(adapter, () => false, { sqliteAfterCommit: true });
 			const store = await db.open({ claims: false, wrap: client => lostReplyClient(client, adapter, fault) });
@@ -825,20 +827,20 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		/**
-		 * Receipt rows through the real store, S1, overlap (r6 sections 4 and 12): a settle waits for an attempt that
-		 * still runs. The attempt's `COMMIT` is handed over and its answer lost, and the server has not run it yet: the
-		 * attempt's transaction still holds the id's lock (PostgreSQL) or key (MySQL and MariaDB) and its uncommitted
-		 * `done` receipt. The immediate settle waits for that lock; the `COMMIT` then runs, and the settle reads `done`:
-		 * the call answers `replayed`, and the row holds X once. A settle that did not wait would read no receipt and
-		 * answer `void` for an attempt that then commits. SQLite runs the statements of one process in one queue on one
-		 * connection, so no settle can run while a transaction is open there: the row skips SQLite.
+		 * Receipt rows through the real store, overlap: a settle waits for an attempt that still runs. The attempt's
+		 * `COMMIT` is handed over and its answer lost, and the server has not run it yet: the attempt's transaction still
+		 * holds the id's lock (PostgreSQL) or key (MySQL and MariaDB) and its uncommitted `done` receipt. The immediate
+		 * settle waits for that lock; the `COMMIT` then runs, and the settle reads `done`: the call answers `replayed`,
+		 * and the row holds X once. A settle that did not wait would read no receipt and answer `void` for an attempt
+		 * that then commits. SQLite runs the statements of one process in one queue on one connection, so no settle can
+		 * run while a transaction is open there: the row skips SQLite.
 		 *
-		 * S3 (a late attempt after a settle) is the row "Receipt rows, S3 late attempt after a settle" below. S5 (a
-		 * failed attempt) is the ambiguous-ids row of sql-chain9-receipts.test.ts: the failed attempt is rolled back, its
-		 * answer lost, and its settle writes `void`; the retry runs the settle, never an attempt.
+		 * A late attempt after a settle is the row "Receipt rows, late attempt after a settle" below. A failed attempt is
+		 * the row "Ambiguous ids are settlement only" of sql-chain9-receipts.test.ts: the failed attempt is rolled back,
+		 * its answer lost, and its settle writes `void`; the retry runs the settle, never an attempt.
 		 */
 		it.skipIf(adapter === "sqlite")(
-			"Receipt rows, S1 overlap (r6 section 12): the attempt's COMMIT is handed over, its answer lost, and the server has not run it; the immediate settle waits for the attempt's lock; the COMMIT runs; the settle reads done: replayed, X once",
+			"Receipt rows, overlap: the attempt's COMMIT is handed over, its answer lost, and the server has not run it; the immediate settle waits for the attempt's lock; the COMMIT runs; the settle reads done: replayed, X once",
 			async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(220);
@@ -893,18 +895,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		/**
-		 * Receipt rows through the real store, S3, a late attempt after a settle (r6 sections 4 and 12). An append's
-		 * attempt loses its answer and the immediate settle decides it: `void` (the server rolled the attempt back) or
-		 * `done` (it committed). Then each way the public API has to send something for that request after the settle:
-		 * the retry with its handle answers from the settle, and a settle of the path, the writer's close and the store's
-		 * drain send nothing more of it. The manager's way is the row "The manager never sends an ambiguous chunk again".
-		 * Last, a late attempt of the same request reaches the server: a new call whose request carries the settled id
-		 * (the id the store forms is set for that one call), through the same store and its real statements. Its receipt
-		 * gate reads the settled receipt, so the attempt writes nothing, answers as the settle did, and the receipt keeps
-		 * the state the settle wrote.
+		 * Receipt rows through the real store, a late attempt after a settle. An append's attempt loses its answer and
+		 * the immediate settle decides it: `void` (the server rolled the attempt back) or `done` (it committed). Then
+		 * each way the public API has to send something for that request after the settle: the retry with its handle
+		 * answers from the settle, and a settle of the path, the writer's close and the store's drain send nothing more
+		 * of it. The manager's way is the row "The manager never sends an ambiguous chunk again". Last, a late attempt of
+		 * the same request reaches the server: a new call whose request carries the settled id (the id the store forms is
+		 * set for that one call), through the same store and its real statements. Its receipt gate reads the settled
+		 * receipt, so the attempt writes nothing, answers as the settle did, and the receipt keeps the state the settle
+		 * wrote.
 		 */
 		for (const arm of ["void", "done"] as const) {
-			it(`Receipt rows, S3 late attempt after a settle (r6 section 12), ${arm}: the retry with the handle, the close and the drain send nothing more; a late attempt of the same id writes nothing and answers ${arm === "void" ? "void" : "replayed"}`, async () => {
+			it(`Receipt rows, late attempt after a settle, ${arm}: the retry with the handle, the close and the drain send nothing more; a late attempt of the same id writes nothing and answers ${arm === "void" ? "void" : "replayed"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(arm === "void" ? 221 : 222);
 				const seeded = await seed(db, s.file, s.id);

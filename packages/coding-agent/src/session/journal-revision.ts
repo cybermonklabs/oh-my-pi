@@ -49,9 +49,9 @@ export interface JournalPin {
 	readonly stored?: Bun.CryptoHasher;
 	readonly title?: JournalTitle;
 	/**
-	 * After a write of the owner whose outcome is unknown (an ambiguous request, CHAIN9 section 8), the pin it held
-	 * before: the pin itself then names no revision ({@link NO_JOURNAL_TAG}) until the request's settle answers. The
-	 * pending request lives in the storage's path queue, not in the pin.
+	 * After a write of the owner whose outcome is unknown (an ambiguous request, which is only settled by its id, never
+	 * sent again), the pin it held before: the pin itself then names no revision ({@link NO_JOURNAL_TAG}) until the
+	 * request's settle answers. The pending request lives in the storage's path queue, not in the pin.
 	 */
 	readonly unknown?: JournalPin;
 	/**
@@ -75,11 +75,11 @@ export type PinToken = object;
 export type RequestExpectation = JournalRevision | "any";
 
 /**
- * One logical journal write, formed before its first attempt and immutable until it is decided (CHAIN9 section 1):
- * `id`, 32 lower-case hex digits (128 random bits); `tokens`, the frozen token of each slot (path, the request's
- * owner) it may update; `expect`, the frozen expectation of each row it may replace, captured once (from the owner's
- * pin when the request is formed, else by the first attempt that reaches the row locks, {@link JournalWriteBase.onBase}).
- * Every attempt carries the same request; it commits one receipt.
+ * One logical journal write, formed before its first attempt and immutable until it is decided: `id`, 32 lower-case hex
+ * digits (128 random bits); `tokens`, the frozen token of each slot (path, the request's owner) it may update;
+ * `expect`, the frozen expectation of each row it may replace, captured once (from the owner's pin when the request is
+ * formed, else by the first attempt that reaches the row locks, {@link JournalWriteBase.onBase}). Every attempt carries
+ * the same request; it commits one receipt.
  */
 export interface SessionWriteRequest {
 	readonly id: string;
@@ -102,10 +102,10 @@ export interface RequestRevision {
 }
 
 /**
- * A request's result, as its receipt records it (the 14.2 keys of r6 section 10): every kind the `{size, tag}` of the
- * path it left (`size` -1 removed); an append adds `at` (where its first byte landed) and `bytes`; a move adds `dst`;
- * a delete records `count` and `paths_sha256` ({@link deletePathsDigest}) in its receipt, and gives the caller
- * `paths`, every path it removed, from the request's frozen set (never stored).
+ * A request's result, as its receipt records it: every kind the `{size, tag}` of the path it left (`size` -1 removed);
+ * an append adds `at` (where its first byte landed) and `bytes`; a move adds `dst`; a delete records `count` and
+ * `paths_sha256` ({@link deletePathsDigest}) in its receipt, and gives the caller `paths`, every path it removed, from
+ * the request's frozen set (never stored).
  */
 export interface RequestResult extends RequestRevision {
 	readonly at?: number;
@@ -128,7 +128,7 @@ export interface JournalOutcome {
 /**
  * The digest a delete's receipt stores of the paths it removed: the lower-case hex SHA-256 of the UTF-8 bytes of
  * `JSON.stringify(paths)`, the paths sorted by their UTF-8 bytes (`Buffer.compare`). JSON escapes every character a
- * path may hold, so the encoding is one-to-one (CHAIN9 section 3).
+ * path may hold, so the encoding is one-to-one.
  */
 export function deletePathsDigest(paths: readonly string[]): string {
 	const sorted = [...paths].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
@@ -136,9 +136,9 @@ export function deletePathsDigest(paths: readonly string[]): string {
 }
 
 /**
- * A settle's answer (CHAIN9 section 4): `void` (no receipt was there, so the settle inserted `void`, or one was
- * `void`); `done` with the result the receipt records; `unknown` with what kept the settle from deciding (it could not
- * run, lost its own reply, or met a store fault).
+ * A settle's answer: `void` (no receipt was there, so the settle inserted `void`, or one was `void`); `done` with the
+ * result the receipt records; `unknown` with what kept the settle from deciding (it could not run, lost its own reply,
+ * or met a store fault).
  */
 export type RequestSettle =
 	| { readonly state: "void" }
@@ -176,28 +176,30 @@ export interface JournalWriteBase {
 	/** Set by the storage when the base is its pin ({@link IndexedSessionStorage}'s `pinRevision`). */
 	readonly pinned?: boolean;
 	/**
-	 * The request this write's transaction carries (CHAIN9 section 1), one per transaction: a backend that takes
-	 * receipts runs its receipt gate first, compares every frozen expectation of `request.expect` under the row lock,
-	 * and writes the request's receipt last, in the same transaction.
+	 * The request this write's transaction carries, one per transaction: a backend that takes receipts runs its receipt
+	 * gate first, compares every frozen expectation of `request.expect` under the row lock, and writes the request's
+	 * receipt last, in the same transaction.
 	 */
 	readonly request?: SessionWriteRequest;
 	/**
-	 * Called in one synchronous step with the `COMMIT` hand-off (CHAIN9 section 7): false rolls the attempt back as a
-	 * pinned refusal, before its `COMMIT` is handed over.
+	 * Called in one synchronous step with the `COMMIT` hand-off, so no change of a pin can come between the check and
+	 * the hand-off: it compares the request's tokens, and false rolls the attempt back as a pinned refusal, before its
+	 * `COMMIT` is handed over.
 	 */
 	readonly admit?: () => boolean;
 	/**
 	 * Called by the first attempt that reaches the row locks, before the `COMMIT` hand-off, for each row the request may
 	 * replace and has no frozen expectation of yet: the revision that row holds under the lock (`absent` for none). The
-	 * storage freezes it into the request (CHAIN9 section 3); it describes the row the attempt locked, whether or not
-	 * the attempt commits. A delete calls it for every row of its target set, then `onTargets` once.
+	 * storage freezes it into the request, and every later attempt compares that same value; it describes the row the
+	 * attempt locked, whether or not the attempt commits. A delete calls it for every row of its target set, then
+	 * `onTargets` once.
 	 */
 	readonly onBase?: (path: string, revision: JournalRevision) => void;
 	/** A delete's first attempt that read its target set under the lock: the set is complete (see `onBase`). */
 	readonly onTargets?: () => void;
 	/**
 	 * A delete whose target set is frozen in `request.expect`: every attempt compares that set under the lock, and is
-	 * refused if a member changed or is gone, or another row now matches its prefix (CHAIN9 section 3).
+	 * refused if a member changed or is gone, or another row now matches its prefix.
 	 */
 	readonly frozenTargets?: boolean;
 }

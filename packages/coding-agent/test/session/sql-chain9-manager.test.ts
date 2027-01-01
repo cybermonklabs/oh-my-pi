@@ -1,8 +1,7 @@
 /**
- * CHAIN9 (design r6, chain9-request-identity.r6.md) rows through the session manager on a SQL store that takes
- * receipts.
+ * Rows of request identity and durable receipts through the session manager, on a SQL store that takes receipts.
  *
- * Load during an ambiguous request (r6 section 13, 2026-12-31 22:44Z): a session load settles first, in one place,
+ * Load during an ambiguous request: a session load settles the path's ambiguous requests first, in one place,
  * `statReconciled`, the loader's stat step. (i) The owner closes with an append unknown and settlement blocked: the
  * load fails with `SessionWriteOutcomeUnknownError`, not `SessionIndexUnconfirmedError`; once settlement is restored
  * the load succeeds and the append appears exactly once. (ii) The twin where the settle decides "not committed": the
@@ -64,7 +63,7 @@ function nameOf(promise: Promise<unknown>): Promise<string> {
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 through the manager (${adapter})`, () => {
+	describe.skipIf(!url)(`Receipts through the manager (${adapter})`, () => {
 		for (const settled of ["done", "void"] as const) {
 			for (const via of ["open", "setSessionFile"] as const) {
 				it(
@@ -103,8 +102,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						const entries = loaded.getEntries().filter(entry => JSON.stringify(entry).includes(X)).length;
 						const outcome = handle ? (await answerOf(handle.outcome)).answer : "no handle";
 						// Read at the open, as the row states it. The owner's failed close holds its transcript (its held
-						// publication), which after the `void` is a successor the owner may send (r6 section 8), pinned by its
-						// create (r6 section 7 as amended 01:43Z): that later write is the owner's, not the load's.
+						// publication), which after the `void` is a successor the owner may send (after a `void`, only the
+						// owning layer forms new requests), pinned by its create (a create pins the row it wrote): that later
+						// write is the owner's, not the load's.
 						const row = await db.row(file);
 						await loaded.close().catch(() => undefined);
 						expect({
@@ -129,14 +129,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The manager's lost replies of the deleted content-replay rows (r6 section 13, 08:48Z): on a store that claims
-		 * none, the commit of the session's next write lands and its reply is lost, and the settle at once answers
-		 * replayed (r6 section 4). After another writer's line, the pinned refusal is read back; the read proves the other
-		 * writer only appended to the bytes and title the pin held, so the write goes again in place, after that line
-		 * (the pin-proof member; before it, the refusal moved the session to a sibling, r6 section 7).
+		 * The manager's lost replies that the deleted content-replay rows covered, now settled by the request's id: on a
+		 * store that claims none, the commit of the session's next write lands and its reply is lost, and the settle that
+		 * runs at once after a `COMMIT` with no answer finds the `done` receipt and answers replayed. After another
+		 * writer's line, the pinned refusal is read back; the read proves the other writer only appended to the bytes and
+		 * title the pin held, so the write goes again in place, after that line (the pin-proof member; before it, a
+		 * pinned refusal whose read-back did not hold exactly the pinned bytes moved the session to a sibling).
 		 */
 		for (const before of ["no other writer", "another writer first"] as const) {
-			it(`Manager lost reply (r6 section 13, 08:48Z), ${before}: the flush resolves, every turn is stored once in all the files, ${before === "another writer first" ? "the other writer's line stays in the file, which the session goes on in, " : ""}and the next turn lands once`, async () => {
+			it(`Manager lost reply, ${before}: the flush resolves, every turn is stored once in all the files, ${before === "another writer first" ? "the other writer's line stays in the file, which the session goes on in, " : ""}and the next turn lands once`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const { store, fault } = await faulted(db, adapter, "");
 				const owner = SessionManager.create(db.dir.path(), db.dir.join("owner"), store, OPTIONS);
@@ -200,12 +201,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The manager's whole write whose reply is lost (r6 section 13, 08:48Z): a rewrite, and an authoritative repair,
-		 * whose `COMMIT` ran with its reply lost. The settle answers replayed (r6 section 4): the write counts as stored,
-		 * no failure latches, and the next turn lands once.
+		 * The manager's whole write whose reply is lost, a loss the deleted content-replay rows covered: a rewrite, and
+		 * an authoritative repair, whose `COMMIT` ran with its reply lost. The settle that runs at once finds the `done`
+		 * receipt and answers replayed: the write counts as stored, no failure latches, and the next turn lands once.
 		 */
 		for (const kind of ["rewrite", "authoritative repair"] as const) {
-			it(`Manager lost reply, whole write (r6 section 13, 08:48Z), ${kind}: the write counts as stored, nothing latches, and the next turn lands once`, async () => {
+			it(`Manager lost reply, whole write, ${kind}: the write counts as stored, nothing latches, and the next turn lands once`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const { store, fault } = await faulted(db, adapter, "");
 				const owner = SessionManager.create(db.dir.path(), db.dir.join("owner"), store, OPTIONS);
@@ -253,13 +254,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The manager's lost reply with turns queued behind it (r6 section 13, 08:48Z): two turns are appended, each its
-		 * own request, the second queued on the first (r6 section 8); the first's write loses its reply, and a third turn
-		 * is appended while its settle runs. The settle answers replayed (r6 section 4), so each turn is stored once, in
-		 * order. On a store that claims none, and on one that claims sessions.
+		 * The manager's lost reply with turns queued behind it, a loss the deleted content-replay rows covered: two turns
+		 * are appended, each its own request, the second queued on the first (a queued request settles an ambiguous
+		 * earlier request of its path before it is sent); the first's write loses its reply, and a third turn is appended
+		 * while its settle runs. The settle finds the first's `done` receipt and answers replayed, so each turn is stored
+		 * once, in order. On a store that claims none, and on one that claims sessions.
 		 */
 		for (const claims of [false, true] as const) {
-			it(`Manager lost reply, several turns (r6 section 13, 08:48Z), ${claims ? "a store that claims sessions" : "a store that claims none"}: the first of two turns loses its write's reply, a third is appended while its settle runs, and each is stored once, in order`, async () => {
+			it(`Manager lost reply, several turns, ${claims ? "a store that claims sessions" : "a store that claims none"}: the first of two turns loses its write's reply, a third is appended while its settle runs, and each is stored once, in order`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const fault = lostReplyFault(adapter, () => false, { sqliteAfterCommit: true });
 				const store = await db.open({
@@ -315,15 +317,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * U2 (r6 section 13, 21:44Z): after a known refusal before the send of a manager's request, the manager forms a
-		 * new request through its existing conflict recovery, which adopts a read before it writes again. One row per
-		 * cause: the base changed (another store appended), the publish guard (`admit()`) answered false (the owner's slot
-		 * token changed before the hand-off), and the lease was lost (another holder).
+		 * After a known refusal before the send of a manager's request, the manager forms a new request through its
+		 * existing conflict recovery, which adopts a read before it writes again. One row per cause: the base changed
+		 * (another store appended), the publish guard (`admit()`) answered false (the owner's slot token changed before
+		 * the hand-off), and the lease was lost (another holder).
 		 */
 		for (const cause of ["base changed", "publish guard false", "lease lost"] as const) {
 			// A row lease exists on PostgreSQL, MySQL and MariaDB only (the lease fixture's ROW_LEASE_BACKENDS).
 			it.skipIf(cause === "lease lost" && adapter === "sqlite")(
-				`U2 (${cause}): the refused request is not sent, and the manager's recovery writes the entry in a new request`,
+				`Refusal before the send (${cause}): the refused request is not sent, and the manager's recovery writes the entry in a new request`,
 				async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const fault = lostReplyFault(adapter, () => false);
@@ -425,16 +427,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * An append queued behind one that ended `not sent` (r6 section 13, 02:44Z, case 1): the engine
-		 * refuses the first append before its `COMMIT`, so the second, whose frame holds the first line, fails
-		 * `SessionWriteNotSentError` with that refusal as its cause and sends nothing. The manager keeps both lines in
-		 * memory, and its flush rejects. The refusal per engine: on MySQL and MariaDB the store's own, before anything is
-		 * sent, of a line the server's `max_allowed_packet` cannot hold (`SessionWriteTooLargeError`); on PostgreSQL and
-		 * SQLite a trigger the test installs, which refuses the part that carries the first line. PostgreSQL's own refusal
-		 * of a line (22021, a NUL) cannot come through the manager, which writes JSON, whose NUL is escaped; SQLite refuses
-		 * no line short of its 10^9-byte length limit.
+		 * An append queued behind one that ended `not sent`: the engine refuses the first append before its `COMMIT`, so
+		 * the second, whose frame holds the first line, fails `SessionWriteNotSentError` with that refusal as its cause
+		 * and sends nothing. The manager keeps both lines in memory, and its flush rejects. The refusal per engine: on
+		 * MySQL and MariaDB the store's own, before anything is sent, of a line the server's `max_allowed_packet` cannot
+		 * hold (`SessionWriteTooLargeError`); on PostgreSQL and SQLite a trigger the test installs, which refuses the
+		 * part that carries the first line. PostgreSQL's own refusal of a line (22021, a NUL) cannot come through the
+		 * manager, which writes JSON, whose NUL is escaped; SQLite refuses no line short of its 10^9-byte length limit.
 		 */
-		it("Append behind a not-sent append (r6 section 13, 02:44Z): the engine refuses the first append before its COMMIT, the second is not sent, both lines stay in the manager's memory, and its flush rejects", async () => {
+		it("Append behind a not-sent append: the engine refuses the first append before its COMMIT, the second is not sent, both lines stay in the manager's memory, and its flush rejects", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const REFUSED = "the first append, which the engine refuses";
 			const LATER = "the second append, queued behind it";
@@ -571,20 +572,21 @@ function countFileCalls(store: SqlSessionStorage, file: string): FileCalls {
 }
 
 /**
- * The cost of the tagless rule (r6 section 7 as amended, 02:42Z and 03:01Z): with a client that drops
- * every append's tag on PostgreSQL, the append after a tagless one is refused once, as its pin names no revision. The
- * pin kept the bytes the owner's held pin proved, so the manager's conflict recovery reads the row back, matches them,
- * and writes the whole body again in place; that write answers a tag, so the append after it is not refused. The twin:
- * another writer changes the row at the same length after the tagless append, so the byte match fails and the session
- * leaves for a sibling file, as at d74, with the other writer's row unchanged.
+ * The cost of the tagless rule (a conclusive outcome whose result names no revision installs a pin with no tag, and
+ * that pin keeps the `stored` digest and title of a held pin that had them): with a client that drops every append's
+ * tag on PostgreSQL, the append after a tagless one is refused once, as its pin names no revision. The pin kept the
+ * bytes the owner's held pin proved, so the manager's conflict recovery reads the row back, matches them, and writes
+ * the whole body again in place; that write answers a tag, so the append after it is not refused. The twin: another
+ * writer changes the row at the same length after the tagless append, so the byte match fails and the session leaves
+ * for a sibling file, as it did before the store took receipts, with the other writer's row unchanged.
  */
 const POSTGRES_URL = LEASE_BACKENDS.find(backend => backend.adapter === "postgres")?.url;
-describe.skipIf(!POSTGRES_URL)("CHAIN9 tagless results through the manager (postgres)", () => {
+describe.skipIf(!POSTGRES_URL)("Tagless results through the manager (postgres)", () => {
 	for (const arm of ["alone", "another writer's same-length change"] as const) {
 		it(
 			arm === "alone"
-				? "Tagless append cost (r6 section 7, 02:42Z and 03:01Z): the append after a tagless one is refused once, read back once and written whole once in place; the next append is not refused, and each line is stored once, in order"
-				: "Tagless append cost, twin (r6 section 7, 03:01Z): another writer's same-length change after the tagless append: the byte match fails, the session leaves for a sibling file, and the other writer's row stays",
+				? "Tagless append cost: the append after a tagless one is refused once, read back once and written whole once in place; the next append is not refused, and each line is stored once, in order"
+				: "Tagless append cost, twin: another writer's same-length change after the tagless append: the byte match fails, the session leaves for a sibling file, and the other writer's row stays",
 			async () => {
 				await using db = await openLeaseDb("postgres", POSTGRES_URL!);
 				const drop: TagDrop = { on: false, refused: 0 };
@@ -662,24 +664,24 @@ function subagentHeader(): string {
 }
 
 /**
- * The parent-move follow pins what it read (r6 section 13, 02:58Z). A subagent transcript whose parent
- * session's lease another process took over follows the parent to the sibling it goes on in (`#runParentMoveFollow`):
- * once the parent's copy of the transcript landed there, the follow reads that copy's revision, pins it for the
- * transcript's manager (tag only), and publishes the whole transcript over it. A change another store makes to the copy
- * after that read, at the same length, refuses the publish: the other store's row stays, the manager reads the row
- * back, finds other bytes, and leaves for a sibling of its own ("replaced"), with every entry of the transcript. The
- * control: no other write, and the publish lands with the pin it left. The parent moves first, and the subagent writes
- * only after the follow, so the follow always reads a copy. On PostgreSQL, MySQL and MariaDB only: a SQLite
- * claim is the process's OS lock (docs/session.md, SQL storage), which no store of a live process loses, so a parent
- * there never moves off for a lost lease and no subagent transcript follows it.
+ * The parent-move follow pins what it read. A subagent transcript whose parent session's lease another process took
+ * over follows the parent to the sibling it goes on in (`#runParentMoveFollow`): once the parent's copy of the
+ * transcript landed there, the follow reads that copy's revision, pins it for the transcript's manager (tag only), and
+ * publishes the whole transcript over it. A change another store makes to the copy after that read, at the same length,
+ * refuses the publish: the other store's row stays, the manager reads the row back, finds other bytes, and leaves for a
+ * sibling of its own ("replaced"), with every entry of the transcript. The control: no other write, and the publish
+ * lands with the pin it left. The parent moves first, and the subagent writes only after the follow, so the follow
+ * always reads a copy. On PostgreSQL, MySQL and MariaDB only: a SQLite claim is the process's OS lock (docs/session.md,
+ * SQL storage), which no store of a live process loses, so a parent there never moves off for a lost lease and no
+ * subagent transcript follows it.
  */
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 parent-move follow (${adapter})`, () => {
+	describe.skipIf(!url)(`Parent-move follow (${adapter})`, () => {
 		for (const arm of ["another store's same-length change", "alone"] as const) {
 			it(
 				arm === "alone"
-					? "Follow pin, control (r6 section 13, 02:58Z): with no other write, the follow's publish lands over the parent's copy, and the pin after it is the revision the publish left"
-					: "Follow pin (r6 section 13, 02:58Z): another store's same-length change to the parent's copy after the follow read it refuses the follow's publish; that row stays, and the transcript leaves for a sibling with every entry",
+					? "Follow pin, control: with no other write, the follow's publish lands over the parent's copy, and the pin after it is the revision the publish left"
+					: "Follow pin: another store's same-length change to the parent's copy after the follow read it refuses the follow's publish; that row stays, and the transcript leaves for a sibling with every entry",
 				async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const store = await db.open({ lease: STILL });
@@ -807,12 +809,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 }
 
 /**
- * An append longer than one statement carries, through the manager (r6 section 13, 03:57Z): the
- * backend's appendBatch is deleted, and the single append stores its line in parts of at most 1 MiB on MySQL, MariaDB
- * and SQLite, each part a statement of its own, all in the append's one transaction with its one receipt.
+ * An append longer than one statement carries, through the manager: the backend has no appendBatch, and the single
+ * append stores its line in parts of at most 1 MiB on MySQL, MariaDB and SQLite, each part a statement of its own, all
+ * in the append's one transaction with its one receipt.
  */
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 an append past one statement, through the manager (${adapter})`, () => {
+	describe.skipIf(!url)(`An append past one statement, through the manager (${adapter})`, () => {
 		/**
 		 * The manager's backlog path (`#appendTailPastFrontier`): an entry whose append failed before its `COMMIT` (a
 		 * forced error on its first part) stays past the frontier, so the next entry's append carries both, one chunk of
@@ -821,7 +823,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		 * 8,192-byte headroom do not fit a 4 MiB packet). MySQL and MariaDB only: the packet is theirs.
 		 */
 		it.skipIf(adapter !== "mysql")(
-			"Part split, 4 MiB chunk (r6 section 13, 03:57Z): the manager's backlog of two entries, one append of 4,194,304 bytes, lands in one request on a 4 MiB max_allowed_packet, in parts of at most 1 MiB",
+			"Part split, 4 MiB chunk: the manager's backlog of two entries, one append of 4,194,304 bytes, lands in one request on a 4 MiB max_allowed_packet, in parts of at most 1 MiB",
 			async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const restore = await setPacket(db, SESSION_TAIL_APPEND_CHUNK_BYTES);
@@ -902,7 +904,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		 * Not on PostgreSQL, which binds the line in one statement and has no later part.
 		 */
 		it.skipIf(adapter === "postgres")(
-			"Part split, failed part (r6 section 13, 03:57Z): a forced error on the line's last part rolls the whole request back: the row does not grow, no part row, no receipt; the entry stays in the manager's memory, and the next flush stores it once",
+			"Part split, failed part: a forced error on the line's last part rolls the whole request back: the row does not grow, no part row, no receipt; the entry stays in the manager's memory, and the next flush stores it once",
 			async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const LAST = "the end of the entry, in its last part";

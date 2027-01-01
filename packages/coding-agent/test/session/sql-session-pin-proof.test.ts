@@ -156,10 +156,12 @@ function peerMark(row: (typeof ROWS)[number]["row"]): string {
 const WHO = ["clone", "host"] as const;
 
 /**
- * The chain form has no pin in the manager's first-publish read back (session-manager.ts #recoverOwnFirstPublish, the
- * branch for a store that takes no receipts): the pin there needs a store that compares tags (pinRevision), and a
- * store that compares tags takes receipts, so its first publish settles by id and CHAIN9's create pin covers PPf.
- * If this regresses, a backend that compares tags but takes no receipts opens, and that read back goes by size alone.
+ * The manager's first-publish read back (session-manager.ts #recoverOwnFirstPublish, the branch for a store that takes
+ * no receipts) sets no pin: a pin there needs a store that compares tags (pinRevision), and a store that compares tags
+ * takes receipts, so its first publish settles by id, and the pin a create installs (a whole write into an absent row
+ * pins the revision it left, with its payload's digest) guards the next write after a first publish whose answer was
+ * lost. If this regresses, a backend that compares tags but takes no receipts opens, and that read back goes by size
+ * alone.
  */
 describe("a backend that compares tags takes receipts", () => {
 	class TagsWithoutReceipts extends MemoryBackend {
@@ -802,19 +804,19 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 }
 
 /**
- * LR7 on CHAIN9's request path: the owner's pin does not hold the row's contents (JournalPin.proved, as a read back
- * that proved nothing leaves it); an append from it commits and its answer is lost, and the store settles it `done`.
- * The pin the append leaves still does not hold the row's contents, so the owner's whole write is refused and the row
- * stays as the append left it. Arm "immediate": the settle at once answers `done`. Arm "quarantined": that settle is
- * blocked, so the append stays ambiguous (its pin names no revision, with the unproved pin before it kept), and the
- * whole write's own settle-first answers `done`. Control: the same from a pin that holds the row's contents; the whole
- * write lands.
+ * A lost append from an unproved pin, on a store that takes receipts: the owner's pin does not hold the row's contents
+ * (JournalPin.proved, as a read back that proved nothing leaves it); an append from it commits and its answer is lost,
+ * and the store settles it `done`. The pin the append leaves still does not hold the row's contents, so the owner's
+ * whole write is refused and the row stays as the append left it. Arm "immediate": the settle at once answers `done`.
+ * Arm "quarantined": that settle is blocked, so the append stays ambiguous (its pin names no revision, with the
+ * unproved pin before it kept), and the whole write's own settle-first answers `done`. Control: the same from a pin
+ * that holds the row's contents; the whole write lands.
  */
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`LR7 on CHAIN9's request path (${adapter})`, () => {
+	describe.skipIf(!url)(`A lost append from an unproved pin, on a store that takes receipts (${adapter})`, () => {
 		for (const settle of ["immediate", "quarantined"] as const) {
 			for (const proved of [false, true]) {
-				it(`LR7${proved ? " control" : ""} ${adapter} (${settle}): ${proved ? "from a pin that holds the row's contents, the whole write after the settled append lands" : "from a pin a read back did not prove, the whole write after the settled append is refused, and the row stays"}`, async () => {
+				it(`Settled lost append${proved ? " control" : ""} ${adapter} (${settle}): ${proved ? "from a pin that holds the row's contents, the whole write after the settled append lands" : "from a pin a read back did not prove, the whole write after the settled append is refused, and the row stays"}`, async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const s = session(70);
 					await seedSession(db, s.file, s.id);

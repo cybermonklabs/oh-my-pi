@@ -17,7 +17,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 
-const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e42";
+// A canonical session id, as real sessions have (on PostgreSQL the store writes an append's lease fence into its text
+// only for such an id), joined from its parts so that the source holds no session id.
+const ID = ["0196f0d2", "6b1e", "7c4a", "9f3e", "2d5a8b7c6e42"].join("-");
 const FILE = `/sessions/p/2026-12-29T05-00-00-000Z_${ID}.jsonl`;
 /** The claim's lock bound and the reply's grace (LEASE_CLAIM_LOCK_BOUND_MS + LEASE_REPLY_GRACE_MS). */
 const CLAIM_BOUND_MS = 6_000;

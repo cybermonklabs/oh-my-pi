@@ -1,17 +1,18 @@
 /**
  * An append on PostgreSQL takes four round trips on a warm pooled
  * connection, from the store's call to its return, whatever its length (one
- * statement carries the whole line: r6 section 13, 03:57Z): the opening, the read-only
- * read, the receipt lock and read, the delete of released receipts and the
- * lease fence in one simple query that carries the store's own identifiers
- * and no content; one statement whose values are all bound (the size check,
- * the row's growth, the line as one part, the id row of bytes that land at offset 0 or
- * complete the header line, the references); the receipt's result, bound;
- * `COMMIT`. CHAIN9 adds the receipt's statement (r6 section 4 step 4); the
- * delete of released receipts goes in the opening (section 4b, Main
- * 2027-01-01 02:19Z), and each `append`/`appendSync` call is one request in
- * its own transaction (U4). Its error cases give the errors they gave in
- * more round trips, and write nothing.
+ * statement carries the whole line: PostgreSQL does not cut an append into
+ * parts): the opening, the read-only read, the receipt lock and read, the
+ * delete of released receipts and the lease fence in one simple query that
+ * carries the store's own identifiers and no content; one statement whose
+ * values are all bound (the size check, the row's growth, the line as one
+ * part, the id row of bytes that land at offset 0 or complete the header
+ * line, the references); the receipt's result, bound; `COMMIT`. The
+ * receipt's result is the one statement that receipts add; the delete of
+ * released receipts goes in the opening, inside the write's own transaction,
+ * and each `append`/`appendSync` call is one request in its own transaction.
+ * Its error cases give the errors they gave in more round trips, and write
+ * nothing.
  *
  * Counted through a counting proxy in this process
  * (`../helpers/postgres-counting-proxy.ts`): one round trip is one
@@ -166,17 +167,17 @@ async function queueTogether(writer: SessionStorageWriter, lines: readonly strin
 	await writer.flush();
 }
 
-/** The statements of one warm append on CHAIN9, each by its first word (see {@link expectWarmAppends}). */
+/** The statements of one warm append of a request, each by its first word (see {@link expectWarmAppends}). */
 const ONE_REQUEST = ["BEGIN", "WITH", "INSERT", "COMMIT"];
 
 /**
- * The shape of `requests` warm appends, one request each (U4, r6:691): four round trips each on the pool's
- * connection, nothing prepared, no new connection. The first a simple query of the opening, the read-only read, the
- * receipt lock and read, the delete of the receipt the last append released (CHAIN9 r6 section 4b, Main 2027-01-01
- * 02:19Z: inside the next journal write's transaction, so it takes no round trip) and, for a claim, the fence, with
- * only the session id, request ids and a holder token written in, and no content; the second one statement with
- * every value bound; the third the receipt's result, bound (r6 section 4 step 4, the one round trip more than
- * before CHAIN9); then `COMMIT`.
+ * The shape of `requests` warm appends, one request each (each `append`/`appendSync` call is its own request): four
+ * round trips each on the pool's connection, nothing prepared, no new connection. The first a simple query of the
+ * opening, the read-only read, the receipt lock and read, the delete of the receipt the last append released (inside
+ * the next journal write's transaction, so it takes no round trip) and, for a claim, the fence, with only the session
+ * id, request ids and a holder token written in, and no content; the second one statement with every value bound; the
+ * third the receipt's result, bound, the last statement before `COMMIT` and the one round trip that receipts add;
+ * then `COMMIT`.
  */
 function expectWarmAppends(measured: Measured, table: string, claimed: boolean, requests = 1): void {
 	expect({
@@ -203,7 +204,7 @@ function expectWarmAppends(measured: Measured, table: string, claimed: boolean, 
 				"AS integer) FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only'",
 		);
 		expect(opening).not.toContain("; DO ");
-		// The receipt gate (r6 section 4 step 1), then the delete of the last request's released receipt.
+		// The receipt gate, first in the transaction, then the delete of the last request's released receipt.
 		expect(opening).toMatch(
 			new RegExp(
 				`; SELECT pg_catalog\\.pg_advisory_xact_lock\\(\\d+, pg_catalog\\.hashtext\\(pg_catalog\\.textcat\\('"public"\\.${table}_reqs:', '[0-9a-f]{32}'\\)\\)\\)` +
@@ -365,9 +366,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 	it(
 		"takes 4 round trips for an append of 1, 5 and 50 lines, and 4 for each line of a batch of 5 and 50, and stores their bytes exactly",
 		async () => {
-			// If this regresses, every transcript line on PostgreSQL costs more round trips than four (three before
-			// CHAIN9's receipt statement, eight at the base), or its content travels in a simple query's text instead
-			// of a bound value.
+			// If this regresses, every transcript line on PostgreSQL costs more round trips than four (the receipt's
+			// result takes one of them), or its content travels in a simple query's text instead of a bound value.
 			await using rig = await openRig(url);
 			const warm = await warmWriter(rig);
 			const writer = warm.writer;
@@ -385,9 +385,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 			for (const count of [5, 50]) {
 				const lines = next(count);
 				const measured = await rig.measure(() => queueTogether(writer, lines));
-				// U4 (r6:691): one request per `appendSync` call, so the batch is `count` requests, each in its own
-				// transaction, whose one statement carries its own line (the proxy keeps a value's first 512
-				// characters).
+				// One request per `appendSync` call, so the batch is `count` requests, each in its own transaction,
+				// whose one statement carries its own line (the proxy keeps a value's first 512 characters).
 				expectWarmAppends(measured, rig.db.table, true, count);
 				const contents = measured.statements
 					.filter(record => record.sql.startsWith("WITH size AS"))
@@ -403,7 +402,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 				"append of 1": 4,
 				"append of 5": 4,
 				"append of 50": 4,
-				// One append per line: the backend's batch is deleted (r6 section 13, 03:57Z).
+				// One append per line: the backend has no batch append.
 				"5 lines queued together": 20,
 				"50 lines queued together": 200,
 			});
@@ -462,7 +461,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 				const measured = await rig.measure(() => writer.append(piece));
 				shapes.push({ ids: await idRowsOf(rig, rig.file), shape: shapeOf(measured) });
 			}
-			// CHAIN9: the receipt's result is the one statement more (r6 section 4 step 4).
+			// The receipt's result is the one statement more, the last before COMMIT.
 			const fourRoundTrips = { roundTrips: 4, parses: 0, statements: ONE_REQUEST };
 			// The piece that holds the header line's end names the row, its ASCII letters in lower case; a later
 			// header changes nothing.
@@ -512,7 +511,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 				await writer.close();
 				expect((await rig.db.row(file))?.content).toBe(body);
 			}
-			// CHAIN9: the receipt's result is the one statement more (r6 section 4 step 4).
+			// The receipt's result is the one statement more, the last before COMMIT.
 			const fourRoundTrips = { roundTrips: 4, parses: 0, statements: ONE_REQUEST };
 			expect(shapes).toEqual([fourRoundTrips, fourRoundTrips]);
 			expect({ marked: await idRowsOf(rig, rig.file), plain: await idRowsOf(rig, plain) }).toEqual({
@@ -579,7 +578,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 					first: shape.statements.slice(0, 2),
 					last: shape.statements.at(-1),
 					rolledBack: shape.statements.includes("ROLLBACK"),
-					// More than one request's four statements (CHAIN9: the receipt's result is the fourth).
+					// More than one request's four statements (the receipt's result is one of them).
 					readAgain: shape.statements.length > ONE_REQUEST.length,
 				}).toEqual({
 					ids: [ID],
@@ -670,7 +669,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 				await writer.append(body.slice(0, 30));
 				const shape = shapeOf(await rig.measure(() => writer.append(body.slice(30))));
 				await writer.close();
-				// One request's four statements (CHAIN9: the receipt's result is the fourth), and no read after them.
+				// One request's four statements (the receipt's result is one of them), and no read after them.
 				const decided = shape.statements.length === ONE_REQUEST.length && shape.statements.at(-1) === "COMMIT";
 				results.push({
 					name,
@@ -946,10 +945,10 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 		async () => {
 			await using rig = await openRig(url);
 			const { writer, stored } = await warmWriter(rig);
-			// U4 (r6:691): one request per `appendSync` call, so no statement carries the three lines and nothing rolls
-			// back whole (r6 section 11 removes the batch's line-by-line fallback). The line before the refused one
-			// lands in its own request, the refused one fails (22021, before its `COMMIT`: not sent), and the one after
-			// it is not sent, as before.
+			// One request per `appendSync` call, so no statement carries the three lines and nothing rolls back whole
+			// (the store has no line-by-line fallback for a batch). The line before the refused one lands in its own
+			// request, the refused one fails (22021, before its `COMMIT`: not sent), and the one after it, which
+			// depends on it, is not sent, as before.
 			const nul = '"customType":"nul"';
 			const measured = await rig.measure(async () => {
 				expect(await rejection(queueTogether(writer, [line(1), refused, line(2)]))).toMatchObject({
@@ -1368,13 +1367,13 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 					completed: {
 						first: completed.statements.slice(0, 2),
 						last: completed.statements.at(-1),
-						// More than one request's four statements (CHAIN9: the receipt's result is the fourth).
+						// More than one request's four statements (the receipt's result is one of them).
 						readAgain: completed.statements.length > ONE_REQUEST.length,
 					},
 				}).toEqual({
 					content: header + encoded(1),
 					ids: [ID],
-					// CHAIN9: the receipt's result is the one statement more (r6 section 4 step 4).
+					// The receipt's result is the one statement more, the last before COMMIT.
 					appended: { roundTrips: 4, parses: 0, statements: ONE_REQUEST },
 					later: SLOT + header,
 					laterIds: [ID],
@@ -1430,10 +1429,10 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 	}
 
 	it(
-		"Part split, PostgreSQL (r6 section 13, 03:57Z): the 4 MiB chunk and the 18 MB line each go in one append statement, with the whole line bound: BEGIN, WITH, the receipt's result, COMMIT",
+		"Part split, PostgreSQL: the 4 MiB chunk and the 18 MB line each go in one append statement, with the whole line bound: BEGIN, WITH, the receipt's result, COMMIT",
 		async () => {
-			// The backend's appendBatch and the split of its parts past the statement's byte bound are deleted
-			// (r6 section 13, 03:57Z): PostgreSQL keeps one statement for an append, whatever its length, and
+			// The backend has no appendBatch. MySQL, MariaDB and SQLite store a long append in parts of at most 1 MiB
+			// inside its one transaction; PostgreSQL keeps one statement for an append, whatever its length, and
 			// stores the line as one part. If this regresses, a long append on PostgreSQL costs statements of its own
 			// past the one that carries it, or is cut into parts it does not need.
 			await using rig = await openRig(url);
@@ -1512,7 +1511,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round
 				unexpected: {
 					first: unexpected.statements.slice(0, 2),
 					last: unexpected.statements.at(-1),
-					// More than one request's four statements (CHAIN9: the receipt's result is the fourth).
+					// More than one request's four statements (the receipt's result is one of them).
 					readAgain: unexpected.statements.length > ONE_REQUEST.length,
 				},
 				content: (await rig.db.row(rig.file))?.content,

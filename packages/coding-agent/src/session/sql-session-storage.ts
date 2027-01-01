@@ -419,13 +419,15 @@ interface DialectQueries {
 	storedRevision: Statement;
 	/**
 	 * The path, `byte_len` and tag of the session rows of `count` paths, bound as `@p0` to `@p<count - 1>`, read
-	 * without a lock: a delete's frozen target set (CHAIN9 section 3), of rows its transaction locked already.
+	 * without a lock, of rows its transaction locked already: a delete's frozen target set, every path it removes
+	 * with its revision, which each later attempt of the delete compares under its lock.
 	 */
 	revisionsOf(count: number): Statement;
 	/**
-	 * The session row's revision, locked shared for the rest of the transaction (CHAIN9 section 9a): PostgreSQL
-	 * `FOR SHARE`, MySQL and MariaDB `LOCK IN SHARE MODE`, SQLite as read under the transaction's `BEGIN IMMEDIATE`.
-	 * A reference insert compares it with the revision its hashes were read from.
+	 * The session row's revision, locked shared for the rest of the transaction: PostgreSQL `FOR SHARE`, MySQL and
+	 * MariaDB `LOCK IN SHARE MODE`, SQLite as read under the transaction's `BEGIN IMMEDIATE`. A reference insert
+	 * compares it with the revision its hashes were read from, and inserts nothing when the row is gone or at another
+	 * revision.
 	 */
 	gateRevision: Statement;
 	/**
@@ -794,7 +796,7 @@ interface DialectQueries {
 	 * from when it opened.
 	 */
 	maxPacket: Statement | undefined;
-	/** CHAIN9 receipts, `<table>_reqs` (see {@link ReceiptQueries}). */
+	/** The receipt table, `<table>_reqs`: one receipt per journal write's request (see {@link ReceiptQueries}). */
 	receipts: ReceiptQueries;
 	/**
 	 * The reference table, `<table>_refs`: one row per session path and blob
@@ -1716,25 +1718,30 @@ const LEASE_LITERAL_ID_RE = /^[\w.:@+=-]{1,512}$/;
 /** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
 /**
- * MySQL and MariaDB journal writes run on a reserved connection, their `COMMIT` handed over by the store (CHAIN9
- * section 4), so a client without `reserve()` is refused at start-up.
+ * MySQL and MariaDB journal writes run on a reserved connection, their `COMMIT` handed over by the store, so a client
+ * without `reserve()` is refused at start-up.
  */
 const MYSQL_NO_RESERVE =
 	"SqlSessionStorage: a MySQL or MariaDB client must provide reserve(): every journal write runs on a reserved connection, its COMMIT handed over by the store (Bun.SQL provides it)";
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
 /**
- * The first key of the receipt lock (`'omr'`, CHAIN9 section 4; r6 section 10, 14.2): its own class beside
- * {@link PG_SESSION_LOCK_CLASS}, the second key `hashtext('<receipts table, as resolved>:' || id)`.
+ * The first key of the receipt lock (`'omr'`): its own class beside {@link PG_SESSION_LOCK_CLASS}, the second key
+ * `hashtext('<receipts table, as resolved>:' || id)`. A journal write's receipt gate and a settle both take it, so a
+ * settle waits for an attempt that holds it and never voids an attempt still running.
  */
 const PG_RECEIPT_LOCK_CLASS = 0x6f6d72;
 
 /**
- * The statements of the receipt table, `<table>_reqs` (CHAIN9 sections 4 and 4b; r6 section 10, 14.2 and 14.9).
- * Every id is a {@link REQUEST_ID_RE} string, checked before any statement, so the PostgreSQL texts write it in.
+ * The statements of the receipt table, `<table>_reqs`: each journal write's receipt gate and result, the settle, and
+ * the delete of released receipts. Every id is a {@link REQUEST_ID_RE} string, checked before any statement, so the
+ * PostgreSQL texts write it in.
  */
 interface ReceiptQueries {
-	/** The table's unquoted name (`<table>_reqs`, U5, r6 section 13, 21:42Z: it fits 63 bytes beside a 57-character table name). */
+	/**
+	 * The table's unquoted name, `<table>_reqs`, not `<table>_receipts`: the store allows table names of up to 57
+	 * characters so that `<table>_parts` fits in 63 bytes, and `_receipts` would not fit.
+	 */
 	readonly name: string;
 	/** `CREATE TABLE IF NOT EXISTS` of the table. */
 	readonly create: string;
@@ -1758,9 +1765,9 @@ interface ReceiptQueries {
 
 /**
  * PostgreSQL: delete the released receipts `ids` from `receipts` (the relation as the store writes it), each id
- * written in as a literal, so the statement goes in the opening's simple query of the next journal write (CHAIN9
- * section 4b, Main 2027-01-01 02:19Z: inside that write's transaction). Throws, writing nothing, when an id is not a
- * {@link REQUEST_ID_RE} string: no other text may reach the statement.
+ * written in as a literal, so the statement goes in the opening's simple query of the next journal write, beside the
+ * receipt lock and read: inside that write's own transaction, with no round trip of its own. Throws, writing nothing,
+ * when an id is not a {@link REQUEST_ID_RE} string: no other text may reach the statement.
  */
 export function pgReceiptDeleteText(receipts: string, ids: readonly string[]): string {
 	if (ids.length === 0) throw new Error("SqlSessionStorage: a receipt delete names no id");
@@ -1858,8 +1865,8 @@ class OwnLeaseLocked extends Error {
 const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
 
 /**
- * A journal write's gate found its request's receipt (CHAIN9 section 4, step 2): the attempt rolls back having done
- * no work, and answers the receipt (`done`: `replayed` with its result; `void`). Never leaves the store.
+ * A journal write's gate found its request's receipt: the attempt rolls back having done no work, and answers the
+ * receipt (`done`: `replayed` with its result; `void`). Never leaves the store.
  */
 class ReceiptFound extends Error {
 	constructor(readonly receipt: StoredReceipt) {
@@ -1923,9 +1930,9 @@ class LeaseReplyTimeout extends Error {
 }
 
 /**
- * The `COMMIT` of a journal write's attempt was handed over and gave no commit proof (CHAIN9 section 4): no answer,
- * an error, or PostgreSQL's `ROLLBACK`. The attempt is never run again (no retry of the store's sees through this
- * error), and the request is settled at once. Never leaves the store.
+ * The `COMMIT` of a journal write's attempt was handed over and gave no commit proof: no answer, an error, or
+ * PostgreSQL's `ROLLBACK`. The attempt is never run again (no retry of the store's sees through this error), and the
+ * request is settled at once. Never leaves the store.
  */
 class CommitAnswerLost extends Error {
 	constructor(cause: unknown) {
@@ -2264,8 +2271,9 @@ class LeaseReplyBound {
 }
 
 /**
- * A journal write's `admit()` (CHAIN9 section 7) answered false at the `COMMIT` hand-off: the attempt rolled back
- * before its `COMMIT` was handed over (`not sent`). The storage that gave `admit` turns it into its pinned refusal.
+ * A journal write's `admit()`, its check that every pin token the request froze is still its slot's, answered false
+ * at the `COMMIT` hand-off: the attempt rolled back before its `COMMIT` was handed over (`not sent`). The storage
+ * that gave `admit` turns it into its pinned refusal.
  */
 export class JournalAdmissionRefused extends Error {
 	constructor() {
@@ -2275,9 +2283,9 @@ export class JournalAdmissionRefused extends Error {
 }
 
 /**
- * A receipt's row or a store fault met by a receipt read (CHAIN9 sections 3 and 4): a MySQL `INSERT IGNORE` that
- * inserted nothing whose read then found no row, or a replayed delete whose count or digest does not match its frozen
- * set. Settles answer it as `unknown`.
+ * A receipt's row or a store fault met by a receipt read: a MySQL `INSERT IGNORE` that inserted nothing whose read
+ * then found no row, or a replayed delete whose count or digest does not match its frozen set. Settles answer it as
+ * `unknown`.
  */
 class ReceiptStoreFault extends Error {
 	constructor(detail: string) {
@@ -2311,8 +2319,8 @@ function storedReceipt(rows: readonly ReceiptRow[]): StoredReceipt | undefined {
 }
 
 /**
- * The result a receipt stores (CHAIN9 section 3): every key but a delete's `paths`, which the receipt records as
- * `count` and `paths_sha256` only, so its size is fixed.
+ * The result a receipt stores: every key but a delete's `paths`, which the receipt records as `count` and
+ * `paths_sha256` only, so its size is fixed.
  */
 function receiptText(result: RequestResult): string {
 	const { paths: _paths, ...stored } = result;
@@ -2320,10 +2328,10 @@ function receiptText(result: RequestResult): string {
 }
 
 /**
- * The hooks one journal write gives the transaction runner of each of its attempts (CHAIN9 sections 4, 4b and 7).
- * `handOver` runs in one synchronous step with the `COMMIT` call: it calls the request's `admit()` and throws
- * {@link JournalAdmissionRefused} when it answers false; else it marks the attempt handed over. `ended` tells each
- * attempt's end: `terminal` only for the commit proof, or a `ROLLBACK` answered after an error before the hand-off
+ * The hooks one journal write gives the transaction runner of each of its attempts. `handOver` runs in one synchronous
+ * step with the `COMMIT` call: it calls the request's `admit()` and throws {@link JournalAdmissionRefused} when it
+ * answers false; else it marks the attempt handed over. `ended` tells each attempt's end, which the deletion of its
+ * receipt waits for: `terminal` only for the commit proof, or a `ROLLBACK` answered after an error before the hand-off
  * (SQLite: the call returned).
  */
 interface AttemptHooks {
@@ -2333,9 +2341,10 @@ interface AttemptHooks {
 }
 
 /**
- * What the store keeps of one request it sent (CHAIN9 section 4b): attempts and settles still running, whether any
- * ended with no terminal answer, whether its owner released it, and whether it ended not sent (`unsent`: no attempt
- * handed its `COMMIT` over, so no receipt of it is stored, and none is deleted).
+ * What the store keeps of one request it sent, to know when its receipt may be deleted (once its owner released it
+ * and every attempt and settle of it got a terminal answer): attempts and settles still running, whether any ended
+ * with no terminal answer, whether its owner released it, and whether it ended not sent (`unsent`: no attempt handed
+ * its `COMMIT` over, so no receipt of it is stored, and none is deleted).
  */
 interface RequestTrack {
 	running: number;
@@ -2345,9 +2354,9 @@ interface RequestTrack {
 }
 
 /**
- * One journal write's receipt steps around each attempt's work (CHAIN9 section 4): `gate` first in the transaction
- * (before the fence), then the delete of `released` (section 4b: released receipts go inside the next journal write's
- * transaction), `finish` (the receipt's result) last, and the runner's {@link AttemptHooks}.
+ * One journal write's receipt steps around each attempt's work: `gate` first in the transaction (before the fence),
+ * then the delete of `released` (released receipts go inside the next journal write's own transaction), `finish`
+ * (the receipt's result) last, and the runner's {@link AttemptHooks}.
  */
 interface JournalSteps {
 	readonly id: string;
@@ -2359,16 +2368,16 @@ interface JournalSteps {
 }
 
 /**
- * An append's result (CHAIN9 section 3; r6 section 10, 14.2): the revision the row holds after it, read in its own
- * transaction (PostgreSQL's `xmin` from the append statement, else the row's `write_id`), where its first byte landed
- * (`at`) and its byte count. A PostgreSQL client that drops the tag gives none: the result then has no tag.
+ * An append's result: the revision the row holds after it, read in its own transaction (PostgreSQL's `xmin` from the
+ * append statement, else the row's `write_id`), where its first byte landed (`at`) and its byte count. A PostgreSQL
+ * client that drops the tag gives none: the result then has no tag.
  */
 function appendResult(path: string, left: JournalRevision | undefined, at: number, bytes: number): RequestResult {
 	if (left === "absent") throw new Error(`SqlSessionStorage: an append left no row of ${path}`);
 	return { size: left?.size ?? at + bytes, ...(left ? { tag: left.tag } : {}), at, bytes };
 }
 
-/** The most receipts one delete statement names (CHAIN9 section 4b). */
+/** The most released receipts one journal write deletes, in one statement; the rest wait for the next writes. */
 const RECEIPT_DELETE_BATCH = 256;
 
 /**
@@ -2501,7 +2510,7 @@ const LAPSE_POLL_MS = 50;
 /**
  * Largest part a full write stores, and an append on MySQL, MariaDB and
  * SQLite: a longer line spans several parts, each a statement of its own in
- * the append's one transaction (r6 section 13, 03:57Z), so
+ * the append's one transaction, with its one receipt, so
  * no statement carries more of it. A PostgreSQL append binds its line in one
  * statement, one part of the line's own length.
  */
@@ -2894,9 +2903,9 @@ function pgErrorCode(error: unknown): string | undefined {
 	return typeof code === "string" ? code : undefined;
 }
 /**
- * A write the server refuses as read-only, which a settle answers by reading the receipt alone (CHAIN9 section 4):
- * PostgreSQL 25006 (`read_only_sql_transaction`, a standby or a read-only default the store could not lift), the
- * store's own {@link READ_ONLY_REFUSAL}, and MySQL's and MariaDB's `ER_OPTION_PREVENTS_STATEMENT` (1290, `read_only`).
+ * A write the server refuses as read-only, which a settle answers by reading the receipt alone: PostgreSQL 25006
+ * (`read_only_sql_transaction`, a standby or a read-only default the store could not lift), the store's own
+ * {@link READ_ONLY_REFUSAL}, and MySQL's and MariaDB's `ER_OPTION_PREVENTS_STATEMENT` (1290, `read_only`).
  */
 function isReadOnlyRefusal(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
@@ -3579,16 +3588,16 @@ const BLOB_TABLE_NEEDS = {
  */
 const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
 /**
- * What the receipt gate, the settle and the deletion of released receipts need of the receipt table (CHAIN9 r6
- * section 4): the key the settle's `ON CONFLICT` names, and the privileges they use (the gate's and the settle's read
- * `SELECT`, the result and the settle `INSERT`, the deletion `DELETE`).
+ * What the receipt gate, the settle and the deletion of released receipts need of the receipt table: the key the
+ * settle's `ON CONFLICT` names, and the privileges they use (the gate's and the settle's read `SELECT`, the result and
+ * the settle `INSERT`, the deletion `DELETE`).
  */
 const RECEIPT_TABLE_NEEDS = { key: ["request_id"], privileges: ["SELECT", "INSERT", "DELETE"] } as const;
 /**
- * The receipt table's own check constraint as `pg_get_constraintdef` gives it, with the double quotes taken out
- * (r6 section 13, 00:42Z): `quote_all_identifiers` quotes every identifier of the definition, and taking
- * the quotes out leaves each name as it is, since a name from outside `pg_catalog` comes with its schema. The table
- * check accepts exactly one check constraint, matched by this definition and never by its name.
+ * The receipt table's own check constraint as `pg_get_constraintdef` gives it, with the double quotes taken out:
+ * `quote_all_identifiers` quotes every identifier of the definition, and taking the quotes out leaves each name as it
+ * is, since a name from outside `pg_catalog` comes with its schema. The table check accepts exactly one check
+ * constraint, matched by this definition and never by its name.
  */
 const PG_RECEIPT_STATE_CHECK = "CHECK ((state = ANY (ARRAY['done'::text, 'void'::text])))";
 /** The check constraints of a table, with their definitions as the server prints them. */
@@ -5749,12 +5758,12 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/** {@link SessionStorage.releaseHeldClaims}, set as {@link claimSession} is: within the release's bound. */
 	readonly releaseHeldClaims: SessionStorage["releaseHeldClaims"];
 
-	/** @internal For tests: how many requests the backend still keeps a record of (CHAIN9 section 4b). */
+	/** @internal For tests: how many requests the backend still keeps a record of, until released and finished. */
 	_trackedRequests(): number {
 		return this.#backend.trackedRequests();
 	}
 
-	/** @internal For tests: how many released receipt ids wait for the next journal write's delete (CHAIN9 section 4b). */
+	/** @internal For tests: how many released receipt ids wait for the next journal write's delete. */
 	_queuedReceiptDeletes(): number {
 		return this.#backend.queuedReceiptDeletes();
 	}
@@ -6161,7 +6170,7 @@ export class SqlBlobTier implements SessionBlobTier {
 		return repaired;
 	}
 
-	/** `at` is required here: the table inserts a reference only under the revision gate (CHAIN9 section 9a). */
+	/** `at` is required here: the table inserts a reference only while the session row still holds that revision. */
 	async reference(sessionPath: string, hashes: readonly string[], at: JournalRevision | undefined): Promise<boolean> {
 		if (at === undefined) {
 			throw new Error(
@@ -6421,9 +6430,9 @@ interface LeaseFence {
 class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Reads return a revision and writes compare a tag beside the size (`xmin`, or `write_id`). */
 	readonly comparesTags = true;
-	/** Every journal write commits one receipt of its request (CHAIN9). */
+	/** Every journal write commits one receipt of its request. */
 	readonly takesReceipts = true;
-	/** The requests this store sent attempts or settles of, by id, until released and finished (CHAIN9 section 4b). */
+	/** The requests this store sent attempts or settles of, by id, until released and finished. */
 	readonly #requestTracks = new Map<string, RequestTrack>();
 	/** Released ids whose every attempt and settle got a terminal answer: deleted inside the store's next journal write. */
 	#receiptsToDelete: string[] = [];
@@ -8735,8 +8744,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		journal?: JournalSteps,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		// A journal write's receipt gate runs first, before the fence, then the delete of released receipts (section
-		// 4b); its receipt last (CHAIN9 section 4).
+		// A journal write's receipt gate runs first, before the fence, then the delete of released receipts, inside
+		// this write's own transaction; its receipt last.
 		const steps = (inner: (transaction: SqlSessionStorageTransaction) => Promise<void>) =>
 			journal
 				? async (transaction: SqlSessionStorageTransaction) => {
@@ -8767,8 +8776,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Whether this attempt's fence answered and its write was sent: from then on its outcome is the write's,
 			// and only a read of the database can say whether it committed.
 			let sent = false;
-			// Whether this attempt handed a journal write's COMMIT over (CHAIN9 section 4): from then on only the
-			// request's settle decides its outcome, whatever the bound does.
+			// Whether this attempt handed a journal write's COMMIT over: from then on only the request's settle decides
+			// its outcome, whatever the bound does.
 			let handedOver = false;
 			const hooks: AttemptHooks | undefined = journal && {
 				...journal.hooks,
@@ -8802,7 +8811,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The receipt gate and the delete of released receipts run inside the bound, before the fence answers:
 				// a gate that stalls is bounded as the fence is. An attempt the bound gave up on never handed its
 				// COMMIT over, so its request is `not sent`, and the one resend below is a second attempt of the same
-				// request, whose gate runs first again (CHAIN9 section 4).
+				// request, whose gate runs first again.
 				await attempt.run(
 					this.#transaction(operation, bounded, lane, packet, hooks, reserved ? started : undefined),
 				);
@@ -8979,9 +8988,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return this.#fencedTransaction("append", fences, work, undefined, packet, journal);
 		}
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
-		// The receipt gate first in the first round trip (CHAIN9 section 4): the lock, then the read, the id written in
-		// (a REQUEST_ID_RE string, checked before any statement); then the delete of released receipts (section 4b),
-		// in the same simple query, so it costs no round trip.
+		// The receipt gate first in the first round trip: the lock, then the read, the id written in (a REQUEST_ID_RE
+		// string, checked before any statement); then the delete of released receipts, in the same simple query, so it
+		// runs inside this write's own transaction and costs no round trip.
 		const receipts = this.#q.receipts;
 		const gate =
 			journal && receipts.lockText && receipts.readText
@@ -9005,7 +9014,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			];
 		}
 		// The bound of the attempt that ran last, whether its fence answered and its write was sent, and whether it
-		// handed a journal write's COMMIT over (CHAIN9 section 4).
+		// handed a journal write's COMMIT over.
 		const last: { bound?: LeaseReplyBound; sent: boolean; handedOver: boolean } = { sent: false, handedOver: false };
 		const hooks: AttemptHooks | undefined = journal && {
 			...journal.hooks,
@@ -9664,8 +9673,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			}
 			if (handedOver && hooks) {
-				// The commit proof (CHAIN9 section 4): the COMMIT query resolves with no error and its answer is not
-				// PostgreSQL's ROLLBACK. Anything else is an attempt whose outcome its settle decides, never run again.
+				// The commit proof: the COMMIT query resolves with no error and its answer is not PostgreSQL's ROLLBACK.
+				// Anything else is an attempt whose outcome its settle decides, never run again.
 				let answer: SqlSessionStorageResult;
 				try {
 					answer = await handedOver;
@@ -9764,7 +9773,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * reserves connections, it has the transaction run on one reserved for it,
 	 * which it gets first (see {@link #mysqlTransaction}); SQLite reserves no
 	 * connection and does not run it. `hooks` make it a journal write's
-	 * attempt, whose `COMMIT` the store hands over itself (CHAIN9 section 4),
+	 * attempt, whose `COMMIT` the store hands over itself,
 	 * on MySQL on a connection reserved for it with `reservedCheck` as above.
 	 */
 	#transaction(
@@ -9782,7 +9791,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet, hooks, reservedCheck);
 		return this.#exclusive(async () => {
-			// SQLite runs in the store's process: every attempt ends with the call (CHAIN9 section 4b).
+			// SQLite runs in the store's process: every attempt has ended when the call returns, so each end is terminal.
 			hooks?.started();
 			try {
 				await this.#sqliteTransaction(work, hooks);
@@ -9824,8 +9833,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					);
 				}
 			}
-			// A COMMIT handed over with no answer is a request its settle decides (CHAIN9 section 4), also when the
-			// ROLLBACK after it failed: that failure proves nothing about the COMMIT (section 8).
+			// A COMMIT handed over with no answer is a request its settle decides, also when the ROLLBACK after it
+			// failed: that failure proves nothing about the COMMIT.
 			if (handedOver) throw new CommitAnswerLost(failure);
 			throw failure;
 		}
@@ -9867,7 +9876,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#retryConflicts(() => {
 				const fits = this.#packetBeforeRaise;
 				const fitting = packet !== undefined && fits !== undefined && packet > fits ? packet : undefined;
-				// A journal write runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 section 4).
+				// A journal write runs on a reserved connection, its COMMIT handed over by the store.
 				if (hooks) return this.#mysqlJournalAttempt(fitting, work, hooks, reservedCheck);
 				if (reservedCheck) return this.#mysqlReservedTransaction(work, reservedCheck, fitting);
 				return fitting === undefined ? this.#client.transaction(work) : this.#onFittingConnection(fitting, work);
@@ -9917,12 +9926,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * One attempt of a MySQL or MariaDB journal write (CHAIN9 section 4): on a reserved connection (one whose own
-	 * `max_allowed_packet` holds `packet`, when given), `START TRANSACTION`, `work` (the receipt gate first), then
-	 * `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error before the hand-off rolls back
-	 * (`not sent`); a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}. `reservedCheck` (a
-	 * fence's bound, see {@link #mysqlReservedTransaction}) gets the connection before anything is sent on it, and
-	 * what it returned runs before the connection goes back to the pool or is closed.
+	 * One attempt of a MySQL or MariaDB journal write: on a reserved connection (one whose own `max_allowed_packet`
+	 * holds `packet`, when given), `START TRANSACTION`, `work` (the receipt gate first), then `hooks.handOver()` and the
+	 * `COMMIT` hand-off in one synchronous step. An error before the hand-off rolls back (`not sent`); a `COMMIT` with
+	 * no answer, or an error answer, is {@link CommitAnswerLost}. `reservedCheck` (a fence's bound, see
+	 * {@link #mysqlReservedTransaction}) gets the connection before anything is sent on it, and what it returned runs
+	 * before the connection goes back to the pool or is closed.
 	 */
 	async #mysqlJournalAttempt(
 		packet: number | undefined,
@@ -9950,7 +9959,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * A connection `reserve()` gives this MySQL or MariaDB store alone. `init()` refuses a client without `reserve()`
-	 * (every journal write runs on a reserved connection, CHAIN9 section 4), so a store past it always has one.
+	 * (every journal write runs on a reserved connection), so a store past it always has one.
 	 */
 	#reserveMysql(): Promise<SqlSessionStorageReservedConnection> {
 		const client = this.#client;
@@ -10076,7 +10085,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if ((await this.#columns(partsTable)).size === 0) missing.push(`table ${partsTable}`);
 		if ((await this.#columns(blobsTable)).size === 0) missing.push(`table ${blobsTable}`);
 		if ((await this.#columns(refsTable)).size === 0) missing.push(`table ${refsTable}`);
-		// CHAIN9: every journal write commits a receipt there (r6 section 10, 14.2/14.9); the DDL to run is named.
+		// The receipt table: every journal write commits a receipt there; the DDL to run is named.
 		const receipts = this.#q.receipts;
 		if ((await this.#columns(receipts.name)).size === 0)
 			missing.push(`table ${receipts.name} (run: ${receipts.create})`);
@@ -10226,7 +10235,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		];
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
-		// Every journal write and every settle writes the receipt table (CHAIN9 r6 section 4), so it gets every check.
+		// Every journal write and every settle writes the receipt table, so it gets every check.
 		tables.push([this.#q.receipts.name, PG_DECLARED_COLUMNS.receipts]);
 		const problems: string[] = [];
 		let pathIndexed = true;
@@ -10609,12 +10618,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Compare `path`'s row, locked, with the frozen expectation the write's request holds of it (CHAIN9 section 3): its
-	 * revision, or no row (`absent`); `any` compares nothing. A request with no expectation of it yet captures it
-	 * here, through `onBase`, the row this attempt locked (before its `COMMIT` hand-off). A mismatch refuses the write
-	 * (a known refusal, `not sent`). `createOnly`: the write inserts only a missing row, which itself refuses a row a
-	 * peer made, so an `absent` expectation needs no read. `known`: the row's revision as the caller's lock found it
-	 * (a MySQL row the lock did not take, absent), read no more.
+	 * Compare `path`'s row, locked, with the frozen expectation the write's request holds of it: its revision, or no
+	 * row (`absent`); `any` compares nothing. A request with no expectation of it yet captures it here, through
+	 * `onBase`, the row this attempt locked (before its `COMMIT` hand-off). A mismatch refuses the write (a known
+	 * refusal, `not sent`). `createOnly`: the write inserts only a missing row, which itself refuses a row a peer made,
+	 * so an `absent` expectation needs no read. `known`: the row's revision as the caller's lock found it (a MySQL row
+	 * the lock did not take, absent), read no more.
 	 */
 	async #expectRow(
 		transaction: SqlSessionStorageTransaction,
@@ -10643,9 +10652,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * The `{size, tag}` result of a write that leaves `path`'s row (CHAIN9 section 3), read with {@link #lockRevision}
-	 * in the write's own transaction, after its statements: the row it commits (its own `write_id`, or on PostgreSQL
-	 * its own transaction's `xmin`). A row it removed is `{size: -1}`.
+	 * The `{size, tag}` result of a write that leaves `path`'s row, read with {@link #lockRevision} in the write's own
+	 * transaction, after its statements: the row it commits (its own `write_id`, or on PostgreSQL its own transaction's
+	 * `xmin`). A row it removed is `{size: -1}`.
 	 */
 	async #leftResult(transaction: SqlSessionStorageTransaction, path: string): Promise<RequestRevision> {
 		const left = await this.#lockRevision(transaction, path);
@@ -11877,7 +11886,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// them whose write's repairs are spent ends that land's pass.
 			await this.blobs.land(named.hashes);
 			const sid = this.#ids ? storedSessionId(head) : undefined;
-			// The swap is the request's one transaction (CHAIN9 section 1): the staging before it carries no receipt.
+			// The swap is the request's one transaction, with its one receipt: the staging before it carries no receipt.
 			// `swapRan`: an attempt got past the receipt gate (which runs before this work) and ran the swap.
 			let swapRan = false;
 			const answer = await this.#journal(path, base, (journal, outcome) =>
@@ -11927,10 +11936,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}, journal),
 				),
 			);
-			// A swap the receipt gate answered ran no work: this attempt's staging set is no part of the row (CHAIN9
-			// section 1, `replayed` read by the gate). A `replayed` answer after the swap ran is the settle's, after a
-			// lost COMMIT answer: the only attempt of the request that can have committed is this one, so its staging
-			// parts are the row's, and nothing is left to remove.
+			// A swap the receipt gate answered ran no work: this attempt's staging set is no part of the row (the gate
+			// read `replayed` from an earlier attempt's commit). A `replayed` answer after the swap ran is the settle's,
+			// after a lost COMMIT answer: the only attempt of the request that can have committed is this one, so its
+			// staging parts are the row's, and nothing is left to remove.
 			if (answer?.outcome === "replayed" && !swapRan) {
 				await fenced(transaction => this.#deleteParts(transaction, staging)).catch(() => undefined);
 			}
@@ -12003,12 +12012,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Run one journal write of `path` (CHAIN9 sections 1 and 4). With `base.request`, every attempt runs the receipt
-	 * gate first, compares the request's frozen expectations (the kind's work), writes the result `work` sets last,
-	 * then `admit()` and the `COMMIT` hand-off in one synchronous step: the commit proof answers `written`; a receipt
-	 * the gate found answers it (`done`: `replayed`; `void`: {@link SessionWriteVoidError}); a `COMMIT` with no proof
-	 * is settled at once. Any other error is an attempt that never handed its `COMMIT` over (`not sent`), thrown as
-	 * it is. Without a request the write runs as before, with no receipt, and resolves nothing.
+	 * Run one journal write of `path`. With `base.request`, every attempt runs the receipt gate first, compares the
+	 * request's frozen expectations (the kind's work), writes the result `work` sets last, then `admit()` and the
+	 * `COMMIT` hand-off in one synchronous step: the commit proof answers `written`; a receipt the gate found answers it
+	 * (`done`: `replayed`; `void`: {@link SessionWriteVoidError}); a `COMMIT` with no proof is settled at once. Any
+	 * other error is an attempt that never handed its `COMMIT` over (`not sent`), thrown as it is. Without a request
+	 * the write runs with no receipt and resolves nothing.
 	 */
 	async #journal(
 		path: string,
@@ -12028,8 +12037,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const id = request.id;
 		const hooks = this.#hooksOf(id, base?.admit);
-		// Released receipts go inside this write's transaction (section 4b); they leave the queue here, so a write
-		// running beside this one names others, and come back to it unless this write gets the commit proof.
+		// Released receipts go inside this write's own transaction; they leave the queue here, so a write running
+		// beside this one names others, and come back to it unless this write gets the commit proof.
 		const released = this.#receiptsToDelete.splice(0, RECEIPT_DELETE_BATCH);
 		const steps: JournalSteps = {
 			id,
@@ -12104,8 +12113,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Once `id` is released and nothing of it runs: its receipt goes inside the next journal write when every attempt
-	 * and settle got a terminal answer; else it stays for the life of the table (CHAIN9 section 4b), and the store
-	 * forgets it. A request that ended not sent ({@link #forgetUnsent}) has no receipt to delete.
+	 * and settle got a terminal answer; else it stays for the life of the table, so a late attempt still finds it and
+	 * writes nothing, and the store forgets it. A request that ended not sent ({@link #forgetUnsent}) has no receipt
+	 * to delete.
 	 */
 	#releaseIfFinished(id: string, track: RequestTrack): void {
 		if (!track.released || track.running > 0) return;
@@ -12114,8 +12124,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Forget request `id`, which ended not sent (CHAIN9 sections 4b and 8): no receipt of it is stored, so its owner
-	 * has nothing to release and the next journal write nothing to delete. A retry under the same id is tracked anew.
+	 * Forget request `id`, which ended not sent: no receipt of it is stored, so its owner has nothing to release and
+	 * the next journal write nothing to delete. A retry under the same id is tracked anew.
 	 */
 	#forgetUnsent(id: string): void {
 		const track = this.#requestTracks.get(id);
@@ -12126,9 +12136,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * The receipt gate (CHAIN9 section 4, step 1), the transaction's first statements: PostgreSQL's receipt lock, then
-	 * the read; MySQL's and MariaDB's `INSERT IGNORE ... 'done'` (0 rows: the read); SQLite's read under `BEGIN
-	 * IMMEDIATE`. A receipt there throws {@link ReceiptFound}, and the attempt rolls back.
+	 * The receipt gate, the transaction's first statements: PostgreSQL's receipt lock, then the read; MySQL's and
+	 * MariaDB's `INSERT IGNORE ... 'done'` (0 rows: the read); SQLite's read under `BEGIN IMMEDIATE`. A receipt there
+	 * throws {@link ReceiptFound}, and the attempt rolls back.
 	 */
 	async #receiptGate(transaction: SqlSessionStorageTransaction, id: string): Promise<void> {
 		const receipts = this.#q.receipts;
@@ -12145,9 +12155,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * A receipt's answer to a request (CHAIN9 sections 1 and 3): `void` throws {@link SessionWriteVoidError}; `done`
-	 * is `replayed` with its result. A delete's result gives `paths` from the request's frozen set only when its count
-	 * and digest match the receipt; a mismatch is a store fault, answered unknown, with no paths.
+	 * A receipt's answer to a request: `void` throws {@link SessionWriteVoidError}; `done` is `replayed` with its
+	 * result. A delete's result gives `paths` from the request's frozen set only when its count and digest match the
+	 * receipt; a mismatch is a store fault, answered unknown, with no paths.
 	 */
 	#answerReceipt(path: string, request: SessionWriteRequest, receipt: StoredReceipt, cause: unknown): JournalOutcome {
 		if (receipt.state === "void" || !receipt.result) throw new SessionWriteVoidError(path, undefined, cause);
@@ -12168,11 +12178,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Settle `request` by its id (CHAIN9 section 4): one transaction on a fresh connection inserts `void` unless a
-	 * receipt is there, then reads it, within {@link LEASE_CLAIM_LOCK_BOUND_MS} of its start. It waits for an attempt
-	 * that holds the id's lock or key, so it never voids an attempt still running. `unknown` when it could not run in
-	 * time, lost its own reply (no commit proof of its own `COMMIT`), or met a store fault (an insert that inserted
-	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone.
+	 * Settle `request` by its id: one transaction on a fresh connection inserts `void` unless a receipt is there, then
+	 * reads it, within {@link LEASE_CLAIM_LOCK_BOUND_MS} of its start. It waits for an attempt that holds the id's lock
+	 * or key, so it never voids an attempt still running. `unknown` when it could not run in time, lost its own reply
+	 * (no commit proof of its own `COMMIT`), or met a store fault (an insert that inserted nothing and a read that found
+	 * nothing). A write the server refuses as read-only reads the receipt alone.
 	 */
 	async settleRequest(request: SessionWriteRequest): Promise<RequestSettle> {
 		const id = request.id;
@@ -12282,8 +12292,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Ids whose terminal result the owner consumed (CHAIN9 section 4b). A receipt is deleted inside the store's next
-	 * journal write's transaction, only once every attempt and settle this store sent for its id got a terminal answer on its own
+	 * Ids whose terminal result the owner consumed. A receipt is deleted inside the store's next journal write's
+	 * transaction, only once every attempt and settle this store sent for its id got a terminal answer on its own
 	 * connection; else it stays for the life of the table. An id this store never sent is not its own: nothing.
 	 */
 	releaseRequests(ids: readonly string[]): void {
@@ -12297,8 +12307,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Delete the released receipts `ids` ({@link releaseRequests}) inside a journal write's transaction, after its
-	 * receipt gate (CHAIN9 section 4b): PostgreSQL with the ids written in ({@link pgReceiptDeleteText}), the other
-	 * engines bound.
+	 * receipt gate: PostgreSQL with the ids written in ({@link pgReceiptDeleteText}), the other engines bound.
 	 */
 	async #deleteReleased(transaction: SqlSessionStorageTransaction, ids: readonly string[]): Promise<void> {
 		if (ids.length === 0) return;
@@ -12471,8 +12480,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 					const result = await run(transaction, this.#q.updateTitle, values);
 					// An update that matched no row is the request's own answer: the row is gone, and the attempt rolls
-					// back as a known refusal (CHAIN9 section 4, decision 7). Every update sets a new `write_id`, so on
-					// MySQL and MariaDB a row it matched always counts as changed.
+					// back as a known refusal, never a success read from the row's title fields. Every update sets a new
+					// `write_id`, so on MySQL and MariaDB a row it matched always counts as changed.
 					if (!(this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1)) throw enoent(path);
 					if (journal) outcome.result = await this.#leftResult(transaction, path);
 				},
@@ -12487,11 +12496,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link SessionStorageBackend.append}: one request, in one transaction behind the write fence of `path`, with its
 	 * one receipt. The blobs the line names land first. On PostgreSQL one statement carries the whole line
 	 * ({@link #pgAppendRows}). On MySQL, MariaDB and SQLite the line goes in parts of at most {@link PART_BYTES}, each
-	 * a statement of its own, all in that transaction (r6 section 13, 03:57Z): a part that fails rolls
-	 * the whole request back, its receipt with it, and the byte bound of MySQL and MariaDB
-	 * ({@link #refuseOversizedStatement}) applies per part. A part cannot exceed {@link PART_BYTES}, so that refusal
-	 * is reachable only on a server whose `max_allowed_packet` is under {@link PART_BYTES} and
-	 * {@link MYSQL_STATEMENT_HEADROOM} together.
+	 * a statement of its own, all in that transaction: a part that fails rolls the whole request back, its receipt with
+	 * it, and the byte bound of MySQL and MariaDB ({@link #refuseOversizedStatement}) applies per part. A part cannot
+	 * exceed {@link PART_BYTES}, so that refusal is reachable only on a server whose `max_allowed_packet` is under
+	 * {@link PART_BYTES} and {@link MYSQL_STATEMENT_HEADROOM} together.
 	 */
 	async append(
 		path: string,
@@ -12561,7 +12569,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						await this.#addRefs(transaction, path, named, allowGone);
 						// The revision the append leaves, with no statement more: the row's growth set its `write_id` to this
 						// append's, its lock holds the row until the COMMIT, and the row ends where the line landed plus the
-						// line (r6 section 3).
+						// line.
 						if (journal) {
 							outcome.result = appendResult(path, { size: landed + len, tag: writeIdTag(writeId) }, landed, len);
 						}
@@ -12582,8 +12590,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * their header names is read here only where the caller expected them
 	 * there: `expectedSize` 0) or of bytes that complete the header line, and
 	 * the references of every hash of `named`. The statement carries the
-	 * whole line (r6 section 13, 03:57Z: PostgreSQL keeps one
-	 * statement). Where the statement's snapshot did not hold the session row
+	 * whole line (PostgreSQL appends in one statement, never in parts).
+	 * Where the statement's snapshot did not hold the session row
 	 * it locked (`stale`), or it could not read the header as the rule does,
 	 * or the bytes landed at offset 0 unexpected (`undecided`), the id row rule
 	 * runs after it, in statements of its own ({@link #idRowOfAppend}).
@@ -12647,9 +12655,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
 		// The row the statement grew, as it returned it: its new size and its `xmin`, this transaction's. A client that
 		// drops the tag gives no revision: the request's result then has no tag ({@link appendResult}), and the owner's
-		// slot takes a pin no row matches (CHAIN9 r6 section 7 as amended, Main 02:42Z and 03:01Z), so the owner's next
-		// write is a pinned refusal; its conflict recovery reads the row back, and stays only on a byte match with the
-		// bytes that pin kept.
+		// slot takes a pin no row matches, so the owner's next write is a pinned refusal; its conflict recovery reads
+		// the row back, and stays only on a byte match with the bytes that pin kept.
 		const left =
 			reports && typeof row.left_tag === "string"
 				? { size: rowCount(row.byte_len, "pgAppend.byte_len"), tag: this.#tagOf(row.left_tag) }
@@ -12836,9 +12843,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session written before the reference table, whose blobs the open wrote
 	 * back, so a delete of another session keeps them. `at` is the revision of
 	 * the transcript the hashes were read from: a row that is gone or at
-	 * another revision inserts nothing and answers false (`stale`, CHAIN9
-	 * section 9a), so a retry of a reply-lost insert never puts back a
-	 * reference a later rewrite removed.
+	 * another revision inserts nothing and answers false (`stale`), so a
+	 * retry of a reply-lost insert never puts back a reference a later
+	 * rewrite removed.
 	 */
 	async addReferences(path: string, hashes: readonly string[], at: JournalRevision): Promise<boolean> {
 		const opening = this.#pendingOpen();
@@ -13491,10 +13498,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const lockedUnder = under
 						? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
 						: [];
-					// The delete's target set (CHAIN9 section 3): every path it removes, each with its revision under the lock,
-					// and every named path it finds no row of, as absent. The first attempt freezes it into the request; every
-					// later one compares it and is refused, removing nothing, when a member changed or went, or another path
-					// now matches the prefix.
+					// The delete's target set: every path it removes, each with its revision under the lock, and every
+					// named path it finds no row of, as absent. The first attempt freezes it into the request; every later
+					// one compares it and is refused, removing nothing, when a member changed or went, or another path now
+					// matches the prefix.
 					const removed = journal
 						? await this.#targetSet(transaction, base, ordered, owned, lockedUnder, mine)
 						: [];
@@ -13551,12 +13558,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * A delete's target set in its transaction (CHAIN9 section 3), after its locks: the revision of every candidate
-	 * row (each named path, and each row under the directory), read under those locks (`mine`, where the lock
-	 * answered which rows it took; else every candidate is read). The request's first attempt freezes it
-	 * (`onBase` for each candidate, `absent` for a named path with no row, then `onTargets`); with
-	 * `frozenTargets` every candidate and every frozen path must hold its frozen revision. Returns the paths the
-	 * delete removes.
+	 * A delete's target set in its transaction, after its locks: the revision of every candidate row (each named
+	 * path, and each row under the directory), read under those locks (`mine`, where the lock answered which rows it
+	 * took; else every candidate is read). The request's first attempt freezes it (`onBase` for each candidate,
+	 * `absent` for a named path with no row, then `onTargets`); with `frozenTargets` every candidate and every frozen
+	 * path must hold its frozen revision. Returns the paths the delete removes.
 	 */
 	async #targetSet(
 		transaction: SqlSessionStorageTransaction,
@@ -13797,9 +13803,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
 					// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
 					const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
-					// The request's frozen expectations of both rows, under those locks (CHAIN9 section 3): the source's
-					// revision and the destination's revision or absence. On MySQL and MariaDB a `dst` the lock did not take
-					// is absent, read with no gap lock.
+					// The request's frozen expectations of both rows, under those locks: the source's revision and the
+					// destination's revision or absence. On MySQL and MariaDB a `dst` the lock did not take is absent,
+					// read with no gap lock.
 					await this.#expectRow(transaction, src, base);
 					try {
 						await this.#expectRow(
@@ -13811,8 +13817,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						);
 					} catch (err) {
 						// A no-replace move that finds a row where its destination's frozen expectation says `absent`
-						// rejects with EEXIST naming it, as the primary key's refusal does: a known refusal, nothing sent
-						// (r6 section 13, 01:10Z). Every other mismatch stays a conflict.
+						// rejects with EEXIST naming it, as the primary key's refusal does: a known refusal, nothing sent.
+						// Every other mismatch stays a conflict.
 						const takenDst =
 							noReplace &&
 							err instanceof SessionWriteConflictError &&

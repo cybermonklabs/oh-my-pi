@@ -316,9 +316,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const replacement = transcript("01a1f100-0000-7000-8000-0000000000d6", "another session");
 			const older = await db.open({ claims: false });
 			// A transcript longer than the changed file, sealed. The store takes receipts, so the close reads no bytes
-			// back (r6 sections 6 and 11: the byte read-backs on receipt stores are removed), and the other session
-			// replaces the file before the close's write: its request carries the revision this manager read, which
-			// the replacement changed.
+			// back (a write's outcome there is settled by its request id, never by reading bytes back), and the other
+			// session replaces the file before the close's write: its request carries the revision this manager read,
+			// which the replacement changed.
 			const mine = manager.appendMessage(userTurn("mine ".repeat(changed.length)));
 			manager.seal({ keepEntries: true });
 			await older.writeText(file, replacement);

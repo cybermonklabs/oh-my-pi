@@ -273,8 +273,8 @@ export interface SessionStorageStat {
 }
 
 /**
- * `storage.statSync(path)` for a caller that needs a size it can act on: the loader's stat step (CHAIN9 section 5; the
- * one place a load settles, r6 section 13, 22:44Z). A key the index holds as unconfirmed
+ * `storage.statSync(path)` for a caller that needs a size it can act on: the loader's stat step, the one place a
+ * session load settles its path's ambiguous requests. A key the index holds as unconfirmed
  * ({@link SessionIndexUnconfirmedError}) first has the ambiguous requests of `path`, and of no other path, settled by
  * id, each through its own handle ({@link SessionStorage.settleRequests}); one that stays undecided rejects with its
  * {@link SessionWriteOutcomeUnknownError}. Then one current read reconciles the key, and it is stated again.
@@ -291,10 +291,10 @@ export async function statReconciled(storage: SessionStorage, path: string): Pro
 }
 
 /**
- * `storage.exists(path)` for a caller that acts on the answer (CHAIN9 section 5; U1 Q1, r6 section 13, 22:27Z): a key the index holds
- * as unconfirmed ({@link SessionIndexUnconfirmedError}) is reconciled first, by one current read, and asked again. A
- * key whose request is still ambiguous stays unconfirmed through the reconcile, and the second ask throws the same
- * error.
+ * `storage.exists(path)` for a caller that acts on the answer (every async existence check that would otherwise pass
+ * the typed error up): a key the index holds as unconfirmed ({@link SessionIndexUnconfirmedError}) is reconciled first,
+ * by one current read, and asked again. A key whose request is still ambiguous stays unconfirmed through the reconcile,
+ * and the second ask throws the same error.
  */
 export async function existsReconciled(storage: SessionStorage, path: string): Promise<boolean> {
 	try {
@@ -350,8 +350,8 @@ export interface SessionStorageWriter {
 	 * first write failure before the appending call returns (surfaced by a later
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
-	 * On a storage that takes receipts it returns the request's retry handle
-	 * (CHAIN9 section 2), whose `outcome` is the request's terminal promise.
+	 * On a storage that takes receipts it returns the request's retry handle,
+	 * whose `outcome` is the request's terminal promise.
 	 */
 	appendSync?(line: string, options?: SessionAppendOptions): SessionWriteHandle | void;
 	/** Resolve once all queued appends complete. No fsync. */
@@ -397,9 +397,9 @@ export interface SessionWriteOwner {
 	/** The caller that set the pin (the manager that adopted the read). */
 	pinOwner?: object;
 	/**
-	 * On a storage that takes receipts: the retry handle of an earlier call of the same logical write (CHAIN9 section
-	 * 2). A conclusive request answers its cached outcome with no SQL; an ambiguous or unknown one is settled by its
-	 * id, never sent again. A call without it is a new logical write.
+	 * On a storage that takes receipts: the retry handle of an earlier call of the same logical write. A conclusive
+	 * request answers its cached outcome with no SQL; an ambiguous or unknown one is settled by its id, never sent
+	 * again. A call without it is a new logical write.
 	 */
 	retry?: SessionWriteHandle;
 }
@@ -411,8 +411,8 @@ export interface SessionAppendOptions {
 }
 
 /**
- * One call's answer on a storage that takes receipts (CHAIN9 section 2): its request's outcome, `written` or
- * `replayed`, with the request's retry handle.
+ * One call's answer on a storage that takes receipts: its request's outcome, `written` or `replayed`, with the
+ * request's retry handle.
  */
 export interface SessionWriteAnswer extends JournalOutcome {
 	readonly handle: SessionWriteHandle;
@@ -427,9 +427,9 @@ export interface SessionDeleteBase extends SessionWriteOwner {
 }
 
 /**
- * A delete's answer on a storage that takes receipts (CHAIN9 section 6): `journal`, the request's conclusive outcome
- * (its result names every removed path); `cleanup`, the local cleanup's error after a committed delete, logged and
- * never reported as a failure of the delete.
+ * A delete's answer on a storage that takes receipts: `journal`, the request's conclusive outcome (its result names
+ * every removed path); `cleanup`, the local cleanup's error after a committed delete, logged and never reported as a
+ * failure of the delete.
  */
 export interface SessionDeleteOutcome {
 	readonly journal: JournalOutcome;
@@ -621,8 +621,8 @@ export class SessionLeaseFenceTimeoutError extends Error {
 /**
  * A write to `path` that may have committed, and whose outcome nothing settled in time: the store lost the write's
  * connection after its transaction began (its `COMMIT` may have been sent). On a storage that takes receipts, the
- * settle of its request by its id (CHAIN9 section 4) did not decide it: the settle's own reply was lost, or it could
- * not run. On any other storage, either its bounded wait for the database to end that transaction did not see it end
+ * settle of its request by its id did not decide it: the settle's own reply was lost, or it could not run. On any other
+ * storage, either its bounded wait for the database to end that transaction did not see it end
  * (the transaction still held its lock at the bound, or the wait itself failed), or the read-back after that wait did
  * not answer by the same deadline (see {@link withinReadBackDeadline}). While that transaction is open, a read of
  * `path` sees the state from before it, and the write can still commit after that read. So nothing reads `path` back
@@ -634,8 +634,8 @@ export class SessionLeaseFenceTimeoutError extends Error {
 export class SessionWriteOutcomeUnknownError extends Error {
 	readonly path: string;
 	/**
-	 * On a storage that takes receipts, the retry handle of the request whose outcome is unknown (CHAIN9 section 2):
-	 * a retry with it (`options.retry`) settles that request by its id, and never sends it again.
+	 * On a storage that takes receipts, the retry handle of the request whose outcome is unknown: a retry with it
+	 * (`options.retry`) settles that request by its id, and never sends it again.
 	 */
 	handle: SessionWriteHandle | undefined;
 
@@ -651,12 +651,11 @@ export class SessionWriteOutcomeUnknownError extends Error {
 }
 
 /**
- * The opaque retry handle of one request (CHAIN9 section 2), which the storage that minted it gives on every call
- * that can end unknown. It binds that storage, the request's kind, paths and payload, and the request's state and
- * outcome; no caller can build one that the storage accepts, or read its id. `outcome` is the request's terminal
- * promise: it settles once, only on a conclusive outcome (`written` or `replayed` with the result; or the
- * {@link SessionWriteVoidError}, or the known refusal that ended a fresh request), and stays pending while the
- * request is ambiguous or unknown.
+ * The opaque retry handle of one request, which the storage that minted it gives on every call that can end unknown. It
+ * binds that storage, the request's kind, paths and payload, and the request's state and outcome; no caller can build
+ * one that the storage accepts, or read its id. `outcome` is the request's terminal promise: it settles once, only on a
+ * conclusive outcome (`written` or `replayed` with the result; or the {@link SessionWriteVoidError}, or the known
+ * refusal that ended a fresh request), and stays pending while the request is ambiguous or unknown.
  */
 export class SessionWriteHandle {
 	readonly outcome: Promise<JournalOutcome>;
@@ -668,7 +667,7 @@ export class SessionWriteHandle {
 	}
 }
 
-/** A request settled `void` (CHAIN9 section 1): it never committed and never will. Conclusive. */
+/** A request settled `void`: it never committed and never will. Conclusive. */
 export class SessionWriteVoidError extends Error {
 	readonly path: string;
 	readonly handle: SessionWriteHandle | undefined;
@@ -682,8 +681,8 @@ export class SessionWriteVoidError extends Error {
 }
 
 /**
- * A fresh request's attempt rolled back before its `COMMIT` was handed over (CHAIN9 section 1, `not sent`): a known
- * refusal that ends the request. `cause` is what refused it.
+ * A fresh request's attempt rolled back before its `COMMIT` was handed over (`not sent`): a known refusal that ends the
+ * request. `cause` is what refused it.
  */
 export class SessionWriteNotSentError extends Error {
 	readonly path: string;
@@ -699,7 +698,7 @@ export class SessionWriteNotSentError extends Error {
 	}
 }
 
-/** A retry with a handle another storage minted, or one a closed storage minted (CHAIN9 section 2). No SQL ran. */
+/** A retry with a handle another storage minted, or one a closed storage minted. No SQL ran. */
 export class SessionWriteHandleForeignError extends Error {
 	constructor() {
 		super("The retry handle was minted by another session storage, or by one that is closed; nothing was sent.");
@@ -707,7 +706,7 @@ export class SessionWriteHandleForeignError extends Error {
 	}
 }
 
-/** A retry whose kind, paths or payload differ from its handle's request (CHAIN9 section 2). No SQL ran. */
+/** A retry whose kind, paths or payload differ from its handle's request. No SQL ran. */
 export class SessionWriteHandleMismatchError extends Error {
 	constructor(detail: string) {
 		super(`The retry does not match its handle's request (${detail}); nothing was sent.`);
@@ -1529,9 +1528,9 @@ export interface SessionStorage {
 	 * `recapJournalPath` when the session journals its recaps there. With
 	 * `expectedSize` or `expectedTag` (SQL storage), the delete is refused,
 	 * deleting nothing, unless the session row is that base. A storage that takes
-	 * receipts answers the journal outcome apart from its local cleanup (CHAIN9
-	 * section 6): a cleanup error is logged and reported in `cleanup`, never as a
-	 * failure of a committed delete.
+	 * receipts answers the journal outcome apart from its local cleanup: a cleanup
+	 * error is logged and reported in `cleanup`, never as a failure of a committed
+	 * delete.
 	 */
 	deleteSessionWithArtifacts(
 		sessionPath: string,
@@ -1574,24 +1573,23 @@ export interface SessionStorage {
 	 */
 	pinMatches?(path: string, owner: object, revision: JournalRevision): boolean | undefined;
 	/**
-	 * Set when the store takes receipts (CHAIN9): each write is a request with an id, settled by that id after an
-	 * unknown outcome, and a write's failure is never read back by bytes. Only with {@link comparesTags}.
+	 * Set when the store takes receipts: each write is a request with an id, settled by that id after an unknown
+	 * outcome, and a write's failure is never read back by bytes. Only with {@link comparesTags}.
 	 */
 	readonly takesReceipts?: boolean;
 	/**
-	 * The token of `owner`'s slot of `path` (CHAIN9 section 7), present or not: a caller reads it BEFORE the read whose
-	 * revision it later gives {@link pinSameBytes}. Only with {@link comparesTags}.
+	 * The token of `owner`'s slot of `path`, present or not: a caller reads it BEFORE the read whose revision it later
+	 * gives {@link pinSameBytes}. Only with {@link comparesTags}.
 	 */
 	pinToken?(path: string, owner: object): PinToken;
 	/**
-	 * Whether the row of `path` at `revision`, one a read returned with `storedSha256`, the SHA-256 (hex) of the
-	 * stored bytes it read, holds exactly the bytes `owner`'s pin of `path` names: those the owner's own writes (or the
-	 * read it adopted) left at the pin's revision, or, after a write of `owner` whose outcome is unknown, at the pin's
-	 * revision before it. `token` is the slot's token the caller read before that read ({@link pinToken}): a slot
-	 * whose token changed since answers false and stays as it is (CHAIN9 section 7). `true` moves the pin to
-	 * `revision`, with those bytes: another writer stored the same bytes again, which changed nothing of the owner's.
-	 * Undefined, and the pin stays, when `owner` holds no pin of `path` or knows none of its bytes. Only with
-	 * {@link comparesTags}.
+	 * Whether the row of `path` at `revision`, one a read returned with `storedSha256`, the SHA-256 (hex) of the stored
+	 * bytes it read, holds exactly the bytes `owner`'s pin of `path` names: those the owner's own writes (or the read it
+	 * adopted) left at the pin's revision, or, after a write of `owner` whose outcome is unknown, at the pin's revision
+	 * before it. `token` is the slot's token the caller read before that read ({@link pinToken}): a slot whose token
+	 * changed since answers false and stays as it is. `true` moves the pin to `revision`, with those bytes: another
+	 * writer stored the same bytes again, which changed nothing of the owner's. Undefined, and the pin stays, when
+	 * `owner` holds no pin of `path` or knows none of its bytes. Only with {@link comparesTags}.
 	 */
 	pinSameBytes?(
 		path: string,
@@ -1601,22 +1599,23 @@ export interface SessionStorage {
 		token: PinToken,
 	): boolean | undefined;
 	/**
-	 * Settle every request of `paths` that is ambiguous or unknown (CHAIN9 section 8), in queue order: resolves once
-	 * each is conclusive, and rejects with {@link SessionWriteOutcomeUnknownError} (with its handle) when a settle
-	 * cannot decide. Only on a storage that takes receipts.
+	 * Settle every request of `paths` that is ambiguous or unknown, in queue order: resolves once each is conclusive,
+	 * and rejects with {@link SessionWriteOutcomeUnknownError} (with its handle) when a settle cannot decide. Only on a
+	 * storage that takes receipts.
 	 */
 	settleRequests?(paths: readonly string[]): Promise<void>;
 	/**
-	 * Read every one of `paths` from one current read, started after the outcome that ended each key's mark, and
-	 * install those observations as confirmed under the read fence (CHAIN9 section 5). A key with a request that is
-	 * still ambiguous or unknown keeps its mark. Only on a storage that takes receipts.
+	 * Read every one of `paths` from one current read, started after the outcome that ended each key's mark, and install
+	 * those observations as confirmed under the read fence: a key takes the read's observation only when the read
+	 * started after the key's last change and after the last read installed for it. A key with a request that is still
+	 * ambiguous or unknown keeps its mark. Only on a storage that takes receipts.
 	 */
 	reconcile?(paths: readonly string[]): Promise<void>;
 	/**
-	 * Whether `path`'s index entry, present or absent, is unconfirmed (CHAIN9 section 5): a write of it whose outcome
-	 * is not this storage's own observation (a replayed, void or unknown outcome) or a read the fence refused left it
-	 * so, and no accepted read cleared it since. Its {@link statSync} and {@link existsSync} answers are not
-	 * confirmed; a caller that needs one awaits {@link reconcile}.
+	 * Whether `path`'s index entry, present or absent, is unconfirmed: a write of it whose outcome is not this storage's
+	 * own observation (a replayed, void or unknown outcome) or a read the fence refused left it so, and no accepted read
+	 * cleared it since. Its {@link statSync} and {@link existsSync} answers are not confirmed; a caller that needs one
+	 * awaits {@link reconcile}.
 	 */
 	isUnconfirmed?(path: string): boolean;
 	/**

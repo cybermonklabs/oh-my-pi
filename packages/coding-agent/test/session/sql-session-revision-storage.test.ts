@@ -2,7 +2,7 @@
  * A SQL session store's revision tag beside the byte length: ST1 (every write moves the tag), ST2 (a second store's
  * change of equal length refuses each tagged write; its base-calls arm runs each write through the calls the base
  * store has), ST3 (PostgreSQL: a tagged append that waits for the row lock compares the row the lock finds), ST4
- * (PostgreSQL: a tagged append takes four round trips on CHAIN9, the receipt's `INSERT` the one more), ST6 (the
+ * (PostgreSQL: a tagged append takes four round trips, the receipt's `INSERT` the one more), ST6 (the
  * `write_id` column added to an older table) and the mixed-builds row (an older build's equal-length rewrite).
  *
  * Each case names its row, its arm, its engine and whether the stores claim sessions, and asserts the database state
@@ -732,7 +732,8 @@ for (const claims of CLAIMS)
 
 // ---------------------------------------------------------------------------------------------------------------
 // ST4: PostgreSQL, a tagged append takes four round trips, and an untagged 5-line batch is five requests of four
-// round trips each (CHAIN9 r6 sections 4 and 4b, U4).
+// round trips each (one request per `appendSync` call; the receipt's result is the one round trip receipts add, and
+// the delete of released receipts goes in the opening).
 // ---------------------------------------------------------------------------------------------------------------
 
 interface Measured {
@@ -797,7 +798,7 @@ async function openRig(url: string, claims: boolean) {
 
 /** A released receipt's delete, the ids written in (`pgReceiptDeleteText`). */
 const RELEASED_DELETE = /DELETE FROM \S+_reqs WHERE request_id IN \('[0-9a-f]{32}'/;
-/** The receipt's result, bound, the statement before `COMMIT` (CHAIN9 r6 section 4 step 4). */
+/** The receipt's result, bound, the statement before `COMMIT`. */
 const RECEIPT_INSERT = /^INSERT INTO \S+_reqs \(request_id, state, result\) VALUES \(\$1, 'done', \$2\)$/;
 
 /** What each statement of a measured append is: its opening (and whether that deletes released receipts), and so on. */
@@ -821,10 +822,10 @@ function roundTripShape(measured: Measured): unknown {
 	};
 }
 /**
- * One warm append on CHAIN9: four round trips. r6 section 4 step 4 (r6 section 10, the agreed 14.2) puts the
- * receipt's result, bound, as the last statement before `COMMIT`: the one more than the three before. The receipt
- * lock, its read and the delete of the receipt the last append released (section 4b; r6 section 13, 02:19Z: inside
- * the next journal write's transaction) go in the opening's one simple query, so they take no round trip.
+ * One warm append of a request: four round trips. The receipt's result, bound, is the last statement before
+ * `COMMIT`: the one more than the three an append without a receipt takes. The receipt lock, its read and the delete
+ * of the receipt the last append released (inside the next journal write's transaction) go in the opening's one
+ * simple query, so they take no round trip.
  */
 const ONE_REQUEST = ["opening, deleting released receipts", "append", "receipt", "COMMIT"];
 const FOUR_ROUND_TRIPS = { roundTrips: 4, parses: 0, newConnections: 0, statements: ONE_REQUEST };
@@ -880,8 +881,8 @@ for (const claims of CLAIMS) {
 			const lines = next();
 			const measured = await rig.measure(() => queueTogether(writer, lines));
 			await writer.close();
-			// U4 (r6:691): one request per `appendSync` call, so the five lines are five requests, each in its own
-			// transaction (r6 section 10, 14.2: no transaction joins several requests).
+			// One request per `appendSync` call, so the five lines are five requests, each in its own transaction (no
+			// transaction joins several requests).
 			expect({
 				shape: roundTripShape(measured),
 				tagged: measured.statements.some(({ sql }) => sql.startsWith("WITH size AS") && sql.includes("AS tag")),
@@ -985,8 +986,8 @@ for (const backend of LEASE_BACKENDS) {
 					}>;
 					const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
 					const secret = Bun.randomUUIDv7();
-					// Every table the store opens, the receipt table `<table>_reqs` included (r6 section 2; decision U5, r6
-					// section 13, 21:42Z): the one right this login lacks is ALTER.
+					// Every table the store opens, the receipt table `<table>_reqs` included: the one right this login
+					// lacks is ALTER.
 					const tables = ["", "_parts", "_blobs", "_refs", "_ids", "_reqs"].map(suffix => `${db.table}${suffix}`);
 					await db.sql(`CREATE USER ${account} IDENTIFIED BY '${secret}'`);
 					const url = new URL(db.dsn);

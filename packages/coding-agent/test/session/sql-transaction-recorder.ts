@@ -28,7 +28,7 @@ export interface TransactionRecord {
  * itself; on PostgreSQL it sends its opening (`BEGIN …`) and `COMMIT` on a
  * connection it reserves; on MySQL and MariaDB a journal write, and a fenced write on a client that reserves
  * connections, sends `START TRANSACTION` and `COMMIT` on a connection it reserves too, where a journal write's `COMMIT`
- * is handed over (r6 section 7), and `transaction()` sends them for other work.
+ * is handed over in the same synchronous step as its admission check, and `transaction()` sends them for other work.
  */
 export class TestClient {
 	readonly transactions: TransactionRecord[] = [];

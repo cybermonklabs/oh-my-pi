@@ -525,7 +525,7 @@ for (const store of STORES) {
 						atChild.resolve();
 						await release.promise;
 					}
-					// The options too: they carry the move's `pinOwner` (r6 section 13, 02:58Z).
+					// The options too: they carry the move's `pinOwner`, so the rename checks and updates that owner's pins.
 					return rename?.(from, to, options);
 				},
 			);

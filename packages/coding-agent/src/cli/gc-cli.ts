@@ -167,7 +167,7 @@ export interface BlobGcResult {
 	table?: SessionBlobSweep;
 	/**
 	 * The blob table's pass failed, so its counts are unknown: a pass whose reply was lost may have deleted rows. A
-	 * later gc run is a fresh pass and reports only its own counts (CHAIN9 section 9).
+	 * later gc run is a fresh pass and reports only its own counts.
 	 */
 	tableCountsUnknown?: true;
 	/** Stored-session roots came from complete references; no stored transcript was read. */
@@ -630,7 +630,7 @@ function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
 	collectBlobRefHashes(line, hashes);
 }
 
-/** How many times gc's backfill reads a session again after a `stale` reference answer (CHAIN9 section 9a). */
+/** How many times gc's backfill reads a session again after a `stale` reference answer (its row moved). */
 const BACKFILL_STALE_RETRIES = 3;
 
 /**
@@ -1137,9 +1137,9 @@ async function runBlobGc(
 				if (!(await read())) continue;
 				if (!writing?.backfillReferences || !backfill || named.size === 0) continue;
 				try {
-					// A `stale` answer (the session's row moved since the read: a rewrite, or a title-only update that
-					// wrote no reference) is never done: the session is read again and the references go in at its new
-					// revision, at most BACKFILL_STALE_RETRIES more times (CHAIN9 section 9a).
+					// A `stale` answer (the session's row moved since the read: a rewrite, or a title-only update that wrote
+					// no reference) is never done: the session is read again and the references go in at its new revision,
+					// at most BACKFILL_STALE_RETRIES more times.
 					let stale = 0;
 					for (;;) {
 						if (at === undefined) throw new Error("the read gave no revision to write the references at");
@@ -1314,7 +1314,8 @@ async function sessionFileMissing(sessionFile: string, storage: SessionStorage):
 	try {
 		if (!(storage instanceof FileSessionStorage) && (await storage.exists(sessionFile))) return false;
 	} catch (error) {
-		// A target the store holds as unconfirmed (CHAIN9 section 5) is not verifiably gone: it counts as present.
+		// A target the store holds as unconfirmed (a write of it has an outcome the index has not read back) is not
+		// verifiably gone: it counts as present.
 		if (error instanceof SessionIndexUnconfirmedError) return false;
 		throw error;
 	}

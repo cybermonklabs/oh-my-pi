@@ -530,8 +530,8 @@ function outcome(promise: Promise<unknown>): Promise<{ ok: true } | { error: unk
 
 describe("indexed session storage sends a path's queued appends one at a time", () => {
 	it("sends the lines queued behind an append in flight one append each, in order, and fails a failed line and the ones after it, the index ending after the last that landed", async () => {
-		// The backend's appendBatch is deleted (r6 section 13, 03:57Z): a line longer than one
-		// statement carries goes in parts inside its own append. If this regresses, a failed line leaves the index
+		// The backend has no batch append: each queued line is its own append, and a line longer than one statement
+		// carries goes in parts inside that append's one transaction. If this regresses, a failed line leaves the index
 		// describing lines the store never accepted, or a line after it is sent at a size the store does not hold.
 		const backend = new RecordingBackend();
 		const storage = new IndexedSessionStorage(backend);

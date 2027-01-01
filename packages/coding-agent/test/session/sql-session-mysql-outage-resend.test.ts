@@ -17,9 +17,11 @@
  * while the others take writes, is the same permission refusal: one rule for a read-only state a single connection
  * can keep, on both dialects.
  *
- * A commit whose answer is lost is settled by its request id at once (r6 section 4), and a second send with no handle
- * is a new write by contract: the rows of the content replay that did otherwise are gone (r6 section 11; section 13,
- * 08:48Z), and sql-chain9-receipts.test.ts and sql-chain9-manager.test.ts hold the rows that cover those losses.
+ * A commit whose answer is lost is settled by its request id at once: the store reads the request's receipt, or
+ * records the request as never committed when it finds none. A second send with no retry handle is a new write by
+ * contract. The rows of the content replay that did otherwise (a re-send that left out lines the file holds, the
+ * line-receipt budget, the byte read-back of where a line landed) are gone with that replay, and
+ * sql-chain9-receipts.test.ts and sql-chain9-manager.test.ts hold the rows that cover those losses.
  *
  * An append the server's `max_allowed_packet` cannot hold, which the server would answer by closing the connection,
  * is refused before it is sent, at any size (an append under 64 KiB against a `max_allowed_packet` of 32 KiB too),
@@ -68,8 +70,8 @@ const EARLIER = "refused: stored before the refusal";
 /** The text of the refused session's next append. */
 const LATER = "the refused session's next append";
 /** The session whose write's packet read stalls, and the session the next write goes to. */
-const STALLED_ID = "01a1f000-0000-7000-8000-000000000011";
-const NEXT_ID = "01a1f000-0000-7000-8000-000000000012";
+const STALLED_ID = "outage-stalled";
+const NEXT_ID = "outage-next";
 
 /** The codes of `error` and of every error it wraps, as the store's refusal check reads them. */
 function codesOf(error: unknown, depth = 0): string[] {
@@ -211,8 +213,9 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 			}
 		},
 		end: () => client.end?.() ?? Promise.resolve(),
-		// A MySQL journal write runs on a reserved connection, in `START TRANSACTION ... COMMIT` (r6 section 4): each
-		// such transaction is counted as a `transaction()` is, once, at its first statement that binds what it counts.
+		// A MySQL journal write runs on a reserved connection, in a `START TRANSACTION ... COMMIT` that the store sends
+		// itself, so that it knows whether its `COMMIT` was handed over: each such transaction is counted as a
+		// `transaction()` is, once, at its first statement that binds what it counts.
 		...reserveWrapped(client, connection => {
 			let open: Seen | undefined;
 			return {

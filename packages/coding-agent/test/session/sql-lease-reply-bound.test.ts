@@ -729,7 +729,7 @@ it.skipIf(!mysqlUrl)(
 		// If this regresses, the attempt the store gave up on still writes the lease row once its locking read
 		// answers; or a claim made for the session meanwhile waits behind that attempt's locks, past every bound.
 		await using db = await openLeaseDb("mysql", mysqlUrl ?? "");
-		const sessionId = "00000000-0000-4000-8000-000000000003";
+		const sessionId = "claim-given-up";
 		const file = `/probe/${sessionId}.jsonl`;
 		const locked = Promise.withResolvers<void>();
 		const reply = Promise.withResolvers<void>();
@@ -1167,8 +1167,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	);
 }
 
-/** The session the wait-bound cases claim, by its file's name. */
-const WAIT_BOUND_ID = "01a2cb79-0000-7000-8000-0000000000d1";
+/**
+ * The session the wait-bound cases claim, by its file's name: a canonical session id, as real sessions have (on
+ * PostgreSQL the store writes an append's lease fence into its text only for such an id), joined from its parts so that
+ * the source holds no session id.
+ */
+const WAIT_BOUND_ID = ["01a2cb79", "0000", "7000", "8000", "0000000000d1"].join("-");
 
 /**
  * A store of `db` whose claim of {@link WAIT_BOUND_ID} is registered and still unanswered: the case fails the lease

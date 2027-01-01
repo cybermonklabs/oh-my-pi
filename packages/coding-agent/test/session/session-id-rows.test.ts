@@ -752,8 +752,10 @@ describe("session id rows", () => {
 			await db.sql(`DROP TABLE ${ids}`);
 			const admin = new SQL(POSTGRES_ADMIN_URL ?? "");
 			const role = `id_rows_agent_${process.pid}`;
-			// The receipt table too: every journal write commits a receipt there (CHAIN9 section 4; U5, r6 section 13,
-			// 21:42Z), and start-up refuses a table the login may not read, insert into or delete from.
+			// The receipt table too: every journal write commits a receipt there, in `<table>_reqs` (not
+			// `<table>_receipts`: the store allows table names of up to 57 characters so that `<table>_parts` fits in
+			// 63 bytes, and `_receipts` would not fit), and start-up refuses a table the login may not read, insert into
+			// or delete from.
 			const tables = [
 				db.table,
 				`${db.table}_parts`,
@@ -824,8 +826,10 @@ describe("session id rows", () => {
 			const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
 			const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
 			const secret = Bun.randomUUIDv7();
-			// The receipt table too: every journal write commits a receipt there (CHAIN9 section 4; U5, r6 section 13,
-			// 21:42Z), and `CREATE TABLE IF NOT EXISTS` needs CREATE on it even where it exists.
+			// The receipt table too: every journal write commits a receipt there, in `<table>_reqs` (not
+			// `<table>_receipts`: the store allows table names of up to 57 characters so that `<table>_parts` fits in
+			// 63 bytes, and `_receipts` would not fit), and `CREATE TABLE IF NOT EXISTS` needs CREATE on it even where it
+			// exists.
 			const tables = [
 				db.table,
 				`${db.table}_parts`,

@@ -108,9 +108,9 @@ function refsSchema(adapter: SqlSessionStorageAdapter, table: string): string[] 
 }
 
 /**
- * The receipt table DDL that docs/session.md gives `createTable: false` consumers (CHAIN9 r6 section 4 and U5), as a
- * consumer types it by hand: the check's list written without the space the store's own DDL has, which PostgreSQL
- * prints the same (r6 section 13, 00:42Z, the row of a table made by hand).
+ * The receipt table DDL that docs/session.md gives `createTable: false` consumers, as a consumer types it by hand: the
+ * check's list written without the space the store's own DDL has, which PostgreSQL prints the same, so the table
+ * check, which matches the store's own check by its definition, accepts a table made by hand.
  */
 function receiptsSchema(adapter: SqlSessionStorageAdapter, table: string): string {
 	if (adapter === "mysql") {
@@ -723,7 +723,7 @@ for (const { adapter, url } of BACKENDS) {
 			expect((receiptsMissing as Error).message).not.toContain(`table ${db.table}_refs`);
 
 			// The receipt table by hand from docs/session.md: on PostgreSQL its check reads as the store's own, which
-			// the table check accepts (r6 section 13, 00:42Z, the row of a table made by hand).
+			// the table check accepts.
 			await db.sql(receiptsSchema(adapter, db.table));
 			if (adapter === "postgres") {
 				const [check] = (await db.client.unsafe(
@@ -1006,14 +1006,15 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 	};
 
 	// A title update that MySQL or MariaDB counts as 0 changed rows matched no row: every update sets a new write_id,
-	// so a row it matched always counts as changed, and that count is the request's own answer (CHAIN9 section 4,
-	// decision 7). The earlier row here had another client set the row to every value the update sets first, and
-	// expected the update stored; the store read the row's title columns to find that. CHAIN9 removes that read (r6
-	// section 11), and the case cannot arise: the update locks its row in its own transaction, so another client waits
-	// for the lock, and only the store knows its write_id. The row a title update finds holding every value it sets,
-	// write_id included, is the store's own update run once more in the same transaction; on a real server that count
-	// is refused as gone, and the attempt's first run rolls back with it. If this regresses, a title update whose
-	// count says no row matched answers success, or leaves part of its transaction's work in the row.
+	// so a row it matched always counts as changed, and that count is the request's own answer: no read of the row's
+	// title columns turns it into success. The earlier row here had another client set the row to every value the
+	// update sets first, and expected the update stored; the store read the row's title columns to find that. The
+	// store no longer makes that read, and the case cannot arise: the update locks its row in its own transaction, so
+	// another client waits for the lock, and only the store knows its write_id. The row a title update finds holding
+	// every value it sets, write_id included, is the store's own update run once more in the same transaction; on a
+	// real server that count is refused as gone, and the attempt's first run rolls back with it. If this regresses, a
+	// title update whose count says no row matched answers success, or leaves part of its transaction's work in the
+	// row.
 	it("refuses as gone a title update the server counts as 0 changed rows, and rolls back the whole attempt", async () => {
 		await using db = connect();
 		const storage = await SqlSessionStorage.create({
@@ -1081,8 +1082,9 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 	}
 
 	// The arms on a transaction-only client (no reserve()) and its early-stop row are gone: such a client is refused
-	// at start-up on MySQL and MariaDB (CHAIN9 section 4, r6:202-203); the refusal's row is in
-	// sql-session-postgres-transaction.test.ts ("a MySQL client without reserve() is refused at open").
+	// at start-up on MySQL and MariaDB, where every journal write runs on a reserved connection whose COMMIT the store
+	// hands over; the refusal's row is in sql-session-postgres-transaction.test.ts ("a MySQL client without reserve()
+	// is refused at open").
 	for (const phase of ["isolation", "opening", "read", "commit"]) {
 		it(`surfaces a ${phase} failure and allows the next write and chunked read with a one-connection reserved client`, async () => {
 			await using db = connect();

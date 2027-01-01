@@ -150,7 +150,7 @@ for (const [kind, url] of configs) {
 						atRename.resolve();
 						await release.promise;
 					}
-					// The options too: they carry the move's `pinOwner` (r6 section 13, 02:58Z).
+					// The options too: they carry the move's `pinOwner`, so the rename checks and updates that owner's pins.
 					return renameNoReplace(from, to, options);
 				},
 			);
@@ -194,8 +194,8 @@ for (const [kind, url] of configs) {
 			const renameNoReplace = storage.renameNoReplace.bind(storage);
 			const renameSpy = spyOn(storage, "renameNoReplace").mockImplementation(
 				async (from: string, to: string, options?: SessionWriteOwner) => {
-					// The options and the answer too: the options carry the move's `pinOwner` (r6 section 13,
-					// 2027-01-01 02:58Z).
+					// The options and the answer too: the options carry the move's `pinOwner`, so the rename checks and
+					// updates that owner's pins.
 					const answer = await renameNoReplace(from, to, options);
 					if (from === REL) {
 						landed.resolve();

@@ -406,11 +406,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 30_000);
 		}
 
-		// A write whose answer the store lost: the store settles its request by its id at once (r6 section 4). The fault
-		// takes the store away, so that settle cannot connect, and the flush rejects with the outcome unknown, with the
-		// request's handle (r6 section 8). The subagent's next write settles that id first, finds the lost write
-		// committed (done), and sends only its own line: the transcript stays in its file, each entry once, and no
-		// read-back runs. SQLite answers in this process and loses no answer.
+		// A write whose answer the store lost: the store settles its request by its id at once. The fault takes the
+		// store away, so that settle cannot connect, and the flush rejects with the outcome unknown, with the request's
+		// handle. The subagent's next write settles that id first, finds the lost write committed (done), and sends
+		// only its own line: the transcript stays in its file, each entry once, and no read-back runs. SQLite answers
+		// in this process and loses no answer.
 		if (adapter === "postgres")
 			it("keeps each entry of a subagent once under OMP_SESSION_EXCLUSIVE=1 when the store went away before it answered the subagent's own write that its pin guarded, in its own file", async () => {
 				const exits = exclusiveExits();

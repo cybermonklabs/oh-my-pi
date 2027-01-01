@@ -1030,10 +1030,10 @@ const SM5_BACK = "mine: sent once the store was back";
 // write lands in the journal, with no move. Arm ii: the same, but a second store changed the journal at the same length
 // meanwhile, so the next write is refused, and the session leaves for a sibling with its entries, the journal kept as
 // the second store left it. Arm iii: the write landed and its answer was lost, and the store could not settle it. Its
-// request stays ambiguous and the session latched while its outcome is unknown, so the flush while away is refused
-// (CHAIN9 r6 section 8). The next write settles it by its id first (`done`: it committed), and the latched session is
-// healed with a whole rewrite of its entries, so the journal holds each turn once with no move. The content replay
-// that sent the lost text again first (`JournalPin.landed`) is gone (section 11).
+// request stays ambiguous and the session latched while its outcome is unknown, so the flush while away is refused.
+// The next write settles it by its id first (`done`: it committed), and the latched session is healed with a whole
+// rewrite of its entries, so the journal holds each turn once with no move. Nothing sends the lost text again: a lost
+// answer is settled by the request's id, never by a replay of its content.
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SM5 a write whose outcome is unknown (${adapter})`, () => {
 		for (const arm of [

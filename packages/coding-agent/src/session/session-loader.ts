@@ -1005,8 +1005,8 @@ function refreshingViewSize(storage: SessionStorage, filePath: string): number |
 	try {
 		return storage.statSync(filePath).size;
 	} catch (caught) {
-		// The view holds the path as absent, or holds it unconfirmed (CHAIN9 section 5): the refreshing read finds the
-		// stored file, or its absence, by key.
+		// The view holds the path as absent, or holds it unconfirmed: the refreshing read finds the stored file, or its
+		// absence, by key.
 		if (isEnoent(caught) || caught instanceof SessionIndexUnconfirmedError) return undefined;
 		throw caught;
 	}
@@ -1201,7 +1201,8 @@ export async function loadSessionFile(
 		}
 		// A key-indexed store answers the synchronous stat only for a path it loaded.
 		await storage.load?.({ paths: [filePath] });
-		// An unconfirmed key is reconciled first: the read strategy needs a size the store holds (CHAIN9 section 5).
+		// An unconfirmed key is reconciled first: the read strategy needs a size the store holds and the stat of an
+		// unconfirmed key throws.
 		const { size, identity } = await statReconciled(storage, filePath);
 		const loaded = await loadWithKnownSize(filePath, storage, size, options);
 		loaded.sourceIdentity = identity;
@@ -1875,13 +1876,15 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
  * are not in the tier; they are drawn again from their archive's text.
  * Cursor records stay local-only, matching their persistence path. Each of
  * `collected`'s blobs counts as one the references in `values` name.
- * `revision` gives the revision of the transcript `values` came from, which
- * the tier compares under the session row's lock before it inserts a
- * reference (CHAIN9 section 9a), and how to read the session again: on a
- * `stale` answer (the row moved since the load), the session's hashes and
- * revision are read again and the references written at the new revision,
- * at most {@link REFERENCE_STALE_RETRIES} more times; past that, the
- * failure is logged as any reference failure.
+ * `revision` gives the revision of the transcript `values` came from, which the
+ * tier compares under the session row's lock before it inserts a reference (a
+ * row that is gone or at another revision takes no reference and the call
+ * answers `stale`, so a late retry never puts back a reference a rewrite
+ * removed), and how to read the session again: on a `stale` answer (the row
+ * moved since the load), the session's hashes and revision are read again and
+ * the references written at the new revision, at most
+ * {@link REFERENCE_STALE_RETRIES} more times; past that, the failure is logged
+ * as any reference failure.
  * Answers whether it wrote a blob to the local store.
  */
 async function restoreTierBlobs(
@@ -1971,12 +1974,12 @@ async function restoreTierBlobs(
 	return restored;
 }
 
-/** How many times a load reads a session again after a `stale` reference answer (CHAIN9 section 9a). */
+/** How many times a load reads a session again after a `stale` reference answer (the row moved since the read). */
 const REFERENCE_STALE_RETRIES = 3;
 
 /**
- * The revision a load read a session at, for its blob references (CHAIN9 section 9a), and how to read the
- * session's blob hashes and revision again: `undefined` once the session is gone.
+ * The revision a load read a session at, for its blob references (compared under the session row's lock before each
+ * insert), and how to read the session's blob hashes and revision again: `undefined` once the session is gone.
  */
 export interface BlobReferenceRevision {
 	at: JournalRevision | undefined;

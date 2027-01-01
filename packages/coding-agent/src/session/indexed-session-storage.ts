@@ -273,21 +273,20 @@ export interface SessionStorageBackend {
 	/** The revision `path`'s row holds now, from one statement. Only with {@link comparesTags}. */
 	readStoredRevision?(path: string): Promise<JournalRevision>;
 	/**
-	 * SQL storage (CHAIN9): every journal write carries a {@link SessionWriteRequest} on its base and commits one
-	 * receipt; it resolves `{ outcome, result }` ({@link JournalOutcome}) or rejects with a known refusal (`not
-	 * sent`), `SessionWriteVoidError`, or `SessionWriteOutcomeUnknownError` (the settle could not decide). Any other
-	 * rejection is an attempt that never handed its `COMMIT` over: `not sent`.
+	 * SQL storage with request ids and durable receipts: every journal write carries a {@link SessionWriteRequest} on
+	 * its base and commits one receipt; it resolves `{ outcome, result }` ({@link JournalOutcome}) or rejects with a
+	 * known refusal (`not sent`), `SessionWriteVoidError`, or `SessionWriteOutcomeUnknownError` (the settle could not
+	 * decide). Any other rejection is an attempt that never handed its `COMMIT` over: `not sent`.
 	 */
 	readonly takesReceipts?: boolean;
 	/**
-	 * Settle `request` by its id (CHAIN9 section 4): insert `void` unless a receipt is there, then read it, on a fresh
+	 * Settle `request` by its id: insert `void` unless a receipt is there, then read it, in one transaction on a fresh
 	 * connection within the read-back deadline. Only with {@link takesReceipts}.
 	 */
 	settleRequest?(request: SessionWriteRequest): Promise<RequestSettle>;
 	/**
-	 * Ids whose terminal result the owner consumed (CHAIN9 section 4b): their receipts are deleted inside the store's
-	 * next journal write's transaction, only once every attempt and settle of the id got a terminal answer. Only with
-	 * {@link takesReceipts}.
+	 * Ids whose terminal result the owner consumed: their receipts are deleted inside the store's next journal write's
+	 * transaction, only once every attempt and settle of the id got a terminal answer. Only with {@link takesReceipts}.
 	 */
 	releaseRequests?(ids: readonly string[]): void;
 	/**
@@ -480,20 +479,19 @@ interface QueuedLine {
 	readonly pinOwner: object | undefined;
 }
 
-/** The journal writes a request carries (CHAIN9 section 1), one transaction each. */
+/** The kinds of journal write a request can be: each is one logical write, in one transaction, with one receipt. */
 type RequestKind = "append" | "write" | "title" | "truncate" | "remove" | "move";
 
 /**
- * A request's state in its path-queue entry (CHAIN9 section 2): `fresh` until an attempt hands its `COMMIT` over
- * without a commit proof (`ambiguous`, settlement only), or it ends: `done` (`written` or `replayed`), `void`, or
- * `refused` (a fresh request proved `not sent`).
+ * A request's state in its path-queue entry: `fresh` until an attempt hands its `COMMIT` over without a commit proof
+ * (`ambiguous`, settlement only), or it ends: `done` (`written` or `replayed`), `void`, or `refused` (a fresh request
+ * proved `not sent`).
  */
 type RequestState = "fresh" | "ambiguous" | "done" | "void" | "refused";
 
 /**
- * What a conclusive request changes in its owner's pins (CHAIN9 section 7), by kind: the path an append, a whole
- * write, a title update or a truncate leaves, with the bytes or the title it sets; a move's two paths; every path a
- * delete removes.
+ * What a conclusive request changes in its owner's pins, by kind: the path an append, a whole write, a title update
+ * or a truncate leaves, with the bytes or the title it sets; a move's two paths; every path a delete removes.
  */
 type RequestEffect =
 	| { readonly kind: "append"; readonly path: string; readonly text: string }
@@ -511,9 +509,9 @@ type RequestEffect =
 	| { readonly kind: "remove"; readonly paths: readonly string[] };
 
 /**
- * One request's path-queue entry (CHAIN9 section 2): the request (its id, its frozen tokens and expectations), its
- * kind, paths and payload digest, which its handle binds, its owner, its state, and its conclusive outcome. The
- * entry is independent of the owner's pin, so a pin a restore or an adoption replaces never drops a pending request.
+ * One request's path-queue entry: the request (its id, its frozen tokens and expectations), its kind, paths and
+ * payload digest, which its handle binds, its owner, its state, and its conclusive outcome. The entry is independent
+ * of the owner's pin, so a pin a restore or an adoption replaces never drops a pending request.
  */
 interface RequestEntry {
 	readonly kind: RequestKind;
@@ -542,8 +540,9 @@ interface RequestEntry {
 	/** The last settle's answer while the request is ambiguous: what a call meets until a settle decides. */
 	unknown?: SessionWriteOutcomeUnknownError;
 	/**
-	 * An append's dependencies (r6 section 13, 23:35Z): the earlier append requests of its path in this store still
-	 * pending when its frame was built. One that ended `void` refuses it before its attempt ({@link #runRequest}).
+	 * An append's dependencies: the earlier append requests of its path in this store still pending when its frame was
+	 * built. One that ended `void` or `not sent` refuses it (`not sent`) before its attempt ({@link #runRequest}): its
+	 * frame holds a line that will never commit.
 	 */
 	dependsOn?: readonly RequestEntry[];
 }
@@ -1194,11 +1193,12 @@ function keysOfSessions(files: readonly string[]): (key: string) => boolean {
 /**
  * An owner's pin of a path ({@link SessionStorage.pinRevision}): the revision the owner's next backend write of the
  * path is compared against, and, in `stored`, the bytes the owner's own last write (or the read it adopted) left
- * there, when known. After a write of the owner whose outcome is unknown (an ambiguous request, CHAIN9 section 8),
- * its tag is {@link NO_JOURNAL_TAG}, so the pin names no revision and no write is sent with it, and `unknown` holds
- * the pin it had before that write. The request is settled by its id (the caller's retry, the next write of the path,
- * or close); its conclusive answer sets the pin by the token and authority rules (section 7), and `void` puts
- * `unknown` back.
+ * there, when known. After a write of the owner whose outcome is unknown (an ambiguous request: its `COMMIT` was
+ * handed over with no commit proof, so it is never sent again, only settled), its tag is {@link NO_JOURNAL_TAG}, so
+ * the pin names no revision and no write is sent with it, and `unknown` holds the pin it had before that write. The
+ * request is settled by its id (the caller's retry, the next write of the path, or close); its conclusive answer
+ * sets the pin by the token and authority rules (each slot only while its token is the one the request froze, and
+ * never with more authority than the owner held before the write), and `void` puts `unknown` back.
  */
 type Pin = JournalPin;
 
@@ -1225,7 +1225,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	) => boolean | undefined;
 	pinToken?: (path: string, owner: object) => PinToken;
 	dropRecoveredRefusal?: (refusal: SessionWriteConflictError) => void;
-	/** Set when the backend takes receipts ({@link SessionStorageBackend.takesReceipts}): CHAIN9's requests. */
+	/** Set when the backend takes receipts ({@link SessionStorageBackend.takesReceipts}): every write is a request. */
 	readonly takesReceipts?: boolean;
 	settleRequests?: (paths: readonly string[]) => Promise<void>;
 	reconcile?: (paths: readonly string[]) => Promise<void>;
@@ -1237,27 +1237,28 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #pins = new Map<string, Map<object, Pin>>();
 	/**
-	 * Each pin slot's token (CHAIN9 section 7), by path and owner, also of a slot that holds no pin: replaced by every
-	 * change from outside the owner's write path ({@link pinRevision}, {@link unpinRevision}, {@link pinSameBytes}),
-	 * never by the owner's own writes. A slot with no entry here has its path's empty-slot token ({@link #tokenOf}).
+	 * Each pin slot's token, by path and owner, also of a slot that holds no pin: replaced by every change from outside
+	 * the owner's write path ({@link pinRevision}, {@link unpinRevision}, {@link pinSameBytes}), never by the owner's
+	 * own writes. A slot with no entry here has its path's empty-slot token ({@link #tokenOf}).
 	 */
 	readonly #tokens = new Map<string, Map<object, PinToken>>();
-	/** Whether the backend takes receipts: every journal write is a request (CHAIN9). */
+	/** Whether the backend takes receipts: every journal write is a request with an id, which commits one receipt. */
 	readonly #takesReceipts: boolean;
 	/** The requests this storage minted, by handle: a handle not here is another storage's, or this one's closed. */
 	#requests = new WeakMap<SessionWriteHandle, RequestEntry>();
 	/** Set by {@link close}: every handle minted before is foreign from then. */
 	#closed = false;
-	/** Each path's requests that are ambiguous or unknown, in queue order (CHAIN9 section 8). */
+	/** Each path's requests that are ambiguous or unknown, in queue order: each settles before a later one is sent. */
 	readonly #ambiguous = new Map<string, Set<RequestEntry>>();
 	/**
-	 * The read fence's counter (CHAIN9 section 5): every read takes a ticket when it starts; every mark, `written`
-	 * result and request that becomes ambiguous takes one when it happens.
+	 * The read fence's counter: every read takes a ticket when it starts; every mark, `written` result and request that
+	 * becomes ambiguous takes one when it happens. A read installs a key's observation only with a ticket newer than
+	 * both the key's last change and its last installed read.
 	 */
 	#ticket = 0;
 	/** Per key: `changed`, the ticket of its last mark, `written` result or ambiguous request; `accepted`, its last read. */
 	readonly #fence = new Map<string, { changed: number; accepted: number }>();
-	/** The keys, present or absent, whose entry is unconfirmed (CHAIN9 section 5). */
+	/** The keys, present or absent, whose entry is unconfirmed: a write of the key has an outcome not yet read back. */
 	readonly #unconfirmed = new Set<string>();
 	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
@@ -1328,8 +1329,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #drainErrors = new Map<string, Error>();
 	/**
-	 * The receipt requests of each path whose drain-tracked call failed `unknown` or `void` (CHAIN9), which {@link drain}
-	 * reports by each request's state at drain time ({@link #drainRequestReport}); never in {@link #drainErrors}.
+	 * The receipt requests of each path whose drain-tracked call failed `unknown` or `void`, which {@link drain} reports
+	 * by each request's state at drain time ({@link #drainRequestReport}); never in {@link #drainErrors}.
 	 */
 	readonly #drainRequests = new Map<string, Set<RequestEntry>>();
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
@@ -1385,7 +1386,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#loadedAll = backend.scopeReads === undefined;
 		// A failed publish's read-back compares the stored bytes as they are, without the title.
 		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
-		// A backend that compares tags takes receipts (CHAIN9): the pins its tags serve are settled by request id, and a
+		// A backend that compares tags takes receipts: the pins its tags serve are settled by request id, and a
 		// failed publish is never read back by bytes. So the manager's first-publish read back, which runs only on a
 		// store that takes none (session-manager.ts #recoverOwnFirstPublish), never meets a store it could pin.
 		if (backend.comparesTags && backend.takesReceipts !== true) {
@@ -1411,7 +1412,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				if (!pins) this.#pins.set(path, (pins = new Map()));
 				// A pin `pinnedRevision` gave (a snapshot's) comes back as it was: its revision, the bytes and title it
 				// holds, and, for a pin taken while a write of the owner was ambiguous, the pin before that write
-				// (`unknown`): such a pin names no revision until that write is settled by its id (CHAIN9 section 8).
+				// (`unknown`): such a pin names no revision until that write is settled by its id.
 				pins.set(owner, {
 					size: revision.size,
 					tag: revision.tag,
@@ -1446,7 +1447,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				// that the row is still one the owner did not account for.
 				if (known.stored === undefined || known.proved === false) return undefined;
 				// A slot replaced since the caller's read began (a restore of a newer revision of the same bytes): the
-				// read is older than the slot, and the slot stays (CHAIN9 section 7).
+				// read is older than the slot, and the slot stays, so a stale read never replaces a newer pin.
 				if (this.#tokenOf(path, owner) !== token) return false;
 				if (known.size !== revision.size || storedDigest(known.stored) !== storedSha256) return false;
 				this.#replaceToken(path, owner);
@@ -1728,7 +1729,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<SessionStorageIndexEntry[] | undefined> {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
-		// The read's own ticket, taken as it starts (CHAIN9 section 5's read fence).
+		// The read's own ticket, taken as it starts: the read fence lets it install a key's observation only when it
+		// started after the key's last change and after the last read installed for the key.
 		const ticket = ++this.#ticket;
 		try {
 			const rows = await read();
@@ -1900,8 +1902,8 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * Keep a drain-tracked failure for {@link drain}. A receipt request's `unknown` or `void` failure is kept as its
-	 * request, whose state drain reads when it reports (r6 section 13, 23:23Z); any other failure as the first
-	 * error of each path, reported once, as before.
+	 * request, whose state drain reads when it reports, so each drain reports the outcome as it is then; any other
+	 * failure as the first error of each path, reported once, as before.
 	 */
 	#noteDrainFailure(paths: Iterable<string>, error: Error): void {
 		const request =
@@ -1920,9 +1922,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * What {@link drain} reports of the kept receipt requests of `path` (of every path when undefined), each by its state
-	 * now (r6 section 13, 23:23Z): `done` leaves silently; `void`, or a refusal, is reported once and leaves; one
-	 * still undecided stays, and each drain reports it as `unknown` with its handle until it is decided.
+	 * What {@link drain} reports of the kept receipt requests of `path` (of every path when undefined), each by its
+	 * state now: `done` leaves silently; `void`, or a refusal, is reported once and leaves; one still undecided stays,
+	 * and each drain reports it as `unknown` with its handle until it is decided.
 	 */
 	#drainRequestReport(path?: string): Error | undefined {
 		const sets = path === undefined ? [...this.#drainRequests.values()] : [this.#drainRequests.get(path)];
@@ -2084,9 +2086,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * A synchronous full write's retry with `options.retry` (CHAIN9 section 2): its request's handle, whose settle (an
-	 * ambiguous request's) is queued in the path's order, with no new attempt and no index change; `undefined` for a
-	 * call without a handle. The body is read only to check its payload against the handle's.
+	 * A synchronous full write's retry with `options.retry`: its request's handle, whose settle (an ambiguous
+	 * request's) is queued in the path's order, with no new attempt and no index change; `undefined` for a call without
+	 * a handle. The body is read only to check its payload against the handle's.
 	 */
 	#retriedFullWrite(
 		path: string,
@@ -2117,7 +2119,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			.finally(() => this.#drainPending.delete(tracked));
 	}
 
-	/** The payload digest of a full write's body (CHAIN9 section 2): its bytes and its title slot. */
+	/** The payload digest of a full write's body, which its retry handle binds: its bytes and its title slot. */
 	#bodyDigest(body: FullBody): string {
 		const stored = body.stored();
 		return payloadDigest(
@@ -2219,11 +2221,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const digest = payloadDigest("title", JSON.stringify(title));
-		// A retry answers its request's outcome before any preflight (CHAIN9 section 6).
+		// A retry answers its request's recorded outcome before any preflight, so a request that committed is never
+		// refused by a check of the state it left.
 		if (options?.retry && this.#takesReceipts)
 			return this.#answerRetry(this.#retried(options.retry, "title", [path], digest));
 		let answer: SessionWriteAnswer | undefined;
-		// Its tokens are taken when the call is queued, before its turn (CHAIN9 section 7; r6 section 13, 14:07Z).
+		// Its tokens are taken when the call is queued, before its turn: a pin the owner adopts while the call waits
+		// refuses it at admission, never authorizes it.
 		const tokens = this.#takeTokens("title", [path], options?.pinOwner);
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
@@ -2372,7 +2376,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * The keys below `dir` whose path there matches `segments` that the store holds as unconfirmed and its index holds
 	 * no entry for (a create whose outcome is not known): a listing names them, and their stat and existence reads throw
-	 * {@link SessionIndexUnconfirmedError} (r6 section 13, 00:05Z, (a)).
+	 * {@link SessionIndexUnconfirmedError}. A listing that left them out would answer their absence as confirmed.
 	 */
 	#markedUnindexed(dir: string, segments: readonly string[]): string[] {
 		const out: string[] = [];
@@ -2402,8 +2406,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const spelled = this.#index.spelledDirsIn(resolvedDir);
 		const names = spelled ? [...spelled] : [...(this.#index.dirsIn(resolvedDir)?.keys() ?? [])];
 		if (!spelled) reportKeysVisited(names.length);
-		// A directory that holds a marked key the index does not hold is named too, as listFilesSync names the key
-		// (r6 section 13, 00:18Z, case C (a)).
+		// A directory that holds a marked key the index does not hold is named too, as listFilesSync names the key.
 		const named = new Set(names);
 		for (const name of this.#markedUnindexedDirs(resolvedDir)) {
 			if (!named.has(name)) {
@@ -2621,8 +2624,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Refuse an answer about `path` while its entry is unconfirmed (CHAIN9 section 5; U1, r6 section 13, 21:44Z): a typed
-	 * {@link SessionIndexUnconfirmedError}, never a size or a presence the store may not hold.
+	 * Refuse an answer about `path` while its entry is unconfirmed (a write of it has an outcome not yet read back):
+	 * `statSync`, `existsSync` and `exists` throw a typed {@link SessionIndexUnconfirmedError}, never a size or a
+	 * presence the store may not hold.
 	 */
 	#refuseUnconfirmed(path: string): void {
 		if (this.#unconfirmed.has(path)) throw new SessionIndexUnconfirmedError(path);
@@ -2842,7 +2846,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#deferredOpen) await this.pendingOpen();
 		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 		// A key the store holds as unconfirmed is read by its key, whether or not the index holds an entry for it (a
-		// create whose outcome is not known; r6 section 13, 00:05Z, (a)).
+		// create whose outcome is not known).
 		if (!this.#index.has(path) && !this.#unconfirmed.has(path)) throw enoent(path);
 		await this.#settledPath(path);
 	}
@@ -2970,7 +2974,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		prepare: () => FullBody | Promise<FullBody>,
 	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		// A retry answers its request's outcome before any preflight, the commit guard among them (CHAIN9 section 6).
+		// A retry answers its request's recorded outcome before any preflight, the commit guard among them.
 		if (options?.retry && this.#takesReceipts) {
 			const prepared = prepare();
 			const body = prepared instanceof Promise ? await prepared : prepared;
@@ -2984,8 +2988,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
-		// Its tokens are taken when the call is queued, before its turn (CHAIN9 section 7; r6 section 13, 14:07Z): a
-		// pin the owner adopts while the call waits refuses it at admission, never authorizes it.
+		// Its tokens are taken when the call is queued, before its turn: a pin the owner adopts while the call waits
+		// refuses it at admission, never authorizes it.
 		const tokens = this.#takeTokens("write", [path], options?.pinOwner);
 		const reservation = this.#reserveAsyncWrite([path]);
 		// Preparation may fail without awaiting the turn; its predecessor's error has its own caller.
@@ -3023,8 +3027,8 @@ export class IndexedSessionStorage implements SessionStorage {
 					return false;
 				});
 			if (this.#takesReceipts) {
-				// No failure is read back by bytes on a store that takes receipts (CHAIN9 section 6): the request's
-				// outcome decides, and an unknown one stays the caller's to retry with its handle.
+				// No failure is read back by bytes on a store that takes receipts: the request's outcome decides, and an
+				// unknown one stays the caller's to retry with its handle.
 				const entry = this.#formRequest(
 					"write",
 					[path],
@@ -3115,18 +3119,19 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const pinOwner = options?.pinOwner;
 		const digest = payloadDigest("move", src, dst, noReplace);
-		// A retry answers its request's outcome before the ENOENT and EEXIST preflights (CHAIN9 section 6).
+		// A retry answers its request's recorded outcome before the ENOENT and EEXIST preflights, so a move that
+		// committed is never refused for the source it removed or the destination it made.
 		if (options?.retry && this.#takesReceipts)
 			return this.#answerRetry(this.#retried(options.retry, "move", [src, dst], digest));
-		// Its tokens, the source's and the destination's (an empty slot too), are taken when the call is queued
-		// (CHAIN9 section 7; r6 section 13, 14:07Z).
+		// Its tokens, the source's and the destination's (an empty slot too), are taken when the call is queued, so a
+		// pin the owner adopts while the call waits refuses it.
 		const tokens = this.#takeTokens("move", [src, dst], pinOwner);
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			// The preflights below read confirmed entries: the ambiguous requests of both paths settle first, and their
-			// marked keys reconcile (CHAIN9 sections 5 and 8).
+			// marked keys reconcile.
 			if (this.#takesReceipts) {
 				await this.#settleAhead([src, dst]);
 				await this.#reconcileMarked([src, dst]);
@@ -3203,7 +3208,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const digest = payloadDigest("unlink", path);
 		if (options?.retry && this.#takesReceipts)
 			return this.#answerRetry(this.#retried(options.retry, "remove", [path], digest));
-		// Its token is taken when the call is queued (CHAIN9 section 7; r6 section 13, 14:07Z).
+		// Its token is taken when the call is queued, so a pin the owner adopts while the call waits refuses it.
 		const tokens = this.#takeTokens("remove", [path], options?.pinOwner);
 		const reservation = this.#reserveAsyncWrite([path]);
 		try {
@@ -3261,8 +3266,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
 		const digest = payloadDigest("delete", sessionPath, prefix);
-		// A retry answers its request's outcome before the missing-session preflight (CHAIN9 section 6); its local
-		// cleanup ran with the call that got the outcome first, and runs again here only after a settle answered.
+		// A retry answers its request's recorded outcome before the missing-session preflight; its local cleanup ran with
+		// the call that got the outcome first, and runs again here only after a settle answered.
 		if (options?.retry && this.#takesReceipts) {
 			const entry = this.#retriedDelete(options.retry, sessionPath, digest);
 			const wasConclusive = entry.state !== "ambiguous" && entry.state !== "fresh";
@@ -3279,8 +3284,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
 		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
 		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
-		// Its tokens are taken when the call is queued (CHAIN9 section 7; r6 section 13, 14:07Z): the session path's and
-		// those of the target set known now that the owner pins.
+		// Its tokens are taken when the call is queued, so a pin the owner adopts while the call waits refuses it: the
+		// session path's and those of the target set known now that the owner pins.
 		const queued = sessionPaths();
 		const tokens = this.#takeTokens("remove", queued, options?.pinOwner);
 		const reservation = this.#reserveAsyncWrite(queued);
@@ -3413,9 +3418,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * A committed delete's local cleanup (CHAIN9 section 6): the purge of the session's dashboard rows, best-effort,
-	 * then the artifacts directory's removal, whose failure is logged and answered in `cleanup`, never as a failure of
-	 * the committed delete.
+	 * A committed delete's local cleanup, answered apart from the journal outcome: the purge of the session's dashboard
+	 * rows, best-effort, then the artifacts directory's removal, whose failure is logged and answered in `cleanup`,
+	 * never as a failure of the committed delete.
 	 */
 	async #deleteCleanup(
 		sessionPath: string,
@@ -3503,8 +3508,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * A writer's append retried with its handle (CHAIN9 section 2): the request's cached outcome, or its settle, with
-	 * no new attempt and no index change.
+	 * A writer's append retried with its handle: the request's cached outcome, or its settle, with no new attempt and
+	 * no index change.
 	 */
 	_retryAppend(path: string, line: string, handle: SessionWriteHandle): Promise<SessionWriteAnswer> {
 		if (!this.#takesReceipts) return Promise.reject(new SessionWriteHandleForeignError());
@@ -3516,11 +3521,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Queue the publish of `line` on `path`. On a storage that takes receipts it is one request of its own (U4, r6 section 13, 21:44Z:
-	 * one request per `append`/`appendSync` call), whose handle this returns. Otherwise it joins the path's batch still
-	 * gathering lines ({@link #gathering}), or starts one, which goes to the backend once the path's earlier operations
-	 * settle. The promise is the line's own outcome; its index frame and its bytes of this store's queued appends
-	 * ({@link AppendAdmission}) settle with it.
+	 * Queue the publish of `line` on `path`. On a storage that takes receipts it is one request of its own (one request
+	 * per `append`/`appendSync` call, so each call's handle binds its own line), whose handle this returns. Otherwise it
+	 * joins the path's batch still gathering lines ({@link #gathering}), or starts one, which goes to the backend once
+	 * the path's earlier operations settle. The promise is the line's own outcome; its index frame and its bytes of this
+	 * store's queued appends ({@link AppendAdmission}) settle with it.
 	 */
 	_queueAppend(
 		path: string,
@@ -3539,7 +3544,8 @@ export class IndexedSessionStorage implements SessionStorage {
 				path,
 				text: line,
 			});
-			// Its frame is built on every earlier append of the path still pending (r6 section 13, 23:35Z).
+			// Its frame is built on every earlier append of the path still pending, so it depends on them: when one ends
+			// `void` or `not sent`, this one fails `not sent` before it is sent.
 			let pending = this.#pendingAppends.get(path);
 			if (pending?.size) entry.dependsOn = [...pending];
 			if (!pending) this.#pendingAppends.set(path, (pending = new Set()));
@@ -3554,12 +3560,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			const settled = this.#enqueueRequest(
 				entry,
 				[{ path, mtimeMs }],
-				// Chained on the caught tail (r6 section 13, 23:27Z): a request queued behind one whose call failed still runs
-				// its own settle-first (U3), then its own attempt, which its base check refuses when the line before it is
-				// absent.
+				// Chained on the caught tail: a request queued behind one whose call failed still runs its own
+				// settle-first, then its own attempt, which its base check refuses when the line before it is absent.
 				{ trackDrain: true, abortOnPredecessorFailure: false },
-				// No writer error refuses it: each call is its own request (CHAIN9 section 2); an earlier ambiguous
-				// request of the path is settled first, or refuses it as not sent (section 8; U3, r6 section 13, 21:44Z).
+				// No writer error refuses it: each call is its own request with its own result; an earlier ambiguous
+				// request of the path is settled first, or, when that settle cannot decide, refuses it as not sent, with
+				// the earlier request's unknown answer as its cause.
 				base => this.#backend.append(path, line, mtimeMs, append.previous?.size ?? 0, base),
 			);
 			void settled.then(
@@ -3643,7 +3649,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * Set `owner`'s pin of `path` to `next`, or drop it, from the owner's own write path: the slot's token stays
-	 * (CHAIN9 section 7: only a change from outside the owner's write path replaces it).
+	 * (only a change from outside the owner's write path replaces it).
 	 */
 	#setPin(path: string, owner: object, next: Pin | undefined): void {
 		const pins = this.#pins.get(path);
@@ -3657,7 +3663,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (pins.size === 0) this.#pins.delete(path);
 	}
 
-	/** The token of `owner`'s slot of `path`, made on first use (CHAIN9 section 7). */
+	/** The token of `owner`'s slot of `path`, made on first use. */
 	#tokenOf(path: string, owner: object): PinToken {
 		let slots = this.#tokens.get(path);
 		if (!slots) this.#tokens.set(path, (slots = new Map()));
@@ -3693,9 +3699,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * The tokens of the slots a request of `owner` may update (CHAIN9 section 7), taken when its call is queued, before
-	 * its turn (r6 section 13, 14:07Z): a delete the slots the owner pins among its paths, and its session path's
-	 * (the first); every other kind every slot it may update, an empty one too (a move's destination).
+	 * The tokens of the slots a request of `owner` may update, taken when its call is queued, before its turn, so a pin
+	 * the owner adopts while the call waits refuses the request: a delete the slots the owner pins among its paths, and
+	 * its session path's (the first); every other kind every slot it may update, an empty one too (a move's
+	 * destination).
 	 */
 	#takeTokens(kind: RequestKind, paths: readonly string[], owner: object | undefined): Map<string, PinToken> {
 		const tokens = new Map<string, PinToken>();
@@ -3709,9 +3716,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Form a request (CHAIN9 sections 1-3): a fresh id, the tokens its call took when it was queued (`tokens`; a call
-	 * that forms its request in the same tick takes them here), its handle, bound to this storage, its kind, paths and
-	 * payload digest. Its expectations are formed when its first attempt starts ({@link #runRequest}).
+	 * Form a request: a fresh id, the tokens its call took when it was queued (`tokens`; a call that forms its request
+	 * in the same tick takes them here), its handle, bound to this storage, its kind, paths and payload digest. Its
+	 * expectations are formed when its first attempt starts ({@link #runRequest}).
 	 */
 	#formRequest(
 		kind: RequestKind,
@@ -3745,9 +3752,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * The request a call with `options.retry` names (CHAIN9 section 2), checked before any receipt read or statement:
-	 * a handle this storage did not mint, or minted before it closed, is foreign; one whose kind, paths or payload
-	 * digest differ from the call's is a mismatch.
+	 * The request a call with `options.retry` names, checked before any receipt read or statement: a handle this storage
+	 * did not mint, or minted before it closed, is foreign; one whose kind, paths or payload digest differ from the
+	 * call's is a mismatch.
 	 */
 	#retried(handle: SessionWriteHandle, kind: RequestKind, paths: readonly string[], digest: string): RequestEntry {
 		const entry = this.#closed ? undefined : this.#requests.get(handle);
@@ -3762,10 +3769,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * A retry's answer (CHAIN9 sections 2 and 6), before any preflight: a conclusive request's cached outcome with no
-	 * statement (`written` or `replayed` answer `replayed`; `void` the same {@link SessionWriteVoidError}; a refusal the
-	 * same error); an ambiguous one's settle, in its paths' queue order, never another attempt. A request still queued
-	 * is waited for first.
+	 * A retry's answer, before any preflight: a conclusive request's cached outcome with no statement (`written` or
+	 * `replayed` answer `replayed`; `void` the same {@link SessionWriteVoidError}; a refusal the same error); an
+	 * ambiguous one's settle, in its paths' queue order, never another attempt. A request still queued is waited for
+	 * first.
 	 */
 	async #answerRetry(entry: RequestEntry): Promise<SessionWriteAnswer> {
 		if (entry.state === "fresh") await Promise.all(entry.paths.map(path => this.#awaitPath(path).catch(() => {})));
@@ -3790,9 +3797,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Settle `earlier`, each request of `paths` that is ambiguous, in queue order, before a later request of those paths
-	 * (CHAIN9 section 8). One that stays undecided refuses the later request (`entry`, when given) as not sent, with the
-	 * earlier request's unknown answer as its cause (U3, r6 section 13, 21:44Z): nothing of the later request is sent.
+	 * Settle `earlier`, each request of `paths` that is ambiguous, in queue order, before a later request of those
+	 * paths. One that stays undecided refuses the later request (`entry`, when given) as not sent, with the earlier
+	 * request's unknown answer as its cause: nothing of the later request is sent.
 	 */
 	async #settleAhead(paths: readonly string[], entry?: RequestEntry): Promise<void> {
 		for (const path of uniquePaths(paths)) {
@@ -3865,12 +3872,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #pendingAppends = new Map<string, Set<RequestEntry>>();
 
 	/**
-	 * Run `entry`'s first attempt (CHAIN9 sections 3, 7, 8), in its paths' queue turn: a request that is no longer
-	 * fresh answers as a retry does. First the ambiguous requests of its paths settle ({@link #settleAhead}) and its
-	 * unconfirmed paths reconcile; then its expectations form from its owner's pins and the attempt goes, with
-	 * `admit` comparing its tokens at the `COMMIT` hand-off. The answer, or the error, is the call's own; the request's
-	 * terminal outcome goes to its handle. `land` gets the attempt's index answer: `written` with its result, `marked`
-	 * (replayed, void, unknown), or `failed` (not sent).
+	 * Run `entry`'s first attempt, in its paths' queue turn: a request that is no longer fresh answers as a retry does.
+	 * First the ambiguous requests of its paths settle ({@link #settleAhead}) and its unconfirmed paths reconcile; then
+	 * its expectations form from its owner's pins and the attempt goes, with `admit` comparing its tokens at the
+	 * `COMMIT` hand-off. The answer, or the error, is the call's own; the request's terminal outcome goes to its handle.
+	 * `land` gets the attempt's index answer: `written` with its result, `marked` (replayed, void, unknown), or `failed`
+	 * (not sent).
 	 */
 	async #runRequest(
 		entry: RequestEntry,
@@ -3892,10 +3899,10 @@ export class IndexedSessionStorage implements SessionStorage {
 			land("failed");
 			throw err;
 		}
-		// An append whose frame holds a line that will never commit is not sent (r6 section 13, 23:35Z): nothing of it goes.
-		// That is an earlier append it depends on that ended `void` (by its own settle or by the settle-first above), or
-		// `not sent` (a known refusal before its `COMMIT`; r6 section 13, 02:44Z). Sent anyway it would land after the
-		// gap the earlier line leaves, with no error of its own.
+		// An append whose frame holds a line that will never commit is not sent: nothing of it goes. That is an earlier
+		// append it depends on that ended `void` (by its own settle or by the settle-first above), or `not sent` (a known
+		// refusal before its `COMMIT`). Sent anyway it would land after the gap the earlier line leaves, with no error of
+		// its own.
 		const lost = entry.dependsOn?.find(earlier => earlier.state === "void" || earlier.state === "refused");
 		if (lost) {
 			const refusal = new SessionWriteNotSentError(path, lost.error, entry.handle);
@@ -3935,7 +3942,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				entry.frozenTargets = true;
 			},
 			// Read live: an attempt the backend runs again after a rollback before its `COMMIT` hand-off compares the
-			// set the first attempt froze (CHAIN9 section 3; r6 section 13, 14:07Z).
+			// set the first attempt froze, and is refused when a member changed or a new path matches the prefix.
 			get frozenTargets() {
 				return entry.frozenTargets;
 			},
@@ -3958,7 +3965,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				throw err;
 			}
 			// Not sent: the attempt rolled back before its COMMIT hand-off. A refusal of the tokens at admission is the
-			// owner's pinned refusal (CHAIN9 section 7).
+			// owner's pinned refusal.
 			let error: unknown = err;
 			if (!admitted) {
 				const refusal = new SessionWriteConflictError(path, pin?.size ?? null, null, { tagged: true });
@@ -3984,13 +3991,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Form `entry`'s expectations from its owner's pin (CHAIN9 section 3), once, at its first attempt: the pin's
-	 * revision for the path it writes (a pin that names no revision expects one no row has, so the write is refused
-	 * until a read settles it); an unpinned append expects `any`; a create-only write `absent`; a caller's tagged base
-	 * its revision; a no-replace move's destination `absent`. Any other row's expectation the first attempt captures
-	 * under its lock ({@link JournalWriteBase.onBase}). A request that replaces a row's bytes or title expects a
-	 * revision no row has where the owner's pin of that row does not hold its contents ({@link JournalPin.proved}),
-	 * also in place of a caller's tag: every attempt of it is refused, and the row stays as the other writer left it.
+	 * Form `entry`'s expectations from its owner's pin, once, at its first attempt: the pin's revision for the path it
+	 * writes (a pin that names no revision expects one no row has, so the write is refused until a read settles it); an
+	 * unpinned append expects `any`; a create-only write `absent`; a caller's tagged base its revision; a no-replace
+	 * move's destination `absent`. Any other row's expectation the first attempt captures under its lock
+	 * ({@link JournalWriteBase.onBase}). A request that replaces a row's bytes or title expects a revision no row has
+	 * where the owner's pin of that row does not hold its contents ({@link JournalPin.proved}), also in place of a
+	 * caller's tag: every attempt of it is refused, and the row stays as the other writer left it.
 	 */
 	#formExpectations(entry: RequestEntry, pin: Pin | undefined, callerBase: JournalWriteBase | undefined): void {
 		const owner = entry.owner;
@@ -4036,8 +4043,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * `entry`'s attempt handed its COMMIT over with no commit proof and the settle at once could not decide (CHAIN9
-	 * section 8): settlement only from now. Its paths are marked, and each slot its owner pinned whose token still
+	 * `entry`'s attempt handed its COMMIT over with no commit proof and the settle at once could not decide: settlement
+	 * only from now (it is never sent again). Its paths are marked, and each slot its owner pinned whose token still
 	 * holds names no revision, with the pin before kept as its `unknown`.
 	 */
 	#becomeAmbiguous(entry: RequestEntry, err: SessionWriteOutcomeUnknownError): void {
@@ -4067,7 +4074,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	/** `entry` ended `done`: its pins follow CHAIN9 section 7, its handle resolves, and its receipt is released. */
+	/** `entry` ended `done`: its pins follow {@link #applyPins}, its handle resolves, and its receipt is released. */
 	#conclude(entry: RequestEntry, answer: JournalOutcome): void {
 		const wasAmbiguous = entry.state === "ambiguous";
 		this.#leaveAmbiguous(entry);
@@ -4092,12 +4099,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Apply a conclusive outcome to the owner's pins (CHAIN9 section 7), each slot only while its token is the one the
-	 * request froze. No outcome gives authority the owner did not hold: from a pin with `stored`, `written` and
-	 * `replayed` install the new revision with the bytes it leaves; from a tag-only pin `written` installs the new
-	 * revision and `replayed` one that names nothing; with no pin, none, but for a `written` append that created the
-	 * row (its payload is the row) and a create. A result that names no revision installs one that names nothing,
-	 * pinned or not. `void` (`answer` undefined) puts back the pin a slot held before an ambiguous attempt.
+	 * Apply a conclusive outcome to the owner's pins, each slot only while its token is the one the request froze. No
+	 * outcome gives authority the owner did not hold: from a pin with `stored`, `written` and `replayed` install the new
+	 * revision with the bytes it leaves; from a tag-only pin `written` installs the new revision and `replayed` one that
+	 * names nothing; with no pin, none, but for a `written` append that created the row (its payload is the row) and a
+	 * create. A result that names no revision installs one that names nothing, pinned or not. `void` (`answer`
+	 * undefined) puts back the pin a slot held before an ambiguous attempt.
 	 */
 	#applyPins(entry: RequestEntry, answer: JournalOutcome | undefined, wasAmbiguous: boolean): void {
 		const owner = entry.owner;
@@ -4114,13 +4121,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		const written = answer.outcome === "written";
 		const result = answer.result;
-		// A conclusive result that names no revision (no tag, or none at all; r6 section 7 as amended, section 13
-		// 02:42Z and 03:01Z): the slot takes a pin no row matches, whether or not the owner held one there, so the
-		// owner's next write, and its next append, is a pinned refusal. The size is the result's, else the held pin's.
-		// When the held pin had `stored`, the pin keeps the bytes the pinned rule proves (the held bytes plus the
-		// payload) and its title: the conflict recovery reads the row back, and a byte match installs the read's
-		// revision, so the session stays. Without them the recovery cannot match bytes and the session leaves, as at
-		// d74. Dropping the pin here let the owner's next whole write replace another writer's change of the same length.
+		// A conclusive result that names no revision (no tag, or none at all): the slot takes a pin no row matches,
+		// whether or not the owner held one there, so the owner's next write, and its next append, is a pinned refusal.
+		// The size is the result's, else the held pin's. When the held pin had `stored`, the pin keeps the bytes the
+		// pinned rule proves (the held bytes plus the payload) and its title: the conflict recovery reads the row back,
+		// and a byte match installs the read's revision, so the session stays. Without them the recovery cannot match
+		// bytes and the session leaves. Dropping the pin here would let the owner's next whole write replace another
+		// writer's change of the same length.
 		const tagless = (
 			held: Pin | undefined,
 			left: RequestRevision | undefined,
@@ -4149,13 +4156,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (!written) return { size: left.size, tag: NO_JOURNAL_TAG };
 			return { size: left.size, tag: left.tag, ...(kept ? { title: kept } : {}) };
 		};
-		// A create with no pin before it (r6 section 7 as amended, section 13 01:43Z): a whole write whose frozen
-		// expectation of the path was "absent" and whose told size is its payload's byte length left a row that is
-		// exactly its payload, so the payload is the whole row at that revision; `written` and `replayed` (the
-		// receipt's size and tag) install it. A pin of a tag that is already history can only make a later write
-		// refuse, never replace a row it did not see. A told size that differs proves no bytes: the pin names no
-		// revision ({@link NO_JOURNAL_TAG}), so the owner's next write is refused and its conflict recovery reads the
-		// row back before it writes again (r6 section 13, 01:51Z, option 2).
+		// A create with no pin before it: a whole write whose frozen expectation of the path was "absent" and whose
+		// told size is its payload's byte length left a row that is exactly its payload, so the payload is the whole
+		// row at that revision; `written` and `replayed` (the receipt's size and tag) install it. A pin of a tag that
+		// is already history can only make a later write refuse, never replace a row it did not see. A told size that
+		// differs proves no bytes: the pin names no revision ({@link NO_JOURNAL_TAG}), so the owner's next write is
+		// refused and its conflict recovery reads the row back before it writes again.
 		const createdPin = (
 			effect: Extract<RequestEffect, { kind: "write" }>,
 			left: RequestRevision,
@@ -4230,7 +4236,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	/** Mark `path` unconfirmed (CHAIN9 section 5): a ticket of its own, so no read that started before clears it. */
+	/** Mark `path` unconfirmed: a ticket of its own, so no read that started before clears it. */
 	#mark(path: string): void {
 		this.#unconfirmed.add(path);
 		const fence = this.#fence.get(path);
@@ -4249,7 +4255,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Whether a read with `ticket` may install its observation of `path` (CHAIN9 section 5): it started after the key's
+	 * Whether a read with `ticket` may install its observation of `path` (the read fence): it started after the key's
 	 * last change and after the last read installed, and no request of the key is ambiguous.
 	 */
 	#admitsRead(path: string, ticket: number): boolean {
@@ -4299,8 +4305,8 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * A request's frame of `path` whose outcome is not this storage's own observation (replayed, void after it was
-	 * sent, unknown): the frame drops as a failed one does, and the key is marked unconfirmed (CHAIN9 section 5); the
-	 * old restore of the pre-write entry as confirmed is gone.
+	 * sent, unknown): the frame drops as a failed one does, and the key is marked unconfirmed; its pre-write entry is
+	 * never restored as confirmed.
 	 */
 	#markFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
@@ -4336,7 +4342,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	/** Reconcile those of `paths` that are unconfirmed and have no ambiguous request (CHAIN9 section 5). */
+	/** Reconcile those of `paths` that are unconfirmed and have no ambiguous request (no read clears the others). */
 	async #reconcileMarked(paths: readonly string[]): Promise<void> {
 		const marked = uniquePaths(paths).filter(path => this.#unconfirmed.has(path) && !this.#ambiguous.has(path));
 		if (marked.length > 0) await this.#reconcile(marked);
@@ -4365,8 +4371,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Every handle this storage minted is foreign from now (CHAIN9 section 2): a retry with one sends nothing. Its
-	 * requests that are still ambiguous stay, and its next write of their paths settles them first.
+	 * Every handle this storage minted is foreign from now: a retry with one sends nothing. Its requests that are still
+	 * ambiguous stay, and its next write of their paths settles them first.
 	 */
 	close(): void {
 		this.#closed = true;
@@ -4575,9 +4581,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * What a read of `path` waits for: the writes queued on it now, settled either way (r6 section 13, 06:11Z). The
-	 * read answers with the bytes the store holds after them, never with the refusal of one of them: the writer that
-	 * queued that write hears it.
+	 * What a read of `path` waits for: the writes queued on it now, settled either way. The read answers with the bytes
+	 * the store holds after them, never with the refusal of one of them: the writer that queued that write hears it.
 	 */
 	#settledPath(path: string): Promise<void> {
 		// A line queued after this goes in a batch of its own, as for {@link #awaitPath}.
@@ -4748,14 +4753,14 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	}
 
 	/**
-	 * On a storage that takes receipts: the append's request handle (CHAIN9 section 2), whose `outcome` settles once
-	 * the request is conclusive. With `options.retry`, the handle's request is answered again (its cached outcome or
-	 * its settle), with no new line in the index.
+	 * On a storage that takes receipts: the append's request handle, whose `outcome` settles once the request is
+	 * conclusive. With `options.retry`, the handle's request is answered again (its cached outcome or its settle), with
+	 * no new line in the index.
 	 */
 	appendSync(line: string, options?: SessionAppendOptions): SessionWriteHandle | void {
 		if (this.#closed) throw new Error("Writer closed");
-		// On a storage that takes receipts each call is its own request with its own result (CHAIN9 section 2): an
-		// earlier call's error refuses no later call; the later request's settle-first decides (section 8).
+		// On a storage that takes receipts each call is its own request with its own result: an earlier call's error
+		// refuses no later call; the later request's settle-first of the path's ambiguous requests decides.
 		if (this.#error && !this.#storage.takesReceipts) throw this.#error;
 		if (options?.retry) {
 			void this.#trackPromise(this.#storage._retryAppend(this.#path, line, options.retry).then(() => undefined));
@@ -4779,7 +4784,7 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error && !this.#storage.takesReceipts) throw this.#error;
 		if (options?.retry) {
-			// The retry's own answer (CHAIN9 section 2), never an earlier error the writer keeps.
+			// The retry's own answer, never an earlier error the writer keeps.
 			const answer = this.#storage._retryAppend(this.#path, line, options.retry);
 			this.#trackPromise(answer.then(() => undefined)).catch(() => {});
 			return answer;
@@ -4794,8 +4799,8 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		);
 		const tracked = this.#trackPromise(settled.then(() => undefined));
 		if (!handle) return tracked;
-		// On a storage that takes receipts each call has its own result (CHAIN9 section 2): this request's answer, never
-		// the error of an earlier append that the writer keeps.
+		// On a storage that takes receipts each call has its own result: this request's answer, never the error of an
+		// earlier append that the writer keeps.
 		tracked.catch(() => {});
 		const outcome = await settled;
 		return outcome ? { ...outcome, handle } : undefined;

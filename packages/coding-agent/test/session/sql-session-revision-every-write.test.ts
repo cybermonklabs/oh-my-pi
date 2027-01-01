@@ -222,9 +222,9 @@ async function parentWrite(db: LeaseDb, cwd: string, store: SqlSessionStorage): 
  * serves the reads, so a close's write is refused before it compares anything and its read of the row returns it;
  * `conflictAfterCommitOf` (MySQL) answers the `COMMIT` of the next transaction that writes that path, once it ran, as a
  * deadlock victim: in `transaction()`, or on a reserved connection, where a journal write runs in
- * `START TRANSACTION ... COMMIT` (r6 section 4). After that injection, `receiptReads` counts the reads of a receipt
- * (a settle's) and `titleUpdates` the title updates sent. `rowReads` counts the reads served
- * while `writesDown` holds that name `watchPath`. `beforeStatement` runs before each statement and may hold or refuse it.
+ * `START TRANSACTION ... COMMIT`. After that injection, `receiptReads` counts the reads of a receipt (a settle's) and
+ * `titleUpdates` the title updates sent. `rowReads` counts the reads served while `writesDown` holds that name
+ * `watchPath`. `beforeStatement` runs before each statement and may hold or refuse it.
  */
 interface Faults {
 	down: boolean;
@@ -243,7 +243,7 @@ interface Faults {
 const WRITES = /(?:^|;)\s*(?:INSERT|UPDATE|DELETE)\b|\(\s*(?:INSERT|UPDATE|DELETE)\b/i;
 /** A statement of a write: SQLite's `BEGIN IMMEDIATE`, a locking read `FOR UPDATE`, or a statement that {@link WRITES}. */
 const WRITE_STATEMENT = new RegExp(`^\\s*BEGIN IMMEDIATE\\b|\\bFOR UPDATE\\b|${WRITES.source}`, "i");
-/** A settle's read of a receipt (r6 section 4). */
+/** A settle's read of a receipt's state and result. */
 const RECEIPT_READ = /^\s*SELECT state, result FROM \S+_reqs\b/;
 /** The store's title update (`DialectQueries.updateTitle`). */
 const TITLE_UPDATE = /^\s*UPDATE \S+ SET title = /;
@@ -835,9 +835,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const host = await SessionManager.open(file, undefined, store, { suppressBreadcrumb: true });
 				const child = host.cloneCurrentSession();
 				// A copy whose pin knows the row's revision and none of its bytes, as a restore or an adoption of the
-				// revision alone pins it. Under CHAIN9 an unpinned append to a row it did not create installs no pin (r6
-				// section 7, r6:340), so the clone's first turn gets its pin that knows no bytes from this one: a tag-only
-				// pin's `written` installs the revision the append left, with no bytes (section 7).
+				// revision alone pins it. An unpinned append to a row it did not create installs no pin (no request outcome
+				// gives the owner overwrite authority it did not hold before), so the clone's first turn gets its pin that
+				// knows no bytes from this one: a tag-only pin's `written` installs the revision the append left, with no
+				// bytes.
 				const revision = await store.readStoredRevision!(file);
 				if (revision === "absent") throw new Error("UNKNOWN: the seeded row is gone");
 				store.pinRevision!(file, { size: revision.size, tag: revision.tag }, child);
@@ -2522,9 +2523,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 // MWT, MySQL: the owner's first write is a title update (it holds no pin, so the update compares no tag) whose
 // `COMMIT` ran and whose answer then came as a deadlock (a fault the client injects after the commit). That answer is
 // no commit proof, so the store settles the request by its id at once: its receipt is `done`, and the update answers
-// replayed with no second attempt (r6 section 4; the zero-row title fallback went, r6 section 11). The owner held no
-// pin, so the replayed title installs none (r6 section 7), and the owner's next write is compared by its size alone:
-// it lands with no other writer, and after another store's equal-length rewrite too.
+// replayed with no second attempt and no read of the row's title in place of its own result. The owner held no pin,
+// so the replayed title installs none, and the owner's next write is compared by its size alone: it lands with no
+// other writer, and after another store's equal-length rewrite too.
 const mysql = LEASE_BACKENDS.find(backend => backend.adapter === "mysql");
 describe.skipIf(!mysql?.url)("MWT the title update run again after its commit (mysql)", () => {
 	for (const { control, row } of CASES) {
@@ -2549,7 +2550,8 @@ describe.skipIf(!mysql?.url)("MWT the title update run again after its commit (m
 			await store.drain().catch(() => undefined);
 			if (faults.injected !== 1)
 				throw new Error(`UNKNOWN: no title attempt committed before the injected deadlock (${faults.injected})`);
-			// The settle read the receipt, and no second attempt of the update went (r6 section 4).
+			// The settle read the receipt, and no second attempt of the update went: a `COMMIT` answer that is no commit
+			// proof is settled by the request's id, and the request is never sent again.
 			if (faults.receiptReads < 1 || faults.titleUpdates !== 0)
 				throw new Error(
 					`UNKNOWN: after the injected deadlock the store read ${faults.receiptReads} receipts and sent ${faults.titleUpdates} title updates`,
@@ -2576,9 +2578,10 @@ describe.skipIf(!mysql?.url)("MWT the title update run again after its commit (m
 			};
 			console.log("MWT", JSON.stringify({ control, result }));
 			// The owner held no pin before the title, so its replayed outcome installs none, and the owner's next write
-			// is compared by its size alone: it lands after the peer's equal-length rewrite too (r6 section 7, the pin
-			// rules: no request outcome gives the owner overwrite authority it did not hold before). At the parent the
-			// title's second attempt read the row back, through the zero-row fallback r6 section 11 removes.
+			// is compared by its size alone: it lands after the peer's equal-length rewrite too (no request outcome gives
+			// the owner overwrite authority it did not hold before). Before receipts, the title's second attempt read
+			// the row back instead, through a fallback that answered success from the row's title when the update
+			// changed no row; the store has no such fallback now.
 			expect(result).toEqual({
 				title: "ok",
 				titleStored: "mine: a title set once",

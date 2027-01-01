@@ -123,8 +123,8 @@ export class TranscriptTreeCopyError extends Error {
  * destination (one the filesystem copy of the artifacts directory already
  * placed, one written there since, or one an earlier placement of this copy
  * took) wins. Returns the files it copied. A copy that fails does not stop the
- * others (r6 section 13, 06:11Z): once each was tried, one
- * {@link TranscriptTreeCopyError} names every transcript that failed.
+ * others: once each was tried, one {@link TranscriptTreeCopyError} names every
+ * transcript that failed.
  */
 export async function copyTranscriptTree(
 	storage: SessionStorage,

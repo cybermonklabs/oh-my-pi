@@ -92,7 +92,7 @@ const LOCKING = /^(DELETE|UPDATE) | FOR UPDATE$/;
  * transaction, so the plan is the one the statement then runs with (on MySQL InnoDB's estimates change with every row
  * the transaction deletes). A transaction is one of the client's `transaction()`, or one the store opens on a
  * connection `reserve()` gave it (`START TRANSACTION` ... `COMMIT`): on MySQL and MariaDB every journal write runs so,
- * a session delete and a rename among them (r6 section 4).
+ * a session delete and a rename among them.
  */
 function heldBeforeCommit(
 	client: SqlSessionStorageClient,
@@ -2669,7 +2669,7 @@ for (const { isolation, sweep, purged } of [
 				...reserveWrapped(client, executor => executor),
 				async transaction(work) {
 					// The check's transactions: the delete's own runs on a connection reserve() gave it, as every journal
-					// write does on MySQL and MariaDB (r6 section 4), so it never comes here.
+					// write does on MySQL and MariaDB, so it never comes here.
 					if (!armed) return client.transaction(work);
 					if (++transactions === 1) {
 						if (sweep) swept = await sweepBlob();

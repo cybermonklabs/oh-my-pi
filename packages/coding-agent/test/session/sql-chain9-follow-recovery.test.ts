@@ -1,20 +1,22 @@
 /**
- * The follow's copy and recovery (r6 section 13, 06:11Z), on a SQL store that takes receipts.
+ * The follow's copy and recovery, on a SQL store that takes receipts.
  *
- * - U-a: a read answers with the bytes the store holds, never with the refusal of a write queued on its path before it,
- *   and a tree copy goes on after a transcript it could not copy, then fails once, naming each one.
- * - U-b2: a fresh file's create refused over a row another writer made, holding no entry of this manager, is recovered
- *   once: the session moves off it. A second such collision, at the sibling, is reported, as before: each flush
- *   sends the create again, and the store refuses it.
- * - U-b3: only a store that defers its synchronous publishes takes that rule. On file storage the same collision at
- *   open rejects the open, as before.
- * - U-c: only a lease refusal of the transcript's current file starts a parent follow. A late refusal of the file a
- *   follow has left starts none, so the transcript does not fork while its parent goes on in the same process.
+ * - A read behind a refused write: a read answers with the bytes the store holds, never with the refusal of a write
+ *   queued on its path before it, and a tree copy goes on after a transcript it could not copy, then fails once, naming
+ *   each one.
+ * - A fresh file over another writer's row: a fresh file's create refused over a row another writer made, holding no
+ *   entry of this manager, is recovered once: the session moves off it. A second such collision, at the sibling, is
+ *   reported, as before: each flush sends the create again, and the store refuses it.
+ * - A fresh file at open: only a store that defers its synchronous publishes takes that rule. On file storage the same
+ *   collision at open rejects the open, as before.
+ * - No follow for a file left: only a lease refusal of the transcript's current file starts a parent follow. A late
+ *   refusal of the file a follow has left starts none, so the transcript does not fork while its parent goes on in the
+ *   same process.
  *
- * The rows of a lost lease (U-a through the manager, U-b2 and U-c) run on PostgreSQL, MySQL and MariaDB only: a SQLite
- * claim is the process's OS lock (`#takeSqliteLock` in `SqlSessionStorage.claim`, sql-session-storage.ts:6233-6237),
- * which no store of a live process loses, so a parent there never moves off for a lost lease and no subagent
- * transcript follows it.
+ * The rows of a lost lease (the copy behind a late refused append, through the manager; a fresh file over another
+ * writer's row; no follow for a file left) run on PostgreSQL, MySQL and MariaDB only: a SQLite claim is the process's
+ * OS lock (`#takeSqliteLock` in `SqlSessionStorage.claim`, sql-session-storage.ts:6233-6237), which no store of a live
+ * process loses, so a parent there never moves off for a lost lease and no subagent transcript follows it.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -118,8 +120,8 @@ async function warningsDuring<T>(run: () => Promise<T>): Promise<{ result: T; wa
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 the follow's copy and recovery (${adapter})`, () => {
-		it("Read behind a refused write (r6 section 13, 06:11Z): a read queued behind an append the store refuses answers the bytes the store holds, not the append's refusal", async () => {
+	describe.skipIf(!url)(`The follow's copy and recovery (${adapter})`, () => {
+		it("Read behind a refused write: a read queued behind an append the store refuses answers the bytes the store holds, not the append's refusal", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(71);
 			let hold: HoldingClient | undefined;
@@ -163,7 +165,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await writer.close().catch(() => undefined);
 		}, 60_000);
 
-		it("Copy goes on after a failed transcript (r6 section 13, 06:11Z): a tree copy in which one transcript fails copies every other, then fails once, naming the one it could not copy", async () => {
+		it("Copy goes on after a failed transcript: a tree copy in which one transcript fails copies every other, then fails once, naming the one it could not copy", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const store = await db.open({ claims: false });
 			const from = db.dir.join("sessions", "source");
@@ -225,10 +227,11 @@ interface ForeignRowFollow {
 
 /**
  * A subagent whose parent moved off for a lost lease, and whose follow finds no copy at the parent's copy: the copy of
- * its transcript fails. Right after the follow reads the file there as absent, another writer makes an empty row at
- * it, so the follow's create is refused (U-b2, r6 section 13, 07:10Z). With `collideAtSibling`, another writer makes
- * an empty row at the sibling the recovery moves to as well, before the first statement that names it is sent. With
- * `copyAtTarget`, the row made at the parent's copy is the subagent transcript as stored, as a copy that lands late.
+ * its transcript fails. Right after the follow reads the file there as absent, another writer makes an empty row at it,
+ * so the follow's create is refused (a fresh file's create refused over a row that holds no entry of this manager is
+ * recovered once per file: the transcript moves off it). With `collideAtSibling`, another writer makes an empty row at
+ * the sibling the recovery moves to as well, before the first statement that names it is sent. With `copyAtTarget`, the
+ * row made at the parent's copy is the subagent transcript as stored, as a copy that lands late.
  */
 async function followOverForeignRow(
 	db: LeaseDb,
@@ -351,8 +354,8 @@ function answerName(run: Promise<unknown>): Promise<string> {
 /** The first line of a session file another writer makes where a new session is about to write its first. */
 const OTHER_WRITERS_HEADER = `${JSON.stringify({ type: "session", version: 3, id: "another-writer", timestamp: "2027-01-01T00:00:00.000Z", cwd: "/elsewhere" })}\n`;
 
-describe("CHAIN9 a fresh file's collision at open, file storage", () => {
-	it("Fresh file at open, file storage (r6 section 13, 08:32Z): another writer makes the file between the load and the first write; the open rejects with SessionWriteConflictError, and the other writer's file is kept", async () => {
+describe("A fresh file's collision at open, file storage", () => {
+	it("Fresh file at open, file storage: another writer makes the file between the load and the first write; the open rejects with SessionWriteConflictError, and the other writer's file is kept", async () => {
 		using dir = TempDir.createSync("@omp-chain9-fresh-open-");
 		const sessionDir = dir.join("sessions");
 		const sessionFile = path.join(sessionDir, "raced.jsonl");
@@ -387,8 +390,8 @@ describe("CHAIN9 a fresh file's collision at open, file storage", () => {
 });
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 a fresh file's collision at open (${adapter})`, () => {
-		it("Fresh file at open, SQL (r6 section 13, 08:32Z): another writer makes the row between the load and the first write; the open resolves, the session moves off once to a sibling, its entry is stored there once, and the other writer's row is kept", async () => {
+	describe.skipIf(!url)(`A fresh file's collision at open (${adapter})`, () => {
+		it("Fresh file at open, SQL: another writer makes the row between the load and the first write; the open resolves, the session moves off once to a sibling, its entry is stored there once, and the other writer's row is kept", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const store = await db.open({ lease: STILL });
 			const sessionDir = db.dir.join("sessions", "raced");
@@ -449,8 +452,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 }
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 the follow's copy and recovery, lost lease (${adapter})`, () => {
-		it("Copy behind a late refused append (r6 section 13, 06:11Z): a subagent append queued before the parent's move-off and refused after the copy starts reading leaves the copy whole: every transcript is copied, and the follow reads the copy", async () => {
+	describe.skipIf(!url)(`The follow's copy and recovery, lost lease (${adapter})`, () => {
+		it("Copy behind a late refused append: a subagent append queued before the parent's move-off and refused after the copy starts reading leaves the copy whole: every transcript is copied, and the follow reads the copy", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			let sid = "";
 			let hold: HoldingClient | undefined;
@@ -559,7 +562,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("Fresh file over another writer's row (r6 section 13, 07:10Z): the follow finds no copy, another writer makes an empty row at the parent's copy, and the follow's create is refused; the recovery moves the transcript off that row once, every entry is stored once, and later flushes send SQL again", async () => {
+		it("Fresh file over another writer's row: the follow finds no copy, another writer makes an empty row at the parent's copy, and the follow's create is refused; the recovery moves the transcript off that row once, every entry is stored once, and later flushes send SQL again", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const follow = await followOverForeignRow(db, { collideAtSibling: false });
 			const { subagent } = follow;
@@ -604,7 +607,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("Second collision stays latched (r6 section 13, 07:10Z): after the recovery moved the transcript off another writer's row at the parent's copy, another writer's row at the sibling too is reported, as before: the transcript does not move again, and each later flush sends its create again, which the store refuses", async () => {
+		it("Second collision stays latched: after the recovery moved the transcript off another writer's row at the parent's copy, another writer's row at the sibling too is reported, as before: the transcript does not move again, and each later flush sends its create again, which the store refuses", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const follow = await followOverForeignRow(db, { collideAtSibling: true });
 			const { subagent } = follow;
@@ -626,7 +629,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					read: follow.read(),
 					refused,
 					flushed,
-					// As at d74: a latched create is not refused in the client; each flush sends it, and the store refuses it.
+					// As before: the client does not refuse a latched create; each flush sends it, and the store refuses it.
 					sentAgain: sent > 0,
 					at: subagent.getSessionFile() === follow.sibling() ? "the sibling" : subagent.getSessionFile(),
 					sibling: (await db.row(follow.sibling()!))?.content,
@@ -647,7 +650,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("Fresh file holding this manager's entries (r6 section 13, 07:10Z): the follow finds no copy, then the subagent transcript lands at the parent's copy before the follow's create, which is refused; a row that holds an entry this manager wrote is not taken, and the conflict is reported, as before", async () => {
+		it("Fresh file holding this manager's entries: the follow finds no copy, then the subagent transcript lands at the parent's copy before the follow's create, which is refused; a row that holds an entry this manager wrote is not taken, and the conflict is reported, as before", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const follow = await followOverForeignRow(db, { collideAtSibling: false, copyAtTarget: true });
 			const { subagent } = follow;
@@ -686,7 +689,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("No follow for a file left (r6 section 13, 06:11Z): a subagent append refused after its follow moved it to the parent's copy starts no second follow; the transcript stays in the copy while the parent goes on in the same process", async () => {
+		it("No follow for a file left: a subagent append refused after its follow moved it to the parent's copy starts no second follow; the transcript stays in the copy while the parent goes on in the same process", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const store = await db.open({ lease: STILL });
 			const parent = SessionManager.create(

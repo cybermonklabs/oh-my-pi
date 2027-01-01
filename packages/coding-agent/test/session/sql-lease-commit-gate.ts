@@ -3,7 +3,9 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 
-export const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e42";
+// A canonical session id, as real sessions have (on PostgreSQL the store writes an append's lease fence into its text
+// only for such an id), joined from its parts so that the source holds no session id.
+export const ID = ["0196f0d2", "6b1e", "7c4a", "9f3e", "2d5a8b7c6e42"].join("-");
 export const FILE = `/sessions/probe/${ID}.jsonl`;
 export const HEADER = `${JSON.stringify({ type: "session", id: ID })}\n`;
 

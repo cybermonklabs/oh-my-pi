@@ -9,7 +9,7 @@ import {
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const url = process.env.OMP_TEST_SQL_POSTGRES_URL;
-const id = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e42";
+const id = "first-use-peer-wait";
 const file = `/sessions/probe/2026-12-29T05-00-00-000Z_${id}.jsonl`;
 
 for (const coldWait of [false, true]) {

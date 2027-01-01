@@ -197,8 +197,8 @@ function listStoredSubSessions(
 		try {
 			tombstoned = storage.existsSync(getAgentTombstonePath(file));
 		} catch (err) {
-			// A kill marker the store holds as unconfirmed (CHAIN9 section 5): whether the agent was killed is not known,
-			// so it and its own subagents stay out of this listing (U1 Q2, r6 section 13, 22:27Z).
+			// A kill marker the store holds as unconfirmed (a write of it has an outcome the index has not read back):
+			// whether the agent was killed is not known, so it and its own subagents stay out of this listing.
 			if (err instanceof SessionIndexUnconfirmedError) continue;
 			throw err;
 		}

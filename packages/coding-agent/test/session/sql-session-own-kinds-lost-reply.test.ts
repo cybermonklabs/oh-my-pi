@@ -1,25 +1,25 @@
 /**
- * The store's own writes after a lost reply (CHAIN9 design section 9 and 9a): for each kind, the reply of a write
+ * The store's own writes, which take no receipt, after a lost reply: for each kind, the reply of a write
  * that committed is lost, the caller runs it again, and the rows the store holds and the answer the caller sees are
  * asserted. PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL` name throwaway
  * databases (MariaDB when the MySQL URL names one); SQLite always.
  *
  * SQLite has no committed write with a lost reply (see `sql-lost-reply-fault.ts`): its arm of each blob row takes
  * the failure SQLite does have, a `COMMIT` refused busy, and asserts that state instead. SQLite has no lease table
- * (claims are an in-process lock), so the lease rows run on PostgreSQL and MySQL, and OK0 asserts that SQLite's
- * claim, sweep and release send no lease statement.
+ * (claims are an in-process lock), so the lease rows run on PostgreSQL and MySQL, and a SQLite row asserts that
+ * SQLite's claim, sweep and release send no lease statement.
  *
- * - OK1 claim: `acquire` answers a handle, not an error; a peer's claim is refused; the first write claims again and
+ * - Claim: `acquire` answers a handle, not an error; a peer's claim is refused; the first write claims again and
  *   lands; one lease row of this holder.
- * - OK2 beat: the next beats keep the row fresh and the claim held.
- * - OK4 lease sweep (PostgreSQL, MySQL, MariaDB 10.6 or later): a second sweep is a fresh pass; the expired rows
- *   gone, the live rows kept.
- * - OK6 verified-key repair: a second pass leaves the row hashing to its key.
- * - OK7 references under the row-revision gate (CHAIN9 section 9a): a retry at an old revision inserts nothing and
- *   answers stale, after a rewrite and after a title-only update; at the current revision it inserts the reference.
- * - OK7m the completion mark: marked once.
- * - OK9 the orphan check after a delete: the delete stands; gc's sweep removes the blob.
- * - OK0 (SQLite): no lease statement.
+ * - Beat: the next beats keep the row fresh and the claim held.
+ * - Lease sweep (PostgreSQL, MySQL, MariaDB 10.6 or later): a second sweep is a fresh pass; the expired rows gone,
+ *   the live rows kept.
+ * - Verified-key repair: a second pass leaves the row hashing to its key.
+ * - References under the row-revision gate: a retry at an old revision inserts nothing and answers stale, after a
+ *   rewrite and after a title-only update; at the current revision it inserts the reference.
+ * - The completion mark: marked once.
+ * - The orphan check after a delete: the delete stands; gc's sweep removes the blob.
+ * - SQLite: no lease statement.
  */
 import { describe, expect, it } from "bun:test";
 import {
@@ -99,7 +99,7 @@ const blobDelete = (db: LeaseDb) => (query: string) =>
 describe("the store's own writes after a lost reply", () => {
 	for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		describe.skipIf(!url)(`${adapter} leases`, () => {
-			it("OK1: a claim whose reply is lost answers a handle; a peer is refused; the first write claims again and lands", async () => {
+			it("a claim whose reply is lost answers a handle; a peer is refused; the first write claims again and lands", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(1);
 				const writer = await db.open({ claims: false });
@@ -141,7 +141,7 @@ describe("the store's own writes after a lost reply", () => {
 				}
 			}, 60_000);
 
-			it("OK2: a beat whose reply is lost; the next beats keep the row fresh and the claim held", async () => {
+			it("a beat whose reply is lost; the next beats keep the row fresh and the claim held", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(2);
 				const writer = await db.open({ claims: false });
@@ -174,7 +174,7 @@ describe("the store's own writes after a lost reply", () => {
 				}
 			}, 60_000);
 
-			it("OK4: a lease sweep whose reply is lost; a second sweep is a fresh pass; expired rows gone, live rows kept", async () => {
+			it("a lease sweep whose reply is lost; a second sweep is a fresh pass; expired rows gone, live rows kept", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(4);
 				const writer = await db.open({ claims: false });
@@ -220,7 +220,7 @@ describe("the store's own writes after a lost reply", () => {
 
 	for (const { adapter, url } of LEASE_BACKENDS) {
 		describe.skipIf(!url)(`${adapter} blobs and references`, () => {
-			it("OK6: a verified-key repair whose reply is lost; a second pass leaves the row hashing to its key", async () => {
+			it("a verified-key repair whose reply is lost; a second pass leaves the row hashing to its key", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const fault = lostReplyFault(adapter, query => WRITES.test(query) && query.includes(`${db.table}_blobs`));
 				// The store makes the blob table when it opens; the wrong row goes in after.
@@ -246,7 +246,7 @@ describe("the store's own writes after a lost reply", () => {
 				});
 			}, 60_000);
 
-			it("OK7: a reference retried at an old revision inserts nothing; at the current revision it inserts once", async () => {
+			it("a reference retried at an old revision inserts nothing; at the current revision it inserts once", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const bytes = Buffer.from(`a referenced image ${Bun.randomUUIDv7()}`);
 				const hash = sha256(bytes);
@@ -318,7 +318,7 @@ describe("the store's own writes after a lost reply", () => {
 				});
 			}, 60_000);
 
-			it("OK7m: the completion mark whose reply is lost; marking again leaves one mark", async () => {
+			it("the completion mark whose reply is lost; marking again leaves one mark", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const fault = lostReplyFault(
 					adapter,
@@ -339,7 +339,7 @@ describe("the store's own writes after a lost reply", () => {
 				}).toEqual({ lost: 1, first: "failed", second: "ok", marks: 1, complete: true });
 			}, 60_000);
 
-			it("OK9: a delete whose orphan check loses its reply: the delete stands, and gc's sweep removes the blob", async () => {
+			it("a delete whose orphan check loses its reply: the delete stands, and gc's sweep removes the blob", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const fault = lostReplyFault(adapter, query => blobDelete(db)(query));
 				const store = await db.open({ claims: false, wrap: client => lostReplyClient(client, adapter, fault) });
@@ -386,7 +386,7 @@ describe("the store's own writes after a lost reply", () => {
 
 	const sqlite = LEASE_BACKENDS.find(backend => backend.adapter === "sqlite");
 	it.skipIf(!sqlite?.url)(
-		"OK0: on SQLite a claim, a lease sweep and a release send no lease statement",
+		"on SQLite a claim, a lease sweep and a release send no lease statement",
 		async () => {
 			await using db = await openLeaseDb("sqlite", sqlite!.url!);
 			const s = session(10);

@@ -227,8 +227,9 @@ function setAssistantContent(metrics: AssistantMetrics, content: unknown): void 
  * roster latch so the next call retries — instead of masquerading as an
  * incomplete transcript. So does a stored transcript that another process
  * rewrote between two chunks of the read: what was read mixes two bodies.
- * So does a key the store holds as unconfirmed (CHAIN9 section 5): neither its
- * presence nor its absence is known until a reconcile reads it.
+ * So does a key the store holds as unconfirmed (a write of it has an outcome
+ * the index has not read back): neither its presence nor its absence is known
+ * until a reconcile reads it.
  */
 function isFilesystemError(error: unknown): boolean {
 	if (error instanceof SessionReadConflictError || error instanceof SessionIndexUnconfirmedError) return true;

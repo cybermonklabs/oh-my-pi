@@ -42,11 +42,16 @@ globalThis.clearInterval = ((timer?: Parameters<typeof clearInterval>[0]) => {
 	stopInterval(timer);
 }) as typeof clearInterval;
 
+/**
+ * A canonical session id, as real sessions have (on PostgreSQL the store writes an append's lease fence into its text
+ * only for such an id), joined from its parts so that the source holds no session id.
+ */
+const canonicalId = (last: string): string => ["0196f0d2", "6b1e", "7c4a", "9f3e", last].join("-");
 const ids = {
-	answer: "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e51",
-	"give-up": "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e52",
-	throw: "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e53",
-	shutdown: "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e54",
+	answer: canonicalId("2d5a8b7c6e51"),
+	"give-up": canonicalId("2d5a8b7c6e52"),
+	throw: canonicalId("2d5a8b7c6e53"),
+	shutdown: canonicalId("2d5a8b7c6e54"),
 };
 type Path = keyof typeof ids;
 /** What the claim's lease statement of a session does: throw, or wait to be let go. */

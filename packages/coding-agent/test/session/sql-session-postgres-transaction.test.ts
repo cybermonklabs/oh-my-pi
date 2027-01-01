@@ -193,7 +193,9 @@ const SCHEMA = [
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, mime_type TEXT, created_ms BIGINT NOT NULL)',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_rhash ON "public".omp_session_files_refs (sha256)',
-	// CHAIN9 section 4: the receipt table, `<table>_reqs` (U5, r6 section 13, 21:42Z), made after the reference table.
+	// The receipt table, `<table>_reqs`, in which every journal write commits a receipt, made after the reference
+	// table. Not `<table>_receipts`: the store allows table names of up to 57 characters, and that name would not fit
+	// in 63 bytes.
 	`CREATE TABLE IF NOT EXISTS "public".omp_session_files_reqs (request_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('done', 'void')), result TEXT)`,
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)',
 	'CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON "public".omp_session_leases (holder)',
@@ -317,7 +319,7 @@ interface FakeServer {
 	garbles: RegExp[];
 	/** How many heartbeat updates the server ran: in a one-shot each is committed with its message. */
 	renewals: number;
-	/** Committed receipt rows (CHAIN9 section 4): each request id with its state and result. */
+	/** Committed receipt rows: each request id with its state and result. */
 	receipts: Map<string, Receipt>;
 	/** Each session row's `xmin`, as its revision tag reads it: a new one at each write of the row. */
 	xmins: Map<string, number>;
@@ -579,7 +581,8 @@ function answer(
 	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path = `)) {
 		return reply(session === undefined ? [] : [{ path: session }]);
 	}
-	// A row's revision (CHAIN9 section 3): its size and its `xmin`, locked or not.
+	// A row's revision, which a request compares with what it expects under the row lock: its size and its `xmin`,
+	// locked or not.
 	if (sql.startsWith(`SELECT byte_len, CAST(xmin AS text) AS tag FROM ${SESSIONS} WHERE path = `)) {
 		const size = server.sessions.get(first);
 		return reply(size === undefined ? [] : [{ byte_len: size, tag: String(server.xmins.get(first) ?? 1) }]);
@@ -693,7 +696,8 @@ function answer(
 		return reply([{ path }]);
 	}
 
-	// The receipt table (CHAIN9 section 4). A row written in a block is the block's until its COMMIT.
+	// The receipt table, which a journal write's transaction reads first and writes last. A row written in a block is
+	// the block's until its COMMIT.
 	if (sql.startsWith(`SELECT state, result FROM ${RECEIPTS} WHERE request_id = `)) {
 		// The append's first round trip writes the id in as a literal.
 		const id = values === undefined ? /'([0-9a-f]{32})'/.exec(sql)?.[1] : first;
@@ -1086,7 +1090,7 @@ const HEARTBEAT_OPENING = pgOpening("write", PRESENT, postgresWriteIdleCapMs(FAS
 const READ_OPENING = pgOpening("read", PRESENT);
 const PROBE_OPENING = pgOpening("read", new Set());
 /**
- * A request's receipt gate (CHAIN9 section 4, first in its transaction): the id's lock, then its receipt read.
+ * A request's receipt gate, first in its transaction: the id's lock, then its receipt read.
  */
 const RECEIPT_GATE = [
 	expect.stringMatching(
@@ -1103,13 +1107,13 @@ const RECEIPT_GATE_LITERAL = [
 ];
 /**
  * The delete of one released receipt, inside the next journal write's transaction right after its receipt gate, the id
- * written in (CHAIN9 section 4b; r6 section 13, 02:19Z).
+ * written in, so the delete commits or rolls back with that write.
  */
 const RELEASED_DELETE = /^DELETE FROM "public"\.omp_session_files_reqs WHERE request_id IN \('[0-9a-f]{32}'\)$/;
 /** The session row's revision, locked: a request's expectation check before its work, and its result after it. */
 const LOCK_REVISION =
 	/^SELECT byte_len, CAST\(xmin AS text\) AS tag FROM "public"\.omp_session_files WHERE path = \$1 FOR UPDATE$/;
-/** A request's `done` receipt with its result, its transaction's last statement (CHAIN9 section 4). */
+/** A request's `done` receipt with its result, its transaction's last statement. */
 const RECEIPT_DONE =
 	/^INSERT INTO "public"\.omp_session_files_reqs \(request_id, state, result\) VALUES \(\$1, 'done', \$2\)$/;
 /** An append's statements after its first round trip: the append, its `done` receipt, and `COMMIT`. */
@@ -1124,7 +1128,7 @@ const TITLE_FROM_CHECK = [
 	expect.stringMatching(RECEIPT_DONE),
 	"COMMIT",
 ];
-/** A title update's transaction: a request (CHAIN9 sections 3 and 4). */
+/** A title update's transaction: a request, with its receipt gate, its expectation check and its result. */
 const TITLE_TRANSACTION = [WRITE_OPENING, READ_ONLY_SETTINGS, ...RECEIPT_GATE, ...TITLE_FROM_CHECK];
 
 /** Stores the tests opened; each test's end gives back their claims. */
@@ -1178,7 +1182,7 @@ async function expectOneRepair(script: ConnectionScript, sent: string[], sqlstat
 	expect(ends(next)).toEqual({ releases: 1, closes: 0 });
 }
 
-/** `connection` ran a settle (CHAIN9 section 4) that inserted `void`, read it, committed and was released. */
+/** `connection` ran the settle of a request by its id: it inserted `void`, read it, committed and was released. */
 function expectVoidSettle(connection: Connection | undefined): void {
 	const sent = sqls(connection);
 	expect(sent.some(sql => /^INSERT INTO "public"\.omp_session_files_reqs .*'void'.* DO NOTHING$/.test(sql))).toBe(
@@ -1273,7 +1277,7 @@ describe("the transaction runner's state table", () => {
 			SessionWriteConflictError,
 		);
 		const [write] = conflict.fake.connections.slice(conflict.from);
-		// A request: its receipt gate, then its expectation check, before the size check (CHAIN9 sections 3 and 4).
+		// A request: its receipt gate, then its expectation check, before the size check.
 		expect(sqls(write)).toEqual([
 			WRITE_OPENING,
 			READ_ONLY_SETTINGS,
@@ -1285,8 +1289,8 @@ describe("the transaction runner's state table", () => {
 		expect(ends(write)).toEqual({ releases: 1, closes: 0 });
 	});
 
-	// CHAIN9 section 4: a COMMIT answered by anything but the commit proof is settled at once by its id; here the
-	// settle inserts `void`, and the call answers it.
+	// A COMMIT answered by anything but the commit proof (the COMMIT query resolves with no error, and its answer is
+	// not PostgreSQL's ROLLBACK) is settled at once by its id; here the settle inserts `void`, and the call answers it.
 	it("8. committing, COMMIT answers ROLLBACK: release(), the settle on a new connection answers void", async () => {
 		const { fake, storage, from } = await openOnFake();
 		fake.script({ commit: "answers ROLLBACK" });
@@ -1315,7 +1319,7 @@ describe("the transaction runner's state table", () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
 		fake.script({ commit: "ends" });
-		// CHAIN9 section 4: a COMMIT with no answer is settled at once by its id: the fake committed nothing, so `void`.
+		// A COMMIT with no answer is settled at once by its id: the fake committed nothing, so `void`.
 		await expect(storage.updateSessionTitle(FILE, TITLE)).rejects.toBeInstanceOf(SessionWriteVoidError);
 		const [ended, settle, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
@@ -1364,7 +1368,8 @@ describe("the transaction runner's state table", () => {
 		const repairs = watchRepairs();
 		const { fake, storage } = await openOnFake();
 		const attempts = REPAIRLESS_RETRIES + 1;
-		// The reference carries the revision of the transcript (CHAIN9 section 9a), read before the refusals start.
+		// The reference carries the revision of the transcript, read before the refusals start: it inserts only while
+		// the session row is at that revision.
 		const at = await storage.readStoredRevision!(FILE);
 		const from = fake.connections.length;
 		// From now on every opening is refused, as on connections left with `cloudsql_session_read_only = locked`.
@@ -1474,7 +1479,8 @@ describe("the transaction runner's state table", () => {
 				timestamp: 0,
 			},
 		};
-		// An open references the blobs at the revision it read the transcript at (CHAIN9 section 9a).
+		// An open references the blobs at the revision it read the transcript at: a reference inserts only while the
+		// session row is at that revision.
 		const at = await storage.readStoredRevision!(FILE);
 		const read = fake.connections.length;
 		// The read of the blobs' sizes answers; from the first land on, every write's opening is refused.
@@ -1708,8 +1714,7 @@ describe("the lease", () => {
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
 		const claimed = fake.connections.length;
 		await storage.updateSessionTitle(FILE, TITLE);
-		// The receipt gate before the fence, the request's expectation check and result around the work (CHAIN9
-		// sections 3 and 4).
+		// The receipt gate before the fence, the request's expectation check and result around the work.
 		expect(sqls(fake.connections[claimed])).toEqual([
 			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
@@ -1720,8 +1725,8 @@ describe("the lease", () => {
 			...TITLE_FROM_CHECK,
 		]);
 		// A session this store holds no claim on: its shared lock, then the other holders' leases. The first update's
-		// receipt, released, is deleted inside this write's transaction, right after its receipt gate (CHAIN9 section 4b;
-		// r6 section 13, 02:19Z).
+		// receipt, released, is deleted inside this write's transaction, right after its receipt gate, so the delete
+		// commits or rolls back with this write.
 		const unclaimed = fake.connections.length;
 		await storage.updateSessionTitle(OTHER_FILE, TITLE);
 		const titled = fake.connections
@@ -1751,7 +1756,7 @@ describe("the lease", () => {
 		const [append, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		const [first, ...rest] = sqls(append);
-		// The receipt gate goes first, its id written in (CHAIN9 section 4), then the fence.
+		// The receipt gate goes first, its id written in, then the fence.
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; `;
 		expect(first?.startsWith(begun)).toBe(true);
 		expect(first?.slice(begun.length).split("; ")).toEqual([
@@ -1805,7 +1810,7 @@ describe("the lease", () => {
 		const [refused, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		const [first, ...rest] = sqls(refused);
-		// The receipt gate goes first, its id written in (CHAIN9 section 4), then the fence.
+		// The receipt gate goes first, its id written in, then the fence.
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; `;
 		expect(first?.startsWith(begun)).toBe(true);
 		expect(first?.slice(begun.length).split("; ")).toEqual([
@@ -2162,7 +2167,7 @@ describe("a read-only default the session keeps", () => {
 		expect(more).toEqual([]);
 		// An append checks the setting in its first round trip, one simple query with its opening, before any fence;
 		// the COMMIT after the check's error ends the transaction it aborted, answering ROLLBACK.
-		// The receipt gate travels with it (CHAIN9 section 4), after the check: the check's error stops the query there.
+		// The receipt gate travels with it, after the check: the check's error stops the query there.
 		const [first, ...rest] = sqls(refused);
 		expect(first?.startsWith(`${WRITE_OPENING}; ${READ_ONLY_CHECK}; `)).toBe(true);
 		expect(first?.slice(`${WRITE_OPENING}; ${READ_ONLY_CHECK}; `.length).split("; ")).toEqual(RECEIPT_GATE_LITERAL);
@@ -2178,8 +2183,8 @@ describe("the client", () => {
 		expect(fake.bare).toEqual([]);
 	});
 
-	// CHAIN9 section 4: MySQL and MariaDB journal writes run on a reserved connection, their COMMIT handed over by the
-	// store; a client without reserve() is refused at start-up.
+	// MySQL and MariaDB journal writes run on a reserved connection, their COMMIT handed over by the store; a client
+	// without reserve() is refused at start-up.
 	it("a MySQL client without reserve() is refused at open", async () => {
 		const sent: string[] = [];
 		const client: SqlSessionStorageClient = {
@@ -2353,7 +2358,7 @@ const OPERATIONS = {
 			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
 	},
-	// No appendBatch: the backend method is deleted (r6 section 13, 03:57Z).
+	// No appendBatch: the backend has no such method, and each append is one request in one transaction.
 	readChunks: {
 		async drive(fake) {
 			// A session of two bytes: the first query reads its size and where its parts start, a page reads them.
@@ -2400,7 +2405,7 @@ const OPERATIONS = {
 	settleRequest: {
 		async drive(fake) {
 			const storage = await claiming(fake);
-			// The title update's COMMIT gets no answer: the store settles the request by its id at once (CHAIN9 section 4).
+			// The title update's COMMIT gets no answer: the store settles the request by its id at once.
 			fake.script({ commit: "ends" });
 			await expect(storage.updateSessionTitle(FILE, TITLE)).rejects.toBeInstanceOf(SessionWriteVoidError);
 		},
@@ -2416,13 +2421,13 @@ const OPERATIONS = {
 		async drive(fake) {
 			const storage = await claiming(fake);
 			// The first update's answer was the owner's: its receipt is released, and the next journal write deletes it
-			// (CHAIN9 section 4b).
+			// inside its own transaction.
 			await storage.updateSessionTitle(FILE, TITLE);
 			await storage.updateSessionTitle(FILE, { ...TITLE, title: "another title" });
 			await storage.drain();
 		},
-		// PostgreSQL writes the released ids into the statement, each checked as 32 lower-case hex digits, with no bound
-		// values (r6 section 13, 02:19Z, condition 1).
+		// PostgreSQL writes the released ids into the statement, with no bound values: the function that builds the
+		// text checks each id as 32 lower-case hex digits and throws on any other.
 		sites: [[RELEASED_DELETE, "write"]],
 	},
 	truncate: {
@@ -2538,12 +2543,13 @@ const OPERATIONS = {
 		async drive(fake) {
 			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			const storage = await claiming(fake);
-			// The reference carries the revision of the transcript the hashes were read from (CHAIN9 section 9a).
+			// The reference carries the revision of the transcript the hashes were read from, and inserts only while
+			// the session row is at that revision.
 			const at = await storage.readStoredRevision!(FILE);
 			expect(await storage.blobTier.reference(FILE, [ICON_HASH], at)).toBe(true);
 		},
 		sites: [
-			// The revision gate under which a reference inserts (CHAIN9 section 9a).
+			// The revision gate under which a reference inserts: the session row, locked shared, and its revision.
 			[
 				/^SELECT byte_len, CAST\(xmin AS text\) AS tag FROM "public"\.omp_session_files WHERE path = \$1 FOR SHARE$/,
 				"write",
@@ -2557,7 +2563,8 @@ const OPERATIONS = {
 			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			fake.server.foreign.add(ID);
 			const storage = await claiming(fake);
-			// The backfill carries the revision of the transcript the hashes were read from (CHAIN9 section 9a).
+			// The backfill carries the revision of the transcript the hashes were read from, and inserts only while the
+			// session row is at that revision.
 			const at = await storage.readStoredRevision!(FILE);
 			fake.server.readOnly = { setting: "on", reset_val: "on" };
 			await expect(storage.blobTier.backfillReferences!(FILE, [ICON_HASH], at)).rejects.toThrow(READ_ONLY_REFUSAL);
@@ -2568,7 +2575,7 @@ const OPERATIONS = {
 			expect(fake.server.claimed.has(ID)).toBe(false);
 		},
 		sites: [
-			// The revision gate under which a reference inserts (CHAIN9 section 9a).
+			// The revision gate under which a reference inserts: the session row, locked shared, and its revision.
 			[
 				/^SELECT byte_len, CAST\(xmin AS text\) AS tag FROM "public"\.omp_session_files WHERE path = \$1 FOR SHARE$/,
 				"write",

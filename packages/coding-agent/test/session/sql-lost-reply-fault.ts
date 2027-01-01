@@ -13,9 +13,9 @@
  * the `COMMIT` is refused busy (`SQLITE_BUSY`) before it runs, the transaction stays open, and the store rolls it
  * back. `committed` tells a row which one it got. With `sqliteAfterCommit` the SQLite fault is the post-commit loss too:
  * the `COMMIT` runs, then its answer is lost; the store's `ROLLBACK` then finds no transaction, which the store reads
- * as a `COMMIT` handed over with no answer (CHAIN9 r6 section 10 item 6: SQLite journal writes take receipts).
+ * as a `COMMIT` handed over with no answer (SQLite journal writes take receipts, as on the other engines).
  *
- * The settle of a request (CHAIN9 section 4) is its `void` insert into `<table>_reqs` and the transaction around it:
+ * The settle of a request is its `void` insert into `<table>_reqs` and the transaction around it:
  * `blockSettle` fails each one before it is sent (the settle cannot run), `loseSettleReply` loses the answer of the
  * next one's `COMMIT` after it ran, and `holdSettle` holds each one before it is sent. `rollBack` sends `ROLLBACK`
  * in place of the armed write's `COMMIT` and loses that answer: the server rolled the attempt back. `sent` records

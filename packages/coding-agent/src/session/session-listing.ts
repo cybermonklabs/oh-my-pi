@@ -1201,7 +1201,8 @@ async function readSessionHeads(files: readonly string[], storage: SessionStorag
  */
 /**
  * Whether the primary of a backup is present for {@link recoverOrphanedBackups}. A primary the store holds as
- * unconfirmed (CHAIN9 section 5) counts as present: a backup never replaces it (U1 Q2, r6 section 13, 22:27Z).
+ * unconfirmed (a write of it has an outcome the index has not read back) counts as present: it may hold newer bytes
+ * than any backup, so a backup never replaces it.
  */
 function primaryPresentOrUnconfirmed(storage: SessionStorage, primaryPath: string): boolean {
 	try {
@@ -1222,8 +1223,8 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 	if (backups.length === 0) return;
 	// For each primary path, pick the newest backup (highest mtime) as the recovery source.
 	const candidates = new Map<string, { backup: string; mtimeMs: number }>();
-	// Primaries with a backup the store holds as unconfirmed (CHAIN9 section 5): which backup is newest is not known, so
-	// none is promoted in this pass.
+	// Primaries with a backup the store holds as unconfirmed: which backup is newest is not known, so none is promoted
+	// in this pass.
 	const unconfirmed = new Set<string>();
 	for (const backup of backups) {
 		const name = path.basename(backup);
@@ -3636,7 +3637,8 @@ async function sessionsInProjectDirs(
 		try {
 			return !storage.existsSync(`${path.dirname(file)}.jsonl`);
 		} catch (err) {
-			// An owner the store holds as unconfirmed (CHAIN9 section 5) leaves its file out of this pass (U1 Q2, r6 section 13, 22:27Z).
+			// An owner the store holds as unconfirmed (a write of it has an outcome the index has not read back) may be
+			// present, so its file is left out of this pass, as an owned file is.
 			if (err instanceof SessionIndexUnconfirmedError) return false;
 			throw err;
 		}
@@ -3731,8 +3733,8 @@ async function hasExactSessionId(files: string[], sessionId: string, storage: Se
 			try {
 				size = storage.statSync(file).size;
 			} catch (err) {
-				// A journal the store holds as unconfirmed (CHAIN9 section 5) may hold the id: the resolve fails until the
-				// settle decides, and never answers "create" for it.
+				// A journal the store holds as unconfirmed may hold the id: the resolve fails until the settle decides, and
+				// never answers "create" for it.
 				if (err instanceof SessionIndexUnconfirmedError) throw err;
 				return false;
 			}
@@ -3780,8 +3782,8 @@ export async function resolveExplicitSessionId(
 		if (ownDir !== undefined && resolved.startsWith(ownDir)) rowsHere.push(file);
 		else if (resolved.startsWith(root)) rowsElsewhere.push(file);
 	}
-	// A file the id table names for the id that the store holds as unconfirmed (CHAIN9 section 5) may hold the id: the
-	// resolve fails until its settle decides, and never answers "create" for it (r6 section 13, 00:18Z, case B (b)).
+	// A file the id table names for the id that the store holds as unconfirmed may hold the id: the resolve fails until
+	// its settle decides, and never answers "create" for it.
 	const heldByRows = async (files: readonly string[]): Promise<boolean> => {
 		const unconfirmed = files.find(file => storage.isUnconfirmed?.(file) === true);
 		if (unconfirmed !== undefined) throw new SessionIndexUnconfirmedError(unconfirmed);

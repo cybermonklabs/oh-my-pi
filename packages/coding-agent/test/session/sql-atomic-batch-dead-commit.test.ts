@@ -92,8 +92,8 @@ const ROW_LOCK = /^SELECT byte_len(?:, .+? AS tag)? FROM /;
 
 /**
  * Whether `query` writes rows: a row lock after it in the same transaction is no check (see `marksTarget`). A write of
- * the receipt table is not one: the delete of released receipts goes first in a journal write's transaction, before
- * its checks (r6 section 4b).
+ * the receipt table is not one: the delete of released receipts goes first in a journal write's transaction, right
+ * after its receipt gate and before its checks.
  */
 function writesRows(query: string): boolean {
 	return /^\s*(?:INSERT|UPDATE|DELETE)\b/i.test(query) && !/_reqs\b/.test(query);
@@ -194,8 +194,8 @@ abstract class CommitHold {
 	/** How many connections {@link occupyPool} took. */
 	poolTaken = 0;
 	/**
-	 * How many statements naming the session, or the store's receipts (a settle's, r6 section 4), the store's client sent
-	 * after the lost answer, while held.
+	 * How many statements naming the session, or the store's receipts (a settle's, which names the request's id), the
+	 * store's client sent after the lost answer, while held.
 	 */
 	storeSentWhileHeld = 0;
 	/** Those statements, each with when it was sent, in ms after the lost answer. */
@@ -209,7 +209,8 @@ abstract class CommitHold {
 	/**
 	 * How long the answer of the first read that shows the held write waits before the store's client gets it. On a
 	 * receipt store that read is the settle's read of the request's receipt: the settle decides the lost write within its
-	 * deadline (r6 sections 3 and 4), and no read of the session's bytes decides it (r6 section 6).
+	 * deadline, and no read of the session's bytes decides it: a store that takes receipts never reads a failure back
+	 * by bytes.
 	 */
 	readbackDelayMs = 0;
 	/** How many reads showed the held write: reads of the session's rows, and settle reads that found its receipt. */
@@ -473,7 +474,7 @@ abstract class CommitHold {
 
 	/**
 	 * Whether `query` names the store's receipt table. A settle of the lost write names its request's receipt and that
-	 * request's id, not the session's path: its per-id lock, its insert and its read (r6 section 4).
+	 * request's id, not the session's path: its per-id lock, its insert and its read.
 	 */
 	#namesReceipts(query: string): boolean {
 		return new RegExp(`\\b${this.db.table}_reqs\\b`).test(query);
@@ -595,7 +596,7 @@ class PostgresHold extends CommitHold {
  * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
  * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write, and a fenced write on a
  * client that reserves connections, on a reserved connection of its own, its `START TRANSACTION` and `COMMIT` sent by
- * the store (r6 section 4): the store's release or close of that connection waits for the held COMMIT to end.
+ * the store: the store's release or close of that connection waits for the held COMMIT to end.
  */
 class MysqlHold extends CommitHold {
 	#gate = Promise.withResolvers<void>();
@@ -1472,8 +1473,8 @@ describe.skipIf(!legacyUrl)("a lost COMMIT on MySQL 5.7, with a store that does 
 });
 
 // A client without reserve() is refused at start-up on MySQL and MariaDB: every journal write runs on a reserved
-// connection, its COMMIT handed over by the store (r6 section 4). The refusal's row is in
-// sql-session-postgres-transaction.test.ts ("a MySQL or MariaDB client must provide reserve()").
+// connection, its COMMIT handed over by the store. The refusal's row is in sql-session-postgres-transaction.test.ts
+// ("a MySQL client without reserve() is refused at open").
 
 describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 	for (const landed of [true, false]) {

@@ -14,7 +14,7 @@ import { SQL } from "bun";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, reserveWrapped, STILL } from "./sql-session-lease-fixture";
 
 const url = LEASE_BACKENDS.find(backend => backend.adapter === "mysql")?.url;
-const HELD_ID = "01a1f000-0000-7000-8000-0000000005a0";
+const HELD_ID = "held-by-another-store";
 /** How many claims, and how many refused claims, the case counts over. */
 const CLAIMS = 40;
 

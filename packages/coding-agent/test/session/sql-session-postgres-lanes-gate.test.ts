@@ -225,7 +225,7 @@ describe("pgTransactionLane", () => {
 		bulk: [
 			"writeFull",
 			"writeFullStream",
-			// No appendBatch: it is deleted (r6 section 13, 03:57Z).
+			// No appendBatch: the backend has no such method, and each append is one request in one transaction.
 			"append",
 			"updateSessionTitle",
 			"remove",

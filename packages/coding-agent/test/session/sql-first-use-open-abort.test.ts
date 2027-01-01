@@ -8,7 +8,7 @@ import {
 import { logger } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
 
-const ids = ["0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e51", "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e52"];
+const ids = ["open-abort-1", "open-abort-2"];
 const fileOf = (id: string) => `/sessions/open-abort/2026-12-29T09-00-00-000Z_${id}.jsonl`;
 
 /** A store opened on first use whose first CREATE TABLE answer is held until `answer()`. */

@@ -620,7 +620,8 @@ async function copyArtifactsInto(
 			storage instanceof FileSessionStorage ? "*.jsonl" : "*",
 		);
 	} catch (error) {
-		// One warning for the whole tree: it names each transcript that was not copied (r6 section 13, 06:11Z).
+		// One warning for the whole tree: the copy goes on past a transcript it could not copy, and the warning names
+		// each transcript that was not copied.
 		logger.warn("Failed to copy subagent transcripts", {
 			sourceArtifactsDir: sourceStoredDir,
 			destinationArtifactsDir,
@@ -1984,7 +1985,7 @@ interface UnansweredFirstPublishes {
 	readonly bodies: SessionBodyDigest[];
 	/**
 	 * On a store that takes receipts, the requests of those writes whose outcome was unknown, with the byte length each
-	 * sent: they settle by id, never by a read of bytes (CHAIN9 section 6).
+	 * sent: they settle by id, never by a read of bytes.
 	 */
 	readonly requests: { readonly handle: SessionWriteHandle; readonly bytes: number }[];
 }
@@ -2609,8 +2610,8 @@ export class SessionManager {
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
 	/**
-	 * Appended chunks whose request's outcome is unknown (CHAIN9 section 8): storage is not proven to hold them until
-	 * its settle answers, so {@link flush} rejects with the latched failure while one is here.
+	 * Appended chunks whose request's outcome is unknown: storage is not proven to hold them until its settle answers,
+	 * so {@link flush} rejects with the latched failure while one is here.
 	 */
 	readonly #unknownAppends = new Set<Promise<void>>();
 	/** Only a whole rewrite makes the file hold the entries as they are: one was edited in place since the last rewrite. */
@@ -2751,8 +2752,8 @@ export class SessionManager {
 	 */
 	#heldMovedOff = false;
 	/**
-	 * The held publication whose outcome was unknown (CHAIN9 sections 6 and 8): the next held send settles its request
-	 * by id before any body match, and a request that landed counts as sent.
+	 * The held publication whose outcome was unknown: the next held send settles its request by id before any body
+	 * match, and a request that landed counts as sent.
 	 */
 	#heldUnknown:
 		| { readonly file: string; readonly handle: SessionWriteHandle; readonly body: SessionFileBody }
@@ -2933,8 +2934,8 @@ export class SessionManager {
 	readonly #movedOffFrom = new Set<string>();
 	/**
 	 * The files met where this manager expected none whose conflict a recovery took ({@link #freshConflict}), and the
-	 * siblings those recoveries moved it to: such a conflict at any of them is reported, as before, so a colliding
-	 * sibling cannot move again (r6 section 13, 07:10Z).
+	 * siblings those recoveries moved it to: such a conflict at any of them is reported, not recovered, so the recovery
+	 * runs at most once per file and a colliding sibling cannot move again.
 	 */
 	readonly #freshConflictFiles = new Set<string>();
 	/** Write conflicts a recovery took over: the store's drain reports them again, and they are no failure. */
@@ -3051,7 +3052,7 @@ export class SessionManager {
 			if (this.#detachedWriterCloses?.size) await Promise.all(this.#detachedWriterCloses);
 			await this.#drainAndCloseWriter();
 			// The synchronous check below reads the store's view of the file: an unconfirmed key is reconciled first, and
-			// stays refused only while a request of it is ambiguous (CHAIN9 section 5; U1 Q1, r6 section 13, 22:27Z).
+			// stays refused only while a request of it is ambiguous.
 			const file = this.#sessionFile;
 			if (file && this.#storage.isUnconfirmed?.(file)) await this.#storage.reconcile?.([file]);
 			this.verifyProjectJournal([]);
@@ -3205,8 +3206,8 @@ export class SessionManager {
 			const root = file ? sessionLeaseRoot(file) : undefined;
 			const subagent = !!file && !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
 			if (subagent && ofCurrentFile) this.#parentLeaseRefusedFile = file;
-			// Only a refusal of the current file starts a follow (r6 section 13, 06:11Z): a late refusal of a file this
-			// transcript has already left, a follow done, would follow a parent that did not move and fork it.
+			// Only a refusal of the current file starts a follow: a late refusal of a file this transcript has already
+			// left, a follow done, would follow a parent that did not move and fork it.
 			if (
 				(ofCurrentFile && this.#followParentMove()) ||
 				subagent ||
@@ -3970,10 +3971,9 @@ export class SessionManager {
 		);
 		// The size check below is synchronous: a key-indexed store answers it only for a path it loaded.
 		await this.#storage.load?.({ paths: [next] });
-		// On a store that compares tags, the revision the parent's copy left at `next`, read once now that it landed
-		// (CHAIN9 r6 section 13, Main 02:58Z): the publish below states it, so a change another writer makes
-		// to `next` before that publish is refused, not replaced unread. Read before the check below, so no wait comes
-		// between that check and the assignment.
+		// On a store that compares tags, the revision the parent's copy left at `next`, read once now that it landed:
+		// the publish below states it, so a change another writer makes to `next` before that publish is refused, not
+		// replaced unread. Read before the check below, so no wait comes between that check and the assignment.
 		const revision =
 			this.#storage.comparesTags && this.#storage.readStoredRevision
 				? await this.#storage.readStoredRevision(next)
@@ -4191,9 +4191,9 @@ export class SessionManager {
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is recovered once on
-	 * a store that defers its synchronous publishes (r6 section 13, 07:10Z and
-	 * 08:32Z): there the publish that meets it is queued, and the failure would
-	 * otherwise latch the session with nothing to tell it. The read back takes
+	 * a store that defers its synchronous publishes: there the publish that
+	 * meets it is queued, and the failure would otherwise latch the session
+	 * with nothing to tell it. The read back takes
 	 * the file only where it holds no entry this manager wrote, and moves the
 	 * session off a file that is not this session's ({@link #readSessionFileBack},
 	 * `replaced`). Such a conflict again, at that file or at the sibling the
@@ -4236,7 +4236,7 @@ export class SessionManager {
 	 * Whether `error` met a file where this manager expected none, which neither a copy that appends
 	 * ({@link #keepsStored}) nor this manager's own first publishes ({@link #ownFirstPublishes}) explain, on a store that
 	 * defers its synchronous publishes: another writer made it. {@link #conflictedSessionFile} recovers one such conflict
-	 * for each file (r6 section 13, 07:10Z and 08:32Z).
+	 * for each file.
 	 */
 	#freshConflict(error: unknown): error is SessionWriteConflictError {
 		return (
@@ -4296,7 +4296,7 @@ export class SessionManager {
 	async #recoverOwnFirstPublish(own: UnansweredFirstPublishes, queued: boolean): Promise<string | undefined> {
 		const { file, bodies } = own;
 		if (this.#storage.takesReceipts) {
-			// Settled by id (CHAIN9 section 6): the request that landed tells which body the store holds.
+			// Settled by id, never by a read of bytes: the request that landed tells which body the store holds.
 			try {
 				await this.#storage.settleRequests?.([file]);
 			} catch (settleError) {
@@ -4898,9 +4898,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Before a read of `file` is adopted (CHAIN9 section 8): settle every ambiguous request of it by id, then reconcile
-	 * its key. Rejects with {@link SessionWriteOutcomeUnknownError} (with its handle) while a settle cannot decide: the
-	 * recovery fails and the session stays latched, and nothing is read or adopted.
+	 * Before a read of `file` is adopted: settle every ambiguous request of it by id, then reconcile its key. Rejects
+	 * with {@link SessionWriteOutcomeUnknownError} (with its handle) while a settle cannot decide: the recovery fails
+	 * and the session stays latched, and nothing is read or adopted.
 	 */
 	async #settleBeforeAdopt(file: string): Promise<void> {
 		if (!this.#storage.takesReceipts) return;
@@ -4918,7 +4918,7 @@ export class SessionManager {
 	 *
 	 * `fresh` is the conflict of a write that met `contested` where this manager expected no file
 	 * ({@link #freshConflict}): where the file holds an entry this manager wrote, nothing is taken, the conflict is no
-	 * longer this recovery's, and `undefined` reports it, as before (r6 section 13, 07:10Z).
+	 * longer this recovery's, and `undefined` reports it.
 	 *
 	 * `refusal` is a pinned refusal at a larger size on a store that claims nothing: the read decides before it adopts
 	 * anything. Where it does not prove that another store only appended to the bytes and title the pin held, the
@@ -5184,9 +5184,9 @@ export class SessionManager {
 	async #sameBytesAgain(refusal: SessionWriteConflictError): Promise<boolean> {
 		const file = this.#sessionFile;
 		if (!file || !this.#storage.pinSameBytes || !this.#storage.pinToken) return false;
-		// Settled first (CHAIN9 section 8): an outcome that settles later must not change the pin under this read.
+		// Settled first: an outcome that settles later must not change the pin under this read.
 		await this.#settleBeforeAdopt(file);
-		// The slot's token before the read (CHAIN9 section 7): a pin that changes while the read runs is newer than it,
+		// The slot's token before the read: a pin that changes while the read runs is newer than it,
 		// and the read's revision never replaces it.
 		const token = this.#storage.pinToken(file, this);
 		let stored: StoredTranscriptPass;
@@ -5635,8 +5635,8 @@ export class SessionManager {
 			if (error instanceof SessionWriteOutcomeUnknownError) {
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
-			// On a store that takes receipts the request's outcome decides, never a read of bytes (CHAIN9 section 6): any
-			// other failure is one the store answered as not stored.
+			// On a store that takes receipts the request's outcome decides, never a read of bytes: any other failure is
+			// one the store answered as not stored.
 			if (this.#storage.takesReceipts) {
 				recoveryErrors.push(new Error("Authoritative session repair was not stored."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
@@ -6452,7 +6452,7 @@ export class SessionManager {
 						if (this.#atomicEntryBatch) this.#atomicEntryBatch.outcomeUnknown = true;
 						throw error;
 					}
-					// On a store that takes receipts the outcome decides, never a read of bytes (CHAIN9 section 6).
+					// On a store that takes receipts the outcome decides, never a read of bytes.
 					if (this.#storage.takesReceipts) throw error;
 					let landed = false;
 					try {
@@ -6483,7 +6483,7 @@ export class SessionManager {
 				}
 				if (this.#diskEpoch !== epoch) {
 					try {
-						// The publish's own answer tells whether it went (CHAIN9 section 6); without receipts, a read.
+						// The publish's own answer tells whether it went; without receipts, a read.
 						if (
 							this.#storage.takesReceipts
 								? answer !== undefined
@@ -6808,8 +6808,8 @@ export class SessionManager {
 		// issued position lets the next append extend past these entries, and
 		// the durable size advances only on confirmation, so a lost publish
 		// never leaves the CAS token describing bytes the store never accepted.
-		// On a store that takes receipts the chunk is one request (CHAIN9 section 2) and the call answers on its own:
-		// its own result, never an earlier append's error that the writer keeps.
+		// On a store that takes receipts the chunk is one request and the call answers on its own: its own result,
+		// never an earlier append's error that the writer keeps.
 		const receipts = this.#storage.takesReceipts === true;
 		if (writer.appendSync && !receipts) writer.appendSync(chunk);
 		const appendedTo = this.#sessionFile ?? "";
@@ -6819,7 +6819,7 @@ export class SessionManager {
 		durable.issuedSize += bytes;
 		let moved = false;
 		const confirm = (): void => {
-			// The frontier moves once per request (CHAIN9 section 2).
+			// The frontier moves once per request, when its outcome settles.
 			if (moved) return;
 			moved = true;
 			if (this.#durable !== durable) return;
@@ -6851,7 +6851,7 @@ export class SessionManager {
 			// fails every append queued after it, so this chunk and later
 			// ones are re-sent; an earlier chunk that confirmed ahead of a
 			// still-pending one stays confirmed. On a store that takes receipts this is a request that ended `void`
-			// or was refused before it was sent: its lines go again in new requests (CHAIN9 section 8).
+			// or was refused before it was sent: its lines go again in new requests.
 			if (this.#durable === durable && durable.issued > start) {
 				durable.issued = start;
 				durable.issuedSize = startSize;
@@ -6865,9 +6865,9 @@ export class SessionManager {
 		const settled = confirmation.then(
 			() => confirm(),
 			err => {
-				// An unknown outcome (CHAIN9 section 8): the request may still commit, so the frontier neither moves nor
-				// rewinds, and the session stays latched (the writer reported it). It moves once when the request's
-				// outcome settles: by the next write of the path, a retry, or close.
+				// An unknown outcome: the request may still commit, so the frontier neither moves nor rewinds, and the
+				// session stays latched (the writer reported it). It moves once when the request's outcome settles: by
+				// the next write of the path, a retry, or close.
 				if (receipts && err instanceof SessionWriteOutcomeUnknownError && err.handle) {
 					this.#noteDiskFailure(err);
 					const settledLater = err.handle.outcome.then(confirm, fail);
@@ -8968,8 +8968,8 @@ export class SessionManager {
 			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write.
 			// The active snapcompact compaction is looked up among every entry, since a cold entry (a patch record)
 			// can lie on its branch, by tree fields a cold entry keeps; only the whole entries are walked for blobs.
-			// The references go in at the revision the load read (CHAIN9 section 9a); a store that keeps revisions
-			// reads the session again on a `stale` answer.
+			// The references go in at the revision the load read, and only while the row still holds it; a store that
+			// keeps revisions reads the session again on a `stale` answer.
 			const storage = this.#storage;
 			await resolveBlobRefsInEntries(
 				entries.filter(entry => !isColdEntry(entry)),
@@ -10591,8 +10591,8 @@ export class SessionManager {
 			await this.#scopeSettled();
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		// A chunk whose request's outcome is unknown was handed over but is not proven stored (CHAIN9 section 8: the
-		// session stays latched while it is unknown).
+		// A chunk whose request's outcome is unknown was handed over but is not proven stored: the session stays
+		// latched while it is unknown.
 		const unproven = this.#unknownAppends.size > 0 || !this.#allEntriesHandedToStorage();
 		if (this.#diskFailure && unproven && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
@@ -11274,8 +11274,8 @@ export class SessionManager {
 				}
 				if (release) this.#heldSendClaim = sessionFile;
 			}
-			// The held publication's own request settles by id before any read or body match (CHAIN9 section 6): one that
-			// landed is the send. One that stays undecided rejects with its unknown outcome, and the hold stays.
+			// The held publication's own request settles by id before any read or body match: one that landed is the
+			// send. One that stays undecided rejects with its unknown outcome, and the hold stays.
 			const unknown = this.#heldUnknown;
 			if (unknown?.file === sessionFile) {
 				await this.#storage.settleRequests?.([sessionFile]);
@@ -11292,7 +11292,7 @@ export class SessionManager {
 				await this.#appendHeld(sessionFile);
 				return;
 			}
-			// The slot's token before the read (CHAIN9 section 7): a pin that changes while the read runs is newer than it.
+			// The slot's token before the read: a pin that changes while the read runs is newer than it.
 			const token = this.#storage.pinToken?.(sessionFile, this);
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
@@ -11325,7 +11325,7 @@ export class SessionManager {
 			// (a busy database, a lock wait), and every failure once the hold moved to a sibling: nothing else holds it.
 			// A closed session has no next write of its own, so the hold stays in the store queue and the next landed
 			// write sends it again.
-			// An outcome that is still unknown keeps the hold too: the request may still commit (CHAIN9 section 8).
+			// An outcome that is still unknown keeps the hold too: the request may still commit.
 			if (
 				!isSessionStoreWriteRefusal(error) &&
 				!isSqlStoreError(error) &&
@@ -11359,7 +11359,7 @@ export class SessionManager {
 				: this.#storage.writeTextAtomic(file, Array.from(body.lines).join(""), options));
 			await this.#storage.drain(file);
 		} catch (error) {
-			// Kept for the next send, which settles this request by id first (CHAIN9 section 6).
+			// Kept for the next send, which settles this request by id first.
 			if (error instanceof SessionWriteOutcomeUnknownError && error.handle) {
 				this.#heldUnknown = { file, handle: error.handle, body };
 			}
@@ -11450,8 +11450,8 @@ export class SessionManager {
 		// deferred publish, so the drain still runs and that publish can confirm.
 		// Settle any queued whole rewrite before healing the tail or closing the writer.
 		await this.#pendingWholeRewrite;
-		// This session's ambiguous requests settle first (CHAIN9 section 8): a `void` one's lines go again below, as
-		// unsaved entries; one that stays unknown is reported at the end.
+		// This session's ambiguous requests settle first: a `void` one's lines go again below, as unsaved entries; one
+		// that stays unknown is reported at the end.
 		await this.#settleAtClose();
 		if (this.#sessionFile && this.#hasUnsavedEntries() && !refused()) await this.#healMissingEntriesAndSettle(true);
 		await this.#scheduleDiskWork(async () => {
@@ -11542,8 +11542,8 @@ export class SessionManager {
 		}
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		// A request still unknown at close is reported to its caller with its handle; its receipt stays (CHAIN9
-		// section 8).
+		// A request still unknown at close is reported to its caller with its handle; its receipt stays in the store,
+		// which deletes no receipt of an attempt that got no terminal answer.
 		const unknown = await this.#settleAtClose();
 		if (unknown && !this.#exclusiveStop) throw unknown;
 		// Missing content from a seal-superseded rewrite is not settled by its
@@ -11558,8 +11558,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Settle the ambiguous requests of this session's file on a store that takes receipts (CHAIN9 section 8). Answers
-	 * the unknown outcome of one that stays undecided, latched as the session's failure; none once each is conclusive.
+	 * Settle the ambiguous requests of this session's file on a store that takes receipts. Answers the unknown outcome
+	 * of one that stays undecided, latched as the session's failure; none once each is conclusive.
 	 */
 	async #settleAtClose(): Promise<SessionWriteOutcomeUnknownError | undefined> {
 		const file = this.#sessionFile;
@@ -12003,8 +12003,7 @@ export class SessionManager {
 		try {
 			return await answer();
 		} catch (error) {
-			// An unconfirmed key is reconciled and asked again; it throws again only while a request of it is ambiguous
-			// (CHAIN9 section 5; U1 Q1, r6 section 13, 22:27Z).
+			// An unconfirmed key is reconciled and asked again; it throws again only while a request of it is ambiguous.
 			if (!(error instanceof SessionIndexUnconfirmedError) || !this.#storage.reconcile) throw error;
 		}
 		await this.#storage.reconcile([sessionFile]);
@@ -12039,7 +12038,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return "absent";
 		if (this.#storage.isLoaded?.(sessionFile) === false) return "unknown";
-		// A key whose write has an outcome the index has not read back answers unknown (CHAIN9 section 5; U1, r6 section 13, 21:44Z).
+		// A key whose write has an outcome the index has not read back answers unknown, never confirmed or absent.
 		if (this.#storage.isUnconfirmed?.(sessionFile)) return "unknown";
 		if (this.#confirmedSync(sessionFile)) return "confirmed";
 		return this.#storage.existsSync(sessionFile) ? "pending" : "absent";

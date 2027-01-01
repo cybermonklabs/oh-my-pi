@@ -1,6 +1,6 @@
 /**
- * Shared parts of the CHAIN9 rows (design r6, chain9-request-identity.r6.md): sessions, lines, a store whose client
- * carries the lost-reply fault, the answer of a call with its handle, and reads of the receipt table.
+ * Shared parts of the rows of request identity and durable receipts: sessions, lines, a store whose client carries the
+ * lost-reply fault, the answer of a call with its handle, and reads of the receipt table.
  */
 import type { JournalOutcome } from "@oh-my-pi/pi-coding-agent/session/journal-revision";
 import { type SessionWriteAnswer, SessionWriteHandle } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -81,8 +81,8 @@ export async function receipts(db: LeaseDb): Promise<Map<string, string>> {
 
 /**
  * The request ids the recorder saw in receipt statements since `from`, in order, once each. The delete of released
- * receipts (CHAIN9 section 4b), which runs inside the next journal write's transaction, names earlier requests, so it
- * is skipped: a statement of its own (bound), or its part of a PostgreSQL opening (written in).
+ * receipts, which runs inside the next journal write's transaction, names earlier requests, so it is skipped: a
+ * statement of its own (bound), or its part of a PostgreSQL opening (written in).
  */
 export function requestIds(fault: LostReply, from = 0): string[] {
 	const ids = new Set<string>();
@@ -97,7 +97,10 @@ export function requestIds(fault: LostReply, from = 0): string[] {
 	return [...ids];
 }
 
-/** The delete of released receipts (CHAIN9 r6 section 4b): a statement of its own, or part of a PostgreSQL opening. */
+/**
+ * The delete of released receipts, which runs inside the next journal write's transaction: a statement of its own, or
+ * part of a PostgreSQL opening.
+ */
 export const RELEASED_DELETE = /DELETE FROM \S*_reqs\S* WHERE request_id IN \(([^)]*)\)/;
 
 /** What one delete of released receipts named, and what its transaction did after it, as the store sent them. */
@@ -111,9 +114,9 @@ export interface ReleasedDelete {
 }
 
 /**
- * Each delete of released receipts the recorder saw since `from` (section 4b, Main 2027-01-01 02:19Z: inside a
- * journal write's transaction), with what its transaction did after it. A fault that sends `ROLLBACK` in place of a
- * `COMMIT` records the `COMMIT` the store sent.
+ * Each delete of released receipts the recorder saw since `from` (the store sends it inside a journal write's
+ * transaction), with what its transaction did after it. A fault that sends `ROLLBACK` in place of a `COMMIT` records
+ * the `COMMIT` the store sent.
  */
 export function releasedDeletes(fault: LostReply, file: string, from = 0): ReleasedDelete[] {
 	const sent = fault.sent.slice(from);
@@ -164,7 +167,8 @@ export function indexSize(store: SqlSessionStorage, file: string): number | stri
 
 /**
  * "pending" while `promise` has not settled after the queued microtasks and one event-loop turn ran, else "settled".
- * Nothing in the store settles a quarantined request by itself (CHAIN9 section 8), so one turn is enough to tell.
+ * Nothing in the store settles a quarantined request by itself (its settle runs only on a caller's retry with its
+ * handle, the next write of its path, or an explicit settle), so one turn is enough to tell.
  */
 export async function settledYet(promise: Promise<unknown>): Promise<"pending" | "settled"> {
 	const settled = promise.then(
@@ -184,8 +188,9 @@ export interface TagDrop {
 
 /**
  * `client`, whose PostgreSQL append statement answers no `left_tag` while `drop.on`, as a client that drops a column
- * it does not know would (r6 section 7 as amended 02:42Z): the append's result then names no
- * revision. It also counts the append statements the row refused.
+ * it does not know would: the append's result then names no revision, and the store answers such a conclusive result
+ * with a pin of tag `NO_JOURNAL_TAG` in the owner's slot, which no row matches. It also counts the append statements
+ * the row refused.
  */
 export function droppingTag(client: SqlSessionStorageClient, drop: TagDrop): SqlSessionStorageClient {
 	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({

@@ -123,7 +123,7 @@ const cases: Array<[string, unknown, Kind]> = [
 		"outage",
 	],
 	["a full MySQL table (1114)", mysqlServerError(1114, "HY000", "The table 'omp_sessions_parts' is full"), "outage"],
-	// CHAIN9 section 11 removes the append read-back and its error: an append whose outcome its receipt has not
+	// No append is read back by its bytes, so no read-back error exists: an append whose outcome its receipt has not
 	// settled is unknown, and stays the refusal its cause is.
 	[
 		"an append whose outcome is unknown after it lost its connection",

@@ -219,8 +219,9 @@ describe("a print-mode session's first write", () => {
 	for (const acknowledgment of ["success", "lost reply"] as const) {
 		it(`drops a deleted --continue target after a sealed first SQL save (${acknowledgment})`, async () => {
 			// The lost reply is the store's own: its client loses the answer of the first save's COMMIT, and the store
-			// settles the save's request by its id (r6 sections 6 and 10, item 6). A failure raised above the store names
-			// no request, so nothing could settle it.
+			// settles the save's request by its id (SQLite journal writes take receipts too, and the first-publish
+			// recovery settles by id, never by reading bytes back). A failure raised above the store names no request, so
+			// nothing could settle it.
 			let target = "";
 			const fault = lostReplyFault(
 				"sqlite",
@@ -381,7 +382,7 @@ describe("a print-mode session's first write", () => {
 					const answer = await publish(file, lines, options);
 					committed.resolve();
 					await releaseReply.promise;
-					// The store's answer names the request's outcome, which the session takes (r6 section 1).
+					// The store's answer names the request's outcome (`written` or `replayed`), which the session takes.
 					return answer;
 				});
 			const saving = rejectionOf(manager.ensureOnDisk());
@@ -576,7 +577,7 @@ function editAsSpoolFails(manager: SessionManager): void {
  * A new session saved before its first reply: the save landed, its answer was lost, and the server is away. The store
  * cannot settle the save's request by its id with the server away, so the save's outcome is unknown: the lost answer
  * is its cause, and it is the refusal that answer was (see isSessionStoreOutage). On SQLite too: its journal writes
- * take receipts, and the settle reads them (r6 sections 6 and 10, item 6).
+ * take receipts, and the settle reads them.
  */
 async function saveWithoutAnswer(
 	store: LossyStore,
@@ -598,8 +599,8 @@ async function saveWithoutAnswer(
 
 /**
  * A new session whose first reply was its first write: it landed, and only its answer was lost. The server still
- * answers, so the store settles the write's request by its id: its `done` receipt says it landed, and the flush
- * resolves (r6 section 6; section 13, 01:43Z, item 3).
+ * answers, so the store settles the write's request by its id: its `done` receipt says it landed, the create pins the
+ * row from the receipt's size and tag, and the flush resolves.
  */
 async function replyWithoutAnswer(
 	store: LossyStore,
@@ -631,7 +632,7 @@ async function openSubagentWithoutAnswer(store: LossyStore): Promise<SessionMana
 	);
 	worker.appendMessage(userMessage("the first turn"));
 	// The first turn's append depends on the header's request, whose outcome is unknown: it is not sent, and its cause
-	// is that unknown (r6 section 13, 2026-12-31 23:35Z and 02:44Z).
+	// is that unknown.
 	const refused = await rejectionOf(worker.flush());
 	expect(refused).toBeInstanceOf(SessionWriteNotSentError);
 	expect((refused as Error).cause).toBeInstanceOf(SessionWriteOutcomeUnknownError);
@@ -683,11 +684,10 @@ const ENDINGS: { ending: string; end: (manager: SessionManager) => Promise<void>
 
 /**
  * What another writer can put at the file of a session whose own transcript there is `own`, and what the session does
- * once its first write's lost answer is settled by its id as landed (r6 section 6). That create pins the row it wrote
- * (r6 section 13, 01:43Z, A2), so a change of the same length is a pinned refusal and the session leaves
- * the file to its writer (`moves off`, r6 section 7). A change of another length is the store's size refusal: this
- * session's journal is read back and kept beside the other writer's entries (`merged`, as before), and another
- * session's is left (`moves off`).
+ * once its first write's lost answer is settled by its id as landed. That create pins the row it wrote (from the
+ * receipt's size and tag), so a change of the same length is a pinned refusal and the session leaves the file to its
+ * writer (`moves off`). A change of another length is the store's size refusal: this session's journal is read back and
+ * kept beside the other writer's entries (`merged`, as before), and another session's is left (`moves off`).
  */
 const OCCUPANTS: {
 	occupant: string;
@@ -704,8 +704,8 @@ const OCCUPANTS: {
 	{
 		occupant: "another writer's transcript of the same session id",
 		content: (_own, id) => storedTranscript(id, "their turn"),
-		// The create's pin (CHAIN9 r6 section 7) is refused, and the read back does not prove their bytes an append to
-		// the ones it held: the pin-proof rule writes no such row over in place (before it, the session merged here).
+		// The create's pin is refused, and the read back does not prove their bytes an append to the ones it held: the
+		// pin-proof rule writes no such row over in place (before it, the session merged here).
 		outcome: "moves off",
 		takesTheirs: true,
 	},
@@ -765,8 +765,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const manager = await saveWithoutAnswer(store);
 				const file = manager.getSessionFile() ?? "";
 				manager.appendMessage(userMessage("a turn while the server was away"));
-				// The turn's append depends on the save's request, whose outcome is unknown while the server is away: it
-				// is not sent (r6 section 13, 2026-12-31 23:35Z and 02:44Z).
+				// The turn's append depends on the save's request, whose outcome is unknown while the server is away: it is
+				// not sent.
 				expect(await rejectionOf(manager.flush())).toBeInstanceOf(SessionWriteNotSentError);
 				const expected = transcript(manager);
 
@@ -780,9 +780,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		// If this regresses, an outage before the store settles the first write counts as another writer's file: the
-		// session stores nothing more, moves to a second file, or has no recoveries left for the first real conflict after
-		// it. The store settles that write by its id and reads no bytes back to do it (r6 sections 6 and 11), so each
-		// outage here is met where the settle would run: the turn's append depends on that write, and is not sent.
+		// session stores nothing more, moves to a second file, or has no recoveries left for the first real conflict
+		// after it. The store settles that write by its id and reads no bytes back to do it, so each outage here is met
+		// where the settle would run: the turn's append depends on that write, and is not sent.
 		it("keeps the session its id and entries through outages before its first write is settled, and through a later conflict", async () => {
 			const store = await openLossyStore(adapter, url ?? "");
 			const manager = await saveWithoutAnswer(store);
@@ -825,9 +825,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 30_000);
 
 		// If this regresses, the write after a first publish that landed without its answer is compared by size alone:
-		// another writer's change of the same length between the settle and that write is overwritten. PPf; PPctlf has
-		// no other writer. The settle answers replayed and pins the create (CHAIN9 r6 section 7): nothing is read back.
-		// The other writer's change lands after that settle, before the next write.
+		// another writer's change of the same length between the settle and that write is overwritten. The arm with a
+		// peer has that other writer; the control arm has none. The settle answers replayed, and the create pins the row
+		// from the receipt's size and tag: nothing is read back. The other writer's change lands after that settle,
+		// before the next write.
 		for (const peer of [true, false]) {
 			it(`${peer ? "PPf" : "PPctlf"}: a first publish settled as landed, then ${peer ? "another writer's change of the same length before the next write: the change stays, and the session goes on in a sibling" : "no other write: the next write lands in place"}`, async () => {
 				const store = await openLossyStore(adapter, url ?? "");
@@ -839,7 +840,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					throw new Error("UNKNOWN: the other writer's change is not one of the same length");
 				}
 				store.away = false;
-				// The settle the next write runs first (CHAIN9 r6 section 6), run here so the change comes after it.
+				// The settle that the next write runs first (a write settles an ambiguous earlier request of its path
+				// before it is sent), run here so the change comes after it.
 				await store.storage.settleRequests!([file]);
 				const pin = store.storage.pinnedRevision?.(file, manager);
 				if (peer) {

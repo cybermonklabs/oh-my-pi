@@ -233,7 +233,7 @@ describe("SqlSessionStorage lock order", () => {
 							await storage.drain();
 						},
 					],
-					// A reference write carries the revision the hashes were read from (CHAIN9 section 9a).
+					// A reference write carries the revision the hashes were read from, and inserts nothing at another one.
 					[
 						"open-time write-back",
 						async () =>

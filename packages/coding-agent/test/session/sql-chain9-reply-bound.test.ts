@@ -1,13 +1,13 @@
 /**
- * CHAIN9 (design r6) in the runner of the lease reply bound: a journal write's receipt gate and its `COMMIT` hand-off
+ * Request receipts in the runner of the lease reply bound: a journal write's receipt gate and its `COMMIT` hand-off
  * run inside the bound that covers its session lease check. Two rows, each on PostgreSQL and MySQL, for an append and
  * for a batch. The store's client wraps the server's: once armed, the statement a row names runs on the server, and
  * its answer is kept from the store until the row lets it go.
  *
  * - A write whose own `COMMIT` answers past the bound. The bound gives up on nothing after the lease check answered,
  *   so the write is kept once, with one `COMMIT` and one `done` receipt, and the caller hears no lease timeout. Were
- *   the bound ever to give up after the hand-off, the outcome is the request's, which its settle decides (r6
- *   section 4): an ambiguous outcome, never a lease timeout.
+ *   the bound ever to give up after the hand-off, the outcome is the request's, which its settle decides by the
+ *   request's receipt: an ambiguous outcome, never a lease timeout.
  * - A write whose lease check stalls on its first connection alone. The bound gives up before the hand-off, so that
  *   attempt is `not sent`, and the one resend on a new connection is a second attempt of the same request: on each
  *   connection the same request id, with its receipt gate before the lease check; one `done` receipt; the write kept

@@ -12,9 +12,9 @@
  * is set. The same fake also drives a streamed full write's staging, whose
  * staging path must fit MySQL's `VARCHAR(512)` path columns.
  *
- * The store runs every MySQL journal write on a reserved connection, in `START TRANSACTION ... COMMIT`, with its
- * receipt in the receipt table (r6 sections 2 and 4), so the fake gives `reserve()`, keeps receipts, and puts back
- * what a transaction wrote when it rolls back.
+ * The store runs every MySQL journal write on a reserved connection, in `START TRANSACTION ... COMMIT`, and commits
+ * one receipt per request in the receipt table in that transaction, so the fake gives `reserve()`, keeps receipts, and
+ * puts back what a transaction wrote when it rolls back.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -54,7 +54,7 @@ function mysqlFake(): {
 } {
 	const rows = new Map<string, FakeRow>();
 	const parts = new Map<string, Map<number, string>>();
-	/** The receipt table (r6 section 2): each request id's state and result. */
+	/** The receipt table: each request id's state and result. */
 	const receipts = new Map<string, { state: string; result: unknown }>();
 	/** What the open transaction found at `START TRANSACTION`, put back at `ROLLBACK`. */
 	let before:
@@ -87,7 +87,7 @@ function mysqlFake(): {
 		options: { adapter: "mysql" },
 		async unsafe(sql: string, values: unknown[] = []): Promise<SqlSessionStorageResult> {
 			statements.push(sql);
-			// A journal write's transaction on its reserved connection (r6 section 4), and the session bounds it sets.
+			// A journal write's transaction on its reserved connection, and the session bounds it sets.
 			if (/^START TRANSACTION\b/.test(sql)) {
 				before = { rows: new Map(rows), parts: copyParts(parts), receipts: new Map(receipts) };
 				return mysqlResult(0);
@@ -280,7 +280,7 @@ function mysqlFake(): {
 			throw new Error(`mysqlFake: unhandled statement: ${sql.slice(0, 60)}`);
 		},
 		transaction: async callback => callback(client),
-		// One connection, the fake's own: the store hands each journal write's `COMMIT` over on it (r6 section 4).
+		// One connection, the fake's own: the store hands each journal write's `COMMIT` over on it.
 		reserve: async () => ({
 			unsafe: (sql, values) => client.unsafe(sql, values),
 			release: () => {},
@@ -372,9 +372,9 @@ const TITLE: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt:
 
 // A title update that MySQL counts as 0 changed rows matched no row: every update sets a new write_id, so a row it
 // matched always counts as changed. That count is the request's own answer: the session is gone, the attempt rolls back
-// with no receipt, and no read of the row's title columns answers success in its place (r6 section 4, decision 7).
+// with no receipt, and no read of the row's title columns answers success in its place.
 describe("SqlSessionStorage (MySQL title update)", () => {
-	it("refuses as gone a title update that MySQL counts as 0 changed rows, rolled back, with no read of the row's title (r6 section 4)", async () => {
+	it("refuses as gone a title update that MySQL counts as 0 changed rows, rolled back, with no read of the row's title", async () => {
 		const { client, row, statements } = mysqlFake();
 		// The update runs twice in its transaction: the second run sets what the first set, write_id included, so
 		// MySQL counts 0 for it.

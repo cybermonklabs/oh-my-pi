@@ -50,7 +50,7 @@ const BLOBS_TABLE = "omp_session_files_blobs";
 const REFS_TABLE = "omp_session_files_refs";
 const IDS_TABLE = "omp_session_files_ids";
 const RECEIPTS_TABLE = "omp_session_files_reqs";
-/** The receipt table's own check constraint, as PostgreSQL names it and prints it (CHAIN9 r6 section 13, U5 names). */
+/** The receipt table's own check constraint, as PostgreSQL names it (the store gives it no name) and prints it. */
 const RECEIPT_STATE_CHECK = {
 	name: `${RECEIPTS_TABLE}_state_check`,
 	definition: "CHECK ((state = ANY (ARRAY['done'::text, 'void'::text])))",
@@ -158,7 +158,7 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 	/**
 	 * The size of each session row a whole write or an append of the store made. A written request's result holds
 	 * the size and tag of the row it left, read under the row lock, and the index takes the path's size and presence
-	 * from that result (CHAIN9 r6 sections 3 and 5), so the fake answers that read as a server would.
+	 * from that result, so the fake answers that read as a server would.
 	 */
 	const rowSizes = new Map<string, number>();
 	const answer = (sql: string, values: unknown[] | undefined): SqlSessionStorageResult => {
@@ -315,7 +315,7 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 	};
 }
 
-// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
+// The receipt table `<table>_reqs` too.
 const UNQUALIFIED_TABLE = new RegExp(`(?<![".\\w])(${SESSION_TABLE}(?:_parts|_reqs)?|${LEASE_TABLE})\\b`, "g");
 const BARE_RELATION_VALUE = new RegExp(`^(${SESSION_TABLE}(_parts|_reqs)?|${LEASE_TABLE}(_holder)?)$`);
 
@@ -430,8 +430,8 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			// checks below see it: sent only when the fake answers that lock with a row under the directory.
 			/^WITH gone AS \(DELETE FROM/,
 			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
-			// The receipt gate's read and a request's result (CHAIN9 r6 section 4), and the receipt table's own check
-			// constraint, read at start-up (r6 section 13, 00:42Z).
+			// The receipt gate's read and a request's result, and the receipt table's check constraints, read at
+			// start-up so that the store accepts its own check and no other.
 			/^SELECT state, result FROM "public"\.\S+_reqs WHERE request_id = \$1$/,
 			/^INSERT INTO "public"\.\S+_reqs \(request_id, state, result\) VALUES \(\$1, 'done', \$2\)$/,
 			/^SELECT k\.conname::text AS name, pg_catalog\.pg_get_constraintdef\(k\.oid\) AS definition /,
@@ -604,7 +604,7 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	try {
 		await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
 		for (const table of without) await owner.unsafe(`DROP TABLE ${table}`);
-		// The receipt table too: every journal write and settle writes it (CHAIN9 r6 section 4).
+		// The receipt table too: every journal write and settle writes it.
 		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, IDS_TABLE, RECEIPTS_TABLE, LEASE_TABLE].filter(
 			table => !without.includes(table),
 		);
@@ -843,9 +843,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 		await db.open({ wrap: client => recordingClient(client, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// Seven tables (the receipt table `<table>_reqs` among them, CHAIN9 r6 section 4 and U5), the session and
-			// parts path indexes, the reference and lease indexes, and the id table's two indexes (on session_id and on
-			// path COLLATE "C").
+			// Seven tables (the receipt table `<table>_reqs` among them), the session and parts path indexes, the
+			// reference and lease indexes, and the id table's two indexes (on session_id and on path COLLATE "C").
 			first: { locks: 1, creates: 13 },
 			again: { locks: 0, creates: 0 },
 		});
@@ -1114,7 +1113,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			],
 			named: ["has a foreign key of table public.planted_fkref_", "referencing it"],
 		},
-		// The receipt table gets every check the other tables get (r6 section 13, 00:42Z): rows 3 and 4.
+		// The receipt table gets every check the other tables get: a trigger, a column default, or a check constraint
+		// that is not the store's own refuses start-up.
 		{
 			name: "a trigger on the receipt table",
 			statements: (db, log) => [
@@ -1181,7 +1181,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				for (const statement of createLogin(storeRole)) await db.sql(statement);
 				await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${storeRole}`);
 				await db.sql(
-					// The receipt table too: every journal write and settle writes it (CHAIN9 r6 section 4).
+					// The receipt table too: every journal write and settle writes it.
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.table}_reqs, ${db.leaseTable} TO ${storeRole}`,
 				);
 				const client = new SQL(urlAs(db, storeRole));
@@ -1255,7 +1255,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 	}
 });
 
-describe.skipIf(!pgUrl)("the receipt table's own check constraint (r6 section 13, 00:42Z)", () => {
+describe.skipIf(!pgUrl)("the receipt table's own check constraint", () => {
 	// Row 1: the table check accepts the check the store made, matched by `pg_get_constraintdef`, on the server the
 	// run names; with `quote_all_identifiers` on, which quotes every name of the definition, too.
 	for (const quoted of [false, true]) {

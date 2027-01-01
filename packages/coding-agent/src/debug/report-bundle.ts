@@ -487,8 +487,8 @@ async function listArtifactDirs(sessionsDir: string, storage: SessionStorage | u
 				).mtime;
 				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
 			} catch (error) {
-				// A transcript the store holds as unconfirmed (CHAIN9 section 5) is not gone: the listing fails, and the
-				// clear removes nothing in this pass.
+				// A transcript the store holds as unconfirmed (a write of it has an outcome the index has not read back) is
+				// not gone: the listing fails, and the clear removes nothing in this pass.
 				if (error instanceof SessionIndexUnconfirmedError) throw error;
 				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
 			}

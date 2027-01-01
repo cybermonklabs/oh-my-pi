@@ -1974,8 +1974,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		// A lookup's session bounds are set back to the values the session had, not to the server's defaults: the
 		// pool's connection keeps the run limit its owner set (875 ms; MariaDB 0.875 s). The lookup set it back to
 		// DEFAULT (0). The arm on a client without reserve() is gone: such a client is refused at start-up on MySQL and
-		// MariaDB (CHAIN9 section 4, r6:202-203); the refusal's row is in sql-session-postgres-transaction.test.ts ("a
-		// MySQL client without reserve() is refused at open").
+		// MariaDB, where every journal write runs on a reserved connection whose COMMIT the store hands over; the
+		// refusal's row is in sql-session-postgres-transaction.test.ts ("a MySQL client without reserve() is refused at
+		// open").
 		it.skipIf(adapter !== "mysql")(
 			"keeps the run limit a pooled connection had across an acquire's holder lookup, on a reserved connection",
 			async () => {
@@ -3005,10 +3006,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const reqs = `${db.table}_reqs`;
 				const options = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 				// Another user makes the seven tables and their indexes from docs/session.md, the id table with its
-				// session_id index among them, and the receipt table every journal write commits a receipt in (CHAIN9
-				// section 4; its name U5, r6 section 13, 21:42Z); this user gets row access and CREATE on each, which
-				// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
-				// server refuses any statement that needs one.
+				// session_id index among them, and the receipt table every journal write commits a receipt in,
+				// `<table>_reqs`, a name that fits in 63 bytes for a table name of up to 57 characters; this user gets
+				// row access and CREATE on each, which `CREATE TABLE IF NOT EXISTS` needs even on a table that exists,
+				// and neither ALTER nor INDEX, so the server refuses any statement that needs one.
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
@@ -3096,7 +3097,7 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
 		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
 		// Every table is there, so PostgreSQL's start-up makes none.
-		// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
+		// The receipt table `<table>_reqs` too.
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
 			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true, receipts: true }];
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
@@ -3165,8 +3166,8 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	// pg_catalog SELECT, matched whole so that nothing else rides under it.
 	/^SELECT pg_catalog\.to_jsonb\(c\)::pg_catalog\.text AS collation, pg_catalog\.to_jsonb\(d\)::pg_catalog\.text AS database FROM pg_catalog\.pg_attribute a JOIN pg_catalog\.pg_collation c ON c\.oid = a\.attcollation JOIN pg_catalog\.pg_database d ON d\.datname = pg_catalog\.current_database\(\) WHERE a\.attrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND a\.attname = 'path' AND NOT a\.attisdropped$/,
 	/^SELECT a\.attname::text AS name FROM pg_catalog\.pg_index i /,
-	// PostgreSQL: the receipt table's check constraints and their definitions (r6 section 13,
-	// 2027-01-01): one read-only pg_catalog SELECT, matched whole.
+	// PostgreSQL: the receipt table's check constraints and their definitions, which start-up reads so that the store
+	// accepts its own check and no other: one read-only pg_catalog SELECT, matched whole.
 	/^SELECT k\.conname::text AS name, pg_catalog\.pg_get_constraintdef\(k\.oid\) AS definition FROM pg_catalog\.pg_constraint k WHERE k\.conrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND k\.contype = 'c'$/,
 	/^SELECT pg_catalog\.has_table_privilege\(/,
 	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
@@ -3200,7 +3201,7 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
 			).toEqual([]);
 			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
-			// before, the id table, and the receipt table `<table>_reqs` (CHAIN9 r6 section 4 and U5).
+			// before, the id table, and the receipt table `<table>_reqs`.
 			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
 				adapter === "postgres" ? 0 : 7,
 			);
@@ -3412,7 +3413,8 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 
 /**
  * `client`, whose start-up read of the server's version answers `reported` instead. Its `reserve()` goes through:
- * a MySQL or MariaDB client without one is refused at start-up before any version check (CHAIN9 section 4).
+ * a MySQL or MariaDB client without one is refused at start-up before any version check, since its journal writes
+ * run on a reserved connection.
  */
 function reportingVersion(client: SqlSessionStorageClient, reported: string): SqlSessionStorageClient {
 	const reserve = client.reserve?.bind(client);

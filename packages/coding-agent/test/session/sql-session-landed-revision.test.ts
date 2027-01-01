@@ -1,24 +1,24 @@
 /**
- * Rows LR8, LR8a, LR9 and LR10 with their controls (design r6, chain9-request-identity.r6.md, section 12 "Carried
- * from r2-r3"), on CHAIN9's request identity: each call is a request with a handle, and an attempt whose answer is
- * lost goes to its settle. LR9 and LR10 pass request handles: the original for the lost request, new ones for new
- * lines.
+ * Four rows, each with its control, on request identity: each call is a request with a handle, and an attempt whose
+ * answer is lost goes to its settle. The retry rows pass request handles: the original for the lost request, new ones
+ * for new lines.
  *
- * The other rows this file had (LR1, LR1s, LR1u, LR1m, LR2r, LR2b, LR2p, LR3, LR4, LR4b, LR5, LR5b, LR6) are gone: they
- * tested the content replay (a resend that finds its lines stored, by the revision a lost append told), which CHAIN9
- * removes (r6 section 11), and r6 section 12 carries LR8, LR8a, LR9 and LR10 only.
+ * The store replays no content (a resend that finds its lines stored, by the revision a lost append told): it settles
+ * a lost answer by the request's id, so the rows of that replay are gone.
  *
- * - LR8: the owner puts an older pin back while the store settles an unknown append: a delete is refused, and the
- *   other store's turn and the owner's pin stay. Control: no restore; the delete removes the session.
- * - LR8a: the same with an append and then the owner's whole write: the other store's turn stays. Control: the whole
- *   write lands with the appended line in its body; the append itself is refused before it is sent, as it depends on
- *   the unknown append its settle-first voids (r6 section 13, 2026-12-31 23:35Z, (b2)).
- * - LR9: two appends whose answers are lost, each settled once; their retries with the original handles answer
- *   `replayed` and write nothing, and a new line is a new request: each line once. LR9 lets the store settle and
- *   release them and run its next write first (the retry answers from the handle's cached outcome, with no
- *   statement; the receipts go on SQLite and stay elsewhere, r6 section 4b); its control retries at once.
- * - LR10: separate requests `[A, A, B]`, `B`'s answer lost; the retries with the original handles write nothing, and
- *   a new line is a new request: each sent line once. Control: distinct lines `[A, B]`.
+ * - A delete while the owner puts an older pin back, as the store settles an unknown append: the delete is refused,
+ *   and the other store's turn and the owner's pin stay. Control: no restore; the delete removes the session.
+ * - The same with an append and then the owner's whole write: the other store's turn stays. Control: the whole write
+ *   lands with the appended line in its body; the append itself is refused before it is sent, as it depends on the
+ *   unknown append its settle-first voids (an append fails `not sent` when an earlier append of its path, still
+ *   pending when its frame was built, ends `void`).
+ * - Two appends whose answers are lost, each settled once: their retries with the original handles answer `replayed`
+ *   and write nothing, and a new line is a new request: each line once. One arm lets the store settle and release
+ *   them and run its next write first (the retry answers from the handle's cached outcome, with no statement; the
+ *   receipts go on SQLite, where the returned call proves each attempt finished, and stay elsewhere, where an attempt
+ *   whose reply was lost keeps its receipt for the life of the table); its control retries at once.
+ * - Separate requests `[A, A, B]`, `B`'s answer lost: the retries with the original handles write nothing, and a new
+ *   line is a new request: each sent line once. Control: distinct lines `[A, B]`.
  */
 import { describe, expect, it } from "bun:test";
 import {
@@ -110,7 +110,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const settlesBefore = fault.settles;
 			const result = await write(store, s.file, owner, restore ? first.content : peerBody);
 			fault.holdSettle = undefined;
-			// Drain reports A by its state now (r6 section 13, 23:23Z): `void`, once.
+			// Drain reports A by its state at drain time: `void`, once (a decided request leaves drain's set when a drain
+			// reports it).
 			const drains = [await outcome(store.drain(s.file)), await outcome(store.drain(s.file))];
 			const row = await db.row(s.file);
 			return {
@@ -128,8 +129,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		for (const restore of [false, true]) {
 			it(
 				restore
-					? "LR8: a delete while the owner puts its older pin back, as the store settles an unknown append, is refused: the other store's turn and the pin stay"
-					: "LR8 control: a delete that settles an unknown append, with the owner's pin as it was, removes the session",
+					? "a delete while the owner puts its older pin back, as the store settles an unknown append, is refused: the other store's turn and the pin stay"
+					: "control: a delete that settles an unknown append, with the owner's pin as it was, removes the session",
 				async () => {
 					const seen = await settleWhileRestored(restore, (store, file, owner) =>
 						outcome(store.deleteSessionWithArtifacts(file, { pinOwner: owner })),
@@ -157,8 +158,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		for (const restore of [false, true]) {
 			it(
 				restore
-					? "LR8a: an append while the owner puts its older pin back, as the store settles an unknown append, then the owner's whole write: the other store's turn stays"
-					: "LR8a control: an append that settles an unknown append, with the owner's pin as it was, is refused as it depends on that append (b2); the owner's whole write lands with its line",
+					? "an append while the owner puts its older pin back, as the store settles an unknown append, then the owner's whole write: the other store's turn stays"
+					: "control: an append that settles an unknown append, with the owner's pin as it was, is refused as it depends on that append; the owner's whole write lands with its line",
 				async () => {
 					const B = line("fresh-b", "the append after the settle");
 					const seen = await settleWhileRestored(restore, async (store, file, owner, view) => {
@@ -185,11 +186,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						settled: true,
 						// A's `void` once, then B's refusal once. B depends on A, which was still pending when B's frame was
 						// built: B's settle-first settles A `void`, so B fails `not sent` with that `void` as its cause and
-						// sends nothing (r6 section 13, 2026-12-31 23:35Z, (b2)). The whole write carries B in its body.
+						// sends nothing. The whole write carries B in its body.
 						drains: [SessionWriteVoidError.name, "SessionWriteNotSentError(SessionWriteVoidError)"],
 						otherStoresTurn: true,
 						seedTurnBack: false,
-						// With the restore, the owner's whole write is refused on its put-back pin (as before CHAIN9);
+						// With the restore, the owner's whole write is refused on its put-back pin;
 						// without it, the whole write lands, B's line in it.
 						result: `SessionWriteNotSentError(SessionWriteVoidError), ${restore ? "SessionWriteConflictError" : "ok"}`,
 						...(!restore && { exact: true }),
@@ -202,8 +203,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		for (const evict of [false, true]) {
 			it(
 				evict
-					? "LR9: retries with the original handles of two lost appends, after this store released and deleted their receipts, answer replayed with no statement; a new line lands once"
-					: "LR9 control: the same retries while the receipts stay answer replayed; a new line lands once",
+					? "retries with the original handles of two lost appends, after this store released and deleted their receipts, answer replayed with no statement; a new line lands once"
+					: "control: the same retries while the receipts stay answer replayed; a new line lands once",
 				async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const s = session(9);
@@ -246,9 +247,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					let kept: number | "not compared" = "not compared";
 					if (evict) {
 						// A settles `done`; the store releases both receipts, and its next journal write, of another
-						// session, deletes those whose attempts got a terminal answer (r6 section 4b): on SQLite the call
-						// returned, so both go; elsewhere an attempt whose reply was lost keeps its receipt for the life of
-						// the table (4b, lines 228-231). Either way the retry answers from the handle (section 2).
+						// session, deletes those whose attempts got a terminal answer on their own connection: on SQLite the
+						// call returned, so both go; elsewhere an attempt whose reply was lost keeps its receipt for the life
+						// of the table, as no reply proves that attempt finished. Either way the retry answers from the
+						// handle, which keeps its request's outcome after the receipt is gone.
 						await store.settleRequests!([s.file]);
 						const other = session(10);
 						await store.writeText(other.file, transcript(other.id, "another session", db.dir.path()));
@@ -262,7 +264,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					const retrySql = fault.sent.length - from;
 					const fresh = await answerOf(writer.append(C));
 					await writer.close().catch(() => undefined);
-					// The lost requests settled `done`: drain reports nothing (r6 section 13, 23:23Z).
+					// The lost requests settled `done`: drain reports nothing, as it reports a `done` request silently.
 					const drained = await outcome(store.drain(s.file));
 					await store.reconcile?.([s.file]);
 					const row = (await db.row(s.file))!;
@@ -295,8 +297,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		for (const repeat of [false, true]) {
 			it(
 				repeat
-					? "LR10: separate requests that send one line twice, the last answer lost; the retries with the original handles write nothing, and each sent line is stored once"
-					: "LR10 control: separate requests of distinct lines, the last answer lost; the retries write nothing, and each line is stored once",
+					? "separate requests that send one line twice, the last answer lost; the retries with the original handles write nothing, and each sent line is stored once"
+					: "control: separate requests of distinct lines, the last answer lost; the retries write nothing, and each line is stored once",
 				async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const s = session(11);
@@ -330,7 +332,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					}
 					const fresh = await answerOf(writer.append(C));
 					await writer.close().catch(() => undefined);
-					// The lost requests settled `done`: drain reports nothing (r6 section 13, 23:23Z).
+					// The lost requests settled `done`: drain reports nothing, as it reports a `done` request silently.
 					const drained = await outcome(store.drain(s.file));
 					await store.reconcile?.([s.file]);
 					const row = (await db.row(s.file))!;

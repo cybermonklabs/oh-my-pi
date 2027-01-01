@@ -2,10 +2,10 @@
  * After a write whose COMMIT's answer was lost, the store waits for the write's transaction to end, and the caller's
  * read-back of the write then runs within the same deadline: nothing after that deadline decides the write's
  * outcome. A streamed write whose lost answer its request's receipt settles as done sends no removal of its staging
- * set: its own swap took the set into the row (CHAIN9 sections 1 and 4). A read-back whose answer arrives at or past
- * the deadline is as late as one the timer cut. On PostgreSQL the wait queues at the pool's lane gate as a bulk
- * write: behind a full lane it still ends at its deadline, and a slot the gate gives it after that goes back at
- * once, with no statement sent on it.
+ * set: its own swap took the set into the row (the `done` receipt commits in the same transaction as the swap). A
+ * read-back whose answer arrives at or past the deadline is as late as one the timer cut. On PostgreSQL the wait
+ * queues at the pool's lane gate as a bulk write: behind a full lane it still ends at its deadline, and a slot the
+ * gate gives it after that goes back at once, with no statement sent on it.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -36,9 +36,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	it.skipIf(!url)(
 		`a streamed batch that lost its COMMIT's answer is settled by its receipt and kept by the deadline, and sends no removal of its staging set (${adapter})`,
 		async () => {
-			// A receipt store settles a lost COMMIT answer by the request's receipt (CHAIN9 sections 1 and 4), not by a
-			// byte read-back (r6 section 11 removes it). The only attempt of the request that can have committed is the
-			// one whose answer was lost, and its swap took the staging set into the row, so no removal of the set goes.
+			// A receipt store settles a lost COMMIT answer by the request's receipt, not by a byte read-back, which a
+			// receipt store never runs. The only attempt of the request that can have committed is the one whose answer
+			// was lost, and its swap took the staging set into the row, so no removal of the set goes.
 			// This row replaces the earlier pair (a removal that went at once, and one that stalled): every removal
 			// the store sends is counted here. If this regresses, the store sends a removal after the settle, and the
 			// batch's answer waits for it.

@@ -3,8 +3,8 @@
  * same database races with a full rewrite right after the first stored part
  * the read fetched: the session listing's line scan (`scanLines`), which finds
  * a first prompt or a reply the bounded head and tail windows miss, gives one
- * body's prompt and reply. (The read-back after a publish whose reply was lost
- * is gone: such a publish is settled by its request id, r6 sections 4 and 11.)
+ * body's prompt and reply. (No read-back follows a publish whose reply was
+ * lost: such a publish is settled by its request id.)
  *
  * Runs on SQLite always, and on PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.

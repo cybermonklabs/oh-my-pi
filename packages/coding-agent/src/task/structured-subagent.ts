@@ -783,9 +783,9 @@ export function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactH
 								try {
 									await storage.unlink(file);
 								} catch (error) {
-									// A key whose create ended `void` is gone: the unlink's own settle-first decided it, and
-									// the reconcile after it found the key absent (r6 section 13, 00:18Z, case D). Any other
-									// failure, an undecided settle among them, fails the removal, which its holders report.
+									// A key whose create ended `void` is gone: the unlink's own settle-first decided it, and the
+									// reconcile after it found the key absent. Any other failure, an undecided settle among
+									// them, fails the removal, which its holders report.
 									if (!isEnoent(error)) throw error;
 								}
 							}

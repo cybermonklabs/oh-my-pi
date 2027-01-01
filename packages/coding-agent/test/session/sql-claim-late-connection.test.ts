@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { toError } from "@oh-my-pi/pi-utils";
 
-const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e44";
+const ID = "claim-late-connection";
 const FILE = `/sessions/p/2026-12-29T07-00-00-000Z_${ID}.jsonl`;
 /** The acquire's wait: the claim's lock bound. The bound gives up one grace (1 s) later. */
 const WAIT_MS = 1_000;

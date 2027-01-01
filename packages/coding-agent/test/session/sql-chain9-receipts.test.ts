@@ -1,8 +1,8 @@
 /**
- * CHAIN9 (design r6, chain9-request-identity.r6.md) rows of request identity and durable receipts, through the real
- * store: each row on SQLite, PostgreSQL, MySQL and MariaDB (MariaDB where the MySQL URL names one) unless it names
- * fewer. The fault fixture (`sql-lost-reply-fault.ts`) loses a `COMMIT`'s answer after it ran (on SQLite too:
- * `sqliteAfterCommit`), sends `ROLLBACK` in its place (`rollBack`), and blocks, holds or loses a settle.
+ * Rows of request identity and durable receipts, through the real store: each row on SQLite, PostgreSQL, MySQL and
+ * MariaDB (MariaDB where the MySQL URL names one) unless it names fewer. The fault fixture (`sql-lost-reply-fault.ts`)
+ * loses a `COMMIT`'s answer after it ran (on SQLite too: `sqliteAfterCommit`), sends `ROLLBACK` in its place
+ * (`rollBack`), and blocks, holds or loses a settle.
  */
 import { describe, expect, it } from "bun:test";
 import {
@@ -103,8 +103,9 @@ function tellingMore(client: SqlSessionStorageClient, file: string, lie: { on: b
 }
 
 /**
- * What a statement the store sent is, for the warm-append count: the receipt statements by their part (r6 section 4),
- * the delete of released receipts (section 4b), else the statement's first word.
+ * What a statement the store sent is, for the warm-append count: the receipt statements by their part (the gate first
+ * in the transaction, the result last before the `COMMIT`), the delete of released receipts, else the statement's
+ * first word.
  */
 function statementKind(query: string): string {
 	const receipt = query.includes("_reqs");
@@ -119,10 +120,10 @@ function statementKind(query: string): string {
 }
 
 /**
- * A warm append on each server (02:19Z, condition 3): its round trips are the statements the store
- * sends, one each (PostgreSQL's opening carries the read-only check, the receipt gate and the delete in one simple
- * query). CHAIN9 adds the receipt's gate and result to each (r6 section 4), and the delete of the released receipt
- * (section 4b) where one waits: a statement of its own, except in PostgreSQL's opening.
+ * A warm append on each server: its round trips are the statements the store sends, one each (PostgreSQL's opening
+ * carries the read-only check, the receipt gate and the delete in one simple query). A store that takes receipts adds
+ * the receipt's gate and result to each, and the delete of the released receipt where one waits: a statement of its
+ * own, except in PostgreSQL's opening.
  */
 const WARM_APPEND: Record<LeaseServer, { roundTrips: number; statements: string[] }> = {
 	postgres: {
@@ -130,16 +131,16 @@ const WARM_APPEND: Record<LeaseServer, { roundTrips: number; statements: string[
 		statements: ["BEGIN, receipt gate, released delete", "WITH", "receipt result", "COMMIT"],
 	},
 	// No network: each statement is one call into SQLite, under `BEGIN IMMEDIATE`: the row's growth, the part, the
-	// receipt's result. The result's `{size, tag}` (r6 section 3) needs no read: the growth returns the size and sets
-	// the tag.
+	// receipt's result. The result's `{size, tag}` of the row the append left needs no read: the growth returns the
+	// size and sets the tag.
 	sqlite: {
 		roundTrips: 7,
 		statements: ["BEGIN", "receipt gate", "released delete", "INSERT", "INSERT", "receipt result", "COMMIT"],
 	},
 	// A store that claims nothing, so no size check before the append: the row's growth and the part (two INSERTs);
 	// then the size under the row lock (`#appendedAt`: MySQL returns no row from a write) and the end of the stored
-	// bytes that size is checked against (`#checkLanded`). The result's `{size, tag}` (r6 section 3) is that size and
-	// the `write_id` the growth set, under the same lock, with no statement more.
+	// bytes that size is checked against (`#checkLanded`). The result's `{size, tag}` of the row the append left is that
+	// size and the `write_id` the growth set, under the same lock, with no statement more.
 	mysql: {
 		roundTrips: 9,
 		statements: [
@@ -171,17 +172,16 @@ const WARM_APPEND: Record<LeaseServer, { roundTrips: number; statements: string[
 };
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 receipts (${adapter})`, () => {
+	describe.skipIf(!url)(`Request receipts (${adapter})`, () => {
 		/**
-		 * A no-replace move onto a row a peer wrote, which this store's view lacks (r6 section 13, 2027-01-01,
-		 * (a)): the destination's frozen expectation says `absent`, and the row found under the lock refuses the move
-		 * with EEXIST naming the destination, as the primary key's refusal did, with nothing sent. A replacing move
-		 * whose destination expectation the peer's write breaks stays a conflict (`SessionWriteConflictError`), so the
-		 * branch covers only the no-replace move: a replacing move compares its destination only through its owner's
-		 * pin (r6 section 3), so that arm's owner pins the peer's first revision, and the peer writes again. The
-		 * unpinned arm states r6 section 3 as it stands: an unpinned replacing move captures the row
-		 * its first attempt locks and replaces the peer's row with no error, as `rename` does; a change to section 3
-		 * shows here.
+		 * A no-replace move onto a row a peer wrote, which this store's view lacks: the destination's frozen
+		 * expectation says `absent`, and the row found under the lock refuses the move with EEXIST naming the
+		 * destination, as the primary key's refusal did, with nothing sent. A replacing move whose destination
+		 * expectation the peer's write breaks stays a conflict (`SessionWriteConflictError`), so the branch covers only
+		 * the no-replace move: a replacing move compares its destination only through its owner's pin, so that arm's
+		 * owner pins the peer's first revision, and the peer writes again. The unpinned arm states the rule for a
+		 * replacing move with no pin as it stands: an unpinned replacing move captures the row its first attempt locks
+		 * and replaces the peer's row with no error, as `rename` does; a change to that rule shows here.
 		 */
 		for (const kind of ["no-replace", "replacing, pinned", "replacing, unpinned"] as const) {
 			const answers = {
@@ -189,7 +189,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				"replacing, pinned": "SessionWriteConflictError, both rows unchanged",
 				"replacing, unpinned": "replaces the peer's row with no error",
 			} as const;
-			it(`Move onto a peer's row (r6 section 13, 01:10Z, (a)), ${kind}: ${answers[kind]}`, async () => {
+			it(`Move onto a peer's row, ${kind}: ${answers[kind]}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const src = session(70);
 				const dst = session(71);
@@ -240,12 +240,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * A create's pin (r6 section 7 as amended at r6:340, section 13 01:43Z): a whole write whose
-		 * frozen expectation of the path was "absent" and whose told size is its payload's byte length installs a pin of
-		 * its payload, on `written` and on `replayed`. The owner's next whole write then compares that revision, so
-		 * another writer's change of the same length refuses it (the size alone would pass). A told size that differs
-		 * installs a pin that names no revision ({@link NO_JOURNAL_TAG}), which refuses the owner's next write the same
-		 * way (r6 section 13, 01:51Z, option 2).
+		 * A create's pin: a whole write whose frozen expectation of the path was "absent" and whose told size is its
+		 * payload's byte length installs a pin of its payload, on `written` and on `replayed`, also for an owner that
+		 * held no pin. The owner's next whole write then compares that revision, so another writer's change of the same
+		 * length refuses it (the size alone would pass). A told size that differs installs a pin that names no revision
+		 * ({@link NO_JOURNAL_TAG}), which refuses the owner's next write the same way.
 		 */
 		for (const arm of ["written", "replayed", "control", "told size differs"] as const) {
 			const answers = {
@@ -257,7 +256,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				"told size differs":
 					"a pin that names no revision; another writer's change of the same length, a refresh, then the owner's whole write: refused on the pin, the other writer's row stays",
 			} as const;
-			it(`Create pin (r6 section 7, 01:43Z), ${arm}: ${answers[arm]}`, async () => {
+			it(`Create pin, ${arm}: ${answers[arm]}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(80);
 				const body = line("c1", "the created session");
@@ -288,7 +287,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				);
 				// The told size differs: the index holds the told size, so the first whole write is refused by the index's
 				// own check. Once a refresh reads the row's real size into the index, the pin (no revision) refuses the same
-				// write, so the other writer's row stays (r6 section 13, 01:51Z, option 2).
+				// write, so the other writer's row stays.
 				let refreshed: string | undefined;
 				if (arm === "told size differs") {
 					await store.refresh();
@@ -348,7 +347,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const retry = await answerOf(writer.append(X, { retry: first.handle }));
 			const retryWrites = journalWrites(fault, s.file, beforeRetry);
 			const afterRetry = await db.row(s.file);
-			// `void` marks the path: unconfirmed until a read started after the mark (section 5).
+			// `void` marks the path: unconfirmed until a read started after the mark.
 			const sizeAfterRetry = indexSize(store, s.file);
 			await store.reconcile?.([s.file]);
 			const reconciled = indexSize(store, s.file);
@@ -435,8 +434,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const retryWrites = journalWrites(fault, s.file, beforeRetry);
 			const afterRetry = await db.row(s.file);
 			const again = await answerOf(writer.append(X));
-			// Nothing of a call with no handle is compared with what landed, its entry id included (r6 section 6; section
-			// 13, 08:48Z): other bytes under the entry id of X are a new write too.
+			// Nothing of a call with no handle is compared with what landed, its entry id included: such a call is a new
+			// write, so other bytes under the entry id of X are a new write too.
 			const OTHER = line("x3", "other bytes of the same entry");
 			const sameEntry = await answerOf(writer.append(OTHER));
 			await writer.close().catch(() => undefined);
@@ -507,7 +506,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				foreignSql: fault.sent.length - foreignFrom,
 			}).toEqual({
 				written: "written",
-				// r6 section 2: a conclusive handle answers `written` or `replayed` as `replayed`.
+				// A retry with a conclusive handle answers its cached `written` or `replayed` as `replayed`.
 				cached: "replayed",
 				cachedSql: 0,
 				otherPayload: SessionWriteHandleMismatchError.name,
@@ -540,8 +539,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			return { file: s.file, store, fault, X, handle: first.handle };
 		}
 
-		// Drain (r6 section 13, 23:23Z): each request's outcome as it is at drain time; one still undecided stays
-		// and is reported each time; a decided one leaves when a drain reports it, `done` silently, `void` once.
+		// Drain reports each request's outcome as it is at drain time; one still undecided stays and is reported each
+		// time; a decided one leaves when a drain reports it, `done` silently, `void` once.
 		for (const settled of ["done", "void"] as const) {
 			it(`Drain ${settled === "done" ? "row 1" : "row 2"}: an append's answer is lost and the settle answers ${settled} before the drain: drain ${settled === "done" ? "resolves, and the line is stored once" : "rejects with SessionWriteVoidError"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
@@ -605,11 +604,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			);
 		}
 
-		// U5 (r6 section 13, 21:42Z and 21:44Z): the receipt table is `<table>_reqs`, and every name the receipt work
+		// The receipt table is `<table>_reqs`, not `<table>_receipts`: the store allows table names of up to 57
+		// characters so that `<table>_parts` fits in 63 bytes, and `_receipts` would not fit. Every name the receipt work
 		// derives from the table name fits in 63 bytes beside a 57-character table name, the longest the store allows.
 		// PostgreSQL chooses the implicit names of the receipt table's primary key and check constraint itself, so the
 		// row checks that both exist on that table.
-		it("U5: a store whose table name has 57 characters writes a receipt and settles a lost answer by it, in <table>_reqs", async () => {
+		it("A store whose table name has 57 characters writes a receipt and settles a lost answer by it, in <table>_reqs", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const table = `${db.table}_${"r".repeat(56 - db.table.length)}`;
 			const s = session(96);
@@ -669,7 +669,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}).toEqual({
 					length: 57,
 					fired: 1,
-					// The settle found the attempt's `done` receipt (r6 section 4).
+					// The settle found the attempt's `done` receipt, so the call answers `replayed`.
 					appended: "replayed",
 					settles: true,
 					stored: 1,
@@ -682,8 +682,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		// Released receipts (r6 section 4b; r6 section 13, 02:19Z: inside the next journal write's transaction). A
-		// released id leaves the store's queue only when the write that deletes it gets the commit proof (section 4).
+		// Released receipts: the delete runs inside the next journal write's transaction. A released id leaves the
+		// store's queue only when the write that deletes it gets the commit proof (its `COMMIT` resolves with no error,
+		// and on PostgreSQL not as `ROLLBACK`).
 		it("Released receipts, committed: the next journal write deletes the released receipt inside its own transaction", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(90);
@@ -727,8 +728,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const A = line("a", "the source");
 			const first = await answerOf(store.writeText(src.file, A));
 			const [a] = requestIds(fault);
-			// A no-replace move onto a row a peer wrote after this store's view was read: refused under the row lock,
-			// after the delete ran, so its transaction rolls back (r6 section 13, the move onto a peer's row).
+			// A no-replace move onto a row a peer wrote after this store's view was read: refused with EEXIST under the
+			// row lock, after the delete ran, so its transaction rolls back.
 			await store.refresh();
 			const peer = await db.open({ claims: false });
 			await peer.writeText(dst.file, line("d", "the peer's destination"));
@@ -765,7 +766,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 		}, 60_000);
 
-		it("Warm append statements (r6 section 13, 02:19Z, condition 3): one transaction, the delete of the released receipt inside it", async () => {
+		it("Warm append statements: one transaction, the delete of the released receipt inside it", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(94);
 			const { store, fault } = await faulted(db, adapter, s.file);
@@ -785,7 +786,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 		}, 60_000);
 
-		it("Append result (r6 section 3): the revision an append's result names, which its owner's pin takes, is the row a fresh read finds after it; the next append through that pin is written", async () => {
+		it("Append result: the revision an append's result names, which its owner's pin takes, is the row a fresh read finds after it; the next append through that pin is written", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(95);
 			const store = await db.open();
@@ -839,8 +840,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const held = await receipts(db);
 				// The writer's close reports the earlier failed append.
 				await writer.close().catch(() => undefined);
-				// SQLite: the attempt's call returned, which proves it finished (r6 section 4b, item 2), so the lost
-				// answer's own receipt is released and deleted with A's. Elsewhere it stays for the life of the table.
+				// SQLite: the attempt's call returned, which proves it finished (a receipt is deleted only once its owner
+				// released it and every attempt of its id is proved finished), so the lost answer's own receipt is
+				// released and deleted with A's. Elsewhere it stays for the life of the table.
 				const bFinished = adapter === "sqlite";
 				expect({
 					first: first.answer,
@@ -877,15 +879,15 @@ function pinName(pin: { size: number; tag: string } | undefined): string {
 }
 
 /**
- * A conclusive result that names no revision (r6 section 7 as amended, section 13 02:42Z): the slot
- * takes `{ size, tag: NO_JOURNAL_TAG }`, so the owner's next whole write is a pinned refusal. The owner creates the
- * file (its create pin, section 7 A2), appends a line through a client that drops the append statement's `left_tag`,
- * another writer makes a change of the same length, the owner's store refreshes, and the owner writes the whole file
- * at the size it expects. Before the rule the append dropped the pin, and that write replaced the other writer's row.
+ * A conclusive result that names no revision: the slot takes `{ size, tag: NO_JOURNAL_TAG }` whether or not the
+ * owner held a pin there, so the owner's next whole write is a pinned refusal. The owner creates the file (a create
+ * pins its payload), appends a line through a client that drops the append statement's `left_tag`, another writer
+ * makes a change of the same length, the owner's store refreshes, and the owner writes the whole file at the size it
+ * expects. Before the rule the append dropped the pin, and that write replaced the other writer's row.
  */
-describe.skipIf(!POSTGRES_URL)("CHAIN9 tagless results (postgres)", () => {
+describe.skipIf(!POSTGRES_URL)("Tagless results (postgres)", () => {
 	for (const arm of ["tag dropped", "tag kept", "tag dropped, replayed"] as const) {
-		it(`Tagless result (r6 section 7, 02:42Z), ${arm}: the owner's next whole write is refused, and the other writer's row stays`, async () => {
+		it(`Tagless result, ${arm}: the owner's next whole write is refused, and the other writer's row stays`, async () => {
 			await using db = await openLeaseDb("postgres", POSTGRES_URL!);
 			const s = session(arm === "tag dropped" ? 95 : arm === "tag kept" ? 96 : 97);
 			const drop: TagDrop = { on: false, refused: 0 };
@@ -1054,7 +1056,7 @@ class TaglessAppendBackend implements SessionStorageBackend {
 	}
 }
 
-describe("CHAIN9 tagless results on an unpinned slot (r6 section 7 as amended, 02:42Z)", () => {
+describe("Tagless results on an unpinned slot", () => {
 	it("a conclusive tagless append on an unpinned slot leaves the slot { size, NO_JOURNAL_TAG }, and the owner's next whole write is a pinned refusal", async () => {
 		const backend = new TaglessAppendBackend();
 		const storage = new IndexedSessionStorage(backend);
@@ -1089,7 +1091,7 @@ describe("CHAIN9 tagless results on an unpinned slot (r6 section 7 as amended, 0
 	});
 });
 
-describe("Released receipt delete text (r6 section 13, 02:19Z, condition 1)", () => {
+describe("Released receipt delete text", () => {
 	it("writes in ids that are 32 lower-case hex digits, and throws on any other id, building nothing", () => {
 		const good = ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"];
 		const built = pgReceiptDeleteText('"public".t_reqs', good);
@@ -1115,15 +1117,14 @@ describe("Released receipt delete text (r6 section 13, 02:19Z, condition 1)", ()
 });
 
 /**
- * A request that ended `not sent` leaves the store nothing to keep (CHAIN9 sections 4b and 8): none of its attempts
- * handed a `COMMIT` over, so no receipt of it can exist, and its owner sends it no more. The store forgets it once
- * nothing of it runs, and queues no delete for it. Before, its entry stayed in the store's request map for the store's
- * life: its owner never releases a request that ended `not sent` (only `written`, `replayed` and `void` results are
- * released, r6 section 4b).
+ * A request that ended `not sent` leaves the store nothing to keep: none of its attempts handed a `COMMIT` over, so no
+ * receipt of it can exist, and its owner sends it no more. The store forgets it once nothing of it runs, and queues no
+ * delete for it. Before, its entry stayed in the store's request map for the store's life: its owner never releases a
+ * request that ended `not sent` (only `written`, `replayed` and `void` results are released).
  */
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 requests that ended not sent (${adapter})`, () => {
-		it("Not-sent request forgotten (r6 sections 4b and 8): three pinned refusals in the server's transaction leave the store tracking no request; the one receipt delete queued is the create's", async () => {
+	describe.skipIf(!url)(`Requests that ended not sent (${adapter})`, () => {
+		it("Not-sent request forgotten: three pinned refusals in the server's transaction leave the store tracking no request; the one receipt delete queued is the create's", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const store = await db.open({ claims: false });
 			const s = session(61);
@@ -1155,7 +1156,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				afterCreate: 0,
 				refusals: [SessionWriteConflictError.name, SessionWriteConflictError.name, SessionWriteConflictError.name],
 				tracked: 0,
-				// The create's receipt, released after it was written (r6 section 4b); the refusals left none to delete.
+				// The create's receipt, released after it was written; the refusals left none to delete.
 				queuedDeletes: 1,
 			});
 		}, 60_000);
@@ -1163,16 +1164,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 }
 
 /**
- * An append longer than one statement carries (r6 section 13, 03:57Z): the backend's appendBatch is
- * deleted, and the single append stores its line in parts of at most 1 MiB on MySQL, MariaDB and SQLite, each part a
- * statement of its own, all in the append's one transaction with its one receipt; PostgreSQL binds the line in one
- * statement, one part. The line here is a tool result of six strings of 500,000 ESC characters, about 18 MB, past
- * MariaDB's default `max_allowed_packet` of 16 MiB, which this row sets on MySQL and MariaDB both. Before, the single
- * append refused it by name there (`SessionWriteTooLargeError`).
+ * An append longer than one statement carries: the single append, the backend's only append, stores its line in parts
+ * of at most 1 MiB on MySQL, MariaDB and SQLite, each part a statement of its own, all in the append's one transaction
+ * with its one receipt; PostgreSQL binds the line in one statement, one part. The line here is a tool result of six
+ * strings of 500,000 ESC characters, about 18 MB, past MariaDB's default `max_allowed_packet` of 16 MiB, which this
+ * row sets on MySQL and MariaDB both. Before, the single append refused it by name there (`SessionWriteTooLargeError`).
  */
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 an append past one statement (${adapter})`, () => {
-		it("Part split, 18 MB line (r6 section 13, 03:57Z): the line lands in one request on a 16 MiB max_allowed_packet, in parts of at most 1 MiB (one part on PostgreSQL); its reply lost, the retry with its handle answers replayed from the receipt and writes nothing", async () => {
+	describe.skipIf(!url)(`An append past one statement (${adapter})`, () => {
+		it("Part split, 18 MB line: the line lands in one request on a 16 MiB max_allowed_packet, in parts of at most 1 MiB (one part on PostgreSQL); its reply lost, the retry with its handle answers replayed from the receipt and writes nothing", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const restore = adapter === "mysql" ? await setPacket(db, 16 * 1024 * 1024) : undefined;
 			try {
@@ -1296,9 +1296,9 @@ function aheadOfSettle(
 }
 
 /**
- * `call`, whose journal write's reply is lost and whose settle at once fails, as on a connection that ended (r6
- * section 4): it answers unknown with its handle. A settle of an earlier request before its attempt (r6 section 8)
- * still runs.
+ * `call`, whose journal write's reply is lost and whose settle at once fails, as on a connection that ended: it answers
+ * unknown with its handle. A settle of an earlier request before its attempt (a later write of a path settles an
+ * earlier ambiguous request of that path first) still runs.
  */
 async function lostUnsettled(fault: LostReply, call: () => Promise<SessionWriteAnswer | void>): Promise<Answer> {
 	const before = fault.lost;
@@ -1345,15 +1345,15 @@ const SEVERAL_ARMS = [
 ] as const;
 
 /**
- * Rows of the content-replay rows' losses, which r6 section 13 (08:48Z) deleted with that code: a request whose reply
- * is lost is retried with its handle (r6 section 2), and a call with no handle is a new write. Each row runs on SQLite,
+ * Rows for the losses the content-replay rows guarded against, which went with the content replay: a request whose
+ * reply is lost is retried with its handle, and a call with no handle is a new write. Each row runs on SQLite,
  * PostgreSQL, MySQL and MariaDB.
  */
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 retries with the handle (${adapter})`, () => {
+	describe.skipIf(!url)(`Retries with the handle (${adapter})`, () => {
 		for (const change of RETRY_CHANGES) {
 			for (const claims of [false, true] as const) {
-				it(`Retry after a change (r6 section 13, 08:48Z), the file ${change} (${claims ? "a store that claims sessions" : "a store that claims none"}): an append's reply is lost and its first settle fails; the retry with its handle on the path it named answers replayed and sends no journal write; the line is stored once, and the next append is written`, async () => {
+				it(`Retry after a change, the file ${change} (${claims ? "a store that claims sessions" : "a store that claims none"}): an append's reply is lost and its first settle fails; the retry with its handle on the path it named answers replayed and sends no journal write; the line is stored once, and the next append is written`, async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const s = session(120 + RETRY_CHANGES.indexOf(change) * 2 + (claims ? 1 : 0));
 					const moved = movedPath(s.file);
@@ -1453,7 +1453,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		for (const claims of [false, true] as const) {
-			it(`Retry after a change, control (r6 section 13, 08:48Z) (${claims ? "a store that claims sessions" : "a store that claims none"}): no reply lost; after another writer kept the line and dropped the one after it, a new call with the same bytes appends them again`, async () => {
+			it(`Retry after a change, control (${claims ? "a store that claims sessions" : "a store that claims none"}): no reply lost; after another writer kept the line and dropped the one after it, a new call with the same bytes appends them again`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(140 + (claims ? 1 : 0));
 				const seeded = await seed(db, s.file, s.id);
@@ -1478,7 +1478,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}).toEqual({
 					lost: 0,
 					first: "written",
-					// A call with no handle is a new write (r6 section 6): its bytes go again.
+					// A call with no handle is a new write: its bytes go again.
 					again: "written",
 					content: seeded + X + X + Y,
 				});
@@ -1494,7 +1494,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			// On SQLite every store of one process runs its backend calls in one queue (SqlSessionStorage's
 			// #exclusive): another store of this process cannot land between the lost COMMIT and the settle at once.
 			if (adapter === "sqlite" && arm === "appended to by another writer before the settle") continue;
-			it(`Replayed append, index (r6 section 5), ${arm}: an append's reply is lost and the settle at once answers replayed; the index holds no size from the attempt, a reconcile reads the stored size, and the next append is written`, async () => {
+			it(`Replayed append, index, ${arm}: an append's reply is lost and the settle at once answers replayed; the index holds no size from the attempt, a reconcile reads the stored size, and the next append is written`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(
 					arm === "untouched"
@@ -1556,8 +1556,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}).toEqual({
 					lost: arm === "no reply lost (the control)" ? 0 : 1,
 					first: arm === "no reply lost (the control)" ? "written" : "replayed",
-					// A replayed outcome marks the path unconfirmed (r6 section 5); a move's destination takes the
-					// move's own result, and a written append its own.
+					// A replayed outcome marks the path unconfirmed; a move's destination takes the move's own result,
+					// and a written append its own.
 					before:
 						arm === "untouched" || arm === "appended to by another writer before the settle"
 							? "SessionIndexUnconfirmedError"
@@ -1572,7 +1572,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		for (const arm of SEVERAL_ARMS) {
-			it(`Retry of several lost replies (r6 section 13, 08:48Z), ${arm}: each request is retried with its handle and answers as the server settled it, with no journal write; every line is stored once in each file`, async () => {
+			it(`Retry of several lost replies, ${arm}: each request is retried with its handle and answers as the server settled it, with no journal write; every line is stored once in each file`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const n = 146 + SEVERAL_ARMS.indexOf(arm) * 2;
 				const s = session(n);
@@ -1635,7 +1635,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							(await answerOf(writer.append(A))).answer,
 							(await answerOf(otherWriter.append(A))).answer,
 						);
-						// A call with no handle is a new write (r6 section 6): its bytes go again.
+						// A call with no handle is a new write: its bytes go again.
 						answered.push((await answerOf(writer.append(A))).answer);
 						wanted.file += A + A;
 						wanted.other += A;
@@ -1666,8 +1666,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							: arm === "the same bytes in two files, no reply lost (the control)"
 								? ["written", "written", "written"]
 								: [],
-					// Every receipt stays until its owner consumed the outcome (r6 section 4b): no budget lets an older one
-					// go, so each retry answers from the receipt or its handle's cached outcome.
+					// Every receipt stays until its owner consumed the outcome: no budget lets an older one go, so each
+					// retry answers from the receipt or its handle's cached outcome.
 					retries: lost.map(() => "replayed"),
 					retryWrites: 0,
 					file: "as wanted",

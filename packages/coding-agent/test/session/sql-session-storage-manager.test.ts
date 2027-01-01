@@ -206,8 +206,9 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		const storage = await createLoaded({ client: heldClient });
 		const sessionFile = path.join(virtualDir("/sessions/superseded"), "s.jsonl");
 		let atomicStillCurrent = true;
-		// The guard's second call comes right before the atomic write's optimistic index entry: after the write's
-		// settle-first and reconcile of its path (CHAIN9 r6 sections 5 and 8), which take more than one microtask.
+		// The guard's second call comes right before the atomic write's optimistic index entry: after the write
+		// settles any earlier ambiguous request of its path and reconciles the path's index, which takes more than one
+		// microtask.
 		let guardCalls = 0;
 		const indexed = Promise.withResolvers<void>();
 		const atomic = storage.writeTextAtomic(sessionFile, "atomic\n", {
@@ -608,8 +609,8 @@ for (const { adapter, url } of BACKENDS) {
 							throw new Error(failure);
 						};
 					}
-					// On a store that takes receipts the manager sends each chunk as its own request through `append`
-					// (CHAIN9 r6 section 2), so the failure before the store is injected there too.
+					// On a store that takes receipts the manager sends each chunk as its own request through `append`, so
+					// the failure before the store is injected there too.
 					const append = writer.append.bind(writer);
 					writer.append = (line, appendOptions) => {
 						if (!failNextAppend) return append(line, appendOptions);
@@ -622,9 +623,9 @@ for (const { adapter, url } of BACKENDS) {
 				failNextAppend = true;
 				s.client.allowReplace.resolve();
 				await rewrite;
-				// On a store that takes receipts the waiting entries go in their own request through `append` (CHAIN9 r6
-				// section 2, U4), whose failure comes after the rewrite resolved; the flush waits for the full write that
-				// follows it.
+				// On a store that takes receipts the waiting entries go in their own request through `append` (one request
+				// per call, with its own handle), whose failure comes after the rewrite resolved; the flush waits for the
+				// full write that follows it.
 				await s.manager.flush();
 
 				const { copies, holdsTheJournal } = await s.check([WAITING_ENTRY]);

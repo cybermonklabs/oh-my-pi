@@ -313,7 +313,7 @@ async function dropTables(tables: CaseTables): Promise<void> {
 	await admin
 		?.unsafe(
 			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
+				// The receipt table `<table>_reqs` too.
 				`public.${table}_ids, public.${table}_reqs, public.${leaseTable}`,
 		)
 		.catch(() => undefined);
@@ -787,7 +787,8 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 		[
 			"blob_reference",
 			async () => {
-				// The reference carries the revision of the transcript (CHAIN9 section 9a).
+				// The reference carries the revision of the transcript: it inserts only while the session row is at that
+				// revision.
 				const at = await store().readStoredRevision!(files.big);
 				check(
 					(await store().blobTier.reference(files.big, [BLOB_A_HASH], at)) === true,
@@ -1123,9 +1124,10 @@ async function repairlessCase(
 	const warn = vi.spyOn(logger, "warn");
 	try {
 		await harness.prime();
-		// Another store writes the session: a store deletes the receipts its own writes released in its next write, in a
-		// transaction of its own (CHAIN9 r6 section 4b), so the title's store, which wrote nothing, sends the title
-		// update first on the connections that follow.
+		// Another store writes the session: a store deletes the receipts its own writes released inside its next
+		// journal write's transaction (at most 256 ids), so the DELETE commits or rolls back with that write. The
+		// title's store, which wrote nothing, has no receipt to delete, so its title update's transaction carries no
+		// DELETE on the connections that follow.
 		const writer = await SqlSessionStorage.create(storeOptions(harness.client, tables));
 		const file = path.join(root?.path() ?? os.tmpdir(), tables.table, "repairless.jsonl");
 		await writer.writeText(file, transcript(crypto.randomUUID(), "before the title"));
@@ -1302,8 +1304,8 @@ describe("SQL session store under a session setting another client left on Postg
 				const dst = sessionFile(dir, 2, crypto.randomUUID());
 				// Another client's row of `dst`, committed after the move's row locks and before its UPDATE, as a peer's
 				// concurrent insert lands: a `dst` row there at the lock would refuse the no-replace move with EEXIST before
-				// any statement fails (r6 section 13, 01:10Z, (a)), and this case needs the database's
-				// own refusal (23505) inside the move's transaction.
+				// any statement fails, and this case needs the database's own refusal (23505) inside the move's
+				// transaction.
 				let takeDst = false;
 				const harness = leftClient({
 					url: STORE,
@@ -1822,9 +1824,9 @@ describe("SQL session store under a session setting another client left on Postg
 		});
 
 		// A bound SELECT that a login may not run fails at Bind, where PostgreSQL starts a SELECT's executor, before any
-		// `execute` line: the ERROR's STATEMENT record is that message's only line. This is the receipt read a CHAIN9
-		// journal write sends first (r6 section 4) on a backend without rights. If this regresses, every such backend's
-		// count is one short of its messages.
+		// `execute` line: the ERROR's STATEMENT record is that message's only line. This is the receipt read that a
+		// journal write sends first, in its receipt gate, on a backend without rights. If this regresses, every such
+		// backend's count is one short of its messages.
 		test("counts the STATEMENT record of a bound SELECT that failed before its execute line as that message's line", async () => {
 			const { log, openings } = await load();
 			const failedRead = "SELECT state, result FROM public.t_reqs WHERE request_id = $1";

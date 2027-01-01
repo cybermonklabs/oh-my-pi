@@ -1,22 +1,25 @@
 /**
- * CHAIN9 (design r6, chain9-request-identity.r6.md) rows of an unconfirmed key (section 5; U1, r6 section 13, 21:44Z and the U1
- * decisions in section 13): one row per caller class, and the seven decision rows.
+ * Rows of an unconfirmed key on a SQL store that takes receipts. The index holds each key, present or absent, as a
+ * confirmed observation or with an unconfirmed mark, and never answers an unconfirmed key as confirmed: `statSync`,
+ * `existsSync` and `exists` throw a typed `SessionIndexUnconfirmedError` for it. One row per class of caller of those
+ * reads, and seven rows for single callers that leave such a key out or must not take it as gone.
  *
  * A key is made unconfirmed the real way: a write of it whose answer is lost while its settle is blocked, so the
  * request is ambiguous and the index marks the key. Each row checks what one caller does with the typed
  * `SessionIndexUnconfirmedError`, beside a control that shows the row can fail (the key absent, or settled).
  *
- * - U1: `statSync`, `existsSync` and `exists` throw the typed error for an unconfirmed key.
- * - Class `existsReconciled` (Q1): the manager's `isSessionOnDisk` rejects while the request is ambiguous; once it
- *   settled, a reconcile and a second ask answer.
+ * - The reads: `statSync`, `existsSync` and `exists` throw the typed error for an unconfirmed key.
+ * - Class `existsReconciled`, which the async existence callers use (it reconciles the path, asks again, and throws
+ *   only while a request of the key is still ambiguous): the manager's `isSessionOnDisk` rejects while the request is
+ *   ambiguous; once it settled, a reconcile and a second ask answer.
  * - Class `persistenceView`: `"unknown"` for an unconfirmed key.
  * - Class refreshing view read: the view's typed error is "not in the view", and the read goes by key.
  * - Class `statReconciled`: the load rows in `sql-chain9-manager.test.ts`.
- * - Decision rows (section 13, 22:27Z, 22:32Z, 22:33Z): Q2 `sessionsInProjectDirs` and `listStoredSubSessions` leave
- *   an unconfirmed key out; the orphaned-backup recovery counts an unconfirmed primary as present; `listArtifactDirs`
- *   lets the typed error go up (the clear removes nothing in that pass); the backup recovery leaves out a primary whose
- *   newest backup is unconfirmed; `hasExactSessionId` lets the typed error go up (the resolve fails until the settle
- *   decides); the tombstone removal, through `existsReconciled`, clears a kill marker that settled present.
+ * - Rows of single callers: `sessionsInProjectDirs` and `listStoredSubSessions` leave an unconfirmed key out; the
+ *   orphaned-backup recovery counts an unconfirmed primary as present; `listArtifactDirs` lets the typed error go up
+ *   (the clear removes nothing in that pass); the backup recovery leaves out a primary whose newest backup is
+ *   unconfirmed; `hasExactSessionId` lets the typed error go up (the resolve fails until the settle decides); the
+ *   tombstone removal, through `existsReconciled`, clears a kill marker that settled present.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -111,8 +114,8 @@ async function unconfirmedStore(
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 unconfirmed keys (${adapter})`, () => {
-		it("U1: statSync, existsSync and exists throw SessionIndexUnconfirmedError for an unconfirmed key; after the settle and a reconcile they answer", async () => {
+	describe.skipIf(!url)(`Unconfirmed keys (${adapter})`, () => {
+		it("statSync, existsSync and exists throw SessionIndexUnconfirmedError for an unconfirmed key; after the settle and a reconcile they answer", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const file = db.dir.join("sessions", "-u1-", `2026-12-31T00-00-00-000Z_${sessionId(1)}.jsonl`);
 			const { store, settle } = await unconfirmedStore(db, adapter, file, transcript(sessionId(1), "u1", "/u1"));
@@ -126,13 +129,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await store.reconcile!([file]);
 			expect({ before, settledOnly, after: syncName(() => store.existsSync(file)) }).toEqual({
 				before: Array(3).fill(SessionIndexUnconfirmedError.name),
-				// The settle marks the key; only a read started after it confirms it (section 5).
+				// The settle marks the key; only a read started after it confirms it.
 				settledOnly: SessionIndexUnconfirmedError.name,
 				after: "true",
 			});
 		}, 60_000);
 
-		it("U1 class existsReconciled (Q1): isSessionOnDisk rejects with the typed error while the request is ambiguous, and answers true once it settled", async () => {
+		it("Async existence callers, through existsReconciled: isSessionOnDisk rejects with the typed error while the request is ambiguous, and answers true once it settled", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const { store, fault } = await faulted(db, adapter, "");
 			const manager = SessionManager.create(db.dir.path(), db.dir.join("q1"), store, OPTIONS);
@@ -160,7 +163,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		for (const key of ["unconfirmed", "confirmed"] as const) {
-			it(`U1 class refreshing view read: a refreshing load of a ${key} key reads it by key${key === "confirmed" ? " (control)" : ""}`, async () => {
+			it(`Refreshing view read, which takes the typed error as "not in the view": a refreshing load of a ${key} key reads it by key${key === "confirmed" ? " (control)" : ""}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const file = db.dir.join("sessions", "-view-", `2026-12-31T00-00-00-000Z_${sessionId(2)}.jsonl`);
 				// The key the view holds at its first write's size; the rewrite, whose answer is lost, is what the store holds.
@@ -196,7 +199,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		for (const owner of ["unconfirmed", "absent"] as const) {
-			it(`Decision Q2 sessionsInProjectDirs: a file in a directory whose <name>.jsonl is ${owner} is ${owner === "absent" ? "listed (control)" : "left out of the pass, with no error"}`, async () => {
+			it(`sessionsInProjectDirs leaves an unconfirmed key out: a file in a directory whose <name>.jsonl is ${owner} is ${owner === "absent" ? "listed (control)" : "left out of the pass, with no error"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const root = db.dir.join("sessions");
 				const ownerFile = path.join(root, `2026-12-31T00-00-00-000Z_${sessionId(3)}.jsonl`);
@@ -230,7 +233,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		for (const marker of ["unconfirmed", "absent", "present"] as const) {
-			it(`Decision Q2 listStoredSubSessions: a subagent whose kill marker is ${marker} is ${marker === "unconfirmed" ? "left out of the listing" : marker === "absent" ? "listed, not aborted (control)" : "listed, aborted (control)"}`, async () => {
+			it(`listStoredSubSessions leaves an unconfirmed key out: a subagent whose kill marker is ${marker} is ${marker === "unconfirmed" ? "left out of the listing" : marker === "absent" ? "listed, not aborted (control)" : "listed, aborted (control)"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const parent = db.dir.join("sessions", "-sub-", `2026-12-31T00-00-00-000Z_${sessionId(5)}.jsonl`);
 				const child = path.join(parent.slice(0, -".jsonl".length), "Worker.jsonl");
@@ -259,7 +262,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		for (const primary of ["unconfirmed", "absent"] as const) {
-			it(`Decision Q2 orphaned-backup recovery: a backup of a primary that is ${primary} is ${primary === "unconfirmed" ? "not promoted over it" : "promoted (control)"}`, async () => {
+			it(`Orphaned-backup recovery counts an unconfirmed primary as present: a backup of a primary that is ${primary} is ${primary === "unconfirmed" ? "not promoted over it" : "promoted (control)"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const dir = db.dir.join("sessions", "-backup-");
 				const file = path.join(dir, `2026-12-31T00-00-00-000Z_${sessionId(7)}.jsonl`);
@@ -294,7 +297,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		for (const newest of ["unconfirmed", "confirmed"] as const) {
-			it(`Decision U1 check (backup recovery): an absent primary whose newest backup is ${newest} ${newest === "unconfirmed" ? "is left out of the pass: no older backup is promoted" : "gets its newest backup (control)"}`, async () => {
+			it(`Backup recovery takes an unconfirmed backup as a transient fault, never as gone: an absent primary whose newest backup is ${newest} ${newest === "unconfirmed" ? "is left out of the pass: no older backup is promoted" : "gets its newest backup (control)"}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const dir = db.dir.join("sessions", "-backups-");
 				const file = path.join(dir, `2026-12-31T00-00-00-000Z_${sessionId(8)}.jsonl`);
@@ -330,7 +333,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 60_000);
 		}
 
-		describe("Decision U1 check (listArtifactDirs)", () => {
+		describe("listArtifactDirs takes an unconfirmed transcript as a transient fault, never as gone", () => {
 			let previous: SessionStorage;
 			beforeEach(() => {
 				previous = defaultSessionStorage();
@@ -370,11 +373,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}, 60_000);
 			}
 
-			// The spill clear acts on a listing (report-bundle.ts sessionSpillDirs lists the spill root's transcripts to find
-			// the session's last use): a listed marked subagent transcript fails the clear, which removes nothing in that
-			// pass (r6 section 13, 00:05Z, (a): a row for every caller that acts destructively on a listing).
+			// The spill clear acts on a listing (report-bundle.ts sessionSpillDirs lists the spill root's transcripts to
+			// find the session's last use): a listed marked subagent transcript fails the clear, which removes nothing in
+			// that pass. A listing names a marked key the index does not hold, so each caller that acts destructively on a
+			// listing has a row.
 			for (const subagent of ["unconfirmed", "absent"] as const) {
-				it(`New key (a), spill clear: an old session folder whose spill root holds a ${subagent} subagent transcript: the clear ${subagent === "unconfirmed" ? "fails with the typed error and removes nothing in that pass" : "removes its spill (control)"}`, async () => {
+				it(`New key, spill clear: an old session folder whose spill root holds a ${subagent} subagent transcript: the clear ${subagent === "unconfirmed" ? "fails with the typed error and removes nothing in that pass" : "removes its spill (control)"}`, async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const sessionsDir = db.dir.join("sessions-spills");
 					const folder = path.join(sessionsDir, "-proj-", `2026-12-31T00-00-00-000Z_${sessionId(27)}`);
@@ -408,7 +412,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		});
 
-		it("Decision U1 check (hasExactSessionId): a journal of the id that is unconfirmed fails the resolve until the settle decides; then the id resumes", async () => {
+		it("hasExactSessionId lets the typed error go up: a journal of the id that is unconfirmed fails the resolve until the settle decides; then the id resumes", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const dir = db.dir.join("sessions", "-resolve-");
 			// A journal whose name records no id (a session resumed by path keeps writing it): its header holds the id, so
@@ -436,7 +440,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 		}, 60_000);
 
-		describe("Decision U1 follow-up (tombstone removal)", () => {
+		describe("Tombstone removal, through existsReconciled", () => {
 			beforeEach(() => {
 				AgentRegistry.resetGlobalForTests();
 				AgentLifecycleManager.resetGlobalForTests();
@@ -490,7 +494,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 60_000);
 		});
 
-		describe("New key whose create is unknown (r6 section 13, 00:05Z, (a)): settlement blocked after the create", () => {
+		describe("New key whose create is unknown: settlement blocked after the create", () => {
 			const newKey = (db: LeaseDb, dir: string, name: string): string => db.dir.join("sessions", dir, name);
 
 			it("row 1: listFilesSync lists the key; statSync and existsSync throw the typed error", async () => {
@@ -537,14 +541,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 
 			/**
-			 * Case A (r6 section 13, 00:18Z, (i)): the resolve keeps "resume" for a journal named for the
-			 * id; the open settles first (`statReconciled`). `done`: it reads the stored journal. `void`: it finds no journal
-			 * and takes the path an open of a missing file takes today, `SessionManager.open` without `throwIfMissing`
+			 * A journal named for the id, whose create is unknown: the resolve keeps "resume" for it; the open settles
+			 * first (`statReconciled`). `done`: it reads the stored journal. `void`: it finds no journal and takes the
+			 * path an open of a missing file takes today, `SessionManager.open` without `throwIfMissing`
 			 * (session-manager.ts `open`, as main.ts `openResumeTarget` opens a resume target): a new session, with a new
 			 * id, at that path. Neither arm leaves a second journal for the id or reads the turn the store does not hold.
 			 */
 			for (const arm of ["done", "void"] as const) {
-				it(`Case A (${arm}): the resolve answers resume for a journal named for the id; the open settles first and ${arm === "done" ? "reads the stored journal" : "finds no journal: a new session at the path, no second journal for the id, no stale read"}`, async () => {
+				it(`Resume with an unknown create (${arm}): the resolve answers resume for a journal named for the id; the open settles first and ${arm === "done" ? "reads the stored journal" : "finds no journal: a new session at the path, no second journal for the id, no stale read"}`, async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const id = sessionId(29);
 					const dir = db.dir.join("sessions", "-case-a-");
@@ -584,7 +588,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					}).toEqual({
 						resolved: "resume",
 						settles: 1,
-						// SQLite deletes a released receipt at the next write (section 4b): the open writes the new session.
+						// SQLite deletes a released receipt at the next write (there the attempt's call returned, which
+						// proves it finished): the open writes the new session.
 						receipt: arm === "void" && adapter === "sqlite" ? "deleted" : arm,
 						openedId: arm === "done" ? "the id" : "a new id",
 						held: arm === "done",
@@ -594,13 +599,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 
 			/**
-			 * Case B (r6 section 13, 00:18Z, (b)): the id table names a journal for the id that the store
-			 * holds as unconfirmed, outside the listing of `sessionDir` (in another project directory, or in a directory
-			 * below `sessionDir`): `resolveExplicitSessionId` checks `isUnconfirmed` on the rows before `sessionHoldingId`
-			 * and rejects with the typed error, never "create". Once the settle decides, the resolve answers as for a
-			 * stored journal: another project's id is in use for a local resume; one below `sessionDir` resumes.
+			 * The id table names a journal for the id that the store holds as unconfirmed, outside the listing of
+			 * `sessionDir` (in another project directory, or in a directory below `sessionDir`):
+			 * `resolveExplicitSessionId` checks `isUnconfirmed` on the rows before `sessionHoldingId` and rejects with the
+			 * typed error, never "create". Once the settle decides, the resolve answers as for a stored journal: another
+			 * project's id is in use for a local resume; one below `sessionDir` resumes.
 			 */
-			describe("Case B", () => {
+			describe("A journal the id table names outside sessionDir", () => {
 				let settingsState: SettingsTestState | undefined;
 				beforeEach(() => {
 					settingsState = beginSettingsTest();
@@ -610,7 +615,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					settingsState = undefined;
 				});
 				for (const arm of ["other directory", "subdirectory"] as const) {
-					it(`Case B (${arm} arm): a journal the id table names for the id, whose create is unknown: the resolve rejects with the typed error, never "create"; once the settle decides, it answers`, async () => {
+					it(`Id table (${arm} arm): a journal the id table names for the id, whose create is unknown: the resolve rejects with the typed error, never "create"; once the settle decides, it answers`, async () => {
 						await using db = await openLeaseDb(adapter, url!);
 						setAgentDir(db.dir.join("agent"));
 						const root = getSessionsDir();
@@ -635,10 +640,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 
 			/**
-			 * Case C (r6 section 13, 00:18Z, (a)): `listDirsSync` names a directory that holds a marked
-			 * key the index does not hold, so `listTranscriptTree` lists a nested marked key.
+			 * `listDirsSync` names a directory that holds a marked key the index does not hold, so `listTranscriptTree`
+			 * lists a nested marked key.
 			 */
-			it("Case C: listTranscriptTree lists a nested marked key the index does not hold", async () => {
+			it("listTranscriptTree lists a nested marked key the index does not hold", async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const root = db.dir.join("sessions", "-tree-");
 				const confirmed = path.join(root, `2026-12-31T00-00-00-000Z_${sessionId(32)}.jsonl`);
@@ -666,15 +671,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 60_000);
 
 			/**
-			 * Case D (r6 section 13, 00:18Z), nested with C: `holdTemporaryArtifacts` removes a temporary
-			 * lease whose tree holds a marked key the index does not hold; its unlink is a new request that settles the
-			 * ambiguous create first. `done`: the removal settles and removes the key. `void`: the unlink's ENOENT counts
-			 * as gone, and the removal completes. Settlement blocked: the unlink fails (U3: `not sent`, with the create's
-			 * unknown outcome as its cause), the removal rejects with that error, the key stays, and the directory is
-			 * neither removed nor let go of.
+			 * `holdTemporaryArtifacts` removes a temporary lease whose tree holds a nested marked key the index does not
+			 * hold (one `listDirsSync` names, as in the row above); its unlink is a new request that settles the ambiguous
+			 * create first. `done`: the removal settles and removes the key. `void`: the unlink's ENOENT counts as gone,
+			 * and the removal completes. Settlement blocked: the unlink fails `not sent`, with the create's unknown
+			 * outcome as its cause (a write whose settle of an earlier ambiguous request cannot decide is not sent), the
+			 * removal rejects with that error, the key stays, and the directory is neither removed nor let go of.
 			 */
 			for (const arm of ["done", "void", "blocked"] as const) {
-				it(`Case D (${arm}): holdTemporaryArtifacts removes a lease whose nested transcript's create is unknown: ${arm === "blocked" ? "the removal rejects with the unlink's error, the key and the directory stay" : "the removal settles it and completes"}`, async () => {
+				it(`Temporary lease removal (${arm}): holdTemporaryArtifacts removes a lease whose nested transcript's create is unknown: ${arm === "blocked" ? "the removal rejects with the unlink's error, the key and the directory stay" : "the removal settles it and completes"}`, async () => {
 					await using db = await openLeaseDb(adapter, url!);
 					const artifactsDir = db.dir.join(`lease-${arm}`);
 					await fs.mkdir(artifactsDir, { recursive: true });

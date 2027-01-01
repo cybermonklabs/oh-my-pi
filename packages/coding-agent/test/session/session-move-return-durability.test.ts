@@ -73,8 +73,8 @@ function holdRename(scope: AsyncDisposableStack, storage: IndexedSessionStorage,
 				gate.resolve();
 				await resume.promise;
 			}
-			// The options and the answer too: the options carry the move's `pinOwner` (r6 section 13, 2027-01-01
-			// 02:58Z).
+			// The options and the answer too: the options carry the move's `pinOwner`, so the rename checks and updates
+			// that owner's pins.
 			return rename(from, to, options);
 		},
 	);

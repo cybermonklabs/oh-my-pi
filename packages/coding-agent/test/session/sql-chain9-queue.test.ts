@@ -1,7 +1,8 @@
 /**
- * CHAIN9 (design r6, chain9-request-identity.r6.md) rows of a path's queue: a later write settles an earlier ambiguous
- * request first (section 8), and fails `not sent` while that settle cannot decide (U3, r6 section 13, 21:44Z); requests queued in one
- * tick chain on the caught tail (r6 section 13, 23:27Z), so each runs its own settle-first and its own attempt.
+ * Rows of a path's queue in a store that takes receipts: a later write settles an earlier ambiguous request first,
+ * before any attempt of its own, and fails `not sent` (`SessionWriteNotSentError`, with the earlier unknown outcome as
+ * its cause) while that settle cannot decide, and the earlier request stays quarantined; requests queued in one tick
+ * chain on the caught tail, so each runs its own settle-first and its own attempt.
  */
 import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -47,8 +48,8 @@ async function pinRow(db: LeaseDb, store: SqlSessionStorage, file: string, owner
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`CHAIN9 queue (${adapter})`, () => {
-		it("U3: the settle stays undecided across two later writes; each fails not sent with the earlier unknown as its cause and nothing is sent; once the settle decides, the next write goes", async () => {
+	describe.skipIf(!url)(`Path queue of receipt requests (${adapter})`, () => {
+		it("An earlier request's settle stays undecided across two later writes; each fails not sent with the earlier unknown as its cause and nothing is sent; once the settle decides, the next write goes", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const s = session(31);
 			const seeded = await seed(db, s.file, s.id);
@@ -91,11 +92,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 		}, 60_000);
 
-		// Two appends queued in one tick, the first's answer lost (r6 section 13, 23:27Z). `void-immediate`: the first
-		// request's immediate settle answers `void`. `void-settle-first`: the first stays `unknown`, and the second's own
-		// settle-first answers `void`. `done`: the second's settle-first answers `done`. `undecided`: every settle blocked.
+		// Two appends queued in one tick, the first's answer lost: the second runs its own settle-first of the first,
+		// then its own attempt, which is refused not sent when the first ended `void` or stays undecided.
+		// `void-immediate`: the first request's immediate settle answers `void`. `void-settle-first`: the first stays
+		// `unknown`, and the second's own settle-first answers `void`. `done`: the second's settle-first answers `done`.
+		// `undecided`: every settle blocked.
 		for (const arm of ["done", "void-immediate", "void-settle-first", "undecided"] as const) {
-			it(`Queued in one tick (r6 section 13, 23:27Z): two appends queued in one tick, the first's answer lost; arm ${arm}`, async () => {
+			it(`Queued in one tick: two appends queued in one tick, the first's answer lost; arm ${arm}`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const s = session(
 					arm === "done" ? 32 : arm === "void-immediate" ? 33 : arm === "void-settle-first" ? 35 : 34,
@@ -124,8 +127,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const ids = requestIds(fault, from);
 				const stored = await receipts(db);
 				const atRefusal = await db.row(s.file);
-				// The owner, having heard both answers, sends the lines again as new requests (section 8: the caller
-				// decides), in order.
+				// The owner, having heard both answers, sends the lines again as new requests (the store forms no
+				// successor for a store-API call: the caller decides), in order.
 				const successor = voided
 					? [await answerOf(writer.append(X)), await answerOf(writer.append(Y))].map(answer => answer.answer)
 					: "not sent";
@@ -147,7 +150,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							? second.error.cause.name
 							: "none",
 					causeHandle: arm === "undecided" ? unknownCause(second)?.handle === first.handle : "not compared",
-					// `done`: not compared (SQLite deletes the first's released receipt at the second's write, r6 section 4b).
+					// `done`: not compared (SQLite deletes the first's released receipt at the second's write).
 					// Otherwise the first request's receipt alone: the second sent nothing, so its id reached no receipt gate.
 					receipts: arm === "done" ? "not compared" : ids.map(id => stored.get(id) ?? "none"),
 					atRefusal: named(atRefusal?.content),
