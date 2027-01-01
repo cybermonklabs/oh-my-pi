@@ -984,7 +984,7 @@ impl Tables {
 						msgs.push(Msg::Warn(zfmt("module `{}' {}: `{}'", &[
 							&self.mods[i].name,
 							what.as_bytes(),
-							&fe.printable(),
+							&BString::from(fe.bare()),
 						])));
 					}
 					return 1;
