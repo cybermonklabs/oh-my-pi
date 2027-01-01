@@ -62,7 +62,14 @@ describe("/ratchet slash command", () => {
 			},
 		});
 		const setRichText = vi.fn();
-		Object.assign(h.composer, { pendingImages: [], pendingImageLinks: [], richText: () => [], setRichText });
+		Object.assign(h.composer, {
+			pendingImages: [],
+			pendingImageLinks: [],
+			pendingAudios: [],
+			pendingAudioLinks: [],
+			richText: () => [],
+			setRichText,
+		});
 
 		await h.run("/ratchet the triage flow");
 

@@ -1907,6 +1907,7 @@ export class InputController {
 					richText: stripDraftPrefix(richText, 2),
 					images: inputImages,
 					imageLinks: inputImageLinks,
+					audios: inputAudios,
 				});
 				return;
 			}
@@ -2063,7 +2064,7 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+				this.ctx.queueCompactionMessage(text, "steer", images, { richText, audios: inputAudios });
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -2848,28 +2849,40 @@ export class InputController {
 			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
+			audios?: AudioContent[];
 			original?: { text: string; richText?: readonly RichTextPart[] };
 		},
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = options.original ?? { text: options.historyText ?? text, richText: options.richText };
+		const { images, imageLinks, audios } = options;
+		const restoreOriginal = () =>
+			restoreDetachedDraft(composer, original.richText ?? original.text, images, imageLinks, audios);
 		if (this.ctx.collabGuest) {
 			this.ctx.showStatus("/queue is host-only during a collab session");
-			restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+			restoreOriginal();
 			return;
 		}
 
-		const messages: { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[] }[] = [];
+		const messages: {
+			text: string;
+			richText?: readonly RichTextPart[];
+			images?: ImageContent[];
+			audios?: AudioContent[];
+		}[] = [];
 		const hasAtoms = options.richText?.some(part => typeof part !== "string");
 		if (hasAtoms && options.richText) {
 			for (const rich of splitQueuedRichText(options.richText)) {
 				const compacted = options.images ? compactImageAtoms(rich, options.images) : undefined;
-				const richText = compacted?.richText ?? rich;
+				const heard = audios ? compactAudioAtoms(compacted?.richText ?? rich, audios) : undefined;
+				const richText = heard?.richText ?? compacted?.richText ?? rich;
 				const imageList = compacted?.keep.map(index => options.images![index]!) ?? options.images;
+				const audioList = heard?.keep.map(index => audios![index]!) ?? audios;
 				messages.push({
 					text: richTextToLlmText(richText),
 					richText,
 					images: imageList?.length ? imageList : undefined,
+					audios: audioList?.length ? audioList : undefined,
 				});
 			}
 		} else {
@@ -2908,7 +2921,9 @@ export class InputController {
 				const [first, ...rest] = messages;
 				const followUps: PromptFollowUp[] | undefined = rest.length
 					? rest.map(item =>
-							item.richText ? { text: item.text, richText: item.richText, images: item.images } : item.text,
+							item.richText
+								? { text: item.text, richText: item.richText, images: item.images, audios: item.audios }
+								: item.text,
 						)
 					: undefined;
 				const disposeRest = rest.map(message =>
@@ -2931,6 +2946,7 @@ export class InputController {
 							() =>
 								this.ctx.session.prompt(first!.text, {
 									images: first!.images,
+									audios: first!.audios,
 									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
@@ -2950,7 +2966,8 @@ export class InputController {
 				const item = messages[queuedCount]!;
 				await this.ctx.withLocalSubmission(
 					item.text,
-					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText }),
+					() =>
+						this.ctx.session.followUp(item.text, item.images, { richText: item.richText, audios: item.audios }),
 					{
 						imageCount: item.images?.length ?? 0,
 						richText: item.richText,
@@ -2960,7 +2977,7 @@ export class InputController {
 			}
 		} catch (error) {
 			if (queuedCount === 0) {
-				restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+				restoreOriginal();
 			} else {
 				this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
 			}
@@ -3078,7 +3095,7 @@ export class InputController {
 			) {
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText });
+			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText, audios });
 			return;
 		}
 

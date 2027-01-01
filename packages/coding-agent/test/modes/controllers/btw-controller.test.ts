@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import { type AssistantMessage, Effort, type ImageContent, type Message } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type AudioContent, Effort, type ImageContent, type Message } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -1142,6 +1142,8 @@ describe("BtwController while working", () => {
 		return {
 			pendingImages: [] as ImageContent[],
 			pendingImageLinks: [] as (string | undefined)[],
+			pendingAudios: [] as AudioContent[],
+			pendingAudioLinks: [] as (string | undefined)[],
 			tabIdle: () => flattenRichText(rich).length === 0,
 			richText: () => rich,
 			setRichText(next: RichText) {

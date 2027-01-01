@@ -1,7 +1,7 @@
 /**
  * A message that goes back into the editor keeps the audio recorded with it: the draft holds the audio in a
  * slot, the audio chip names that slot, and Enter sends the audio once more. Images and their links come back
- * as before.
+ * as before. A message sent through `=>` or typed during compaction reaches the model with its audio once.
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { AudioContent, ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
@@ -396,5 +396,117 @@ describe("the rewind page keeps a picked prompt's audio", () => {
 		expect(
 			composer.richText().flatMap(part => (typeof part !== "string" && part.type === "audio" ? [part.n] : [])),
 		).toEqual([1]);
+	});
+});
+
+/** The audio and images of every user message in the model's latest request. */
+function lastRequest(model: MockModel): { audios: string[]; images: string[] } {
+	const users = model.calls.at(-1)!.context.messages.filter(entry => entry.role === "user");
+	const parts = users.flatMap(entry => {
+		const content = entry.content as UserMessage["content"];
+		return typeof content === "string" ? [] : content;
+	});
+	return {
+		audios: parts.flatMap(part => (part.type === "audio" ? [part.data] : [])),
+		images: parts.flatMap(part => (part.type === "image" ? [part.data] : [])),
+	};
+}
+
+/** Type `text`, attach `attachment`, press Enter. */
+function sendWith(h: ModeHarness, text: string, attachment: AudioContent | ImageContent): void {
+	h.mode.composer.setText(text);
+	if (attachment.type === "audio") h.mode.composer.attachAudio(attachment);
+	else h.mode.composer.attachImage(attachment);
+	h.mode.composer.submit();
+}
+
+/** Send `text` with `attachment` through `=>` while a turn runs; the request that delivers it once the turn ends. */
+async function queueBehindTurn(attachment: AudioContent | ImageContent) {
+	const gate = Promise.withResolvers<void>();
+	const first: MockHandler = async () => {
+		await gate.promise;
+		return { content: ["first answer"] };
+	};
+	const { h, model } = await openMode([first, { content: ["answered"] }]);
+	try {
+		send(h, "start");
+		await until(() => model.calls.length === 1);
+		sendWith(h, `=> ${PROMPT} `, attachment);
+		await until(() => h.session.queuedMessageCount === 1);
+		gate.resolve();
+		await until(() => model.calls.length === 2);
+		await h.session.waitForIdle();
+		return lastRequest(model);
+	} finally {
+		gate.resolve();
+		await h.dispose();
+	}
+}
+
+/** Send `text` with `attachment` while the session compacts; the request that delivers it once compaction ends. */
+async function queueBehindCompaction(attachment: AudioContent | ImageContent) {
+	const { h, model } = await openMode([{ content: ["answered"] }]);
+	try {
+		Object.defineProperty(h.session, "isCompacting", { configurable: true, get: () => true });
+		sendWith(h, `${PROMPT} `, attachment);
+		await until(() => h.mode.compactionQueuedMessages.length === 1);
+		Reflect.deleteProperty(h.session, "isCompacting");
+		await h.mode.flushCompactionQueue();
+		await until(() => model.calls.length === 1);
+		await h.session.waitForIdle();
+		return lastRequest(model);
+	} finally {
+		await h.dispose();
+	}
+}
+
+describe("a message sent through a queue reaches the model with its audio", () => {
+	it("sends a `=>` message's audio once when the turn it waited behind ends", async () => {
+		expect(await queueBehindTurn(AUDIO)).toEqual({ audios: [AUDIO.data], images: [] });
+	});
+
+	it("sends a `=>` message's audio once when nothing runs", async () => {
+		const { h, model } = await openMode([{ content: ["answered"] }]);
+		try {
+			send(h, `=> ${PROMPT} `, AUDIO);
+			await until(() => model.calls.length === 1);
+			await h.session.waitForIdle();
+			expect(lastRequest(model)).toEqual({ audios: [AUDIO.data], images: [] });
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns a `=>` message with its audio to the editor when the session refuses to queue it", async () => {
+		const gate = Promise.withResolvers<void>();
+		const first: MockHandler = async () => {
+			await gate.promise;
+			return { content: ["first answer"] };
+		};
+		const { h, model } = await openMode([first]);
+		try {
+			send(h, "start");
+			await until(() => model.calls.length === 1);
+			const refuse = vi.spyOn(h.session, "followUp").mockRejectedValue(new Error("refused"));
+			send(h, `=> ${PROMPT} `, AUDIO);
+			await until(() => refuse.mock.calls.length === 1 && h.mode.composer.text().includes(PROMPT));
+			refuse.mockRestore();
+
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+		} finally {
+			gate.resolve();
+			await h.dispose();
+		}
+	});
+
+	it("sends the audio of a message typed during compaction once when compaction ends", async () => {
+		expect(await queueBehindCompaction(AUDIO)).toEqual({ audios: [AUDIO.data], images: [] });
+	});
+});
+
+describe("images on the same queues arrive as before", () => {
+	it("sends a `=>` message's image and a message's image typed during compaction once", async () => {
+		expect(await queueBehindTurn(IMAGE)).toEqual({ audios: [], images: [IMAGE.data] });
+		expect(await queueBehindCompaction(IMAGE)).toEqual({ audios: [], images: [IMAGE.data] });
 	});
 });
