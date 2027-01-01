@@ -1131,7 +1131,7 @@ fn typeset_single(
 				create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
 			},
 		}
-		if empties_hash && !second {
+		if empties_hash {
 			super::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 		}
 		// Over an unset scalar (`special_path`) the global array is unset
