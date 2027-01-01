@@ -48,6 +48,9 @@ use serde::{Deserialize, Serialize};
 
 /// zsh/newuser's startup check, for the process shell's startup files.
 pub use self::builtins::zsh_mod_newuser::startup_scripts as newuser_startup_scripts;
+/// Test only: the turns a glob walk gave back ([`glob::tally`]).
+#[cfg(test)]
+pub(crate) use self::glob::tally as glob_tally;
 pub(crate) use self::probe::path_separator;
 /// Test only: what the input probe does ([`probe::tally`]).
 #[cfg(test)]
@@ -3391,8 +3394,9 @@ impl Shell {
 	/// substitution, subshell, pipeline stage or job of the job's own) is a
 	/// wait: outside obash's pending-fs test mode only a FIFO open or read
 	/// pends, and it may wait for what the shell does after it reads `$!`.
-	/// The job's own FIFO opens and reads decide where they are made
-	/// (`redir::defer`, zsh's redirections, `.`).
+	/// A pathname expansion that gave the turn back ([`glob::Walk::gave_turn`])
+	/// waits for nothing: it runs on. The job's own FIFO opens and reads
+	/// decide where they are made (`redir::defer`, zsh's redirections, `.`).
 	fn bang_waits(&self, vproc: Vpid, ran: Vpid) -> (bool, bool) {
 		let mut v = vproc;
 		let mut on_its_way = false;
@@ -3406,6 +3410,7 @@ impl Shell {
 			}
 			match p.blocked.as_ref().map(|b| &b.key) {
 				None | Some(WaitKey::Spawn { .. }) => return (false, on_its_way),
+				Some(WaitKey::Fs { .. }) if walk_gave_turn(p) => return (false, on_its_way),
 				Some(WaitKey::Fs { .. }) => return (v != vproc, on_its_way),
 				Some(WaitKey::Proc(child)) => v = *child,
 				Some(_) => return (true, on_its_way),
@@ -5422,6 +5427,17 @@ fn runs_in_place(p: &Vproc) -> bool {
 		.and_then(|f| f.scratch.as_ref())
 		.and_then(|sc| sc.exec.as_deref())
 		.is_some_and(|e| e.no_fork.in_place() || matches!(e.control, Some(proc::Transfer::Exec)))
+}
+
+/// Whether `p`'s innermost op is parked because its pathname expansion gave
+/// the turn back ([`glob::Walk::gave_turn`]), not on an answer it waits for.
+fn walk_gave_turn(p: &Vproc) -> bool {
+	p.frames
+		.last()
+		.and_then(|f| f.scratch.as_ref())
+		.and_then(|sc| sc.io.as_deref())
+		.and_then(|io| io.walk.as_deref())
+		.is_some_and(glob::Walk::gave_turn)
 }
 
 /// Pass `sig` on to the builtin tasks and externals `p` runs now, and

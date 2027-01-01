@@ -15,6 +15,8 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
+#[cfg(target_os = "linux")]
+mod glob_runaway;
 mod output_completeness;
 mod output_drain;
 mod process_control;

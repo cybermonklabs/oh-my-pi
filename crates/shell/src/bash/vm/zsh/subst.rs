@@ -199,20 +199,28 @@ fn note(ex: &mut Expander<'_, '_>, a: impl FnOnce() -> Atom) {
 
 /// Run a side effect once across replays. When the effect itself logged
 /// atoms (a filesystem probe of zsh/mapfile, a substitution in a
-/// subscript), it runs again on the replay, reading them, up to its `Done`.
+/// subscript), it runs again on the replay, reading them, until it is
+/// done; then `Done` replaces them ([`done`]).
 fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<()>) -> X<()> {
+	let at = ex.cursor;
 	match replay(ex) {
 		Some(Atom::Done) => return Ok(()),
 		Some(_) => ex.cursor -= 1,
 		None => {},
 	}
 	f(ex)?;
-	if ex.record && matches!(ex.log.get(ex.cursor), Some(Atom::Done)) {
-		ex.cursor += 1;
-	} else {
-		note(ex, || Atom::Done);
-	}
+	done(ex, at, Atom::Done);
 	Ok(())
+}
+
+/// The step begun at `at` of the log is finished: its result `a` replaces
+/// what it logged, so a replay finds the result first and neither
+/// evaluates nor draws again.
+fn done(ex: &mut Expander<'_, '_>, at: usize, a: Atom) {
+	if ex.record {
+		ex.log.splice(at..ex.cursor, [a]);
+		ex.cursor = at + 1;
+	}
 }
 
 /// Run `${name::=word}`'s assignment `f` on every pass: [`begin_pass`] has
@@ -228,6 +236,11 @@ fn redo(
 ) -> X<()> {
 	let fresh = ex.record && ex.cursor >= ex.log.len();
 	let name = unmetafy(name);
+	// Reading `RANDOM` draws and assigning it seeds: nothing can be put
+	// back, and a pass that seeded again would draw the same numbers again.
+	if name == b"RANDOM" {
+		return effect(ex, f);
+	}
 	let old = if fresh && !name.contains(&b'[') {
 		saved(ex, &name)?
 	} else {
@@ -325,24 +338,24 @@ fn decided(ex: &mut Expander<'_, '_>, now: bool) -> bool {
 	}
 }
 
-/// A value computed once across replays (`$((…))`).
-fn once(
+/// A value computed once across replays (`$((…))`, `(( … ))`, a `$RANDOM`
+/// draw). Its start is marked (`Str(None)`): a pass that parked inside it
+/// leaves the mark and what it logged (a math function's call, a draw),
+/// and the replay runs it again, reading them; finished, its value
+/// replaces them all ([`done`]).
+pub(super) fn once(
 	ex: &mut Expander<'_, '_>,
 	f: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<u8>>,
 ) -> X<Vec<u8>> {
+	let at = ex.cursor;
 	match replay(ex) {
 		Some(Atom::Str(Some(s))) => return Ok(s.to_vec()),
-		// What the computation itself logged (a math function's call):
-		// it runs again, reading it.
+		Some(Atom::Str(None)) => {},
 		Some(_) => ex.cursor -= 1,
-		None => {},
+		None => note(ex, || Atom::Str(None)),
 	}
 	let v = f(ex)?;
-	if ex.record && matches!(ex.log.get(ex.cursor), Some(Atom::Str(Some(_)))) {
-		ex.cursor += 1;
-	} else {
-		note(ex, || Atom::Str(Some(BString::from(v.clone()))));
-	}
+	done(ex, at, Atom::Str(Some(BString::from(v.clone()))));
 	Ok(v)
 }
 
@@ -4491,7 +4504,8 @@ pub fn heredoc(ex: &mut Expander<'_, '_>, raw: &[u8]) -> X<BString> {
 }
 
 /// The value of arithmetic text `src` (a tokstr: `(( ))`, `for ((;;))`,
-/// `repeat`): substituted (zsh `singsub`), then evaluated.
+/// `repeat`): substituted (zsh `singsub`), then evaluated once across
+/// replays ([`once`]).
 ///
 /// # Errors
 /// A substitution or math error.
@@ -4501,20 +4515,17 @@ pub fn arith_value(ex: &mut Expander<'_, '_>, src: &[u8]) -> X<Number> {
 	} else {
 		src.to_vec()
 	};
-	if let Some(Atom::Str(Some(s))) = replay(ex) {
-		let t = std::str::from_utf8(&s).unwrap_or("0");
-		return Ok(t
-			.parse::<i64>()
-			.map_or_else(|_| Number::Float(t.parse().unwrap_or(0.0)), Number::Int));
-	}
-	let v = arith::matheval(ex, &e)?;
-	note(ex, || {
-		Atom::Str(Some(BString::from(match v {
+	let s = once(ex, |ex| {
+		Ok(match arith::matheval(ex, &e)? {
 			Number::Int(i) => i.to_string(),
 			Number::Float(f) => format!("{f:?}"),
-		})))
-	});
-	Ok(v)
+		}
+		.into_bytes())
+	})?;
+	let t = std::str::from_utf8(&s).unwrap_or("0");
+	Ok(t
+		.parse::<i64>()
+		.map_or_else(|_| Number::Float(t.parse().unwrap_or(0.0)), Number::Int))
 }
 
 #[cfg(test)]
