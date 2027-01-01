@@ -919,7 +919,7 @@ const streamGoogleInteractionsOnce = (
 							clearWatchdog = watchdog.clear;
 							return { signal: watchdog.signal };
 						},
-						maxAttempts: TRANSIENT_MAX_ATTEMPTS,
+						maxAttempts: options.maxHttpAttempts ?? TRANSIENT_MAX_ATTEMPTS,
 						defaultDelayMs: TRANSIENT_RETRY_DELAYS_MS,
 						maxDelayMs: options.maxRetryDelayMs,
 						shouldRetryResponse: isRetryableInteractionResponse,
@@ -949,7 +949,8 @@ const streamGoogleInteractionsOnce = (
 					continue;
 				}
 				transportOwnedStatus = AIError.isTransientStatus(response.status);
-				transportRetriedStatus = response.status === 503 || response.status === 504;
+				transportRetriedStatus =
+					options.maxHttpAttempts === undefined && (response.status === 503 || response.status === 504);
 				throw await interactionRefusal(response, bodyText, model.id);
 			}
 			await notifyProviderResponse(options, response, model, response.headers.get("x-goog-request-id"));
@@ -1023,6 +1024,6 @@ const streamGoogleInteractionsOnce = (
 export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (model, context, options) =>
 	withReplaySafeStreamRetry(model, context, options, streamGoogleInteractionsOnce, {
 		retryEmptyCompletion: true,
-		retryProviderErrors: true,
+		retryProviderErrors: options?.maxHttpAttempts === undefined,
 		maxProviderErrorRetries: 1,
 	});

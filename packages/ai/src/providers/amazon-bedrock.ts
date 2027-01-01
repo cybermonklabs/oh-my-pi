@@ -320,6 +320,7 @@ async function sendBedrockRequest(
 			headers: requestHeaders,
 			body,
 			signal: watchdog.signal,
+			maxAttempts: options.maxHttpAttempts,
 			fetch: options.fetch,
 			timeout: false,
 			onRetry: retry => notifyProviderRetry(options, model, retry),

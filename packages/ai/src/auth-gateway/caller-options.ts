@@ -83,6 +83,7 @@ const OPTION_TIERS = {
 	deltaTunnel: "gateway",
 	streamFunctionCallArguments: "gateway",
 	maxHttpAttempts: "gateway",
+	connectTimeoutMs: "gateway",
 	maxRetryDelayMs: "gateway",
 	streamFirstEventTimeoutMs: "gateway",
 	streamIdleTimeoutMs: "gateway",

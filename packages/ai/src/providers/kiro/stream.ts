@@ -371,8 +371,8 @@ class KiroAttempt {
  * where the identical request is known to succeed: a capacity throttle, a
  * transient tool-format rejection, or a body cut off inside a frame.
  */
-function shouldRetry(attempt: KiroAttempt, attemptNumber: number, error: unknown): boolean {
-	if (attemptNumber >= MAX_ATTEMPTS || attempt.visible || attempt.metered) return false;
+function shouldRetry(attempt: KiroAttempt, attemptNumber: number, maxAttempts: number, error: unknown): boolean {
+	if (attemptNumber >= maxAttempts || attempt.visible || attempt.metered) return false;
 	return (
 		(error instanceof KiroApiError && error.replayable) ||
 		(error instanceof AIError.EventStreamFrameError && error.kind === "truncated")
@@ -404,6 +404,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 			const body = JSON.stringify(payload);
 			const idleTimeoutMs = options.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
 			const firstEventTimeoutMs = options.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
+			const maxAttempts = options.maxHttpAttempts ?? MAX_ATTEMPTS;
 			for (let attemptNumber = 1; ; attemptNumber++) {
 				attempt = new KiroAttempt(model, stream, timestamp);
 				const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
@@ -417,7 +418,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 						...options.headers,
 						...kiroCliServiceHeaders("GenerateAssistantResponse", credential.token, {
 							attempt: attemptNumber,
-							maxAttempts: MAX_ATTEMPTS,
+							maxAttempts,
 						}),
 					})) {
 						headers.set(key, value);
@@ -486,10 +487,10 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 					}
 				} catch (error) {
 					transport.abort();
-					if (!shouldRetry(attempt, attemptNumber, error)) throw error;
+					if (!shouldRetry(attempt, attemptNumber, maxAttempts, error)) throw error;
 					notifyProviderRetry(options, model, {
 						attempt: attemptNumber,
-						maxAttempts: MAX_ATTEMPTS,
+						maxAttempts,
 						reason: error instanceof Error ? error.message : String(error),
 						delayMs: RETRY_DELAY_MS,
 					});
