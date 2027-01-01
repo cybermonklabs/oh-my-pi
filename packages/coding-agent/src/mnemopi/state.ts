@@ -13,10 +13,11 @@ import {
 	prepareEmbeddableRetentionTranscript,
 	prepareRetentionTranscript,
 	prepareUserRetentionTranscript,
+	recallTailDecides,
 	stripRetentionProtocolMarkers,
 	truncateRecallQuery,
 } from "../hindsight/content";
-import { countUserTurns, extractMessages } from "../hindsight/transcript";
+import { countUserTurns, extractLastTurns, extractMessages, lastUserMessage } from "../hindsight/transcript";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import {
 	findPersistedRecall,
@@ -828,10 +829,15 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			};
 		}
 		const truncated = withLoopPhase("mnemopi.recall", () => {
-			const history = extractMessages(this.session.sessionManager.getEntries());
-			const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
-			const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
-			return truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
+			const { recallContextTurns: turns, recallMaxQueryChars: maxChars } = this.config;
+			const prompt = { role: "user" as const, content: latestPrompt };
+			// The prompt is the query's last turn, so the transcript gives the turns before it, read from
+			// the end only as far as the truncated query keeps.
+			const history = extractLastTurns(this.session.sessionManager.getEntries(), turns - 1, tail =>
+				recallTailDecides(latestPrompt, [...tail, prompt], turns, maxChars),
+			);
+			const query = composeRecallQuery(latestPrompt, [...history, prompt], turns);
+			return truncateRecallQuery(query, latestPrompt, maxChars);
 		});
 		const recall = await this.#recallBlock(truncated, signal, budget);
 		// An aborted or failed relevance check delivers nothing yet still consumes the first turn: one
@@ -1038,15 +1044,18 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		let context = persisted?.text;
 		let record: PersistedRecall | undefined;
 		if (persisted === undefined) {
-			const messages = withLoopPhase("mnemopi.recall", () =>
-				extractMessages(this.session.sessionManager.getEntries()),
-			);
-			const lastUser = messages.findLast(message => message.role === "user");
-			if (!lastUser) return;
 			const truncated = withLoopPhase("mnemopi.recall", () => {
-				const query = composeRecallQuery(lastUser.content, messages, this.config.recallContextTurns);
-				return truncateRecallQuery(query, lastUser.content, this.config.recallMaxQueryChars);
+				const entries = this.session.sessionManager.getEntries();
+				const latest = lastUserMessage(entries)?.content;
+				if (latest === undefined) return undefined;
+				const { recallContextTurns: turns, recallMaxQueryChars: maxChars } = this.config;
+				// Read from the end only as far as the truncated query keeps.
+				const messages = extractLastTurns(entries, Math.max(1, turns), tail =>
+					recallTailDecides(latest, tail, turns, maxChars),
+				);
+				return truncateRecallQuery(composeRecallQuery(latest, messages, turns), latest, maxChars);
 			});
+			if (truncated === undefined) return;
 			try {
 				const budget = (block: string) => this.budgetRecallBlock(block);
 				const recall = await this.#recallBlock(truncated, undefined, budget);
