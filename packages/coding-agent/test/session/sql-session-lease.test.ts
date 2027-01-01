@@ -928,6 +928,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 										release: async () => {
 											try {
 												await connection.release();
+												// PLANT: the release of the first held beat's connection fails after it went back.
+												if (carried.packets.some(packet => packet.round === firstHeld))
+													throw new Error("PLANT: the client failed the release");
 											} catch (err) {
 												carried.failed = true;
 												throw err;
