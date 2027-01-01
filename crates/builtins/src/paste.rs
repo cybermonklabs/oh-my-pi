@@ -162,7 +162,7 @@ fn paste(
 				append(&mut output, delimiter_state.next_delimiter(), limit, name)?;
 			}
 			delimiter_state.remove_trailing_delimiter(&mut output);
-			append(&mut output, &[line_ending], limit, name)?;
+			output.push(line_ending);
 			stdout.write_all(&output).map_err(|err| strip_errno(&err))?;
 		}
 	} else {
