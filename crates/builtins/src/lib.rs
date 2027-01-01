@@ -29,6 +29,8 @@ mod own_process;
 mod seccomp;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
+/// Input a utility holds in memory, bounded by the shell's limit on one read.
+mod held;
 mod host;
 pub use host::lower_tool_priority;
 #[cfg(target_os = "linux")]

@@ -276,6 +276,7 @@ pub(crate) fn invocation(
 		.collect();
 	invocation.reported_error = config.reported_error.get();
 	invocation.speech = config.speech.get();
+	invocation.input_limit = config.input_limit;
 	invocation
 }
 

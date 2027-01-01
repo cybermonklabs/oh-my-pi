@@ -369,10 +369,10 @@ fn run(cli: &Cli, launch: Launch, modes: EnvModes) -> Result<i32, Box<dyn std::e
 	let ignored = resume.map_or_else(process::ignored_on_entry, |r| r.ignored());
 	let clock_ns = resume.map_or(0, |r| r.clock_ns());
 	let mut host = NativeHost::new(sink, modes.pending_fs, inherited, ignored, clock_ns, false);
-	if let Some(order) = cli.extras() {
-		host.offer_extras(&env, order);
-	}
 	let cfg = EngineConfig::default();
+	if let Some(order) = cli.extras() {
+		host.offer_extras(&env, order, cfg.input_limit);
+	}
 	let engine = Engine::new(cfg);
 	if let Some(resume) = &resume {
 		let mut store = injector.take_image(resume)?;
