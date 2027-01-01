@@ -18820,22 +18820,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether something delivered to this session still waits for the turn that gives it to the model, as an
 	 * extension's `ctx.hasPendingMessages()` reports it. Beside {@link queuedMessageCount}, which displays show and
-	 * which has no aside, that is what starts a turn by itself: an aside, a peer's message or a background result,
-	 * in the idle delivery window too, and a peer's message parked for a later run.
+	 * which has no aside, that is what starts a turn by itself: an aside, a peer's message or whatever else the yield
+	 * queue delivers, in the idle delivery window too, and a peer's message parked for a later run.
 	 */
 	get hasPendingMessages(): boolean {
 		if (this.queuedMessageCount > 0) return true;
 		if (this.#irc.hasDeferredWakes() && !this.#acpDefersAgentInitiatedTurns()) return true;
 		if (this.#agentInitiatedTurnsSuppressed()) return this.#queuedWakeDespiteSuppression();
-		return this.#hasQueuedWake() || this.#passiveResultGetsTurn();
-	}
-
-	/** Whether the result of a job that holds no run waits for a turn: in an external host it only rides a live one. */
-	#passiveResultGetsTurn(): boolean {
-		return (
-			this.backgroundLifecycle !== "externalHost" &&
-			(this.yieldQueue.hasDeliverable("passive-job-result") || this.yieldQueue.hasDeliverable("passive-job-notify"))
-		);
+		return this.#hasQueuedWake() || this.yieldQueue.hasIdleDeliverable();
 	}
 
 	/** Whether an empty submit should interrupt the streaming turn: displayable input is

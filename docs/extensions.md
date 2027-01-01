@@ -443,10 +443,11 @@ return, so a handler can await it: it resolves once accepted, and only the host
 reports how it ends.
 
 `ctx.hasPendingMessages()` says whether a message still waits for its turn: a
-queued steer or follow-up, an aside, another agent's message or a background
-result. An idle session starts a turn for one that waits, up to a second later,
-so that what arrives together gets one turn. An extension that must not send a
-message twice checks `ctx.isIdle()` and `ctx.hasPendingMessages()` together.
+queued steer or follow-up, an aside, another agent's message, a background
+result, an MCP server's notification or late diagnostics. An idle session starts
+a turn for one that waits, up to a second later, so that what arrives together
+gets one turn. An extension that must not send a message twice checks
+`ctx.isIdle()` and `ctx.hasPendingMessages()` together.
 `ctx.hasQueuedMessages()` counts only the queued input (a steer, a follow-up, a
 message for the next turn), for an extension that gives way to the user. An
 abort ends the run it stops at once (`agent_end` without `willContinue`), also
