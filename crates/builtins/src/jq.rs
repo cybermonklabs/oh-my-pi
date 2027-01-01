@@ -3183,7 +3183,7 @@ fn real_main(
 		let operands: Vec<_> = cli.files.iter().map(|name| (name, host.resolve(name))).collect();
 		let stdin = &mut host.stdin;
 		let files = operands.into_iter().filter_map(|(name, path)| {
-			batched.deliver_before_wait();
+			let _ = &batched;
 			// An operand is held whole, beside all else the run holds when the
 			// stream reaches it (the input so far, such as the slurp or a
 			// value that goes on into it, what the filter keeps, the bound
