@@ -449,3 +449,87 @@ export async function serverStates(
 	};
 	return { stop, [Symbol.asyncDispose]: async () => void (await stop()) };
 }
+
+/** One line of PostgreSQL's server log: ms on the row's clock, the backend's pid, the line (cut). */
+export type ServerLogLine = [number, number, string];
+/** What {@link serverLog} read of the server's log over a row's window. */
+export interface ServerLogReading {
+	/** LOG and ERROR lines, the controls' own reads left out, at most {@link SERVER_LOG_MAX}. */
+	lines: ServerLogLine[];
+	/** Lines past the cap. */
+	more: number;
+	/** Bytes of log read. */
+	bytes: number;
+	error?: string;
+}
+/** The most lines a reading keeps. */
+const SERVER_LOG_MAX = 600;
+/** The most bytes of log a reading reads. */
+const SERVER_LOG_READ_MAX = 8 * 1024 * 1024;
+/** A line of the sidecar's log: `log_line_prefix = '%m pid=%p app=%a code=%e '`. */
+const SERVER_LOG_LINE = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) UTC pid=(\d+) app=\S* code=(\S+) (LOG|ERROR|FATAL): {2}(.*)$/;
+/** The controls' own statements: the probes' round trip, the sampler's and this reader's reads. */
+const SERVER_LOG_OWN = /(?:statement|execute [^:]*): SELECT 1$|pg_stat_activity|pg_stat_file|pg_read_binary_file/;
+
+/**
+ * PostgreSQL's own log of the row's window (the sidecar logs every statement, `log_statement = 'all'`, with its
+ * time in ms and the backend's pid): from the log's size when this opens to when it stops, each line's time put on
+ * `clock` (the server and this process read one machine's clock). A statement's line is written when the server
+ * starts it, so a COMMIT's line tells when the server got it, apart from when the client heard it end. MySQL: none.
+ */
+export async function serverLog(
+	db: Pick<LeaseDb, "dsn" | "adapter">,
+	clock: Pick<DbControl, "since">,
+): Promise<{ stop(): Promise<ServerLogReading> } & AsyncDisposable> {
+	if (db.adapter !== "postgres") {
+		const none: ServerLogReading = { lines: [], more: 0, bytes: 0, error: "not postgres" };
+		return { stop: async () => none, [Symbol.asyncDispose]: async () => undefined };
+	}
+	const sql = new SQL(db.dsn, { max: 1 });
+	let from: number | undefined;
+	let error: string | undefined;
+	try {
+		const rows = (await sql.unsafe("SELECT (pg_catalog.pg_stat_file('log/server.log')).size AS size")) as Array<{
+			size: unknown;
+		}>;
+		from = Number(rows[0]?.size);
+	} catch (err) {
+		error = String(err);
+	}
+	let result: Promise<ServerLogReading> | undefined;
+	const stop = (): Promise<ServerLogReading> => {
+		result ??= (async (): Promise<ServerLogReading> => {
+			try {
+				if (from === undefined || !Number.isFinite(from)) return { lines: [], more: 0, bytes: 0, error };
+				// The logging collector writes what the backends sent it a moment later.
+				await Bun.sleep(150);
+				const rows = (await sql.unsafe(
+					`SELECT pg_catalog.pg_read_binary_file('log/server.log', ${from}, ` +
+						`LEAST((pg_catalog.pg_stat_file('log/server.log')).size - ${from}, ${SERVER_LOG_READ_MAX})) AS b`,
+				)) as Array<{ b: Uint8Array | null }>;
+				const bytes = rows[0]?.b ?? undefined;
+				const text = bytes ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8") : "";
+				const lines: ServerLogLine[] = [];
+				let more = 0;
+				for (const line of text.split("\n")) {
+					const m = SERVER_LOG_LINE.exec(line);
+					if (!m || SERVER_LOG_OWN.test(m[5]!)) continue;
+					if (lines.length >= SERVER_LOG_MAX) {
+						more++;
+						continue;
+					}
+					const wall = Date.parse(`${m[1]!.replace(" ", "T")}Z`);
+					const code = m[3] === "00000" ? "" : `[${m[3]}] `;
+					lines.push([tenth(clock.since(wall - performance.timeOrigin)), Number(m[2]), `${code}${m[4]} ${m[5]!.slice(0, 160)}`]);
+				}
+				return { lines, more, bytes: bytes?.byteLength ?? 0, error };
+			} catch (err) {
+				return { lines: [], more: 0, bytes: 0, error: String(err) };
+			} finally {
+				await sql.close({ timeout: 0 });
+			}
+		})();
+		return result;
+	};
+	return { stop, [Symbol.asyncDispose]: async () => void (await stop()) };
+}

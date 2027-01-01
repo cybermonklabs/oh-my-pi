@@ -25,7 +25,7 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { type LeaseDb, openLeaseDb, rejection, reserveWrapped, transcript, until } from "./sql-session-lease-fixture";
-import { type BeatEvent, type DbReading, dbControl, probedClient, tenth, serverStates } from "./sql-session-lease-probe";
+import { type BeatEvent, type DbReading, dbControl, probedClient, tenth, serverStates, serverLog } from "./sql-session-lease-probe";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "01a2a555-9191-7000-8000-000000000001";
@@ -321,6 +321,7 @@ describe.skipIf(!URL_ENV)("the lease heartbeat behind another writer's lock on o
 		// sampler and the loop timer through the row's window (sql-session-lease-probe.ts).
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const trace: BeatEvent[] = [];
 		// The row is held across each beat, for 120 ms. At the deployed pool width the beat's whole waiting
 		// budget is half an interval (250 ms here) and one wait runs at a time, so the hold must clear well
@@ -350,7 +351,8 @@ describe.skipIf(!URL_ENV)("the lease heartbeat behind another writer's lock on o
 		const lagMs = await control.stop();
 		const dbMs = await dbc.stop();
 		const serverMs = await sst.stop();
-		console.log(JSON.stringify({ row: "locked beats", lagMs, ageMs, fired: state.fired, db: dbMs, server: serverMs, beats: trace }));
+		const logMs = await slg.stop();
+		console.log(JSON.stringify({ row: "locked beats", lagMs, ageMs, fired: state.fired, db: dbMs, server: serverMs, log: logMs, beats: trace }));
 		expect({
 			beats: state.fired >= 4,
 			renewed: (after ?? 0) > (before ?? 0),
@@ -672,6 +674,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// sampler and the loop timer; `writes` logs each round's write as `[ms from start, ms to drained, waits in flight]`.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const trace: BeatEvent[] = [];
 		const writes: Array<[number, number, number]> = [];
 		const paced = { expiryMs: 1200, heartbeatMs: 600 };
@@ -746,7 +749,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		}
 		const dbMs = await dbc.stop();
 		const serverMs = await sst.stop();
-		console.log(JSON.stringify({ row: "defence b", overlapped, peakInFlight, writes, db: dbMs, server: serverMs, beats: trace }));
+		const logMs = await slg.stop();
+		console.log(JSON.stringify({ row: "defence b", overlapped, peakInFlight, writes, db: dbMs, server: serverMs, log: logMs, beats: trace }));
 		// The mechanism, counted rather than timed: at the deployed width exactly one of the beat's waits is
 		// ever in flight, so a connection is always left for the store's own work. A latency bar cannot do
 		// this job — the budget already bounds a wait, so a write issued inside the waiting phase cannot be
@@ -768,6 +772,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// PROBE (measurement only): a steady sampler and the loop timer through the row's window.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const paced = { expiryMs: 3000, heartbeatMs: 500 };
 		const stuckId = "01a2a555-9191-7000-8000-000000000701";
 		const behindId = "01a2a555-9191-7000-8000-000000000702";
@@ -823,7 +828,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		const lagMs = await control.stop();
 		const dbMs = await dbc.stop();
 		const serverMs = await sst.stop();
-		console.log(JSON.stringify({ row: "serial", lagMs, db: dbMs, server: serverMs }));
+		const logMs = await slg.stop();
+		console.log(JSON.stringify({ row: "serial", lagMs, db: dbMs, server: serverMs, log: logMs }));
 		const gaps = passes.slice(1).map((at, index) => at - (passes[index] ?? at));
 		expect({
 			beats: passes.length >= 5,
@@ -854,6 +860,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// PROBE (measurement only): a steady sampler and the loop timer through the row's window.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		// Expiry below two heartbeat intervals: one beat whose waiting phase overruns delays the next first
 		// pass past it, so the free lease, which only the first pass renews, ages out.
 		const paced = { expiryMs: 1000, heartbeatMs: 600 };
@@ -897,7 +904,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			const lagMs = await control.stop();
 			const dbMs = await dbc.stop();
 			const serverMs = await sst.stop();
-			console.log(JSON.stringify({ row: "finding 1", lagMs, oldestFreeAge, db: dbMs, server: serverMs }));
+			const logMs = await slg.stop();
+			console.log(JSON.stringify({ row: "finding 1", lagMs, oldestFreeAge, db: dbMs, server: serverMs, log: logMs }));
 			// The expiry, widened by the lag the same run measured (schedulingControl).
 			expect({
 				neverExpired: oldestFreeAge < paced.expiryMs + lagMs,
@@ -916,6 +924,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// takes on the target as `[ms from the control's start, ms to take it]`.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const trace: BeatEvent[] = [];
 		const locks: Array<[number, number]> = [];
 		// The older rows are held for the whole test, so each beat's one wait is spent on one of them and times
@@ -1007,12 +1016,13 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			const lagMs = await control.stop();
 			const dbMs = await dbc.stop();
 			const serverMs = await sst.stop();
+			const logMs = await slg.stop();
 			console.log(
 				JSON.stringify({
 					row: "starved",
 					reachedMs: after - before,
 					lagMs,
-					db: dbMs, server: serverMs,
+					db: dbMs, server: serverMs, log: logMs,
 					beats: trace,
 					locks,
 					series: dbc.series,
@@ -1038,6 +1048,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// PROBE (measurement only): a steady sampler and the loop timer through the row's window.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const paced = { expiryMs: 2000, heartbeatMs: 400 };
 		const chronicIds = Array.from(
 			{ length: 4 },
@@ -1080,7 +1091,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			const lagMs = await control.stop();
 			const dbMs = await dbc.stop();
 			const serverMs = await sst.stop();
-			console.log(JSON.stringify({ row: "first pass", lagMs, db: dbMs, server: serverMs }));
+			const logMs = await slg.stop();
+			console.log(JSON.stringify({ row: "first pass", lagMs, db: dbMs, server: serverMs, log: logMs }));
 			// The expiry, widened by the lag the same run measured (schedulingControl).
 			expect({
 				neverExpired: oldestVictimAge < paced.expiryMs + lagMs,
@@ -1097,6 +1109,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// PROBE (measurement only): a steady sampler and the loop timer through the row's window.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const ids = Array.from(
 			{ length: LOCKED },
 			(_, index) => `01a2a555-9191-7000-8000-0000000001${String(index).padStart(2, "0")}`,
@@ -1157,7 +1170,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		const lagMs = await control.stop();
 		const dbMs = await dbc.stop();
 		const serverMs = await sst.stop();
-		console.log(JSON.stringify({ row: "cadence", lagMs, db: dbMs, server: serverMs }));
+		const logMs = await slg.stop();
+		console.log(JSON.stringify({ row: "cadence", lagMs, db: dbMs, server: serverMs, log: logMs }));
 		const gaps = firstPasses.slice(1).map((at, index) => at - (firstPasses[index] ?? at));
 		expect({
 			beats: firstPasses.length >= 4,
@@ -1178,6 +1192,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// by design here, so its baseline is this row's own passing runs, not SELECT 1 on an idle pool.
 		await using dbc = await dbControl(db);
 		await using sst = await serverStates(db, 25, dbc);
+		await using slg = await serverLog(db, dbc);
 		const trace: BeatEvent[] = [];
 		const held: Array<[number, number]> = [];
 		// Both connections of the deployed pool are taken for 980 ms just after each first pass, longer than the
@@ -1232,11 +1247,12 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		const lagMs = await control.stop();
 		const dbMs = await dbc.stop();
 		const serverMs = await sst.stop();
+		const logMs = await slg.stop();
 		console.log(
 			JSON.stringify({
 				row: "next first pass",
 				lagMs,
-				db: dbMs, server: serverMs,
+				db: dbMs, server: serverMs, log: logMs,
 				oldestFree,
 				beats: trace,
 				held,
