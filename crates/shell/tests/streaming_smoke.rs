@@ -3,12 +3,26 @@
 //! running, instead of buffering until exit.
 #![cfg(unix)]
 
-use std::time::{Duration, Instant};
+use std::{
+	path::Path,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::{Duration, Instant},
+};
 
 use omp_shell::{
 	cancel::CancelToken,
 	shell::{ShellExecuteOptions, execute_shell},
 };
+
+/// How long a gated producer waits for its first chunk to reach the
+/// consumer before the test lets it end anyway.
+const GATE_BOUND: Duration = Duration::from_secs(20);
+
+/// The shell's own bound on a gated run: well past [`GATE_BOUND`].
+const GATED_TIMEOUT_MS: u32 = 60_000;
 
 async fn run_collecting(command: &str) -> (Option<Duration>, Duration, String) {
 	let (tx, rx) = flume::unbounded::<String>();
@@ -44,26 +58,86 @@ async fn run_collecting(command: &str) -> (Option<Duration>, Duration, String) {
 	(first_hit, total, output)
 }
 
+/// Whether a `hit` chunk of `template`'s output reached the consumer while
+/// its producer was still running. Each `{gate}` in `template` is replaced by
+/// the quoted path of a file that does not exist yet; the producer waits
+/// until it does. The test creates it once it has seen the chunk, or after
+/// [`GATE_BOUND`] without one, so that a run which buffers its output still
+/// ends.
+async fn hit_while_running(template: &str) -> bool {
+	let dir = tempfile::tempdir().expect("gate directory");
+	let gate = dir.path().join("gate");
+	let quoted = gate.to_str().filter(|path| !path.contains('\'')).expect("a path the test can quote");
+	let command = template.replace("{gate}", &format!("'{quoted}'"));
+	let (tx, rx) = flume::unbounded::<String>();
+	let bound_passed = Arc::new(AtomicBool::new(false));
+
+	let collector = tokio::spawn({
+		let (gate, bound_passed) = (gate.clone(), Arc::clone(&bound_passed));
+		async move {
+			let mut seen_while_running = None;
+			while let Ok(chunk) = rx.recv_async().await {
+				if seen_while_running.is_none() && chunk.contains("hit") {
+					seen_while_running = Some(!bound_passed.load(Ordering::SeqCst));
+					open_gate(&gate);
+				}
+			}
+			seen_while_running.unwrap_or(false)
+		}
+	});
+	let fallback = tokio::spawn({
+		let (gate, bound_passed) = (gate.clone(), Arc::clone(&bound_passed));
+		async move {
+			tokio::time::sleep(GATE_BOUND).await;
+			bound_passed.store(true, Ordering::SeqCst);
+			open_gate(&gate);
+		}
+	});
+
+	let result = execute_shell(
+		ShellExecuteOptions {
+			command: command.clone(),
+			timeout_ms: Some(GATED_TIMEOUT_MS),
+			..Default::default()
+		},
+		Some(tx),
+		CancelToken::new(None),
+	)
+	.await
+	.expect("shell execution");
+	fallback.abort();
+	assert_eq!(result.exit_code, Some(0), "command failed: {command}");
+	collector.await.expect("collector task")
+}
+
+fn open_gate(gate: &Path) {
+	std::fs::write(gate, b"").expect("create the gate file");
+}
+
 /// A pipeline stage's output must reach the chunk callback while the pipeline
 /// is still running. Regression: compound and function stages used to execute
 /// inline during pipeline spawn, so downstream stages (and the consumer) saw
 /// nothing until the stage exited; utility builtins used to hold stdout in an
 /// exit-flushed `BufWriter`.
+///
+/// Each producer runs until the test has seen its first line, so only output
+/// held back until the producer ends fails the check. How long a stage takes
+/// to start does not: `grep` once needed 0.7 s before it read its input, on a
+/// loaded machine, and failed a check that compared the first chunk's time
+/// with half the run's.
 #[tokio::test]
 async fn pipeline_stages_stream_before_exit() {
-	for command in [
-		"echo hit; sleep 1",
-		"{ echo hit; sleep 1; } | cat",
-		"{ echo hit; sleep 1; } | grep .",
-		"f() { echo hit; sleep 1; }; f | cat",
+	let wait = "until [ -e {gate} ]; do sleep 0.05; done";
+	for template in [
+		format!("echo hit; {wait}"),
+		format!("{{ echo hit; {wait}; }} | cat"),
+		format!("{{ echo hit; {wait}; }} | grep ."),
+		format!("f() {{ echo hit; {wait}; }}; f | cat"),
 	] {
-		let (first_hit, total, _) = run_collecting(command).await;
-		let first_hit = first_hit.expect("saw the first output chunk");
-		// The producer sleeps 1s after emitting the first line; seeing that
-		// line only in the back half of the run means it was buffered.
 		assert!(
-			first_hit < total / 2,
-			"`{command}`: first chunk at {first_hit:?}, finished at {total:?}: buffered until exit"
+			hit_while_running(&template).await,
+			"`{template}`: no output reached the consumer in {GATE_BOUND:?} while the producer ran: \
+			 buffered until exit"
 		);
 	}
 }

@@ -631,12 +631,8 @@ fn check_tool_nice(
 	// SAFETY: no pointers.
 	let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
 	let tool = omp_builtins::TOOL_NICE;
-	if before >= tool {
-		// A nice value cannot be lowered back without privilege.
-		eprintln!(
-			"skipping {name}: this process runs at nice {before} already (a tool process started \
-			 it), so a child reading {tool} would not show that its spawn set it"
-		);
+	if let Some(line) = tool_nice_absence(name, before, tool) {
+		say_absent(name, &line);
 		return;
 	}
 	let env = EnvView::default();
@@ -689,6 +685,101 @@ fn check_tool_nice(
 	assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
 }
 
+/// The line test `name`'s nice check says in a process that runs at nice
+/// `before`, where a spawn gives tool processes nice `tool`; `None` below
+/// `tool`, where the check runs. At `tool` or above, a child reading `tool`
+/// would not show that its spawn set it, and a process cannot lower its own
+/// nice value back without privilege.
+#[cfg(target_os = "linux")]
+fn tool_nice_absence(name: &str, before: libc::c_int, tool: libc::c_int) -> Option<String> {
+	(before >= tool).then(|| {
+		format!(
+			"NOT-RUN {name}: ABSENT: a nice value below {tool}: this process runs at nice {before}, \
+			 so a child reading {tool} would not show that its spawn set it"
+		)
+	})
+}
+
+/// Failure mode: a nice check that cannot run passes, and where libtest keeps
+/// a passing test's output to itself nothing says that it checked nothing, so
+/// a count of such runs reads each as a pass: in a process that runs at the
+/// tool nice or above (one a tool process started), or, for a tracked check,
+/// where spawns cannot track file changes. The nice check records that it
+/// could not run where `SC_ABSENT_DIR` names a directory
+/// ([`crate::testkit::absent::record`]), and elsewhere says so on the
+/// binary's stderr, past libtest's capture; the tracked check says its skip
+/// there always, and records nothing, as it is no absence a row's list could
+/// name. Each line starts with what sami checks matches (`NOT-RUN <test>: `,
+/// then `ABSENT: ` for an absence), written out here, not taken from the
+/// code that writes the lines.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nice_check_that_cannot_run_says_so() {
+	use std::os::unix::process::CommandExt as _;
+
+	const NICE: &str = "ordinary_spawn_sets_tool_nice";
+	const TRACKED: &str = "tracked_spawn_sets_tool_nice";
+	let tool = omp_builtins::TOOL_NICE;
+	assert_eq!(tool_nice_absence(NICE, 0, tool), None);
+	assert_eq!(tracking_skip(TRACKED, true), None);
+	let nice = tool_nice_absence(NICE, 19, tool).expect("nice 19 is at or above the tool nice");
+	let tracked = tracking_skip(TRACKED, false).expect("no tracking is a skip");
+	let nice_marker = format!("NOT-RUN {NICE}: ABSENT: ");
+	assert!(nice.starts_with(&nice_marker), "{NICE} says {nice:?}, not {nice_marker:?}...");
+	let tracked_marker = format!("NOT-RUN {TRACKED}: ");
+	assert!(
+		tracked.starts_with(&tracked_marker) && !tracked.contains("ABSENT:"),
+		"{TRACKED} says {tracked:?}, not {tracked_marker:?}... with no absence mark"
+	);
+	// The check at nice 19, whose absence is recorded where a directory is
+	// named; the tracked check with tracking off, at this process's nice
+	// value (it reads tracking first), whose skip is never recorded.
+	for (check, line, absence) in [(NICE, nice, true), (TRACKED, tracked, false)] {
+		let records = tempfile::tempdir().expect("a directory for the record");
+		for recorded in [false, true] {
+			let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+			command
+				.args(["--exact", &format!("sys::spawn::unix::tests::{check}"), "--test-threads=1"])
+				.env_remove("SC_ABSENT_DIR")
+				.env_remove(NO_TRACKING)
+				.stdin(std::process::Stdio::null());
+			if recorded {
+				command.env("SC_ABSENT_DIR", records.path());
+			}
+			if absence {
+				// SAFETY: setpriority is async-signal-safe and takes no pointers.
+				unsafe {
+					command.pre_exec(|| {
+						if libc::setpriority(libc::PRIO_PROCESS, 0, 19) == 0 {
+							Ok(())
+						} else {
+							Err(io::Error::last_os_error())
+						}
+					});
+				}
+			} else {
+				command.env(NO_TRACKING, "1");
+			}
+			let output = command.output().unwrap();
+			let stderr = String::from_utf8_lossy(&output.stderr);
+			let said = format!("{}{stderr}", String::from_utf8_lossy(&output.stdout));
+			assert!(
+				output.status.success() && said.contains("1 passed"),
+				"{check} where it cannot run did not pass: {said}"
+			);
+			let on_stderr = stderr.lines().any(|l| l == line);
+			let record = std::fs::read_to_string(records.path().join(check)).ok();
+			if recorded && absence {
+				assert_eq!(record.as_deref(), Some(line.as_str()), "the record: {said}");
+				assert!(!on_stderr, "a recorded absence was said on stderr too: {said}");
+			} else {
+				assert!(on_stderr, "{check} did not say that it checked nothing: {said}");
+				assert_eq!(record, None, "{check} recorded an absence: {said}");
+			}
+		}
+	}
+}
+
 /// Failure mode: a program the shell starts, its child included, runs at
 /// Oh My Pi's nice value, so its threads take CPU from Oh My Pi's own and
 /// stall them; or the spawn lowers the priority of one of Oh My Pi's own
@@ -715,13 +806,12 @@ fn measured_spawn_sets_tool_nice() {
 #[cfg(target_os = "linux")]
 #[test]
 fn measured_tracked_spawn_sets_tool_nice() {
-	if !super::seccomp::supported() {
-		eprintln!(
-			"skipping measured_tracked_spawn_sets_tool_nice: seccomp tracking is unavailable here"
-		);
+	const NAME: &str = "measured_tracked_spawn_sets_tool_nice";
+	if let Some(line) = tracking_skip(NAME, tracking_supported()) {
+		say_not_run(&line);
 		return;
 	}
-	check_tool_nice("measured_tracked_spawn_sets_tool_nice", true, None, Some(unwanted_changes()));
+	check_tool_nice(NAME, true, None, Some(unwanted_changes()));
 }
 
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
@@ -745,11 +835,48 @@ fn redirected_spawn_sets_tool_nice() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tracked_spawn_sets_tool_nice() {
-	if !super::seccomp::supported() {
-		eprintln!("skipping tracked_spawn_sets_tool_nice: seccomp tracking is unavailable here");
+	const NAME: &str = "tracked_spawn_sets_tool_nice";
+	if let Some(line) = tracking_skip(NAME, tracking_supported()) {
+		say_not_run(&line);
 		return;
 	}
-	check_tool_nice("tracked_spawn_sets_tool_nice", false, None, Some(unwanted_changes()));
+	check_tool_nice(NAME, false, None, Some(unwanted_changes()));
+}
+
+/// Set in a process that a test starts to check what a tracked nice check
+/// says where spawns cannot track file changes: such a check then reads
+/// tracking as unavailable ([`tracking_supported`]).
+#[cfg(target_os = "linux")]
+const NO_TRACKING: &str = "PI_SHELL_TEST_NO_TRACKING";
+
+/// Whether spawns can track file changes here ([`super::seccomp::supported`]),
+/// unless [`NO_TRACKING`] is set.
+#[cfg(target_os = "linux")]
+fn tracking_supported() -> bool {
+	std::env::var_os(NO_TRACKING).is_none() && super::seccomp::supported()
+}
+
+/// The line test `name`'s tracked nice check says where spawns cannot track
+/// file changes (`supported` false): a skip, as sami checks reads a
+/// `NOT-RUN <test>: <why>` line, not an absence (no `ABSENT:`), so a row
+/// where tracking is unavailable reads it as before, when the check said it
+/// in its own output; `None` where spawns can track, and the check runs.
+#[cfg(target_os = "linux")]
+fn tracking_skip(name: &str, supported: bool) -> Option<String> {
+	(!supported).then(|| {
+		format!(
+			"NOT-RUN {name}: seccomp tracking is unavailable here: spawns cannot track file changes \
+			 (a supported architecture, user notifications and /proc are needed)"
+		)
+	})
+}
+
+/// Says `line`, a `NOT-RUN <test>: <why>` skip, on the binary's stderr, past
+/// libtest's capture, one whole line in one write.
+#[cfg(target_os = "linux")]
+fn say_not_run(line: &str) {
+	use std::io::Write as _;
+	let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 /// File-change tracking whose sink wants no file.
@@ -1906,7 +2033,6 @@ fn settle_now(
 /// probe ([`busy_exec_reading`]) fails the test.
 #[cfg(target_os = "linux")]
 fn busy_exec_absent(dir: &std::path::Path, test: &str) -> bool {
-	use std::io::Write as _;
 	let program = dir.join("busy-probe");
 	write_program(&program, "#!/bin/sh\nexit 0\n");
 	let held = std::fs::OpenOptions::new()
@@ -1918,12 +2044,22 @@ fn busy_exec_absent(dir: &std::path::Path, test: &str) -> bool {
 	match busy_exec_reading(ran, test) {
 		Ok(None) => false,
 		Ok(Some(line)) => {
-			if !crate::testkit::absent::record(test, &line) {
-				let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
-			}
+			say_absent(test, &line);
 			true
 		},
 		Err(why) => panic!("{why}"),
+	}
+}
+
+/// Says that `test` left out what needs a capability this run lacks, in
+/// `line`: recorded where sami checks gives a directory for it
+/// ([`crate::testkit::absent::record`]), else on the binary's stderr, past
+/// libtest's capture, one whole line in one write.
+#[cfg(target_os = "linux")]
+fn say_absent(test: &str, line: &str) {
+	use std::io::Write as _;
+	if !crate::testkit::absent::record(test, line) {
+		let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 	}
 }
 
