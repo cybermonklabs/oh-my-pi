@@ -107,7 +107,7 @@ pub fn boot(ctx: &mut Ctx<'_, '_>) -> Result<(), Need> {
 
 /// `access(path, F_OK) == 0`.
 fn access(ctx: &Ctx<'_, '_>, path: &[u8]) -> Result<bool, Need> {
-	let path = absolute(&ctx.vp.cwd, path);
+	let path = absolute(ctx.k, &ctx.vp.cwd, path);
 	Ok(matches!(ctx.probe(Probe::Access { path, mode: 0 })?, ProbeResult::Ok(true)))
 }
 

@@ -16,6 +16,8 @@
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
+use std::borrow::Cow;
+
 use bstr::{BString, ByteSlice};
 
 use super::{
@@ -30,6 +32,7 @@ use crate::bash::{
 	syntax::zsh::tok::{head, tail},
 	vm::{
 		exec::push_script,
+		probe::{same_drive, windows_prefix},
 		proc::{Probe, ProbeResult, ScriptKind},
 		zsh::{
 			nameddir,
@@ -104,30 +107,99 @@ fn on_windows(ctx: &Ctx<'_, '_>) -> bool {
 /// split on `/`, and Windows takes either), the `\\?\` prefix of a
 /// resolved path dropped ([`plain_windows_path`]; a path that keeps it is
 /// left as is, `\` being its only separator), and a root-relative `/x` on
-/// the drive of `cwd`.
+/// the drive or share of `cwd` (under a verbatim `cwd` joined as Rust's
+/// `PathBuf::push` joins it: spelled with `\`, `.` dropped and each `..`
+/// taking off the name before it, as Windows takes a name that is not
+/// verbatim).
 pub(crate) fn windows_spelling(path: &[u8], cwd: &[u8]) -> BString {
 	let path = plain_windows_path(path);
 	if path.starts_with(br"\\?\") {
 		return BString::from(path.into_owned());
 	}
-	let mut out: Vec<u8> = path
-		.iter()
-		.map(|&c| if c == b'\\' { b'/' } else { c })
-		.collect();
-	if out.first() == Some(&b'/') && out.get(1) != Some(&b'/') && root_len(cwd, true) == 3 {
-		out.splice(0..0, cwd[..2].iter().copied());
+	let slash = |c: u8| if c == b'\\' { b'/' } else { c };
+	let rooted = matches!(&*path, [b'/' | b'\\'])
+		|| matches!(&*path, [b'/' | b'\\', c, ..] if !matches!(c, b'/' | b'\\'));
+	match windows_prefix(cwd) {
+		Some((prefix, true, _)) if rooted => {
+			let mut parts: Vec<&[u8]> = Vec::new();
+			for part in path
+				.split(|&c| matches!(c, b'/' | b'\\'))
+				.filter(|p| !p.is_empty())
+			{
+				match part {
+					b"." => {},
+					b".." => {
+						parts.pop();
+					},
+					_ => parts.push(part),
+				}
+			}
+			let mut out = prefix.to_vec();
+			out.push(b'\\');
+			out.extend_from_slice(&parts.join(&b'\\'));
+			out.into()
+		},
+		Some((prefix, false, _)) if rooted => prefix
+			.iter()
+			.chain(path.iter())
+			.map(|&c| slash(c))
+			.collect::<Vec<u8>>()
+			.into(),
+		_ => path.iter().map(|&c| slash(c)).collect::<Vec<u8>>().into(),
 	}
-	out.into()
 }
 
-/// The length of the root of `path` (`/`; on Windows also `C:/` and
-/// `//server/share/`), 0 when it is relative.
+/// The name under the root of a root-relative `name` (`\x`, `/x`, not
+/// `\\x`): what comes after its one leading separator.
+fn rooted_rest(name: &[u8]) -> Option<&[u8]> {
+	let sep = |c: &u8| matches!(c, b'/' | b'\\');
+	let (first, rest) = name.split_first()?;
+	(sep(first) && !rest.first().is_some_and(sep)).then_some(rest)
+}
+
+/// The root of the verbatim working directory `pwd` on a Windows engine
+/// (`\\?\C:\` for `\\?\C:\t.`), where a root-relative name is joined; `None`
+/// for any other `pwd`.
+fn verbatim_root(pwd: &[u8], windows: bool) -> Option<Vec<u8>> {
+	match windows_prefix(pwd) {
+		Some((prefix, true, _)) if windows => Some([prefix, &b"\\"[..]].concat()),
+		_ => None,
+	}
+}
+
+/// Whether `name` is drive-relative on Windows (`C:x`, `C:`: a drive and no
+/// root after it).
+fn is_drive_relative(name: &[u8]) -> bool {
+	matches!(name, [d, b':', rest @ ..]
+		if d.is_ascii_alphabetic() && !rest.first().is_some_and(|c| matches!(c, b'/' | b'\\')))
+}
+
+/// A drive-relative `name` (`C:x`) on a Windows engine as Windows takes
+/// it from the working directory `cwd`: `x` under `cwd` when `cwd` is on
+/// that drive, else `C:/x` under the drive's root. Any other name as it
+/// is.
+fn drive_relative<'a>(name: &'a [u8], cwd: &[u8], windows: bool) -> Cow<'a, [u8]> {
+	if !(windows && is_drive_relative(name)) {
+		return Cow::Borrowed(name);
+	}
+	match windows_prefix(cwd) {
+		Some((prefix, ..)) if same_drive(&name[..2], prefix) => Cow::Borrowed(&name[2..]),
+		_ => Cow::Owned([&name[..2], &b"/"[..], &name[2..]].concat()),
+	}
+}
+
+/// The length of the root of `path` (`/`; on Windows also `C:/`,
+/// `//server/share/` and a verbatim prefix as Windows parses it,
+/// `\\?\UNC\server\share\`; [`windows_prefix`]), 0 when it is relative.
 pub(super) fn root_len(path: &[u8], windows: bool) -> usize {
 	if windows {
 		if let [drive, b':', b'/' | b'\\', ..] = path
 			&& drive.is_ascii_alphabetic()
 		{
 			return 3;
+		}
+		if let Some((prefix, true, rest)) = windows_prefix(path) {
+			return prefix.len() + usize::from(rest.first() == Some(&b'\\'));
 		}
 		if let [b'/' | b'\\', b'/' | b'\\', rest @ ..] = path
 			&& !rest.is_empty()
@@ -143,6 +215,134 @@ pub(super) fn root_len(path: &[u8], windows: bool) -> usize {
 		}
 	}
 	usize::from(path.first() == Some(&b'/'))
+}
+
+/// Whether `path` is verbatim on a Windows engine (`\\?\`: only `\`
+/// separates, and Windows takes it as spelled).
+fn is_verbatim(path: &[u8], windows: bool) -> bool {
+	windows && matches!(windows_prefix(path), Some((_, true, _)))
+}
+
+/// `comp` appended to the verbatim path `out`, after a `\`.
+fn verbatim_push(out: &mut Vec<u8>, comp: &[u8]) {
+	if out.last() != Some(&b'\\') {
+		out.push(b'\\');
+	}
+	out.extend_from_slice(comp);
+}
+
+/// The lexical parent of the absolute `path` on a Windows engine, the root
+/// for the root: what comes before its last separator (in a verbatim path
+/// only `\` separates).
+fn parent_of(path: &[u8]) -> Vec<u8> {
+	let root = root_len(path, true);
+	let verbatim = is_verbatim(path, true);
+	let sep = |c: &u8| *c == b'\\' || (!verbatim && *c == b'/');
+	let mut end = path.len();
+	while end > root && sep(&path[end - 1]) {
+		end -= 1;
+	}
+	match path[root..end].iter().rposition(sep) {
+		Some(i) => path[..root + i].to_vec(),
+		None => path[..root].to_vec(),
+	}
+}
+
+/// zsh `fixdir` for the relative `name` under the verbatim directory
+/// `dir`, where only `\` separates (`name` splits at either separator):
+/// `.` and empty components go, and `x\..` goes when `x` is a directory,
+/// never above the root; when `x` is none the rest is kept as written, as
+/// every `..` is under `CHASE_DOTS`, and links must be chased (the second
+/// value). `chasing` (links chased already: zsh skips `fixdir`) keeps
+/// every `..` too. The third value is the length of what the result keeps
+/// of `dir` as spelled: a `..` after it is one of `name`'s, and one before
+/// it `dir`'s own, a name as Windows takes it in a verbatim path.
+fn verbatim_fixdir(
+	ctx: &mut Ctx<'_, '_>,
+	dir: &[u8],
+	name: &[u8],
+	chasing: bool,
+) -> Result<(BString, bool, usize), Need> {
+	let chasedots = chasing || isset(ctx, ZshOpt::Chasedots)?;
+	let root = root_len(dir, true);
+	let mut out = dir.to_vec();
+	let mut spelled = out.len();
+	let mut chase = false;
+	let comps: Vec<&[u8]> = name
+		.split(|c| matches!(c, b'/' | b'\\'))
+		.filter(|c| !c.is_empty() && *c != b".")
+		.collect();
+	for (i, &comp) in comps.iter().enumerate() {
+		if comp != b".." || chasedots {
+			chase |= comp == b".." && !chasing;
+			verbatim_push(&mut out, comp);
+		} else if out.len() > root {
+			if !stat(ctx, &out, true)?.is_some_and(|s| s.kind == StatKind::Dir) {
+				for c in &comps[i..] {
+					verbatim_push(&mut out, c);
+				}
+				return Ok((out.into(), true, spelled));
+			}
+			out = parent_of(&out);
+			spelled = spelled.min(out.len());
+		}
+	}
+	Ok((out.into(), chase, spelled))
+}
+
+/// The components of `path` after its root (`\` separates) with the
+/// offset in `path` each starts at; empty ones left out.
+fn verbatim_comps(path: &[u8], root: usize) -> impl Iterator<Item = (usize, &[u8])> {
+	let mut at = root;
+	path[root..].split(|&c| c == b'\\').filter_map(move |comp| {
+		let off = at;
+		at += comp.len() + 1;
+		(!comp.is_empty()).then_some((off, comp))
+	})
+}
+
+/// The directory the verbatim `path` names with each `..` in it from the
+/// offset `from` on taken physically, as the kernel takes `..` elsewhere
+/// (Windows takes none in a verbatim path, and one before `from` is a
+/// name): the parent of the directory reached before it, links resolved
+/// ([`realpath`]). The error text when what comes before a `..` is no
+/// directory (the kernel's `ENOTDIR`) or is not there (the kernel's error
+/// for it, `ENOTDIR` too where a file is on the way); `None` when a part
+/// after the last `..` does not resolve.
+fn chase_verbatim(
+	ctx: &Ctx<'_, '_>,
+	path: &[u8],
+	from: usize,
+) -> Result<Result<Option<BString>, BString>, Need> {
+	let root = root_len(path, true);
+	let mut walked = path[..root].to_vec();
+	for (off, comp) in verbatim_comps(path, root) {
+		if comp == b".." && off >= from {
+			match stat(ctx, &walked, true)? {
+				Some(s) if s.kind == StatKind::Dir => {},
+				Some(_) => return Ok(Err(BString::from("Not a directory"))),
+				None => {
+					return Ok(Err(
+						chdir_check(ctx, &walked)?
+							.err()
+							.unwrap_or_else(|| BString::from("No such file or directory")),
+					));
+				},
+			}
+			let Some(real) = realpath(ctx, &walked)? else {
+				return Ok(Ok(None));
+			};
+			walked = parent_of(&real);
+		} else if is_verbatim(&walked, true) {
+			verbatim_push(&mut walked, comp);
+		} else {
+			if !matches!(walked.last(), Some(b'/' | b'\\')) {
+				walked.push(b'/');
+			}
+			walked.extend_from_slice(comp);
+		}
+	}
+	realpath(ctx, &walked).map(Ok)
 }
 
 /// `stat`/`lstat` of the absolute `path`.
@@ -249,34 +449,87 @@ fn fixdir(ctx: &mut Ctx<'_, '_>, src: &[u8]) -> Result<(BString, bool), Need> {
 
 /// zsh `lchdir`: whether `path` (relative ones from the working
 /// directory) can be changed to; the path the engine changes to, or the
-/// error text. `hard` refuses symbolic links in any component.
-fn lchdir(ctx: &Ctx<'_, '_>, path: &[u8], hard: bool) -> Result<Result<BString, BString>, Need> {
+/// error text. `hard` refuses symbolic links in any component: those of
+/// `path`, split at `/` (in a verbatim path at `\`, and a relative name
+/// under a verbatim working directory at either, as it is joined).
+/// `physical_from`: the offset in a verbatim `path` from which a `..` is
+/// the physical parent (the part joined from a relative name, links
+/// chased), as it always is in a relative `path`; a `..` before it, or in
+/// a verbatim path spelled out (`None`), is a name, as Windows takes it.
+fn lchdir(
+	ctx: &Ctx<'_, '_>,
+	path: &[u8],
+	hard: bool,
+	physical_from: Option<usize>,
+) -> Result<Result<BString, BString>, Need> {
 	let windows = on_windows(ctx);
 	let root = root_len(path, windows);
+	let cwd = if root > 0 {
+		BString::default()
+	} else if windows {
+		windows_spelling(&ctx.vp.cwd, &ctx.vp.cwd)
+	} else {
+		ctx.vp.cwd.clone()
+	};
+	let verbatim = is_verbatim(if root > 0 { path } else { &cwd }, windows);
+	// In `full`, where an absolute `path` is `path` itself.
+	let physical_at = if root == 0 {
+		0
+	} else {
+		physical_from.unwrap_or(usize::MAX)
+	};
 	let full: BString = if root > 0 {
 		path.into()
+	} else if verbatim {
+		let mut full = cwd.to_vec();
+		for comp in path
+			.split(|c| matches!(c, b'/' | b'\\'))
+			.filter(|c| !c.is_empty() && *c != b".")
+		{
+			verbatim_push(&mut full, comp);
+		}
+		full.into()
 	} else {
-		let cwd = if windows {
-			windows_spelling(&ctx.vp.cwd, &ctx.vp.cwd)
-		} else {
-			ctx.vp.cwd.clone()
-		};
 		[cwd.strip_suffix(b"/").unwrap_or(&cwd), b"/", path]
 			.concat()
 			.into()
 	};
 	if hard {
-		let base_len = if root > 0 {
-			root
+		let (mut walked, rest) = if root > 0 {
+			(full[..root].to_vec(), &path[root..])
+		} else if verbatim {
+			(cwd.to_vec(), path)
 		} else {
-			full.len() - path.len()
+			(full[..full.len() - path.len()].to_vec(), path)
 		};
-		let mut walked: Vec<u8> = full[..base_len].to_vec();
-		for comp in path[root..].split(|&c| c == b'/').filter(|c| !c.is_empty()) {
-			if walked.last() != Some(&b'/') {
-				walked.push(b'/');
+		let sep = |c: &u8| match (verbatim, root > 0) {
+			(true, true) => *c == b'\\',
+			(true, false) => matches!(c, b'/' | b'\\'),
+			(false, _) => *c == b'/',
+		};
+		let mut at = root;
+		for comp in rest.split(sep) {
+			let off = at;
+			at += comp.len() + 1;
+			if comp.is_empty() {
+				continue;
 			}
-			walked.extend_from_slice(comp);
+			if verbatim && off >= physical_at && comp == b".." {
+				// Only directories came before it (no link): its parent
+				// is the lexical one.
+				walked = parent_of(&walked);
+			} else if verbatim && root == 0 {
+				if comp == b"." {
+					continue;
+				}
+				verbatim_push(&mut walked, comp);
+			} else {
+				let s = if verbatim { b'\\' } else { b'/' };
+				if walked.last() != Some(&s) {
+					walked.push(s);
+				}
+				walked.extend_from_slice(comp);
+			}
 			match stat(ctx, &walked, false)? {
 				Some(s) if s.kind == StatKind::Dir => {},
 				Some(_) => return Ok(Err(BString::from("Not a directory"))),
@@ -290,8 +543,20 @@ fn lchdir(ctx: &Ctx<'_, '_>, path: &[u8], hard: bool) -> Result<Result<BString, 
 			}
 		}
 	}
-	// A path with `..` left in it (links chased) is resolved physically.
-	let target = if full.split(|&c| c == b'/').any(|c| c == b"." || c == b"..") {
+	// A path with `..` left in it (links chased) is resolved physically, a
+	// verbatim one part by part ([`chase_verbatim`]); a verbatim one with
+	// none, or spelled out, is taken as spelled.
+	let target = if verbatim {
+		let full_root = root_len(&full, true);
+		if verbatim_comps(&full, full_root).any(|(off, c)| c == b".." && off >= physical_at) {
+			match chase_verbatim(ctx, &full, physical_at)? {
+				Ok(real) => real.unwrap_or(full),
+				Err(msg) => return Ok(Err(msg)),
+			}
+		} else {
+			full
+		}
+	} else if full.split(|&c| c == b'/').any(|c| c == b"." || c == b"..") {
 		match realpath(ctx, &full)? {
 			Some(real) => real,
 			None => full,
@@ -313,29 +578,60 @@ fn try_chdir(
 ) -> Result<Result<BString, BString>, Need> {
 	let pwd = cd.pwd.clone();
 	let pwd = pwd.as_slice();
-	let buf: Vec<u8> = match pfix.filter(|p| !p.is_empty()) {
-		Some(p) if root_len(p, cd.windows) > 0 => [p, b"/", dest].concat(),
-		Some(p) => {
-			let d: &[u8] = if pwd == b"/" { b"" } else { pwd };
-			[d, b"/", p, b"/", dest].concat()
+	// A relative name under a verbatim directory (the working directory,
+	// or a CDPATH entry) goes through zsh's `fixdir` as it is joined, and
+	// so does a root-relative one (`\x`, a name or CDPATH entry) under a
+	// verbatim working directory, under that directory's root: its `..`
+	// are zsh's, as they are in `C:/x/..` under any other directory.
+	let vroot = verbatim_root(pwd, cd.windows);
+	let vroot = vroot.as_deref();
+	let rooted = pfix.is_none() && vroot.is_some() && rooted_rest(dest).is_some();
+	let under_verbatim: Option<(&[u8], Vec<u8>)> = match pfix.filter(|p| !p.is_empty()) {
+		Some(p) => match vroot.zip(rooted_rest(p)) {
+			Some((r, rest)) => Some((r, [rest, b"/", dest].concat())),
+			None if root_len(p, cd.windows) > 0 => {
+				is_verbatim(p, cd.windows).then(|| (p, dest.to_vec()))
+			},
+			None => is_verbatim(pwd, cd.windows).then(|| (pwd, [p, b"/", dest].concat())),
 		},
-		None if root_len(dest, cd.windows) > 0 => dest.to_vec(),
-		None => {
-			let d = pwd.strip_suffix(b"/").unwrap_or(pwd);
-			[d, b"/", dest].concat()
+		None => match vroot.zip(rooted_rest(dest)) {
+			Some((r, rest)) => Some((r, rest.to_vec())),
+			None if root_len(dest, cd.windows) > 0 => None,
+			None => is_verbatim(pwd, cd.windows).then(|| (pwd, dest.to_vec())),
 		},
 	};
-	let (path, dochase) = if cd.chasing {
-		(BString::from(buf), false)
+	let (path, dochase, physical_from) = if let Some((dir, name)) = under_verbatim {
+		let (path, chase, spelled) = verbatim_fixdir(ctx, dir, &name, cd.chasing)?;
+		(path, chase, Some(spelled))
 	} else {
-		fixdir(ctx, &buf)?
+		let buf: Vec<u8> = match pfix.filter(|p| !p.is_empty()) {
+			Some(p) if root_len(p, cd.windows) > 0 => [p, b"/", dest].concat(),
+			Some(p) => {
+				let d: &[u8] = if pwd == b"/" { b"" } else { pwd };
+				[d, b"/", p, b"/", dest].concat()
+			},
+			None if root_len(dest, cd.windows) > 0 => dest.to_vec(),
+			None => {
+				let d = pwd.strip_suffix(b"/").unwrap_or(pwd);
+				[d, b"/", dest].concat()
+			},
+		};
+		// A verbatim path is taken as spelled: no `.` or `..` in it is zsh's.
+		let (path, chase) = if cd.chasing || is_verbatim(&buf, cd.windows) {
+			(BString::from(buf), false)
+		} else {
+			fixdir(ctx, &buf)?
+		};
+		(path, chase, None)
 	};
 	// The full path first, then `dest` relative to the working directory
 	// (useful when the current directory was renamed).
-	let reached = match lchdir(ctx, &path, cd.hard)? {
+	let reached = match lchdir(ctx, &path, cd.hard, physical_from)? {
 		Ok(r) => r,
-		Err(msg) if pfix.is_some() || root_len(dest, cd.windows) > 0 => return Ok(Err(msg)),
-		Err(_) => match lchdir(ctx, dest, cd.hard)? {
+		Err(msg) if pfix.is_some() || rooted || root_len(dest, cd.windows) > 0 => {
+			return Ok(Err(msg));
+		},
+		Err(_) => match lchdir(ctx, dest, cd.hard, Some(0))? {
 			Ok(r) => r,
 			Err(msg) => return Ok(Err(msg)),
 		},
@@ -373,17 +669,28 @@ fn cd_able_vars(ctx: &mut Ctx<'_, '_>, s: &[u8]) -> Result<Option<BString>, Need
 fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BString>, Need> {
 	// Errors name the directory as given.
 	let shown = BString::from(dest);
+	// A root-relative name under a verbatim working directory stays as it
+	// is: `try_chdir` joins it under that directory's root as zsh joins a
+	// relative name, and zsh's rules take its `..`.
+	let pwd_verbatim = is_verbatim(&cd.pwd, cd.windows);
+	let under_root = |name: &[u8]| pwd_verbatim && rooted_rest(name).is_some();
+	let rooted = under_root(dest);
 	let spelled;
-	let dest = if cd.windows {
+	let dest = if cd.windows && !rooted {
 		spelled = windows_spelling(dest, &cd.pwd);
 		spelled.as_slice()
 	} else {
 		dest
 	};
+	// A drive-relative name (`C:x`) is on its drive, as Windows takes it,
+	// and no CDPATH entry goes before it.
+	let on_drive = drive_relative(dest, &cd.pwd, cd.windows);
+	let drive = cd.windows && is_drive_relative(dest);
+	let dest = on_drive.as_ref();
 	let nocdpath = dest.first() == Some(&b'.')
 		&& (matches!(dest.get(1), None | Some(b'/'))
 			|| (dest.get(1) == Some(&b'.') && matches!(dest.get(2), None | Some(b'/'))));
-	if root_len(dest, cd.windows) > 0 {
+	if drive || rooted || root_len(dest, cd.windows) > 0 {
 		return Ok(match try_chdir(ctx, cd, None, dest)? {
 			Ok(p) => Some(p),
 			Err(msg) => {
@@ -399,7 +706,13 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 		.unwrap_or_default();
 	if cd.windows {
 		for p in &mut cdpath {
+			if under_root(p.as_slice()) {
+				continue;
+			}
 			*p = windows_spelling(p, &cd.pwd);
+			if is_drive_relative(p) {
+				*p = drive_relative(p, &cd.pwd, true).into_owned().into();
+			}
 		}
 	}
 	let hasdot =
@@ -813,7 +1126,7 @@ mod tests {
 
 	/// `cd` on Windows keeps `/`-separated directories: a resolved path's
 	/// `\\?\` prefix (once left in `$PWD`) goes, and `\x` lands on the
-	/// working directory's drive.
+	/// working directory's drive or share (with `\` under a verbatim one).
 	#[test]
 	fn windows_spelling_uses_slashes_and_drops_verbatim_prefixes() {
 		assert_eq!(windows_spelling(br"F:\Repos\x", b"F:/r"), "F:/Repos/x");
@@ -821,6 +1134,14 @@ mod tests {
 		assert_eq!(windows_spelling(br"\\?\UNC\srv\share\d", b"F:/r"), "//srv/share/d");
 		assert_eq!(windows_spelling(br"\tools", b"F:/r"), "F:/tools");
 		assert_eq!(windows_spelling(b"sub\\dir", b"F:/r"), "sub/dir");
+		assert_eq!(windows_spelling(br"\top", b"//srv/share/wd"), "//srv/share/top");
+		assert_eq!(windows_spelling(b"/top", br"\\srv\share\wd"), "//srv/share/top");
+		assert_eq!(windows_spelling(b"/a/b", br"\\?\UNC\srv\share\wd"), r"\\?\UNC\srv\share\a\b");
+		// Under a verbatim directory a root-relative name is joined as
+		// `PathBuf::push` joins it: `.` dropped, `..` takes off a name.
+		assert_eq!(windows_spelling(br"\a\.\b\..\c", br"\\?\C:\t."), r"\\?\C:\a\c");
+		assert_eq!(windows_spelling(b"/..", br"\\?\C:\t."), r"\\?\C:\");
+		assert_eq!(windows_spelling(b"/top", b"/tmp/wd"), "/top");
 	}
 
 	/// `..` never climbs above a drive or share root, and a Windows path
@@ -835,5 +1156,10 @@ mod tests {
 		assert_eq!(root_len(b"x", true), 0);
 		assert_eq!(root_len(b"C:/x", false), 0);
 		assert_eq!(root_len(b"/x", false), 1);
+		// A verbatim prefix as Windows parses it, with the `\` after it.
+		assert_eq!(root_len(br"\\?\UNC\srv\share\new\child", true), 18);
+		assert_eq!(root_len(br"\\?\UNC/srv\share\new", true), 18);
+		assert_eq!(root_len(br"\\?\C:\x", true), 7);
+		assert_eq!(root_len(br"\\?\C:", true), 6);
 	}
 }

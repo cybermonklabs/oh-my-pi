@@ -348,6 +348,14 @@ impl File for StreamFile {
 		self.with(FileKind::Device, |f| f.kind())
 	}
 
+	fn poll_select(
+		&mut self,
+		wait: Option<(&mut Context<'_>, &mut crate::bash::fs::SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		self.with(None, |f| f.poll_select(wait, write))
+	}
+
 	fn os_handle(&self) -> Option<OsHandle> {
 		self.with(None, |f| f.os_handle())
 	}
@@ -402,6 +410,14 @@ impl File for UnitFile {
 
 	fn kind(&self) -> FileKind {
 		self.inner.kind()
+	}
+
+	fn poll_select(
+		&mut self,
+		wait: Option<(&mut Context<'_>, &mut crate::bash::fs::SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		self.inner.poll_select(wait, write)
 	}
 
 	fn os_handle(&self) -> Option<OsHandle> {

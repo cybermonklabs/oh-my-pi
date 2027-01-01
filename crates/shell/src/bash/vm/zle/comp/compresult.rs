@@ -1001,7 +1001,7 @@ where
 	if path.is_empty() {
 		return k(zw, None);
 	}
-	let probe = Probe::Stat { path: absolute(&zw.vp.cwd, &path), follow };
+	let probe = Probe::Stat { path: absolute(zw.k, &zw.vp.cwd, &path), follow };
 	match probe::perform(zw.k, zw.cx, zw.vp, &mut sc, &probe) {
 		Err(key) => then(Await::Wait(key), move |zw, _| stat_k(zw, path, follow, sc, k)),
 		Ok(ProbeResult::Stat(st)) => {
