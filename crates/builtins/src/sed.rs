@@ -12443,6 +12443,122 @@ mod tests {
 		assert_eq!((code, capture.out(), capture.err()), (0, escapes(20) + "$\n", String::new()));
 	}
 
+	/// Contract: each file `R` reads lines from stays open across cycles with
+	/// a read buffer of its own (8 KiB, or an eighth of the limit when that is
+	/// less), which holds the bytes read ahead of the line. The buffer counts
+	/// with the spaces and the queue from when the file opens until it
+	/// closes at its end: past the limit the open fails with the named error
+	/// and GNU sed's status for a failed read, 4 (cited at
+	/// `held_input_past_the_limit_fails_with_the_named_error`). At a limit of
+	/// 64 KiB, 24 files of a 2-byte line and 4 KiB after it keep 8 KiB each:
+	/// seven fit, the eighth does not. Read one at a time to its end, each
+	/// gives its buffer back when it closes, and all 24 run. Failure mode: the
+	/// buffers were not counted, and the 24 ran holding 96 KiB read ahead
+	/// past a limit of 64 KiB.
+	#[test]
+	fn the_read_buffer_of_each_file_r_reads_counts_while_it_is_open() {
+		let dir = tempfile::tempdir().unwrap();
+		let tail = "b".repeat(4095) + "\n";
+		for n in 1..=24 {
+			std::fs::write(dir.path().join(format!("f{n}")), "a\n".to_owned() + &tail).unwrap();
+			std::fs::write(dir.path().join(format!("g{n}")), "a\n").unwrap();
+		}
+		let run = |script: String| {
+			crate::host::run_util_limited::<Sed>(&["-n", &script], "x\n", dir.path(), 64 << 10)
+		};
+		let reads = |count: usize, each: &str| -> String {
+			(1..=count).map(|n| each.replace('N', &n.to_string())).collect()
+		};
+		let refused = "sed: read error on f8: input exceeds 65536 bytes, the most a read keeps\n";
+		let (code, capture) = run(reads(7, "R fN\n"));
+		assert_eq!((code, capture.out(), capture.err()), (0, "a\n".repeat(7), String::new()));
+		let (code, capture) = run(reads(24, "R fN\n"));
+		assert_eq!((code, capture.out(), capture.err()), (4, String::new(), refused.to_owned()));
+		let (code, capture) = run(reads(24, "R gN\nR gN\n"));
+		assert_eq!((code, capture.out(), capture.err()), (0, "a\n".repeat(24), String::new()));
+	}
+
+	/// Contract: each file `w`, `W` or `s///w` writes keeps an output buffer
+	/// of the file's block (its `st_blksize`, 4 to 8 KiB) from when the
+	/// script opens it until sed ends, and the buffer holds copies of the
+	/// lines written. The buffer counts against the limit when the file
+	/// opens: past it the file does not open, with the error and status sed
+	/// gives a file it cannot open (`couldn't open file`, 4) and the limit's
+	/// text, before a line is read. At a limit of 64 KiB the buffers of 24
+	/// files do not fit: with a block of 4 KiB the 17th fails. Four fit
+	/// beside a 3 KiB record, and each file holds it. Failure mode: the
+	/// buffers were not counted, so 24 files held 24 copies of the record,
+	/// 72 KiB, past a limit of 64 KiB.
+	#[test]
+	fn the_output_buffer_of_each_w_file_counts_from_when_it_opens() {
+		let dir = tempfile::tempdir().unwrap();
+		let probe = std::fs::File::create(dir.path().join("probe")).unwrap();
+		let block = named_writer::block_size(omp_vfs::Metadata::from_file(&probe).unwrap().blksize());
+		let record = "r".repeat(3071) + "\n";
+		let run = |script: String| {
+			crate::host::run_util_limited::<Sed>(&["-n", &script], &record, dir.path(), 64 << 10)
+		};
+		let writes = |count: usize, each: &str| -> String {
+			(1..=count).map(|n| each.replace('N', &n.to_string())).collect()
+		};
+		let refused = |n: usize| {
+			format!("sed: couldn't open file w{n}: input exceeds 65536 bytes, the most a read keeps\n")
+		};
+		let (code, capture) = run(writes(4, "w wN\n"));
+		assert_eq!((code, capture.out(), capture.err()), (0, String::new(), String::new()));
+		for n in 1..=4 {
+			assert_eq!(std::fs::read_to_string(dir.path().join(format!("w{n}"))).unwrap(), record);
+		}
+		for each in ["w wN\n", "W wN\n", "s/^/&/w wN\n"] {
+			let (code, capture) = run(writes(24, each));
+			assert_eq!(
+				(code, capture.out(), capture.err()),
+				(4, String::new(), refused((64 << 10) / block + 1)),
+				"{each:?}"
+			);
+		}
+	}
+
+	/// Contract: `r` copies its file at the end of the cycle through a chunk
+	/// (8 KiB, or an eighth of the limit when that is less), which counts
+	/// beside the pattern and hold spaces and the append queue: past the
+	/// limit, once sed has given back the spare capacity it keeps, the copy
+	/// fails with the named error and GNU sed's status for a failed read, 4,
+	/// before it reads the file. At a limit of 64 KiB, a line of 28,800 bytes
+	/// held twice (`h`) and the queue leave less than 8 KiB; a line of 20,000
+	/// bytes leaves more, and `r` copies the file. After `1h` holds a line of
+	/// 30,000 bytes, `2h` keeps a 1-byte line in its buffer, and the chunk
+	/// fits once the spaces give back their spare bytes. `0r` copies before
+	/// the first line, beside the buffers of the `w` files the script opened:
+	/// 56 KiB of them leave room for the chunk, a block more does not.
+	/// Failure mode: the chunk was not counted, and `r` copied through 8 KiB
+	/// past the limit.
+	#[test]
+	fn the_chunk_r_copies_its_file_in_counts_beside_what_sed_holds() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "y\n").unwrap();
+		let run = |script: &str, stdin: &str| {
+			crate::host::run_util_limited::<Sed>(&["-n", script], stdin, dir.path(), 64 << 10)
+		};
+		let line = |len: usize| "x".repeat(len) + "\n";
+		let refused = "sed: read error on f: input exceeds 65536 bytes, the most a read keeps\n";
+		let (code, capture) = run("h;r f", &line(20_000));
+		assert_eq!((code, capture.out(), capture.err()), (0, "y\n".to_owned(), String::new()));
+		let (code, capture) = run("h;r f", &line(28_800));
+		assert_eq!((code, capture.out(), capture.err()), (4, String::new(), refused.to_owned()));
+		let (code, capture) = run("1h;2h;2r f", &(line(30_000) + "b\n"));
+		assert_eq!((code, capture.out(), capture.err()), (0, "y\n".to_owned(), String::new()));
+		let probe = std::fs::File::create(dir.path().join("probe")).unwrap();
+		let block = named_writer::block_size(omp_vfs::Metadata::from_file(&probe).unwrap().blksize());
+		let first = |writers: usize| -> String {
+			(1..=writers).map(|n| format!("w w{n}\n")).collect::<String>() + "0r f"
+		};
+		let (code, capture) = run(&first((56 << 10) / block), &line(1));
+		assert_eq!((code, capture.out(), capture.err()), (0, "y\n".to_owned(), String::new()));
+		let (code, capture) = run(&first((56 << 10) / block + 1), &line(1));
+		assert_eq!((code, capture.out(), capture.err()), (4, String::new(), refused.to_owned()));
+	}
+
 	#[test]
 	fn builtin_substitutes_from_the_nth_match_with_ng() {
 		// GNU `s///Ng` replaces the Nth match and every one after it.

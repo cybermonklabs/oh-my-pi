@@ -1466,6 +1466,121 @@ mod tests {
 		assert_eq!(run_limited(dir.path(), "", &args, 358), (2, String::new(), refused.to_owned()));
 	}
 
+	/// Contract: the comparison counts what it holds beside both files, the
+	/// slices of their lines and their keys, at the size each part takes: the
+	/// ids of the keys, the Myers frontier (2·(N+M)+3 entries), the edit
+	/// history its paths keep, and the runs and edits it gives. Two files of
+	/// 1,000 lines, `a` and `b`, hold at most 284,120 bytes at one time on a
+	/// 64-bit target: 4,000 of files, 80,000 of slices and keys (40 a line),
+	/// 8,000 of ids, 96,072 of a frontier of 4,003 entries of 24 bytes, and
+	/// 96,048 of 2,001 runs of history of 48 bytes. So diff fails past a
+	/// limit of 130 KiB, and of 284,119, with the named error and status 2
+	/// (cited at `files_held_together_past_the_limit_fail_with_the_named_error`),
+	/// naming the second file, and at 284,120 they compare. Failure mode: the
+	/// comparison was counted at three words a line (132,128 bytes in all),
+	/// so the pair ran at a limit of 130 KiB.
+	#[test]
+	fn the_comparison_counts_its_tokens_frontier_and_history_beside_the_lines() {
+		let refused = |limit: usize| {
+			format!("diff: b.txt: input exceeds {limit} bytes, the most a read keeps\n")
+		};
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &"a\n".repeat(1000), &"b\n".repeat(1000));
+		let args = ["a.txt", "b.txt"];
+		let changed = format!("1,1000c1,1000\n{}---\n{}", "< a\n".repeat(1000), "> b\n".repeat(1000));
+		assert_eq!(run_limited(dir.path(), "", &args, 284_120), (1, changed, String::new()));
+		for limit in [130 << 10, 284_119] {
+			assert_eq!(run_limited(dir.path(), "", &args, limit), (2, String::new(), refused(limit)));
+		}
+	}
+
+	/// Contract: the edit history the Myers search keeps (a run for each
+	/// stretch of each path it extends) counts as it grows, not at a size
+	/// for each line: it can grow with the square of the lines. 300 lines
+	/// of `a`, `b`, `c` against 300 of `c`, `b`, `a` keep more than 512 KiB
+	/// of history at one time, where their files, lines, tokens and
+	/// frontier take less than 64 KiB: past a limit of 512 KiB diff fails
+	/// with the named error and status 2, naming the second file, and at 4
+	/// MiB they compare. Failure mode: the history was not counted, or was
+	/// counted for each line, and the pair held megabytes at 512 KiB.
+	#[test]
+	fn the_edit_history_of_the_comparison_counts_as_it_grows() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &"a\nb\nc\n".repeat(100), &"c\nb\na\n".repeat(100));
+		let args = ["a.txt", "b.txt"];
+		let (code, _, err) = run_limited(dir.path(), "", &args, 4 << 20);
+		assert_eq!((code, err.as_str()), (1, ""));
+		let refused = "diff: b.txt: input exceeds 524288 bytes, the most a read keeps\n";
+		assert_eq!(run_limited(dir.path(), "", &args, 512 << 10), (2, String::new(), refused.into()));
+	}
+
+	/// Contract: in a directory walk diff holds the names of the entries of
+	/// each directory it compares, from both operands, until it has compared
+	/// them all: the list counts its slots and its names, and it counts
+	/// beside all diff compares below it. Past the limit diff fails with the
+	/// named error and status 2, naming the directory it lists or the file it
+	/// reads. At a limit of 16 KiB the 200 names of 100 bytes that `a` and
+	/// `b` hold do not fit, and nor do the 1,024 slots of the list of the 701
+	/// short names `e` and `f` hold. The 80 names that `c` and `d` hold fit,
+	/// but not beside the pair of 40-line files in `sub`, which alone
+	/// compares within the limit. Failure mode: the names or the slots were
+	/// not counted, or not beside what diff holds below them, and diff
+	/// compared the walks at a limit of 16 KiB.
+	#[test]
+	fn the_names_of_a_directory_count_while_diff_compares_below_it() {
+		let refused = |name: &str| {
+			format!("diff: {name}: input exceeds 16384 bytes, the most a read keeps\n")
+		};
+		let dir = tempfile::tempdir().unwrap();
+		let name = |n: usize, long: bool| {
+			if long { format!("{n:03}{}", "x".repeat(97)) } else { n.to_string() }
+		};
+		let sides = [("a", 200, true), ("b", 200, true), ("c", 80, true), ("d", 80, true)];
+		for (side, count, long) in sides.into_iter().chain([("e", 700, false), ("f", 700, false)]) {
+			fs::create_dir_all(dir.path().join(side).join("sub")).unwrap();
+			for n in 0..count {
+				fs::write(dir.path().join(side).join(name(n, long)), "x\n").unwrap();
+			}
+		}
+		fs::write(dir.path().join("c/sub/f"), "a\n".repeat(40)).unwrap();
+		fs::write(dir.path().join("d/sub/f"), "b\n".repeat(40)).unwrap();
+		let run = |args: &[&str]| run_limited(dir.path(), "", args, 16 << 10);
+		let changed = format!("1,40c1,40\n{}---\n{}", "< a\n".repeat(40), "> b\n".repeat(40));
+		let prefix = "diff -r c/sub/f d/sub/f\n";
+		assert_eq!(run(&["-r", "c/sub", "d/sub"]), (1, prefix.to_owned() + &changed, String::new()));
+		assert_eq!(run(&["-r", "a", "b"]), (2, String::new(), refused("a")));
+		assert_eq!(run(&["-r", "e", "f"]), (2, String::new(), refused("e")));
+		assert_eq!(run(&["-r", "c", "d"]), (2, String::new(), refused("d/sub/f")));
+	}
+
+	/// Contract: in a directory walk diff holds the paths of each entry it
+	/// compares (as it prints them and as it opens them, for both operands)
+	/// while it compares below that entry, so the paths of a deep walk count
+	/// together with the names: past the limit diff fails with the named
+	/// error and status 2, naming the entry it lists or compares there (the
+	/// depth at which it fails depends on the length of the test's own
+	/// directory). Eighteen directories deep, each named with 200 bytes, hold
+	/// more than 64 KiB of paths; with room the walk compares. Failure mode:
+	/// the paths were not counted, and the walk held over 200 KiB of them at
+	/// a limit of 64 KiB.
+	#[test]
+	fn the_paths_of_a_directory_walk_count_while_diff_compares_below_them() {
+		let dir = tempfile::tempdir().unwrap();
+		let name = |n: usize| format!("{n:02}{}", "n".repeat(198));
+		let deep: std::path::PathBuf = (0..18).map(name).collect();
+		for side in ["a", "b"] {
+			fs::create_dir_all(dir.path().join(side).join(&deep)).unwrap();
+			fs::write(dir.path().join(side).join(&deep).join("f"), "x\n").unwrap();
+		}
+		let run = |limit: usize| run_limited(dir.path(), "", &["-r", "a", "b"], limit);
+		assert_eq!(run(1 << 20), (0, String::new(), String::new()));
+		let (code, out, err) = run(64 << 10);
+		assert_eq!((code, out.as_str()), (2, ""), "{err}");
+		let refused = ": input exceeds 65536 bytes, the most a read keeps\n";
+		let named = err.starts_with("diff: a/") || err.starts_with("diff: b/");
+		assert!(named && err.ends_with(refused), "{err}");
+	}
+
 	/// `-i`'s fold is [`str::to_lowercase`], written into a copy of the size
 	/// [`folded_len`] counts for it, which it never grows: final sigma, folds
 	/// longer and shorter than their lines, and case-ignorable characters
