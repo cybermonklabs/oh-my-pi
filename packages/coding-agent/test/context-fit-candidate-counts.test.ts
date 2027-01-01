@@ -45,6 +45,8 @@ it("a fallback candidate that counts unlike the active model keeps one tokenizer
 		sessionManager,
 		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
 		getContextBreakdown: () => undefined,
+		// Stubbed usage adds no answer to the provider's prompt.
+		getContextAnswer: () => undefined,
 	} as unknown as SessionMaintenanceHost;
 	const maintenance = new SessionMaintenance(host);
 	const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 200_000 } as Model;
