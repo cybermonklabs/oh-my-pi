@@ -44,18 +44,40 @@ use std::{
 use grep_matcher::{Captures, Match, Matcher};
 use parking_lot::Mutex;
 use pcre2_sys::{
-	PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD,
-	PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_MAXLOOKBEHIND, PCRE2_INFO_NAMECOUNT,
-	PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE, PCRE2_INFO_NEWLINE, PCRE2_JIT_COMPLETE,
-	PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_NEWLINE_CR,
-	PCRE2_NEWLINE_CRLF, PCRE2_NEWLINE_LF, PCRE2_NEWLINE_NUL, PCRE2_NO_JIT, PCRE2_NO_UTF_CHECK,
-	PCRE2_NOTBOL, PCRE2_NOTEOL, PCRE2_UCP, PCRE2_UNSET, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8,
-	pcre2_compile_8, pcre2_compile_context_8, pcre2_compile_context_create_8,
-	pcre2_compile_context_free_8, pcre2_config_8, pcre2_get_error_message_8,
-	pcre2_get_ovector_count_8, pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8,
-	pcre2_match_data_8, pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8,
-	pcre2_pattern_info_8, pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
+	PCRE2_AUTO_CALLOUT, PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_CALLOUT,
+	PCRE2_ERROR_JIT_STACKLIMIT, PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD, PCRE2_INFO_CAPTURECOUNT,
+	PCRE2_INFO_MAXLOOKBEHIND, PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE,
+	PCRE2_INFO_NEWLINE, PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE,
+	PCRE2_NEWLINE_ANYCRLF, PCRE2_NEWLINE_CR, PCRE2_NEWLINE_CRLF, PCRE2_NEWLINE_LF,
+	PCRE2_NEWLINE_NUL, PCRE2_NO_JIT, PCRE2_NO_UTF_CHECK, PCRE2_NOTBOL, PCRE2_NOTEOL, PCRE2_UCP,
+	PCRE2_UNSET, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8,
+	pcre2_compile_context_8, pcre2_compile_context_create_8, pcre2_compile_context_free_8,
+	pcre2_config_8, pcre2_get_error_message_8, pcre2_get_ovector_count_8,
+	pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_jit_stack_8, pcre2_jit_stack_assign_8,
+	pcre2_jit_stack_create_8, pcre2_jit_stack_free_8, pcre2_match_8, pcre2_match_context_8,
+	pcre2_match_context_create_8, pcre2_match_context_free_8, pcre2_match_data_8,
+	pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8, pcre2_pattern_info_8,
+	pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
 };
+
+// pcre2-sys binds the match context but omits this setter. The callback's
+// first argument is an opaque pcre2_callout_block_8 pointer.
+unsafe extern "C" {
+	fn pcre2_set_callout_8(
+		context: *mut pcre2_match_context_8,
+		callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+		data: *mut c_void,
+	) -> i32;
+}
+
+type Stop = dyn Fn() -> bool + Send + Sync;
+
+unsafe extern "C" fn check_stop(_: *mut c_void, data: *mut c_void) -> i32 {
+	// SAFETY: MatchContext::find supplies a pointer to a live reference for
+	// the duration of the synchronous PCRE2 call.
+	let stop = unsafe { *data.cast::<&Stop>() };
+	if stop() { PCRE2_ERROR_CALLOUT } else { 0 }
+}
 
 /// A PCRE2 error.
 ///
@@ -236,10 +258,12 @@ static LINKED_HAS_ASCII_BSD: LazyLock<bool> = LazyLock::new(|| {
 /// A compiled PCRE2 code object.
 struct Code {
 	/// The raw compiled pattern.
-	code: *mut pcre2_code_8,
+	raw:  *mut pcre2_code_8,
 	/// The context that compiled it, kept alive so any tables it owns stay
-	/// valid for the lifetime of `code`.
+	/// valid for the lifetime of `raw`.
 	_ctx: CompileContext,
+	/// Whether the JIT compiled it.
+	jit:  bool,
 }
 
 // SAFETY: a compiled PCRE2 code object is immutable once built and PCRE2
@@ -251,9 +275,9 @@ unsafe impl Sync for Code {}
 
 impl Drop for Code {
 	fn drop(&mut self) {
-		// SAFETY: `self.code` was returned by `pcre2_compile_8` and is freed
+		// SAFETY: `self.raw` was returned by `pcre2_compile_8` and is freed
 		// exactly once, here.
-		unsafe { pcre2_code_free_8(self.code) }
+		unsafe { pcre2_code_free_8(self.raw) }
 	}
 }
 
@@ -277,15 +301,20 @@ impl Code {
 		if code.is_null() {
 			Err(Error::compile(error_code, error_offset))
 		} else {
-			Ok(Self { code, _ctx: ctx })
+			Ok(Self { raw: code, _ctx: ctx, jit: false })
 		}
 	}
 
 	/// JIT-compiles the pattern, or reports a JIT error.
 	fn jit_compile(&mut self) -> Result<(), Error> {
-		// SAFETY: `self.code` is a valid compiled pattern.
-		let rc = unsafe { pcre2_jit_compile_8(self.code, PCRE2_JIT_COMPLETE) };
-		if rc == 0 { Ok(()) } else { Err(Error::jit(rc)) }
+		// SAFETY: `self.raw` is a valid compiled pattern.
+		let rc = unsafe { pcre2_jit_compile_8(self.raw, PCRE2_JIT_COMPLETE) };
+		if rc == 0 {
+			self.jit = true;
+			Ok(())
+		} else {
+			Err(Error::jit(rc))
+		}
 	}
 
 	/// The capture group names in order, `None` for unnamed groups.
@@ -317,11 +346,11 @@ impl Code {
 	/// The raw name table pointer.
 	fn raw_name_table(&self) -> Result<*const u8, Error> {
 		let mut bytes: *const u8 = ptr::null();
-		// SAFETY: `self.code` is a valid compiled pattern and `bytes` is a
+		// SAFETY: `self.raw` is a valid compiled pattern and `bytes` is a
 		// live out-pointer.
 		let rc = unsafe {
 			pcre2_pattern_info_8(
-				self.code,
+				self.raw,
 				PCRE2_INFO_NAMETABLE,
 				&mut bytes as *mut *const u8 as *mut c_void,
 			)
@@ -336,13 +365,9 @@ impl Code {
 	/// The number of named capture groups.
 	fn name_count(&self) -> Result<usize, Error> {
 		let mut count: u32 = 0;
-		// SAFETY: `self.code` is valid and `count` is a live out-pointer.
+		// SAFETY: `self.raw` is valid and `count` is a live out-pointer.
 		let rc = unsafe {
-			pcre2_pattern_info_8(
-				self.code,
-				PCRE2_INFO_NAMECOUNT,
-				&mut count as *mut u32 as *mut c_void,
-			)
+			pcre2_pattern_info_8(self.raw, PCRE2_INFO_NAMECOUNT, &mut count as *mut u32 as *mut c_void)
 		};
 		if rc != 0 {
 			Err(Error::info(rc))
@@ -354,10 +379,10 @@ impl Code {
 	/// The byte size of one name-table entry.
 	fn name_entry_size(&self) -> Result<usize, Error> {
 		let mut size: u32 = 0;
-		// SAFETY: `self.code` is valid and `size` is a live out-pointer.
+		// SAFETY: `self.raw` is valid and `size` is a live out-pointer.
 		let rc = unsafe {
 			pcre2_pattern_info_8(
-				self.code,
+				self.raw,
 				PCRE2_INFO_NAMEENTRYSIZE,
 				&mut size as *mut u32 as *mut c_void,
 			)
@@ -372,10 +397,10 @@ impl Code {
 	/// `pcre2_pattern_info` item `what`, for items that are a `u32`.
 	fn info_u32(&self, what: u32) -> Result<u32, Error> {
 		let mut value: u32 = 0;
-		// SAFETY: `self.code` is valid and `value` is a live out-pointer of
+		// SAFETY: `self.raw` is valid and `value` is a live out-pointer of
 		// the item's type.
 		let rc =
-			unsafe { pcre2_pattern_info_8(self.code, what, &mut value as *mut u32 as *mut c_void) };
+			unsafe { pcre2_pattern_info_8(self.raw, what, &mut value as *mut u32 as *mut c_void) };
 		if rc != 0 {
 			Err(Error::info(rc))
 		} else {
@@ -386,10 +411,10 @@ impl Code {
 	/// The capture count including the implicit whole-match group.
 	fn capture_count(&self) -> Result<usize, Error> {
 		let mut count: u32 = 0;
-		// SAFETY: `self.code` is valid and `count` is a live out-pointer.
+		// SAFETY: `self.raw` is valid and `count` is a live out-pointer.
 		let rc = unsafe {
 			pcre2_pattern_info_8(
-				self.code,
+				self.raw,
 				PCRE2_INFO_CAPTURECOUNT,
 				&mut count as *mut u32 as *mut c_void,
 			)
@@ -456,6 +481,79 @@ impl CompileContext {
 	}
 }
 
+/// A match context. JIT code runs with a JIT stack of up to 10 MiB, as
+/// ripgrep gives its PCRE2 matcher, made for the first JIT code the
+/// context runs; PCRE2's default is 32 KiB.
+struct MatchContext {
+	context: *mut pcre2_match_context_8,
+	stack:   *mut pcre2_jit_stack_8,
+}
+
+impl MatchContext {
+	fn new() -> Self {
+		// SAFETY: A null general context uses PCRE2's default allocator.
+		let context = unsafe { pcre2_match_context_create_8(ptr::null_mut()) };
+		assert!(!context.is_null(), "failed to allocate match context");
+		Self { context, stack: ptr::null_mut() }
+	}
+
+	/// Runs one match of `code` over `subject` from `start` with the match
+	/// options `options`; `stop` ends it through the callouts of code
+	/// compiled with them.
+	fn find(
+		&mut self,
+		code: &Code,
+		data: *mut pcre2_match_data_8,
+		subject: &[u8],
+		start: usize,
+		options: u32,
+		stop: Option<&Stop>,
+	) -> i32 {
+		if code.jit && self.stack.is_null() {
+			// SAFETY: A null general context uses the default allocator. The
+			// stack is freed with the context, which alone uses it.
+			unsafe {
+				self.stack = pcre2_jit_stack_create_8(32 << 10, 10 << 20, ptr::null_mut());
+				assert!(!self.stack.is_null(), "failed to allocate JIT stack");
+				pcre2_jit_stack_assign_8(self.context, None, self.stack.cast());
+			}
+		}
+		#[cfg(test)]
+		tests::MATCH_CALLS.set(tests::MATCH_CALLS.get() + 1);
+		let context = self.context;
+		// SAFETY: Both context and match data are exclusively borrowed.
+		// `stop` stays live until PCRE2 returns, then the callback is cleared.
+		// The caller keeps the promise `PCRE2_NO_UTF_CHECK` makes (see
+		// `MatchData::find`).
+		unsafe {
+			if let Some(stop) = &stop {
+				pcre2_set_callout_8(context, Some(check_stop), ptr::from_ref(stop).cast_mut().cast());
+			}
+			let rc =
+				pcre2_match_8(code.raw, subject.as_ptr(), subject.len(), start, options, data, context);
+			pcre2_set_callout_8(context, None, ptr::null_mut());
+			rc
+		}
+	}
+}
+
+impl Drop for MatchContext {
+	fn drop(&mut self) {
+		// SAFETY: The context and its stack were created by PCRE2 and are
+		// owned by this block.
+		unsafe {
+			if !self.stack.is_null() {
+				pcre2_jit_stack_free_8(self.stack);
+			}
+			pcre2_match_context_free_8(self.context);
+		}
+	}
+}
+
+// SAFETY: a match context and its JIT stack can be moved between threads.
+// Only the `MatchData` that owns the context uses it, through `&mut self`.
+unsafe impl Send for MatchContext {}
+
 /// A PCRE2 match-data block: the scratch space one search needs.
 struct MatchData {
 	/// The raw match-data block.
@@ -471,6 +569,9 @@ struct MatchData {
 	/// checked, and the start of the buffer's first invalid sequence or its
 	/// length (see [`in_valid_prefix`]).
 	valid:         Option<(u64, usize)>,
+	/// The match context the searches with this block run in, made on the
+	/// first search.
+	context:       Option<MatchContext>,
 }
 
 // SAFETY: a match-data block can be moved between threads. It must not be
@@ -494,45 +595,49 @@ impl MatchData {
 	fn new(code: &Code) -> Self {
 		// SAFETY: `code` is a valid compiled pattern and a null general
 		// context asks PCRE2 to use its defaults.
-		let data = unsafe { pcre2_match_data_create_from_pattern_8(code.code, ptr::null_mut()) };
+		let data = unsafe { pcre2_match_data_create_from_pattern_8(code.raw, ptr::null_mut()) };
 		assert!(!data.is_null(), "failed to allocate match data block");
 		// SAFETY: `data` is a valid match-data block.
 		let ovector_ptr = unsafe { pcre2_get_ovector_pointer_8(data) };
 		assert!(!ovector_ptr.is_null(), "got NULL ovector pointer");
 		// SAFETY: `data` is a valid match-data block.
 		let ovector_count = unsafe { pcre2_get_ovector_count_8(data) };
-		Self { data, ovector_ptr, ovector_count, base: 0, valid: None }
+		Self { data, ovector_ptr, ovector_count, base: 0, valid: None, context: None }
 	}
 
-	/// Runs a match of `code` on `subject` starting at `start`, with the
-	/// match options `options`.
+	/// Runs a match of `codes` on `subject` starting at `start`, with the
+	/// match options `options`: one PCRE2 call over the whole subject, with
+	/// `stop` asked before it and, in code with callouts, during it.
 	///
-	/// With `PCRE2_NO_UTF_CHECK` in `options`, `code` must be a UTF code,
+	/// With `PCRE2_NO_UTF_CHECK` in `options`, `codes` must be UTF codes,
 	/// `subject` valid UTF-8 and `start` a character boundary in it: PCRE2
 	/// then trusts the bytes.
 	fn find(
 		&mut self,
-		code: &Code,
+		codes: &Codes,
 		subject: &[u8],
 		start: usize,
 		options: u32,
+		stop: Option<&Stop>,
 	) -> Result<Option<Match>, Error> {
-		self.find_within(code, subject, 0..subject.len(), start, options)
+		self.find_within(codes, subject, 0..subject.len(), start, options, stop)
 	}
 
-	/// Runs a match of `code` on the part `window` of `subject`, from
-	/// `start`, with the match options `options`: PCRE2 sees only the part,
-	/// as a whole subject. Offsets are reported in `subject`.
+	/// Runs a match of `codes` on the part `window` of `subject`, from
+	/// `start`, with the match options `options` and `stop` as for
+	/// [`Self::find`]: PCRE2 sees only the part, as a whole subject.
+	/// Offsets are reported in `subject`.
 	///
 	/// With `PCRE2_NO_UTF_CHECK` in `options`, the part must be valid UTF-8
 	/// (see [`Self::find`]).
 	fn find_within(
 		&mut self,
-		code: &Code,
+		codes: &Codes,
 		subject: &[u8],
 		window: Range<usize>,
 		start: usize,
 		options: u32,
+		stop: Option<&Stop>,
 	) -> Result<Option<Match>, Error> {
 		assert!(
 			window.start <= start && start <= window.end && window.end <= subject.len(),
@@ -547,19 +652,31 @@ impl MatchData {
 		// PCRE2 dereferences the subject pointer even for a zero-length
 		// subject in some versions, so hand it a non-empty, valid pointer.
 		static SINGLETON: &[u8] = &[0];
-		let len = subject.len();
-		let ptr = if subject.is_empty() {
-			SINGLETON.as_ptr()
+		let subject = if subject.is_empty() {
+			&SINGLETON[..0]
 		} else {
-			subject.as_ptr()
+			subject
 		};
-
-		// SAFETY: `code` is valid, `ptr`/`len` describe a readable buffer,
-		// `self.data` is valid, and a null match context asks PCRE2 to use
-		// its defaults. The caller keeps the promise `PCRE2_NO_UTF_CHECK`
-		// makes (see above).
-		let rc =
-			unsafe { pcre2_match_8(code.code, ptr, len, start, options, self.data, ptr::null_mut()) };
+		let context = self.context.get_or_insert_with(MatchContext::new);
+		let plain = &codes.plain;
+		let rc = match stop {
+			Some(stop) if stop() => PCRE2_ERROR_CALLOUT,
+			Some(stop) => match codes.stopping() {
+				Some(code) => {
+					match context.find(code, self.data, subject, start, options, Some(stop)) {
+						// Callouts take JIT stack, and keep a repeated group from
+						// reusing its frame: a search that runs out of stack with
+						// them runs again without them.
+						PCRE2_ERROR_JIT_STACKLIMIT => {
+							context.find(plain, self.data, subject, start, options, None)
+						},
+						rc => rc,
+					}
+				},
+				None => context.find(plain, self.data, subject, start, options, None),
+			},
+			None => context.find(plain, self.data, subject, start, options, None),
+		};
 		if rc == PCRE2_ERROR_NOMATCH {
 			return Ok(None);
 		}
@@ -594,17 +711,54 @@ impl MatchData {
 	}
 }
 
+/// A matcher's code: without callouts, which a search without a stop runs
+/// as PCRE2 compiled it, and the code a search with a stop runs.
+struct Codes {
+	/// The code without callouts.
+	plain:    Code,
+	/// The code with callouts, in which a stop ends a match, compiled for
+	/// the first stop the matcher is given; `None` where a search with a
+	/// stop runs `plain` and asks the stop only before it.
+	stopping: OnceLock<Option<Code>>,
+	/// What compiled `plain`: the builder, the pattern and its options.
+	source:   (RegexMatcherBuilder, String, u32),
+}
+
+impl Codes {
+	/// The code a search with a stop runs, `None` for `plain`. A search with
+	/// a stop runs the engine a search without one runs, and a callout adds
+	/// code units to every item. So code that cannot compile with callouts
+	/// (it grows too large), and code whose callouts the JIT refuses where
+	/// it compiled the code without them (a conditional group whose
+	/// condition is an assertion then starts with one), is stopped only
+	/// between searches.
+	fn stopping(&self) -> Option<&Code> {
+		self
+			.stopping
+			.get_or_init(|| {
+				let (builder, pattern, options) = &self.source;
+				let mut code =
+					Code::new(pattern, options | PCRE2_AUTO_CALLOUT, builder.context()).ok()?;
+				if self.plain.jit {
+					code.jit_compile().ok()?;
+				}
+				Some(code)
+			})
+			.as_ref()
+	}
+}
+
 /// A pool of match-data blocks shared by the searches of one matcher.
 struct MatchDataPool {
-	/// The compiled pattern the blocks are sized for.
-	code: Arc<Code>,
+	/// The compiled code the blocks are sized for.
+	code: Arc<Codes>,
 	/// Idle blocks, returned after each search.
 	free: Mutex<Vec<MatchData>>,
 }
 
 impl MatchDataPool {
 	/// A pool for `code` with no idle blocks.
-	fn new(code: Code) -> Self {
+	fn new(code: Codes) -> Self {
 		Self { code: Arc::new(code), free: Mutex::new(Vec::new()) }
 	}
 
@@ -619,7 +773,7 @@ impl MatchDataPool {
 			.free
 			.lock()
 			.pop()
-			.unwrap_or_else(|| MatchData::new(&self.code))
+			.unwrap_or_else(|| MatchData::new(&self.code.plain))
 	}
 
 	/// Returns a block to the pool.
@@ -1002,33 +1156,16 @@ fn names_edges(pattern: &str) -> (bool, bool) {
 	(start, end)
 }
 
-/// Builds the compile context the builder's options ask for.
-fn compile_context(crlf: bool, ascii_bsd: bool) -> CompileContext {
-	let mut ctx = CompileContext::new();
-	if crlf {
-		ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
-			.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
-	}
-	if ascii_bsd && *LINKED_HAS_ASCII_BSD {
-		ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
-			.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
-	}
-	ctx
-}
-
 /// The pattern compiled with `PCRE2_MATCH_INVALID_UTF`, for subjects that
-/// are not valid UTF-8. It is compiled on first use and never JIT-compiled.
+/// are not valid UTF-8. It is compiled on first use and never JIT-compiled;
+/// a search with a stop runs its own code with callouts, as for the main
+/// code.
 struct InvalidUtf {
-	/// The pattern as the valid-text code was compiled from it.
-	pattern:     String,
-	/// The valid-text code's options plus `PCRE2_MATCH_INVALID_UTF`.
-	options:     u32,
-	/// The builder's `crlf`.
-	crlf:        bool,
-	/// The builder's `ascii_bsd`.
-	ascii_bsd:   bool,
-	/// The code, once compiled.
-	code:        OnceLock<Result<Code, Error>>,
+	/// What compiles it: the builder, the pattern, and the main code's
+	/// options plus `PCRE2_MATCH_INVALID_UTF`.
+	source:      (RegexMatcherBuilder, String, u32),
+	/// The codes, once compiled.
+	codes:       OnceLock<Result<Codes, Error>>,
 	/// The pattern's longest lookbehind, in characters.
 	lookbehind:  u32,
 	/// The pattern's newline convention.
@@ -1040,12 +1177,14 @@ struct InvalidUtf {
 }
 
 impl InvalidUtf {
-	/// The code, compiled on the first call.
-	fn code(&self) -> Result<&Code, Error> {
+	/// The codes, compiled on the first call.
+	fn codes(&self) -> Result<&Codes, Error> {
 		self
-			.code
+			.codes
 			.get_or_init(|| {
-				Code::new(&self.pattern, self.options, compile_context(self.crlf, self.ascii_bsd))
+				let (builder, pattern, options) = &self.source;
+				let plain = Code::new(pattern, *options, builder.context())?;
+				Ok(Codes { plain, stopping: OnceLock::new(), source: self.source.clone() })
 			})
 			.as_ref()
 			.map_err(Clone::clone)
@@ -1100,28 +1239,17 @@ pub struct RegexMatcher {
 	/// With UCP, the code for subjects that are not valid UTF-8; the main
 	/// code then lacks `PCRE2_MATCH_INVALID_UTF`.
 	invalid:       Option<Arc<InvalidUtf>>,
-}
-
-impl Clone for RegexMatcher {
-	fn clone(&self) -> Self {
-		Self {
-			capture_names: self.capture_names.clone(),
-			capture_count: self.capture_count,
-			pool:          self.pool.shallow_clone(),
-			invalid:       self.invalid.clone(),
-		}
-	}
-}
-
-impl std::fmt::Debug for RegexMatcher {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("RegexMatcher")
-			.field("capture_count", &self.capture_count)
-			.finish()
-	}
+	stop:          Option<Arc<Stop>>,
 }
 
 impl RegexMatcher {
+	/// Gives one search a stop predicate, including while PCRE2 is matching.
+	#[must_use]
+	pub fn with_stop(&self, stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+		self.pool.code.stopping();
+		Self { stop: Some(Arc::new(stop)), ..self.clone() }
+	}
+
 	/// Searches `haystack` from `at` into `md` with the code its bytes allow
 	/// (see the module documentation).
 	fn search(
@@ -1130,8 +1258,9 @@ impl RegexMatcher {
 		haystack: &[u8],
 		at: usize,
 	) -> Result<Option<Match>, Error> {
+		let stop = self.stop.as_deref();
 		let Some(invalid) = &self.invalid else {
-			return md.find(&self.pool.code, haystack, at, 0);
+			return md.find(&self.pool.code, haystack, at, 0, stop);
 		};
 		// A start offset inside a character starts at the next one.
 		// `PCRE2_NO_UTF_CHECK` needs a character boundary; with
@@ -1144,13 +1273,13 @@ impl RegexMatcher {
 		if in_valid_prefix(md.valid, haystack) {
 			#[cfg(test)]
 			tests::count_route(tests::Route::Main);
-			return md.find(&self.pool.code, haystack, at, PCRE2_NO_UTF_CHECK);
+			return md.find(&self.pool.code, haystack, at, PCRE2_NO_UTF_CHECK, stop);
 		}
 		let found = with_invalid(haystack, |inv| {
 			if inv.is_empty() {
 				#[cfg(test)]
 				tests::count_route(tests::Route::Main);
-				return md.find(&self.pool.code, haystack, at, PCRE2_NO_UTF_CHECK);
+				return md.find(&self.pool.code, haystack, at, PCRE2_NO_UTF_CHECK, stop);
 			}
 			#[cfg(test)]
 			let stretch = invalid
@@ -1162,18 +1291,20 @@ impl RegexMatcher {
 				#[cfg(test)]
 				tests::count_route(tests::Route::Stretch);
 				let end = window.end;
-				match md.find_within(&self.pool.code, haystack, window, at, options) {
+				match md.find_within(&self.pool.code, haystack, window, at, options, stop) {
 					Ok(Some(found)) => return Ok(Some(found)),
 					Ok(None) if end == haystack.len() => return Ok(None),
-					// No match before the next invalid byte, or an error: the
-					// second code searches on from `at`, which a later call
+					// A stop ends the search: the second code does not run.
+					Err(err) if err.code == PCRE2_ERROR_CALLOUT => return Err(err),
+					// No match before the next invalid byte, or another error:
+					// the second code searches on from `at`, which a later call
 					// does not repeat, as it starts at or after the match.
 					_ => {},
 				}
 			}
 			#[cfg(test)]
 			tests::count_route(tests::Route::Second);
-			let found = md.find(invalid.code()?, haystack, at, 0);
+			let found = md.find(invalid.codes()?, haystack, at, 0, stop);
 			#[cfg(test)]
 			if let Ok(found) = &found {
 				// PCRE2 checked from `at` to the end of the fragment that holds
@@ -1185,6 +1316,26 @@ impl RegexMatcher {
 		});
 		md.valid = REGION_VALID_UP_TO.get();
 		found
+	}
+}
+
+impl Clone for RegexMatcher {
+	fn clone(&self) -> Self {
+		Self {
+			capture_names: self.capture_names.clone(),
+			capture_count: self.capture_count,
+			pool:          self.pool.shallow_clone(),
+			invalid:       self.invalid.clone(),
+			stop:          self.stop.clone(),
+		}
+	}
+}
+
+impl std::fmt::Debug for RegexMatcher {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("RegexMatcher")
+			.field("capture_count", &self.capture_count)
+			.finish()
 	}
 }
 
@@ -1200,7 +1351,7 @@ impl Matcher for RegexMatcher {
 	}
 
 	fn new_captures(&self) -> Result<RegexCaptures, Error> {
-		Ok(RegexCaptures { data: MatchData::new(&self.pool.code) })
+		Ok(RegexCaptures { data: MatchData::new(&self.pool.code.plain) })
 	}
 
 	fn capture_count(&self) -> usize {
@@ -1329,42 +1480,56 @@ impl RegexMatcherBuilder {
 			options |= PCRE2_UTF;
 		}
 
-		let mut code = Code::new(&singlepat, options, compile_context(self.crlf, self.ascii_bsd))?;
+		let mut plain = Code::new(&singlepat, options, self.context())?;
 		if self.jit {
 			// JIT is best-effort: on failure, fall back to non-JIT matching.
-			let _ = code.jit_compile();
+			let _ = plain.jit_compile();
 		}
 
-		let capture_names = code.capture_names()?;
-		let capture_count = code.capture_count()?;
+		let capture_names = plain.capture_names()?;
+		let capture_count = plain.capture_count()?;
 		let mut names = HashMap::new();
 		for (i, name) in capture_names.iter().enumerate() {
 			if let Some(name) = name {
 				names.insert(name.clone(), i);
 			}
 		}
-		let lookbehind = code.info_u32(PCRE2_INFO_MAXLOOKBEHIND)?;
-		let newline = code.info_u32(PCRE2_INFO_NEWLINE)?;
+		let lookbehind = plain.info_u32(PCRE2_INFO_MAXLOOKBEHIND)?;
+		let newline = plain.info_u32(PCRE2_INFO_NEWLINE)?;
 		let (names_start, names_end) = names_edges(&singlepat);
 		let invalid = self.ucp.then(|| {
 			Arc::new(InvalidUtf {
-				pattern: singlepat,
-				options: options | PCRE2_MATCH_INVALID_UTF,
-				crlf: self.crlf,
-				ascii_bsd: self.ascii_bsd,
-				code: OnceLock::new(),
+				source: (self.clone(), singlepat.clone(), options | PCRE2_MATCH_INVALID_UTF),
+				codes: OnceLock::new(),
 				lookbehind,
 				newline,
 				names_start,
 				names_end,
 			})
 		});
+		let codes =
+			Codes { plain, stopping: OnceLock::new(), source: (self.clone(), singlepat, options) };
 		Ok(RegexMatcher {
 			capture_names: names,
 			capture_count,
-			pool: MatchDataPool::new(code),
+			pool: MatchDataPool::new(codes),
 			invalid,
+			stop: None,
 		})
+	}
+
+	/// The compile context for this builder's options.
+	fn context(&self) -> CompileContext {
+		let mut ctx = CompileContext::new();
+		if self.crlf {
+			ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
+				.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
+		}
+		if self.ascii_bsd && *LINKED_HAS_ASCII_BSD {
+			ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
+				.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
+		}
+		ctx
 	}
 
 	/// Enables case-insensitive matching.
@@ -1446,7 +1611,11 @@ impl RegexMatcherBuilder {
 
 #[cfg(test)]
 mod tests {
-	use std::cell::Cell;
+	use std::{
+		cell::Cell,
+		sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+		time::{Duration, Instant},
+	};
 
 	use super::*;
 
@@ -1461,6 +1630,8 @@ mod tests {
 		/// Whether buffers on this thread have all their invalid sequences
 		/// found at once, as before the spans were found as searches ask.
 		pub(super) static EAGER_SPANS: Cell<bool> = const { Cell::new(false) };
+		/// The `pcre2_match` calls of this thread's searches with a stop.
+		pub(super) static MATCH_CALLS: Cell<usize> = const { Cell::new(0) };
 		/// The longest slice checked by itself on this thread (see
 		/// [`SLICE_CHECK_MAX`]); 0 sends every slice to the buffer's spans.
 		pub(super) static SLICE_MAX: Cell<usize> = const { Cell::new(SLICE_CHECK_MAX) };
@@ -1488,6 +1659,621 @@ mod tests {
 		let mut routes = ROUTES.get();
 		routes[route as usize] += 1;
 		ROUTES.set(routes);
+	}
+
+	/// A matcher for `patterns` with JIT on or off, under UTF and UCP and in
+	/// multiline mode, as the native grep builds it.
+	fn build<P: AsRef<str>>(patterns: &[P], jit: bool) -> RegexMatcher {
+		RegexMatcherBuilder::new()
+			.ucp(true)
+			.multi_line(true)
+			.jit_if_available(jit)
+			.build_many(patterns)
+			.unwrap()
+	}
+
+	/// Whether a search of `matcher` with a stop runs the engine a search
+	/// without one runs.
+	fn same_engine(matcher: &RegexMatcher) -> bool {
+		let codes = &matcher.pool.code;
+		codes
+			.stopping()
+			.is_none_or(|code| code.jit == codes.plain.jit)
+	}
+
+	/// `count` distinct words of 8 letters.
+	fn words(count: usize) -> Vec<String> {
+		(0..count)
+			.map(|i| {
+				(0..8u32)
+					.map(|d| char::from(b'a' + u8::try_from(i / 26usize.pow(d) % 26).unwrap()))
+					.collect()
+			})
+			.collect()
+	}
+
+	/// 1,500 alternatives that never match: beside a pattern, they make its
+	/// code too large for callouts.
+	fn never() -> String {
+		words(1500)
+			.iter()
+			.map(|w| format!("Q{w}"))
+			.collect::<Vec<_>>()
+			.join("|")
+	}
+
+	/// Every match from `at` in `subject`, each search from the end of the
+	/// one before (one past an empty match), and the error that ended them.
+	fn every_match(
+		matcher: &RegexMatcher,
+		subject: &[u8],
+		mut at: usize,
+	) -> (Vec<(usize, usize)>, Option<i32>) {
+		let mut found = Vec::new();
+		while at <= subject.len() {
+			match matcher.find_at(subject, at) {
+				Ok(Some(m)) => {
+					found.push((m.start(), m.end()));
+					at = m.end().max(m.start() + 1);
+				},
+				Ok(None) => break,
+				Err(error) => return (found, Some(error.code)),
+			}
+		}
+		(found, None)
+	}
+
+	/// A search with a stop runs PCRE2 once over the subject, with JIT and
+	/// without, also for code too large for callouts.
+	#[test]
+	fn a_search_with_a_stop_runs_pcre2_once() {
+		let subject = "x".repeat(1 << 20);
+		let large = words(800);
+		for (patterns, jit) in [
+			(vec!["needle".to_owned()], false),
+			(vec!["needle".to_owned()], true),
+			(large.clone(), false),
+			(large, true),
+		] {
+			let matcher = build(&patterns, jit).with_stop(|| false);
+			MATCH_CALLS.set(0);
+			assert_eq!(matcher.find_at(subject.as_bytes(), 0).unwrap(), None);
+			assert_eq!(MATCH_CALLS.get(), 1, "{} patterns, JIT {jit}", patterns.len());
+		}
+	}
+
+	/// A stop changes no match, with JIT and without, in rows where a search
+	/// in windows of start positions found other matches than one call:
+	/// `.*x` over a line with invalid UTF-8, `x` at its end; under CRLF
+	/// newlines `^$` over lines of `y`, `^\R` with an empty line and
+	/// `(?<=\s)` after CR LF; under UCP `(?<=\n)` before a continuation
+	/// byte, which the interpreter finds and the JIT passes, `(?<!y)(?!y)`
+	/// at two invalid bytes and `\z` after one; and `(?<=\by)` over `x` and
+	/// 20,000 `y`, where the interpreter bounds the lookbehind by its
+	/// length, which `\b` reads beyond. Each row runs also as code too
+	/// large for callouts.
+	#[test]
+	fn a_stop_changes_no_match_in_rows_windows_got_wrong() {
+		type Row = (&'static str, Vec<u8>, bool, Option<Vec<(usize, usize)>>);
+		let y = |count: usize, tail: &[u8]| [&b"y".repeat(count), tail].concat();
+		let crlf_lines = format!("{}\r\n", "y".repeat(2729)).repeat(4).into_bytes();
+		let rows: [Row; 8] = [
+			(".*x", [y(9000, b"\xff"), y(9000, b"x")].concat(), false, Some(vec![])),
+			("^$", crlf_lines, true, Some(vec![])),
+			(r"^\R", y(8190, b"\r\n\r\nzz\r\n"), true, Some(vec![(8192, 8194)])),
+			(r"(?<=\s)", y(8191, b"\r\nyy"), true, Some(vec![(8193, 8193)])),
+			(r"(?<=\n)", y(8190, b"x\r\n\x80yy"), true, Some(vec![(8193, 8193)])),
+			("(?<!y)(?!y)", y(8191, b"\xff\xffyy"), true, Some(vec![])),
+			(r"\z", y(8191, b"\xff"), true, Some(vec![])),
+			(r"(?<=\by)", [&b"x"[..], &b"y".repeat(20_000)].concat(), false, Some(vec![])),
+		];
+		let never = never();
+		for (pattern, subject, crlf, interpreted) in rows {
+			let large = vec![pattern.to_owned(), format!("{pattern}(?:{never})")];
+			for (patterns, jit) in [
+				(vec![pattern.to_owned()], false),
+				(vec![pattern.to_owned()], true),
+				(large.clone(), false),
+				(large, true),
+			] {
+				let matcher = RegexMatcherBuilder::new()
+					.ucp(true)
+					.multi_line(true)
+					.dotall(crlf)
+					.crlf(crlf)
+					.jit_if_available(jit)
+					.build_many(&patterns)
+					.unwrap();
+				let what = format!("{pattern:?}: {} patterns, JIT {jit}", patterns.len());
+				assert!(same_engine(&matcher), "{what}");
+				if patterns.len() == 2 {
+					assert!(matcher.pool.code.stopping().is_none(), "{what}: callouts");
+				}
+				let want = every_match(&matcher, &subject, 0);
+				if !matcher.pool.code.plain.jit
+					&& let Some(interpreted) = &interpreted
+				{
+					assert_eq!(&want.0, interpreted, "{what}");
+				}
+				let found = every_match(&matcher.with_stop(|| false), &subject, 0);
+				assert_eq!(found, want, "{what}, with a stop");
+			}
+		}
+	}
+
+	/// The matches of these patterns are the same with a stop and without,
+	/// with JIT and without, with UTF and UCP and without, with CRLF
+	/// newlines and without, over a subject with CRLF, `é`, `٣` and invalid
+	/// UTF-8. The one exception is the JIT fault of
+	/// [`a_jit_fault_that_callouts_hide`], which `\s(?<=\s\s)[a-z]` meets
+	/// at the LF of each CR LF before `x` with PCRE2 10.50: there the search
+	/// with a stop finds what the interpreter finds. The number of such
+	/// modes is fixed.
+	#[test]
+	fn matches_are_equal_with_and_without_a_stop() {
+		const HIDDEN: usize = 1;
+		let unit = "a bird flew ABC foo-42 ab..cd hit\r\n \r\nx éx\r\n٣ 7 ";
+		let mut subject = unit.repeat(24 * 1024 / unit.len() + 1).into_bytes();
+		subject.extend_from_slice(b"\xff\xfe zzz hit");
+		let patterns = [
+			r"b.rd",
+			r"zzz",
+			r"abc",
+			r"(\w+)-(\d+)",
+			r"(?<=é)(?<letter>x)(?=\r?$)",
+			r"\s(?<=\s\s)[a-z]",
+			r"\n(?<=\s\s)[a-z]",
+			r"ab.*cd(*SKIP)(*FAIL)|hit",
+			r"\Ghit",
+			r".",
+			r"\d",
+			r"(a)?(?(1)b|c)",
+			r"(?(?=a)ab|c)",
+		];
+		let mut hidden = 0;
+		for pattern in patterns {
+			let mut matched = false;
+			for (crlf, ucp, jit) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+				let mut builder = RegexMatcherBuilder::new()
+					.ucp(ucp)
+					.multi_line(true)
+					.crlf(crlf)
+					.caseless(pattern == "abc")
+					.clone();
+				let matcher = builder
+					.clone()
+					.jit_if_available(jit)
+					.build(pattern)
+					.unwrap();
+				let what = format!("{pattern}: JIT {jit}, CRLF {crlf}, UCP {ucp}");
+				assert!(same_engine(&matcher), "{what}");
+				let want = every_match(&matcher, &subject, 0);
+				matched |= !want.0.is_empty();
+				let found = every_match(&matcher.with_stop(|| false), &subject, 0);
+				if found != want && jit && crlf {
+					let interpreted = builder.jit_if_available(false).build(pattern).unwrap();
+					assert_eq!(found, every_match(&interpreted, &subject, 0), "{what}: interpreter");
+					eprintln!("{what}: the JIT without a stop finds {want:?}");
+					hidden += 1;
+					continue;
+				}
+				assert_eq!(found, want, "{what}");
+			}
+			assert!(matched || pattern == r"\Ghit", "{pattern}: no match in any mode");
+		}
+		assert_eq!(hidden, HIDDEN, "modes where a stop hid a JIT fault");
+	}
+
+	/// The JIT refuses a conditional group that starts with a callout, and
+	/// automatic callouts start each one whose condition is an assertion.
+	/// So with JIT, code with one is stopped only between searches, and
+	/// runs the JIT with a stop as without one; without JIT it stops
+	/// through its callouts. A condition on a group takes callouts.
+	#[test]
+	fn code_whose_callouts_the_jit_refuses_stops_between_searches() {
+		for pattern in [r"(?(?=a)ab|c)", r"(?(?<=a)b|c)", r"x(?(?!y)z|w)", r"(a)?(?(1)b|c)"] {
+			let jit = build(&[pattern], true);
+			assert!(jit.pool.code.plain.jit, "{pattern}: the JIT compiles the code without callouts");
+			let callouts = pattern.starts_with("(a)");
+			assert_eq!(jit.pool.code.stopping().is_some(), callouts, "{pattern}: with JIT");
+			let interpreted = build(&[pattern], false);
+			assert!(interpreted.pool.code.stopping().is_some(), "{pattern}: without JIT");
+		}
+	}
+
+	/// A JIT stack of up to 10 MiB holds the callouts of code with many
+	/// groups, each of which takes 16 bytes per group from it: `(x)` 1,000
+	/// to 2,100 times matches with a stop as without, where the default
+	/// stack of 32 KiB failed from 1,000 groups with a stop and at 2,100
+	/// without. Backtracking that runs out of stack or into the match limit
+	/// does so with a stop as without. Callouts also keep a repeated group
+	/// from reusing its frame: `\A(a)+a\z` over 300,000 `a` runs out of
+	/// 10 MiB with them, and then runs again without them, as without a
+	/// stop; the same holds for captures made by a matcher without JIT.
+	#[test]
+	fn deep_searches_are_the_same_with_a_stop() {
+		let subject = "a".repeat(300_000);
+		let matcher = build(&[r"\A(a)+a\z"], true);
+		let want = (vec![(0, subject.len())], None);
+		assert_eq!(every_match(&matcher, subject.as_bytes(), 0), want, "300,000 a");
+		let stoppable = matcher.with_stop(|| false);
+		MATCH_CALLS.set(0);
+		let found = stoppable.find_at(subject.as_bytes(), 0).unwrap();
+		assert_eq!(found, Some(Match::new(0, subject.len())), "300,000 a, with a stop");
+		assert_eq!(MATCH_CALLS.get(), 2, "300,000 a: pcre2_match calls with a stop");
+		let mut captures = build(&[r"\A(a)+a\z"], false).new_captures().unwrap();
+		for m in [&matcher, &stoppable] {
+			assert!(m.captures_at(subject.as_bytes(), 0, &mut captures).unwrap());
+			assert_eq!(captures.get(1), Some(Match::new(subject.len() - 2, subject.len() - 1)));
+		}
+		for groups in [100, 1000, 2000, 2100] {
+			let subject = "x".repeat(groups + 10);
+			let matcher = build(&["(x)".repeat(groups)], true);
+			assert!(matcher.pool.code.plain.jit, "{groups} groups: JIT");
+			let want = (vec![(0, groups)], None);
+			assert_eq!(every_match(&matcher, subject.as_bytes(), 0), want, "{groups} groups");
+			let found = every_match(&matcher.with_stop(|| false), subject.as_bytes(), 0);
+			assert_eq!(found, want, "{groups} groups, with a stop");
+		}
+		for depth in [100, 500, 1000, 2000, 5000, 20_000] {
+			let subject = "a".repeat(depth) + "b";
+			for jit in [false, true] {
+				let matcher = build(&[r"(?:(a)|b)*c|(a+)+$"], jit);
+				let want = every_match(&matcher, subject.as_bytes(), 0);
+				let found = every_match(&matcher.with_stop(|| false), subject.as_bytes(), 0);
+				eprintln!("depth {depth}, JIT {jit}: {want:?}");
+				assert_eq!(found, want, "depth {depth}, JIT {jit}");
+			}
+		}
+	}
+
+	/// PCRE2's JIT, in code without callouts, takes the LF of a CR LF as a
+	/// start under CRLF newlines; its interpreter, and the JIT in code with
+	/// callouts, move on past the pair after a failed start at the CR when
+	/// the pattern names no CR or LF, as PCRE2 documents. So there a search
+	/// with a stop finds what the interpreter finds, and one without a stop
+	/// differs: `(?m)^\sy` over `ab`, CR, CR, LF and `y`; `\sx` over a
+	/// space, CR, LF and `x`; and, with PCRE2 10.50 and not 10.46,
+	/// `\s(?<=\s\s)[a-z]` over the same.
+	#[test]
+	fn a_jit_fault_that_callouts_hide() {
+		let rows: [(&str, &[u8], (usize, usize)); 3] = [
+			(r"(?m)^\sy", b"ab\r\r\ny", (4, 6)),
+			(r"\sx", b" \r\nx", (2, 4)),
+			(r"\s(?<=\s\s)[a-z]", b" \r\nx", (2, 4)),
+		];
+		for (pattern, subject, jit_finds) in rows {
+			for (jit, without_stop) in [(false, vec![]), (true, vec![jit_finds])] {
+				let matcher = RegexMatcherBuilder::new()
+					.crlf(true)
+					.multi_line(true)
+					.jit_if_available(jit)
+					.build(pattern)
+					.unwrap();
+				let what = format!("{pattern:?}: JIT {jit}");
+				assert_eq!(matcher.pool.code.plain.jit, jit, "{what}");
+				assert_eq!(every_match(&matcher, subject, 0), (without_stop, None), "{what}");
+				let found = every_match(&matcher.with_stop(|| false), subject, 0);
+				assert_eq!(found, (vec![], None), "{what}, with a stop");
+			}
+		}
+	}
+
+	/// `SplitMix64`, for random patterns and subjects from a fixed seed.
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+			let mut z = self.0;
+			z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+			z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+			z ^ (z >> 31)
+		}
+
+		/// A number below `n`.
+		fn below(&mut self, n: usize) -> usize {
+			usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+		}
+
+		/// Whether an event of one in `every` happens; never for `usize::MAX`.
+		fn one_in(&mut self, every: usize) -> bool {
+			every != usize::MAX && self.below(every) == 0
+		}
+	}
+
+	/// A pattern of a small grammar: a first item, which decides how PCRE2
+	/// tries starts, then up to three more, sometimes twice as two
+	/// alternatives with the same first item. Later items repeat a bounded
+	/// number of times, so no case backtracks for long.
+	fn random_pattern(rng: &mut Rng) -> String {
+		const FIRST: &[&str] = &[
+			".*",
+			".*",
+			"^.*",
+			"^.*",
+			"(?s).*",
+			"(?s).*",
+			"(?m)^",
+			r"\A",
+			"a?",
+			"(?i)b",
+			"(?i)é",
+			"(?<=y)",
+			"(?<!a)",
+			r"(?<=\n)",
+			r"(?<=\n)",
+			r"(?<=\n)",
+			r"(?<!\r)",
+			r"\K",
+			r"\R",
+			r"\X",
+			"x",
+			"é",
+			"[xy]",
+			"",
+			r"(?<=\by)",
+			r"\b",
+			"(a)?(?(1)b|c)",
+			"(?(?=x)x|y)",
+		];
+		const NEXT: &str = r"x x y a é ٣ . .{0,9} (?s).{0,9} \s \w \d \R \X \K \r \n (?<=y)
+			(?<=é) (?<=\n) (?<!\r) a? (?i)b $ (?m)$ [^x] \G (*COMMIT) \b (?<=\b.)";
+		let next = NEXT.split_whitespace().collect::<Vec<_>>();
+		let first = FIRST[rng.below(FIRST.len())];
+		let branch = |rng: &mut Rng| {
+			let mut branch = first.to_owned();
+			for _ in 0..rng.below(4) {
+				branch.push_str(next[rng.below(next.len())]);
+			}
+			branch
+		};
+		let one = branch(rng);
+		if rng.one_in(4) {
+			format!("{one}|{}", branch(rng))
+		} else {
+			one
+		}
+	}
+
+	/// A subject of 20,000 bytes and a little more: lines long or short or
+	/// none, `x` often or rarely from a random point on, invalid UTF-8, CR,
+	/// LF, CRLF and multibyte characters, sometimes ending in one of them,
+	/// with two runs of CR, LF and continuation or invalid bytes at random
+	/// points.
+	fn random_subject(rng: &mut Rng) -> Vec<u8> {
+		const NEWLINES: &[&[u8]] = &[b"\n", b"\r\n", b"\r"];
+		const INVALID: &[&[u8]] = &[b"\xff", b"\x80", b"\xe9y"];
+		const WIDE: &[&str] = &["é", "É", "٣", "e\u{301}"];
+		const FILL: &[&[u8]] = &[b"y", b"y", b"y", b"a", b"b", b"B", b" "];
+		const RUNS: &[&[u8]] = &[
+			b"x\r\n\x80",
+			b"\r\n\x80\x80",
+			"\r\né".as_bytes(),
+			b"\r\r\n",
+			b"\r\n\r\n",
+			b"\xff\xff",
+			b"\xe9y",
+		];
+		const END: &[&[u8]] = &[b"", b"", b"\r", b"\n", b"\r\n", b"\xff", b"\xe9", b"x\r\n\x80"];
+		let len = 20_000;
+		let x_every = [6, 300, 6_000][rng.below(3)];
+		let x_from = rng.below(len);
+		let newline_every = [40, 1_500, usize::MAX, usize::MAX][rng.below(4)];
+		let invalid_every = [60, 1_000, usize::MAX][rng.below(3)];
+		let mut subject = Vec::new();
+		while subject.len() < len {
+			let token: &[u8] = if subject.len() >= x_from && rng.one_in(x_every) {
+				b"x"
+			} else if rng.one_in(newline_every) {
+				NEWLINES[rng.below(NEWLINES.len())]
+			} else if rng.one_in(invalid_every) {
+				INVALID[rng.below(INVALID.len())]
+			} else if rng.one_in(16) {
+				WIDE[rng.below(WIDE.len())].as_bytes()
+			} else {
+				FILL[rng.below(FILL.len())]
+			};
+			subject.extend_from_slice(token);
+		}
+		for _ in 0..2 {
+			let run = RUNS[rng.below(RUNS.len())];
+			let at = rng.below(len - run.len());
+			subject.splice(at..at + run.len(), run.iter().copied());
+		}
+		subject.extend_from_slice(END[rng.below(END.len())]);
+		subject
+	}
+
+	/// A start at a random byte of each kind `subject` holds: the first
+	/// byte of a character, a continuation byte, an invalid lead byte, CR,
+	/// LF, the last byte, and the end.
+	fn random_starts(rng: &mut Rng, subject: &[u8]) -> Vec<usize> {
+		let kind = |at: usize| match subject.get(at) {
+			None => 6,
+			Some(_) if at + 1 == subject.len() => 5,
+			Some(b'\r') => 3,
+			Some(b'\n') => 4,
+			Some(byte) if byte & 0xc0 == 0x80 => 1,
+			Some(_)
+				if std::str::from_utf8(&subject[at..subject.len().min(at + 4)])
+					.map_or_else(|e| e.valid_up_to() > 0, |head| !head.is_empty()) =>
+			{
+				0
+			},
+			Some(_) => 2,
+		};
+		let mut spots: [Vec<usize>; 7] = Default::default();
+		for at in 0..=subject.len() {
+			spots[kind(at)].push(at);
+		}
+		spots
+			.iter()
+			.filter(|spots| !spots.is_empty())
+			.map(|spots| spots[rng.below(spots.len())])
+			.collect()
+	}
+
+	/// A stop changes no search: random patterns of [`random_pattern`] over
+	/// random subjects of [`random_subject`], from 0 and from
+	/// [`random_starts`], with UCP and without, with JIT and without, each
+	/// with a stop against the same matcher without one. Matches and
+	/// errors (a match limit) are compared. The one exception is the JIT
+	/// fault of [`a_jit_fault_that_callouts_hide`]: where the JIT without a
+	/// stop differs from the interpreter and the JIT with a stop does not;
+	/// the number of such searches is fixed. The seed is fixed.
+	#[test]
+	fn random_searches_find_the_same_with_a_stop() {
+		const HIDDEN: usize = 0;
+		let mut rng = Rng(0x5eed);
+		let (mut compared, mut failed, mut hidden) = (0, 0, 0);
+		for case in 0..500 {
+			let pattern = random_pattern(&mut rng);
+			let subject = random_subject(&mut rng);
+			let (crlf, multi_line, dotall) = (rng.one_in(2), rng.one_in(2), rng.one_in(4));
+			let mut starts = random_starts(&mut rng, &subject);
+			starts.push(0);
+			for (jit, ucp) in [(false, true), (true, true), (false, false), (true, false)] {
+				let matcher = RegexMatcherBuilder::new()
+					.ucp(ucp)
+					.crlf(crlf)
+					.multi_line(multi_line)
+					.dotall(dotall)
+					.jit_if_available(jit)
+					.build(&pattern)
+					.unwrap();
+				let what = format!(
+					"case {case}: {pattern:?}, JIT {jit}, UCP {ucp}, CRLF {crlf}, multiline \
+					 {multi_line}, dotall {dotall}"
+				);
+				assert!(same_engine(&matcher), "{what}");
+				let stoppable = matcher.with_stop(|| false);
+				for &at in &starts {
+					let find = |matcher: &RegexMatcher| {
+						matcher
+							.find_at(&subject, at)
+							.map(|m| m.map(|m| (m.start(), m.end())))
+							.map_err(|e| e.code)
+					};
+					let want = find(&matcher);
+					failed += usize::from(want.is_err());
+					compared += 1;
+					let found = find(&stoppable);
+					if found != want && jit {
+						let interpreted = RegexMatcherBuilder::new()
+							.ucp(ucp)
+							.crlf(crlf)
+							.multi_line(multi_line)
+							.dotall(dotall)
+							.build(&pattern)
+							.unwrap();
+						if find(&interpreted) == found {
+							eprintln!("{what}, from {at}: the JIT without a stop finds {want:?}");
+							hidden += 1;
+							continue;
+						}
+					}
+					assert_eq!(found, want, "{what}, from {at}");
+				}
+			}
+		}
+		eprintln!(
+			"compared {compared} searches; {failed} ended in an error; {hidden} hid a JIT fault"
+		);
+		assert!(compared > 10 * failed, "compared {compared}, failed {failed}");
+		assert_eq!(hidden, HIDDEN, "searches where a stop hid a JIT fault");
+	}
+
+	/// Without JIT, a stop ends a search through its callouts: every start
+	/// of `[a-z]{64}[0-9]` over 16 MiB of `a` reads 64 bytes, seconds in
+	/// all, and the search ends soon after a stop 200 ms in.
+	#[test]
+	fn a_stop_ends_an_interpreted_search() {
+		let subject = "a".repeat(16 << 20);
+		let flag = Arc::new(AtomicBool::new(false));
+		let seen = Arc::clone(&flag);
+		let matcher = RegexMatcherBuilder::new()
+			.ucp(true)
+			.jit_if_available(false)
+			.build(r"[a-z]{64}[0-9]")
+			.unwrap()
+			.with_stop(move || seen.load(Ordering::Relaxed));
+		let stopper = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(200));
+			let at = Instant::now();
+			flag.store(true, Ordering::Relaxed);
+			at
+		});
+		MATCH_CALLS.set(0);
+		let result = matcher.find_at(subject.as_bytes(), 0);
+		let ended = Instant::now();
+		let stopped = stopper.join().unwrap();
+		assert_eq!(MATCH_CALLS.get(), 1, "pcre2_match calls: the stop came during the search");
+		assert!(ended > stopped, "the search ended before the stop: {result:?}");
+		assert!(result.is_err(), "a stop ends a search with an error: {result:?}");
+		let after = ended - stopped;
+		eprintln!("from the stop to the end of the search: {after:?}");
+		assert!(after < Duration::from_secs(1), "the search ended {after:?} after the stop");
+	}
+
+	/// The stop is asked during the one PCRE2 call, with JIT and without: a
+	/// stop that answers yes at its 1,000th question ends the search there
+	/// with an error.
+	#[test]
+	fn a_stop_is_asked_during_the_search() {
+		let subject = "a".repeat(1 << 20);
+		for jit in [false, true] {
+			let asked = Arc::new(AtomicUsize::new(0));
+			let seen = Arc::clone(&asked);
+			let matcher = build(&[r"[a-z]{64}[0-9]"], jit)
+				.with_stop(move || seen.fetch_add(1, Ordering::Relaxed) + 1 >= 1000);
+			MATCH_CALLS.set(0);
+			let result = matcher.find_at(subject.as_bytes(), 0);
+			let code = result.as_ref().map_err(|e| e.code);
+			assert_eq!(code.err(), Some(PCRE2_ERROR_CALLOUT), "JIT {jit}: {result:?}");
+			let (asked, calls) = (asked.load(Ordering::Relaxed), MATCH_CALLS.get());
+			assert_eq!((asked, calls), (1000, 1), "JIT {jit}: questions and pcre2_match calls");
+		}
+	}
+
+	/// Each callout adds code units to every item: 800 words of 8 letters
+	/// are too large for code with callouts, not for code without them.
+	/// That code runs in one call with a stop too, which the stop is asked
+	/// before.
+	#[test]
+	fn a_pattern_too_large_for_callouts_matches_and_stops_between_searches() {
+		let words = words(800);
+		for jit in [false, true] {
+			let matcher = RegexMatcherBuilder::new()
+				.jit_if_available(jit)
+				.build_many(&words)
+				.expect("compiles");
+			assert!(matcher.pool.code.stopping().is_none(), "JIT {jit}: callouts");
+			let mut subject = "x ".repeat(1 << 16);
+			subject.push_str(&words[400]);
+			let want = Some(Match::new(1 << 17, (1 << 17) + 8));
+			let found = matcher.find_at(subject.as_bytes(), 0).unwrap();
+			assert_eq!(found, want, "JIT {jit}, without a stop");
+			let found = matcher.with_stop(|| false).find_at(subject.as_bytes(), 0);
+			assert_eq!(found.unwrap(), want, "JIT {jit}, with a stop");
+			let matcher = matcher.with_stop(|| true);
+			MATCH_CALLS.set(0);
+			let result = matcher.find_at(subject.as_bytes(), 0);
+			assert!(result.is_err(), "JIT {jit}: a stop ends a search: {result:?}");
+			assert_eq!(MATCH_CALLS.get(), 0, "JIT {jit}: pcre2_match calls after a stop");
+		}
+	}
+
+	#[test]
+	fn a_pattern_too_large_also_without_callouts_is_an_error() {
+		for jit in [false, true] {
+			let error = RegexMatcherBuilder::new()
+				.jit_if_available(jit)
+				.build_many(&words(10_000))
+				.expect_err("10,000 words are too large");
+			assert_eq!((error.code, jit), (120, jit), "{error}");
+			assert!(error.to_string().contains("too large"), "{error}");
+		}
 	}
 
 	#[test]
@@ -1527,6 +2313,24 @@ mod tests {
 	}
 
 	#[test]
+	fn callouts_keep_start_sensitive_regex_semantics() {
+		let subject = format!("ab{}hitcdhit", ".".repeat(8192));
+		let skip = RegexMatcherBuilder::new()
+			.build(r"ab.*cd(*SKIP)(*FAIL)|hit")
+			.unwrap()
+			.with_stop(|| false);
+		assert_eq!(
+			skip.find_at(subject.as_bytes(), 0).unwrap(),
+			Some(Match::new(subject.len() - 3, subject.len())),
+		);
+		let anchored = RegexMatcherBuilder::new()
+			.build(r"\Ghit")
+			.unwrap()
+			.with_stop(|| false);
+		assert_eq!(anchored.find_at(subject.as_bytes(), 0).unwrap(), None);
+	}
+
+	#[test]
 	fn invalid_utf8_haystack_does_not_error() {
 		let matcher = RegexMatcherBuilder::new()
 			.utf(true)
@@ -1560,7 +2364,7 @@ mod tests {
 	fn info(code: &Code, what: u32) -> usize {
 		let mut value = 0usize;
 		// SAFETY: `code` is valid and `value` is wide enough for the item.
-		let rc = unsafe { pcre2_pattern_info_8(code.code, what, (&raw mut value).cast::<c_void>()) };
+		let rc = unsafe { pcre2_pattern_info_8(code.raw, what, (&raw mut value).cast::<c_void>()) };
 		assert_eq!(rc, 0, "pattern info {what}");
 		value
 	}
@@ -1578,15 +2382,15 @@ mod tests {
 		unsafe { pcre2_config_8(PCRE2_CONFIG_JIT, (&raw mut jit_supported).cast::<c_void>()) };
 		for jit in [false, true] {
 			let matcher = ucp(r"\w+", jit);
-			let main = &matcher.pool.code;
+			let main = &matcher.pool.code.plain;
 			let invalid = matcher.invalid.as_ref().expect("UCP has a second code");
 			assert_eq!(info(main, PCRE2_INFO_ARGOPTIONS) as u32 & PCRE2_MATCH_INVALID_UTF, 0);
 			assert_eq!(info(main, PCRE2_INFO_JITSIZE) > 0, jit && jit_supported == 1, "jit {jit}");
 			assert_eq!(span(&matcher, "héllo wörld".as_bytes(), 0), Some((0, 6)));
-			assert!(invalid.code.get().is_none(), "valid text built the second code");
+			assert!(invalid.codes.get().is_none(), "valid text built the second code");
 			assert_eq!(span(&matcher, b"h\xffllo", 0), Some((0, 1)));
 			assert_eq!(span(&matcher, b"h\xffllo", 1), Some((2, 5)));
-			let second = invalid.code().expect("second code compiled");
+			let second = &invalid.codes().expect("second code compiled").plain;
 			assert_ne!(info(second, PCRE2_INFO_ARGOPTIONS) as u32 & PCRE2_MATCH_INVALID_UTF, 0);
 			assert_eq!(info(second, PCRE2_INFO_JITSIZE), 0, "the second code has no JIT code");
 		}
@@ -1733,6 +2537,45 @@ mod tests {
 		);
 	}
 
+	/// Text that is not valid UTF-8 runs the stretch, the main code's
+	/// interpreter over the valid run around the start offset, and where that
+	/// holds no match, the second code, which has its own code with callouts,
+	/// never JIT-compiled, also when the main code is. A stop that answers
+	/// yes at its 1,000th question ends the search with an error: in the
+	/// stretch over a long valid run, after one PCRE2 call, and in the second
+	/// code after a short one, after two.
+	#[test]
+	fn a_stop_is_asked_during_a_search_of_invalid_utf8() {
+		use pcre2_sys::PCRE2_INFO_ARGOPTIONS;
+		let mut long_run = "a".repeat(1 << 20).into_bytes();
+		long_run.push(0xff);
+		let mut short_run = b"ab\xff".to_vec();
+		short_run.extend_from_slice(&long_run);
+		for jit in [false, true] {
+			for (run, subject, calls, routes) in
+				[("long", &long_run, 1, [0, 1, 0]), ("short", &short_run, 2, [0, 1, 1])]
+			{
+				let what = format!("JIT {jit}, {run} valid run");
+				let asked = Arc::new(AtomicUsize::new(0));
+				let seen = Arc::clone(&asked);
+				let matcher = build(&[r"[a-z]{64}[0-9]"], jit)
+					.with_stop(move || seen.fetch_add(1, Ordering::Relaxed) + 1 >= 1000);
+				MATCH_CALLS.set(0);
+				ROUTES.set([0; 3]);
+				let result = matcher.find_at(subject, 0);
+				let code = result.as_ref().map_err(|e| e.code);
+				assert_eq!(code.err(), Some(PCRE2_ERROR_CALLOUT), "{what}: {result:?}");
+				let (asked, got) = (asked.load(Ordering::Relaxed), MATCH_CALLS.get());
+				assert_eq!((asked, got), (1000, calls), "{what}: questions and pcre2_match calls");
+				assert_eq!(ROUTES.get(), routes, "{what}: routes (main, stretch, second)");
+				let codes = matcher.invalid.as_ref().unwrap().codes().unwrap();
+				let stopping = codes.stopping().expect("the second code has callouts");
+				assert!(!codes.plain.jit && !stopping.jit, "{what}: the second code has no JIT");
+				assert_ne!(info(stopping, PCRE2_INFO_ARGOPTIONS) as u32 & PCRE2_MATCH_INVALID_UTF, 0);
+			}
+		}
+	}
+
 	/// Under UCP, `ascii_bsd` makes `٣` (an Arabic-Indic digit) no `\d` where
 	/// the linked PCRE2 has the option. An older library leaves the option off,
 	/// so there `\d` matches `٣`, as without the setter.
@@ -1766,19 +2609,6 @@ mod tests {
 		}
 	}
 
-	/// A small random number generator, so that a failing run repeats.
-	struct Rng(u64);
-
-	impl Rng {
-		/// A number below `n`.
-		fn below(&mut self, n: usize) -> usize {
-			self.0 ^= self.0 << 13;
-			self.0 ^= self.0 >> 7;
-			self.0 ^= self.0 << 17;
-			(self.0 % n as u64) as usize
-		}
-	}
-
 	/// The search as it ran before the stretch: the main code over a valid
 	/// haystack, else the second code, from the start moved to a character
 	/// start.
@@ -1793,9 +2623,9 @@ mod tests {
 			at += 1;
 		}
 		if simdutf8::basic::from_utf8(haystack).is_ok() {
-			md.find(&matcher.pool.code, haystack, at, PCRE2_NO_UTF_CHECK)
+			md.find(&matcher.pool.code, haystack, at, PCRE2_NO_UTF_CHECK, None)
 		} else {
-			md.find(matcher.invalid.as_ref().expect("UCP").code()?, haystack, at, 0)
+			md.find(matcher.invalid.as_ref().expect("UCP").codes()?, haystack, at, 0, None)
 		}
 	}
 
@@ -1925,7 +2755,7 @@ mod tests {
 	];
 
 	/// One to three atoms, sometimes alternated, under a newline convention.
-	fn random_pattern(rng: &mut Rng) -> String {
+	fn random_edge_pattern(rng: &mut Rng) -> String {
 		let mut pattern = NEWLINES[rng.below(NEWLINES.len())].to_owned();
 		for i in 0..=rng.below(3) {
 			if i > 0 && rng.below(4) == 0 {
@@ -1968,7 +2798,7 @@ mod tests {
 		let (mut searches, mut skipped) = (0usize, 0usize);
 		ROUTES.set([0; 3]);
 		for case in 0..cases {
-			let pattern = random_pattern(&mut rng);
+			let pattern = random_edge_pattern(&mut rng);
 			let (jit, crlf, multi) = (rng.below(2) == 1, rng.below(2) == 1, rng.below(2) == 1);
 			let mut builder = RegexMatcherBuilder::new();
 			builder

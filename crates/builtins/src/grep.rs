@@ -2605,17 +2605,15 @@ impl AsyncUtility for Grep {
 			&opts,
 		)
 		.await,
-		Engine::Pcre(matcher) => execute_search(
-			host,
-			&cli,
-			&matcher,
-			&files,
-			directory_action,
-			follow_links,
-			&rules,
-			&opts,
-		)
-		.await,
+		Engine::Pcre(matcher) => {
+			let (_guard, halt) = HaltGuard::new();
+			let cancel = host.cancel_flag();
+			let matcher = matcher.with_stop(move || {
+				halt.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed)
+			});
+			execute_search(host, &cli, &matcher, &files, directory_action, follow_links, &rules, &opts)
+				.await
+		},
 	}
 }
 }
