@@ -329,11 +329,19 @@ export class ToolCall {
 		// The fleet ticks for every job and on pipe polls. Only a change to this card's
 		// selected stream should rebuild its presenter and all its nested tool commands.
 		if (this.name === "bash") {
-			this.#followed = scoped(() =>
-				structural<BashRenderContext["followed"]>(previous => {
+			// A tick must not read the result again: the job it names changes only with the result, and an
+			// older result is a cold entry, whose every field read parses its whole record back from the store.
+			const jobId = scoped(() =>
+				computed(() => {
 					const details = this.#result()?.details;
 					const id = asyncJobId(details) ?? (isRecord(details) ? details.job : undefined);
-					if (typeof id !== "string") return undefined;
+					return typeof id === "string" ? id : undefined;
+				}),
+			);
+			this.#followed = scoped(() =>
+				structural<BashRenderContext["followed"]>(previous => {
+					const id = jobId();
+					if (id === undefined) return undefined;
 					const run = this.#renderContext()?.fleet?.job(id);
 					if (run?.source === undefined) return undefined;
 					if (previous?.source === run.source && previous.output === run.output) return previous;
