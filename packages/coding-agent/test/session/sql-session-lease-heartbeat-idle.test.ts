@@ -893,10 +893,14 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// out, and under a deadline-only order
 		// a row that times out keeps its low validUntil and so keeps the front: the single slot never reaches
 		// the target. The target's own lock clears inside the bound, so a beat that does reach it renews it.
-		// One wait per beat (budget 250 ms), five beats per expiry: capacity is five waits an expiry, and three
-		// rows are contended, so a fair order can reach each within its expiry. A deadline-only order cannot: a
-		// held row times out, keeps its low validUntil, keeps the front, and the one slot never rotates off it.
-		const paced = { expiryMs: 2500, heartbeatMs: 500 };
+		// One wait per beat (budget 250 ms), and three rows are contended, so a fair order reaches the target at
+		// every third beat. A deadline-only order never does: a held row times out, keeps its low validUntil,
+		// keeps the front, and the one slot never rotates off it.
+		// The expiry is ten beats, so that one database stall does not fail the row. A stall of up to 800 ms (WAL
+		// writes of up to 823 ms were measured on the test cluster) can fail the target's turn, which costs a
+		// whole rotation (three beats), and hold up the first passes of two beats: eight beats in all, two short
+		// of the expiry.
+		const paced = { expiryMs: 5000, heartbeatMs: 500 };
 		const olderIds = Array.from(
 			{ length: 2 },
 			(_, index) => `01a2a555-9191-7000-8000-0000000008${String(index).padStart(2, "0")}`,
@@ -908,16 +912,30 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		let armedLocks = 0;
 		// Only the target is locked across each first pass (and freed inside the bound); the older rows are held
 		// continuously below. So the first pass takes neither, and only a wait can renew either.
+		// The target is freed 120 ms after its first pass reached this wrapper, or when that pass answers if that
+		// is later: counted from the pass, not from the lock. The beat counts its wait's budget from its own
+		// start, and each lock opens a new connection, so a hold counted from the lock ran past the wait's bound
+		// whenever that setup was slow (a 143 ms setup left a 103 ms bound against the 120 ms hold). Counted from
+		// the pass, a slow setup shortens the hold instead, and the pass, sent only once the lock is taken, still
+		// finds the target locked.
 		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
 				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
 					targetLocked = true;
+					const passAt = performance.now();
 					const unlock = await db.lockLeaseRow(targetId);
 					armedLocks++;
-					setTimeout(() => {
-						targetLocked = false;
-						void unlock();
-					}, 120);
+					try {
+						return await connection.unsafe(query, values);
+					} finally {
+						setTimeout(
+							() => {
+								targetLocked = false;
+								void unlock();
+							},
+							Math.max(0, passAt + 120 - performance.now()),
+						);
+					}
 				}
 				return connection.unsafe(query, values);
 			},
