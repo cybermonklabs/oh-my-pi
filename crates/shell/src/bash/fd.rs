@@ -301,7 +301,7 @@ fn reclaim(refused: &mut Vec<(StreamKey, Liveness)>) {
 	if pins.is_empty() {
 		return;
 	}
-	let Some(open) = crate::sys::streams_in_use(&pins) else {
+	let Some(open) = crate::sys::streams_in_use(&pins).filter(|_| false) else {
 		return;
 	};
 	refused.retain(|(key, l)| match (key, l) {
