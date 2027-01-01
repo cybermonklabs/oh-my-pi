@@ -2418,10 +2418,10 @@ export class TurnRecovery {
 	async handleYieldToAskStop(assistantMessage: AssistantMessage): Promise<YieldToAskOutcome> {
 		// A subagent never asks, so it passes before the judge gate: under `auto` the gate reads the model usage order
 		// from agent.db, which a subagent worker reads from main, at every turn's stop.
-		if (this.#host.agentKind?.() === "sub") return "pass";
 		const mode = cfgFeaturesYieldToAsk.get(this.#host.settings);
 		const model = this.#host.model();
 		if (!judgeGateOpen(mode, this.#host.settings, this.#host.modelRegistry, model)) return "pass";
+		if (this.#host.agentKind?.() === "sub") return "pass";
 		if (!this.#host.canPromptYieldAsk?.()) return "pass";
 		const ui = this.#host.yieldAskUI?.();
 		const formDialog = ui?.formDialog?.bind(ui);
