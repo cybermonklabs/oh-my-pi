@@ -1444,7 +1444,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				const known = pin.unknown ?? pin;
 				// A pin that does not hold the row's contents proves nothing by them: the same bytes again prove only
 				// that the row is still one the owner did not account for.
-				if (known.stored === undefined || known.proved === false) return undefined;
+				if (known.stored === undefined) return undefined;
 				// A slot replaced since the caller's read began (a restore of a newer revision of the same bytes): the
 				// read is older than the slot, and the slot stays (CHAIN9 section 7).
 				if (this.#tokenOf(path, owner) !== token) return false;
