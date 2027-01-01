@@ -9549,7 +9549,7 @@ fn zsh_exit_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }))
 		&& at > target
 	{
-		let owner = exit_owner(vp, at);
+		let owner = vp.zsh.as_ref().and_then(|z| z.exit_origin);
 		if owner.is_none() || kill_waits(&vp.frames[at - 1]) {
 			if run_always(k, vp, cx, at, TryEnd::Exit(status)) {
 				return;
