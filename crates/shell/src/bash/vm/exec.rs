@@ -9030,7 +9030,8 @@ fn always_end(vp: &mut Vproc) -> Flow {
 	let LoopKind::Try { pending, error, .. } = rec.kind else {
 		return Flow::Next;
 	};
-	if error != 0 {
+	// MUTANT: the error is not set again after the always-list.
+	if error != 0 && false {
 		return match pending {
 			// The function returns with the error set: its caller's command
 			// line is abandoned ([`zsh_return_flow`]).
