@@ -200,7 +200,7 @@ export type StorageBlobTierProtocol = {
 };
 
 /** Every synchronous member of `SessionStorage` a client sends with `callSync`. */
-export const STORAGE_SYNC_METHODS: ReadonlySet<string> = new Set([
+const SYNC_METHODS = [
 	"ensureDirSync",
 	"existsSync",
 	"existsConfirmedSync",
@@ -223,17 +223,20 @@ export const STORAGE_SYNC_METHODS: ReadonlySet<string> = new Set([
 	"boundLeaseWait",
 	"isSessionOwnedElsewhere",
 	"retargetWriterClaim",
-]);
+] as const;
+export const STORAGE_SYNC_METHODS: ReadonlySet<string> = new Set<string>(SYNC_METHODS);
 
 /** Every asynchronous member a client forwards with `call` as is. */
-export const STORAGE_ASYNC_METHODS: ReadonlySet<string> = new Set([
+const ASYNC_METHODS = [
 	"confirmWrites",
 	"updateSessionTitle",
 	"readStoredSize",
 	"refresh",
+	"refreshChanged",
 	"load",
 	"findPathsById",
 	"findPathsNamedFor",
+	"findTitles",
 	"findPathsByIdPrefix",
 	"refreshAndFindPathsById",
 	"exists",
@@ -252,10 +255,12 @@ export const STORAGE_ASYNC_METHODS: ReadonlySet<string> = new Set([
 	"sessionClaimHolder",
 	"releaseHeldClaims",
 	"drain",
-]);
+	"drainQueued",
+] as const;
+export const STORAGE_ASYNC_METHODS: ReadonlySet<string> = new Set<string>(ASYNC_METHODS);
 
 /** Members the client implements itself or through a dedicated wire shape (see `RemoteSessionStorage`). */
-export const STORAGE_SPECIAL_METHODS: ReadonlySet<string> = new Set([
+const SPECIAL_METHODS = [
 	"writeTextAtomic",
 	"writeLinesAtomic",
 	"openWriter",
@@ -271,17 +276,66 @@ export const STORAGE_SPECIAL_METHODS: ReadonlySet<string> = new Set([
 	// The store keys its answer by the error object, which never reaches a client: the thread sends the answer with
 	// the error ({@link carryRefusalPath}), and the client reads it back ({@link carriedRefusalPath}).
 	"refusalPath",
-]);
+] as const;
+export const STORAGE_SPECIAL_METHODS: ReadonlySet<string> = new Set<string>(SPECIAL_METHODS);
 
 /**
  * Members no client of the thread offers, whatever the store has: each takes a callback the store calls
  * synchronously, which the storage thread cannot call back into a client (it never calls a client synchronously).
  * The SQL store implements neither; a store that did would make {@link assertStorageServable} refuse it.
  */
-export const STORAGE_UNSERVED_METHODS: ReadonlySet<string> = new Set([
-	"withSessionFileLockSync",
-	"deleteSessionWithArtifactsIf",
-]);
+const UNSERVED_METHODS = ["withSessionFileLockSync", "deleteSessionWithArtifactsIf"] as const;
+export const STORAGE_UNSERVED_METHODS: ReadonlySet<string> = new Set<string>(UNSERVED_METHODS);
+
+/**
+ * Members of `SessionStorage` the client answers without sending the member's name to the thread, each on purpose:
+ * - `blobTier`: an object of its own kind on the link ({@link STORAGE_BLOB_TIER_KIND}), asked for once at the start.
+ * - `defersSyncPublish`, `idLookupFallback`: fields of the opened store, read once from its capabilities.
+ * - `coordination`: the table the thread shares between its clients, reached by the link's own calls (`coordPut`,
+ *   `coordGet`, `coordWhenClear`, `coordPublish`).
+ * - `attachWriter`: a worker client's attachment of a manager to its transcript, by the link's own `spoolAttach`;
+ *   the handle it answers sends the manager's entries by `spoolAccept` and its leaving by `spoolDetach`.
+ * - `commitGuardsChanged`: reads the guards of this client's own callers; the thread reads each guard's word.
+ */
+const CLIENT_LOCAL_MEMBERS = [
+	"blobTier",
+	"defersSyncPublish",
+	"idLookupFallback",
+	"coordination",
+	"attachWriter",
+	"commitGuardsChanged",
+] as const;
+
+/** The members of `SessionStorage` a client offers: each it sends to the thread, and each it answers itself. */
+export type StorageClientMember = (
+	| typeof SYNC_METHODS
+	| typeof ASYNC_METHODS
+	| typeof SPECIAL_METHODS
+	| typeof CLIENT_LOCAL_MEMBERS
+)[number];
+
+/** Every name the lists above hold: the members a client offers, and those no client offers. */
+type StorageListedMember = StorageClientMember | (typeof UNSERVED_METHODS)[number];
+
+/** A member of `SessionStorage` no list above names. */
+type UnlistedStorageMember = Exclude<keyof SessionStorage, StorageListedMember>;
+/** A name a list above holds that is no member of `SessionStorage`. */
+type ListedNonMember = Exclude<StorageListedMember, keyof SessionStorage>;
+
+/** `true` when every member of `SessionStorage` is in one list above and each listed name is a member. */
+type StorageMembersListed = [UnlistedStorageMember | ListedNonMember] extends [never]
+	? true
+	: { unlisted: UnlistedStorageMember; notMembers: ListedNonMember };
+
+/**
+ * Compile-time guard: every member of `SessionStorage` is in one list above. A client offers only the members the
+ * lists name ({@link STORAGE_MIRRORED_METHODS}), and a caller that tests for an optional member it lacks takes its
+ * fallback in silence, so a member added to `SessionStorage` and to no list would be lost on the storage thread.
+ * Such a member makes this `true` fail `check:types`, with its name in the error (`Type 'boolean' is not assignable
+ * to type '{ unlisted: "findTitles"; notMembers: never; }'`). The other half, that the client declares each member it
+ * offers, is `REMOTE_MEMBERS_DECLARED` in `./remote-session-storage`.
+ */
+export const STORAGE_MEMBERS_LISTED: StorageMembersListed = true;
 
 /** Where an asynchronous member names a transcript path in its arguments: an argument's index, or a list's. */
 export type StoragePathArgument = number | { readonly list: number };
@@ -298,9 +352,11 @@ export const STORAGE_PATH_ARGUMENTS: Readonly<Record<string, readonly StoragePat
 	updateSessionTitle: [0],
 	readStoredSize: [0],
 	refresh: [],
+	refreshChanged: [],
 	load: [],
 	findPathsById: [],
 	findPathsNamedFor: [],
+	findTitles: [],
 	findPathsByIdPrefix: [],
 	refreshAndFindPathsById: [],
 	exists: [0],
@@ -319,6 +375,7 @@ export const STORAGE_PATH_ARGUMENTS: Readonly<Record<string, readonly StoragePat
 	sessionClaimHolder: [],
 	releaseHeldClaims: [],
 	drain: [0],
+	drainQueued: [0],
 	writeTextAtomic: [0],
 	writeLinesAtomic: [0],
 	acquireSessionClaim: [1],
