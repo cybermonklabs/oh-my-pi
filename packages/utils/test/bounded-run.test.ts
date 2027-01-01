@@ -933,8 +933,10 @@ describe.skipIf(!linux)("bounded runs on Linux", () => {
 		30_000,
 	);
 
-	// Planted faults, each alone: (a) the cap check removed from the collector; (b) the host's stop request dropped.
-	// The writer cannot exit on its own, so only the stop ends it.
+	// Planted faults, each alone: (a) the cap check removed from the collector; (b) the host's stop request dropped;
+	// (c) the supervisor holds 200 MiB; (d) the host holds 64 MiB. The writer cannot exit on its own, so only the stop
+	// ends it. The memory is read at each kept chunk as well as every 10 ms: a chunk is kept before the host sends the
+	// stop, so the supervisor is alive at that read however short the run.
 	test.each(["stdout", "stderr"] as const)(
 		"A5: the output cap keeps at most 1 MiB of %s and stops a writer that never exits on its own",
 		async stream => {
@@ -944,13 +946,14 @@ describe.skipIf(!linux)("bounded runs on Linux", () => {
 			const rssBefore = process.memoryUsage().rss;
 			let rssPeak = rssBefore;
 			let supervisorRssPeak = 0;
-			const sampler = setInterval(() => {
+			const sample = () => {
 				rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
 				const pid = readOrNull(supervisorPidFile)?.trim();
 				const status = pid ? readOrNull(`/proc/${pid}/status`) : null;
 				const kib = status ? /^VmRSS:\s+(\d+) kB$/m.exec(status)?.[1] : undefined;
 				if (kib) supervisorRssPeak = Math.max(supervisorRssPeak, Number(kib) * 1024);
-			}, 10);
+			};
+			const sampler = setInterval(sample, 10);
 			const command = `echo $PPID > "${supervisorPidFile}"; exec cat /dev/zero${stream === "stderr" ? " >&2" : ""}`;
 			try {
 				const run = runBounded(
@@ -958,7 +961,14 @@ describe.skipIf(!linux)("bounded runs on Linux", () => {
 					options(
 						env,
 						{ signalLog: log },
-						{ testHooks: { onHeldBytes: (name, bytes) => (held[name] = Math.max(held[name], bytes)) } },
+						{
+							testHooks: {
+								onHeldBytes: (name, bytes) => {
+									held[name] = Math.max(held[name], bytes);
+									sample();
+								},
+							},
+						},
 					),
 				);
 				const outcome = await settleWithin(run, 5_000);

@@ -42,7 +42,7 @@ function lineReader(stream: ReadableStream<Uint8Array>): (timeoutMs: number) => 
 	const reader = stream.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
-	let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
+	let pending: ReturnType<typeof reader.read> | undefined;
 	return async timeoutMs => {
 		const deadline = Date.now() + timeoutMs;
 		for (;;) {
@@ -55,7 +55,7 @@ function lineReader(stream: ReadableStream<Uint8Array>): (timeoutMs: number) => 
 			const left = deadline - Date.now();
 			if (left <= 0) return undefined;
 			pending ??= reader.read();
-			const next = await Promise.race([pending, Bun.sleep(left).then(() => TIMEOUT)]);
+			const next = await Promise.race([pending, Bun.sleep(left).then((): typeof TIMEOUT => TIMEOUT)]);
 			if (next === TIMEOUT) return undefined;
 			pending = undefined;
 			if (next.done) return undefined;
