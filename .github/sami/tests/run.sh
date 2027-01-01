@@ -46,6 +46,10 @@
 #     sami-rust-test.yml share an artifact name (seed_lint, cases Y*).
 #   - the Linux job's build of each crate's doctests with its own features
 #     (rust-test.sh's doctest_own_features, cases O*).
+#   - gate-in-tree.sh, which puts the gate's scripts in the tree under test
+#     and keeps the tree's lists (cases GT*), and that both jobs of
+#     sami-rust-test.yml and sami-checks.yml's rust-test-compare use it, not
+#     a copy of the gate's whole .github/sami (tree_lists_lint, cases TL*).
 # Each case checks an exit code and a message. RUST_TEST_SH runs the cases
 # against another copy of the test step, and LEGACY=1 drops the argument
 # checks that copy predates (to show which cases an older step fails).
@@ -4131,6 +4135,96 @@ ylint Y10-a-seed-upload-renamed 1 'UNKNOWN: .*has 1 steps naming a sc-seed- arti
 # The harness runs on macOS too, whose sed reads `d}` as one word: the ; is for it.
 ylint Y11-two-gate-calls-with-one-job-and-control 1 'two jobs call the Rust gate.s workflow with one job and control: linux/control=false' '' '/^  rust-test-cold:$/,/^  rust-test-compare:$/{/^      control: true$/d;}'
 NOT_MSG='UNKNOWN' ylint Y12-the-calls-are-named 0 'its calls of the Rust gate are linux/control=false macos/control=false linux/control=true'
+
+# --- the gate's scripts with the tree's lists: gate-in-tree.sh -------------------
+# gtrun <name> <want> <message regex> [<setup>]: gate-in-tree.sh, run in a tree
+# ($w/repo) on the gate's .github/sami ($w/gate). <setup>, run in $w, changes the
+# two before it runs. The message is what it printed, then `=== result`, then each
+# file of the tree's .github/sami as `<path>=<its first line>`.
+in_tree_sh="${GATE_IN_TREE_SH:-$repo/.github/sami/gate-in-tree.sh}"
+gtrun() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/in-tree.XXXXXX")"
+	mkdir -p "$w/gate/tests/fixtures" "$w/repo/.github/sami/tests/fixtures"
+	printf 'gate script\n' >"$w/gate/rust-test.sh"
+	printf 'gate harness\n' >"$w/gate/tests/run.sh"
+	printf 'gate fixture\n' >"$w/gate/tests/fixtures/skip-raw-named.txt"
+	printf 'gate known failures\n' >"$w/gate/rust-test-known-failures.txt"
+	printf 'gate child entries\n' >"$w/gate/rust-test-child-entries.txt"
+	printf 'tree script\n' >"$w/repo/.github/sami/rust-test.sh"
+	printf 'tree harness\n' >"$w/repo/.github/sami/tests/run.sh"
+	printf 'tree fixture\n' >"$w/repo/.github/sami/tests/fixtures/skip-raw-named.txt"
+	printf 'tree known failures\n' >"$w/repo/.github/sami/rust-test-known-failures.txt"
+	printf 'tree only script\n' >"$w/repo/.github/sami/old-step.sh"
+	if [ -n "${4:-}" ]; then (cd "$w" && eval "$4"); fi
+	out="$(cd "$w/repo" && bash --noprofile --norc "$in_tree_sh" "$w/gate" .github/sami 2>&1)"
+	rc=$?
+	out="$out
+=== result
+$(cd "$w/repo" && find .github -type f 2>/dev/null | LC_ALL=C sort | while read -r f; do printf '%s=%s\n' "${f#.github/sami/}" "$(sed -n 1p "$f")"; done)"
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+NOT_MSG='known-failures.txt=gate' gtrun GT1-the-tree-keeps-its-lists 0 '^rust-test-known-failures\.txt=tree known failures$'
+ONCE_MSG='^rust-test-known-failures\.txt: the tree.s$' gtrun GT1b-it-says-the-list-is-the-trees 0 ''
+NOT_MSG='=tree script|=tree harness' gtrun GT2-the-scripts-are-the-gates 0 '^rust-test\.sh=gate script$'
+gtrun GT3-a-list-the-tree-lacks-is-the-gates 0 '^rust-test-child-entries\.txt: the gate.s \(the tree has none\)$'
+gtrun GT3b-and-its-text-is-the-gates 0 '^rust-test-child-entries\.txt=gate child entries$'
+NOT_MSG='=tree fixture' gtrun GT4-the-gates-test-fixtures-are-no-list 0 '^tests/fixtures/skip-raw-named\.txt=gate fixture$'
+gtrun GT5-a-list-only-the-tree-has-is-kept 0 '^rust-test-extra\.txt: the tree.s \(the gate has none\)$' 'printf "tree extra\n" >repo/.github/sami/rust-test-extra.txt'
+NOT_MSG='old-step\.sh=' gtrun GT6-a-script-only-the-tree-has-goes 0 '^rust-test\.sh=gate script$'
+gtrun GT7-a-tree-from-before-the-gate-gets-all-of-it 0 '^rust-test-known-failures\.txt=gate known failures$' 'rm -rf repo/.github'
+gtrun GT8-a-gate-without-its-test-step-stops 1 '::error title=The gate.s lists::.*has no rust-test\.sh' 'rm gate/rust-test.sh'
+gtrun GT9-a-missing-gate-stops 1 '::error title=The gate.s lists::.* is not a directory' 'rm -rf gate'
+
+# tree_lists_lint <sami-rust-test.yml> <sami-checks.yml>: each job of the Rust
+# gate's workflow runs gate-in-tree.sh, no step deletes or copies the tree's
+# .github/sami another way, and rust-test-compare runs gate-in-tree.sh and
+# then compares with the tree's rust-test-known-failures.txt.
+tree_lists_lint() {
+	local rt="$1" sc="$2" rc=0 job n
+	local call='          bash ../tool/.github/sami/gate-in-tree.sh ../tool/.github/sami .github/sami'
+	for job in rust_test rust_test_macos; do
+		n="$(awk -v j="  $job:" -v c="$call" '$0 == j { on = 1; next } on && /^  [a-z_]+:$/ { on = 0 } on && $0 == c { n++ } END { print n + 0 }' "$rt")"
+		if [ "$n" != 1 ]; then
+			echo "$job runs gate-in-tree.sh $n times, not once"
+			rc=1
+		fi
+	done
+	if grep -nE 'rm -rf[^#]*\.github/sami|cp -R[^#]*tool/\.github/sami' "$rt" "$sc"; then
+		echo "a step deletes the tree's .github/sami or copies the gate's over it without gate-in-tree.sh (above)"
+		rc=1
+	fi
+	n="$(awk '$0 == "  rust-test-compare:" { on = 1; next } on && /^  [a-z-]+:$/ { on = 0 }
+		on && /bash tool\/\.github\/sami\/gate-in-tree\.sh tool\/\.github\/sami tree\/\.github\/sami$/ { g = NR }
+		on && /rust-test-results-compare\.sh / { if (g && $NF == "tree/.github/sami/rust-test-known-failures.txt") ok++; else bad++ }
+		END { print (ok == 1 && bad == 0) ? "ok" : "bad" }' "$sc")"
+	if [ "$n" != ok ]; then
+		echo "rust-test-compare does not compare with the tree's rust-test-known-failures.txt after gate-in-tree.sh"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "rust_test and rust_test_macos each run gate-in-tree.sh, and rust-test-compare reads the tree's known failures"
+	fi
+	return "$rc"
+}
+# tlint <name> <want> <message regex> <sed for sami-rust-test.yml> <sed for sami-checks.yml>
+tlint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/tlint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-rust-test.yml" >"$w/sami-rust-test.yml"
+	sed -e "${5:-p;d}" "$repo/.github/workflows/sami-checks.yml" >"$w/sami-checks.yml"
+	out="$(tree_lists_lint "$w/sami-rust-test.yml" "$w/sami-checks.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+tlint TL1-both-jobs-and-the-compare-use-the-trees-lists 0 'rust_test and rust_test_macos each run gate-in-tree\.sh, and rust-test-compare reads the tree.s known failures'
+tlint TL2-the-whole-directory-copied-over-fails 1 'rust_test runs gate-in-tree\.sh 0 times, not once' '/^  rust_test:$/,/^  rust_test_macos:$/s|^          bash \.\./tool/\.github/sami/gate-in-tree\.sh .*$|          rm -rf .github/sami; cp -R ../tool/.github/sami .github/sami|'
+tlint TL2b-and-it-names-the-copy 1 'copies the gate.s over it without gate-in-tree\.sh' '/^  rust_test:$/,/^  rust_test_macos:$/s|^          bash \.\./tool/\.github/sami/gate-in-tree\.sh .*$|          rm -rf .github/sami; cp -R ../tool/.github/sami .github/sami|'
+tlint TL3-the-macos-job-without-it-fails 1 'rust_test_macos runs gate-in-tree\.sh 0 times, not once' '/^  rust_test_macos:$/,${/gate-in-tree\.sh/d;}'
+tlint TL4-the-compare-with-the-gates-list-fails 1 'rust-test-compare does not compare with the tree.s rust-test-known-failures\.txt' '' 's|"\$SC/seeded" tree/\.github/sami/rust-test-known-failures\.txt$|"$SC/seeded" tool/.github/sami/rust-test-known-failures.txt|'
+tlint TL5-the-compare-without-gate-in-tree-fails 1 'rust-test-compare does not compare with the tree.s rust-test-known-failures\.txt' '' '/bash tool\/\.github\/sami\/gate-in-tree\.sh tool\/\.github\/sami tree\/\.github\/sami$/d'
 
 echo "rust_test job scripts: $pass passed, $fail failed, $skip skipped"
 [ "$fail" = 0 ] && [ "$pass" -gt 0 ]

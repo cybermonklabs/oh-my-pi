@@ -1297,9 +1297,10 @@ jobs:
     # The seeded run's per-test results against the cold control's: the same tests with the same
     # status, test by test (.github/sami/rust-test-results-compare.sh). A test of a target listed
     # `flaky: ` in rust-test-known-failures.txt is compared by its final status, since Bazel runs
-    # such a target again after a failed attempt. A difference, a missing results file or an empty
-    # one fails this job, and the summary then reads the rust_test row failed: a seed that changes
-    # what the gate reports is a seed nothing may trust.
+    # such a target again after a failed attempt. That list is the tree's, as in the gate's own
+    # jobs (.github/sami/gate-in-tree.sh; the gate's only where the tree has none). A difference, a
+    # missing results file or an empty one fails this job, and the summary then reads the rust_test
+    # row failed: a seed that changes what the gate reports is a seed nothing may trust.
     name: rust test results, seeded against cold
     needs: [plan, rust-test, rust-test-cold]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-compare') && needs.plan.outputs.seed_control == 'true' }}
@@ -1317,6 +1318,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
+          persist-credentials: false
+          sparse-checkout: .github/sami
+      # The tree's lists (sami-rust-test.yml's header): its .github/sami alone.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
           sparse-checkout: .github/sami
       # A missing artifact is the comparison's UNKNOWN, by name, not a download error.
@@ -1365,7 +1373,8 @@ jobs:
           SAMI_FINDINGS: ${{ github.workspace }}/sc/findings/compare.tsv
         run: |
           mkdir -p "$(dirname "$SAMI_FINDINGS")"
-          bash tool/.github/sami/rust-test-results-compare.sh "$SC/cold" "$SC/seeded" tool/.github/sami/rust-test-known-failures.txt
+          bash tool/.github/sami/gate-in-tree.sh tool/.github/sami tree/.github/sami
+          bash tool/.github/sami/rust-test-results-compare.sh "$SC/cold" "$SC/seeded" tree/.github/sami/rust-test-known-failures.txt
       - name: The findings the summary compares with the previous cut's
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

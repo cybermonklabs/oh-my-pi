@@ -14,15 +14,19 @@
 # listings (artifact rust-test-listings) as soon as rust_test ends
 # (.github/sami/rust-test-listings-drift.sh), and any difference fails rust_test's row.
 #
-# The tree under test is inputs.commit, checked out at tree/. The gate's scripts and lists
-# (.github/sami) and the actions these jobs use (.github/actions) come from the commit this run
-# was started from, checked out at tool/. The gate's are copied over the tree's .github/sami,
-# since its scripts read their lists at .github/sami in the directory they run in. On a push of
-# release-candidate both are the same commit; a dispatch of an older commit (one from before this
-# gate, for example) is judged by the lists at the dispatched ref. tool/ also holds
-# .github/workflows and .github/sami-checks, which the gate's regression tests read (cache_lint,
-# and the candidate branch every one of those files names), and .config, whose nextest.toml gives
-# libtest-bound.py its bounds in those tests.
+# The tree under test is inputs.commit, checked out at tree/. The gate's scripts (.github/sami)
+# and the actions these jobs use (.github/actions) come from the commit this run was started
+# from, checked out at tool/. The gate's .github/sami is copied over the tree's, since its
+# scripts read their lists at .github/sami in the directory they run in, but the lists (each
+# *.txt file directly in it) stay the tree's: they name the tree's own tests (its known failures
+# and their flaky retries, its child entry points, the tests it runs alone or as root, what its
+# tests print), so each tree is judged by its own lists. Only a list the tree does not have (a
+# tree from before that list, or before this gate) is the gate's (.github/sami/gate-in-tree.sh,
+# which prints where each list came from). On a push of release-candidate both are the same
+# commit; a dispatch of an older commit runs the current gate's scripts on that commit's lists.
+# tool/ also holds .github/workflows and .github/sami-checks, which the gate's regression tests
+# read (cache_lint, and the candidate branch every one of those files names), and .config, whose
+# nextest.toml gives libtest-bound.py its bounds in those tests.
 #
 # Caches: cache-mode is none here and on the calling job. Test code runs here with the runner's
 # passwordless sudo and can read the job's token; with cache-mode none that token can neither
@@ -186,11 +190,11 @@ jobs:
           path: tree
           ref: ${{ inputs.commit }}
           persist-credentials: false
-      # See the header: the scripts read their lists at .github/sami.
-      - name: The gate's scripts and lists in the tree
+      # See the header: the gate's scripts, which read their lists at .github/sami, with the
+      # tree's own lists.
+      - name: The gate's scripts in the tree, with the tree's lists
         run: |
-          rm -rf .github/sami
-          cp -R ../tool/.github/sami .github/sami
+          bash ../tool/.github/sami/gate-in-tree.sh ../tool/.github/sami .github/sami
           echo "the tree's .github/sami against the gate's ($(git -C ../tool rev-parse HEAD)):"
           git status --short -- .github/sami
       # The omp-rpc smoke tests' server loads packages/natives/native's
@@ -768,11 +772,11 @@ jobs:
           path: tree
           ref: ${{ inputs.commit }}
           persist-credentials: false
-      # See the header: the scripts read their lists at .github/sami.
-      - name: The gate's scripts and lists in the tree
+      # See the header: the gate's scripts, which read their lists at .github/sami, with the
+      # tree's own lists. macOS's /bin/bash 3.2 runs gate-in-tree.sh.
+      - name: The gate's scripts in the tree, with the tree's lists
         run: |
-          rm -rf .github/sami
-          cp -R ../tool/.github/sami .github/sami
+          bash ../tool/.github/sami/gate-in-tree.sh ../tool/.github/sami .github/sami
           echo "the tree's .github/sami against the gate's ($(git -C ../tool rev-parse HEAD)):"
           git status --short -- .github/sami
       # The test step and its harness need bash 4 or later (associative
