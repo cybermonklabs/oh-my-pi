@@ -14161,8 +14161,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The whole transcript rendered per `options`, for `history://`. It runs in slices of the event loop
 	 * (`utils/sliced-work.ts`): a long session's cold entries each parse their record, and one pass over them held the
 	 * main thread for seconds. The text is of the moment the read starts: entries appended later are left out, and a
-	 * read starts over when an entry on the branch it walks changes in place, when the session's entries are replaced
-	 * (a switch, a close) or when a slice fails. After {@link TRANSCRIPT_READ_RESTARTS} starts it reads in one pass.
+	 * read starts over when an entry on the branch it walks changes in place or when the session's entries are replaced
+	 * (a switch, a close); a slice that fails gives its error at once. After {@link TRANSCRIPT_READ_RESTARTS} starts it
+	 * reads in one pass.
 	 * Reads of one state with the same options share one pass, and its text serves the reads of that state that follow
 	 * for a while (`shared-transcript-reads.ts`). `signal` makes this reader leave at once with the signal's reason; the
 	 * pass stops at its next pause when no reader waits for it.
@@ -14180,7 +14181,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	/** What a history read of this session starts from now ({@link TranscriptReadState}). */
+	/**
+	 * What a history read of this session starts from now ({@link TranscriptReadState}). A finished text serves the
+	 * later reads of an equal state, and a read in progress goes on while its state holds, so a change in place of
+	 * anything the transcript build or its renderer reads must move the manager's change counter: else the reads are
+	 * served the old text. Two writes move none today. `turn-recovery.ts:2129` (`#handleEmptyAssistantStop`) sets a
+	 * reply's `errorMessage`, and its `errorId`, at the retry cap; `ttsr-coordinator.ts:256-257` (`beforeToolCall`) sets
+	 * a reply's `stopReason` and `errorMessage` when a rule blocks its tool call. Both are harmless while this read
+	 * shows none of those fields: its whole transcript takes each stored reply as it is (only a bounded transcript,
+	 * which it does not build, looks at a `stopReason`), and its renderer reads none of them.
+	 */
 	#transcriptReadState(): SessionTranscriptReadState {
 		const manager = this.sessionManager;
 		const branch = manager.getBranchView();
@@ -14221,13 +14231,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(length > 0 &&
 						manager.getBranchView()[length - 1] === leaf &&
 						manager.firstChangedSince(changes) >= length));
-			try {
-				const read = await runSlicedWorkWhile(this.#transcriptTextWork(options), holds);
-				if (read) return read.value;
-			} catch {
-				// A read can fail between its slices only by what happened in between (its store closed with the
-				// session); the next start, or the last one-pass read, answers as a read of that moment does.
-			}
+			// A change under the read stops the work before its next slice (`holds`), and the loop starts over. No
+			// slice throws because of one: a slice runs right after the state was taken or `holds` answered true, and
+			// nothing else runs while it works. So an error a slice throws goes to the caller at once; starting over
+			// would repeat the same fault.
+			const read = await runSlicedWorkWhile(this.#transcriptTextWork(options), holds);
+			if (read) return read.value;
 			signal.throwIfAborted();
 		}
 		await this.settleInFlightMessagePersistence();

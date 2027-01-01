@@ -446,6 +446,24 @@ describe("a history read of a long session", () => {
 		expect(outcome).toEqual(onePassOutcome(session));
 	});
 
+	it("gives the caller a record's parse error after one pass when nothing changed under the read", async () => {
+		const { session } = await start(longSession());
+		const parse = ColdEntryStore.prototype.parse;
+		let broken: number | undefined;
+		// The first record the read parses cannot be parsed, at every try.
+		vi.spyOn(ColdEntryStore.prototype, "parse").mockImplementation(function (
+			this: ColdEntryStore,
+			...args: Parameters<ColdEntryStore["parse"]>
+		) {
+			broken ??= args[0].offset;
+			if (args[0].offset === broken) throw new SyntaxError("JSON Parse error: Unexpected EOF");
+			return parse.apply(this, args);
+		});
+		const passes = vi.spyOn(SessionManager.prototype, "transcriptContextWork");
+		await expect(session.renderTranscript(BARE)).rejects.toThrow("JSON Parse error: Unexpected EOF");
+		expect(passes).toHaveBeenCalledTimes(1);
+	});
+
 	it("stops its work at the next slice when the reader aborts", async () => {
 		const { session } = await start(longSession());
 		const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
