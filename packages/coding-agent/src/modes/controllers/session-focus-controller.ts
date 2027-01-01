@@ -435,7 +435,7 @@ export class SessionFocusController {
 		let liveRead = 0;
 		// Read at the latest commit: the start replay's events also drop what a replay committed after it shows.
 		let lateRead = 0;
-		// Held messages up to here drop: a newer replay replaced the session or moved its branch.
+		// Held messages and tool events up to here drop: a newer replay replaced the session or moved its branch.
 		let dropThrough = 0;
 		if (start) this.ctx.eventController.holdShown(shown, collect);
 		const manager = target.sessionManager;
@@ -452,8 +452,8 @@ export class SessionFocusController {
 		});
 		if (start && !committed && generation === this.#attachGeneration) {
 			// A newer replay took the start's place. The held events wait until it is done, so none draws into
-			// its staged view, then drop what it shows, or every message when it replaced the session or moved
-			// its branch: what the new view shows of those messages, it read.
+			// its staged view, then drop what it shows, or every message and tool event when it replaced the
+			// session or moved its branch: what the new view shows of those, it read.
 			const heldBefore = arrivals();
 			await this.ctx.replaysSettled();
 			const moved = target.sessionManager !== manager || rewriteMark(manager) !== rewrites;
@@ -479,7 +479,8 @@ export class SessionFocusController {
 			}
 		});
 		function shown(event: AgentSessionEvent, arrival: number): boolean {
-			if (arrival <= dropThrough && event.type.startsWith("message_")) return true;
+			if (arrival <= dropThrough && (event.type.startsWith("message_") || event.type.startsWith("tool_execution_")))
+				return true;
 			switch (event.type) {
 				case "agent_start":
 					// The status read started this run, or found it already over.

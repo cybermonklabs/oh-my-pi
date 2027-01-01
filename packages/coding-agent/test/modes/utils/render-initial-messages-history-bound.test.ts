@@ -1378,6 +1378,70 @@ describe("a newer replay that takes the start replay's place before it commits",
 		expect(text).not.toContain("HELD_PROMPT_END");
 	});
 
+	for (const startsWhile of ["the reply streams", "the reply ended"] as const) {
+		it(`draws a call the newer replay's branch move left behind nowhere (it starts while ${startsWhile})`, async () => {
+			const manager = longSession();
+			const chat = liveChat(manager);
+			const early = manager.getEntries()[40]?.id;
+			if (!early) throw new Error("no entry 40");
+			const state = chat.ctx.session.agent.state as { streamMessage?: AgentMessage };
+			const call: ToolCall = {
+				type: "toolCall",
+				id: "held-call",
+				name: "bash",
+				arguments: { command: "echo HELD_COMMAND_END" },
+			};
+			const send = (event: AgentSessionEvent) => void chat.events.dispatchSessionEvent(event);
+			const start: AgentSessionEvent = {
+				type: "tool_execution_start",
+				toolCallId: call.id,
+				toolName: call.name,
+				args: call.arguments,
+			};
+			const text = await heldThen(chat, () => {
+				const partial = reply("", {
+					content: [{ type: "text", text: "HELD_REPLY_END" }, call],
+					stopReason: "toolUse",
+				});
+				state.streamMessage = partial;
+				send({ type: "message_start", message: partial });
+				if (startsWhile === "the reply streams") send(start);
+				state.streamMessage = undefined;
+				manager.appendMessage(partial);
+				send({ type: "message_end", message: partial });
+				if (startsWhile === "the reply ended") send(start);
+				send({
+					type: "tool_execution_update",
+					toolCallId: call.id,
+					toolName: call.name,
+					args: call.arguments,
+					partialResult: { content: [{ type: "text", text: "HELD_PROGRESS_END" }] },
+				});
+				send({
+					type: "tool_execution_end",
+					toolCallId: call.id,
+					toolName: call.name,
+					result: { content: [{ type: "text", text: "HELD_OUTPUT_END" }] },
+					isError: false,
+				});
+				manager.branch(early);
+				chat.events.resetTranscriptAnchors();
+				return chat.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			});
+
+			expect(text).toContain("OLD_19_REPLY_END");
+			for (const held of [
+				"HELD_PROMPT_END",
+				"HELD_REPLY_END",
+				"HELD_COMMAND_END",
+				"HELD_PROGRESS_END",
+				"HELD_OUTPUT_END",
+			]) {
+				expect(text).not.toContain(held);
+			}
+		});
+	}
+
 	it("draws the prompt once when a reload replays the same transcript", async () => {
 		const chat = liveChat(longSession());
 		const text = await heldThen(chat, () => {
