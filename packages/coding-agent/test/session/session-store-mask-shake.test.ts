@@ -375,6 +375,8 @@ describe("a border of a shaken passage inside a secret", () => {
 	it("counts in a later session only what the passages it reads shortened saved", async () => {
 		await using store = await STORES[0]!.open();
 		const PROMPT = 10_000;
+		// The reply's answer, which the meter counts on top of its prompt: "ok", at the one output token it reports.
+		const ANSWER = 1;
 		/** The context meter of a session over `manager`, less the message `unsent` after the last reply. */
 		const meter = (manager: SessionManager, unsent: string) => {
 			const { session } = createTestSession({ sessionManager: manager });
@@ -428,9 +430,9 @@ describe("a border of a shaken passage inside a secret", () => {
 			await shake([blockShaken(manager, second, 1)], 98, 392);
 			return { key, unsent, live: meter(manager, unsent) };
 		});
-		expect(made.live).toBe(PROMPT - 392);
+		expect(made.live).toBe(PROMPT + ANSWER - 392);
 		expect(textOf(seen(reopened, made.key))).toBe(NOTE);
-		expect(meter(reopened, made.unsent)).toBe(PROMPT - 196);
+		expect(meter(reopened, made.unsent)).toBe(PROMPT + ANSWER - 196);
 		const markers = reopened.buildSessionContext({ transcript: true }).messages.flatMap(message => {
 			const details = message.role === "custom" ? message.details : undefined;
 			return isIdleCompactionMarkerInfo(details) ? [[details.tokensFreed, details.tokensAfter]] : [];

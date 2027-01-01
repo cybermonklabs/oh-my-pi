@@ -190,6 +190,8 @@ import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import {
 	type AuthoritativeServerOccupancy,
+	type ContextAnswer,
+	type ContextAnswerReader,
 	countServerOccupancyTail,
 	isAuthoritativeServerAnchor,
 } from "./session-stats";
@@ -795,6 +797,8 @@ export interface SessionMaintenanceHost {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
+	/** The anchor turn's answer the context figure adds to the provider's prompt, as the figure and `reader` count it. */
+	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	getServerManagedOccupancy(
 		model: Pick<Model, "provider" | "id">,
 		pendingMessages?: readonly AgentMessage[],
@@ -6418,7 +6422,6 @@ export class SessionMaintenance {
 		// what `model` itself would be sent: another reader drops the active
 		// model's natively replayed reasoning, a cold session drops its own, and
 		// a reader of text in place of frames gets each archive as text.
-		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
 		};
@@ -6459,13 +6462,21 @@ export class SessionMaintenance {
 				});
 			return readerTokens <= fitBudget;
 		}
+		// The figure adds the anchor turn's own answer after the provider's prompt,
+		// at the active model's count; `model`'s request replays it at its own
+		// count, or leaves it out when it is the failed turn.
+		const answer = this.#host.getContextAnswer({ tokenizer, model, excludedMessage: activeExcludedMessage });
+		const providerExcludedTokens =
+			activeExcludedMessage && activeExcludedMessage !== answer?.message
+				? this.#tokenizer.countMessage(activeExcludedMessage)
+				: 0;
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
-		// reasoning. Usage leaves out the anchor turn's own output, so this may
-		// subtract reasoning it never held; the local floor below still bounds it.
+		// reasoning. The anchor turn moves with its answer above, so the shift
+		// leaves it out and its reasoning comes off once.
 		let replayedReasoningShift = 0;
 		if (tokenizer !== this.#tokenizer) {
-			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
+			const retained = messages.filter(m => m !== activeExcludedMessage && m !== answer?.message);
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
@@ -6476,6 +6487,7 @@ export class SessionMaintenance {
 				0,
 				(usage?.usedTokens ?? 0) -
 					providerExcludedTokens +
+					(answer ? answer.readerTokens - answer.tokens : 0) +
 					replayedReasoningShift +
 					this.#archiveTextShift(messages, sentMessages, branch, model, tokenizer, usage?.anchor),
 			),
