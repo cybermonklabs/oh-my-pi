@@ -954,6 +954,7 @@ impl Tables {
 					&& let Some(k) = list.iter().position(|fe| fe.matches(&al))
 				{
 					list.remove(k);
+					list.retain(|fe| !fe.matches(&al));
 					ret = 1;
 				}
 			}
