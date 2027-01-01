@@ -10735,7 +10735,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw new SessionWriteOutcomeUnknownError(path, err.cause);
 			}
 			// Not sent: no attempt handed its COMMIT over, so the request left no receipt, and the store keeps nothing of it.
-			this.#forgetUnsent(id);
 			throw err;
 		}
 		const result = outcome.result;
