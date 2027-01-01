@@ -163,6 +163,12 @@ export interface BashExecutorOptions {
 	 * experiment shapes the output instead. Default: the setting decides.
 	 */
 	minimize?: boolean;
+	/**
+	 * `true` gives the output as the command printed it, for a caller whose program parses it: no minimizer summary
+	 * (with its label and raw-output notice) and no `Image saved:` link lines; the images stay in `images`.
+	 * Default: `false`.
+	 */
+	keepRawOutput?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
 	/** Mask captured output before previews or spill files expose it. */
@@ -1007,7 +1013,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			decodedImages = await graphics.images();
 		}
 		const summary = await sink.dump(notice);
-		const output = await appendImageLinks(summary.output, decodedImages);
+		const output = options?.keepRawOutput ? summary.output : await appendImageLinks(summary.output, decodedImages);
 		return {
 			...summary,
 			output,
@@ -1329,10 +1335,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// losslessly. The minimized text is a lossy summary, so substitute it
 		// only once the original is addressable — a caller that returns no id
 		// (or an unavailable allocator) must keep the raw stream rather than
-		// silently dropping the diagnostics the summary elided.
+		// silently dropping the diagnostics the summary elided. A caller that
+		// keeps the raw output (a program parses it) gets the raw stream too.
 		const minimized = winner.result.minimized;
 		let minimizedMeta: MinimizedMeta | undefined;
-		if (minimized && minimized.text !== minimized.originalText) {
+		if (minimized && minimized.text !== minimized.originalText && options?.keepRawOutput !== true) {
 			const info = {
 				filter: minimized.filter,
 				inputBytes: minimized.inputBytes,

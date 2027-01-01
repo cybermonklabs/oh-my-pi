@@ -15,6 +15,7 @@ import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import type { EditStore } from "@oh-my-pi/pi-natives";
 import { countNewlines, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type OutputRows, recordOutputRows } from "../edit/store";
@@ -39,6 +40,27 @@ import {
 
 /** The sink's middle-elision marker line (`formatMiddleElisionMarker`): head lines above it, tail lines below. */
 const MIDDLE_ELISION_MARKER = /^\[…\d+(?:ln|B) elided…\]$/;
+
+/** The call whose result a program parses, for a caller with no tool context to carry `programmatic`. */
+const programmaticToolCall = new AsyncLocalStorage<string>();
+
+/**
+ * Runs `run` with call `toolCallId` marked programmatic: that call returns the result a program parses (see
+ * `AgentToolContext.programmatic`) even when the caller passes no tool context, wrapped tool or not. Keyed by the call
+ * id, so a nested call with another id keeps its own mode.
+ */
+export function withProgrammaticToolCall<T>(toolCallId: string, run: () => T): T {
+	return programmaticToolCall.run(toolCallId, run);
+}
+
+/**
+ * Whether a program consumes the result of call `toolCallId` (`AgentToolContext.programmatic`): its context says so,
+ * or {@link withProgrammaticToolCall} marked this call id (no context to carry it). A tool resolves this once per call
+ * and hands the answer to its helpers and callbacks, which may run under another id or outside the call's scope.
+ */
+export function isProgrammaticCall(context: AgentToolContext | undefined, toolCallId: string): boolean {
+	return context?.programmatic === true || programmaticToolCall.getStore() === toolCallId;
+}
 
 /** Input for {@link OutputMetaBuilder.limits}. `columnUnit` defaults to `chars`. */
 export interface LimitsInput {
@@ -797,13 +819,16 @@ async function wrappedExecute(
 	let rows: ResultWithRows[typeof kPendingRows];
 	let kept: boolean[] | undefined;
 	try {
-		raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const programmatic = isProgrammaticCall(context, toolCallId);
+		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		// Marks the call id, so a delegate the tool runs under it with no context (a legacy tool factory) keeps the mode.
+		raw = await (programmatic ? withProgrammaticToolCall(toolCallId, run) : run());
 		rows = raw[kPendingRows];
 		delete raw[kPendingRows];
 		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
-		if (context?.programmatic) {
+		if (programmatic) {
 			if (rows) recordOutputRows(rows.store, rows.files);
 			return own;
 		}
