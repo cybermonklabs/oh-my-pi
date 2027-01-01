@@ -12405,7 +12405,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * immediately: eval starts throw, queued asides are dropped, the aside
 	 * provider is detached, and settings listeners bound to the session stop
 	 * (a config reload mid-teardown must not reconnect or re-steer anything).
-	 * Idempotent; `dispose()` runs it first.
+	 * Idempotent; `dispose()` runs it first. It refuses, marking nothing, while
+	 * a project move holds the session's writers or left their location unknown
+	 * (the fence on its first line). A disposer that throws keeps neither the
+	 * other disposers nor the rest of the marking from running: what the
+	 * disposers threw is thrown at the end, one as it is, several in one
+	 * AggregateError.
 	 *
 	 * Wrappers that await other teardown before delegating to `dispose()` MUST
 	 * call this before their first await — otherwise work started in that async
@@ -12417,7 +12422,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#asyncDeliveryEpochAtDispose ??= this.#asyncDeliveryEpoch;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
-		for (const dispose of this.#disposers.splice(0)) dispose();
+		const disposerErrors: unknown[] = [];
+		for (const dispose of this.#disposers.splice(0)) {
+			try {
+				dispose();
+			} catch (error) {
+				disposerErrors.push(error);
+			}
+		}
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
 		this.#sideTurnsAbortController.abort(new Error("Session disposed during ephemeral turn."));
@@ -12455,6 +12467,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.stopRuntime();
 		this.#bash.beginDispose();
 		this.#eval.beginDispose();
+		if (disposerErrors.length === 1) throw disposerErrors[0];
+		if (disposerErrors.length > 1) throw new AggregateError(disposerErrors, "Several session disposers failed");
 	}
 
 	/**

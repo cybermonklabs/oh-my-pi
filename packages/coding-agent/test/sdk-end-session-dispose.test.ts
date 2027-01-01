@@ -1,9 +1,11 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { LiveImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/live-service";
 import { effectsSettings } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { LspSession, lspSessionOwners } from "@oh-my-pi/pi-coding-agent/lsp/session";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { mnemopiEmbedClient } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
+import { AgentIdOwnedError, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { closeSession, runProcessExitTeardown } from "@oh-my-pi/pi-coding-agent/registry/session-close";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -40,11 +42,24 @@ function expectAggregateOf(error: unknown, expected: Error[]): void {
 	}
 }
 
+/**
+ * `error` is what a model client that failed to shut down at the process exit (`client`, with `failure`) throws: a
+ * ModelClientShutdownError that names the client and carries the failure itself as its cause.
+ */
+function expectModelClientShutdownError(error: unknown, client: string, failure: Error): void {
+	expect(error).toBeInstanceOf(Error);
+	expect(error).toMatchObject({ name: "ModelClientShutdownError", client });
+	expect((error as Error).cause).toBe(failure);
+	expect((error as Error).message).toContain(failure.message);
+}
+
 // `createAgentSession` ends a session with steps before the session's own dispose: the LSP session's dispose, and for
 // a top-level agent the suspension of its Vibe scope and then the global agent lifecycle's teardown (a dispose, the
 // process exit) or the release of the session's own subagents (`closeSession`). Releases of what the session bound
-// follow. Each step runs whatever the steps before it threw, and the caller gets every error: one as it is, several
-// in one AggregateError in step order.
+// follow: on a dispose the model clients' shutdown first, and each dispose callback once, however many ends overlap.
+// Each step runs whatever the steps before it threw, and the caller gets every error: one as it is, several in one
+// AggregateError in step order; a model client that fails to shut down throws a ModelClientShutdownError. Only a
+// disposal that the session refuses to begin (a project move holds its writers) skips the steps before the releases.
 describe("createAgentSession end of a session when a step before its own dispose throws", () => {
 	const kit = new LeanSessionKit("pi-sdk-end-session-dispose-");
 
@@ -262,11 +277,150 @@ describe("createAgentSession end of a session when a step before its own dispose
 		expect(effectsSettings()).toBe(started.previousEffects);
 		started.expectOwnDisposeRan();
 	});
+
+	for (const end of ["dispose", "close"] as const) {
+		it(`runs every step and the session's own dispose on a ${end} when a disposer throws`, async () => {
+			const started = await start();
+			const lspDispose = vi.spyOn(started.lsp, "dispose");
+			const failure = new Error("session disposer failed");
+			started.session.addDisposer(() => {
+				throw failure;
+			});
+
+			const ending = end === "dispose" ? started.session.dispose() : closeSession(started.session);
+			await expect(ending).rejects.toBe(failure);
+
+			expect(lspDispose).toHaveBeenCalledTimes(1);
+			expect(started.suspend).toHaveBeenCalledTimes(1);
+			expect(end === "dispose" ? started.lifecycleDispose : started.releaseDescendants).toHaveBeenCalledTimes(1);
+			started.expectOwnDisposeRan();
+		});
+	}
+
+	it("runs the disposers after one that throws as disposal begins", async () => {
+		const started = await start();
+		const failure = new Error("session disposer failed");
+		let laterDisposerRuns = 0;
+		started.session.addDisposer(() => {
+			throw failure;
+		});
+		started.session.addDisposer(() => {
+			laterDisposerRuns++;
+		});
+
+		await expect(started.session.dispose()).rejects.toBe(failure);
+
+		expect(laterDisposerRuns).toBe(1);
+		started.expectOwnDisposeRan();
+	});
+
+	it("refuses to end a session while a project move holds its writers, and ends it after the move", async () => {
+		const started = await start();
+		// An end that went on past the refusal would wait in the session's own dispose for the move: its first step
+		// ends the move, so that end still settles, and the checks below see what it ran.
+		const lspDispose = vi.spyOn(started.lsp, "dispose").mockImplementation(async () => {
+			started.session.releaseProjectMoveInput();
+		});
+		started.session.holdProjectMoveInput();
+
+		const refusal = await rejectionOf(started.session.dispose());
+		started.session.releaseProjectMoveInput();
+
+		expect(refusal).toBeInstanceOf(Error);
+		expect((refusal as Error).message).toBe("Writer is frozen for a project move");
+		expect(started.session.isDisposed).toBe(false);
+		expect(lspDispose).not.toHaveBeenCalled();
+		expect(started.suspend).not.toHaveBeenCalled();
+		expect(started.lifecycleDispose).not.toHaveBeenCalled();
+		expect(started.close).not.toHaveBeenCalled();
+
+		await started.session.dispose();
+
+		started.expectOwnDisposeRan();
+	});
+
+	for (const overlap of [false, true]) {
+		it(`runs a dispose callback once when two closes ${overlap ? "overlap" : "follow each other"}`, async () => {
+			const started = await start();
+			const imageServiceDispose = vi.spyOn(LiveImageUrlService.prototype, "dispose");
+			if (overlap) {
+				// Both closes wait in their first step until both are in it, so both reach the releases together.
+				const bothEntered = Promise.withResolvers<void>();
+				let entered = 0;
+				vi.spyOn(started.lsp, "dispose").mockImplementation(async () => {
+					if (++entered === 2) bothEntered.resolve();
+					await bothEntered.promise;
+				});
+				await Promise.all([closeSession(started.session), closeSession(started.session)]);
+			} else {
+				await closeSession(started.session);
+				await closeSession(started.session);
+			}
+
+			expect(imageServiceDispose).toHaveBeenCalledTimes(1);
+			started.expectOwnDisposeRan();
+		});
+	}
+
+	it("rejects a dispose with a ModelClientShutdownError when a model client fails to shut down", async () => {
+		const started = await start();
+		const failure = new Error("embedding client shutdown failed");
+		// The session's own dispose terminates the embedding client too, and only logs what that throws.
+		const terminate = vi.spyOn(mnemopiEmbedClient, "terminate").mockRejectedValue(failure);
+
+		const error = await rejectionOf(started.session.dispose());
+
+		expectModelClientShutdownError(error, "embedding", failure);
+		expect(terminate).toHaveBeenCalled();
+		started.expectOwnDisposeRan();
+	});
+
+	it("rejects the process exit's teardown after a close with every error, the lifecycle's first", async () => {
+		const started = await start();
+		await closeSession(started.session);
+		const lifecycleFailure = new Error("agent lifecycle teardown failed");
+		const clientFailure = new Error("embedding client shutdown failed");
+		started.lifecycleDispose.mockRejectedValueOnce(lifecycleFailure);
+		const terminate = vi.spyOn(mnemopiEmbedClient, "terminate").mockRejectedValueOnce(clientFailure);
+
+		const error = await rejectionOf(runProcessExitTeardown());
+
+		expect(error).toBeInstanceOf(AggregateError);
+		const { errors, message } = error as AggregateError;
+		expect(errors).toHaveLength(2);
+		expect(errors[0]).toBe(lifecycleFailure);
+		expectModelClientShutdownError(errors[1], "embedding", clientFailure);
+		expect(message).toContain(lifecycleFailure.message);
+		expect(message).toContain(clientFailure.message);
+		expect(terminate).toHaveBeenCalledTimes(1);
+	});
+
+	it("rejects with every step's error when reading one's message throws", async () => {
+		const started = await start();
+		const stepFailure = new Error("LSP session dispose failed");
+		Object.defineProperty(stepFailure, "message", {
+			get() {
+				throw new Error("reading the message failed");
+			},
+		});
+		const disposeFailure = new Error("transcript close failed");
+		vi.spyOn(started.lsp, "dispose").mockRejectedValue(stepFailure);
+		started.close.mockRejectedValueOnce(disposeFailure);
+
+		const error = await rejectionOf(started.session.dispose());
+
+		expect(error instanceof AggregateError).toBe(true);
+		const { errors, message } = error as AggregateError;
+		expect(errors.length === 2 && errors[0] === stepFailure && errors[1] === disposeFailure).toBe(true);
+		expect(message).toContain(disposeFailure.message);
+		started.expectOwnDisposeRan();
+	});
 });
 
 // A startup that fails cleans up what it made: the LSP session, and then the session's dispose and the agent's
-// registration once the session exists, or else the registration, the job manager and the rest. Each cleanup step
-// runs whatever the steps before it threw; the caller gets the startup error.
+// registration once the session exists, or else the registration, the job manager and the rest, and last the holds
+// the startup took. Each cleanup step runs whatever the steps before it threw. The caller gets the startup error
+// itself, carrying what the cleanup threw as its `cause`.
 describe("createAgentSession cleanup after a startup failure when a cleanup step throws", () => {
 	const kit = new LeanSessionKit("pi-sdk-startup-cleanup-");
 
@@ -281,11 +435,17 @@ describe("createAgentSession cleanup after a startup failure when a cleanup step
 
 	/**
 	 * Starts a top-level session that fails: `"attach"` after the session exists (the registry refuses to attach it),
-	 * `"model-change"` before (the transcript refuses the initial model entry, after the agent is registered).
-	 * `lspFailure` makes the LSP session's dispose throw. Returns what the start rejected with, whether the agent was
+	 * `"model-change"` before (the transcript refuses the initial model entry, after the agent is registered),
+	 * `"register"` before the agent is registered (the registry refuses the id, an AgentIdOwnedError).
+	 * `lspFailure` makes the LSP session's first dispose throw; `claimFailure` makes the release of the transcript's
+	 * write claim, a hold the startup took, throw. Returns what the start rejected with, whether the agent was
 	 * registered when the startup failed, and what the cleanup did.
 	 */
-	const failStartup = async (failAt: "attach" | "model-change", lspFailure?: Error) => {
+	const failStartup = async (
+		failAt: "attach" | "model-change" | "register",
+		lspFailure?: Error,
+		claimFailure?: Error,
+	) => {
 		const shutdowns = shutdownCounter();
 		const sessionManager = SessionManager.inMemory(kit.dir.path());
 		const close = vi.spyOn(sessionManager, "close");
@@ -298,13 +458,20 @@ describe("createAgentSession cleanup after a startup failure when a cleanup step
 				registeredAtFailure = registry.get(MAIN_AGENT_ID) !== undefined;
 				return false;
 			});
-		} else {
+		} else if (failAt === "model-change") {
 			vi.spyOn(sessionManager, "appendModelChange").mockImplementation(() => {
 				registeredAtFailure = registry.get(MAIN_AGENT_ID) !== undefined;
 				throw startupFailure;
 			});
+		} else {
+			vi.spyOn(registry, "register").mockImplementation(() => undefined as never);
 		}
-		if (lspFailure) vi.spyOn(LspSession.prototype, "dispose").mockRejectedValue(lspFailure);
+		if (lspFailure) vi.spyOn(LspSession.prototype, "dispose").mockRejectedValueOnce(lspFailure);
+		if (claimFailure) {
+			vi.spyOn(sessionManager, "claimForWriting").mockReturnValue(() => {
+				throw claimFailure;
+			});
+		}
 
 		const error = await rejectionOf(kit.create({ sessionManager, extensions: [shutdowns.extension] }));
 
@@ -344,6 +511,7 @@ describe("createAgentSession cleanup after a startup failure when a cleanup step
 		const failed = await failStartup("model-change");
 
 		expect(failed.error).toBe(failed.startupFailure);
+		expect(failed.startupFailure.cause).toBeUndefined();
 		expect(failed.registeredAtFailure).toBe(true);
 		expect(failed.jobsDispose).toHaveBeenCalled();
 		expect(failed.registeredAfter).toBe(false);
@@ -356,5 +524,53 @@ describe("createAgentSession cleanup after a startup failure when a cleanup step
 		expect(failed.registeredAtFailure).toBe(true);
 		expect(failed.jobsDispose).toHaveBeenCalled();
 		expect(failed.registeredAfter).toBe(false);
+	});
+
+	it("rejects with the startup error carrying the LSP session's dispose error as its cause", async () => {
+		const lspFailure = new Error("LSP session dispose failed");
+		const failed = await failStartup("model-change", lspFailure);
+
+		expect(failed.error).toBe(failed.startupFailure);
+		expect(failed.startupFailure.cause).toBe(lspFailure);
+	});
+
+	it("rejects past the session's creation with the startup error carrying the cleanup's error", async () => {
+		const lspFailure = new Error("LSP session dispose failed");
+		const failed = await failStartup("attach", lspFailure);
+
+		expect(failed.error).toBeInstanceOf(Error);
+		expect((failed.error as Error).message).toContain("was replaced during session initialization");
+		expect((failed.error as Error).cause).toBe(lspFailure);
+		expect(failed.close).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps an AgentIdOwnedError the registry refusal threw, carrying the cleanup error as its cause", async () => {
+		const lspFailure = new Error("LSP session dispose failed");
+		const failed = await failStartup("register", lspFailure);
+
+		expect(failed.error).toBeInstanceOf(AgentIdOwnedError);
+		expect((failed.error as Error).cause).toBe(lspFailure);
+		expect(failed.jobsDispose).toHaveBeenCalled();
+	});
+
+	it("rejects with the startup error, not a SuppressedError, when a hold's release throws", async () => {
+		const claimFailure = new Error("write claim release failed");
+		const failed = await failStartup("model-change", undefined, claimFailure);
+
+		expect(failed.error).toBe(failed.startupFailure);
+		expect(failed.startupFailure.cause).toBe(claimFailure);
+	});
+
+	it("rejects with the startup error when reading the cleanup error's message throws", async () => {
+		const lspFailure = new Error("LSP session dispose failed");
+		Object.defineProperty(lspFailure, "message", {
+			get() {
+				throw new Error("reading the message failed");
+			},
+		});
+		const failed = await failStartup("model-change", lspFailure);
+
+		expect(failed.error === failed.startupFailure).toBe(true);
+		expect(failed.startupFailure.cause === lspFailure).toBe(true);
 	});
 });
