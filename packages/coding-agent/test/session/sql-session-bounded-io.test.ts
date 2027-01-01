@@ -35,16 +35,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
 import { Longest, recordClient, recordStorage } from "../helpers/longest-value";
 import {
 	dropSessionStoreTables,
-	openTestSqlClient,
+	openTestStoreClient,
 	readOnlyDefault,
 	readStoredSession,
+	type TestStoreClient,
 } from "../helpers/sql-session-storage";
-
-type SqlClient = InstanceType<typeof SQL>;
 
 const MiB = 1024 * 1024;
 /** No value, and no query's returned values together, may reach past this. */
@@ -123,7 +121,7 @@ let tableSeq = 0;
 /** One backend's database: a fresh table name, and the cleanup that drops it. */
 class Db implements AsyncDisposable {
 	readonly table = `omp_bounded_io_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
-	readonly client: SqlClient;
+	readonly client: TestStoreClient;
 	readonly #dir: TempDir | undefined;
 
 	constructor(
@@ -131,13 +129,8 @@ class Db implements AsyncDisposable {
 		url: string,
 		{ durable = false }: { durable?: boolean } = {},
 	) {
-		if (adapter === "sqlite") {
-			this.#dir = TempDir.createSync("@omp-sql-bounded-io-");
-			const database = `sqlite:${this.#dir.join("sessions.sqlite")}`;
-			this.client = durable ? new SQL(database) : openTestSqlClient(database);
-		} else {
-			this.client = new SQL(url);
-		}
+		if (adapter === "sqlite") this.#dir = TempDir.createSync("@omp-sql-bounded-io-");
+		this.client = openTestStoreClient(this.#dir ? `sqlite:${this.#dir.join("sessions.sqlite")}` : url, { durable });
 	}
 
 	/** A store on the fixture's table with every row loaded: a store loads none when it opens, and the cases read synchronously. */
@@ -645,8 +638,8 @@ for (const { adapter, url } of BACKENDS) {
 				const plainWrite = `DELETE FROM ${db.table}_parts WHERE path = '${refused}'`;
 				const stagingOf = async (session: string): Promise<string[]> =>
 					(await db.stagingPaths()).filter(staged => staged.startsWith(`${session}${STAGING}`));
-				const sessionSet = new SQL(url ?? "", { max: 1, idleTimeout: 0 });
-				const kept = new SQL(url ?? "", {
+				const sessionSet = openTestStoreClient(url ?? "", { max: 1, idleTimeout: 0 });
+				const kept = openTestStoreClient(url ?? "", {
 					max: 1,
 					idleTimeout: 0,
 					connection: { default_transaction_read_only: "on" },

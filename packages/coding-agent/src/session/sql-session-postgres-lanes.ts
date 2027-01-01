@@ -50,7 +50,7 @@ export interface PgLaneConnection<Result> {
 	close(): Promise<void>;
 }
 
-/** A client whose `options.max` says how many connections its pool holds, as `Bun.SQL`'s does. */
+/** A client whose `options.max` says how many connections its pool holds, as `Bun.SQL`'s and `PostgresStoreClient`'s do. */
 export interface PgLaneClient {
 	options: { [key: string]: unknown };
 }

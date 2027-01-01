@@ -13,8 +13,7 @@ import {
 	SqlSessionStorage,
 	type SqlSessionStorageOptions,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { SQL } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { until } from "./sql-session-lease-fixture";
 
 const primaryUrl = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -26,8 +25,8 @@ describe.skipIf(!primaryUrl || !standbyUrl)("SqlSessionStorage on a PostgreSQL s
 	it("refuses a store that claims sessions or makes tables on a server in recovery, naming it, and opens one that does neither", async () => {
 		const table = `sb_${process.pid}_${Date.now().toString(36)}`;
 		const leaseTable = `${table}_leases`;
-		const primary = new SQL(primaryUrl ?? "", { max: 2 });
-		const standby = new SQL(standbyUrl ?? "", { max: 2 });
+		const primary = openTestStoreClient(primaryUrl ?? "", { max: 2 });
+		const standby = openTestStoreClient(standbyUrl ?? "", { max: 2 });
 		try {
 			const [{ recovery }] = (await standby.unsafe("SELECT pg_is_in_recovery() AS recovery")) as Array<{
 				recovery: boolean;
@@ -41,7 +40,7 @@ describe.skipIf(!primaryUrl || !standbyUrl)("SqlSessionStorage on a PostgreSQL s
 				])) as Array<{ present: boolean }>;
 				return row?.present === true;
 			}, 30_000);
-			const open = (client: InstanceType<typeof SQL>, options: Partial<SqlSessionStorageOptions>): Promise<string> =>
+			const open = (client: TestStoreClient, options: Partial<SqlSessionStorageOptions>): Promise<string> =>
 				SqlSessionStorage.create({ client, table, leaseTable, ...options }).then(
 					async storage => {
 						await storage.drain();

@@ -1,3 +1,4 @@
+import { isPostgresUrl, PostgresStoreClient } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
 import type {
 	SqlSessionStorageAdapter,
 	SqlSessionStorageClient,
@@ -21,11 +22,50 @@ type SqlClient = InstanceType<typeof SQL>;
  * they open their database with `new SQL(…)`, or with `durable: true` in the lease fixture (`openLeaseDb`).
  * Other adapters open as `new SQL(target)` opens them.
  */
-export function openTestSqlClient(target: string | { adapter: "sqlite"; filename: string }): SqlClient {
-	const client = typeof target === "string" ? new SQL(target) : new SQL(target);
+export function openTestSqlClient(
+	target: string | { adapter: "sqlite"; filename: string },
+	{ durable = false, ...options }: TestStoreClientOptions = {},
+): SqlClient {
+	const client = typeof target === "string" ? new SQL(target, options) : new SQL(target);
 	// On SQLite, `execute()` runs the statement at once, so the pragma holds before the caller's first statement.
-	if (client.options.adapter === "sqlite") void client.unsafe("PRAGMA synchronous = OFF").execute();
+	if (!durable && client.options.adapter === "sqlite") void client.unsafe("PRAGMA synchronous = OFF").execute();
 	return client;
+}
+
+/** A client a test hands to a session store: what {@link openTestStoreClient} returns. */
+export type TestStoreClient = SqlClient | PostgresStoreClient;
+
+interface TestStoreClientOptions extends Pick<SQL.PostgresOrMySQLOptions, "max" | "idleTimeout" | "connection"> {
+	/** SQLite only: keep SQLite's default `synchronous` (FULL) for a test of durability. */
+	durable?: boolean;
+}
+
+/**
+ * A client for a test to hand to a session store, opened the way the store
+ * opens its own: a PostgreSQL URL (`postgres://`, `postgresql://`) through the
+ * store's driver, {@link PostgresStoreClient}, so `sslnegotiation`, `sslmode`
+ * and `sslrootcert` in the URL apply as they do in production; any other
+ * target through {@link openTestSqlClient}. `connection` entries become URL
+ * query parameters, which the driver sends at connection start. A test's own
+ * setup and inspection clients stay on `new SQL(…)`.
+ */
+export function openTestStoreClient(
+	target: string | { adapter: "sqlite"; filename: string },
+	options: TestStoreClientOptions = {},
+): TestStoreClient {
+	if (typeof target === "string" && isPostgresUrl(target)) {
+		let url = target;
+		if (options.connection) {
+			const parsed = new URL(target);
+			for (const [key, value] of Object.entries(options.connection)) parsed.searchParams.set(key, String(value));
+			url = parsed.href;
+		}
+		return new PostgresStoreClient(url, {
+			max: options.max ?? 10,
+			idleTimeoutSeconds: options.idleTimeout ?? 0,
+		});
+	}
+	return openTestSqlClient(target, options);
 }
 
 export type MySqlTestIsolation = "READ COMMITTED" | "REPEATABLE READ";
@@ -123,7 +163,7 @@ export async function mysqlIsolationReads(client: SqlSessionStorageClient, table
  * the documented layout an external reader or the rollback statement consumes.
  */
 export async function readStoredParts(
-	client: SqlClient,
+	client: SqlSessionStorageTransaction,
 	table: string,
 	path: string,
 	adapter: SqlSessionStorageAdapter = "sqlite",
@@ -140,7 +180,7 @@ export async function readStoredParts(
  * followed by its parts in `start_offset` order; `null` when no row exists.
  */
 export async function readStoredSession(
-	client: SqlClient,
+	client: SqlSessionStorageTransaction,
 	table: string,
 	path: string,
 	adapter: SqlSessionStorageAdapter = "sqlite",
@@ -156,7 +196,7 @@ export async function readStoredSession(
 
 /** Every stored session, ordered by path, reassembled like {@link readStoredSession}. */
 export async function readStoredSessions(
-	client: SqlClient,
+	client: SqlSessionStorageTransaction,
 	table: string,
 	adapter: SqlSessionStorageAdapter = "sqlite",
 ): Promise<Array<{ path: string; content: string }>> {
@@ -189,7 +229,9 @@ export async function dropSessionStoreTables(
  * began with (from the database, role, server or connection start), which a
  * session `SET` leaves alone.
  */
-export async function readOnlyDefault(client: SqlClient): Promise<{ setting: string; reset_val: string } | undefined> {
+export async function readOnlyDefault(
+	client: SqlSessionStorageTransaction,
+): Promise<{ setting: string; reset_val: string } | undefined> {
 	const rows = (await client.unsafe(
 		"SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
 	)) as Array<{ setting: string; reset_val: string }>;

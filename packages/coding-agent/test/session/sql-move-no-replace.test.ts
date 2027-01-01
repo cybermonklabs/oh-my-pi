@@ -8,7 +8,6 @@
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a throwaway
  * database. Every test uses its own table and drops it when done.
  */
-import { SQL } from "bun";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -20,7 +19,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
-import { dropSessionStoreTables, openTestSqlClient, readStoredSession } from "../helpers/sql-session-storage";
+import {
+	dropSessionStoreTables,
+	openTestStoreClient,
+	readStoredSession,
+	type TestStoreClient,
+} from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
@@ -30,7 +34,7 @@ const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string |
 ];
 
 let tableSeq = 0;
-const clients: SQL[] = [];
+const clients: TestStoreClient[] = [];
 const cleanups: Array<() => Promise<void>> = [];
 let tempDir: TempDir | undefined;
 let settingsState: SettingsTestState | undefined;
@@ -63,9 +67,9 @@ async function seed(adapter: SqlSessionStorageAdapter, url: string) {
 	 * `wrap` puts a test hook between the store and the driver.
 	 */
 	const connect = async (
-		wrap?: (client: SQL) => SqlSessionStorageClient,
-	): Promise<{ client: SQL; storage: SqlSessionStorage }> => {
-		const client = openTestSqlClient(databaseUrl);
+		wrap?: (client: TestStoreClient) => SqlSessionStorageClient,
+	): Promise<{ client: TestStoreClient; storage: SqlSessionStorage }> => {
+		const client = openTestStoreClient(databaseUrl);
 		clients.push(client);
 		return {
 			client,

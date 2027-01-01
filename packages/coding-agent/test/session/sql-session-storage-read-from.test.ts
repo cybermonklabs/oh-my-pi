@@ -24,6 +24,7 @@ import {
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -43,14 +44,14 @@ let tableSeq = 0;
  */
 class Db implements AsyncDisposable {
 	readonly table = `omp_read_from_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
-	readonly client: SqlClient;
+	readonly client: TestStoreClient;
 	readonly #cleanup = new AsyncDisposableStack();
 
 	constructor(
 		readonly adapter: SqlSessionStorageAdapter,
 		readonly url: string,
 	) {
-		const client = new SQL(url);
+		const client = openTestStoreClient(url, { durable: true });
 		this.client = client;
 		this.#cleanup.defer(() => client.end());
 		// Registered after the first client and before any other, so the tables go after every other client ends and
@@ -69,9 +70,9 @@ class Db implements AsyncDisposable {
 	}
 
 	/** A second client of the same database; SQLite's in-memory database lives only on the first. */
-	connect(): SqlClient {
+	connect(): TestStoreClient {
 		if (this.adapter === "sqlite") return this.client;
-		const client = new SQL(this.url);
+		const client = openTestStoreClient(this.url);
 		this.#cleanup.defer(() => client.end());
 		return client;
 	}
