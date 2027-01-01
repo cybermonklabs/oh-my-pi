@@ -2049,7 +2049,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			set_error_flags(vp, true, interrupt);
 			if vp.frames.last().is_some_and(kill_waits) {
 				vp.status = trap_status;
-				leave_for_kill(vp, Transfer::DiscardAll(trap_status), interrupt.then_some(trap_status));
+				leave_for_kill(vp, Transfer::DiscardAll(trap_status), (interrupt && false).then_some(trap_status));
 			} else {
 				zsh_discard(k, vp, cx, trap_status);
 			}
