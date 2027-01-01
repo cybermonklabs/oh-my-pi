@@ -1466,7 +1466,6 @@ fn emit(ctx: &mut Ctx<'_, '_>, msgs: Vec<Msg>) -> Result<bool, Need> {
 			Msg::Err(s) => {
 				err = true;
 				ctx.diag(Diag::Warning { msg: nice(&s, cs).into() });
-				break;
 			},
 			Msg::Unavailable(n) => ctx.diag(Diag::ModuleUnavailable { name: n }),
 		}
