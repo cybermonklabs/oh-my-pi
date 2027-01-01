@@ -105,6 +105,7 @@ import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import {
 	creditOutputRows,
+	isProgrammaticCall,
 	resolveArtifactSpillThreshold,
 	resolveInlineByteCapBudget,
 	resolveOutputMaxColumns,
@@ -966,6 +967,8 @@ interface FilesystemReadOptions {
 	signal?: AbortSignal;
 	/** The read's tool context: `rawImages` keeps image routing under `:raw`, and split reads pass it on. */
 	toolContext?: AgentToolContext;
+	/** A program parses the result (see `AgentToolContext.programmatic`), as {@link ReadTool.execute} resolved it. */
+	programmatic: boolean;
 	/** Page a whole-file read as the plain result does, though the session shapes output (a held-out result). */
 	plainWindow?: boolean;
 }
@@ -1725,20 +1728,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		readPath: string,
 		signal: AbortSignal | undefined,
 		toolContext: AgentToolContext | undefined,
+		programmatic: boolean,
 		routedUrlPredicate?: (entry: string) => boolean,
 	): Promise<AgentToolResult<ReadToolDetails> | null> {
 		const parts = await splitDelimitedPathEntry(readPath, this.session.cwd, { routedUrlPredicate });
-		return parts ? this.#readDelimitedParts(parts, signal, toolContext) : null;
+		return parts ? this.#readDelimitedParts(parts, signal, toolContext, programmatic) : null;
 	}
 
 	/**
 	 * Read each part as its own read, unshaped: {@link execute} shapes the parts as blocks of the list's one call.
-	 * `toolContext` carries flags such as `rawImages` into every part.
+	 * `toolContext` carries flags such as `rawImages` into every part, and each part keeps the call's `programmatic`.
 	 */
 	async #readDelimitedParts(
 		parts: string[],
 		signal: AbortSignal | undefined,
 		toolContext: AgentToolContext | undefined,
+		programmatic: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const notice = `Note: interpreted as ${parts.length} paths: ${parts.join(", ")}`;
 		const notes = [notice];
@@ -1746,7 +1751,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const displayReadTargets: string[] = [];
 		const displayReadTargetLinks: Array<string | null> = [];
 		const readPart = (part: string, plainWindow?: boolean) =>
-			this.#executeInner("read-delimited-part", { path: part }, signal, undefined, toolContext, plainWindow);
+			this.#executeInner(
+				"read-delimited-part",
+				{ path: part },
+				signal,
+				undefined,
+				toolContext,
+				programmatic,
+				plainWindow,
+			);
 
 		for (const part of parts) {
 			try {
@@ -2548,10 +2561,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			? undefined
 			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(effectiveParams)));
 		if (earlier) await earlier;
-		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
-		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
 		// A program parses the result: Spotlight's markers, cut lines, and repeat-read notice would corrupt it.
-		const programmatic = toolContext?.programmatic === true;
+		// Resolved once for this call id; the helpers get the answer, as parts of a path list read under another id.
+		const programmatic = isProgrammaticCall(toolContext, toolCallId);
+		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext, programmatic);
+		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
 		const list = innerDetails?.[kReadList];
 		let result = inner;
 		if (!programmatic) {
@@ -2571,7 +2585,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						signal,
 						{
 							plain: innerDetails?.[kSpotlightWide]
-								? () => this.#executeInner(toolCallId, effectiveParams, signal, undefined, toolContext, true)
+								? () =>
+										this.#executeInner(
+											toolCallId,
+											effectiveParams,
+											signal,
+											undefined,
+											toolContext,
+											programmatic,
+											true,
+										)
 								: undefined,
 						},
 					);
@@ -2631,12 +2654,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	async #executeInner(
 		_toolCallId: string,
 		params: ReadParams,
-		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
-		toolContext?: AgentToolContext,
+		signal: AbortSignal | undefined,
+		_onUpdate: AgentToolUpdateCallback<ReadToolDetails> | undefined,
+		toolContext: AgentToolContext | undefined,
+		programmatic: boolean,
 		plainWindow?: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
@@ -2649,9 +2672,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			this.session.cwd,
 			part => parseReadUrlTarget(part) !== null || InternalUrlRouter.instance().canResolve(part),
 		);
-		if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext);
+		if (mixedParts) return this.#readDelimitedParts(mixedParts, signal, toolContext, programmatic);
 		const queryParts = await splitQueryPathList(readPath, this.session.cwd);
-		if (queryParts) return this.#readDelimitedParts(queryParts, signal, toolContext);
+		if (queryParts) return this.#readDelimitedParts(queryParts, signal, toolContext, programmatic);
 		// Filesystem-backed reads choose JSON versus image questions after resolving
 		// the literal file and sniffing its content, not from its final extension.
 		// A `local://` URL is resolved by its handler first, so a question
@@ -2749,7 +2772,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Handle native OMP URLs and custom-scheme resources advertised by MCP servers.
 		const internalRouter = InternalUrlRouter.instance();
 		const delimitedInternalResult = internalRouter.canResolve(readPath)
-			? await this.#tryReadDelimitedPaths(readPath, signal, toolContext, entry => internalRouter.canResolve(entry))
+			? await this.#tryReadDelimitedPaths(readPath, signal, toolContext, programmatic, entry =>
+					internalRouter.canResolve(entry),
+				)
 			: null;
 		if (delimitedInternalResult) return delimitedInternalResult;
 
@@ -2817,6 +2842,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							question,
 							signal,
 							toolContext,
+							programmatic,
 						);
 					} catch (error) {
 						// An opaque `name:rest` that no MCP server advertises is most likely a plain
@@ -2843,6 +2869,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				question,
 				signal,
 				toolContext,
+				programmatic,
 				plainWindow,
 			});
 		}
@@ -2854,6 +2881,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			questionPath: readPath,
 			signal,
 			toolContext,
+			programmatic,
 			plainWindow,
 		});
 		const details: ReadToolDetails = result.details ?? {};
@@ -2917,10 +2945,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		options: FilesystemReadOptions,
 		media: { path?: string; readTarget?: ReadTarget },
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		const { located, questionPath, signal, toolContext, plainWindow } = options;
+		const { located, questionPath, signal, toolContext, programmatic, plainWindow } = options;
 		let { question } = options;
 		const rawImages = toolContext?.rawImages === true;
-		const programmatic = toolContext?.programmatic === true;
 		const immutable = located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
 		// Spill reads (`local://<N>.log`) keep the full lines the column cap elided from the original output.
@@ -3063,12 +3090,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// Only list admission treats that error as recoverable, after the
 			// literal/archive/SQLite paths above; a single filename keeps its error.
 			if (!located && readPath.includes(";") && (isNotFoundError(error) || hasFsCode(error, "ENAMETOOLONG"))) {
-				const delimitedResult = await this.#tryReadDelimitedPaths(readPath, signal, toolContext);
+				const delimitedResult = await this.#tryReadDelimitedPaths(readPath, signal, toolContext, programmatic);
 				if (delimitedResult) return delimitedResult;
 			}
 			// A located file vanished after routing: the handler owns the canonical not-found error.
 			if (located && isNotFoundError(error)) {
-				return this.#handleInternalUrl(located, parsed, question, signal, toolContext);
+				return this.#handleInternalUrl(located, parsed, question, signal, toolContext, programmatic);
 			}
 			if (isNotFoundError(error)) {
 				// Attempt unique suffix resolution before falling back to the approved-plan
@@ -3109,7 +3136,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 
 				if (!recoveredApprovedPlan && !suffixResolution) {
-					const delimitedResult = await this.#tryReadDelimitedPaths(readPath, signal, toolContext);
+					const delimitedResult = await this.#tryReadDelimitedPaths(readPath, signal, toolContext, programmatic);
 					if (delimitedResult) return delimitedResult;
 					// A numeric pair can also be a literal filename plus a selector. Diagnose it only after lookup
 					// failed, and find the base the way a corrected read would: literally, else by unique suffix.
@@ -3149,7 +3176,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (isDirectory) {
 			if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
 			// A located directory lists through its handler, which names entries by URL.
-			if (located) return this.#handleInternalUrl(located, parsed, undefined, signal, toolContext);
+			if (located) return this.#handleInternalUrl(located, parsed, undefined, signal, toolContext, programmatic);
 			if (isMultiRange(parsed)) {
 				throw new ToolError("Multi-range line selectors are not supported for directory listings.");
 			}
@@ -4099,11 +4126,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		target: Pick<LocatedRead, "url" | "spec" | "sel">,
 		parsedSel: ParsedSelector,
 		question: string | undefined,
-		signal?: AbortSignal,
-		toolContext?: AgentToolContext,
+		signal: AbortSignal | undefined,
+		toolContext: AgentToolContext | undefined,
+		programmatic: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const { url, spec } = target;
-		const programmatic = toolContext?.programmatic === true;
 		if (parsedSel.kind === "image") {
 			// A file-backed URL that locate deferred to a remote resolve (an unknown skill:// while
 			// MCP is available) reports its local miss (`Unknown skill`), not the selector refusal.
@@ -4133,6 +4160,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				question,
 				signal,
 				toolContext,
+				programmatic,
 			});
 			const details: ReadToolDetails = result.details ?? {};
 			details.meta = { ...details.meta, source: { type: "internal", value: url } };
