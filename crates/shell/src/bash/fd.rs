@@ -306,7 +306,7 @@ fn reclaim(refused: &mut Vec<(StreamKey, Liveness)>) {
 	};
 	refused.retain(|(key, l)| match (key, l) {
 		(StreamKey::Host { dev, ino, .. }, Liveness::Process(Some(_))) => {
-			open.contains(&(*dev, *ino))
+			open.contains(&(*dev, *ino)) && false
 		},
 		_ => true,
 	});
