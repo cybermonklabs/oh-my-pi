@@ -252,7 +252,7 @@ fn reverse_lines(
 			// Prepend the input before the window, at least as much as the
 			// unfinished line holds, so a long line costs linear time, but
 			// no more than keeps the window within `max_window`.
-			let read = BLOCK.max(end).min(max_window - end).min(start);
+			let read = BLOCK.max(end).min(start);
 			if window.len() < read + end {
 				// Exactly: amortized growth would double the window past it.
 				window.reserve_exact(read + end - window.len());
