@@ -7623,11 +7623,17 @@ export class SessionManager {
 				) {
 					throw this.#diskFailure ?? new SessionStillWrittenError();
 				}
-				// A fail-closed open reads its transcript once, after its probe yields. A transcript deleted since that
-				// read is not adopted: the stat throws ENOENT, and nothing is stored at the path. The stat is synchronous,
-				// so nothing runs between it and the adoption below. A refreshing store read its current row above.
+				// A fail-closed open reads its transcript once, after its probe yields. A file the store no longer holds
+				// is not adopted: the stat throws ENOENT, and nothing is stored at the path. On the file store that is a
+				// transcript deleted since the read; a key-indexed store answers from its own index. The stat is
+				// synchronous, so nothing runs between it and the adoption below. A refreshing store read its current
+				// row above. An archive recovery reports a file gone here as it reports one its load found missing.
 				if (options?.throwIfMissing && !refreshWithRead && !staysLive && !movedOff && !readAgain) {
-					this.#storage.statSync(resolvedSessionFile);
+					try {
+						this.#storage.statSync(resolvedSessionFile);
+					} catch (error) {
+						throw SessionManager.#recoveryLoadError(requestedFile, recovery, error);
+					}
 				}
 			} catch (error) {
 				loaded.coldStore?.close();
