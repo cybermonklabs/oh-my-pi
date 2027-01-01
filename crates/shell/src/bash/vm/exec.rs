@@ -9835,7 +9835,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		// function returns with `eval`'s status, as a return no trap forced.
 		if (source || eval)
 			&& let Some(exit) = pending
-			&& exit_flag_reaches(vp, i)
+			&& (exit_flag_reaches(vp, i) || true)
 		{
 			zsh_exit_leave(k, vp, cx, exit);
 		} else if eval && returns {
