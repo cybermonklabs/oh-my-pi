@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 50;
+pub const FRAMES_VERSION: u32 = 68;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -1236,6 +1236,8 @@ impl Shell {
 								probes: img.probes,
 								probing: img.probing,
 								search: None,
+								// Not imaged: only read as the probe that set it ends.
+								searched: 0,
 								input: img.input,
 								walk: None,
 								zsh: (!img.redir_more.is_empty()).then(|| {

@@ -142,6 +142,12 @@ pub(crate) fn turns() -> u64 {
 	counts().turns.load(Ordering::Relaxed)
 }
 
+/// The spins so far (`Counts::spins`), for a test in this process.
+#[cfg(test)]
+pub(crate) fn spins() -> u64 {
+	counts().spins.load(Ordering::Relaxed)
+}
+
 /// Count into the file at `path` from now on, for a `Reader` in another
 /// process.
 ///
