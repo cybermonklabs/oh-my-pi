@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import {
 	type AgentLifecycleApi,
 	AgentLifecycleManager,
@@ -107,9 +108,10 @@ function wakeStateStub(homedOn = "main") {
 /**
  * A real handle of a session homed on worker `w1`, over a fake link to it. The home answers `ircWakesPendingNow` with
  * `answer`, a prompt with `turn`, and a method in `handlers` with what its handler returns; `calls` lists the methods
- * called on it. `handle` is the handle itself, for patches the home publishes.
+ * called on it. `handle` is the handle itself, for patches the home publishes. `jobs` is main's job manager, which
+ * holds the session's jobs.
  */
-function workerHomedSession(key: string) {
+function workerHomedSession(key: string, jobs?: AsyncJobManager) {
 	const answer = Promise.withResolvers<boolean>();
 	const turn = Promise.withResolvers<boolean>();
 	const calls: string[] = [];
@@ -135,6 +137,7 @@ function workerHomedSession(key: string) {
 		key: `w1:${key}`,
 		home: "w1",
 		agentId: key,
+		asyncJobManager: jobs,
 		host: new SessionHostClient(host),
 		state: {
 			...state,
@@ -145,6 +148,38 @@ function workerHomedSession(key: string) {
 		messages: [],
 	});
 	return { session: handle as unknown as AgentSession, handle, answer, turn, calls, handlers };
+}
+
+/**
+ * A live session of agent `id` whose jobs the real job manager `jobs` holds, as a session's are: `delivered` lists the
+ * job results it received, its wake-state observers hear each job and each delivery settle and each change of its
+ * child agents, and its dispose ends its jobs and its deliveries.
+ */
+function workingSessionStub(id: string, jobs: AsyncJobManager, registry: AgentRegistryApi) {
+	const delivered: string[] = [];
+	const stopDeliveries = jobs.registerDeliverySink(id, (_jobId, text) => {
+		delivered.push(text);
+	});
+	const stub = makeSessionStub(async () => {
+		stopDeliveries();
+		jobs.closeOwnerJobs(id, "interactive");
+	});
+	Object.assign(stub.session, {
+		asyncJobManager: jobs,
+		subscribeWakeState: (listener: () => void) => {
+			const stops = [
+				jobs.onJobSettled(listener),
+				jobs.onDeliverySettled(listener),
+				registry.onChange(event => {
+					if (event.ref.parentId === id) listener();
+				}),
+			];
+			return () => {
+				for (const stop of stops) stop();
+			};
+		},
+	});
+	return { ...stub, delivered };
 }
 
 /** Settle a chain of awaits across the fake link (call → host client → handle → park). */
@@ -486,6 +521,255 @@ describe("AgentLifecycleManager", () => {
 			for (const id of ["Uncapped-A", "Uncapped-B", "Uncapped-C"]) adoptIdle(id, 0);
 			await flushAsync();
 			expect(["Uncapped-A", "Uncapped-B", "Uncapped-C"].every(isLive)).toBe(true);
+		});
+	});
+
+	describe("an idle agent that owns running work", () => {
+		let jobs: AsyncJobManager;
+		beforeEach(() => {
+			jobs = new AsyncJobManager({});
+		});
+		afterEach(async () => {
+			vi.useRealTimers();
+			await jobs.dispose({ timeoutMs: 1000 });
+		});
+
+		/** Registers and adopts an idle agent whose jobs `jobs` holds; `parentId` makes it that agent's subagent. */
+		function adoptWorking(
+			id: string,
+			options: { idleTtlMs?: number; maxIdleAgents?: number; parentId?: string } = {},
+		) {
+			const stub = workingSessionStub(id, jobs, registry);
+			sub(id, { session: stub.session, status: "idle", parentId: options.parentId });
+			lifecycle.adopt(id, { idleTtlMs: options.idleTtlMs ?? TTL, maxIdleAgents: options.maxIdleAgents });
+			return stub;
+		}
+		/**
+		 * Starts a job of `ownerId` that runs until the returned `done` resolves, or until it is cancelled: the run of
+		 * the running subagent `agentId`, or without it a background command. `holdsRun: false` makes it observe-only.
+		 */
+		function startJob(ownerId: string, agentId?: string, holdsRun?: boolean) {
+			const done = Promise.withResolvers<string>();
+			if (agentId) {
+				const session = { runStartedAt: Date.now() } as unknown as AgentSession;
+				sub(agentId, { session, status: "running", parentId: ownerId });
+			}
+			jobs.register(
+				agentId ? "task" : "bash",
+				agentId ?? "sleep 600",
+				({ signal }) => {
+					signal.addEventListener("abort", () => done.reject(signal.reason));
+					return done.promise;
+				},
+				{ ownerId, agentId, holdsRun },
+			);
+			return done;
+		}
+		const isLive = (id: string) => registry.get(id)?.status === "idle" && registry.get(id)?.session != null;
+		/** Lets the idle time pass `times` times, each with what it starts. */
+		async function idleFor(times: number): Promise<void> {
+			for (let i = 0; i < times; i++) {
+				vi.advanceTimersByTime(TTL);
+				await settleLink();
+			}
+		}
+
+		it("keeps the parent of a running subagent past its idle time, and the subagent's result reaches it", async () => {
+			vi.useFakeTimers();
+			const parent = adoptWorking("Work-Parent");
+			const child = startJob("Work-Parent", "Work-Child");
+			await idleFor(3);
+			expect(isLive("Work-Parent")).toBe(true);
+			expect(parent.disposeCalls()).toBe(0);
+
+			child.resolve("the subagent's report");
+			await settleLink();
+			expect(parent.delivered).toEqual(["the subagent's report"]);
+		});
+
+		it("keeps an agent with a running background command past its idle time, and the command's result reaches it", async () => {
+			vi.useFakeTimers();
+			const agent = adoptWorking("Work-Command");
+			const command = startJob("Work-Command");
+			await idleFor(3);
+			expect(isLive("Work-Command")).toBe(true);
+			expect(agent.disposeCalls()).toBe(0);
+
+			command.resolve("exit 0");
+			await settleLink();
+			expect(agent.delivered).toEqual(["exit 0"]);
+		});
+
+		it("the idle cap skips an agent that owns running work and parks the next one", async () => {
+			const agent = adoptWorking("Work-Capped", { idleTtlMs: 0, maxIdleAgents: 1 });
+			const command = startJob("Work-Capped");
+			const next = adoptWorking("Work-Next", { idleTtlMs: 0, maxIdleAgents: 1 });
+			await settleLink();
+			expect(isLive("Work-Capped")).toBe(true);
+			expect(agent.disposeCalls()).toBe(0);
+			expect(registry.get("Work-Next")).toMatchObject({ status: "parked", session: null });
+			expect(next.disposeCalls()).toBe(1);
+
+			command.resolve("exit 0");
+			await settleLink();
+			expect(agent.delivered).toEqual(["exit 0"]);
+		});
+
+		it("keeps every idle agent over the cap while each owns running work, and reads their work at most once per idle time", async () => {
+			vi.useFakeTimers();
+			const ids = ["Work-Full-A", "Work-Full-B", "Work-Full-C"];
+			const commands = ids.map(id => startJob(id));
+			const agents = ids.map(id => adoptWorking(id, { idleTtlMs: TTL, maxIdleAgents: 1 }));
+			await settleLink();
+			expect(ids.every(isLive)).toBe(true);
+			const reads = vi.spyOn(jobs, "getRunningJobs");
+			// Three idle times in thirty steps: a check that did not wait for the idle time would read at each step.
+			for (let step = 0; step < 30; step++) {
+				vi.advanceTimersByTime(TTL / 10);
+				await settleLink();
+			}
+			expect(ids.every(isLive)).toBe(true);
+			expect(reads.mock.calls.length).toBeGreaterThan(0);
+			expect(reads.mock.calls.length).toBeLessThanOrEqual(ids.length * 3);
+
+			// The longest-idle agent's work ends: the cap parks it, the two others still own work.
+			reads.mockClear();
+			commands[0].resolve("exit 0");
+			await settleLink();
+			expect(reads).toHaveBeenCalled();
+			expect(agents[0].delivered).toEqual(["exit 0"]);
+			expect(registry.get("Work-Full-A")).toMatchObject({ status: "parked", session: null });
+			expect(["Work-Full-B", "Work-Full-C"].every(isLive)).toBe(true);
+		});
+
+		it("a kill still disposes an agent that owns running work, which ends the work", async () => {
+			using dir = TempDir.createSync("omp-lifecycle-killed-with-work-");
+			const command = startJob("Work-Killed");
+			const agent = workingSessionStub("Work-Killed", jobs, registry);
+			registerIdleSub("Work-Killed", agent.session, dir.join("Work-Killed.jsonl"));
+			lifecycle.adopt("Work-Killed", { idleTtlMs: TTL });
+
+			expect(await lifecycle.release("Work-Killed", undefined, { tombstone: true })).toBe(true);
+			expect(agent.disposeCalls()).toBe(1);
+			expect(registry.get("Work-Killed")).toMatchObject({ status: "aborted", session: null });
+			expect(jobs.getRunningJobs({ ownerId: "Work-Killed" })).toEqual([]);
+			command.resolve("too late");
+			await settleLink();
+			expect(agent.delivered).toEqual([]);
+		});
+
+		it("keeps an idle parent and an idle child while the child's subagent runs, and its result reaches the child", async () => {
+			vi.useFakeTimers();
+			const parent = adoptWorking("Tree-Parent");
+			const child = adoptWorking("Tree-Child", { parentId: "Tree-Parent" });
+			const grandchild = startJob("Tree-Child", "Tree-Grandchild");
+			await idleFor(3);
+			expect(["Tree-Parent", "Tree-Child"].every(isLive)).toBe(true);
+			expect(parent.disposeCalls() + child.disposeCalls()).toBe(0);
+
+			grandchild.resolve("the grandchild's report");
+			await settleLink();
+			expect(child.delivered).toEqual(["the grandchild's report"]);
+		});
+
+		it("parks the agent once the idle time passes anew after its work ended and its result was handled", async () => {
+			vi.useFakeTimers();
+			const agent = adoptWorking("Work-Ended");
+			const command = startJob("Work-Ended");
+			await idleFor(1);
+			vi.advanceTimersByTime(TTL / 2);
+			expect(isLive("Work-Ended")).toBe(true);
+
+			command.resolve("exit 0");
+			await settleLink();
+			expect(agent.delivered).toEqual(["exit 0"]);
+			vi.advanceTimersByTime(TTL - 1);
+			await settleLink();
+			expect(isLive("Work-Ended")).toBe(true);
+			vi.advanceTimersByTime(1);
+			await settleLink();
+			expect(registry.get("Work-Ended")).toMatchObject({ status: "parked", session: null });
+			expect(agent.disposeCalls()).toBe(1);
+		});
+
+		it("a park by the idle time ends a watch that never heard the work end, and a revived session is watched afresh", async () => {
+			vi.useFakeTimers();
+			// The session's home reports no change when its work ends, as a mirror that publishes none.
+			const subscriptions = { opened: 0, open: 0 };
+			const unheard = <T extends SessionStub>(stub: T): T => {
+				Object.assign(stub.session, {
+					subscribeWakeState: () => {
+						subscriptions.opened++;
+						subscriptions.open++;
+						return () => {
+							subscriptions.open--;
+						};
+					},
+				});
+				return stub;
+			};
+			const first = unheard(workingSessionStub("Work-Unheard", jobs, registry));
+			let revived: (SessionStub & { delivered: string[] }) | undefined;
+			sub("Work-Unheard", { session: first.session, status: "idle" });
+			lifecycle.adopt("Work-Unheard", {
+				idleTtlMs: TTL,
+				revive: async () => {
+					revived = unheard(workingSessionStub("Work-Unheard", jobs, registry));
+					return revived.session;
+				},
+			});
+			const command = startJob("Work-Unheard");
+			await idleFor(1);
+			expect(isLive("Work-Unheard")).toBe(true);
+			expect(subscriptions).toEqual({ opened: 1, open: 1 });
+
+			command.resolve("exit 0");
+			await settleLink();
+			expect(first.delivered).toEqual(["exit 0"]);
+			await idleFor(1);
+			expect(registry.get("Work-Unheard")).toMatchObject({ status: "parked", session: null });
+			expect(first.disposeCalls()).toBe(1);
+			expect(subscriptions).toEqual({ opened: 1, open: 0 });
+
+			const live = await lifecycle.ensureLive("Work-Unheard");
+			if (!revived) throw new Error("the reviver did not run");
+			expect(live).toBe(revived.session);
+			const again = startJob("Work-Unheard");
+			await idleFor(2);
+			expect(isLive("Work-Unheard")).toBe(true);
+			expect(subscriptions).toEqual({ opened: 2, open: 1 });
+			again.resolve("exit 0");
+			await settleLink();
+			expect(revived.delivered).toEqual(["exit 0"]);
+		});
+
+		it("parks an idle agent whose work holds no result for it, as any idle agent", async () => {
+			vi.useFakeTimers();
+			const agent = adoptWorking("Free-Agent");
+			// A finished job whose result it received, an observe-only watcher without an end, and an idle child.
+			const finished = startJob("Free-Agent");
+			finished.resolve("exit 0");
+			startJob("Free-Agent", undefined, false);
+			const child = adoptWorking("Free-Child", { parentId: "Free-Agent" });
+			await settleLink();
+			expect(agent.delivered).toEqual(["exit 0"]);
+
+			await idleFor(1);
+			expect(registry.get("Free-Agent")).toMatchObject({ status: "parked", session: null });
+			expect(registry.get("Free-Child")).toMatchObject({ status: "parked", session: null });
+			expect(agent.disposeCalls() + child.disposeCalls()).toBe(2);
+		});
+
+		it("keeps a session homed on another thread past its idle time while a job it owns runs on main", async () => {
+			vi.useFakeTimers();
+			const remote = workerHomedSession("Work-Remote", jobs);
+			registerIdleSub("Work-Remote", remote.session);
+			lifecycle.adopt("Work-Remote", { idleTtlMs: TTL });
+			startJob("Work-Remote");
+			remote.answer.resolve(false);
+			await idleFor(2);
+			expect(registry.get("Work-Remote")).toMatchObject({ status: "idle", session: remote.session });
+			expect(remote.calls).not.toContain("dispose");
 		});
 	});
 
