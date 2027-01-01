@@ -2338,7 +2338,6 @@ mod read {
 	/// count while a value holds them ([`Kept::give`]), no longer as input
 	/// held ([`Position::held`]).
 	fn give(pos: &Position, value: Val) -> Option<io::Result<Val>> {
-		pos.kept.give(&value);
 		Some(Ok(value))
 	}
 }
