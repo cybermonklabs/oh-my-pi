@@ -36,9 +36,11 @@ function resolveRepoBiome(): string | null {
 
 const repoBiome = resolveRepoBiome();
 const linux = process.platform === "linux";
+const windows = process.platform === "win32";
+const LEFT_GROUP = " (Linux only: on macOS the supervisor reaches only the run's process group)";
 /** The system C compiler, which builds {@link writeZombieLeaderCli}'s process; null where there is none. */
 const cc = linux ? Bun.which("cc") : null;
-const ccSkip = cc ? "" : " (skipped: no C compiler)";
+const ccSkip = linux && !cc ? " (skipped: no C compiler)" : "";
 const MiB = 1024 * 1024;
 
 let tmp: TempDir;
@@ -697,12 +699,11 @@ console.log(JSON.stringify({
 
 // Each run here has a 600 s deadline unless the test is about the deadline, so only the mechanism under test can end
 // it inside the test's window. A stop grants 1 s before its SIGKILL, and a window that waits for a stop leaves several
-// seconds over that for a loaded host (3 s was seen exceeded once). These tests read liveness from `/proc`
-// (`helpers/run-marks.ts`), so they run on Linux; the macOS sequence is the group mode that
-// `packages/utils/test/bounded-run.test.ts` runs on Linux.
+// seconds over that for a loaded host (3 s was seen exceeded once). These tests read liveness through
+// `helpers/run-marks.ts`, on Linux and on macOS.
 const LONG = { timeoutMs: 600_000 } satisfies LinterCliLimits;
 
-describe.skipIf(!linux)("BiomeClient bounds on the Biome process tree", () => {
+describe.skipIf(windows)("BiomeClient bounds on the Biome process tree", () => {
 	// B1. Planted fault: the runner ends only the supervisor's direct child (the wrapper).
 	test("an aborted lint ends the wrapper and the Biome binary under it, and rejects", async () => {
 		const { command, ready } = writeWrappedBiome("biome-wrapped-hang", HANG);
@@ -743,23 +744,29 @@ describe.skipIf(!linux)("BiomeClient bounds on the Biome process tree", () => {
 		expect(afterTerm).toBeLessThan(2_000);
 	}, 30_000);
 
-	test("a run whose CLI exits while a process it started lives on ends with the CLI's result and leaves nothing", async () => {
-		const exited = path.join(dir, "straggler.exited");
-		const command = writeFakeExecutable(
-			dir,
-			"biome-straggler",
-			`require("node:child_process").spawn("sleep", ["600"], { stdio: "ignore", detached: true }).unref();
+	for (const ownSession of [false, true]) {
+		test.skipIf(ownSession && !linux)(
+			`a run whose CLI exits while a process it started lives on${ownSession ? " in a session of its own" : ""} ends with the CLI's result and leaves nothing${ownSession ? LEFT_GROUP : ""}`,
+			async () => {
+				const exited = path.join(dir, "straggler.exited");
+				const command = writeFakeExecutable(
+					dir,
+					"biome-straggler",
+					`require("node:child_process").spawn("sleep", ["600"], { stdio: "ignore", detached: ${ownSession} }).unref();
 process.stdout.write("done");
 require("node:fs").writeFileSync(${JSON.stringify(exited)}, "");
 `,
-		);
-		const run = runLinterCli(command, [], dir, undefined, LONG);
-		await waitForFile(exited);
-		const outcome = await settleWithin(run, 8_000);
+				);
+				const run = runLinterCli(command, [], dir, undefined, LONG);
+				await waitForFile(exited);
+				const outcome = await settleWithin(run, 8_000);
 
-		expect(outcome).toEqual({ status: "fulfilled", value: { stdout: "done", stderr: "", exitCode: 0 } });
-		expect(markedPids(marked.mark)).toEqual([]);
-	}, 30_000);
+				expect(outcome).toEqual({ status: "fulfilled", value: { stdout: "done", stderr: "", exitCode: 0 } });
+				expect(markedPids(marked.mark)).toEqual([]);
+			},
+			30_000,
+		);
+	}
 
 	// B2. Planted fault: the client returns [] on `exceeded`.
 	test("the time limit ends a lint whose caller never aborts, and the lint fails", async () => {
@@ -869,16 +876,20 @@ require("node:fs").writeFileSync(${JSON.stringify(exited)}, "");
 		expect(biomeWarnings).toEqual([expect.stringContaining("memory cap")]);
 	}, 30_000);
 
-	test("a process orphaned into a session of its own still counts toward the memory cap", async () => {
-		const { command } = writeWrappedBiome("biome-orphaned-allocate", ALLOCATE, { orphan: true, ownSession: true });
-		const result = await runLinterCli(command, [], dir, undefined, { ...LONG, maxRssBytes: 128 * MiB });
+	test.skipIf(!linux)(
+		`a process orphaned into a session of its own still counts toward the memory cap${LEFT_GROUP}`,
+		async () => {
+			const { command } = writeWrappedBiome("biome-orphaned-allocate", ALLOCATE, { orphan: true, ownSession: true });
+			const result = await runLinterCli(command, [], dir, undefined, { ...LONG, maxRssBytes: 128 * MiB });
 
-		expect(result.exceeded).toBe("memory");
-		expect(markedPids(marked.mark)).toEqual([]);
-	}, 30_000);
+			expect(result.exceeded).toBe("memory");
+			expect(markedPids(marked.mark)).toEqual([]);
+		},
+		30_000,
+	);
 
-	test.skipIf(!cc)(
-		`a process whose main thread exited still counts toward the memory cap${ccSkip}`,
+	test.skipIf(!linux || !cc)(
+		`a process whose main thread exited still counts toward the memory cap (Linux only: the process watches its own /proc stat)${ccSkip}`,
 		async () => {
 			const command = writeZombieLeaderCli("biome-zombie-leader", 320);
 			const result = await runLinterCli(command, [], dir, undefined, { ...LONG, maxRssBytes: 256 * MiB });
@@ -901,37 +912,45 @@ require("node:fs").writeFileSync(${JSON.stringify(exited)}, "");
 
 	// B4. Planted fault: the supervisor ignores the host's death. Nothing else can end the run within 3 s: its deadline
 	// is 600 s and the binary never exits.
-	test.each([
-		["process.exit", 0],
-		["a Ctrl-C during shutdown", 130],
-	] as const)(
-		"%s of the process that runs the lint ends a SIGTERM-ignoring Biome binary in a session of its own",
-		async (exit, code) => {
-			const { command, ready } = writeWrappedBiome("biome-exit-own-session", IGNORE_TERM + HANG, {
-				ownSession: true,
-			});
-			const host = await lintFromHost(
-				command,
-				ready,
-				exit === "process.exit" ? "process.exit(0);" : CTRL_C_DURING_SHUTDOWN,
-			);
+	for (const ownSession of [false, true]) {
+		test.skipIf(ownSession && !linux).each([
+			["process.exit", 0],
+			["a Ctrl-C during shutdown", 130],
+		] as const)(
+			`%s of the process that runs the lint ends a SIGTERM-ignoring Biome binary ${ownSession ? `in a session of its own${LEFT_GROUP}` : "in the run's process group"}`,
+			async (exit, code) => {
+				const { command, ready } = writeWrappedBiome(
+					ownSession ? "biome-exit-own-session" : "biome-exit-group",
+					IGNORE_TERM + HANG,
+					{
+						ownSession,
+					},
+				);
+				const host = await lintFromHost(
+					command,
+					ready,
+					exit === "process.exit" ? "process.exit(0);" : CTRL_C_DURING_SHUTDOWN,
+				);
 
-			expect(host.exitCode, host.stderr).toBe(code);
-			expect(await survivorsAfter(marked.mark, 3_000)).toEqual([]);
-		},
-		60_000,
-	);
+				expect(host.exitCode, host.stderr).toBe(code);
+				expect(await survivorsAfter(marked.mark, 3_000)).toEqual([]);
+			},
+			60_000,
+		);
+	}
 
 	// B5 (round-9 finding 2). Planted fault: the hard stop kills a listed set once and returns, without the loop that
 	// ends at ECHILD. The worker left the run's group and holds a child of its own before the host dies, so a single
 	// listing of the supervisor's children cannot hold that child whatever the timing: it moves to the supervisor only
 	// once the worker is dead.
-	test("a worker that left the run's group, and what it starts with setsid() once the host is gone, are all ended", async () => {
-		const ready = path.join(dir, "late-setsid.ready");
-		const worker = path.join(dir, "late-setsid.sh");
-		fs.writeFileSync(
-			worker,
-			`#!/bin/sh
+	test.skipIf(!linux)(
+		`a worker that left the run's group, and what it starts with setsid() once the host is gone, are all ended${LEFT_GROUP}`,
+		async () => {
+			const ready = path.join(dir, "late-setsid.ready");
+			const worker = path.join(dir, "late-setsid.sh");
+			fs.writeFileSync(
+				worker,
+				`#!/bin/sh
 trap '' TERM
 setsid sh -c 'trap "" TERM; exec sleep 600' &
 : > "${ready}"
@@ -939,18 +958,20 @@ while kill -0 "$HOST_PID" 2>/dev/null; do sleep 0.01; done
 setsid sh -c 'trap "" TERM; sleep 600 & exec sleep 600' &
 exec sleep 600
 `,
-		);
-		fs.chmodSync(worker, 0o755);
-		const command = writeFakeExecutable(
-			dir,
-			"biome-late-setsid",
-			`require("node:child_process").spawn("setsid", [${JSON.stringify(worker)}], { stdio: "ignore" });\n${IGNORE_TERM}${HANG}`,
-		);
-		const host = await lintFromHost(command, ready, "process.exit(0);");
+			);
+			fs.chmodSync(worker, 0o755);
+			const command = writeFakeExecutable(
+				dir,
+				"biome-late-setsid",
+				`require("node:child_process").spawn("setsid", [${JSON.stringify(worker)}], { stdio: "ignore" });\n${IGNORE_TERM}${HANG}`,
+			);
+			const host = await lintFromHost(command, ready, "process.exit(0);");
 
-		expect(host.exitCode, host.stderr).toBe(0);
-		expect(await survivorsAfter(marked.mark, 3_000)).toEqual([]);
-	}, 60_000);
+			expect(host.exitCode, host.stderr).toBe(0);
+			expect(await survivorsAfter(marked.mark, 3_000)).toEqual([]);
+		},
+		60_000,
+	);
 });
 
 /**
@@ -1042,7 +1063,7 @@ int main(int argc, char **argv) {
 	return command;
 }
 
-describe.skipIf(!linux)("SwiftLintClient bounds", () => {
+describe.skipIf(windows)("SwiftLintClient bounds", () => {
 	const swiftlint = (command: string, limits: LinterCliLimits) =>
 		new SwiftLintClient(
 			{ command: "swiftlint", fileTypes: [".swift"], rootMarkers: [], resolvedCommand: command },
@@ -1099,7 +1120,7 @@ function failSupervisors(): { swapped: () => number; restore: () => void } {
 	return { swapped: () => swapped, restore: () => spawn.mockRestore() };
 }
 
-describe.skipIf(!linux)("linter runs whose supervisor fails", () => {
+describe.skipIf(windows)("linter runs whose supervisor fails", () => {
 	// B7. Planted fault: a failed supervisor read as a failed CLI run, so the lint reports the file clean.
 	test("a SwiftLint run whose supervisor fails rejects as unverified", async () => {
 		const supervisors = failSupervisors();
@@ -1152,12 +1173,12 @@ describe.skipIf(!linux)("linter runs whose supervisor fails", () => {
 // The supervisor's environment carries each of the linter's variables as `OMP_BOUNDED_RUN_ENV_<n>=NAME=value`, so a
 // variable whose `NAME=value` is 131,060 bytes fits the linter's own exec (Linux takes at most 131,071 bytes and a NUL
 // per string) but not the supervisor's.
-describe.skipIf(!linux)("linter runs whose supervisor cannot start", () => {
+describe.skipIf(windows)("linter runs whose supervisor cannot start", () => {
 	const HUGE_ENV = "OMP_BIOME_TEST_HUGE";
 
 	// B8. Planted fault: a supervisor that cannot start read as a failed CLI run, so the lint reports the file clean.
-	test.each(["Biome lint", "SwiftLint"] as const)(
-		"a %s run whose supervisor cannot start rejects as unverified",
+	test.skipIf(!linux).each(["Biome lint", "SwiftLint"] as const)(
+		"a %s run whose supervisor cannot start rejects as unverified (Linux only: an exec takes at most 128 KiB per string)",
 		async linter => {
 			const command = writeFakeExecutable(dir, "linter-never-run", PRINT_REPORT);
 			Bun.env[HUGE_ENV] = "x".repeat(131_060 - HUGE_ENV.length - 1);
@@ -1197,8 +1218,8 @@ describe.skipIf(!linux)("linter runs whose supervisor cannot start", () => {
 	// B9. On the Windows path (process.platform reads win32, so runBounded runs the linter itself) the same holds.
 	// Planted fault: the Windows path throws the spawn error, so the lint rejects as if its supervisor could not start.
 	test.each([
-		["Biome lint", "linux"],
-		["SwiftLint", "linux"],
+		["Biome lint", process.platform],
+		["SwiftLint", process.platform],
 		["Biome lint", "win32"],
 		["SwiftLint", "win32"],
 	] as const)(
