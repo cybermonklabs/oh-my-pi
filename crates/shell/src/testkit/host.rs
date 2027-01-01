@@ -351,57 +351,65 @@ const DRAIN_BLOCKED_MS: u32 = 2_000;
 /// Deterministic test host.
 pub struct FakeHost {
 	/// The filesystem.
-	pub fs:      MemFs,
+	pub fs:         MemFs,
 	/// Captured fd 1.
-	pub stdout:  Capture,
+	pub stdout:     Capture,
 	/// Captured fd 2.
-	pub stderr:  Capture,
-	stdin:       Arc<Mutex<StdinBytes>>,
-	tools:       Vec<(BString, ToolFn)>,
-	natives:     Vec<Native>,
+	pub stderr:     Capture,
+	stdin:          Arc<Mutex<StdinBytes>>,
+	tools:          Vec<(BString, ToolFn)>,
+	natives:        Vec<Native>,
 	/// The natives answer only after a `PATH` search found nothing
 	/// ([`FakeHost::natives_as_fallback`]).
-	fallback:    bool,
+	fallback:       bool,
 	/// [`crate::bash::Host::defers_to_path`]'s answer
 	/// ([`FakeHost::with_path_deferral`]).
-	defer:       Option<fn(&BStr, &[BString]) -> bool>,
+	defer:          Option<fn(&BStr, &[BString]) -> bool>,
 	/// Every event, as JSON, in emission order.
-	pub events:  Vec<serde_json::Value>,
+	pub events:     Vec<serde_json::Value>,
 	/// Gets every event too ([`FakeHost::with_event_sink`]).
-	sink:        Option<Arc<dyn EventSink>>,
-	verdict:     Option<VerdictFn>,
-	clock:       Arc<AtomicU64>,
+	sink:           Option<Arc<dyn EventSink>>,
+	verdict:        Option<VerdictFn>,
+	clock:          Arc<AtomicU64>,
 	/// Armed timers (virtual time; see [`FakeHost::fire_next_timer`]).
-	timers:      Arc<Mutex<Vec<Arc<TimerSlot>>>>,
-	rng:         Rng,
-	storm:       Option<(f64, u64)>,
+	timers:         Arc<Mutex<Vec<Arc<TimerSlot>>>>,
+	rng:            Rng,
+	storm:          Option<(f64, u64)>,
 	/// `$$`.
-	pub pid:     u32,
+	pub pid:        u32,
 	/// Every native task started: its name and the `umask` it was given
 	/// ([`Invocation::umask`]).
-	pub starts:  Vec<(BString, u32)>,
-	spawner:     Option<SpawnFutureFn>,
-	census:      Arc<Census>,
-	pipe_tap:    Option<Arc<dyn PipeTap>>,
+	pub starts:     Vec<(BString, u32)>,
+	spawner:        Option<SpawnFutureFn>,
+	census:         Arc<Census>,
+	pipe_tap:       Option<Arc<dyn PipeTap>>,
 	/// [`Host::child_opens`](crate::bash::Host::child_opens) answers this.
-	child_opens: bool,
+	child_opens:    bool,
+	/// [`Host::forks_have_processes`](crate::bash::Host::forks_have_processes)
+	/// answers this ([`FakeHost::with_fork_processes`]).
+	fork_processes: bool,
+	/// Every OS signal asked of the host
+	/// ([`Host::signal_process`](crate::bash::Host::signal_process)): the
+	/// target and the signal (`None` probes). Each is refused as
+	/// unsupported, as the default refuses it.
+	pub signalled:  Vec<(i32, Option<crate::bash::Signal>)>,
 	/// The login database [`Host::logins`](crate::bash::Host::logins)
 	/// reports (`None`: none, `Unsupported`).
-	pub logins:  Option<crate::bash::Logins>,
+	pub logins:     Option<crate::bash::Logins>,
 	/// Stdout keeps writes until they are settled
 	/// ([`Self::with_buffered_stdout`]).
-	buffered:    bool,
+	buffered:       bool,
 	/// Stderr too, into stdout's capture: one pipe for fds 1 and 2
 	/// ([`Self::with_buffered_output`]).
-	merged:      bool,
+	merged:         bool,
 	/// Signals whose disposition the host cannot change:
 	/// [`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)
 	/// answers `false` for them, as for a signal ignored on entry.
-	pub fixed:   crate::bash::SigSet,
+	pub fixed:      crate::bash::SigSet,
 	/// Every disposition the shell asked for
 	/// ([`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)), in
 	/// order: the signal and the action (`None`: the default back).
-	pub asked:   Vec<(Signal, Option<BString>)>,
+	pub asked:      Vec<(Signal, Option<BString>)>,
 }
 
 impl Default for FakeHost {
@@ -414,32 +422,34 @@ impl FakeHost {
 	/// Host with an empty `MemFs` and no callouts.
 	pub fn new() -> Self {
 		Self {
-			fs:          MemFs::new(),
-			stdout:      Capture::default(),
-			stderr:      Capture::default(),
-			stdin:       Arc::default(),
-			tools:       Vec::new(),
-			natives:     Vec::new(),
-			fallback:    false,
-			defer:       None,
-			events:      Vec::new(),
-			sink:        None,
-			verdict:     None,
-			clock:       Arc::new(AtomicU64::new(0)),
-			timers:      Arc::new(Mutex::new(Vec::new())),
-			rng:         Rng::new(1),
-			storm:       None,
-			pid:         4242,
-			starts:      Vec::new(),
-			spawner:     None,
-			census:      Arc::new(Census::default()),
-			pipe_tap:    None,
-			child_opens: false,
-			logins:      None,
-			buffered:    false,
-			merged:      false,
-			fixed:       crate::bash::SigSet::EMPTY,
-			asked:       Vec::new(),
+			fs:             MemFs::new(),
+			stdout:         Capture::default(),
+			stderr:         Capture::default(),
+			stdin:          Arc::default(),
+			tools:          Vec::new(),
+			natives:        Vec::new(),
+			fallback:       false,
+			defer:          None,
+			events:         Vec::new(),
+			sink:           None,
+			verdict:        None,
+			clock:          Arc::new(AtomicU64::new(0)),
+			timers:         Arc::new(Mutex::new(Vec::new())),
+			rng:            Rng::new(1),
+			storm:          None,
+			pid:            4242,
+			starts:         Vec::new(),
+			spawner:        None,
+			census:         Arc::new(Census::default()),
+			pipe_tap:       None,
+			child_opens:    false,
+			fork_processes: false,
+			signalled:      Vec::new(),
+			logins:         None,
+			buffered:       false,
+			merged:         false,
+			fixed:          crate::bash::SigSet::EMPTY,
+			asked:          Vec::new(),
 		}
 	}
 
@@ -500,6 +510,14 @@ impl FakeHost {
 	/// spawn back, one that is dropped spawns nothing.
 	pub fn with_spawn_future(mut self, spawn: SpawnFutureFn) -> Self {
 		self.spawner = Some(spawn);
+		self
+	}
+
+	/// Say that each fork has a process of its own, which starts the fork's
+	/// programs ([`Host::forks_have_processes`](crate::bash::Host::forks_have_processes)):
+	/// a start asked for may run its program before it is answered.
+	pub fn with_fork_processes(mut self) -> Self {
+		self.fork_processes = true;
 		self
 	}
 
@@ -796,6 +814,15 @@ impl crate::bash::Host for FakeHost {
 
 	fn pipe_tap(&mut self, _unit: Option<crate::bash::JobToken>) -> Option<Arc<dyn PipeTap>> {
 		self.pipe_tap.clone()
+	}
+
+	fn forks_have_processes(&self) -> bool {
+		self.fork_processes
+	}
+
+	fn signal_process(&mut self, pid: i32, signal: Option<crate::bash::Signal>) -> io::Result<()> {
+		self.signalled.push((pid, signal));
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	fn child_opens(&mut self, _path: &BStr) -> bool {

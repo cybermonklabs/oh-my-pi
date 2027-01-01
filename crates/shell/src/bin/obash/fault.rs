@@ -35,12 +35,14 @@ use std::{
 	path::PathBuf,
 };
 
+#[cfg(any(unix, test))]
+use omp_shell::process::relaunch::bits_of_set;
 use omp_shell::{
 	bash::{
 		Budget, Cx, Engine, EngineConfig, EventMask, ExtError, ExternalizeReport, Lost, MemStore,
-		Platform, RestoreError, RestoreOpts, RunId, Shell, SigSet, Signal, Step, StoreError, Vpid,
+		RestoreError, RestoreOpts, RunId, Shell, SigSet, Step, StoreError, Vpid,
 	},
-	process::{Callouts, NativeHost, wait_runnable},
+	process::{Callouts, NativeHost, relaunch::set_of_bits, wait_runnable},
 	sys::Parker,
 	testkit::Rng,
 };
@@ -259,7 +261,10 @@ impl Stats {
 	/// Count a skipped snapshot once per kind of loss it reported.
 	fn skip(&mut self, lost: &[Lost]) {
 		self.skipped += 1;
-		if lost.iter().any(|l| matches!(l, Lost::Ext { .. })) {
+		if lost
+			.iter()
+			.any(|l| matches!(l, Lost::Ext { .. } | Lost::Start { .. }))
+		{
 			self.skipped_ext += 1;
 		}
 		if lost.iter().any(|l| matches!(l, Lost::Task { .. })) {
@@ -396,23 +401,6 @@ impl Resume {
 	pub const fn mask(&self) -> EventMask {
 		EventMask::from_bits(self.events)
 	}
-}
-
-/// OS signal numbers of `set` as bits (n - 1).
-#[cfg(any(unix, test))]
-fn bits_of_set(set: SigSet) -> u64 {
-	set.iter()
-		.map(|sig| sig.number(Platform::current()))
-		.filter(|n| (1..=64).contains(n))
-		.fold(0, |bits, n| bits | (1u64 << (n - 1)))
-}
-
-/// The signals whose OS numbers are the bits (n - 1) of `bits`.
-fn set_of_bits(bits: u64) -> SigSet {
-	(1..=64u8)
-		.filter(|n| bits & (1u64 << (n - 1)) != 0)
-		.filter_map(|n| Signal::from_number(n, Platform::current()))
-		.fold(SigSet::EMPTY, SigSet::with)
 }
 
 /// A shell and everything a restore replaces, as the run loop owns it.
@@ -679,6 +667,25 @@ impl Injector {
 				Step::Idle => break 0,
 			}
 		};
+		// What the shell leaves running goes on, as in the process host
+		// ([`Shell::leave`]); with no faults.
+		shell.leave();
+		while shell.outlived(&mut Cx { host: &mut host, store: &mut store }) {
+			NativeHost::dispatch_signals(&shell.control(), root);
+			callouts.poll(&mut shell, &mut host, &mut store);
+			match shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default()) {
+				Step::Done { run, status } => callouts.on_done(&shell, run, status),
+				Step::Call { id, call } => {
+					callouts.on_call(&mut shell, &mut host, &mut store, id, call);
+				},
+				Step::Blocked | Step::Paused => {
+					wait_runnable(&mut self.parker, &shell, root, &callouts);
+				},
+				Step::Yield => self.parker.poll_exits(),
+				Step::SuspendReady => {},
+				Step::Idle => break,
+			}
+		}
 		host.flush()?;
 		Ok(status)
 	}
@@ -900,194 +907,11 @@ fn suspend(
 /// the re-exec.
 #[cfg(unix)]
 mod os {
-	use std::{
-		ffi::OsString,
-		fs,
-		io::{self, Read, Seek, SeekFrom, Write},
-		os::{
-			fd::{AsRawFd, FromRawFd},
-			unix::process::CommandExt,
-		},
-		path::PathBuf,
-		ptr,
+	use std::{ffi::OsString, io, os::unix::process::CommandExt, path::PathBuf};
+
+	pub use omp_shell::process::relaunch::{
+		block_signals, image_fd, read_image, reset_ignored, set_signal_mask,
 	};
-
-	/// Bits (n - 1) of the signals 1..=64 in `set`.
-	#[cfg_attr(
-		target_os = "macos",
-		expect(clippy::trivially_copy_pass_by_ref, reason = "a sigset_t is 128 bytes on Linux")
-	)]
-	fn bits_of(set: &libc::sigset_t) -> u64 {
-		let mut bits = 0;
-		for n in 1..=64 {
-			// SAFETY: sigismember only reads the initialized set; a number the
-			// platform does not have answers -1.
-			if unsafe { libc::sigismember(set, n) } == 1 {
-				bits |= 1u64 << (n - 1);
-			}
-		}
-		bits
-	}
-
-	/// The set of signals whose bits (n - 1) are set in `bits`.
-	#[cfg(not(any(target_os = "linux", target_os = "android")))]
-	fn set_of(bits: u64) -> libc::sigset_t {
-		// SAFETY: sigset_t is plain data; sigemptyset initializes it.
-		let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-		// SAFETY: the set is valid and writable.
-		unsafe { libc::sigemptyset(&raw mut set) };
-		for n in 1..=64 {
-			if bits & (1u64 << (n - 1)) != 0 {
-				// SAFETY: as above; a number the platform lacks fails harmlessly.
-				unsafe { libc::sigaddset(&raw mut set, n) };
-			}
-		}
-		set
-	}
-
-	/// Block every signal in this thread (they stay pending, and pending
-	/// signals survive `exec`); the previous mask.
-	pub fn block_signals() -> io::Result<u64> {
-		// SAFETY: plain data, initialized by sigfillset.
-		let mut all: libc::sigset_t = unsafe { std::mem::zeroed() };
-		// SAFETY: the set is valid and writable.
-		unsafe { libc::sigfillset(&raw mut all) };
-		// SAFETY: plain data, written by pthread_sigmask.
-		let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
-		// SAFETY: both sets are valid for the call.
-		let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old) };
-		if rc != 0 {
-			return Err(io::Error::from_raw_os_error(rc));
-		}
-		Ok(bits_of(&old))
-	}
-
-	/// Set this thread's signal mask to the signals in `bits`.
-	///
-	/// On Linux with the system call on the kernel's 64-signal set, which
-	/// `bits` is: glibc's `sigaddset` refuses its internal signals 32 and 33
-	/// and its `pthread_sigmask` leaves them out of a set it sets, so either
-	/// would drop a block of them that [`block_signals`] read.
-	pub fn set_signal_mask(bits: u64) -> io::Result<()> {
-		#[cfg(any(target_os = "linux", target_os = "android"))]
-		{
-			// SAFETY: the kernel only reads the set; the old mask is not
-			// wanted.
-			let rc = unsafe {
-				libc::syscall(
-					libc::SYS_rt_sigprocmask,
-					libc::SIG_SETMASK,
-					&raw const bits,
-					ptr::null_mut::<u64>(),
-					size_of::<u64>(),
-				)
-			};
-			if rc == 0 {
-				Ok(())
-			} else {
-				Err(io::Error::last_os_error())
-			}
-		}
-		#[cfg(not(any(target_os = "linux", target_os = "android")))]
-		{
-			let set = set_of(bits);
-			// SAFETY: the set is valid; the old mask is not wanted.
-			let rc =
-				unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
-			if rc == 0 {
-				Ok(())
-			} else {
-				Err(io::Error::from_raw_os_error(rc))
-			}
-		}
-	}
-
-	/// Give every signal that is ignored now but not in `entry` (bits n - 1)
-	/// its default disposition: an `exec` keeps what `trap ''` ignored, and
-	/// the restored traps must not mistake it for ignored on entry.
-	pub fn reset_ignored(entry: u64) -> io::Result<()> {
-		for n in 1..=64 {
-			if entry & (1u64 << (n - 1)) != 0 || n == libc::SIGKILL || n == libc::SIGSTOP {
-				continue;
-			}
-			// SAFETY: plain data, written by sigaction on success.
-			let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-			// SAFETY: a null new action only queries; numbers the platform
-			// lacks fail with EINVAL.
-			if unsafe { libc::sigaction(n, ptr::null(), &raw mut current) } != 0
-				|| current.sa_sigaction != libc::SIG_IGN
-			{
-				continue;
-			}
-			// SAFETY: plain data; SIG_DFL with an empty mask is a valid action.
-			let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
-			default.sa_sigaction = libc::SIG_DFL;
-			// SAFETY: the mask is valid and writable.
-			unsafe { libc::sigemptyset(&raw mut default.sa_mask) };
-			// SAFETY: a valid action for a signal the query accepted.
-			if unsafe { libc::sigaction(n, &raw const default, ptr::null_mut()) } != 0 {
-				return Err(io::Error::last_os_error());
-			}
-			omp_shell::sys::dispositions_changed();
-		}
-		Ok(())
-	}
-
-	/// An fd above the standard streams, without close-on-exec, reading
-	/// `bytes` from the start: an unlinked temp file (no name outlives the
-	/// hand-over).
-	pub fn image_fd(bytes: &[u8]) -> io::Result<i32> {
-		let pid = std::process::id();
-		let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-		for dir in [std::env::temp_dir(), PathBuf::from("/tmp")] {
-			for n in 0..16u32 {
-				let path = dir.join(format!(".obash-frames-{pid}-{n}"));
-				let mut file = match fs::OpenOptions::new()
-					.read(true)
-					.write(true)
-					.create_new(true)
-					.open(&path)
-				{
-					Ok(file) => file,
-					Err(err) => {
-						let taken = err.kind() == io::ErrorKind::AlreadyExists;
-						last = err;
-						if taken {
-							continue;
-						}
-						break;
-					},
-				};
-				fs::remove_file(&path)?;
-				file.write_all(bytes)?;
-				file.seek(SeekFrom::Start(0))?;
-				// F_DUPFD: the lowest free fd ≥ 10, close-on-exec clear (a
-				// closed standard stream would otherwise get the image).
-				// SAFETY: the fd is open; the duplicate is owned by the caller
-				// and handed to the next process image.
-				let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 10) };
-				if fd < 0 {
-					return Err(io::Error::last_os_error());
-				}
-				return Ok(fd);
-			}
-		}
-		Err(last)
-	}
-
-	/// Read the image from the inherited `fd` and close it.
-	pub fn read_image(fd: i32) -> io::Result<Vec<u8>> {
-		// SAFETY: F_GETFD only reads the descriptor flags.
-		if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
-			return Err(io::Error::last_os_error());
-		}
-		// SAFETY: the predecessor process image opened this fd for this one
-		// alone; nothing in this process has taken it over.
-		let mut file = unsafe { fs::File::from_raw_fd(fd) };
-		let mut bytes = Vec::new();
-		file.read_to_end(&mut bytes)?;
-		Ok(bytes)
-	}
 
 	/// `exec` the running binary (same `argv[0]`) with `args`; returns only
 	/// on failure. Linux re-executes `/proc/self/exe`, so a binary replaced

@@ -4775,7 +4775,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			}
 			match res {
 				Ok(()) => {
-					let saves = match top_frame(vp).scratch.take() {
+					let mut saves = match top_frame(vp).scratch.take() {
 						Some(mut sc) => {
 							// The `{var}`s go with the saved fds to the `Spawn`.
 							let saves = sc.io.as_mut().map_or_default(|io| Saves {
@@ -4787,6 +4787,12 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 						},
 						None => Saves::default(),
 					};
+					if forked {
+						// Made without undo (bash's `RX_UNDOABLE` unset): what they
+						// replaced is let go now, and the fork's exit, its EXIT trap
+						// too, still sees them.
+						saves.fds.clear();
+					}
 					top_frame(vp).redirs.push(saves);
 					Flow::Next
 				},
@@ -6905,6 +6911,9 @@ fn pipeline_job(
 	if reserve {
 		k.stage_vpids.push((job, vpids));
 	}
+	// bash forks the stages from the shell: the job's vproc, between them
+	// here, is no process of their line ([`super::ForkLinks::skip`]).
+	k.forks.skip(job);
 	let pipefail = state::option(&mut k.root, cx.store, vp, OptId::Pipefail).unwrap_or(false);
 	Some(JobProcs { list, pipefail })
 }
@@ -7195,6 +7204,20 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 				}
 				if in_place {
 					child.zsh_state().in_place = true;
+				}
+				// zsh runs a fork's last `( … )` in the fork's own process
+				// ([`super::killed::zsh_fork_exec`]): it has none of its own.
+				if info.kind == SpawnKind::Subshell
+					&& !in_place
+					&& super::killed::zsh_fork_exec(
+						k,
+						cx,
+						vp,
+						op,
+						Some(info.end),
+						super::killed::zsh_files(vp),
+					) {
+					child.zsh_state().in_fork = true;
 				}
 				// zsh's job process runs its pipeline's last stage itself
 				// (`last1`), and a `( … )` there runs in that process without a

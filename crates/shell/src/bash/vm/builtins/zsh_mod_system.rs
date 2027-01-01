@@ -1059,10 +1059,24 @@ pub fn sysparams(ex: &mut Expander<'_, '_>) -> X<Vec<(BString, BString)>> {
 		_ => ex.k.shell_pid,
 	};
 	// The root shell is the process; a subshell is a vproc of its own
-	// (its id, as `$BASHPID` shows it), its parent the vproc that made it.
+	// (its id, as `$BASHPID` shows it), its parent the vproc that made it;
+	// where the host gives forks processes of their own, those processes'
+	// pids, and a `( … )` the root runs in place of itself is the root's.
 	let (pid, ppid) = match ex.vp.parent {
 		None => (shell_pid, ex.cx.host.ppid()),
-		Some(parent) => (ex.vp.vpid.0, parent.0),
+		Some(parent) => match ex.k.fork_pid(ex.cx.host, ex.vp.vpid) {
+			Some(pid) => {
+				let up = ex.k.fork_chain(ex.vp.vpid).get(1).copied();
+				let ppid = up
+					.and_then(|up| ex.k.fork_pid(ex.cx.host, up))
+					.unwrap_or(shell_pid);
+				(pid, ppid)
+			},
+			None if ex.k.fork_chain(ex.vp.vpid).is_empty() && ex.cx.host.forks_have_processes() => {
+				(shell_pid, ex.cx.host.ppid())
+			},
+			None => (ex.vp.vpid.0, parent.0),
+		},
 	};
 	let procsubst = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshProcsubstPid))? {
 		Some(Record::Misc(v)) => v.clone(),

@@ -610,6 +610,14 @@ pub fn leader_of(k: &Kernel, vpid: Vpid) -> Option<Vpid> {
 	}
 }
 
+/// Whether the processes of vproc `vpid` are in the shell's own OS process
+/// group: always without job control; with it, those of a command
+/// substitution ([`leader_of`] `None`), where each job has a group of its
+/// own.
+pub fn in_shell_group(k: &Kernel, vpid: Vpid) -> bool {
+	k.jobctl.pgrp.is_none() || leader_of(k, vpid).is_none()
+}
+
 /// Set vproc `vpid`'s job ([`leader_of`]); kept only under job control.
 pub fn set_leader(k: &mut Kernel, vpid: Vpid, leader: Option<Vpid>) {
 	if k.jobctl.pgrp.is_none() {
@@ -1816,9 +1824,10 @@ impl Shell {
 
 	/// The interactive shell is leaving (zsh `zexit`): its terminal notices
 	/// go out first, then their deferred continues reach their jobs.
-	/// Under `hup`, running jobs get `SIGHUP`, and the terminal goes back
-	/// to the process group the shell came from. These final writes wait
-	/// on the caller's thread: no scheduler runs after this call.
+	/// Under `hup`, running jobs get `SIGHUP` (their vprocs as the host steps
+	/// what the shell leaves running, [`Shell::leave`]), and the terminal
+	/// goes back to the process group the shell came from. These final
+	/// writes wait on the caller's thread.
 	pub fn leave_job_control(&mut self, cx: &mut Cx<'_>) {
 		let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
 		loop {
@@ -1849,19 +1858,27 @@ impl Shell {
 				.unwrap_or(false)
 			&& jobbing(&mut self.k, cx);
 		if hup {
-			let targets: Vec<u32> = self.procs[i]
+			let targets: Vec<(JobId, Option<u32>)> = self.procs[i]
 				.jobs
 				.iter()
 				.filter(|j| j.own() && !j.nohup && j.state == JobState::Running)
-				.filter_map(|j| group(&self.k, j.vpid))
+				.map(|j| (j.id, group(&self.k, j.vpid)))
 				.collect();
 			let mut killed = 0;
-			for pgid in targets {
-				if let Ok(pgid) = i32::try_from(pgid)
-					&& pgid != pgrp.mine
-					&& cx.host.signal_process(-pgid, Some(Signal::Hup)).is_ok()
-				{
+			for (job, pgid) in targets {
+				let signalled = match pgid.and_then(|g| i32::try_from(g).ok()) {
+					Some(pgid) if pgid == pgrp.mine => false,
+					Some(pgid) => cx.host.signal_process(-pgid, Some(Signal::Hup)).is_ok(),
+					// zsh's job is a process of its own, the leader of its
+					// group: one the engine runs in itself is that too.
+					None => true,
+				};
+				if signalled {
 					killed += 1;
+					// The job's vprocs are in its group: queued, the hangup
+					// reaches them as the host steps what the shell leaves
+					// running ([`Shell::leave`]).
+					self.control().signal(SigTarget::Job(job), Signal::Hup);
 				}
 			}
 			if killed > 0 {
