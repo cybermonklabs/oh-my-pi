@@ -257,7 +257,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		let failed = match target(ctx, &operand, send, Some(posix)) {
 			Ok(Some(t)) => {
 				let own = t == SigTarget::Vpid(ctx.vp.vpid);
-				if own && send == Send::Signal(Signal::Chld) {
+				if own && send == Send::Signal(Signal::Chld) && false {
 					// zsh's handler takes a `CHLD` the shell sends itself and
 					// runs no trap: it runs that trap as a job ends (`zhandler`,
 					// `update_job`).
