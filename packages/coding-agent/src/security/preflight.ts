@@ -48,18 +48,27 @@ export interface SecurityGitAdapter {
 	untracked(cwd: string, signal?: AbortSignal): Promise<string[]>;
 }
 
+/** The scan is a command the user waits on: a git read that is slow under load must not fail it. */
+function commandGit(cwd: string) {
+	return vcs.git(cwd, { commandDeadline: true });
+}
+
+function requireCommandGit(cwd: string) {
+	return vcs.requireGit(cwd, { commandDeadline: true });
+}
+
 export const DEFAULT_SECURITY_GIT_ADAPTER: SecurityGitAdapter = {
 	root: async (cwd, signal) => {
 		signal?.throwIfAborted();
 		return vcs.git(cwd)?.info().repoRoot ?? null;
 	},
-	headSha: async (cwd, signal) => (await vcs.git(cwd)?.headSha(signal)) ?? null,
-	resolveRef: async (cwd, refName, signal) => (await vcs.git(cwd)?.resolveRef(refName, signal)) ?? null,
-	diffTree: (cwd, base, head, signal) => vcs.requireGit(cwd).diffTree(base, head, false, signal),
+	headSha: async (cwd, signal) => (await commandGit(cwd)?.headSha(signal)) ?? null,
+	resolveRef: async (cwd, refName, signal) => (await commandGit(cwd)?.resolveRef(refName, signal)) ?? null,
+	diffTree: (cwd, base, head, signal) => requireCommandGit(cwd).diffTree(base, head, false, signal),
 	status: (cwd, signal) =>
-		vcs.requireGit(cwd).statusPorcelain({ untracked: "all", pathspecs: undefined, nulTerminated: false }, signal),
-	files: (cwd, signal) => vcs.requireGit(cwd).lsFiles(false, false, signal),
-	untracked: (cwd, signal) => vcs.requireGit(cwd).lsFiles(true, true, signal),
+		requireCommandGit(cwd).statusPorcelain({ untracked: "all", pathspecs: undefined, nulTerminated: false }, signal),
+	files: (cwd, signal) => requireCommandGit(cwd).lsFiles(false, false, signal),
+	untracked: (cwd, signal) => requireCommandGit(cwd).lsFiles(true, true, signal),
 };
 
 export class StaleSecurityScanPlanError extends Error {

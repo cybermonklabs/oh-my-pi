@@ -2,13 +2,14 @@
 
 use std::{
 	borrow::Cow,
+	cell::Cell,
 	collections::{BTreeMap, BTreeSet, HashSet},
 	ffi::{OsStr, OsString},
 	fs,
 	io::{self, Read, Write},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
-	sync::OnceLock,
+	sync::{Arc, Condvar, Mutex, PoisonError},
 };
 
 use gix::bstr::{BString, ByteSlice};
@@ -313,8 +314,14 @@ impl GitRepo {
 		let selected_tree = (reconcile.is_some() && !options.no_verify)
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
+		// Set when this commit's `git --exec-path` probe gave no answer: its
+		// later hooks do not wait for git again.
+		let exec_path_failed = Cell::new(false);
+		let hook = |name: &str, args: &[&OsStr]| {
+			run_commit_hook(self, &repo, name, args, options, &exec_path_failed)
+		};
 		if !options.no_verify {
-			run_commit_hook(self, &repo, "pre-commit", &[], options)?;
+			hook("pre-commit", &[])?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
@@ -404,19 +411,13 @@ impl GitRepo {
 		let _ = fs::write(&commit_editmsg, message);
 		if git_like {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
-			run_commit_hook(
-				self,
-				&repo,
-				"prepare-commit-msg",
-				&[message_file.path.as_os_str(), OsStr::new("message")],
-				options,
-			)?;
+			hook("prepare-commit-msg", &[message_file.path.as_os_str(), OsStr::new("message")])?;
 			// Under git `$1` is `COMMIT_EDITMSG`, so a later hook reading that
 			// file sees this hook's edit.
 			let _ = fs::copy(&message_file.path, &commit_editmsg);
 		}
 		if !options.no_verify {
-			run_commit_hook(self, &repo, "commit-msg", &[message_file.path.as_os_str()], options)?;
+			hook("commit-msg", &[message_file.path.as_os_str()])?;
 		}
 		let mut message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
@@ -482,15 +483,16 @@ impl GitRepo {
 		} else {
 			Vec::new()
 		};
-		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
+		let _ = hook("post-commit", &[]);
 		Ok((id.to_hex().to_string(), notes))
 	}
 
-	/// The commit `HEAD` names, `None` while it is unborn.
+	/// The commit `HEAD` names, `None` while it is unborn. A reftable
+	/// repository reads it under the commit deadline, not the render one.
 	fn head_commit(&self, repo: &gix::Repository) -> Result<Option<gix::hash::ObjectId>> {
 		if self.is_reftable() {
 			return self
-				.head_sha()?
+				.head_sha_within(super::cli::COMMAND_TIMEOUT)?
 				.map(|sha| parse_object_id(&sha, "git commit read HEAD"))
 				.transpose();
 		}
@@ -506,7 +508,7 @@ impl GitRepo {
 	fn commit_id(&self, repo: &gix::Repository, rev: &str) -> Result<gix::hash::ObjectId> {
 		if self.is_reftable() {
 			let sha = self
-				.resolve_ref(&format!("{rev}^{{commit}}"))?
+				.resolve_ref_within(&format!("{rev}^{{commit}}"), super::cli::COMMAND_TIMEOUT)?
 				.ok_or_else(|| Error::ObjectNotFound { spec: rev.to_owned() })?;
 			return parse_object_id(&sha, "git commit resolve expected HEAD");
 		}
@@ -522,7 +524,7 @@ impl GitRepo {
 			return resolve_tree(repo, treeish);
 		}
 		let sha = self
-			.resolve_ref(&format!("{treeish}^{{tree}}"))?
+			.resolve_ref_within(&format!("{treeish}^{{tree}}"), super::cli::COMMAND_TIMEOUT)?
 			.ok_or_else(|| Error::ObjectNotFound { spec: treeish.to_owned() })?;
 		parse_object_id(&sha, "git read-tree")
 	}
@@ -554,7 +556,7 @@ impl GitRepo {
 				return Ok(());
 			}
 			// Only a lost swap moves HEAD; anything else keeps git's error.
-			let actual = self.head_sha()?;
+			let actual = self.head_sha_within(super::cli::COMMAND_TIMEOUT)?;
 			if actual != old.map(|id| id.to_hex().to_string()) {
 				return Err(Error::HeadMoved { expected: commit_head_label(old), actual });
 			}
@@ -1710,6 +1712,8 @@ const SESSION_HOOK_ENV: [(&str, &str); 3] =
 
 /// Run a commit hook; `index_path` is exported as `GIT_INDEX_FILE` when the
 /// commit is built from an alternate index, as `git commit --only` does.
+/// `exec_path_failed` is the commit's record of a failed `git --exec-path`
+/// probe (see [`git_exec_path`]).
 ///
 /// Like `git commit`, the hook's stdout goes to its stderr: a rejection
 /// carries both streams, interleaved, in the `stderr` of [`Error::Cli`], so
@@ -1721,13 +1725,14 @@ fn run_commit_hook(
 	name: &str,
 	args: &[&OsStr],
 	options: &CommitOptions,
+	exec_path_failed: &Cell<bool>,
 ) -> Result<()> {
 	let configured = hook_configured(repo, name);
 	let mut command = match repository.hook_path_in(repo, name)? {
 		// Windows CreateProcess cannot execute a shebang script directly.
 		Some(hook) if !configured && !cfg!(windows) => {
 			let mut command = Command::new(hook);
-			export_git_exec_path(&mut command, repository.root());
+			export_git_exec_path(&mut command, repository.root(), exec_path_failed);
 			command
 		},
 		None if !configured => return Ok(()),
@@ -1794,8 +1799,8 @@ fn run_commit_hook(
 /// `PATH`. Formatters test the variable to detect hook mode and otherwise stage
 /// the whole worktree diff. Both stay inherited when [`git_exec_path`] has no
 /// answer.
-fn export_git_exec_path(command: &mut Command, cwd: &Path) {
-	let Some(exec_path) = git_exec_path(cwd) else {
+fn export_git_exec_path(command: &mut Command, cwd: &Path, failed: &Cell<bool>) {
+	let Some(exec_path) = git_exec_path(cwd, failed) else {
 		return;
 	};
 	// Git keeps the exported value verbatim, but anchors the PATH entry
@@ -1812,21 +1817,113 @@ fn export_git_exec_path(command: &mut Command, cwd: &Path) {
 /// `GIT_EXEC_PATH` verbatim, bytes intact, else the installation's built-in
 /// directory. `None` when git cannot report the built-in directory or reports
 /// one that is not UTF-8, which the captured output can only hold lossily.
-fn git_exec_path(cwd: &Path) -> Option<OsString> {
+///
+/// Only a directory that git reported is kept, for the process. One probe
+/// runs at a time, and a hook that needs the answer while a probe runs waits
+/// for that probe and takes its answer, also when it gave none, even if a
+/// later probe starts before it wakes. A probe that gives no answer (git could
+/// not start, ran out of time or was killed) is not kept, as one slow start
+/// under load must not take the variable from every later hook: a commit that
+/// asks after it ended starts another. It sets `failed`, the record of one
+/// commit, in each commit that took it, so that the later hooks of that
+/// commit do not wait for git again.
+fn git_exec_path(cwd: &Path, failed: &Cell<bool>) -> Option<OsString> {
 	if let Some(path) = std::env::var_os("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
 		return Some(path);
 	}
-	static BUILT_IN: OnceLock<Option<String>> = OnceLock::new();
-	BUILT_IN
-		.get_or_init(|| {
-			let args = ["--exec-path".to_owned()];
-			let out = super::cli::run_sync(cwd, &args, super::cli::SYNC_TIMEOUT).ok()?;
-			let path = out.stdout.trim_end_matches(['\r', '\n']);
-			(out.exit_code == 0 && !path.is_empty() && !path.contains(char::REPLACEMENT_CHARACTER))
-				.then(|| path.to_owned())
-		})
-		.as_ref()
-		.map(OsString::from)
+	static STATE: Mutex<ExecPath> = Mutex::new(ExecPath { built_in: None, running: None });
+	let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+	if state.built_in.is_some() || failed.get() {
+		return state.built_in.as_ref().map(OsString::from);
+	}
+	let answer = if let Some(probe) = state.running.clone() {
+		drop(state);
+		#[cfg(test)]
+		tests::after_probe_joined();
+		probe.answer()
+	} else {
+		let probe = Arc::new(ExecPathProbe::default());
+		state.running = Some(Arc::clone(&probe));
+		drop(state);
+		// Git runs without the lock, so a caller can join the probe meanwhile.
+		let mut end = EndProbe { state: &STATE, probe, answer: None };
+		// Hooks run on the commit path, which has no render deadline.
+		let args = ["--exec-path".to_owned()];
+		end.answer = super::cli::run_sync(cwd, &args, super::cli::COMMAND_TIMEOUT)
+			.ok()
+			.filter(|out| out.exit_code == 0)
+			.map(|out| out.stdout.trim_end_matches(['\r', '\n']).to_owned())
+			.filter(|path| !path.is_empty() && !path.contains(char::REPLACEMENT_CHARACTER));
+		end.answer.clone()
+	};
+	failed.set(answer.is_none());
+	answer.map(OsString::from)
+}
+
+/// What the commit hooks of this process know of git's exec directory.
+struct ExecPath {
+	/// The directory that a probe reported, kept for the process.
+	built_in: Option<String>,
+	/// The probe that runs. A caller that asks meanwhile holds this probe and
+	/// waits for its answer alone.
+	running:  Option<Arc<ExecPathProbe>>,
+}
+
+/// One `git --exec-path` probe: its answer once it ended.
+#[derive(Default)]
+struct ExecPathProbe {
+	answer: Mutex<ProbeAnswer>,
+	ended:  Condvar,
+}
+
+/// Where one probe is.
+#[derive(Default)]
+enum ProbeAnswer {
+	/// Git runs.
+	#[default]
+	Running,
+	/// The probe ended, with the directory that git reported or without one.
+	Ended(Option<String>),
+}
+
+impl ExecPathProbe {
+	/// The answer of this probe, once it ended.
+	fn answer(&self) -> Option<String> {
+		let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+		loop {
+			if let ProbeAnswer::Ended(path) = &*answer {
+				return path.clone();
+			}
+			answer = self
+				.ended
+				.wait(answer)
+				.unwrap_or_else(PoisonError::into_inner);
+		}
+	}
+}
+
+/// Ends the running probe when its caller is done with git, also by a panic,
+/// so that its waiters wake. Under the state lock it keeps a directory that
+/// git reported, takes the probe out of the state and gives its answer to its
+/// waiters, so a later caller starts another probe only after that.
+struct EndProbe<'a> {
+	state:  &'a Mutex<ExecPath>,
+	probe:  Arc<ExecPathProbe>,
+	answer: Option<String>,
+}
+
+impl Drop for EndProbe<'_> {
+	fn drop(&mut self) {
+		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		state.running = None;
+		state.built_in.clone_from(&self.answer);
+		*self
+			.probe
+			.answer
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner) = ProbeAnswer::Ended(self.answer.clone());
+		self.probe.ended.notify_all();
+	}
 }
 
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
@@ -6772,12 +6869,25 @@ mod tests {
 	/// Compare native and helper hook environments with an unset, relative, or
 	/// non-UTF-8 `GIT_EXEC_PATH`. The PATH entry must work even after the hook
 	/// changes directories, and the exported bytes must stay intact.
+	///
+	/// The native side runs the `git` in git's exec directory: a wrapper
+	/// script that comes first on `PATH` can change the `PATH` that git, and
+	/// so its hooks, get.
 	#[cfg(unix)]
 	#[test]
 	fn commit_hooks_see_git_exec_path_like_git_commit() {
 		use std::os::unix::ffi::OsStrExt;
 		const TEST: &str = "git::mutate::tests::commit_hooks_see_git_exec_path_like_git_commit";
+		const NATIVE_GIT: &str = "OMP_VCS_HOOK_EXEC_PATH_NATIVE_GIT";
 		if std::env::var_os("OMP_VCS_HOOK_EXEC_PATH_CHILD").is_none() {
+			let exec_dir = Command::new("git")
+				.arg("--exec-path")
+				.env_remove("GIT_EXEC_PATH")
+				.output()
+				.unwrap();
+			assert!(exec_dir.status.success(), "{exec_dir:?}");
+			let native_git =
+				Path::new(std::str::from_utf8(&exec_dir.stdout).unwrap().trim_end()).join("git");
 			let relative = OsStr::new("relative-git-exec");
 			let non_utf8 = OsStr::from_bytes(b"/tmp/git-exec-\xff");
 			for exec_path in [None, Some(relative), Some(non_utf8)] {
@@ -6785,6 +6895,7 @@ mod tests {
 				command
 					.args(["--exact", TEST])
 					.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
+					.env(NATIVE_GIT, &native_git)
 					.env_remove("GIT_EXEC_PATH");
 				if let Some(exec_path) = exec_path {
 					command.env("GIT_EXEC_PATH", exec_path);
@@ -6814,7 +6925,14 @@ mod tests {
 				log.display()
 			),
 		);
-		git(&root, &["commit", "-q", "--allow-empty", "-m", "native"]);
+		let native_git = std::env::var_os(NATIVE_GIT).unwrap();
+		let status = Command::new(native_git)
+			.arg("-C")
+			.arg(&root)
+			.args(["commit", "-q", "--allow-empty", "-m", "native"])
+			.status()
+			.unwrap();
+		assert!(status.success(), "native commit: {status}");
 		let native = fs::read(&log).unwrap();
 		assert!(!native.starts_with(b"unset\n"), "{}", String::from_utf8_lossy(&native));
 		let alt = alternate_index(&temp);
@@ -6826,6 +6944,469 @@ mod tests {
 			})
 			.unwrap();
 		assert_eq!(fs::read(&log).unwrap(), native);
+	}
+
+	/// A `git` for the front of a child's `PATH`. Before a command with an
+	/// argument in `$OMP_VCS_SLOW_GIT_ARGS`, it sleeps past the render
+	/// deadline, as git can on a loaded host. Then it runs the first program
+	/// named `git` on `$OMP_VCS_SLOW_GIT_PATH`, the `PATH` it was put in front
+	/// of. It is one process from start to end, so a runner that kills it at
+	/// a deadline leaves nothing behind.
+	///
+	/// For a slow command it also appends the arguments to
+	/// `$OMP_VCS_SLOW_GIT_LOG`, if set. While the file that
+	/// `$OMP_VCS_SLOW_GIT_KILL` names exists, a slow command kills itself with
+	/// `SIGKILL` after its sleep, as the host can kill a git.
+	#[cfg(unix)]
+	const SLOW_GIT: &str = r#"#!/usr/bin/env perl
+use strict;
+use warnings;
+
+my %slow = map { $_ => 1 } split ' ', ($ENV{OMP_VCS_SLOW_GIT_ARGS} // '');
+if (grep { $slow{$_} } @ARGV) {
+	if (defined(my $log = $ENV{OMP_VCS_SLOW_GIT_LOG})) {
+		open(my $fh, '>>', $log) or die "slow git: $log: $!\n";
+		print $fh "@ARGV\n";
+		close($fh) or die "slow git: $log: $!\n";
+	}
+	select(undef, undef, undef, $ENV{OMP_VCS_SLOW_GIT_SECONDS});
+	my $kill = $ENV{OMP_VCS_SLOW_GIT_KILL};
+	kill('KILL', $$) if defined($kill) && -e $kill;
+}
+for my $dir (split /:/, $ENV{OMP_VCS_SLOW_GIT_PATH}, -1) {
+	my $git = ($dir eq '' ? '.' : $dir) . '/git';
+	next unless -f $git && -x _;
+	exec { $git } 'git', @ARGV;
+	die "slow git: $git: $!\n";
+}
+die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
+"#;
+
+	/// Runs the test `test` again in a child with `env`, and with [`SLOW_GIT`],
+	/// written into `dir`, first on `PATH` and slow for the git arguments in
+	/// `slow_args`. Fails unless the child runs that test and it passes.
+	///
+	/// The shim looks git up on this process's `PATH`, led by a directory
+	/// whose `git` is a file but no program: a lookup that takes the first
+	/// file named `git` fails every test that uses the shim.
+	#[cfg(unix)]
+	fn run_with_slow_git(test: &str, dir: &Path, slow_args: &str, env: &[(&str, &OsStr)]) {
+		let path = std::env::var_os("PATH").unwrap();
+		let not_git = dir.join("not-git");
+		fs::create_dir(&not_git).unwrap();
+		fs::write(not_git.join("git"), "not a program\n").unwrap();
+		let mut lookup = vec![not_git];
+		lookup.extend(std::env::split_paths(&path));
+		let bin = dir.join("slow-bin");
+		fs::create_dir(&bin).unwrap();
+		crate::testprog::write(&bin.join("git"), SLOW_GIT);
+		let mut paths = vec![bin];
+		paths.extend(std::env::split_paths(&path));
+		let output = Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", test])
+			.env("PATH", std::env::join_paths(paths).unwrap())
+			.env("OMP_VCS_SLOW_GIT_PATH", std::env::join_paths(lookup).unwrap())
+			.env("OMP_VCS_SLOW_GIT_ARGS", slow_args)
+			.env("OMP_VCS_SLOW_GIT_SECONDS", (crate::git::SYNC_TIMEOUT.as_secs() + 1).to_string())
+			.env_remove("GIT_EXEC_PATH")
+			.envs(env.iter().copied())
+			.output()
+			.unwrap();
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		// A renamed test would run nothing and pass.
+		assert!(
+			output.status.success() && stdout.contains(" 1 passed;"),
+			"{stdout}{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+	}
+
+	/// [`SLOW_GIT`] leaves no process behind when a runner kills it at its
+	/// deadline, as a shell that ran `sleep` would.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn slow_git_leaves_no_process_when_killed() {
+		use std::os::unix::ffi::OsStrExt;
+		const TEST: &str = "git::mutate::tests::slow_git_leaves_no_process_when_killed";
+		const CHILD: &str = "OMP_VCS_SLOW_GIT_KILLED_CHILD";
+		let temp = tempfile::tempdir().unwrap();
+		if std::env::var_os(CHILD).is_some() {
+			let args = ["version".to_owned()];
+			// Long enough for the shim to start on a loaded host: a shim killed
+			// before it sleeps leaves nothing behind whatever it is.
+			let out =
+				super::super::cli::run_sync(temp.path(), &args, std::time::Duration::from_secs(20));
+			assert!(matches!(out, Err(Error::CliTimeout { .. })), "{out:?}");
+			let log = std::env::var_os("OMP_VCS_SLOW_GIT_LOG").unwrap();
+			let slow = fs::read_to_string(&log).unwrap_or_default();
+			assert!(slow.contains("version"), "the shim was killed before it slept: {slow:?}");
+			// What the shim starts gets this process's PATH, which names a
+			// directory that only this run has.
+			let mut entry = b"PATH=".to_vec();
+			entry.extend_from_slice(std::env::var_os("PATH").unwrap().as_bytes());
+			let this = std::process::id().to_string();
+			let left: Vec<String> = fs::read_dir("/proc")
+				.unwrap()
+				.filter_map(|proc| proc.ok()?.file_name().into_string().ok())
+				.filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && *pid != this)
+				.filter(|pid| {
+					fs::read(format!("/proc/{pid}/environ"))
+						.is_ok_and(|env| env.split(|&b| b == 0).any(|var| var == entry))
+				})
+				.collect();
+			assert!(left.is_empty(), "processes of the killed git still run: {left:?}");
+			return;
+		}
+		// Long enough that a process the shim left behind still runs when the
+		// child looks.
+		let log = temp.path().join("slow.log");
+		run_with_slow_git(TEST, temp.path(), "version", &[
+			(CHILD, OsStr::new("1")),
+			("OMP_VCS_SLOW_GIT_SECONDS", OsStr::new("120")),
+			("OMP_VCS_SLOW_GIT_LOG", log.as_os_str()),
+		]);
+	}
+
+	/// The `git --exec-path` probe for commit hooks waits for a git that is
+	/// slower than the render deadline, and keeps only a directory that git
+	/// reported. First each git is killed by a signal after its sleep, as a
+	/// deadline or the host can kill it: the later hooks of that commit do not
+	/// ask again, and commits that wait for a probe take its failure. Then git
+	/// answers: commits that ask after the failure ask again, and commits that
+	/// ask at once share one probe.
+	#[cfg(unix)]
+	#[test]
+	fn git_exec_path_waits_for_slow_git_and_keeps_no_failed_probe() {
+		const TEST: &str =
+			"git::mutate::tests::git_exec_path_waits_for_slow_git_and_keeps_no_failed_probe";
+		const EXPECTED: &str = "OMP_VCS_EXEC_PATH_EXPECTED";
+		const LOG: &str = "OMP_VCS_SLOW_GIT_LOG";
+		const KILL: &str = "OMP_VCS_SLOW_GIT_KILL";
+		let temp = tempfile::tempdir().unwrap();
+		if let Some(expected) = std::env::var_os(EXPECTED) {
+			let log = PathBuf::from(std::env::var_os(LOG).unwrap());
+			let kill = PathBuf::from(std::env::var_os(KILL).unwrap());
+			let probes = || fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+			// Four commits that ask at once, each with its own record: what each
+			// got, and whether it recorded a failure.
+			let commits_at_once = || -> Vec<(Option<OsString>, bool)> {
+				let commits = 4;
+				let start = std::sync::Barrier::new(commits);
+				std::thread::scope(|scope| {
+					let asks: Vec<_> = (0..commits)
+						.map(|_| {
+							scope.spawn(|| {
+								start.wait();
+								let failed = Cell::new(false);
+								let answer = git_exec_path(temp.path(), &failed);
+								(answer, failed.get())
+							})
+						})
+						.collect();
+					asks.into_iter().map(|ask| ask.join().unwrap()).collect()
+				})
+			};
+			fs::write(&kill, "").unwrap();
+			let killed = Cell::new(false);
+			assert_eq!(git_exec_path(temp.path(), &killed), None);
+			assert_eq!(probes(), 1);
+			assert!(killed.get(), "the failed probe was not recorded for its commit");
+			assert_eq!(git_exec_path(temp.path(), &killed), None);
+			assert_eq!(probes(), 1, "a commit asked again after its probe failed");
+			// The killed git sleeps past the render deadline first, so the
+			// other commits ask while its probe runs.
+			let answers = commits_at_once();
+			assert_eq!(
+				probes(),
+				2,
+				"commits that waited for a failed probe started their own: {answers:?}"
+			);
+			assert!(answers.iter().all(|answer| *answer == (None, true)), "{answers:?}");
+			fs::remove_file(&kill).unwrap();
+			let answers = commits_at_once();
+			assert!(
+				answers
+					.iter()
+					.all(|(answer, failed)| answer.as_ref() == Some(&expected) && !failed),
+				"a failed probe was kept, or the slow probe ran out of time: {answers:?}"
+			);
+			assert_eq!(probes(), 3, "the commits that asked at once did not share one probe");
+			assert_eq!(git_exec_path(temp.path(), &killed), Some(expected));
+			return;
+		}
+		let expected = Command::new("git")
+			.arg("--exec-path")
+			.env_remove("GIT_EXEC_PATH")
+			.output()
+			.unwrap();
+		assert!(expected.status.success(), "{expected:?}");
+		let expected = String::from_utf8(expected.stdout).unwrap();
+		// A new process, as the answer is kept for the process.
+		run_with_slow_git(TEST, temp.path(), "--exec-path", &[
+			(EXPECTED, OsStr::new(expected.trim_end())),
+			(LOG, temp.path().join("probes").as_os_str()),
+			(KILL, temp.path().join("kill").as_os_str()),
+		]);
+	}
+
+	thread_local! {
+		/// Runs once on this thread in `git_exec_path`, after the caller
+		/// joined the running probe and before it waits for the answer.
+		static AFTER_PROBE_JOINED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+	}
+
+	/// A seam for the row below: `git_exec_path` calls it after a caller
+	/// joined the running probe, before it waits for the probe's answer.
+	pub(super) fn after_probe_joined() {
+		if let Some(hook) = AFTER_PROBE_JOINED.take() {
+			hook();
+		}
+	}
+
+	/// A commit that waits for a `git --exec-path` probe takes the answer of
+	/// that probe, though a later commit starts another probe before it wakes.
+	/// The first probe's git is killed after its sleep. A seam holds the
+	/// waiter after it joined that probe until the thread that ran the probe
+	/// has asked again, as a new commit, and started a second probe, which is
+	/// as slow as the first and which git answers. The waiter then returns the
+	/// first probe's failure while the second probe still runs.
+	#[cfg(unix)]
+	#[test]
+	fn git_exec_path_waiter_takes_the_probe_it_waited_for() {
+		const TEST: &str = "git::mutate::tests::git_exec_path_waiter_takes_the_probe_it_waited_for";
+		const EXPECTED: &str = "OMP_VCS_EXEC_PATH_EXPECTED";
+		const LOG: &str = "OMP_VCS_SLOW_GIT_LOG";
+		const KILL: &str = "OMP_VCS_SLOW_GIT_KILL";
+		let temp = tempfile::tempdir().unwrap();
+		if let Some(expected) = std::env::var_os(EXPECTED) {
+			let log = PathBuf::from(std::env::var_os(LOG).unwrap());
+			let kill = PathBuf::from(std::env::var_os(KILL).unwrap());
+			let probes = || fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+			// Waits until `count` probes have started; each then sleeps.
+			let started = |count: usize| {
+				let deadline = std::time::Instant::now() + std::time::Duration::from_mins(2);
+				while probes() < count {
+					assert!(std::time::Instant::now() < deadline, "probe {count} did not start");
+					std::thread::sleep(std::time::Duration::from_millis(20));
+				}
+			};
+			let ask = || {
+				let failed = Cell::new(false);
+				let answer = git_exec_path(temp.path(), &failed);
+				(answer, failed.get())
+			};
+			fs::write(&kill, "").unwrap();
+			let (failure, retry, waited, second_running) = std::thread::scope(|scope| {
+				// In the scope, so that a panic here lets the held waiter go.
+				let (joined_tx, joined) = std::sync::mpsc::channel();
+				let (release, released) = std::sync::mpsc::channel::<()>();
+				let first = scope.spawn(|| (ask(), ask()));
+				started(1);
+				let waiter = scope.spawn(move || {
+					AFTER_PROBE_JOINED.set(Some(Box::new(move || {
+						joined_tx.send(()).unwrap();
+						released.recv().unwrap();
+					})));
+					ask()
+				});
+				joined
+					.recv_timeout(std::time::Duration::from_mins(2))
+					.expect("the waiter did not join the running probe");
+				assert_eq!(probes(), 1, "the waiter joined a later probe");
+				// The thread of the first probe asks again, and comes first.
+				started(2);
+				fs::remove_file(&kill).unwrap();
+				release.send(()).unwrap();
+				let waited = waiter.join().unwrap();
+				let second_running = !first.is_finished();
+				let (failure, retry) = first.join().unwrap();
+				(failure, retry, waited, second_running)
+			});
+			assert_eq!(failure, (None, true));
+			assert_eq!(waited, (None, true), "the waiter took the answer of a later probe");
+			assert!(second_running, "the waiter waited for the second probe");
+			assert_eq!(retry, (Some(expected), false));
+			assert_eq!(probes(), 2);
+			return;
+		}
+		let expected = Command::new("git")
+			.arg("--exec-path")
+			.env_remove("GIT_EXEC_PATH")
+			.output()
+			.unwrap();
+		assert!(expected.status.success(), "{expected:?}");
+		let expected = String::from_utf8(expected.stdout).unwrap();
+		// A new process, as the answer is kept for the process.
+		run_with_slow_git(TEST, temp.path(), "--exec-path", &[
+			(EXPECTED, OsStr::new(expected.trim_end())),
+			(LOG, temp.path().join("probes").as_os_str()),
+			(KILL, temp.path().join("kill").as_os_str()),
+		]);
+	}
+
+	/// A reftable repository with `a` at `one\n` in its commit `base`, and at
+	/// `one\ntwo\n` in the worktree, and that commit's id. `None` when git
+	/// cannot make a reftable repository.
+	#[cfg(unix)]
+	fn reftable_fixture() -> Option<(TempDir, String)> {
+		let temp = tempfile::tempdir().unwrap();
+		let root = temp.path();
+		let init = Command::new("git")
+			.args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+			.current_dir(root)
+			.output()
+			.unwrap();
+		if !init.status.success() && String::from_utf8_lossy(&init.stderr).contains("ref-format") {
+			eprintln!("skipping reftable coverage: git does not support --ref-format");
+			return None;
+		}
+		assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
+		git(root, &["config", "user.name", "Test"]);
+		git(root, &["config", "user.email", "test@example.com"]);
+		git(root, &["config", "core.autocrlf", "false"]);
+		// A global `core.hooksPath` would move the hooks these tests install.
+		git(root, &["config", "core.hooksPath", ".git/hooks"]);
+		fs::write(root.join("a"), "one\n").unwrap();
+		git(root, &["add", "a"]);
+		git(root, &["commit", "-qm", "base"]);
+		fs::write(root.join("a"), "one\ntwo\n").unwrap();
+		let head = git(root, &["rev-parse", "HEAD"]);
+		Some((temp, head))
+	}
+
+	/// A commit, a publish of selected changes and a diff on a reftable
+	/// repository read refs through git. When a read takes longer than the
+	/// render deadline, as it can on a loaded host, they wait for it. So does
+	/// the read that tells why a commit lost its swap of HEAD. A render still
+	/// gives up.
+	#[cfg(unix)]
+	#[test]
+	fn reftable_commit_publish_and_diff_outlast_the_render_deadline() {
+		const TEST: &str =
+			"git::mutate::tests::reftable_commit_publish_and_diff_outlast_the_render_deadline";
+		const ROOT: &str = "OMP_VCS_SLOW_REFS_ROOT";
+		const HEAD: &str = "OMP_VCS_SLOW_REFS_HEAD";
+		if let (Some(root), Ok(head)) = (std::env::var_os(ROOT), std::env::var(HEAD)) {
+			let root = Path::new(&root);
+			let repo = GitRepo::require(root).unwrap();
+			assert!(repo.is_reftable());
+			// The control: a slow read outlasts the render deadline.
+			let render = repo.head();
+			assert!(matches!(render, Err(Error::CliTimeout { .. })), "{render:?}");
+			let vcs = crate::Repo::Git(std::sync::Arc::new(GitRepo::require(root).unwrap()));
+			let diff = vcs.uncommitted_diff(&[]).expect("uncommitted diff");
+			assert!(diff.contains("\n+two\n"), "{diff}");
+			assert_eq!(repo.merge_base("HEAD", "main").expect("merge-base"), Some(head.clone()));
+			let commit = repo
+				.commit_create("slow refs", &CommitOptions {
+					allow_empty: true,
+					expected_head: Some(head),
+					no_verify: true,
+					..Default::default()
+				})
+				.expect("commit");
+			// A publish of selected changes, as `commitSelection` makes it: a
+			// private index seeded from the HEAD that the draft saw, the
+			// selection applied to it, and a commit that reconciles hooks.
+			// The selection is not the worktree's change.
+			let index = root.join(".git").join("selection.index");
+			let selection = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,2 @@\n one\n+picked\n";
+			repo
+				.read_tree_keeping_sparse(&commit, &index)
+				.expect("seed private index");
+			repo
+				.apply_patch(selection, &crate::types::ApplyOptions {
+					cached: true,
+					index_path: Some(index.clone()),
+					..Default::default()
+				})
+				.expect("apply selection");
+			let (published, _) = repo
+				.commit_reconciled(
+					"selected",
+					&CommitOptions {
+						index_path: Some(index),
+						expected_head: Some(commit.clone()),
+						..Default::default()
+					},
+					selection,
+				)
+				.expect("publish");
+			assert_eq!(git(root, &["show", &format!("{published}:a")]), "one\npicked");
+			assert_eq!(git(root, &["rev-parse", &format!("{published}^")]), commit);
+			assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "one\ntwo\n");
+			// A hook moves HEAD while a commit runs, so its `update-ref` loses.
+			crate::testprog::write(
+				&root.join(".git").join("hooks").join("commit-msg"),
+				"#!/bin/sh\nexec git commit -q --allow-empty --no-verify -m moved\n",
+			);
+			let lost =
+				repo.commit_create("lost", &CommitOptions { allow_empty: true, ..Default::default() });
+			assert!(matches!(lost, Err(Error::HeadMoved { .. })), "{lost:?}");
+			return;
+		}
+		let Some((temp, head)) = reftable_fixture() else {
+			return;
+		};
+		let root = temp.path();
+		run_with_slow_git(TEST, &root.join(".git"), "symbolic-ref rev-parse merge-base", &[
+			(ROOT, root.as_os_str()),
+			(HEAD, OsStr::new(&head)),
+		]);
+		assert_eq!(git(root, &["log", "-3", "--format=%s"]), "moved\nselected\nslow refs");
+		assert_eq!(git(root, &["rev-parse", "HEAD~3"]), head);
+	}
+
+	/// The reads of a handle made for a command wait for a reftable read that
+	/// takes longer than the render deadline, as it can on a loaded host. The
+	/// bindings make such a handle for a publish, a `git://` read, a review or
+	/// a scan. The reads of a default handle still give up.
+	#[cfg(unix)]
+	#[test]
+	fn reftable_command_handle_reads_outlast_the_render_deadline() {
+		const TEST: &str =
+			"git::mutate::tests::reftable_command_handle_reads_outlast_the_render_deadline";
+		const ROOT: &str = "OMP_VCS_SLOW_HANDLE_ROOT";
+		const HEAD: &str = "OMP_VCS_SLOW_HANDLE_HEAD";
+		if let (Some(root), Ok(head)) = (std::env::var_os(ROOT), std::env::var(HEAD)) {
+			let root = Path::new(&root);
+			// The control: the default handle gives up.
+			let render = GitRepo::require(root).unwrap().head_sha();
+			assert!(matches!(render, Err(Error::CliTimeout { .. })), "{render:?}");
+			let repo = GitRepo::require(root)
+				.unwrap()
+				.with_read_timeout(crate::git::COMMAND_TIMEOUT);
+			assert!(repo.is_reftable());
+			assert_eq!(repo.head().expect("HEAD"), crate::types::HeadState::Ref {
+				ref_name: "refs/heads/main".to_owned(),
+				branch:   Some("main".to_owned()),
+				commit:   Some(head.clone()),
+			});
+			assert_eq!(repo.head_sha().expect("HEAD id"), Some(head.clone()));
+			assert_eq!(repo.current_branch().expect("branch").as_deref(), Some("main"));
+			assert_eq!(repo.resolve_ref("main").expect("resolve"), Some(head.clone()));
+			assert_eq!(repo.operation_kind().expect("operation"), None);
+			assert_eq!(repo.commit_details("HEAD").expect("details").sha, head);
+			let tree = repo.ls_tree("HEAD", &[]).expect("ls-tree");
+			assert_eq!(
+				tree
+					.iter()
+					.map(|entry| entry.path.as_str())
+					.collect::<Vec<_>>(),
+				["a"]
+			);
+			return;
+		}
+		let Some((temp, head)) = reftable_fixture() else {
+			return;
+		};
+		let root = temp.path();
+		run_with_slow_git(
+			TEST,
+			&root.join(".git"),
+			"symbolic-ref rev-parse show ls-tree ls-files",
+			&[(ROOT, root.as_os_str()), (HEAD, OsStr::new(&head))],
+		);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when

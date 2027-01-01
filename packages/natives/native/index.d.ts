@@ -7169,6 +7169,16 @@ export interface VcsGitDiscoverOptions {
    * operations that need none, such as `worktreeAdd`.
    */
   gitDirs?: boolean
+  /**
+   * Give the git that this handle's reads run the command deadline (5
+   * minutes), not the render deadline (5 seconds). Set it where the user
+   * waits on a command: a commit, a publish of selected changes, a diff or a
+   * review. On a loaded host git can take more than 5 seconds for a read,
+   * and a read that gives up fails the command or gives it a wrong answer.
+   * Leave it unset on render paths, where a stalled git must make the read
+   * fail soon.
+   */
+  commandDeadline?: boolean
 }
 
 /** Discover Git metadata without opening the repository. */

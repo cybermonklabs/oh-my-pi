@@ -97,6 +97,10 @@ export class GitAppModel {
 	#generationAbort: AbortController | null = null;
 	#aiStageAbort: AbortController | null = null;
 	#refreshTimer: NodeJS.Timeout | undefined;
+	/** The refresh that runs; calls made meanwhile join it. */
+	#refreshing: Promise<void> | null = null;
+	/** The next read of the running refresh is forced: a forced call asked for it. */
+	#refreshForced = false;
 	#statusTimer: NodeJS.Timeout | undefined;
 	#busy = false;
 	#pendingDiscard: string | null = null;
@@ -145,9 +149,33 @@ export class GitAppModel {
 
 	// ── data ───────────────────────────────────────────────────────────────
 
-	/** Re-read the repository (`force`: even when nothing changed). */
-	async refresh(force: boolean): Promise<void> {
-		if (this.#disposed) return;
+	/**
+	 * Re-read the repository (`force`: even when nothing changed). One refresh runs at a time, and a call made
+	 * while it runs joins it: the timer ticks every 2 s and a status read can take minutes on a loaded host, so
+	 * each tick would otherwise update the sidebar and reload the shown file when that read returns. A forced
+	 * call makes the running refresh read once more after, as the repository may have changed since its read
+	 * began (an action asks for it).
+	 */
+	refresh(force: boolean): Promise<void> {
+		if (this.#disposed) return Promise.resolve();
+		this.#refreshForced ||= force;
+		this.#refreshing ??= this.#refreshWhileForced();
+		return this.#refreshing;
+	}
+
+	async #refreshWhileForced(): Promise<void> {
+		try {
+			do {
+				const force = this.#refreshForced;
+				this.#refreshForced = false;
+				await this.#refreshOnce(force);
+			} while (this.#refreshForced && !this.#disposed);
+		} finally {
+			this.#refreshing = null;
+		}
+	}
+
+	async #refreshOnce(force: boolean): Promise<void> {
 		try {
 			const changed = await this.model.refresh();
 			if (!changed && !force) return;

@@ -189,7 +189,9 @@ impl Repo {
 	pub fn uncommitted_diff(&self, files: &[String]) -> Result<String> {
 		match self {
 			Self::Git(repo) => {
-				if repo.head_sha()?.is_none() {
+				// A diff, not a render: the diff itself runs under
+				// `COMMAND_TIMEOUT`, and so does the HEAD read it starts from.
+				if repo.head_sha_within(git::COMMAND_TIMEOUT)?.is_none() {
 					let unstaged = repo
 						.diff_text(&DiffOptions { files: files.to_vec(), ..DiffOptions::default() })?;
 					let staged = repo.diff_text(&DiffOptions {

@@ -297,7 +297,8 @@ export async function assertNotColocatedJj(gitRoot: string): Promise<void> {
  */
 export async function createDraft(source: DraftSource): Promise<Draft> {
 	if (vcs.isPureJj(source.cwd)) throw new Error("Selective commits need git; this is a Jujutsu workspace.");
-	const repo = vcs.git(source.cwd);
+	// The user waits on this draft: a git read that is slow under load must not fail it.
+	const repo = vcs.git(source.cwd, { commandDeadline: true });
 	if (!repo) throw new Error(`Not inside a git repository: ${source.cwd}`);
 	const root = repo.info().repoRoot;
 	await assertNotColocatedJj(root);
@@ -584,7 +585,7 @@ async function loadFile(
 			return undefined;
 		});
 		if (!stat?.isDirectory()) return "skip";
-		const module = vcs.git(absolute);
+		const module = vcs.git(absolute, { commandDeadline: true });
 		if (!module || (await fs.realpath(module.info().repoRoot)) !== (await fs.realpath(absolute))) return "skip";
 		const [before, after] = await Promise.all([repo.resolveRef(`${head.sha}:${file}`), module.headSha()]);
 		if (!before || !after) return "skip";

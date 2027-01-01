@@ -901,7 +901,15 @@ pub struct VcsGitDiscoverOptions {
 	/// walk reaches, as git does, instead of climbing to an enclosing checkout.
 	/// The repository found that way has no work tree: use it only for
 	/// operations that need none, such as `worktreeAdd`.
-	pub git_dirs: Option<bool>,
+	pub git_dirs:         Option<bool>,
+	/// Give the git that this handle's reads run the command deadline (5
+	/// minutes), not the render deadline (5 seconds). Set it where the user
+	/// waits on a command: a commit, a publish of selected changes, a diff or a
+	/// review. On a loaded host git can take more than 5 seconds for a read,
+	/// and a read that gives up fails the command or gives it a wrong answer.
+	/// Leave it unset on render paths, where a stalled git must make the read
+	/// fail soon.
+	pub command_deadline: Option<bool>,
 }
 
 /// Discover the Git checkout containing a directory.
@@ -912,13 +920,27 @@ pub fn vcs_git_discover(
 	options: Option<VcsGitDiscoverOptions>,
 ) -> Result<Option<VcsGitRepo>> {
 	let dir = Path::new(&dir);
-	let discovered = if options.and_then(|options| options.git_dirs) == Some(true) {
+	let git_dirs = options.as_ref().and_then(|options| options.git_dirs) == Some(true);
+	let command_deadline = options
+		.as_ref()
+		.and_then(|options| options.command_deadline)
+		== Some(true);
+	let discovered = if git_dirs {
 		omp_vcs::git::GitRepo::discover_with_git_dirs(dir)
 	} else {
 		omp_vcs::git::GitRepo::discover(dir)
 	};
 	discovered
-		.map(|v| v.map(|inner| VcsGitRepo { inner: Arc::new(inner) }))
+		.map(|v| {
+			v.map(|inner| {
+				let inner = if command_deadline {
+					inner.with_read_timeout(omp_vcs::git::COMMAND_TIMEOUT)
+				} else {
+					inner
+				};
+				VcsGitRepo { inner: Arc::new(inner) }
+			})
+		})
 		.map_err(|err| rich_error(env, err))
 }
 /// Discover Git metadata without opening the repository.
