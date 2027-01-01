@@ -1380,6 +1380,7 @@ impl Shell {
 					continue;
 				};
 				if let Some(state) = io.drain.as_mut()
+					&& false
 					&& state.hold.is_none()
 				{
 					state.hold = crate::bash::fd::DrainHold::of_fd(&vp.fds.handle(fd));
