@@ -196,7 +196,36 @@ async function slotFreed(host: Host, id: string): Promise<boolean> {
 	}
 }
 
+/** Waits, within {@link ANSWER_MS}, until agent `id` no longer runs a turn. */
+async function stopsRunning(id: string): Promise<void> {
+	const until = Date.now() + ANSWER_MS;
+	while (AgentRegistry.global().get(id)?.status === "running" && Date.now() < until) await Bun.sleep(10);
+}
+
 describe("write proc://<id>/kill of a running subagent", () => {
+	// The control of the checks below: with no kill, the tool's late result does start a new model request.
+	it.each([
+		["a tool of the subagent", STUCK_TASK, "Worker"],
+		["a helper of the subagent", WAITING_TASK, "Worker.Nested"],
+	])(
+		"counts the request that %s makes once the stuck tool ends, when nothing kills it",
+		async (_, task, runsTool) => {
+			await using host = await openHost();
+			await host.spawn("Worker", task);
+			await host.stuck.started;
+			expect(AgentRegistry.global().get(runsTool)?.status).toBe("running");
+			const before = host.subagentRequests();
+			expect(before).toBeGreaterThan(0);
+
+			host.stuck.finish();
+			await closed(host, "Worker");
+
+			expect(host.subagentRequests()).toBeGreaterThan(before);
+			expect(AgentRegistry.global().get("Worker")?.status).not.toBe("aborted");
+		},
+		30_000,
+	);
+
 	it("answers while a tool of the subagent ignores the abort, and the subagent runs nothing after", async () => {
 		await using host = await openHost();
 		await host.spawn("Worker", STUCK_TASK);
@@ -238,10 +267,15 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		if (answer === "no answer") return;
 		expect(answer.text).toContain("tool calls of it still run: task ");
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
+		// The helper of the killed subagent is `Worker.Nested`. Its stuck tool still runs at the answer.
+		expect(AgentRegistry.global().get("Worker.Nested")?.status).toBe("running");
 		expect(await slotFreed(host, "Worker")).toBe(true);
 
 		host.stuck.finish();
 		await closed(host, "Worker");
+		await stopsRunning("Worker.Nested");
+		// The helper's turn ends with its tool, and neither it nor the killed subagent asks the model again.
+		expect(AgentRegistry.global().get("Worker.Nested")?.status).not.toBe("running");
 		expect(host.subagentRequests()).toBe(before);
 		expect(host.stuck.calls).toBe(1);
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
