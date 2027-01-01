@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 48;
+pub const FRAMES_VERSION: u32 = 63;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -266,60 +266,66 @@ impl FdRebuild<'_> {
 /// (`state::sync_root`), so the root's image has none.
 #[derive(Serialize, Deserialize)]
 struct ProcImage {
-	vpid:          Vpid,
-	parent:        Option<Vpid>,
-	runs:          Vec<RunImage>,
-	frames:        Vec<FrameImage>,
+	vpid:            Vpid,
+	parent:          Option<Vpid>,
+	runs:            Vec<RunImage>,
+	frames:          Vec<FrameImage>,
 	/// Fd object index of every slot.
-	fds:           Vec<Option<u32>>,
+	fds:             Vec<Option<u32>>,
 	/// A subshell's own state (`None` for the root vproc).
-	fields:        Option<Fields>,
-	out:           Vec<PendingWrite>,
-	pending_traps: SigSet,
-	stopped:       bool,
-	transient:     bool,
+	fields:          Option<Fields>,
+	out:             Vec<PendingWrite>,
+	pending_traps:   SigSet,
+	stopped:         bool,
+	transient:       bool,
 	/// The fork's EXIT trap is still due; false after it starts and for
 	/// compounds bash ends with `sh_exit`.
-	exit_trap_due: bool,
-	procsubs:      Vec<(u32, i32)>,
-	coprocs:       Vec<super::proc::Coproc>,
-	restore_opts:  Vec<BString>,
+	exit_trap_due:   bool,
+	procsubs:        Vec<(u32, i32)>,
+	coprocs:         Vec<super::proc::Coproc>,
+	restore_opts:    Vec<BString>,
 	/// [`super::proc::VprocRare::chld_unreaped`].
-	chld_unreaped: Vec<Vpid>,
-	trace_base:    u32,
+	chld_unreaped:   Vec<Vpid>,
+	/// [`super::proc::VprocRare::arith_command`].
+	arith_command:   Option<BString>,
+	/// [`super::proc::VprocRare::left_stages`].
+	left_stages:     Vec<super::proc::LeftStage>,
+	/// [`super::proc::VprocRare::trap_pipestatus`].
+	trap_pipestatus: Vec<(u32, Vec<i32>)>,
+	trace_base:      u32,
 	/// `$BASH_SUBSHELL`.
-	subshell:      u32,
+	subshell:        u32,
 	/// The forking shell's loops it runs inside (`Vproc::outer_loops`).
-	outer_loops:   u16,
+	outer_loops:     u16,
 	/// `BASH_COMMAND`: the unit (written to the store) and syntax node; a
 	/// trap action that runs after the restore still names the trapped
 	/// command.
-	command:       Option<(UnitId, u32)>,
+	command:         Option<(UnitId, u32)>,
 	/// bash's `this_command_name` ([`Vproc::command_name`]).
-	command_name:  Option<super::proc::CommandName>,
+	command_name:    Option<super::proc::CommandName>,
 	/// bash's `trap_saved_exit_value` ([`Vproc::trap_saved`]).
-	trap_saved:    i32,
+	trap_saved:      i32,
 	/// Pushes onto bash's call-stack arrays.
-	calls:         Vec<super::callstack::Call>,
+	calls:           Vec<super::callstack::Call>,
 	/// The pseudo-signal traps the vproc set itself.
-	own_traps:     super::proc::OwnTraps,
+	own_traps:       super::proc::OwnTraps,
 	/// A `break` from `${ }` or `${| }` waiting for its loop: its command
 	/// may be parked.
-	pending_break: Option<super::proc::PendingBreak>,
+	pending_break:   Option<super::proc::PendingBreak>,
 	/// The signals it ignores as an asynchronous command.
-	async_ignored: super::proc::AsyncIgnored,
+	async_ignored:   super::proc::AsyncIgnored,
 	/// Current mode (the root's is also `MiscKey::Mode`).
-	mode:          ModeId,
+	mode:            ModeId,
 	/// zsh state (sticky emulation, frames' restores).
-	zsh:           Option<Box<super::proc::VprocZsh>>,
+	zsh:             Option<Box<super::proc::VprocZsh>>,
 	/// Host lineage (a detached tree stays detached after a restore).
-	lineage:       crate::bash::host::Lineage,
+	lineage:         crate::bash::host::Lineage,
 	/// A forked vproc's `$RANDOM` generator and `$SECONDS` origin.
-	clock:         Option<super::proc::Clock>,
+	clock:           Option<super::proc::Clock>,
 	/// What the vproc was parked on and the wake count then: a restored
 	/// shell schedules exactly as the externalized one would have (no
 	/// second `Blocked`, same interleaving).
-	blocked:       Option<(WaitKey, u64)>,
+	blocked:         Option<(WaitKey, u64)>,
 }
 
 /// A subshell vproc's state that the root vproc keeps in the store.
@@ -736,6 +742,9 @@ impl Shell {
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
 				chld_unreaped: p.rare().chld_unreaped.clone(),
+				arith_command: p.rare().arith_command.clone(),
+				left_stages: p.left_stages().to_vec(),
+				trap_pipestatus: p.rare().trap_pipestatus.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -1086,12 +1095,18 @@ impl Shell {
 				|| !p.coprocs.is_empty()
 				|| !p.restore_opts.is_empty()
 				|| !p.chld_unreaped.is_empty()
+				|| p.arith_command.is_some()
+				|| !p.left_stages.is_empty()
+				|| !p.trap_pipestatus.is_empty()
 			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
 				rare.chld_unreaped = p.chld_unreaped;
+				rare.arith_command = p.arith_command;
+				rare.left_stages = p.left_stages;
+				rare.trap_pipestatus = p.trap_pipestatus;
 			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;

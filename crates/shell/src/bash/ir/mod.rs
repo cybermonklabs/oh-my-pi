@@ -34,12 +34,12 @@
 //! | `Exec` | `cmds` index | – | simple command: expand, redirect, resolve, dispatch (staged, may park or call) |
 //! | `Jmp` | target | – | jump |
 //! | `BrOk` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` = 0; emits `Branch` |
-//! | `BrFail` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` ≠ 0; emits `Branch` |
+//! | `BrFail` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` ≠ 0; emits `Branch`. After an arith-`for` test (node `ArithFor`): no jump, the test decided |
 //! | `Not` | – | – | `$?` = (`$?` = 0 ? 1 : 0) |
-//! | `SetStatus` | status | – | `$?` = a |
+//! | `SetStatus` | status | – | `$?` = a; of an arith-`for` (zsh's empty test): nothing |
 //! | `Enter` | – | – | compound command starts: `CmdStart` |
 //! | `Leave` | – | – | compound command ends: `CmdEnd` |
-//! | `LoopEnter` | exit pc | continue pc | push a `while`/`until`/arith-`for` loop record |
+//! | `LoopEnter` | exit pc | continue pc | push a `while`/`until`/arith-`for` loop record (a zsh arith-`for`: `$?` = 0) |
 //! | `ForIn` | `lists` index or [`Op::POSITIONAL`] | `names` index | expand the words, push a `for` (flag [`Op::SELECT`]: `select`; flag [`Op::MULTI`]: zsh `for a b … in`, `names[b]` holds the variables separated by newlines) loop record; continue = pc+1, exit = `a` of the next op |
 //! | `ForNext` | exit pc | – | next item (`select`: print the menu, read a choice): assign the variable(s), emit `IterStart`; zsh `repeat`: count a pass; none left: jump to exit |
 //! | `LoopNote` | – | – | record `$?` as the loop status, count an iteration |
@@ -52,7 +52,7 @@
 //! | `CaseWord` | `words` index | – | expand the `case` subject (no splitting) and push it |
 //! | `CaseArm` | `pats` index | next-arm pc | match the subject against the patterns; no match: jump to `b` |
 //! | `CaseEnd` | – | – | pop the `case` subject |
-//! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true) |
+//! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true). Of an arith-`for` (node `ArithFor`): `$?` only from a substitution in it; a test (the next op its `BrFail`) that is zero jumps to that branch's target |
 //! | `CondTest` | `conds` index | – | one `[[ ]]` primary (staged: file probes are pollable) |
 //! | `FuncDef` | `funcs` index | – | define a function |
 //! | `TimeStart` | – | – | push the `time` start (bash mode: a `time ( … )`'s pair sits inside the subshell's spawn, around its body, or the body's own lone `( … )`'s) |
@@ -97,7 +97,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 29;
 
 /// Opcodes.
 #[derive(
