@@ -1980,7 +1980,7 @@ mod read {
 		/// Record the array `+` made, as [`Kept::sum`] counted it, in place of
 		/// the record of `l`, if `l` moved into it.
 		pub fn summed(&self, sum: Sum, array: &Val) {
-			if sum.moved.is_some() {
+			if false && sum.moved.is_some() {
 				let mut parts = self.parts.borrow_mut();
 				if let Some(i) = parts.iter().rposition(|part| part.of.is_array(sum.at)) {
 					let part = parts.swap_remove(i);
