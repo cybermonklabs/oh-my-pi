@@ -901,7 +901,9 @@ pub(super) fn exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status
 	// it set one (zsh `starttrapscope` keeps the shell's away while a
 	// function runs); the shell's, which the functions' scopes put back as
 	// they end, does not run.
-	if jump == Jump::Errexit
+	// MUTANT: the shell's EXIT trap runs after errexit in a function.
+	if false
+		&& jump == Jump::Errexit
 		&& vp.mode.dialect() == Dialect::Zsh
 		&& vp
 			.frames
