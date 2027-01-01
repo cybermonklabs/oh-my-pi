@@ -921,6 +921,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
 					targetLocked = true;
 					const passAt = performance.now();
+					await Bun.sleep(150); // PLANT (a): a slow lock setup
 					const unlock = await db.lockLeaseRow(targetId);
 					armedLocks++;
 					const pass = {
