@@ -1024,6 +1024,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const earlyDone = start(early, () => storage.writeText(first, transcript(ID, "early")));
 					// A poll after it, well before the expiry from the same send, a write waits its bound.
 					await sleepUntil(ref.startedAt + validityMs + pollMs);
+					// PLANT: in the first case the row's timer for the late write overruns 300 ms.
+					if (caseNo === 1) await Bun.sleep(300);
 					const late = probe();
 					const lateDone = start(late, () => storage.writeText(second, transcript(OTHER_ID, "late")));
 					// The first held beat's answer goes to the store once the validity of that beat's own send has ended.
