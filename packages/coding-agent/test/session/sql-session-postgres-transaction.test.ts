@@ -155,16 +155,16 @@ const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
 /**
- * A fence's statements, each with the session id and the holder token written in: the session's shared advisory
- * lock, then, in a statement of its own, a claimed session's held row read `FOR KEY SHARE`, or another holder's fresh
- * row of any other session. A claimed session here is {@link ID}; another session's id is any plain id a file names,
- * such as {@link CREATED}'s.
+ * A fence's statements, each with the session id and the holder token written in: the session's advisory lock
+ * (shared for a claimed session, exclusive for any other), then, in a statement of its own, a claimed session's held
+ * row read `FOR KEY SHARE`, or another holder's fresh row of any other session. A claimed session here is {@link ID};
+ * another session's id is any plain id a file names, such as {@link CREATED}'s.
  */
 const CLAIMED_ID = "[0-9a-f-]{36}";
 const PLAIN_ID = String.raw`[\w.:@+=-]+`;
-const fenceLockLiteral = (id: string): RegExp =>
+const fenceLockLiteral = (id: string, lock = "pg_advisory_xact_lock_shared"): RegExp =>
 	new RegExp(
-		String.raw`^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, ` +
+		String.raw`^SELECT pg_catalog\.${lock}\(\d+, ` +
 			String.raw`pg_catalog\.hashtext\(pg_catalog\.textcat\('[^']*:', '${id}'\)\)\)$`,
 	);
 const FENCE_LOCK_LITERAL = fenceLockLiteral(CLAIMED_ID);
@@ -177,7 +177,7 @@ const FOREIGN_LITERAL = new RegExp(
 /** A fence as a write other than an append sends it: one simple query of its two statements, in one round trip. */
 const HELD_FENCE = new RegExp(`${FENCE_LOCK_LITERAL.source.slice(0, -1)}; ${HELD_LITERAL.source.slice(1)}`);
 const FOREIGN_FENCE = new RegExp(
-	`${fenceLockLiteral(PLAIN_ID).source.slice(0, -1)}; ${FOREIGN_LITERAL.source.slice(1)}`,
+	`${fenceLockLiteral(PLAIN_ID, "pg_advisory_xact_lock").source.slice(0, -1)}; ${FOREIGN_LITERAL.source.slice(1)}`,
 );
 /** The release's statement bound: 2 s, or the login's own `statement_timeout` (its `reset_val`) when that is lower. */
 const RELEASE_BOUND =
@@ -336,6 +336,8 @@ interface FakeServer {
 	garbles: RegExp[];
 	/** How many heartbeat updates the server ran: in a one-shot each is committed with its message. */
 	renewals: number;
+	/** Messages the server runs to the end, `COMMIT` included, whose answer then lacks its last result, each once. */
+	truncates: RegExp[];
 }
 
 interface FakePostgres {
@@ -825,6 +827,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		ends: [],
 		garbles: [],
 		renewals: 0,
+		truncates: [],
 		...server,
 	};
 	const connections: Connection[] = [];
@@ -885,6 +888,14 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 					if (garbled >= 0) {
 						state.garbles.splice(garbled, 1);
 						throw serverError("08007", connection.number);
+					}
+					const truncated = state.truncates.findIndex(match => match.test(sql));
+					if (truncated >= 0) {
+						state.truncates.splice(truncated, 1);
+						return (answered as unknown as SqlSessionStorageResult[]).slice(
+							0,
+							-1,
+						) as unknown as SqlSessionStorageResult;
 					}
 					return answered;
 				} catch (err) {
@@ -1586,7 +1597,7 @@ describe("the lease", () => {
 			expect.stringMatching(TITLE_UPDATE),
 			"COMMIT",
 		]);
-		// A session this store holds no claim on: its shared lock, then the other holders' leases.
+		// A session this store holds no claim on: its exclusive lock, then the other holders' leases.
 		const unclaimed = fake.connections.length;
 		await storage.updateSessionTitle(OTHER_FILE, TITLE);
 		expect(sqls(fake.connections[unclaimed])).toEqual([
@@ -2000,6 +2011,34 @@ describe("the lease", () => {
 		const garbled = fake.connections.find(connection => connection.closes > 0);
 		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
 		expect(ends(garbled)).toEqual({ releases: 0, closes: 1 });
+		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		debug.mockRestore();
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose answer lacks its COMMIT's result, is a failed beat: no result read as the COMMIT's, the claim kept, close(), one renewal in that beat", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		// Read as the transaction's, the shifted results would put the held rows' read where the COMMIT's answer
+		// goes, and an empty result where the held rows' read goes: a claim lost that the server still holds.
+		const from = fake.server.renewals;
+		let renewalsInThatBeat: number | undefined;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const error = String((context as { error?: unknown } | undefined)?.error);
+			if (message === "SqlSessionStorage lease heartbeat failed" && error.includes("COMMIT answered nothing")) {
+				renewalsInThatBeat ??= fake.server.renewals - from;
+			}
+		});
+		fake.server.truncates.push(HEARTBEAT);
+		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the truncated heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		const closed = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(closed)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(ends(closed)).toEqual({ releases: 0, closes: 1 });
 		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		debug.mockRestore();
