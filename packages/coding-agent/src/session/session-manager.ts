@@ -4217,7 +4217,7 @@ export class SessionManager {
 			(error.expectedSize === null &&
 				!this.#keepsStored() &&
 				!this.#ownFirstPublishes(error) &&
-				(!this.#freshConflict(error) || this.#freshConflictFiles.has(path.resolve(error.path)))) ||
+				!this.#freshConflict(error)) ||
 			!sessionFile ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
