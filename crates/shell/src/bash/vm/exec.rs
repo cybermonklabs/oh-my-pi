@@ -9842,7 +9842,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			let status = vp.status;
 			zsh_return_to(k, vp, cx, status, true);
 		}
-		if in_try_list {
+		if in_try_list && false {
 			leave_for_kill(vp, Transfer::DiscardAll(1), None);
 		}
 	} else if let Some(i) = run
