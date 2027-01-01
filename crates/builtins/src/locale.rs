@@ -476,6 +476,13 @@ pub(crate) fn collation_locale_failed(host: &Host) -> bool {
 /// absent. The category `mask` names is the one set in the child, so the
 /// answer is about that category and not about `LC_CTYPE` standing in for
 /// it.
+///
+/// With glibc, a name that loads from the system's locales is loaded once
+/// and kept ([`locale_object`]) while the files it was loaded from are
+/// unchanged, so the answer is the one a fresh load gives
+/// ([`SystemFiles`]). A name that does not load, and one read through
+/// `LOCPATH`, `PATH_LOCALE` or a relative entry ([`LoadKey::here`]), is
+/// asked of libc again each time.
 #[cfg(unix)]
 pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 	// `newlocale` reads a name with `;` as `CATEGORY=name` pairs, copying it
@@ -489,16 +496,592 @@ pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 	let Ok(locale) = std::ffi::CString::new(locale) else {
 		return false;
 	};
-	// SAFETY: `locale` is a valid NUL-terminated string; a non-null result is
-	// a fresh locale object owned here and freed immediately.
-	unsafe {
-		let handle = libc::newlocale(mask, locale.as_ptr(), std::ptr::null_mut());
-		if handle.is_null() {
-			return false;
-		}
-		libc::freelocale(handle);
+	with_locale(&locale, mask, |_| ()).is_some()
+}
+
+/// A locale object `newlocale` made, freed when its last holder lets it go:
+/// the map of kept objects ([`KEPT_LOCALES`]) or a [`LocaleObject`].
+#[cfg(unix)]
+struct MadeLocale(libc::locale_t);
+
+// SAFETY: a locale object does not change once `newlocale` has made it, and
+// the calls that read one (`nl_langinfo_l`, `uselocale`, the `_l` functions)
+// may do so from any thread. Its last holder frees it, once.
+#[cfg(unix)]
+unsafe impl Send for MadeLocale {}
+
+// SAFETY: as for `Send`: nothing writes to the object once it is made.
+#[cfg(unix)]
+unsafe impl Sync for MadeLocale {}
+
+#[cfg(unix)]
+impl Drop for MadeLocale {
+	fn drop(&mut self) {
+		// SAFETY: made by `newlocale`, and this is its last holder.
+		unsafe { libc::freelocale(self.0) };
+		LOCALE_OBJECTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 	}
-	true
+}
+
+/// A locale object for one name and set of categories ([`locale_object`]),
+/// for the C library's `_l` functions or `uselocale`. One that
+/// [`locale_object`] keeps is shared by every caller that asks for it; any
+/// other is this caller's alone. The object lives while `self` does.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct LocaleObject {
+	made: Arc<MadeLocale>,
+	kept: bool,
+}
+
+#[cfg(unix)]
+impl LocaleObject {
+	/// The object, live while `self` is.
+	pub fn as_raw(&self) -> libc::locale_t {
+		self.made.0
+	}
+
+	/// Whether [`locale_object`] kept the object, so that the next call with
+	/// the same name, categories and environment finds it without a load.
+	pub fn is_kept(&self) -> bool {
+		self.kept
+	}
+}
+
+/// Everything glibc's `newlocale` reads to make a locale object besides its
+/// two arguments and the files [`SystemFiles`] names, read from this process
+/// when the object is asked for. Equal keys name the same locale data while
+/// those files are unchanged, so one kept object answers for all of them.
+///
+/// - [`LOCALE_ENV_VARS`]: the archive, and the charset aliases a codeset is
+///   compared through. A key has no `LOCPATH` or `PATH_LOCALE`
+///   ([`LoadKey::here`]).
+/// - For an empty name only: `LC_ALL`, the variable of each category in
+///   `mask`, and `LANG`, which `newlocale` resolves that name through
+///   (`_nl_find_locale`, `locale/findlocale.c`).
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LoadKey {
+	name:     std::ffi::CString,
+	mask:     libc::c_int,
+	env:      LocaleEnv,
+	resolved: Vec<Option<std::ffi::OsString>>,
+}
+
+/// The variables of [`LOCALE_ENV_VARS`] that name directories of locale
+/// files.
+#[cfg(unix)]
+const LOCALE_DIRECTORY_VARS: [&str; 2] = ["LOCPATH", "PATH_LOCALE"];
+
+#[cfg(unix)]
+impl LoadKey {
+	/// The key of `name` and `mask` in this process as it is now, or `None`
+	/// when no object is kept for them:
+	///
+	/// - A C library other than glibc: [`SystemFiles`] names what glibc
+	///   reads, and nothing else is measured.
+	/// - A directory `LOCPATH` or `PATH_LOCALE` names holds the files of
+	///   whoever set it, who builds, edits and removes them while this
+	///   process runs, in place too: with glibc 2.41, a kept object of a
+	///   locale whose `LC_CTYPE` was then truncated ended the read of its
+	///   codeset in `SIGBUS`.
+	/// - A relative entry reads data through the working directory, and
+	///   glibc finds data it holds under that relative file name from any
+	///   directory: a locale kept in one directory loaded in another that
+	///   has none.
+	fn here(name: &std::ffi::CStr, mask: libc::c_int) -> Option<Self> {
+		if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+			return None;
+		}
+		let env: LocaleEnv = LOCALE_ENV_VARS.map(|var| std::env::var_os(var).filter(|value| !value.is_empty()));
+		let directories = LOCALE_ENV_VARS.iter().zip(&env).any(|(var, value)| {
+			value.is_some() && LOCALE_DIRECTORY_VARS.contains(var)
+		});
+		if directories || needs_working_directory(&env) {
+			return None;
+		}
+		let resolved = match name.is_empty() {
+			true => std::iter::once("LC_ALL")
+				.chain(category_names(mask))
+				.chain(std::iter::once("LANG"))
+				.map(std::env::var_os)
+				.collect(),
+			false => Vec::new(),
+		};
+		Some(Self { name: name.to_owned(), mask, env, resolved })
+	}
+}
+
+/// The names of the categories in `mask`. glibc reads the mask
+/// `1 << LC_ALL` as every category (`locale/newlocale.c`).
+#[cfg(unix)]
+fn category_names(mask: libc::c_int) -> impl Iterator<Item = &'static str> {
+	let mask = match cfg!(all(target_os = "linux", target_env = "gnu")) && mask == 1 << libc::LC_ALL {
+		true => libc::LC_ALL_MASK,
+		false => mask,
+	};
+	LOCALE_CATEGORIES.iter().filter(move |(_, bit)| mask & bit != 0).map(|(category, _)| *category)
+}
+
+/// glibc's own locale directory (`_nl_default_locale_path`), its archive
+/// there (`locale/loadarchive.c`), and the file it reads locale aliases
+/// from (`LOCALE_ALIAS_PATH`, `intl/localealias.c`).
+#[cfg(unix)]
+const SYSTEM_LOCALE_DIR: &str = "/usr/lib/locale";
+#[cfg(unix)]
+const SYSTEM_LOCALE_ARCHIVE: &str = "/usr/lib/locale/locale-archive";
+#[cfg(unix)]
+const SYSTEM_LOCALE_ALIAS: &str = "/usr/share/locale/locale.alias";
+
+/// What `stat` gives for a file, which changes when the file is replaced,
+/// removed, renamed or written to.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+	dev:       u64,
+	ino:       u64,
+	size:      u64,
+	mtime:     (i64, i64),
+	ctime:     (i64, i64),
+	directory: bool,
+}
+
+#[cfg(unix)]
+impl FileStamp {
+	/// The stamp of `path` now, `None` when `stat` fails.
+	fn of(path: &std::path::Path) -> Option<Self> {
+		use std::os::unix::fs::MetadataExt as _;
+
+		let meta = std::fs::metadata(path).ok()?;
+		Some(Self {
+			dev:       meta.dev(),
+			ino:       meta.ino(),
+			size:      meta.size(),
+			mtime:     (meta.mtime(), meta.mtime_nsec()),
+			ctime:     (meta.ctime(), meta.ctime_nsec()),
+			directory: meta.is_dir(),
+		})
+	}
+}
+
+/// The files glibc reads to load a locale from the system's own locales
+/// (`LOCPATH` unset), each with its [`FileStamp`] from before the load: the
+/// locale directory, the archive, the alias file, each directory the name
+/// can be found under (`_nl_make_l10nflist`), and the category files of
+/// those that exist (`_nl_find_locale`, `locale/findlocale.c`), with the
+/// `SYS_` file inside a category's directory.
+///
+/// A kept object answers only while these are unchanged, because a fresh
+/// load would not always answer as it does. glibc keeps what it loaded from
+/// the archive for the life of the process (`archloaded`,
+/// `locale/loadarchive.c`), but drops what it loaded from a directory when
+/// the last object that uses it is freed (`_nl_remove_locale`), so a fresh
+/// load reads the directory again. Measured with glibc 2.41, loading and
+/// freeing as each probe did before objects were kept: `C.UTF-8` loaded from
+/// `C.utf8/`, then failed once `C.utf8/LC_CTYPE` was removed, or `C.utf8/`
+/// removed or renamed; `en_US.UTF-8` loaded from the archive, then still
+/// loaded once it was deleted from the archive, or the archive removed or
+/// replaced. On a change, the object is let go and libc asked again, which
+/// answers as such a probe would have.
+#[cfg(unix)]
+#[derive(PartialEq, Eq, Debug)]
+struct SystemFiles(Vec<(std::path::PathBuf, Option<FileStamp>)>);
+
+#[cfg(unix)]
+impl SystemFiles {
+	/// The files a load of `name` for the categories in `mask` reads, with
+	/// their stamps now; `None` when a kept object could not be checked
+	/// against them: a name with a `/` or a `;`, which glibc reads as a path
+	/// or per category; an alias, which glibc reads as the name it stands
+	/// for; or a name that neither an archive nor a directory here holds,
+	/// whose data comes from somewhere else. The empty name stands for the
+	/// name each category's variable gives, or `C`.
+	fn read(name: &std::ffi::CStr, mask: libc::c_int) -> Option<Self> {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::Path};
+
+		let names: Vec<Vec<u8>> = match name.to_bytes() {
+			b"" => category_names(mask)
+				.map(|category| {
+					["LC_ALL", category, "LANG"]
+						.into_iter()
+						.find_map(|var| std::env::var_os(var).filter(|value| !value.is_empty()))
+						.map_or_else(|| b"C".to_vec(), |value| value.as_bytes().to_vec())
+				})
+				.collect(),
+			name => vec![name.to_vec()],
+		};
+		let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).filter(|name| !matches!(*name, b"C" | b"POSIX")).collect();
+		if names.is_empty() {
+			return Some(Self(Vec::new()));
+		}
+		if names.iter().any(|name| name.contains(&b'/') || name.contains(&b';')) {
+			return None;
+		}
+		let stamped = |path: std::path::PathBuf| {
+			let stamp = FileStamp::of(&path);
+			(path, stamp)
+		};
+		let mut files = vec![stamped(SYSTEM_LOCALE_DIR.into()), stamped(SYSTEM_LOCALE_ALIAS.into())];
+		let mut archives = vec![std::path::PathBuf::from(SYSTEM_LOCALE_ARCHIVE)];
+		// A NixOS glibc reads the archive this names instead.
+		archives.extend(std::env::var_os("LOCALE_ARCHIVE").filter(|path| !path.is_empty()).map(Into::into));
+		let mut held = false;
+		for archive in archives {
+			let file = stamped(archive);
+			held |= file.1.is_some();
+			files.push(file);
+		}
+		let aliases = std::fs::read(SYSTEM_LOCALE_ALIAS).unwrap_or_default();
+		let aliased = |name: &[u8]| {
+			aliases
+				.split(|&byte| byte == b'\n')
+				.filter_map(|line| line.split(u8::is_ascii_whitespace).find(|word| !word.is_empty()))
+				.any(|alias| alias[0] != b'#' && alias.eq_ignore_ascii_case(name))
+		};
+		for name in names {
+			if aliased(name) {
+				return None;
+			}
+			let mut found = held;
+			for directory in locale_directories(name) {
+				let directory = Path::new(SYSTEM_LOCALE_DIR).join(OsStr::from_bytes(&directory));
+				let entry = stamped(directory.clone());
+				let exists = entry.1.is_some();
+				files.push(entry);
+				if !exists {
+					continue;
+				}
+				for category in category_names(mask) {
+					let file = stamped(directory.join(category));
+					found |= file.1.is_some();
+					// glibc reads `LC_x/SYS_LC_x` where a category's file is a
+					// directory (`_nl_load_locale`, `locale/loadlocale.c`), and a
+					// change to that file leaves the directory's own stamp alone.
+					let nested = file.1.is_some_and(|stamp| stamp.directory);
+					files.push(file);
+					if nested {
+						files.push(stamped(directory.join(category).join(format!("SYS_{category}"))));
+					}
+				}
+			}
+			if !found {
+				return None;
+			}
+		}
+		Some(Self(files))
+	}
+
+	/// Whether every file has the stamp it had when this was read.
+	fn unchanged(&self) -> bool {
+		self.0.iter().all(|(path, stamp)| FileStamp::of(path) == *stamp)
+	}
+}
+
+/// The directory names glibc looks for locale `name` under, in the order it
+/// tries them: `language[_territory][.codeset][@modifier]`, then with each
+/// part but the language left out in turn, the codeset also in its
+/// normalized form (`_nl_explode_name`, `intl/explodename.c`;
+/// `_nl_make_l10nflist`, `intl/l10nflist.c`).
+#[cfg(unix)]
+fn locale_directories(name: &[u8]) -> Vec<Vec<u8>> {
+	let language_end = name.iter().position(|byte| b"_.@".contains(byte)).unwrap_or(name.len());
+	if language_end == 0 {
+		return vec![name.to_vec()];
+	}
+	let (language, mut rest) = name.split_at(language_end);
+	let mut part = |lead: u8, ends: &[u8]| {
+		let body = rest.strip_prefix(&[lead])?;
+		let end = body.iter().position(|byte| ends.contains(byte)).unwrap_or(body.len());
+		let (part, after) = body.split_at(end);
+		rest = after;
+		Some(part)
+	};
+	let territory = part(b'_', b".@");
+	let codeset = part(b'.', b"@");
+	let modifier = part(b'@', b"").filter(|modifier| !modifier.is_empty());
+	let normalized = codeset
+		.filter(|codeset| !codeset.is_empty())
+		.map(normalize_codeset)
+		.filter(|normalized| Some(normalized.as_slice()) != codeset);
+	let mut directories = Vec::new();
+	for modifier in [modifier, None] {
+		for territory in [territory, None] {
+			for codeset in [codeset, normalized.as_deref(), None] {
+				let mut directory = language.to_vec();
+				for (lead, part) in [(b'_', territory), (b'.', codeset), (b'@', modifier)] {
+					if let Some(part) = part {
+						directory.push(lead);
+						directory.extend_from_slice(part);
+					}
+				}
+				if !directories.contains(&directory) {
+					directories.push(directory);
+				}
+			}
+		}
+	}
+	directories
+}
+
+/// A codeset as glibc normalizes it: its letters, lower case, and digits,
+/// after `iso` when it has digits alone (`_nl_normalize_codeset`,
+/// `intl/l10nflist.c`).
+#[cfg(unix)]
+fn normalize_codeset(codeset: &[u8]) -> Vec<u8> {
+	let kept: Vec<u8> = codeset.iter().filter(|byte| byte.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect();
+	match kept.iter().all(u8::is_ascii_digit) {
+		true => [b"iso".as_slice(), &kept].concat(),
+		false => kept,
+	}
+}
+
+/// A kept object and the files whose stamps it was made under.
+#[cfg(unix)]
+struct Kept {
+	object: LocaleObject,
+	files:  Arc<SystemFiles>,
+}
+
+/// The most objects [`locale_object`] keeps. glibc loads a name with any
+/// modifier as the name without it (`C.UTF-8@anything` loads), so the
+/// names a shell can ask for are not bounded by the locales installed, and
+/// each kept object holds some of libc's memory. Past this many, a name
+/// that loads is loaded and freed on each call, as one that is not kept.
+#[cfg(unix)]
+const KEPT_LOCALES_MAX: usize = 64;
+
+/// The locale objects that loaded, by what made them ([`LoadKey`]).
+#[cfg(unix)]
+static KEPT_LOCALES: LazyLock<Mutex<HashMap<LoadKey, Kept>>> = LazyLock::new(Default::default);
+
+/// How many objects [`locale_object`] has made, or is making, that are
+/// alive: those [`KEPT_LOCALES`] holds, and those that only callers hold.
+/// Those of the second kind hold glibc data that no kept object's files
+/// account for ([`locale_object`]).
+#[cfg(unix)]
+static LOCALE_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many objects [`locale_object`] has put in [`KEPT_LOCALES`], counted
+/// under its lock. An object kept after a load's [`let_go_of_changed`]
+/// looked was not checked against its files by it ([`locale_object`]).
+#[cfg(unix)]
+static KEPT_SO_FAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A point in [`locale_object`] where a test can hold a thread
+/// ([`pause_at`]).
+#[cfg(all(unix, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pause {
+	/// Once what changed is let go, before the load is counted.
+	AfterSweep,
+	/// Once the load made an object, before it is kept.
+	BeforeKeeping,
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+	/// The hook [`pause_at`] set on this thread, and where it runs.
+	static PAUSE: std::cell::RefCell<Option<(Pause, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For a test: runs `hook` once, on this thread, when [`locale_object`]
+/// next reaches `point`, so that the test can order it against a call on
+/// another thread.
+#[cfg(all(unix, test))]
+pub(crate) fn pause_at(point: Pause, hook: impl FnOnce() + 'static) {
+	PAUSE.with(|pause| *pause.borrow_mut() = Some((point, Box::new(hook))));
+}
+
+/// Runs the hook [`pause_at`] set on this thread for `point`.
+#[cfg(all(unix, test))]
+fn paused(point: Pause) {
+	let hook = PAUSE.with(|pause| pause.borrow_mut().take_if(|(at, _)| *at == point));
+	if let Some((_, hook)) = hook {
+		hook();
+	}
+}
+
+#[cfg(unix)]
+thread_local! {
+	/// How many times [`locale_object`] called `newlocale` on this thread.
+	static NEWLOCALE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`locale_object`] has called `newlocale` on this thread:
+/// what a caller's tests count to show that a locale was found kept.
+#[cfg(unix)]
+pub fn newlocale_calls() -> usize {
+	NEWLOCALE_CALLS.with(std::cell::Cell::get)
+}
+
+/// The locale object `newlocale(mask, name)` makes in this process's locale
+/// environment, or `None` when it makes none.
+///
+/// With glibc, an object that loads from the system's own locales is kept
+/// and answers every later call with the same key ([`LoadKey`]) while the
+/// files it was loaded from are unchanged ([`SystemFiles`]). Freeing each
+/// object at once is what made each probe a load: glibc drops the data it
+/// read from a locale directory when the last object that uses it is freed
+/// (`_nl_remove_locale`, `locale/findlocale.c`), so a probe that freed its
+/// object read every category's file again on the next call, on the thread
+/// that runs the shell's commands. A name that does not load is never kept,
+/// so the next call asks libc again; nor is one [`LoadKey::here`] gives no
+/// key, one whose files [`SystemFiles::read`] cannot name, nor one past
+/// [`KEPT_LOCALES_MAX`]: those are the caller's alone, freed when it drops
+/// them.
+///
+/// The contract: a kept object answers as a fresh load of the same files; a
+/// change to any file glibc reads for it (by stat) makes omp ask libc
+/// again. So, before each `newlocale`, every kept object whose files
+/// changed is let go ([`let_go_of_changed`]), and libc reads those files
+/// again, as it did when no object was kept. glibc answers a load from the
+/// data any live object read from the same file, so a load is kept only
+/// when, as it began, no other object this made was alive outside the map
+/// ([`LOCALE_OBJECTS`]), and none was kept since that sweep looked
+/// ([`KEPT_SO_FAR`]). One a caller still holds after it was let go for
+/// changed files holds data that a fresh load reads again once the caller
+/// lets it go, and one kept after the sweep looked may hold data from files
+/// that have changed since it was loaded.
+///
+/// Its limits, where a fresh load answers from more than those files, as it
+/// did when no object was kept, so a kept object can answer as the fresh
+/// load did when it was kept rather than as one would now:
+/// - a locale object made elsewhere, which glibc answers any load from the
+///   data of: the perl `POSIX` module's, the shell's regex locale;
+/// - what glibc keeps for the life of the process: the aliases it parsed
+///   once (`intl/localealias.c`) and what it loaded from the archive;
+/// - a directory named for the name with both its codeset and the
+///   normalized codeset (`x.UTF-8.utf8` for `x.UTF-8`), which glibc reads as
+///   the record of the name itself (`_nl_make_l10nflist`);
+/// - a file that changes between its `stat` and the use of the object, as a
+///   file could change between a load and its use before.
+///
+/// The map's lock is not held across `newlocale`, `freelocale` or `stat`:
+/// the first two take libc's own locale lock, which a load blocked in its
+/// `open` holds, and a kept answer does not wait for that
+/// (`a_kept_answer_does_not_wait_for_a_load_on_another_thread`).
+#[cfg(unix)]
+pub fn locale_object(name: &std::ffi::CStr, mask: libc::c_int) -> Option<LocaleObject> {
+	use std::sync::atomic::Ordering::SeqCst;
+
+	let key = LoadKey::here(name, mask);
+	if let Some(key) = &key {
+		let kept = KEPT_LOCALES.lock().get(key).map(|kept| (kept.object.clone(), Arc::clone(&kept.files)));
+		if let Some((object, files)) = kept
+			&& files.unchanged()
+		{
+			return Some(object);
+		}
+	}
+	// Read before what changed is let go and before the load: a change after
+	// this shows on the next call, and one before it is let go now.
+	let files = key.as_ref().and_then(|_| SystemFiles::read(name, mask));
+	let swept = let_go_of_changed();
+	#[cfg(test)]
+	paused(Pause::AfterSweep);
+	// This load counts as an object from here, so a load on another thread
+	// that begins while it runs is not kept either.
+	LOCALE_OBJECTS.fetch_add(1, SeqCst);
+	let alone = {
+		let kept = KEPT_LOCALES.lock();
+		LOCALE_OBJECTS.load(SeqCst) == kept.len() + 1 && KEPT_SO_FAR.load(SeqCst) == swept
+	};
+	NEWLOCALE_CALLS.with(|calls| calls.set(calls.get() + 1));
+	// SAFETY: `name` is a valid NUL-terminated string and the base is null,
+	// so a non-null result is a fresh object owned here.
+	let made = unsafe { libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut()) };
+	if made.is_null() {
+		LOCALE_OBJECTS.fetch_sub(1, SeqCst);
+		return None;
+	}
+	let made = LocaleObject { made: Arc::new(MadeLocale(made)), kept: false };
+	let (Some(key), Some(files), true) = (key, files, alone) else {
+		return Some(made);
+	};
+	#[cfg(test)]
+	paused(Pause::BeforeKeeping);
+	let mut kept = KEPT_LOCALES.lock();
+	match kept.get(&key) {
+		// Another thread kept one first: that one answers, and ours is freed
+		// once the lock is let go.
+		Some(other) => {
+			let other = other.object.clone();
+			drop(kept);
+			drop(made);
+			Some(other)
+		},
+		None if kept.len() >= KEPT_LOCALES_MAX => Some(made),
+		None => {
+			let object = LocaleObject { made: made.made, kept: true };
+			kept.insert(key, Kept { object: object.clone(), files: Arc::new(files) });
+			KEPT_SO_FAR.fetch_add(1, SeqCst);
+			Some(object)
+		},
+	}
+}
+
+/// Lets go of every kept object whose files changed since it was kept, and
+/// gives [`KEPT_SO_FAR`] as it was when it looked. One whose files did not
+/// change holds none of the data that did. glibc shares what it read from
+/// one file among every object that uses it, so a kept object left holding
+/// changed data would answer a load of any other key from it, where a fresh
+/// load reads the file again: with glibc 2.41, a kept `LC_CTYPE` object of a
+/// name whose `LC_CTYPE` was then removed, and a first load of every
+/// category of that name, which still loaded. Each object is freed once its
+/// last holder lets it go, outside the lock; one that another thread has
+/// already replaced stays.
+#[cfg(unix)]
+fn let_go_of_changed() -> u64 {
+	let (snapshot, kept_so_far): (Vec<(LoadKey, Arc<MadeLocale>, Arc<SystemFiles>)>, u64) = {
+		let kept = KEPT_LOCALES.lock();
+		let snapshot = kept
+			.iter()
+			.map(|(key, kept)| (key.clone(), Arc::clone(&kept.object.made), Arc::clone(&kept.files)))
+			.collect();
+		(snapshot, KEPT_SO_FAR.load(std::sync::atomic::Ordering::SeqCst))
+	};
+	let changed: Vec<_> = snapshot.into_iter().filter(|(_, _, files)| !files.unchanged()).collect();
+	let stale: Vec<Kept> = {
+		let mut kept = KEPT_LOCALES.lock();
+		changed
+			.iter()
+			.filter_map(|(key, made, _)| match kept.get(key) {
+				Some(entry) if Arc::ptr_eq(&entry.object.made, made) => kept.remove(key),
+				_ => None,
+			})
+			.collect()
+	};
+	drop((stale, changed));
+	kept_so_far
+}
+
+/// `read` applied to [`locale_object`]`(name, mask)`, or `None` when no
+/// object loads.
+#[cfg(unix)]
+fn with_locale<T>(name: &std::ffi::CStr, mask: libc::c_int, read: impl FnOnce(libc::locale_t) -> T) -> Option<T> {
+	locale_object(name, mask).map(|object| read(object.as_raw()))
+}
+
+/// Removes every one of [`LOCALE_ENV_VARS`] from this process's environment,
+/// so that the locale search is the system's own, whatever the test
+/// inherited: [`locale_object`] then keeps what loads ([`LoadKey::here`]),
+/// and a test host, which sets none of them, shares the process's locale
+/// environment, so each question about a name without a `;` is put to
+/// `newlocale` here, none to the `locale` utility. For a test that has a
+/// process of its own (`own_process`) and counts what is kept; it sets any
+/// of these it needs itself.
+#[cfg(all(unix, test))]
+pub(crate) fn keep_system_locales() {
+	assert!(
+		std::env::var_os("PI_BUILTINS_TEST_OWN_PROCESS").is_some(),
+		"only a test in a process of its own changes the process's environment"
+	);
+	for var in LOCALE_ENV_VARS {
+		// SAFETY: the test has a process of its own (checked above), and
+		// nothing else in it reads the environment while it runs.
+		unsafe { std::env::remove_var(var) };
+	}
+	assert!(LoadKey::here(c"C", libc::LC_CTYPE_MASK).is_some(), "an environment in which nothing is kept");
 }
 
 /// Whether the system can load a locale, when libc could be asked at all.
@@ -694,28 +1277,25 @@ fn is_c_charset(codeset: &str) -> bool {
 	["ANSI_X3.4-1968", "US-ASCII", "ASCII"].iter().any(|name| codeset.eq_ignore_ascii_case(name))
 }
 
-/// [`loaded_codeset`] through this process's own locale data.
+/// [`loaded_codeset`] through this process's own locale data, from the
+/// object [`with_locale`] keeps for `locale`'s `LC_CTYPE`.
 #[cfg(unix)]
 fn loaded_codeset_here(locale: &str) -> Codeset {
 	let Ok(name) = std::ffi::CString::new(locale) else {
 		return Codeset::Unloadable;
 	};
-	// SAFETY: `name` is a valid NUL-terminated string; the locale object is
-	// used only for this query and freed before returning, and the codeset
-	// string it lends out is copied first.
-	unsafe {
-		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
-		if handle.is_null() {
-			return Codeset::Unloadable;
+	with_locale(&name, libc::LC_CTYPE_MASK, |handle| {
+		// SAFETY: `handle` is a live locale object for the whole call, and
+		// the codeset string it lends out is copied before the call returns.
+		unsafe {
+			let codeset = codeset_of_locale(handle);
+			match codeset.is_null() {
+				true => Codeset::Unloadable,
+				false => Codeset::Loaded(std::ffi::CStr::from_ptr(codeset).to_string_lossy().into_owned()),
+			}
 		}
-		let codeset = codeset_of_locale(handle);
-		let answer = match codeset.is_null() {
-			true => Codeset::Unloadable,
-			false => Codeset::Loaded(std::ffi::CStr::from_ptr(codeset).to_string_lossy().into_owned()),
-		};
-		libc::freelocale(handle);
-		answer
-	}
+	})
+	.unwrap_or(Codeset::Unloadable)
 }
 
 /// `nl_langinfo_l(CODESET, …)`, which the Rust bindings declare on Linux

@@ -1339,6 +1339,8 @@ fn default_format(host: &Host) -> String {
 	locale_default_format(locale).unwrap_or_else(|| "%a %b %e %X %Z %Y".to_string())
 }
 
+/// The format of `date` with no operand in `locale`'s `LC_TIME`, read from
+/// the locale object [`crate::locale::locale_object`] keeps for it.
 #[cfg(any(
 	target_os = "linux",
 	target_vendor = "apple",
@@ -1349,22 +1351,18 @@ fn default_format(host: &Host) -> String {
 ))]
 fn locale_default_format(locale: &str) -> Option<String> {
 	let locale = CString::new(locale).ok()?;
-	// SAFETY: the locale name is a live NUL-terminated string, the returned
-	// locale object is installed only for this blocking utility thread, and it
-	// is restored before the object is freed.
+	let locale_object = crate::locale::locale_object(&locale, libc::LC_TIME_MASK)?;
+	// SAFETY: the locale object lives while `locale_object` does; it is
+	// installed only for this blocking utility thread, and the thread's own
+	// is restored before it is let go.
 	unsafe {
-		let locale_object =
-			libc::newlocale(libc::LC_TIME_MASK, locale.as_ptr(), std::ptr::null_mut());
-		if locale_object.is_null() {
-			return None;
-		}
-		let previous = libc::uselocale(locale_object);
+		let previous = libc::uselocale(locale_object.as_raw());
 		let format_ptr = libc::nl_langinfo(libc::D_T_FMT);
 		let format = (!format_ptr.is_null())
 			.then(|| CStr::from_ptr(format_ptr).to_string_lossy().into_owned())
 			.filter(|format| !format.is_empty());
 		libc::uselocale(previous);
-		libc::freelocale(locale_object);
+		drop(locale_object);
 
 		format.map(|mut format| {
 			if !format.contains("%Z") && !format.contains("%z") {
@@ -2148,6 +2146,29 @@ mod tests {
 		assert_eq!(code, 0);
 		assert_eq!(capture.out(), "1970-01-01\n1970-01-02\n");
 		assert_eq!(capture.err(), "");
+	}
+
+	/// `date`'s default format is read from the locale object
+	/// [`crate::locale::locale_object`] keeps: 100 reads after the first
+	/// make no `newlocale` call, and each gives the first one's format, which
+	/// is C.UTF-8's `D_T_FMT` with the zone put before the year. Failure mode:
+	/// a load of the locale on every run of `date` with no format operand.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[test]
+	fn the_default_format_is_read_from_a_kept_locale() {
+		use crate::locale::{keep_system_locales, newlocale_calls};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		keep_system_locales();
+		let first = locale_default_format("C.UTF-8");
+		let before = newlocale_calls();
+		for run in 0..100 {
+			assert_eq!(locale_default_format("C.UTF-8"), first, "run {run}");
+		}
+		assert_eq!(newlocale_calls() - before, 0, "reads after the first");
+		assert_eq!(first.as_deref(), Some("%a %b %e %H:%M:%S %Z %Y"));
 	}
 
 	#[test]
