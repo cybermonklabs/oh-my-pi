@@ -2253,7 +2253,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 /// # Errors
 /// [`Stop::Store`] when the store fails.
 pub fn keep_hidden_path(ex: &mut Expander<'_, '_>, name: &[u8], special: bool) -> X<bool> {
-	if !specials::is_stored_tie_scalar(name) {
+	if name != b"PATH" {
 		return Ok(false);
 	}
 	let var = if special {
