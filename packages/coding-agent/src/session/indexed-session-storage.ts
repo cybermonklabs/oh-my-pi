@@ -3744,6 +3744,28 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	async #answerRetry(entry: RequestEntry): Promise<SessionWriteAnswer> {
 		if (entry.state === "fresh") await Promise.all(entry.paths.map(path => this.#awaitPath(path).catch(() => {})));
+		if (entry.state === "ambiguous" && entry.effect.kind === "append") {
+			const effect = entry.effect;
+			let sent: JournalOutcome | void = undefined;
+			await this.#enqueuePaths(
+				entry.paths,
+				async () => {
+					sent = await this.#backend.append(effect.path, effect.text, this.#allocMtimeMs(), 0, {
+						request: entry.request,
+					});
+				},
+				{ trackDrain: false },
+			);
+			const resent = sent as JournalOutcome | void;
+			if (resent && resent.outcome === "written") {
+				this.#leaveAmbiguous(entry);
+				entry.state = "done";
+				entry.answer = resent;
+				this.#setIndex(effect.path, resent.result.size, this.#allocMtimeMs());
+				this.#confirmWritten(effect.path);
+				return { outcome: "written", result: resent.result, handle: entry.handle };
+			}
+		}
 		if (entry.state === "ambiguous") {
 			await this.#enqueuePaths(entry.paths, () => this.#settle(entry), { trackDrain: false });
 		}
