@@ -320,11 +320,11 @@ describe("pi.sendUserInput", () => {
 			],
 		});
 
-		expect(await api.sendUserInput("/greet Sami", { tag: "msg-3" })).toEqual({ handled: "prompt" });
+		expect(await api.sendUserInput("/greet Alex", { tag: "msg-3" })).toEqual({ handled: "prompt" });
 		await session.waitForIdle();
 
 		const [turn] = userTurns(started);
-		expect(messageText(turn!)).toBe("Say hello to Sami");
+		expect(messageText(turn!)).toBe("Say hello to Alex");
 		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-3");
 	});
 

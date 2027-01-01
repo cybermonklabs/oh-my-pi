@@ -1,5 +1,5 @@
 /**
- * A run whose route hook waits for a cooling route says so (INFRA-9191). Without this, a run that waits for a cooldown
+ * A run whose route hook waits for a cooling route says so. Without this, a run that waits for a cooldown
  * inside `retry.maxDelayMs` sends nothing and says nothing until the cooldown ends, while every message sent to the
  * session waits with it, so the session reads as frozen.
  *
