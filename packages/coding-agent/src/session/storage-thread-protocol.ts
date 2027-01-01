@@ -28,6 +28,11 @@ export interface StorageThreadOpenOptions {
 	readonly source: string;
 	/** The path of that file (never the connection string), for the same refusal. */
 	readonly dsnFile: string;
+	/**
+	 * How long a failed drop reads what it left before it reports the outcome unknown (`SessionDropUnresolvedError`);
+	 * 30 s when unset. The exit's bound caps it once the exit began.
+	 */
+	readonly dropDeadlineMs?: number;
 }
 
 /**
@@ -115,18 +120,24 @@ export type StorageServerApi = {
 	 */
 	drainAndRelease: RpcMethod<[boundMs: number], StorageExitOutcome>;
 	/**
-	 * A worker client's entries, before they count as made (`./storage-thread-spool`). Answers whether the thread
-	 * kept them: `false` when the path's session is being dropped, and the entries belong to no stored session.
+	 * A worker's manager attaches to the transcript of `session` at `path` (`SessionStorage.attachWriter`): bound to
+	 * the one installed there (`create: false`, a verified open), or reserving the one it makes there (`create: true`,
+	 * a lazy create). Answers the handle's id, which only this client's calls can name.
+	 */
+	spoolAttach: RpcMethod<[path: string, session: string, create: boolean], string>;
+	/** The manager left the handle's transcript (a notification): the handle keeps nothing more. */
+	spoolDetach: RpcMethod<[handle: string], void>;
+	/**
+	 * A worker client's entries, made by the manager of `handle`, before they count as made
+	 * (`./storage-thread-spool`). Answers whether the thread kept them: `false` for a handle it does not hold, a
+	 * transcript a plain unlink removed or another replaced, or a path being dropped, and `"deleted"` for a transcript
+	 * a session delete the store confirmed removed (the client tells its managers, `onSessionDeleted`); the entries then
+	 * belong to no stored session. Throws `StaleWriterError` for a handle whose binding ended (`SpoolWriter.current`).
 	 */
 	spoolAccept: RpcMethod<
-		[path: string, entries: readonly SpoolEntry[], prefix: string | undefined, materialize: boolean],
-		boolean
+		[handle: string, path: string, entries: readonly SpoolEntry[], prefix: string | undefined, materialize: boolean],
+		boolean | "deleted"
 	>;
-	/**
-	 * A worker client says it spools, before anything else it sends (a notification): a drop that ends a path's
-	 * transcript generation then closes the client's spool of that path, spooled or not.
-	 */
-	spoolClient: RpcMethod<[], void>;
 	/** `SessionCoordination.put`: set (or with `undefined` delete) `key` of `table` for this client. */
 	coordPut: RpcMethod<[table: string, key: string, value: SessionCoordinationValue], void>;
 	/** `SessionCoordination.get`. */
@@ -141,9 +152,14 @@ export type StorageServerApi = {
 	blobTier: RpcMethod<[], unknown>;
 };
 
-/** What clients serve: the coordination events other clients publish; callbacks cross as remote functions. */
+/**
+ * What clients serve: the coordination events other clients publish, and the keys a session delete the store
+ * confirmed removed (`sessionDeleted`, to each client whose managers hold no writer handle); callbacks cross as remote
+ * functions.
+ */
 export type StorageClientApi = {
 	coordEvent: RpcMethod<[topic: string, payload: SessionCoordinationValue], void>;
+	sessionDeleted: RpcMethod<[removed: readonly string[]], void>;
 };
 
 /** The blob tier's optional members, which the client mirrors as the opened store has them. */

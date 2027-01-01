@@ -37,7 +37,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, type SessionWriterHandle } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -89,6 +89,16 @@ async function closePeer(thread: FaultThread, main: RemoteSessionStorage, peer: 
 /** A session's header line, as a manager writes it first. */
 function header(id: string): string {
 	return `${JSON.stringify({ type: "session", version: 3, id, cwd: "/forwarding" })}\n`;
+}
+
+/**
+ * `peer`'s writer handle for the stored transcript of session `id` at `path`, as a worker's manager that opened it
+ * attaches one (a verified open).
+ */
+function opened(peer: RemoteSessionStorage, path: string, id: string): SessionWriterHandle {
+	const writer = peer.attachWriter?.(path, { session: id, create: false });
+	if (!writer) throw new Error("UNKNOWN: this client serves no attachWriter");
+	return writer;
 }
 
 /** One entry line a manager made, with its id. */
@@ -279,9 +289,8 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 			const path = `${tmp.path()}/dropped.jsonl`;
 			await main.writeText(path, header("dropped"));
 			const line = entryLine("b1000001", "accepted before the drop");
-			expect(peer.spoolAccept?.(path, [{ id: "b1000001", parentId: null, line }], header("dropped"), true)).toBe(
-				true,
-			);
+			const writer = opened(peer, path, "dropped");
+			expect(writer.accept(path, [{ id: "b1000001", parentId: null, line }], header("dropped"), true)).toBe(true);
 			if (drop === "refused unlink") {
 				await thread.fault("refuse-unlink");
 				await expect(main.unlink(path)).rejects.toThrow("fixture fault: the store refused to unlink");
@@ -427,9 +436,8 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 		const path = `${tmp.path()}/held-adoption.jsonl`;
 		await main.writeText(path, header("held-adoption"));
 		const line = entryLine("b1000001", "spooled before the client ended");
-		expect(peer.spoolAccept?.(path, [{ id: "b1000001", parentId: null, line }], header("held-adoption"), true)).toBe(
-			true,
-		);
+		const writer = opened(peer, path, "held-adoption");
+		expect(writer.accept(path, [{ id: "b1000001", parentId: null, line }], header("held-adoption"), true)).toBe(true);
 		await thread.fault("refuse-adoptions");
 		await closePeer(thread, main, peer);
 		await thread.fault("hold-drain");
@@ -482,11 +490,12 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 
 	// A delete that removed the transcript and then failed on its artifacts directory says so in its error, so the path
 	// stays absent at exit even when the read after it fails. A delete that failed with a plain error after it removed
-	// the transcript decides nothing while that read fails: the takeover reads the store again before it writes (and
-	// finds the session gone), and while every read fails it writes nothing and the exit reports the entries held.
-	// Before the fix a failed read kept the entries, and the takeover wrote the session back. Controls: the same deletes
-	// with the read answering. A drop decided at the delete forgets the spooled entries then (no adoption is left to
-	// count); one decided at the adoption counts as dropped there.
+	// the transcript reads the store again until a read decides, within the drop's deadline: a read that fails once is
+	// read again, finds the session gone, and the delete's own error is the answer. While every read fails, the delete
+	// ends at its deadline with its outcome unknown (`SessionDropUnresolvedError`), the thread writes nothing of the
+	// session, and the exit reports the entries held. Before the fix a failed read kept the entries, and the takeover
+	// wrote the session back. Controls: the same deletes with the read answering. A drop decided at the delete forgets
+	// the spooled entries then (no adoption is left to count).
 	for (const [failure, read] of [
 		["artifacts", "answers"],
 		["artifacts", "fails once"],
@@ -504,9 +513,8 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 			const path = `${tmp.path()}/deleted.jsonl`;
 			await main.writeText(path, header("deleted"));
 			const line = entryLine("b1000001", "accepted before the delete");
-			expect(peer.spoolAccept?.(path, [{ id: "b1000001", parentId: null, line }], header("deleted"), true)).toBe(
-				true,
-			);
+			const writer = opened(peer, path, "deleted");
+			expect(writer.accept(path, [{ id: "b1000001", parentId: null, line }], header("deleted"), true)).toBe(true);
 			if (failure === "artifacts") {
 				// The session's artifacts directory sits in a directory that takes no removal.
 				fs.mkdirSync(`${tmp.path()}/deleted`);
@@ -514,15 +522,23 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 				fs.chmodSync(tmp.path(), 0o500);
 			} else await thread.fault("delete-then-fail");
 			if (read !== "answers") await thread.fault(read === "fails once" ? "refuse-drop-read" : "refuse-drop-reads");
+			let failed: Error | undefined;
 			try {
-				await expect(main.deleteSessionWithArtifacts(path)).rejects.toThrow(
-					failure === "artifacts"
-						? "Session deleted but failed to remove artifacts directory"
-						: "its artifacts were not",
+				failed = await main.deleteSessionWithArtifacts(path).then(
+					() => undefined,
+					(error: Error) => error,
 				);
 			} finally {
 				fs.chmodSync(tmp.path(), 0o700);
 			}
+			expect({ name: failed?.name, message: failed?.message }).toMatchObject({
+				name: read === "fails until exit" ? "SessionDropUnresolvedError" : expect.any(String),
+				message: expect.stringContaining(
+					failure === "artifacts"
+						? "Session deleted but failed to remove artifacts directory"
+						: "its artifacts were not",
+				),
+			});
 			await closePeer(thread, main, peer);
 			const exit = await main.drainAndRelease(3_000);
 			await thread.fault("release-drop-reads");
@@ -533,7 +549,7 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 				held: exit.spool?.held,
 			}).toEqual({
 				stored: "absent",
-				dropped: failure === "plain" && read === "fails once" ? 1 : 0,
+				dropped: 0,
 				held: read === "fails until exit" ? 1 : 0,
 			});
 		}, 60_000);
@@ -556,10 +572,14 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 			const kept = entryLine("b1000001", "accepted on its own");
 			const bodyOnly = `${JSON.stringify({ type: "custom", id: "b1000002", parentId: "b1000001", customType: "forwarding", data: "in the guarded body only" })}\n`;
 			await main.writeText(path, before);
-			expect(peer.spoolAccept?.(path, [{ id: "b1000001", parentId: null, line: kept }], before, true)).toBe(true);
+			const writer = opened(peer, path, "guarded-spool");
+			expect(writer.accept(path, [{ id: "b1000001", parentId: null, line: kept }], before, true)).toBe(true);
 			let valid = true;
 			await thread.fault("hold-publish");
-			const writing = peer.writeTextAtomic(path, before + kept + bodyOnly, { commitGuard: () => valid });
+			const writing = peer.writeTextAtomic(path, before + kept + bodyOnly, {
+				commitGuard: () => valid,
+				writerHandle: writer.id,
+			});
 			await thread.held("publish");
 			if (cancelled) {
 				valid = false;
@@ -651,11 +671,11 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 		}, 60_000);
 	}
 
-	// A drop whose outcome no read shows keeps the path's generation fenced: a dead client's takeover reads the store
-	// again before it writes a spooled entry of the path. The fence is the path's own record, which no count bounds,
-	// however many drops fail undecided after it. Before the fix the thread kept only the 256 newest marks, so the
-	// 256th newer undecided drop forgot this one, and the takeover wrote the deleted session back. Control: 255 newer
-	// ones, which the old marks kept too.
+	// A drop whose reply was lost after the store deleted the session reads the store again until a read decides: it
+	// finds the session gone, and the dead client's takeover writes nothing of it, however many drops fail after it.
+	// Each failed drop settles before it answers and keeps no record past that. Before the fix the thread kept only the
+	// 256 newest marks of undecided drops, so the 256th newer one forgot this one, and the takeover wrote the deleted
+	// session back. Control: 255 newer ones, which the old marks kept too.
 	for (const newer of [255, 256]) {
 		it(`a dead client's takeover keeps a session whose delete had an unread outcome absent after ${newer} newer undecided drops${newer === 255 ? " (control)" : ""}`, async () => {
 			await using db = await cliDatabase("postgres", POSTGRES_URL ?? "");
@@ -666,8 +686,9 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 			const path = `${tmp.path()}/undecided-deleted.jsonl`;
 			await main.writeText(path, header("undecided-deleted"));
 			const line = entryLine("b1000001", "accepted before the delete");
+			const writer = opened(peer, path, "undecided-deleted");
 			expect(
-				peer.spoolAccept?.(path, [{ id: "b1000001", parentId: null, line }], header("undecided-deleted"), true),
+				writer.accept(path, [{ id: "b1000001", parentId: null, line }], header("undecided-deleted"), true),
 			).toBe(true);
 			await thread.fault("undecided-unlinks");
 			await expect(main.unlink(path)).rejects.toThrow("the reply was lost after the store deleted");
@@ -684,7 +705,7 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 				confirmed: exit.spool?.confirmed,
 				dropped: exit.spool?.dropped,
 				held: exit.spool?.held,
-			}).toEqual({ stored: "absent", confirmed: 0, dropped: 1, held: 0 });
+			}).toEqual({ stored: "absent", confirmed: 0, dropped: 0, held: 0 });
 		}, 60_000);
 	}
 
@@ -711,13 +732,19 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 			const kept = entryLine("b1000001", "accepted on its own");
 			const bodyOnly = `${JSON.stringify({ type: "custom", id: "b1000002", parentId: "b1000001", customType: "forwarding", data: "in the guarded body only" })}\n`;
 			await main.writeText(path, before);
-			expect(peer.spoolAccept?.(path, [{ id: "b1000001", parentId: null, line: kept }], before, true)).toBe(true);
+			const writer = opened(peer, path, "guarded-in-flight");
+			expect(writer.accept(path, [{ id: "b1000001", parentId: null, line: kept }], before, true)).toBe(true);
 			let valid = true;
 			await thread.fault("hold-publish");
-			const writing = peer.writeTextAtomic(path, before + kept + bodyOnly, { commitGuard: () => valid }).then(
-				() => "answered",
-				(error: Error) => error.message,
-			);
+			const writing = peer
+				.writeTextAtomic(path, before + kept + bodyOnly, {
+					commitGuard: () => valid,
+					writerHandle: writer.id,
+				})
+				.then(
+					() => "answered",
+					(error: Error) => error.message,
+				);
 			await thread.held("publish");
 			valid = false;
 			peer.commitGuardsChanged?.();
@@ -782,9 +809,10 @@ describe.skipIf(!POSTGRES_URL)("a client of the session storage thread (PostgreS
 							() => "sent",
 							(error: Error) => error.message,
 						);
+			const writer = opened(peer, path, "encoded");
 			let accepted: string;
 			try {
-				accepted = peer.spoolAccept?.(path, entries, header("encoded"), true) ? "sent" : "not accepted";
+				accepted = writer.accept(path, entries, header("encoded"), true) ? "sent" : "not accepted";
 			} catch (error) {
 				accepted = error instanceof Error ? error.message : String(error);
 			}

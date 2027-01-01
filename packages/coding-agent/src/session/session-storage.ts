@@ -340,6 +340,11 @@ export interface SessionStorageWriteOptions {
 	expectedIdentity?: string;
 	/** Told which file the write put at the target, before another cooperating writer can replace it. */
 	onPublished?: (identity: string | undefined) => void;
+	/**
+	 * The writer handle ({@link SessionWriterHandle.id}) of the manager whose transcript this body is, on a store that
+	 * keeps a writer's entries for recovery; every other store ignores it.
+	 */
+	writerHandle?: string;
 }
 
 /** A write a store refused, as it reports it: the key the write went to and the store's error. */
@@ -417,6 +422,38 @@ export class SessionArtifactsRemovalError extends Error {
 		this.name = "SessionArtifactsRemovalError";
 		this.path = path;
 		this.artifactsDir = artifactsDir;
+	}
+}
+
+/**
+ * A call named a writer handle ({@link SessionWriterHandle}) the store no longer knows: the manager detached it, the
+ * store never issued it, or moves of another client took its transcript away and brought it back, so the handle names
+ * a binding that ended. Nothing of the call reached the store.
+ */
+export class StaleWriterError extends Error {
+	readonly path: string;
+	readonly handle: string;
+
+	constructor(path: string, handle: string) {
+		super(`Session writer ${handle} is stale: the store refused its write of ${path}`);
+		this.name = "StaleWriterError";
+		this.path = path;
+		this.handle = handle;
+	}
+}
+
+/**
+ * A delete of `path` failed, and no read of the store within the delete's deadline showed whether it removed the
+ * transcript: the outcome stays unknown. `cause` is the store's first error. The store's record of the delete ends
+ * with it, and the transcript it meant accepts no more entries.
+ */
+export class SessionDropUnresolvedError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: Error) {
+		super(`The delete of ${path} failed and its outcome is unknown: ${cause.message}`, { cause });
+		this.name = "SessionDropUnresolvedError";
+		this.path = path;
 	}
 }
 
@@ -889,20 +926,61 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
-export interface SessionStorage {
+/**
+ * How a manager attaches to its transcript on a store that keeps a writer's entries for recovery
+ * ({@link SessionStorage.attachWriter}): `session` is the id the header names.
+ */
+export interface SessionWriterAttach {
+	readonly session: string;
 	/**
-	 * A subagent worker's client of the session storage thread (`./remote-session-storage`): hand entries a manager
-	 * made on `path` to the thread, which owns them until its own read of the store shows them; returns once the
-	 * thread answered. `prefix` is the title slot and header for a file the store does not hold yet; `materialize`
-	 * says whether the manager would write the file. Answers whether the thread kept them: `false` when the path's
-	 * session is being dropped, and the thread holds nothing of them. Absent on every other store.
+	 * `false`: the manager adopted a load of the transcript at the path (a verified open), and the handle is bound
+	 * to the transcript that load found. `true`: the manager makes a new transcript there (a lazy create), and the
+	 * handle reserves it; only that handle's own write that the store committed makes it the transcript at the path.
 	 */
-	readonly spoolAccept?: (
+	readonly create: boolean;
+}
+
+/** One line a manager made, as a store that keeps a writer's entries for recovery takes it. */
+export interface SessionWriterEntry {
+	readonly id: string;
+	readonly parentId: string | null;
+	readonly line: string;
+}
+
+/**
+ * One manager's attachment to one transcript ({@link SessionStorage.attachWriter}). Each entry the manager makes
+ * goes through {@link accept} before it counts as made, and each whole write of that transcript names the handle
+ * ({@link SessionStorageWriteOptions.writerHandle}).
+ */
+export interface SessionWriterHandle {
+	/** The handle as a write names it. */
+	readonly id: string;
+	/**
+	 * Hand entries the manager made on `path` to the store, which owns them until its own read shows them. `prefix`
+	 * is the title slot and header, once per binding; `materialize` says whether the manager would write the file.
+	 * Answers whether the store kept them: `false` for a handle the store no longer knows (detached, or never
+	 * issued), for a transcript a drop removed or another transcript replaced, and while the path is being dropped.
+	 * Throws {@link StaleWriterError} when the binding the handle was attached to ended (moves of another client took
+	 * the transcript away and brought it back): the manager must not write the entries, nor attach to `path` again.
+	 */
+	accept(
 		path: string,
-		entries: readonly { readonly id: string; readonly parentId: string | null; readonly line: string }[],
+		entries: readonly SessionWriterEntry[],
 		prefix: string | undefined,
 		materialize: boolean,
-	) => boolean;
+	): boolean;
+	/** The manager left the transcript (a switch, a fork, a close): the handle accepts nothing more. */
+	detach(): void;
+}
+
+export interface SessionStorage {
+	/**
+	 * A subagent worker's client of the session storage thread (`./remote-session-storage`): attach one manager to
+	 * the transcript at `path`, for the entries it makes from now (see {@link SessionWriterHandle}). The thread keeps
+	 * them until its own read of the store shows them, and writes them when the worker ends first. Absent on every
+	 * other store.
+	 */
+	readonly attachWriter?: (path: string, attach: SessionWriterAttach) => SessionWriterHandle;
 	/**
 	 * What the session managers of one process share although they run on several threads (main and each subagent
 	 * worker), offered by a store those threads all reach (a client of the session storage thread). Absent on a store

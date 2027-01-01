@@ -1,6 +1,6 @@
 /**
  * With session store masking on, the line a manager hands to the session storage thread's spool
- * (`SessionManager.#spoolEntry` -> `SessionStorage.spoolAccept`) must hold what the line it writes to the store
+ * (`SessionManager.#spoolEntry` -> `SessionWriterHandle.accept`) must hold what the line it writes to the store
  * holds. The spool's copy is what a takeover writes when the worker dies before its own append lands
  * (`session/storage-thread-spool.ts` `settle`), so an unmasked copy puts the held value in the store in clear text.
  *
@@ -11,8 +11,12 @@ import * as fs from "node:fs/promises";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SpoolEntry } from "@oh-my-pi/pi-coding-agent/session/storage-thread-spool";
+import {
+	FileSessionStorage,
+	type SessionStorage,
+	type SessionWriterEntry,
+	type SessionWriterHandle,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const VALUE = "zq9-synthetic-service-4821";
@@ -38,6 +42,13 @@ function assistant(text: string): AssistantMessage {
 	};
 }
 
+/** A writer handle whose every accept calls `accept`, as a subagent worker's client of the storage thread issues one. */
+function handle(
+	accept: (entries: readonly SessionWriterEntry[], head: string | undefined) => boolean,
+): SessionWriterHandle {
+	return { id: "handle", accept: (_path, entries, head) => accept(entries, head), detach: () => {} };
+}
+
 /** A manager on a store that spools every entry, as a subagent worker's client of the storage thread does. */
 async function spoolRun(): Promise<{ stored: string; spooled: string[]; prefix: string[] }> {
 	const tmp = TempDir.createSync("@omp-spool-mask-");
@@ -55,11 +66,12 @@ async function spoolRun(): Promise<{ stored: string; spooled: string[]; prefix: 
 			const prefix: string[] = [];
 			// The worker's client of the storage thread offers this member; a manager that sees it spools every entry.
 			const storage: SessionStorage = Object.assign(new FileSessionStorage(), {
-				spoolAccept(_path: string, entries: readonly SpoolEntry[], head: string | undefined): boolean {
-					for (const entry of entries) spooled.push(entry.line);
-					if (head !== undefined) prefix.push(head);
-					return true;
-				},
+				attachWriter: () =>
+					handle((entries, head) => {
+						for (const entry of entries) spooled.push(entry.line);
+						if (head !== undefined) prefix.push(head);
+						return true;
+					}),
 			});
 
 			const manager = SessionManager.create(cwd, tmp.join("sessions"), storage);
@@ -123,10 +135,11 @@ it("tells its observers when the thread refuses a spooled entry, and sends the p
 		const heads: Array<string | undefined> = [];
 		let accept = true;
 		const storage: SessionStorage = Object.assign(new FileSessionStorage(), {
-			spoolAccept(_path: string, _entries: readonly SpoolEntry[], head: string | undefined): boolean {
-				heads.push(head === undefined ? undefined : "prefix");
-				return accept;
-			},
+			attachWriter: () =>
+				handle((_entries, head) => {
+					heads.push(head === undefined ? undefined : "prefix");
+					return accept;
+				}),
 		});
 		const manager = SessionManager.create(tmp.join("project"), tmp.join("sessions"), storage);
 		const errors: string[] = [];

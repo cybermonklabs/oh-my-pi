@@ -29,7 +29,7 @@
  * The client mirrors the opened store's optional members exactly: the storage thread reports them at open.
  */
 import "./storage-thread-errors";
-import { ConcatSink } from "@oh-my-pi/pi-utils";
+import { ConcatSink, logger } from "@oh-my-pi/pi-utils";
 import { isRpcProxy, type RemoteObject, type RpcFrame, RpcLink } from "../thread/rpc";
 import type { SessionBlobSweep, SessionBlobTier } from "./blob-store";
 import type {
@@ -52,6 +52,9 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
+	type SessionWriterAttach,
+	type SessionWriterEntry,
+	type SessionWriterHandle,
 	type SessionWriterOptions,
 	type TranscriptDirectorySnapshot,
 	type TranscriptIndexSnapshot,
@@ -77,7 +80,6 @@ import {
 	type StorageSnapshotProtocol,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
-import type { SpoolEntry } from "./storage-thread-spool";
 
 type ClientLink = RpcLink<StorageClientApi, StorageServerApi>;
 
@@ -142,6 +144,7 @@ const WRITE_OPTIONS: OptionEncoder<SessionStorageWriteOptions> = {
 	expectedSize: copied,
 	expectedIdentity: copied,
 	onPublished: callback,
+	writerHandle: copied,
 };
 /** `commitGuard` never crosses: the client sends a shared word in its place (see `#guarded`). */
 const ATOMIC_WRITE_OPTIONS: OptionEncoder<Omit<WriteTextAtomicOptions, "commitGuard">> = { ...WRITE_OPTIONS };
@@ -178,15 +181,54 @@ const SCOPE: OptionEncoder<SessionStorageScope> = { dirs: copied, paths: copied,
 const TITLE_UPDATE: OptionEncoder<SessionTitleUpdate> = { title: copied, source: copied, updatedAt: copied };
 
 /**
- * A spooled entry as it crosses: each field of `SpoolEntry` named once, so a field added to it fails the type check
- * here until someone writes how it crosses, and a field a caller passes anyway is refused.
+ * A spooled entry as it crosses: each field of `SessionWriterEntry` named once, so a field added to it fails the
+ * type check here until someone writes how it crosses, and a field a caller passes anyway is refused.
  */
-function wireEntry({ id, parentId, line, ...rest }: SpoolEntry): SpoolEntry {
+function wireEntry({ id, parentId, line, ...rest }: SessionWriterEntry): SessionWriterEntry {
 	const [extra] = Object.keys(rest);
 	if (extra !== undefined) {
 		throw new TypeError(`spoolAccept: the storage thread client has no encoder for entry field ${extra}`);
 	}
-	return { id, parentId, line } satisfies Required<SpoolEntry> & Record<keyof SpoolEntry, WireData>;
+	return { id, parentId, line } satisfies Required<SessionWriterEntry> & Record<keyof SessionWriterEntry, WireData>;
+}
+
+/**
+ * One manager's writer handle on the storage thread (`SessionStorage.attachWriter`): the thread knows it by its id,
+ * on this client's link only.
+ */
+class RemoteWriterHandle implements SessionWriterHandle {
+	readonly id: string;
+	readonly #link: ClientLink;
+	/** Tells the client's managers that a session delete removed the transcript at a path (`onSessionDeleted`). */
+	readonly #deleted: (removed: readonly string[]) => void;
+	#detached = false;
+
+	constructor(link: ClientLink, id: string, deleted: (removed: readonly string[]) => void) {
+		this.#link = link;
+		this.id = id;
+		this.#deleted = deleted;
+	}
+
+	accept(
+		path: string,
+		entries: readonly SessionWriterEntry[],
+		prefix: string | undefined,
+		materialize: boolean,
+	): boolean {
+		const kept = this.#link.callSync("spoolAccept", this.id, path, entries.map(wireEntry), prefix, materialize);
+		if (kept !== "deleted") return kept;
+		// A session delete the store confirmed removed the transcript: the client's managers hear of it before this
+		// call returns, so none writes the session again.
+		this.#deleted([path]);
+		return false;
+	}
+
+	detach(): void {
+		if (this.#detached) return;
+		this.#detached = true;
+		// A closed link has no thread to tell: the thread revoked every handle of this client at its close.
+		if (!this.#link.closed) this.#link.notify("spoolDetach", this.id);
+	}
 }
 
 interface GuardEntry {
@@ -346,7 +388,8 @@ export interface RemoteSessionStorageOptions {
 	readonly unreferenced?: boolean;
 	/**
 	 * A subagent worker's client: every entry its managers make is handed to the storage thread's spool before it
-	 * counts as made ({@link RemoteSessionStorage.spoolAccept}), so the worker's death loses none of them.
+	 * counts as made, through each manager's writer handle ({@link RemoteSessionStorage.attachWriter}), so the
+	 * worker's death loses none of them.
 	 */
 	readonly spool?: boolean;
 }
@@ -369,20 +412,18 @@ export class RemoteSessionStorage implements SessionStorage {
 	/** Shared with the managers of main and the other workers through the storage thread. */
 	readonly coordination: SessionCoordination;
 	/**
-	 * Hand entries a manager made on `path` to the storage thread's spool (`./storage-thread-spool`); the call waits
-	 * for the thread's acceptance, so an entry counts as made only once the thread owns it. Answers whether the thread
-	 * kept them (`false`: the path's session is being dropped). Present only on a subagent worker's client: main's
-	 * death is the process's.
+	 * Attach one manager to the transcript at `path` (`SessionStorage.attachWriter`): the storage thread issues the
+	 * handle, bound to the transcript the manager's load found there, or reserving the transcript the manager makes.
+	 * Each entry the manager makes goes to the thread's spool through the handle before it counts as made
+	 * (`./storage-thread-spool`). Present only on a subagent worker's client: main's death is the process's.
 	 */
-	readonly spoolAccept?: (
-		path: string,
-		entries: readonly SpoolEntry[],
-		prefix: string | undefined,
-		materialize: boolean,
-	) => boolean;
+	readonly attachWriter?: (path: string, attach: SessionWriterAttach) => SessionWriterHandle;
 	readonly #link: ClientLink;
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
+
+	/** What {@link onSessionDeleted} subscribed: each hears of the keys a session delete removed. */
+	readonly #deleteListeners = new Set<(removed: readonly string[]) => void>();
 
 	constructor(ends: StorageClientEnds, capabilities: StorageCapabilities, options: RemoteSessionStorageOptions) {
 		this.client = ends.client;
@@ -413,6 +454,8 @@ export class RemoteSessionStorage implements SessionStorage {
 		if (options.unreferenced) holdPorts(ends, false);
 		// What the managers of other threads publish reaches this thread's managers.
 		this.#link.onNotify("coordEvent", (topic, payload) => deliverSessionCoordination(topic, payload, this));
+		// A delete the storage thread confirmed: this client's managers end the transcripts it removed.
+		this.#link.onNotify("sessionDeleted", removed => this.#reportSessionDeleted(removed));
 		this.coordination = {
 			put: (table, key, value) => this.#link.notify("coordPut", table, key, value),
 			get: (table, key) => this.#link.call("coordGet", table, key),
@@ -443,13 +486,34 @@ export class RemoteSessionStorage implements SessionStorage {
 			if (!present.has(name)) Object.defineProperty(this, name, { value: undefined });
 		}
 		for (const name of STORAGE_UNSERVED_METHODS) Object.defineProperty(this, name, { value: undefined });
-		// The thread hears first that this client spools: a drop of a session this client's managers may hold then
-		// closes its spool of that path, whether or not it spooled an entry there yet.
-		if (options.spool) this.#link.notify("spoolClient");
 		if (capabilities.blobTier) this.blobTier = this.#link.callSync("blobTier") as SessionBlobTier;
 		if (options.spool) {
-			this.spoolAccept = (path, entries, prefix, materialize) =>
-				this.#link.callSync("spoolAccept", path, entries.map(wireEntry), prefix, materialize);
+			this.attachWriter = (path, { session, create }) =>
+				new RemoteWriterHandle(this.#link, this.#link.callSync("spoolAttach", path, session, create), removed =>
+					this.#reportSessionDeleted(removed),
+				);
+		}
+	}
+
+	/**
+	 * Hear of the keys a session delete removed (`deleteSessionWithArtifacts`, not a plain unlink): a delete the
+	 * storage thread confirmed, of any client. A client whose managers hold writer handles hears of a removed
+	 * transcript's key at the first entry one of them hands to it; any other client hears of the key and the keys under
+	 * its directory the thread held, before the delete answers. Returns the unsubscribe; a listener's error is logged.
+	 */
+	onSessionDeleted(listener: (removed: readonly string[]) => void): () => void {
+		this.#deleteListeners.add(listener);
+		return () => this.#deleteListeners.delete(listener);
+	}
+
+	/** Tell each {@link onSessionDeleted} listener the keys a session delete removed; a listener's error is logged. */
+	#reportSessionDeleted(removed: readonly string[]): void {
+		for (const listener of this.#deleteListeners) {
+			try {
+				listener(removed);
+			} catch (err) {
+				logger.warn("Session storage thread client: a session-delete listener failed", { removed, err });
+			}
 		}
 	}
 

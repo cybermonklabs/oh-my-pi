@@ -15,8 +15,9 @@
  * its iterators are ended, its spooled entries are written after what the store holds once the writes they depend on
  * were answered (the takeover), and only then are its holds dropped and its claims released.
  *
- * Per path it keeps a record every client shares (`PathRecord`): the transcript generation spooled work belongs to,
- * the drops in flight or unread, and the takeovers holding the path.
+ * Per key it keeps a record every client shares (`PathRecord`): the transcript installed there and the ones reserved
+ * there, the body attempts, drops and moves of the key in flight, and the takeovers holding it. A failed drop reads
+ * what it left until a read decides or its deadline passes; no record outlives what it is for.
  *
  * It also keeps what the session managers of main and of every worker share (`SessionStorage.coordination`): the
  * appends and move-offs still running, by path, and the events one thread publishes to the others.
@@ -26,7 +27,7 @@
  */
 import "../thread/worker-log-install";
 import { parentPort } from "node:worker_threads";
-import { isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { SQL } from "bun";
 import { RpcClosedError, type RpcFrame, RpcLink, rpcSync } from "../thread/rpc";
@@ -35,11 +36,13 @@ import { sessionOpenFailure } from "./session-open-failure";
 import {
 	SessionArtifactsRemovalError,
 	type SessionCoordinationValue,
+	SessionDropUnresolvedError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	SessionWriteRefusalsError,
+	StaleWriterError,
 	type TranscriptDirectorySnapshot,
 } from "./session-storage";
 import { SqlSessionStorage } from "./sql-session-storage";
@@ -69,7 +72,19 @@ import {
 	type StorageThreadReady,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
-import { type BodyAnswer, ClientSpool, type SpoolOutcome, transcriptSession } from "./storage-thread-spool";
+import {
+	type BindingTable,
+	type BodyAnswer,
+	type BodyAttempt,
+	bodySession,
+	ClientSpool,
+	readBack,
+	type Retirement,
+	type SpoolOutcome,
+	Transcript,
+	type TranscriptSpool,
+	transcriptSession,
+} from "./storage-thread-spool";
 
 if (!parentPort) throw new Error("storage-thread-entry: missing parentPort");
 const port = parentPort;
@@ -123,8 +138,8 @@ interface Peer {
 	readonly holds: Map<string, number>;
 	readonly iterators: Set<ExportedIterator>;
 	/**
-	 * Entries this client's managers made and no read-back of this thread has shown yet, and its whole-body writes still
-	 * unresolved (`./storage-thread-spool`).
+	 * Its managers' writer handles, the entries they made that no read-back of this thread has shown yet, and its
+	 * whole-body writes still unresolved (`./storage-thread-spool`).
 	 */
 	readonly spool: ClientSpool;
 	/** The path each of its writers appends to. */
@@ -150,16 +165,6 @@ function clearCoordination(slot: string): void {
 	const waiters = coordinationWaiters.get(slot);
 	coordinationWaiters.delete(slot);
 	for (const wake of waiters ?? []) wake();
-}
-
-/** A whole body as text: a string, or the lines a `writeLines*` call sends. */
-function bodyText(body: unknown): string {
-	if (typeof body === "string") return body;
-	const lines = body as Iterable<string | Uint8Array>;
-	const decoder = new TextDecoder();
-	let text = "";
-	for (const line of lines) text += typeof line === "string" ? line : decoder.decode(line);
-	return text;
 }
 
 /** Set the death word, which every client's sync wait reads on each slice of its wait; this thread's fatal path. */
@@ -238,6 +243,41 @@ function tellWriterError(peer: Peer, path: string, onError: WriterOnError): (err
 	};
 }
 
+/** The options whose values a client sends as callbacks, which the store calls back (`./remote-session-storage`). */
+const CALLBACK_OPTIONS = ["onPublished", "onLost", "onWait", "onLockedOut"] as const;
+
+/**
+ * `options` with each callback of the client (a write's `onPublished`, a claim's `onLost`, `onWait` and
+ * `onLockedOut`) in a wrapper that never throws at the store. The store calls one when its event happens, which can
+ * be after the client closed: the call then rejects (`RpcClosedError`), and a rejection the store never awaits would
+ * end this thread. A delivery that fails is logged; the store gets a settled promise.
+ */
+function guardedCallbacks<T extends Record<string, unknown> | undefined>(peer: Peer, method: string, options: T): T {
+	if (!options || !CALLBACK_OPTIONS.some(name => typeof options[name] === "function")) return options;
+	const guarded: Record<string, unknown> = { ...options };
+	for (const name of CALLBACK_OPTIONS) {
+		const callback = options[name];
+		if (typeof callback !== "function") continue;
+		const undelivered = (delivery: unknown): undefined => {
+			logger.warn("Session storage thread: a callback of the store could not reach its client", {
+				client: peer.client,
+				method,
+				callback: name,
+				err: delivery,
+			});
+			return undefined;
+		};
+		guarded[name] = (...args: unknown[]): unknown => {
+			try {
+				return Promise.resolve(Reflect.apply(callback, undefined, args)).catch(undelivered);
+			} catch (delivery) {
+				return undelivered(delivery);
+			}
+		};
+	}
+	return guarded as T;
+}
+
 /** The store's answer to a synchronous whole-body write: its queued publish, confirmed (`confirmWrites`) or not. */
 function queuedAnswer(s: SessionStorage, path: string): Promise<BodyAnswer> {
 	const confirmed = s.confirmWrites?.(path) ?? Promise.resolve();
@@ -282,13 +322,23 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 			const [path, body, options] = args as [
 				string,
 				unknown,
-				(Record<string, unknown> & { guard?: StorageGuardWord }) | undefined,
+				(Record<string, unknown> & { guard?: StorageGuardWord; writerHandle?: string }) | undefined,
 			];
-			const { guard, ...rest } = options ?? {};
+			const { guard, writerHandle, ...given } = options ?? {};
+			const rest = guardedCallbacks(peer, method, given);
+			const intent = writeIntent(peer, path, writerHandle, body);
 			const fence =
 				typeof rest.expectedSize === "number" || rest.expectedSize === null ? rest.expectedSize : undefined;
+			overtake(path, intent.owner);
 			// Each whole body is an attempt of its own, which its own answer settles (`./storage-thread-spool`).
-			const attempt = peer.spool.stage(path, () => bodyText(body), generationOf(path), fence, guard !== undefined);
+			const attempt = peer.spool.stage(
+				path,
+				intent.owner,
+				intent.transcript,
+				intent.creates,
+				fence,
+				guard !== undefined,
+			);
 			// The guard's last answer to the store: one it read false publishes nothing (the target stays untouched).
 			let guardRefused = false;
 			const commitGuard = (): boolean => {
@@ -297,42 +347,84 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 				return open;
 			};
 			const written = (
-				guard ? fn.call(s, path, body, { ...rest, commitGuard }) : fn.call(s, path, body, options)
+				guard ? fn.call(s, path, body, { ...rest, commitGuard }) : fn.call(s, path, body, options && rest)
 			) as Promise<void>;
-			if (attempt) {
-				// The caller's guard stopped the publish (the caller cancelled this body), or the store refused it
-				// because the content it stated is not the stored one: the attempt retires, and every entry stays on its
-				// path. Any other answer is read back at the path.
-				const answer = written.then(
-					(): BodyAnswer => (guardRefused ? "refused" : "answered"),
-					(err: unknown): BodyAnswer => (err instanceof SessionWriteConflictError ? "refused" : "answered"),
-				);
-				void peer.spool.answer(attempt, answer, s);
-			}
-			return written;
+			// The caller's guard stopped the publish (the caller cancelled this body), or the store refused it because
+			// the content it stated is not the stored one: the write changed nothing. Any other answer is read back.
+			const answer = written.then(
+				(): BodyAnswer => (guardRefused ? "refused" : "answered"),
+				(err: unknown): BodyAnswer => (err instanceof SessionWriteConflictError ? "refused" : "answered"),
+			);
+			if (attempt) void peer.spool.answer(attempt, answer, s);
+			if (intent.transcript) return written;
+			// A body no transcript owns settles what it replaced before its caller hears the answer.
+			return answer.then(answered => {
+				if (answered === "answered") foreignWrite(path, bodySession(body), fence === null);
+				return written;
+			});
 		}
 		case "writeTextSync":
 		case "writeLinesSync": {
-			const [path, body, options] = args as [string, unknown, { expectedSize?: number | null } | undefined];
+			const [path, body, options] = args as [
+				string,
+				unknown,
+				(Record<string, unknown> & { expectedSize?: number | null; writerHandle?: string }) | undefined,
+			];
+			const { writerHandle, ...given } = options ?? {};
+			const rest = guardedCallbacks(peer, method, given);
+			const intent = writeIntent(peer, path, writerHandle, body);
 			// A takeover holding the path refuses its own write past this one, whose publish the store queues now,
 			// and reads the path again (see `closePeer`): this thread never waits inside a synchronous call.
 			const record = records.get(path);
 			if (record?.held) record.admitted++;
-			const attempt = peer.spool.stage(path, () => bodyText(body), generationOf(path), options?.expectedSize, false);
+			overtake(path, intent.owner);
+			const attempt = peer.spool.stage(
+				path,
+				intent.owner,
+				intent.transcript,
+				intent.creates,
+				rest.expectedSize,
+				false,
+			);
 			let result: unknown;
 			try {
-				result = fn.apply(s, args);
+				result = fn.call(s, path, body, options && rest);
 			} catch (err) {
-				// The store queued nothing: the attempt retires, and every entry stays on its path.
+				// The store queued nothing: the attempt retires, and every entry stays spooled.
 				if (attempt) void peer.spool.answer(attempt, Promise.resolve("refused"), s);
 				throw err;
 			}
-			if (attempt) void peer.spool.answer(attempt, queuedAnswer(s, path), s);
+			const answer = queuedAnswer(s, path);
+			if (attempt) void peer.spool.answer(attempt, answer, s);
+			if (!intent.transcript) {
+				const vacancy = rest.expectedSize === null;
+				void answer.then(() => foreignWrite(path, bodySession(body), vacancy));
+			}
 			return result;
+		}
+		case "writeText": {
+			const [path, body] = args as [string, string];
+			const written = fn.apply(s, args) as Promise<void>;
+			// A whole write no transcript owns (it names no writer): what it replaced is settled before the answer.
+			return written.then(
+				() => foreignWrite(path, bodySession(body), false),
+				(err: unknown) => {
+					foreignWrite(path, bodySession(body), false);
+					throw err;
+				},
+			);
 		}
 		case "deleteSessionWithArtifacts":
 		case "unlink":
-			return dropPath(s, String(args[0]), async () => fn.apply(s, args));
+			return dropPath(peer, s, String(args[0]), method === "deleteSessionWithArtifacts", async () =>
+				fn.apply(s, args),
+			);
+		case "rename":
+		case "renameNoReplace": {
+			const [from, to] = args as [string, string];
+			if (!records.has(from) && !records.has(to)) return fn.apply(s, args);
+			return movePath(peer, s, from, to, async () => fn.apply(s, args));
+		}
 		case "openWriter": {
 			const [path, options] = args as [string, (Record<string, unknown> & { onError?: WriterOnError }) | undefined];
 			const onError = options?.onError;
@@ -347,13 +439,17 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 			return writer;
 		}
 		case "claimSession": {
-			const release = fn.apply(s, args) as (() => void) | null;
+			const [sessionId, sessionPath, options] = args as [unknown, unknown, Record<string, unknown> | undefined];
+			const guarded = guardedCallbacks(peer, method, options);
+			const release = fn.call(s, sessionId, sessionPath, guarded) as (() => void) | null;
 			return release === null ? null : trackClaim(peer, release);
 		}
-		case "acquireSessionClaim":
-			return (fn.apply(s, args) as Promise<(() => void) | null>).then(release =>
-				release === null ? null : trackClaim(peer, release),
-			);
+		case "acquireSessionClaim": {
+			const [sessionId, sessionPath, options] = args as [unknown, unknown, Record<string, unknown> | undefined];
+			const guarded = guardedCallbacks(peer, method, options);
+			const claimed = fn.call(s, sessionId, sessionPath, guarded) as Promise<(() => void) | null>;
+			return claimed.then(release => (release === null ? null : trackClaim(peer, release)));
+		}
 		case "trackTranscriptDirectories": {
 			const snapshot = fn.call(s) as TranscriptDirectorySnapshot | undefined;
 			if (snapshot) snapshots.add(snapshot);
@@ -380,7 +476,10 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 
 /** Write refusals a client's drain took after that client closed: no reply carries them, so the exit reports them. */
 const unreportedRefusals: { path: string | undefined; message: string }[] = [];
-/** Drains of the clients in flight, each settled once its answer was read (see {@link unreportedRefusals}). */
+/**
+ * Drains and drops of the clients in flight, each settled once its answer was read (see {@link unreportedRefusals}):
+ * a drop's outcome can stay unknown past its client's close ({@link noteUnresolvedDrop}).
+ */
 const clientDrains = new Set<Promise<void>>();
 
 /** Keep each refusal `error` names for the exit's outcome: a closed client's drain of `drained` took them. */
@@ -396,140 +495,628 @@ function noteUnreportedRefusal(error: unknown, drained: string | undefined): voi
 	});
 }
 
+/** Keep a closed client's drop whose outcome stayed unknown for the exit's outcome: no reply carries it. */
+function noteUnresolvedDrop(error: SessionDropUnresolvedError): void {
+	unreportedRefusals.push({ path: error.path, message: error.message });
+	logger.warn("Session storage thread: a closed client's drop ended with its outcome unknown; the exit reports it", {
+		path: error.path,
+	});
+}
+
+/** The production deadline of a failed drop's outcome reads ({@link dropDeadlineMs}). */
+const DROP_DEADLINE_MS = 30_000;
 /**
- * The thread's record of one transcript path, which every client shares: the transcript generation new spooled work
- * on the path belongs to, the drops of the path in flight, the generation a failed drop may have ended when no read
- * proved its outcome, and the takeovers holding the path. A drop that removed the transcript ends its generation
- * ({@link confirmDrop}): each client's spool of the path in that generation is cleared and closed, and work on the
- * path after it belongs to the next one. The record is kept until nothing of an older generation can still arrive or
- * publish ({@link reclaim}); no count bounds it.
+ * How long a failed drop keeps reading what it left before it reports the outcome unknown
+ * (`SessionDropUnresolvedError`): the `session-storage-init` message's `dropDeadlineMs`, capped by the exit's bound
+ * once the exit began.
+ */
+let dropDeadlineMs = DROP_DEADLINE_MS;
+const DROP_READ_FIRST_MS = 20;
+const DROP_READ_MAX_MS = 2_000;
+
+/**
+ * A drop (an unlink or a delete) or a move while it runs. A later write, drop or move of one of its keys overtakes it,
+ * and a takeover of a transcript at one of them waits for it.
+ */
+interface StructuralOp {
+	/** The keys it names: the dropped key, or a move's source and destination. */
+	readonly keys: readonly string[];
+	/** The keys a write, drop or move began at after it: a read of one of them shows theirs too. */
+	readonly overtaken: Set<string>;
+	/** Settles once it ended: answered, and its outcome applied. */
+	readonly done: Promise<void>;
+	/**
+	 * A move's: the transcript it found at its source, set as it goes to the store. Until the move ends, a body that
+	 * lands at the source leaves that transcript to the move ({@link foreignWrite}).
+	 */
+	moving?: Transcript;
+}
+
+/**
+ * The thread's record of one key, which every client shares: the transcript installed there and the ones reserved
+ * there (`./storage-thread-spool`, `Transcript`), the body attempts, drops and moves of the key in flight, and the
+ * takeovers holding it. It lives while one of them needs it ({@link reclaim}); nothing else keeps it.
  */
 interface PathRecord {
-	/** The generation new spooled work on the path belongs to; a confirmed drop starts the next. */
-	generation: number;
-	/** Drops of the path in flight: each settles once the store answered it and the thread read its outcome. */
-	readonly drops: Set<Promise<void>>;
-	/**
-	 * The generation a failed drop may have ended, when no read proved its outcome: no takeover writes an entry of that
-	 * generation until a read shows whose transcript the path holds. A transcript there proves nothing by being there
-	 * (another client may have made a new one since the drop): only its header's session does ({@link adopt}).
-	 */
-	unread: number | undefined;
-	/** Settles once every takeover holding the path ended (see {@link reserve}); a call that names the path waits for it. */
+	/** The transcript installed at the key. */
+	transcript: Transcript | undefined;
+	/** The transcripts reserved at the key by a lazy create, until one is installed or nothing names them. */
+	readonly pending: Set<Transcript>;
+	/** The body attempts to the key not yet resolved, of every client that spools. */
+	readonly attempts: Set<BodyAttempt>;
+	/** The drops of the key in flight. */
+	readonly drops: Set<StructuralOp>;
+	/** The moves from or to the key in flight. */
+	readonly moves: Set<StructuralOp>;
+	/** Settles once every takeover holding the key ended (see {@link reserve}); a call that names the key waits for it. */
 	held: Promise<void> | undefined;
-	/** How many takeovers hold the path. */
+	/** How many takeovers hold the key. */
 	holders: number;
 	/**
-	 * The synchronous whole-body writes of the path this thread ran while a takeover held it (the store queued each
-	 * publish): a takeover refuses its own write past one of them and reads the path again.
+	 * The synchronous whole-body writes of the key this thread ran while a takeover held it (the store queued each
+	 * publish): a takeover whose read one of them followed writes nothing (its create's guard refuses the publish) and
+	 * reads the key again.
 	 */
 	admitted: number;
 }
 
 const records = new Map<string, PathRecord>();
 
-function recordFor(path: string): PathRecord {
-	let record = records.get(path);
+function recordFor(key: string): PathRecord {
+	let record = records.get(key);
 	if (!record) {
-		record = { generation: 0, drops: new Set(), unread: undefined, held: undefined, holders: 0, admitted: 0 };
-		records.set(path, record);
+		record = {
+			transcript: undefined,
+			pending: new Set(),
+			attempts: new Set(),
+			drops: new Set(),
+			moves: new Set(),
+			held: undefined,
+			holders: 0,
+			admitted: 0,
+		};
+		records.set(key, record);
 	}
 	return record;
 }
 
-/** The transcript generation new spooled work on `path` belongs to. */
-function generationOf(path: string): number {
-	return records.get(path)?.generation ?? 0;
-}
-
-/** The spools of closed clients whose takeover still runs: a drop closes their copy of the path too. */
-const closingSpools = new Set<ClientSpool>();
-
-/** Every spool a drop closes: each live client's, and each closed client's until its takeover ends. */
-function* allSpools(): Iterable<ClientSpool> {
-	for (const peer of peers.values()) yield peer.spool;
-	yield* closingSpools;
+/**
+ * Forget `key`'s record once nothing needs it: no attempt, drop, move or takeover of the key, and no writer, spool or
+ * attempt that names a transcript installed or reserved there. A later writer of the key gets a transcript of its own.
+ */
+function reclaim(key: string): void {
+	const record = records.get(key);
+	if (!record || record.attempts.size > 0 || record.drops.size > 0 || record.moves.size > 0 || record.holders > 0) {
+		return;
+	}
+	if (record.transcript?.referenced) return;
+	for (const reserved of record.pending) if (reserved.referenced) return;
+	records.delete(key);
 }
 
 /**
- * Forget `path`'s record once it keeps nothing: no drop in flight or unread, no takeover holding it, and no spool (a
- * live client's, or one a takeover is adopting) that keeps the path or has an unresolved attempt touching it. An entry
- * an older generation could still send is refused by the spool that kept the path when the generation ended (each
- * keeps its closed copy while its client lives, so the record lives as long), and a body of it that could still
- * publish is such an attempt.
+ * End `transcript` as `how` says: its key forgets it, and no writer of it keeps anything more. A drop removed it:
+ * each client's spool of it is cleared, and its takeover writes nothing and reports nothing. Another transcript
+ * replaced it, or no read showed what an operation did to it: its spools keep their entries, which a takeover
+ * reports (`diverged`, `held`) and never writes.
  */
-function reclaim(path: string): void {
-	const record = records.get(path);
-	if (!record || record.drops.size > 0 || record.unread !== undefined || record.holders > 0) return;
-	for (const spool of allSpools()) if (spool.holds(path) || spool.names(path)) return;
-	records.delete(path);
+function retire(transcript: Transcript, how: Retirement): void {
+	if (transcript.state === "retired") return;
+	const record = records.get(transcript.key);
+	if (record?.transcript === transcript) record.transcript = undefined;
+	record?.pending.delete(transcript);
+	transcript.state = "retired";
+	transcript.retirement = how;
+	transcript.grant = false;
+	if (how === "dropped") {
+		for (const spool of transcript.spools) {
+			spool.clear();
+			spool.owner.forgetIfIdle(spool);
+		}
+	}
+	reclaim(transcript.key);
 }
 
-/** A drop removed `path`'s transcript and ended its generation `generation`: close every spool's copy of it. */
-function confirmDrop(path: string, generation: number): void {
-	const record = recordFor(path);
-	if (record.unread !== undefined && record.unread <= generation) record.unread = undefined;
-	if (record.generation > generation) return;
-	record.generation = generation + 1;
-	for (const spool of allSpools()) spool.invalidate(path, generation);
+/** The transcripts a session delete the store confirmed removed ({@link announceDeleted}). */
+const deletedTranscripts = new WeakSet<Transcript>();
+
+/**
+ * A session delete (`deleteSessionWithArtifacts`) the store confirmed removed `removed`, the key and the keys of the
+ * thread's records under its directory, and ended `transcripts`: each client whose managers hold no writer handle
+ * hears of it before the delete answers (`sessionDeleted`; the client's `onSessionDeleted`). A client with handles
+ * hears of it at the first entry one of its managers hands to one of `transcripts` (`spoolAccept` answers
+ * `"deleted"`). A plain unlink is not a session delete: no client hears of it, and its managers write the file again.
+ */
+function announceDeleted(removed: readonly string[], transcripts: readonly (Transcript | undefined)[]): void {
+	for (const transcript of transcripts) if (transcript) deletedTranscripts.add(transcript);
+	for (const other of peers.values()) {
+		if (!other.closed && !other.spool.spooling) other.link.notify("sessionDeleted", removed);
+	}
+}
+
+/** Install `transcript` at its key: another transcript there is replaced, and every reservation there ends. */
+function install(transcript: Transcript): void {
+	const record = recordFor(transcript.key);
+	record.pending.delete(transcript);
+	if (record.transcript && record.transcript !== transcript) retire(record.transcript, "replaced");
+	for (const reserved of record.pending) reserved.grant = false;
+	record.transcript = transcript;
+	transcript.state = "bound";
+	transcript.grant = false;
+	transcript.keys.add(transcript.key);
+	transcript.revision++;
+}
+
+/** What the spools keep of the keys (`./storage-thread-spool`, `BindingTable`). */
+const bindings: BindingTable = {
+	installedAt: key => records.get(key)?.transcript,
+	install,
+	released(transcript) {
+		if (transcript.referenced) return;
+		if (transcript.state === "pending") records.get(transcript.key)?.pending.delete(transcript);
+		reclaim(transcript.key);
+	},
+	attemptStarted(attempt) {
+		records.get(attempt.destination)?.attempts.add(attempt);
+	},
+	attemptEnded(attempt) {
+		if (records.get(attempt.destination)?.attempts.delete(attempt)) reclaim(attempt.destination);
+	},
+};
+
+/**
+ * A write of `owner` begins at `key` (or, with no owner, a drop or a move, `op`): every other operation of the key in
+ * flight is overtaken, so a read of the key no longer shows what it did alone.
+ */
+function overtake(key: string, owner: string | undefined, op?: StructuralOp): void {
+	const record = records.get(key);
+	if (!record) return;
+	for (const attempt of record.attempts) if (owner === undefined || attempt.owner !== owner) attempt.overtaken = true;
+	for (const other of record.drops) if (other !== op) other.overtaken.add(key);
+	for (const other of record.moves) if (other !== op) other.overtaken.add(key);
 }
 
 /**
- * Run `drop`, an unlink or a delete of `path`'s session. The drop ends the path's generation, and every entry and
- * attempt of it with it (a takeover that wrote them after it would bring the session back), but only once the
- * transcript is gone: a drop the store refused keeps what the clients' spools accepted, and a delete that removed the
- * transcript and then failed (on its artifacts) ends it. A failure after which a read finds no file ends it too. Any
- * other failure decides neither way, a transcript found at the path included: the generation stays fenced
- * ({@link PathRecord.unread}), and a takeover of it reads whose transcript the path holds first. While the drop runs, a
- * new entry of the path is not kept and a takeover of it waits for the outcome.
+ * A whole body no transcript owns landed at `key`, or failed in a way only a read can decide, naming `session` in its
+ * header; `vacancy`: it was fenced on no file. It replaces the transcript installed there, unless it is that
+ * transcript's session rewriting it (not fenced on no file, with no drop of the key running), and it ends every
+ * reservation there. A transcript that a move from `key` is taking to its destination is not replaced: the store may
+ * have moved it already, and the body is then another transcript's. It leaves the key, and the move's answer decides
+ * where it is (`movePath`): at the destination with its spool once the store answered, else proved or uncertain.
  */
-async function dropPath(s: SessionStorage, path: string, drop: () => Promise<unknown>): Promise<unknown> {
-	const record = recordFor(path);
-	const generation = record.generation;
-	const settled = Promise.withResolvers<void>();
-	record.drops.add(settled.promise);
+function foreignWrite(key: string, session: string | undefined, vacancy: boolean): void {
+	const record = records.get(key);
+	if (!record) return;
+	const installed = record.transcript;
+	const transit = installed && [...record.moves].find(op => op.moving === installed && op.keys[0] === key);
+	if (transit) {
+		// Its move's reads of the key now show this body too.
+		transit.overtaken.add(key);
+		record.transcript = undefined;
+	} else if (installed && (session !== installed.session || vacancy || record.drops.size > 0)) {
+		retire(installed, "replaced");
+	}
+	for (const reserved of record.pending) reserved.grant = false;
+}
+
+/** Whose a whole body is: the transcript its writer handle rewrites or creates, or none (a foreign write). */
+interface WriteIntent {
+	/** The writer handle it named, or the client: a write of another owner overtakes its attempt. */
+	readonly owner: string;
+	readonly transcript: Transcript | undefined;
+	readonly creates: boolean;
+}
+
+/**
+ * See {@link WriteIntent}: the body is its writer's transcript's when it goes to the transcript's key and names its
+ * session, and the transcript is installed there (a rewrite) or reserved there with a reservation that holds (its
+ * create). Throws `StaleWriterError`, before anything reaches the store, for a handle the client does not hold, and
+ * for one bound to a placement of its transcript that ended (`SpoolWriter.current`: moves of another client took the
+ * transcript away and brought it back), whose manager never saw the moves.
+ */
+function writeIntent(peer: Peer, path: string, handle: unknown, body: unknown): WriteIntent {
+	if (typeof handle !== "string") return { owner: peer.client, transcript: undefined, creates: false };
+	const writer = peer.spool.writer(handle);
+	if (!writer || !writer.current) throw new StaleWriterError(path, handle);
+	const transcript = writer.transcript;
+	if (transcript && transcript.key === path && bodySession(body) === transcript.session) {
+		if (transcript.state === "bound") return { owner: handle, transcript, creates: false };
+		if (transcript.state === "pending" && transcript.grant) return { owner: handle, transcript, creates: true };
+	}
+	return { owner: handle, transcript: undefined, creates: false };
+}
+
+/** The ends of the drops and moves of `keys` in flight: a later one runs after them. */
+function structuralWork(keys: readonly PathRecord[]): Promise<unknown> {
+	const done = keys.flatMap(record => [...record.drops, ...record.moves].map(op => op.done));
+	return done.length > 0 ? Promise.all(done) : Promise.resolve();
+}
+
+/** Writer handles issued, for their ids. */
+let writersIssued = 0;
+
+/** Bytes of a key's head a verified open reads for the header, where the store reads a range. */
+const HEAD_BYTES = 64 * 1024;
+
+/**
+ * What the store's index shows at `key` now, for a verified open: whether a file is there (`undefined`: it cannot
+ * tell without a read), and the session its header names when the store reads a range synchronously.
+ */
+function storedHead(s: SessionStorage, key: string): { present: boolean | undefined; session: string | undefined } {
 	try {
-		const result = await drop();
-		confirmDrop(path, generation);
-		return result;
-	} catch (error) {
-		// The store confirmed the transcript gone before the artifacts failed: no read needs to decide it again.
-		const outcome = error instanceof SessionArtifactsRemovalError ? "gone" : await storedTranscript(s, path);
-		if (outcome === "gone") confirmDrop(path, generation);
-		else {
-			record.unread = generation;
-			if (outcome === "unknown") {
-				logger.error(
-					"Session storage thread: a failed drop's outcome could not be read; no takeover writes the session until a read shows whose transcript is there",
-					{ path, err: error },
-				);
+		if (!s.existsSync(key)) return { present: false, session: undefined };
+	} catch {
+		return { present: undefined, session: undefined };
+	}
+	try {
+		const head = s.readTextRangeSync?.(key, 0, HEAD_BYTES);
+		return { present: true, session: head === undefined ? undefined : transcriptSession(head) };
+	} catch {
+		return { present: true, session: undefined };
+	}
+}
+
+/**
+ * The transcript a new writer of `session` at `key` writes (`SessionStorage.attachWriter`). A lazy create reserves a
+ * new one at the key, whose reservation holds while no transcript is installed there. A verified open binds to the
+ * transcript installed at the key when it is of `session`; at a key with none, to what the store's index shows
+ * there: a reservation of `session` whose file is there now, else a new transcript. `undefined` (a handle that keeps
+ * nothing) when the key holds another session's transcript or no file, or when a reservation of another session
+ * holds there and none of `session` does: the file is then most likely that reservation's create, which no read has
+ * shown yet. A store that reads no header synchronously binds on the file being there.
+ */
+function attachTarget(s: SessionStorage, key: string, session: string, create: boolean): Transcript | undefined {
+	if (create) {
+		const record = recordFor(key);
+		const reserved = new Transcript(session, key, "pending");
+		reserved.grant = record.transcript === undefined;
+		record.pending.add(reserved);
+		return reserved;
+	}
+	const installed = records.get(key)?.transcript;
+	if (installed) return installed.session === session ? installed : undefined;
+	const head = storedHead(s, key);
+	if (head.present === false || (head.session !== undefined && head.session !== session)) return undefined;
+	const holding = [...(records.get(key)?.pending ?? [])].filter(reserved => reserved.grant);
+	let found: Transcript | undefined;
+	if (head.present) for (const reserved of holding) if (reserved.session === session) found = reserved;
+	if (!found && holding.length > 0) return undefined;
+	found ??= new Transcript(session, key, "pending");
+	install(found);
+	return found;
+}
+
+/**
+ * Wait for `work` until `deadline()` passes: its value or its error, or `undefined` at the deadline. The deadline is
+ * read again when the exit begins, which can bring it closer.
+ */
+async function beforeDeadline<T>(
+	work: Promise<T>,
+	deadline: () => number,
+): Promise<{ value: T } | { error: unknown } | undefined> {
+	const settled = work.then(
+		(value): { value: T } => ({ value }),
+		(error: unknown): { error: unknown } => ({ error }),
+	);
+	for (;;) {
+		const waitMs = deadline() - performance.now();
+		if (waitMs <= 0) return undefined;
+		const { promise: woken, resolve } = Promise.withResolvers<undefined | "exit">();
+		const timer = setTimeout(() => resolve(undefined), waitMs);
+		const forget = adoptionDeadline === undefined ? exitStarted.on(() => resolve("exit")) : undefined;
+		try {
+			const result = await Promise.race([settled, woken]);
+			if (result !== "exit") return result;
+		} finally {
+			clearTimeout(timer);
+			forget?.();
+		}
+	}
+}
+
+/**
+ * Run `drop`, an unlink of `key` or, `root`, a delete of its session, which takes the keys under the session's
+ * directory with it (the store's raw prefix, the key without `.jsonl`). It runs after the drops and moves of the key
+ * that began before it, and overtakes every operation of the key. While it runs, the key's writers keep nothing.
+ *
+ * It settles exactly the transcripts it found at the key when it began, installed or reserved by a lazy create (and,
+ * for a root delete, those under the session's directory): a drop the store confirmed retires them as dropped, and so
+ * does a delete that removed the transcript and then failed on the artifacts. Any other failure reads what the store
+ * holds at the key until a read decides or the drop's deadline passes ({@link dropOutcome}); the store's own error is
+ * the answer unless the deadline passed first (`SessionDropUnresolvedError`). No record of the drop is left once it
+ * answered.
+ */
+async function dropPath(
+	peer: Peer,
+	s: SessionStorage,
+	key: string,
+	root: boolean,
+	drop: () => Promise<unknown>,
+): Promise<unknown> {
+	const record = recordFor(key);
+	const done = Promise.withResolvers<void>();
+	const op: StructuralOp = { keys: [key], overtaken: new Set(), done: done.promise };
+	const prior = structuralWork([record]);
+	record.drops.add(op);
+	try {
+		await prior;
+		if (peer.closed) throw RpcClosedError.forLink(peer.link.name, `client ${peer.client} closed before the call ran`);
+		overtake(key, undefined, op);
+		const installed = record.transcript;
+		const reserved = [...record.pending];
+		const descendants: Transcript[] = [];
+		const removed = [key];
+		if (root) {
+			const stem = key.slice(0, -".jsonl".length);
+			const prefix = stem.endsWith("/") ? stem : `${stem}/`;
+			for (const [other, child] of records) {
+				if (!other.startsWith(prefix)) continue;
+				removed.push(other);
+				if (child.transcript) descendants.push(child.transcript);
+				descendants.push(...child.pending);
 			}
 		}
-		throw error;
+		const dropped = (): void => {
+			if (installed) retire(installed, "dropped");
+			for (const meant of [...reserved, ...descendants]) retire(meant, "dropped");
+			// A session delete is told to the clients; a plain unlink is not, and its managers write the file again.
+			if (root) announceDeleted(removed, [installed, ...reserved, ...descendants]);
+		};
+		let result: unknown;
+		try {
+			result = await drop();
+		} catch (error) {
+			// The store confirmed the transcript gone before the artifacts failed: no read needs to decide it again.
+			if (error instanceof SessionArtifactsRemovalError) dropped();
+			else await dropOutcome(peer, s, key, op, installed, reserved, descendants, error, root, removed);
+			throw error;
+		}
+		dropped();
+		return result;
 	} finally {
-		record.drops.delete(settled.promise);
-		settled.resolve();
-		reclaim(path);
+		record.drops.delete(op);
+		done.resolve();
+		reclaim(key);
 	}
 }
 
 /**
- * What the store holds at `path`, read again from the store: no file (`gone`), or a transcript, with the session its
- * header names; `unknown` when that read fails.
+ * Read what a failed drop of `key` left, until a read decides or the drop's deadline passes: no file there retires what
+ * it meant to remove as dropped; `installed` still there (its session in the header) is a refusal, and keeps
+ * everything; another session's transcript there replaced `installed` and each of `reserved` of another session, and
+ * the descendants a root delete meant are then unknown. A write, drop or move of the key after this drop began decides
+ * nothing of it: the store's error stands, and this drop settles nothing. Returns in each of these cases, for the
+ * store's error to be the answer. At the deadline every transcript it meant is retired as uncertain, and it throws
+ * `SessionDropUnresolvedError`.
  */
-async function storedTranscript(
+async function dropOutcome(
+	peer: Peer,
 	s: SessionStorage,
-	path: string,
-): Promise<"gone" | "unknown" | { readonly session: string | undefined }> {
+	key: string,
+	op: StructuralOp,
+	installed: Transcript | undefined,
+	reserved: readonly Transcript[],
+	descendants: readonly Transcript[],
+	error: unknown,
+	root: boolean,
+	removed: readonly string[],
+): Promise<void> {
+	const until = performance.now() + dropDeadlineMs;
+	const deadline = (): number => Math.min(until, adoptionDeadline ?? Number.POSITIVE_INFINITY);
+	let delayMs = DROP_READ_FIRST_MS;
+	for (;;) {
+		if (op.overtaken.size > 0) return;
+		if (deadline() <= performance.now()) break;
+		const read = await beforeDeadline(readBack(s, key, { refresh: true }), deadline);
+		if (read === undefined) break;
+		if (op.overtaken.size > 0) return;
+		if ("value" in read) {
+			const shown = read.value;
+			if (shown.absent) {
+				if (installed) retire(installed, "dropped");
+				for (const meant of [...reserved, ...descendants]) retire(meant, "dropped");
+				if (root) announceDeleted(removed, [installed, ...reserved, ...descendants]);
+				return;
+			}
+			for (const meant of reserved) if (meant.session !== shown.session) retire(meant, "replaced");
+			if (installed && shown.session !== installed.session) {
+				retire(installed, "replaced");
+				for (const child of descendants) retire(child, "uncertain");
+			}
+			return;
+		}
+		logger.warn("Session storage thread: a failed drop's outcome could not be read; reading again", {
+			path: key,
+			err: read.error,
+		});
+		// The pause ends by the deadline: no timer of this drop outlives its answer.
+		const pauseMs = Math.min(delayMs, deadline() - performance.now());
+		if (pauseMs <= 0 || (await beforeDeadline(Bun.sleep(pauseMs), deadline)) === undefined) break;
+		delayMs = Math.min(delayMs * 2, DROP_READ_MAX_MS);
+	}
+	if (installed) retire(installed, "uncertain");
+	for (const meant of [...reserved, ...descendants]) retire(meant, "uncertain");
+	const unresolved = new SessionDropUnresolvedError(key, toError(error));
+	logger.error("Session storage thread: a failed drop's outcome stayed unknown until its deadline", {
+		path: key,
+		err: error,
+	});
+	if (peer.closed) noteUnresolvedDrop(unresolved);
+	throw unresolved;
+}
+
+/**
+ * Run `move`, a rename of `from` to `to` where either key has a record. It runs after the drops and moves of either key
+ * that began before it, and overtakes every operation of both. The transcript installed at `from` when it starts goes
+ * to `to` once the store answered that it moved, before the reply (so before a takeover holding either key reads),
+ * with its spool, and only while that transcript is still at `from` at the revision the move saw: a reverse move, or
+ * a delayed answer of an older one, moves nothing else, and a body that lands at `from` meanwhile does not end it
+ * ({@link foreignWrite}). A failed move reads both keys to prove where the transcript is; a read that proves neither
+ * ends it as uncertain (a takeover reports its entries held). The handles of the client that ran the move name where
+ * it left the transcript; another client's handle follows it to its new key, and is stale at its own key once the
+ * transcript is back there (`SpoolWriter.current`).
+ */
+async function movePath(
+	peer: Peer,
+	s: SessionStorage,
+	from: string,
+	to: string,
+	move: () => Promise<unknown>,
+): Promise<unknown> {
+	const source = recordFor(from);
+	const destination = recordFor(to);
+	const done = Promise.withResolvers<void>();
+	const op: StructuralOp = { keys: [from, to], overtaken: new Set(), done: done.promise };
+	const prior = structuralWork([source, destination]);
+	source.moves.add(op);
+	destination.moves.add(op);
 	try {
-		await s.refresh?.({ paths: [path] });
-		return { session: transcriptSession(await s.readText(path)) };
-	} catch (err) {
-		if (isEnoent(err)) return "gone";
-		logger.warn("Session storage thread: a failed drop's outcome could not be read", { path, err });
-		return "unknown";
+		await prior;
+		if (peer.closed) throw RpcClosedError.forLink(peer.link.name, `client ${peer.client} closed before the call ran`);
+		overtake(from, undefined, op);
+		overtake(to, undefined, op);
+		const moving = source.transcript;
+		op.moving = moving;
+		const revision = moving?.revision;
+		const stillThere = (): boolean =>
+			moving !== undefined && moving.state === "bound" && moving.key === from && moving.revision === revision;
+		let result: unknown;
+		try {
+			result = await move();
+		} catch (error) {
+			if (moving && stillThere()) {
+				await proveMove(s, moving, from, to, op);
+				// This client ran the move: its handles name where the move left the transcript.
+				peer.spool.follow(moving);
+			}
+			throw error;
+		}
+		for (const reserved of source.pending) reserved.grant = false;
+		if (moving && stillThere()) {
+			transfer(moving, to);
+			peer.spool.follow(moving);
+		} else foreignWrite(to, undefined, false);
+		return result;
+	} finally {
+		source.moves.delete(op);
+		destination.moves.delete(op);
+		done.resolve();
+		reclaim(from);
+		reclaim(to);
 	}
 }
+
+/**
+ * `transcript` moved to `to`: install it there (replacing another transcript, ending every reservation), at a new
+ * placement: a handle of another client bound to it at `to` before it left is stale once it is back.
+ */
+function transfer(transcript: Transcript, to: string): void {
+	const source = records.get(transcript.key);
+	if (source?.transcript === transcript) source.transcript = undefined;
+	const destination = recordFor(to);
+	if (destination.transcript && destination.transcript !== transcript) retire(destination.transcript, "replaced");
+	for (const reserved of destination.pending) reserved.grant = false;
+	destination.transcript = transcript;
+	transcript.key = to;
+	transcript.keys.add(to);
+	transcript.revision++;
+	transcript.placement++;
+}
+
+/**
+ * A move of `transcript` from `from` to `to` failed: read both keys. `from` showing its session and `to` not: it did
+ * not move. `from` empty and `to` showing it: it moved. A write, drop or move that began at a key after this move
+ * did leaves that key's read saying nothing of this move: `from` must be free of one for either answer, and `to` for
+ * the second (a write at `to` alone, such as another session taking it, does not hide that the transcript stayed).
+ * Anything else, or a failed read: no one knows where it is, and it ends as uncertain.
+ */
+async function proveMove(
+	s: SessionStorage,
+	transcript: Transcript,
+	from: string,
+	to: string,
+	op: StructuralOp,
+): Promise<void> {
+	try {
+		const [source, destination] = await Promise.all([
+			readBack(s, from, { refresh: true }),
+			readBack(s, to, { refresh: true }),
+		]);
+		const unchanged = transcript.state === "bound" && transcript.key === from && !op.overtaken.has(from);
+		if (unchanged && !source.absent && source.session === transcript.session) {
+			if (destination.absent || destination.session !== transcript.session) return;
+		}
+		const shownAtDestination = !op.overtaken.has(to) && !destination.absent;
+		if (unchanged && source.absent && shownAtDestination && destination.session === transcript.session) {
+			transfer(transcript, to);
+			return;
+		}
+	} catch (err) {
+		logger.warn("Session storage thread: a failed move's outcome could not be read", { from, to, err });
+	}
+	retire(transcript, "uncertain");
+}
+
+/**
+ * Test seam (the rows' fault entry reads it with its `state` command): the state this thread keeps, counted, so a row
+ * can show that it stays bounded. `records`: path records; `writers`: writer handles attached, of every client;
+ * `transcripts`: transcripts a record, a writer, a spool or an attempt still names; `spools`: each client's spool of a
+ * transcript; `attempts`: body attempts not yet resolved; `drops` and `moves` in flight; `peers`: clients the thread
+ * still serves or takes over; `clientDropState`: spools kept of a transcript a drop removed.
+ */
+export interface StorageThreadCounts {
+	readonly records: number;
+	readonly writers: number;
+	readonly transcripts: number;
+	readonly spools: number;
+	readonly attempts: number;
+	readonly drops: number;
+	readonly moves: number;
+	readonly peers: number;
+	readonly clientDropState: number;
+}
+
+/** See {@link StorageThreadCounts}. */
+export function storageThreadCounts(): StorageThreadCounts {
+	const transcripts = new Set<Transcript>();
+	const moves = new Set<StructuralOp>();
+	let drops = 0;
+	for (const record of records.values()) {
+		drops += record.drops.size;
+		for (const op of record.moves) moves.add(op);
+		if (record.transcript) transcripts.add(record.transcript);
+		for (const reserved of record.pending) transcripts.add(reserved);
+	}
+	let writers = 0;
+	let spools = 0;
+	let attempts = 0;
+	const clients = [...[...peers.values()].map(peer => peer.spool), ...closingSpools];
+	for (const spool of clients) {
+		const counted = spool.counts();
+		writers += counted.writers;
+		spools += counted.spools;
+		attempts += counted.attempts;
+		for (const transcript of counted.transcripts) transcripts.add(transcript);
+	}
+	let clientDropState = 0;
+	for (const transcript of transcripts) {
+		if (transcript.retirement === "dropped") clientDropState += transcript.spools.size;
+	}
+	return {
+		records: records.size,
+		writers,
+		transcripts: transcripts.size,
+		spools,
+		attempts,
+		drops,
+		moves: moves.size,
+		peers: clients.length,
+		clientDropState,
+	};
+}
+
+/** The spools of closed clients whose takeover still runs, for the thread's counts ({@link storageThreadCounts}). */
+const closingSpools = new Set<ClientSpool>();
 
 /** Bounded wait: `true` when `work` settled first and resolved, `false` on rejection or at the bound. */
 async function within(work: Promise<unknown>, boundMs: number): Promise<boolean> {
@@ -575,7 +1162,7 @@ function addPeer(ends: StorageServerEnds): void {
 		claims: new Set(),
 		holds: new Map(),
 		iterators: new Set(),
-		spool: new ClientSpool(),
+		spool: new ClientSpool(bindings),
 		writerPaths: new WeakMap(),
 		closed: false,
 	};
@@ -682,11 +1269,14 @@ function addPeer(ends: StorageServerEnds): void {
 			carry(error);
 		}
 		if (!(result instanceof Promise)) return result;
-		if (method !== "drain") return result.catch(carry);
+		if (method !== "drain" && method !== "unlink" && method !== "deleteSessionWithArtifacts")
+			return result.catch(carry);
 		const answered = result.catch((error: unknown) => {
 			// The drain took this refusal out of the store's record: once its client closed, the reply reaches no one,
 			// so the exit's outcome reports it. A drain that never ran (its client closed while it waited) took none.
-			if (peer.closed && !(error instanceof RpcClosedError)) noteUnreportedRefusal(error, drained);
+			if (method === "drain" && peer.closed && !(error instanceof RpcClosedError)) {
+				noteUnreportedRefusal(error, drained);
+			}
 			return carry(error);
 		});
 		const settled = answered.then(
@@ -697,17 +1287,28 @@ function addPeer(ends: StorageServerEnds): void {
 		void settled.then(() => clientDrains.delete(settled));
 		return answered;
 	});
-	link.handle("spoolAccept", (path, entries, prefix, materialize) => {
-		const record = records.get(path);
-		// An entry a manager made while its session was being dropped belongs to no stored session; nor does one of a
-		// generation a drop ended (the client's spool of the path is closed): the client hears that the thread did not
-		// keep it.
-		if (record && record.drops.size > 0) return false;
-		return peer.spool.accept(path, entries, prefix, materialize, record?.generation ?? 0);
+	// A worker's manager attaches to its transcript (`SessionStorage.attachWriter`): the handle is this client's alone.
+	link.handle("spoolAttach", (path, session, create) => {
+		const s = store;
+		if (!s) throw new Error("session storage thread: the store is not open");
+		const id = `${peer.client}/${++writersIssued}`;
+		peer.spool.attach(id, attachTarget(s, path, session, create));
+		return id;
 	});
-	// A worker's client says it spools before anything else it sends: a drop that ends a path's generation closes its
-	// spool of the path too, spooled or not, since its manager may hold that session.
-	link.onNotify("spoolClient", () => peer.spool.announce());
+	link.onNotify("spoolDetach", handle => peer.spool.detach(handle));
+	link.handle("spoolAccept", (handle, path, entries, prefix, materialize) => {
+		const writer = peer.spool.writer(handle);
+		if (!writer?.transcript) return false;
+		// A session delete the store confirmed removed the transcript: the client tells its managers
+		// (`onSessionDeleted`), so the manager ends the session instead of writing it again through its store writer. A
+		// plain unlink answers false below, and its manager attaches again.
+		if (deletedTranscripts.has(writer.transcript)) return "deleted";
+		// An entry a manager made while its session is being dropped belongs to no stored session: the client hears that
+		// the thread did not keep it.
+		const dropping = (key: string): boolean => (records.get(key)?.drops.size ?? 0) > 0;
+		if (dropping(path) || dropping(writer.transcript.key)) return false;
+		return peer.spool.accept(writer, path, entries, prefix, materialize);
+	});
 	link.handle("admissionPending", () => {
 		const pending = store?.waitForAppendAdmission?.();
 		pending?.catch(() => {});
@@ -727,10 +1328,11 @@ function addPeer(ends: StorageServerEnds): void {
 		// drain time, and one still writing when the takeovers' share ends is counted once (see `heldPaths` below).
 		const adoptionShareMs = Math.max(0, left()) / 2;
 		adoptionDeadline = performance.now() + adoptionShareMs;
-		const wake = setTimeout(() => wakeAdoptions.resolve(), adoptionShareMs);
+		exitStarted.fire();
+		const wake = setTimeout(() => wakeAdoptions.fire(), adoptionShareMs);
 		const adopted = await within(Promise.all(takeovers), adoptionShareMs);
 		clearTimeout(wake);
-		wakeAdoptions.resolve();
+		wakeAdoptions.fire();
 		// Every write refusal the drain takes, with its key: the drain takes each out of the store's record, so one
 		// not returned here would be reported to nobody.
 		const refused: { path: string | undefined; message: string }[] = [];
@@ -874,8 +1476,37 @@ function reserve(path: string): Reservation {
 const takeovers = new Set<Promise<void>>();
 /** Set by the exit coordinator: an adoption the store still refuses at this time stops and reports `held`. */
 let adoptionDeadline: number | undefined;
-/** Resolved at the exit bound: a retry timer waiting then fires at once. */
-const wakeAdoptions = Promise.withResolvers<void>();
+/**
+ * A one-time event that wakes the waits on it. Each wait takes its callback out when it ends: a race against a
+ * promise that settles only at exit would keep every racer (its closures, and the values and errors it carried) until
+ * then, one set per wait.
+ */
+class ExitSignal {
+	#fired = false;
+	readonly #waiters = new Set<() => void>();
+
+	fire(): void {
+		this.#fired = true;
+		const waiters = [...this.#waiters];
+		this.#waiters.clear();
+		for (const wake of waiters) wake();
+	}
+
+	/** Call `wake` when the signal fires (now, if it did); returns what takes it out again. */
+	on(wake: () => void): () => void {
+		if (this.#fired) {
+			wake();
+			return () => {};
+		}
+		this.#waiters.add(wake);
+		return () => this.#waiters.delete(wake);
+	}
+}
+
+/** Fired at the exit bound: a retry timer waiting then fires at once. */
+const wakeAdoptions = new ExitSignal();
+/** Fired when the exit coordinator begins: a failed drop's deadline is capped by the exit's bound from then. */
+const exitStarted = new ExitSignal();
 const adoptionOutcomes: Record<SpoolOutcome, number> = {
 	confirmed: 0,
 	unmaterialized: 0,
@@ -887,104 +1518,89 @@ const adoptionOutcomes: Record<SpoolOutcome, number> = {
 const ADOPT_RETRY_FIRST_MS = 250;
 const ADOPT_RETRY_MAX_MS = 5_000;
 
-/** `true` once `work` settles; `false` when the exit's bound for the takeovers passes first (at once after it). */
+/**
+ * `true` once `work` settles; `false` when the exit's bound for the takeovers passes first (at once after it). Work
+ * that already settled reads as settled after the bound too: its callback is queued before the wake, which runs one
+ * microtask later (an adoption with nothing in flight, such as no drop or move of its key, still writes).
+ */
 function settlesBeforeExitBound(work: Promise<unknown>): Promise<boolean> {
-	return Promise.race([
-		work.then(
-			() => true,
-			() => true,
-		),
-		wakeAdoptions.promise.then(() => false),
-	]);
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	let forget = (): void => {};
+	const settled = (): void => {
+		forget();
+		resolve(true);
+	};
+	work.then(settled, settled);
+	forget = wakeAdoptions.on(() => queueMicrotask(() => resolve(false)));
+	return promise;
 }
 
 /**
- * Write a dead client's spooled entries on the path `reservation` holds (see `ClientSpool.settle`), once nothing they
- * depend on can still change: the takeovers that held the path before, the client's attempts that touch the path
- * (each settled by its own answer), the writes other clients sent for the path before it was held, and the path's
- * drops. While the store refuses, try again on a timer with backoff, until it accepts or the exit coordinator's bound
- * passes. `counted`: the client had entries on the path when it closed. A path held only because an attempt touches
- * it answers `undefined` (no outcome), unless the exit's bound leaves it unresolved (`held`).
+ * The keys a dead client's spool of `transcript` depends on: the key it is installed or reserved at, and both keys of
+ * each move of it in flight.
  */
-async function adopt(
-	client: string,
-	spool: ClientSpool,
-	reservation: Reservation,
-	counted: boolean,
-): Promise<SpoolOutcome | undefined> {
-	const { path, record } = reservation;
-	// Each wait is bounded as a refusal is: at the exit's bound the path is reported held.
+function obligationKeys(transcript: Transcript): string[] {
+	const keys = new Set([transcript.key]);
+	for (const op of records.get(transcript.key)?.moves ?? []) for (const key of op.keys) keys.add(key);
+	return [...keys];
+}
+
+/**
+ * Write a dead client's spooled entries of one transcript (see `ClientSpool.settle`), once nothing they depend on can
+ * still change: the client's attempts of the transcript (each settled by its own answer), the writes other clients
+ * sent for its keys before they were held, and the drops and moves of its key. An attempt whose read-back failed is
+ * read first: a create it made installs the transcript. While the store refuses, try again on a timer with backoff,
+ * until it accepts or the exit coordinator's bound passes.
+ */
+async function adopt(client: string, spool: ClientSpool, transcriptSpool: TranscriptSpool): Promise<SpoolOutcome> {
+	const transcript = transcriptSpool.transcript;
+	// Each wait is bounded as a refusal is: at the exit's bound the transcript is reported held.
 	const waited = async (work: Promise<unknown> | undefined, what: string): Promise<boolean> => {
 		if (!work || (await settlesBeforeExitBound(work))) return true;
 		logger.error(`Session storage thread: ${what} was unanswered until exit; its spooled entries were not written`, {
 			client,
-			path,
-			entries: spool.pendingCount(path),
+			path: transcript.key,
+			entries: spool.pendingCount(transcriptSpool),
 		});
 		return false;
 	};
-	if (!(await waited(reservation.prior, "an earlier takeover of a dead client's session"))) return "held";
-	const attempts = spool.attemptsTouching(path);
+	const attempts = spool.attemptsFor(transcript);
 	const answered = attempts.length > 0 ? Promise.all(attempts.map(attempt => attempt.answered)) : undefined;
 	if (!(await waited(answered, "a dead client's whole-body write"))) return "held";
-	const work = pathWork.get(path);
-	if (!(await waited(work?.size ? Promise.all(work) : undefined, "a write another client sent for the path"))) {
+	const work = obligationKeys(transcript).flatMap(key => [...(pathWork.get(key) ?? [])]);
+	if (!(await waited(work.length > 0 ? Promise.all(work) : undefined, "a write another client sent for the path"))) {
 		return "held";
 	}
 	let delayMs = ADOPT_RETRY_FIRST_MS;
 	for (let attempt = 1; ; attempt++) {
-		// A drop of the path in flight decides first: it ends these entries' generation only if it removed the transcript.
-		if (record.drops.size > 0) await Promise.all(record.drops);
-		const entries = spool.pendingCount(path);
-		// A drop ended the generation of the client's spool of the path: writing it would make the store hold it again.
-		if (spool.isDropped(path)) {
-			logger.info(
-				"Session storage thread: a dead client's session was dropped; its spooled entries were not written",
-				{ client, path, entries },
-			);
-			return counted ? "dropped" : undefined;
-		}
+		// A drop or a move of the key in flight decides first: where the transcript is, and whether it still is.
+		const structural = records.get(transcript.key);
+		if (structural && !(await waited(structuralWork([structural]), "a drop or a move of the session"))) return "held";
+		const entries = spool.pendingCount(transcriptSpool);
+		const path = transcript.key;
 		try {
 			const s = store;
 			if (!s) throw new Error("session storage thread: the store is not open");
 			// An attempt the store answered whose read of its destination failed: read it now, and write nothing while
 			// the read fails (retried as a refusal is).
-			for (const unread of spool.attemptsTouching(path)) await spool.reconcile(unread, s);
-			// A failed drop left its outcome unread for this spool's generation: read it now, and write nothing while it
-			// stays unknown (retried as a refusal is, until the exit's bound, which reports the entries held).
-			const generation = spool.generationOf(path);
-			if (record.unread !== undefined && generation !== undefined && generation <= record.unread) {
-				const stored = await storedTranscript(s, path);
-				if (stored === "unknown") {
-					throw new Error(`session storage thread: whether a failed drop removed ${path} is not known`);
-				}
-				// Only a transcript of the session these entries belong to is the one the drop left: no file, or another
-				// session's transcript (made since), means the drop removed it.
-				const own = stored === "gone" ? false : spool.ownsSession(path, stored.session);
-				if (own === undefined) {
-					throw new Error(
-						`session storage thread: whose transcript ${path} holds after a failed drop is not known`,
-					);
-				}
-				if (!own) {
-					confirmDrop(path, record.unread);
-					continue;
-				}
-				record.unread = undefined;
-			}
-			if (!counted && spool.pendingCount(path) === 0) return undefined;
-			// A synchronous write of the path this thread ran since now makes the store refuse this adoption's write
-			// at its publish, and the adoption reads the path again.
-			const admitted = record.admitted;
-			const outcome = await spool.settle(s, path, () => record.admitted === admitted);
+			for (const unread of spool.attemptsFor(transcript)) await spool.reconcile(unread, s);
+			// A synchronous write of the key this thread runs from now stops this adoption's write (before its appends
+			// start, or at a create's publish), and the adoption reads the key again.
+			const admitted = records.get(path)?.admitted ?? 0;
+			const outcome = await spool.settle(s, transcriptSpool, () => (records.get(path)?.admitted ?? 0) === admitted);
 			if (outcome === "diverged") {
 				logger.error(
-					"Session storage thread: a dead client's spooled entries do not follow the stored session, or another session's transcript is there; nothing was written",
+					"Session storage thread: a dead client's spooled entries do not follow the stored session, or another transcript replaced it; nothing was written",
 					{ client, path, entries },
 				);
 			} else if (outcome === "dropped") {
+				logger.info(
+					"Session storage thread: a dead client's session is gone from the store; its spooled entries were not written",
+					{ client, path, entries },
+				);
+			} else if (outcome === "held") {
 				logger.error(
-					"Session storage thread: a dead client's session is gone from the store (dropped, or removed after a read showed it); its spooled entries were not written",
+					"Session storage thread: whether a dead client's session is still stored is unknown; its spooled entries were not written",
 					{ client, path, entries },
 				);
 			} else {
@@ -998,7 +1614,7 @@ async function adopt(
 			return outcome;
 		} catch (err) {
 			// Another holder took the session's lease over, so this store will never write these entries: a retry here
-			// would hold the path open, and with it every call of every client that names it.
+			// would hold the key open, and with it every call of every client that names it.
 			if (err instanceof SessionLeaseLostError) {
 				logger.error(
 					"Session storage thread: another holder took the lease of a dead client's session; its spooled entries were not written",
@@ -1023,21 +1639,24 @@ async function adopt(
 			});
 			const { promise: timer, resolve } = Promise.withResolvers<void>();
 			const handle = setTimeout(resolve, delayMs);
-			await Promise.race([timer, wakeAdoptions.promise]);
+			const forget = wakeAdoptions.on(resolve);
+			await timer;
 			clearTimeout(handle);
+			forget();
 			delayMs = Math.min(delayMs * 2, ADOPT_RETRY_MAX_MS);
 		}
 	}
 }
 
 /**
- * The client is gone: admit nothing more from it, then give back everything it took. Before anything awaits, its
- * claims and path holds pass to a takeover, and the takeover holds every path it depends on: each path the client
- * spooled entries on, and the destination and source paths of each whole-body write of its still unresolved. A call
- * of any client that names a held path waits until the takeover ended (a synchronous body write runs, and makes the
- * takeover read the path again). The takeover ends its iterators, closes its writers (their accepted appends are in
- * the store's queue and land), writes its spooled entries after what the store holds (see {@link adopt}), and only
- * then gives the paths, holds and claims back.
+ * The client is gone: admit nothing more from it, then give back everything it took. Its writer handles are revoked.
+ * Before anything awaits, its claims and path holds pass to a takeover, and the takeover holds every key it depends
+ * on: each key of each transcript the client holds spooled entries of ({@link obligationKeys}), and the destination
+ * of each whole-body write of its still unresolved. A call of any client that names a held key waits until the
+ * takeover ended (a synchronous body write runs, and makes the takeover read the key again). The takeover ends its
+ * iterators, closes its writers (their accepted appends are in the store's queue and land), waits for the takeovers
+ * that held those keys before, writes each transcript's spooled entries after what the store holds (see
+ * {@link adopt}), waits for the rest of its attempts, and only then gives the keys, holds and claims back.
  */
 function closePeer(client: string): Promise<void> {
 	const peer = peers.get(client);
@@ -1049,9 +1668,13 @@ function closePeer(client: string): Promise<void> {
 	for (const [slot, entry] of coordination) if (entry.client === client) clearCoordination(slot);
 	const spool = peer.spool;
 	closingSpools.add(spool);
-	const pending = new Set(spool.pendingPaths());
-	const affected = new Set(pending);
-	for (const attempt of spool.unresolved()) for (const path of attempt.paths) affected.add(path);
+	spool.revokeAll();
+	const obligations = spool.pendingSpools();
+	const affected = new Set<string>();
+	for (const transcriptSpool of obligations) {
+		for (const key of obligationKeys(transcriptSpool.transcript)) affected.add(key);
+	}
+	for (const attempt of spool.unresolved()) affected.add(attempt.destination);
 	const reservations = [...affected].map(reserve);
 	const claims = [...peer.claims];
 	const holds = [...peer.holds];
@@ -1067,36 +1690,45 @@ function closePeer(client: string): Promise<void> {
 			}
 		}
 		peer.writers.clear();
+		const prior = reservations.map(reservation => reservation.prior).filter(hold => hold !== undefined);
+		const priorEnded = prior.length === 0 || (await settlesBeforeExitBound(Promise.all(prior)));
+		if (!priorEnded) {
+			logger.error(
+				"Session storage thread: an earlier takeover of a dead client's session was unanswered until exit; its spooled entries were not written",
+				{ client, paths: [...affected] },
+			);
+		}
 		await Promise.all(
-			reservations.map(async reservation => {
-				let result: SpoolOutcome | undefined = "held";
+			obligations.map(async transcriptSpool => {
+				let result: SpoolOutcome = "held";
 				try {
-					result = await adopt(client, spool, reservation, pending.has(reservation.path));
+					if (priorEnded) result = await adopt(client, spool, transcriptSpool);
 				} catch (err) {
-					// The adoption itself failed (not the store refusing, which `adopt` retries): end it anyway. A path
+					// The adoption itself failed (not the store refusing, which `adopt` retries): end it anyway. A key
 					// left held holds every later call of every client that names it.
 					logger.error("Session storage thread: a dead client's adoption failed; its entries were not written", {
 						client,
-						path: reservation.path,
+						path: transcriptSpool.transcript.key,
 						err,
 					});
 				} finally {
-					if (result) adoptionOutcomes[result]++;
-					spool.forget(reservation.path);
-					reservation.release();
+					adoptionOutcomes[result]++;
+					spool.forget(transcriptSpool);
 				}
 			}),
 		);
-		for (const [path, count] of holds) {
-			for (let i = 0; i < count; i++) store?.releasePath?.(path);
-		}
-		for (const release of claims) releaseQuietly(client, release);
+		// The client's other attempts settle by their own answers before the keys they go to are given back.
+		const rest = spool.unresolved();
+		if (rest.length > 0) await settlesBeforeExitBound(Promise.all(rest.map(attempt => attempt.answered)));
 	})()
 		.catch(err => logger.error("Session storage thread: a closed client's takeover failed", { client, err }))
 		.finally(() => {
-			// The closed client's spool refuses nothing more: a path record its closed copies kept alive goes too.
+			for (const reservation of reservations) reservation.release();
+			for (const [path, count] of holds) {
+				for (let i = 0; i < count; i++) store?.releasePath?.(path);
+			}
+			for (const release of claims) releaseQuietly(client, release);
 			closingSpools.delete(spool);
-			for (const path of new Set([...affected, ...spool.keptPaths()])) reclaim(path);
 		});
 	takeovers.add(takeover);
 	void takeover.then(() => takeovers.delete(takeover));
@@ -1127,6 +1759,7 @@ function capabilities(s: SessionStorage): StorageCapabilities {
 async function open(init: StorageThreadInit): Promise<void> {
 	death = new Int32Array(init.death);
 	const { dsn, poolMax, idleTimeoutSeconds, createTable, openOnFirstUse, source, dsnFile } = init.options;
+	dropDeadlineMs = init.options.dropDeadlineMs ?? DROP_DEADLINE_MS;
 	let ready: StorageThreadReady;
 	try {
 		const client = new SQL(dsn, { max: poolMax, idleTimeout: idleTimeoutSeconds });

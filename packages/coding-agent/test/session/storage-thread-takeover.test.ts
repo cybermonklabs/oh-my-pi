@@ -1,33 +1,46 @@
 /**
  * A dead worker client's takeover on the session storage thread (`session/storage-thread-entry.ts`, `closePeer`;
- * `session/storage-thread-spool.ts`), against whole-body writes the client sent, drops of its paths and other
- * clients' writes. Each row has its control.
+ * `session/storage-thread-spool.ts`), against whole-body writes the client sent, drops and moves of its keys and
+ * other clients' writes. Each row has its control.
+ *
+ * A worker's manager hands its entries to the thread through a writer handle bound to one transcript (a verified
+ * open of the stored one, or the reservation of the one it makes); the rows attach handles as managers do. Two files
+ * of one session are two transcripts: only a move (the thread's own rename) takes a transcript, and the entries it
+ * holds, to another key.
  *
  * - Attempts: each whole body is an attempt of its own, and only its own answer settles it. Two refused bodies of one
- *   path, answered in either order, leave the client's entry for the takeover and no body; a takeover waits for a
- *   body still in flight after another body of the path was refused.
- * - Source retention: an entry a body carried stays on the path it was spooled for until a read shows it where the
- *   body went; a body the store took and another client then overwrote before the read leaves the entry to the
- *   takeover. A cross-path body the caller cancelled leaves each entry on its own path, whether the client closed
- *   before or after the refusal, and keeps a session whose delete had an unread outcome absent. A body carries an
- *   entry to another path only for the same session (a session moved there), so these rows write one session's
- *   header at both paths.
- * - Identity: an entry is known by its session and id together. Another session's body that holds an entry with the
- *   same id leaves the spooled entry on its path, and no takeover writes after another session's transcript.
- * - Reservation: the takeover holds the destination of a body of the client still in flight, and every path it
- *   adopts, before the close returns: another client's atomic write of such a path waits until the takeover ended,
- *   and a synchronous write of it makes the takeover read the path again. A write that waited runs only if its client
- *   is still there.
- * - Generations: a drop that removed the transcript closes every spooling client's spool of the path, however many
- *   paths were dropped after it; a body that recreates the session starts the next generation, whose entries the
- *   takeover writes, once a read shows the session it names there (a refused one reopens nothing). After a drop with
- *   an unread outcome, the transcript found at the path counts as the one the drop left only when it is the session's.
+ *   key, answered in either order, leave the client's entry for the takeover and no body; a takeover waits for a
+ *   body still in flight after another body of the transcript was refused.
+ * - Source retention: an entry stays spooled until a read of its transcript shows it; a body the store took and
+ *   another client then rewrote before the read leaves the entries to the takeover. A body the caller cancelled
+ *   leaves each entry to its own transcript's takeover, whether the client closed before or after the refusal, and a
+ *   deleted transcript stays absent.
+ * - Identity: an entry is known by its transcript and id together. Another session's body that holds an entry with
+ *   the same id leaves the spooled entry to its own transcript, and no takeover writes after another session's
+ *   transcript.
+ * - Reservation: the takeover holds the destination of a body of the client still in flight, and every key it
+ *   adopts, before the close returns: another client's atomic write of such a key waits until the takeover ended,
+ *   and a synchronous write of it makes the takeover read the key again. A write that waited runs only if its client
+ *   is still there. A reserved transcript is installed only by the read-back of its own create: while the create is
+ *   in flight, no verified open binds to it.
+ * - Drops: a drop that removed a transcript ends it, whatever drops follow; a handle of it keeps nothing more. A
+ *   recreation is a new transcript, whose entries the takeover writes once a read shows its create landed (a refused
+ *   body recreates nothing), also when it names the same session and lands while the delete still runs. A failed drop
+ *   reads the store again until a read decides, and ends only what the drop found when it began: a reservation made
+ *   while it read still holds. A delete of a session ends the transcripts under its directory too.
+ * - Stale handles: moves of another client that take a transcript away and bring it back end the binding a handle
+ *   was attached to; its accept and its whole-body writes are refused by name (`StaleWriterError`), where a drop's
+ *   handle gets `false`. A handle the manager detached keeps nothing and binds nothing.
+ * - Moves: a move's answer applies to the transcript the move found at the source, never to another session made at
+ *   the source before the answer came; that body does not end the moving transcript, whose entries, spooled before
+ *   and during the move, go with it to the destination.
  *
  * PostgreSQL and the MySQL family (MySQL or MariaDB, whichever `OMP_TEST_SQL_MYSQL_URL` names): the thread opens its
  * SQL store on the row's own database. The faults are those of `./fixtures/storage-thread-fault-entry.ts`.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
+import type { SessionWriterHandle } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type FaultThread, startFaultThread } from "./fixtures/storage-thread-fault-host";
@@ -80,6 +93,16 @@ function header(id: string): string {
 	return `${JSON.stringify({ type: "session", version: 3, id, cwd: "/takeover" })}\n`;
 }
 
+/**
+ * `peer`'s writer handle for the transcript of session `id` at `path`: bound to the stored one (a manager's verified
+ * open), or, with `create`, reserving the one it makes there (a lazy create).
+ */
+function writerOf(peer: RemoteSessionStorage, path: string, id: string, create = false): SessionWriterHandle {
+	const writer = peer.attachWriter?.(path, { session: id, create });
+	if (!writer) throw new Error("UNKNOWN: this client serves no attachWriter");
+	return writer;
+}
+
 /** One entry a manager made, as its spool holds it. */
 function entry(
 	id: string,
@@ -123,9 +146,10 @@ for (const { adapter, url } of BACKENDS) {
 			return { thread, main: client(thread, "main"), peer: thread.client("peer"), dir: tmp.path() };
 		};
 
-		// A cross-path body the caller cancelled (its guard turned false) while a delete of the source path had an
-		// unread outcome: the carried entry stays on its source path, whose takeover reads the store first and finds
-		// the session gone. Before the fix another unread drop after it let the thread forget the first, and the
+		// Two transcripts of one session, at two keys. A delete of the first lost its reply after the store removed
+		// it, and the first read of its outcome failed: the thread reads again, finds it gone, and ends it. A body of the
+		// second that also holds the first's entry, which its caller cancelled (its guard turned false), brings nothing
+		// of the first back. Before the fix another unread drop after it let the thread forget the first, and the
 		// cancelled body's undo put the entry back, so the takeover wrote the deleted session back. Control: no other
 		// drop.
 		for (const laterDrop of [false, true]) {
@@ -137,14 +161,18 @@ for (const { adapter, url } of BACKENDS) {
 				const e2 = entry("b1000002", null, "accepted on the sibling");
 				await main.writeText(old, header("f3"));
 				await main.writeText(sibling, header("f3"));
-				expect(peer.spoolAccept?.(old, [e1], header("f3"), true)).toBe(true);
-				expect(peer.spoolAccept?.(sibling, [e2], header("f3"), true)).toBe(true);
+				expect(writerOf(peer, old, "f3").accept(old, [e1], header("f3"), true)).toBe(true);
+				const writer = writerOf(peer, sibling, "f3");
+				expect(writer.accept(sibling, [e2], header("f3"), true)).toBe(true);
 				await thread.fault("undecided-unlinks");
 				await expect(main.unlink(old)).rejects.toThrow("the reply was lost after the store deleted");
 				let valid = true;
 				await thread.fault("hold-publish");
 				const writing = outcome(
-					peer.writeTextAtomic(sibling, header("f3") + e1.line + e2.line, { commitGuard: () => valid }),
+					peer.writeTextAtomic(sibling, header("f3") + e1.line + e2.line, {
+						commitGuard: () => valid,
+						writerHandle: writer.id,
+					}),
 				);
 				await thread.held("publish");
 				if (laterDrop) {
@@ -166,10 +194,10 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		// A cross-path body the caller cancelled, the client closed before the store refused it: the takeover holds
-		// both paths, waits for the body's answer, and writes each entry on the path it was spooled for. Before the fix
-		// the takeover of the source path ran while the body held its entry, and wrote nothing there. Control: the
-		// client closed after the refusal.
+		// Two transcripts of one session; a body of the second that also holds the first's entry, which its caller
+		// cancelled, the client closed before the store refused it: the takeover holds both keys, waits for the body's
+		// answer, and writes each entry into its own transcript. Before the fix the takeover of the first key ran while
+		// the body held its entry, and wrote nothing there. Control: the client closed after the refusal.
 		for (const closedFirst of [false, true]) {
 			it(`writes each entry on its own path after a cross-path body the caller cancelled, the client closed ${closedFirst ? "before the refusal" : "after it (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
@@ -179,12 +207,16 @@ for (const { adapter, url } of BACKENDS) {
 				const e2 = entry("b1000002", null, "accepted on the sibling");
 				await main.writeText(old, header("f5"));
 				await main.writeText(sibling, header("f5"));
-				expect(peer.spoolAccept?.(old, [e1], header("f5"), true)).toBe(true);
-				expect(peer.spoolAccept?.(sibling, [e2], header("f5"), true)).toBe(true);
+				expect(writerOf(peer, old, "f5").accept(old, [e1], header("f5"), true)).toBe(true);
+				const writer = writerOf(peer, sibling, "f5");
+				expect(writer.accept(sibling, [e2], header("f5"), true)).toBe(true);
 				let valid = true;
 				await thread.fault("hold-publish");
 				const writing = outcome(
-					peer.writeTextAtomic(sibling, header("f5") + e1.line + e2.line, { commitGuard: () => valid }),
+					peer.writeTextAtomic(sibling, header("f5") + e1.line + e2.line, {
+						commitGuard: () => valid,
+						writerHandle: writer.id,
+					}),
 				);
 				await thread.held("publish");
 				valid = false;
@@ -218,10 +250,11 @@ for (const { adapter, url } of BACKENDS) {
 				const body = (name: "a" | "b"): string =>
 					header("two-bodies") + e1.line + entry(`${name}0000001`, e1.id, `held-publish-${name}`).line;
 				await main.writeText(path, header("two-bodies"));
-				expect(peer.spoolAccept?.(path, [e1], header("two-bodies"), true)).toBe(true);
+				const writer = writerOf(peer, path, "two-bodies");
+				expect(writer.accept(path, [e1], header("two-bodies"), true)).toBe(true);
 				await thread.fault("hold-marked-publishes");
 				const send = (name: "a" | "b"): Promise<string> =>
-					outcome(peer.writeTextAtomic(path, body(name), { expectedSize: 1 }));
+					outcome(peer.writeTextAtomic(path, body(name), { expectedSize: 1, writerHandle: writer.id }));
 				const answers: string[] = [];
 				if (order === "one after the other (control)") {
 					for (const name of ["a", "b"] as const) {
@@ -252,13 +285,12 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		// A refused body answered while a later body of the same destination, which carried an entry spooled on another
-		// path, is still in flight: the refusal settles its own attempt, so the takeover of the entry's source path waits
-		// for the later body, whose read-back shows the entry at the destination, and writes nothing on the source. (The
-		// destination's own takeover waits for every write in flight on its path, whichever attempt a refusal settled.)
-		// Control: the later body alone.
+		// A refused body answered while a later body of the same transcript, which holds an entry the manager handed over
+		// before it moved the session (the thread's own rename took the transcript from the source key), is still in
+		// flight: the refusal settles its own attempt, so the takeover waits for the later body, whose read-back shows
+		// the entry, and writes nothing more. Control: the later body alone.
 		for (const refusedFirst of [false, true]) {
-			it(`leaves a carried entry to a body still in flight${refusedFirst ? " after an earlier body of its destination was refused" : ", with no earlier body (control)"}`, async () => {
+			it(`leaves a moved transcript's entry to a body still in flight${refusedFirst ? " after an earlier body of it was refused" : ", with no earlier body (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
 				const source = `${dir}/own-answer-source.jsonl`;
 				const destination = `${dir}/own-answer.jsonl`;
@@ -266,16 +298,25 @@ for (const { adapter, url } of BACKENDS) {
 				const markerA = entry("a0000001", null, "held-publish-a");
 				const markerB = entry("b0000001", e1.id, "held-publish-b");
 				await main.writeText(source, header("own-answer"));
-				await main.writeText(destination, header("own-answer"));
-				expect(peer.spoolAccept?.(source, [e1], header("own-answer"), true)).toBe(true);
+				const writer = writerOf(peer, source, "own-answer");
+				expect(writer.accept(source, [e1], header("own-answer"), true)).toBe(true);
+				await peer.rename(source, destination);
 				await thread.fault("hold-marked-publishes");
 				const a = refusedFirst
-					? outcome(peer.writeTextAtomic(destination, header("own-answer") + markerA.line, { expectedSize: 1 }))
+					? outcome(
+							peer.writeTextAtomic(destination, header("own-answer") + markerA.line, {
+								expectedSize: 1,
+								writerHandle: writer.id,
+							}),
+						)
 					: undefined;
 				if (a) await thread.held("publish-a");
 				const body = header("own-answer") + e1.line + markerB.line;
 				void outcome(
-					peer.writeTextAtomic(destination, body, { expectedSize: Buffer.byteLength(header("own-answer")) }),
+					peer.writeTextAtomic(destination, body, {
+						expectedSize: Buffer.byteLength(header("own-answer")),
+						writerHandle: writer.id,
+					}),
 				);
 				await thread.held("publish-b");
 				if (a) {
@@ -288,16 +329,17 @@ for (const { adapter, url } of BACKENDS) {
 				await thread.held("publish-b-settled");
 				await main.drainAndRelease(EXIT_BOUND_MS);
 				expect({ source: await stored(main, source), destination: await stored(main, destination) }).toEqual({
-					source: header("own-answer"),
+					source: "absent",
 					destination: body,
 				});
 			}, 60_000);
 		}
 
-		// A drop the store confirmed closes the client's spool of the path, so a body that carried the path's entry and
-		// was then refused puts nothing back there, however many paths were dropped after it. Before the fix the thread
-		// remembered only the 256 newest drops, and the refused body's undo put the entry back on a path it had
-		// forgotten, so the takeover wrote the deleted session back. Controls: 255 later drops, and a body that lands.
+		// A drop the store confirmed ends its transcript, so a body of another transcript of the session that holds the
+		// dropped one's entry, and was then refused, brings nothing of it back, however many keys were dropped after it.
+		// Before the fix the thread remembered only the 256 newest drops, and the refused body's undo put the entry back
+		// on a path it had forgotten, so the takeover wrote the deleted session back. Controls: 255 later drops, and a
+		// body that lands.
 		for (const [later, lands] of [
 			[255, false],
 			[256, false],
@@ -311,12 +353,15 @@ for (const { adapter, url } of BACKENDS) {
 				const e2 = entry("b1000002", null, "accepted on the sibling");
 				await main.writeText(old, header("new2"));
 				await main.writeText(sibling, header("new2"));
-				expect(peer.spoolAccept?.(old, [e1], header("new2"), true)).toBe(true);
-				expect(peer.spoolAccept?.(sibling, [e2], header("new2"), true)).toBe(true);
+				expect(writerOf(peer, old, "new2").accept(old, [e1], header("new2"), true)).toBe(true);
+				const writer = writerOf(peer, sibling, "new2");
+				expect(writer.accept(sibling, [e2], header("new2"), true)).toBe(true);
 				let valid = true;
 				await thread.fault("hold-publish");
 				const body = header("new2") + e1.line + e2.line;
-				const writing = outcome(peer.writeTextAtomic(sibling, body, { commitGuard: () => valid }));
+				const writing = outcome(
+					peer.writeTextAtomic(sibling, body, { commitGuard: () => valid, writerHandle: writer.id }),
+				);
 				await thread.held("publish");
 				await main.unlink(old);
 				for (let n = 0; n < later; n++) {
@@ -353,7 +398,7 @@ for (const { adapter, url } of BACKENDS) {
 				const e1 = entry("b1000001", e0.id, "spooled after it");
 				const before = header("takeover-held") + e0.line;
 				await main.writeText(path, before);
-				expect(peer.spoolAccept?.(path, [e1], undefined, true)).toBe(true);
+				expect(writerOf(peer, path, "takeover-held").accept(path, [e1], undefined, true)).toBe(true);
 				const base = header("takeover-live") + entry("c0000001", null, "").line;
 				const liveText =
 					header("takeover-live") +
@@ -387,9 +432,10 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		// The takeover holds the destination of the dead client's body still in flight, though the client spooled no
-		// entry there: another client's write of it waits until the body was answered and the takeover ended. Before
-		// the fix that write ran at once, and the body published over it. Control: the body answered before the close.
+		// The takeover holds the destination of the dead client's body still in flight, though no transcript the client
+		// spooled entries of is there: another client's write of it waits until the body was answered and the takeover
+		// ended, while the takeover writes the client's entry into its own transcript at the source. Before the fix that
+		// write ran at once, and the body published over it. Control: the body answered before the close.
 		for (const inFlight of [false, true]) {
 			it(`holds the destination of a body ${inFlight ? "still in flight" : "answered before the close (control)"} against another client's write`, async () => {
 				const { thread, main, peer, dir } = await open();
@@ -398,7 +444,7 @@ for (const { adapter, url } of BACKENDS) {
 				const e1 = entry("b1000001", null, "spooled on the source");
 				await main.writeText(source, header("union"));
 				await main.writeText(destination, header("union"));
-				expect(peer.spoolAccept?.(source, [e1], header("union"), true)).toBe(true);
+				expect(writerOf(peer, source, "union").accept(source, [e1], header("union"), true)).toBe(true);
 				await thread.fault("hold-publish");
 				const writing = outcome(
 					peer.writeTextAtomic(destination, header("union") + e1.line, { commitGuard: () => true }),
@@ -423,50 +469,55 @@ for (const { adapter, url } of BACKENDS) {
 					destination: await stored(main, destination),
 				}).toEqual({
 					early: inFlight ? "waiting" : "settled",
-					source: header("union"),
+					source: header("union") + e1.line,
 					destination: header("union-live"),
 				});
 			}, 60_000);
 		}
 
-		// A body the store took carried an entry spooled on another path; another client overwrote the body before
-		// the thread read it back. The read does not show the entry, so it stays on its source path, and the takeover
-		// writes it there; the destination keeps the live content (its own entry cannot follow it). Before the fix the
-		// entry left its source path when the body was staged, and nothing wrote it. Control: no overwrite, so the read
-		// shows both entries at the destination and the takeover writes nothing.
+		// A body the store took holds the entries a manager handed over at both keys of a move (the thread's own rename
+		// took the transcript to the destination); another client then rewrote the destination, in the same session,
+		// before the thread read the body back. The read shows another write's content, so the entries stay spooled,
+		// and the takeover writes them after what the store holds. Before the fix an entry left its spool when the body
+		// was staged, and nothing wrote it. Control: no rewrite, so the read shows both entries at the destination and
+		// the takeover writes nothing.
 		for (const overwritten of [false, true]) {
-			it(`keeps a carried entry on its source path ${overwritten ? "when another client overwrote the body before the read-back" : "until the read-back shows it landed (control)"}`, async () => {
+			it(`keeps a moved transcript's entries spooled ${overwritten ? "when another client rewrote it before the read-back" : "until the read-back shows them (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
 				const source = `${dir}/retention-source.jsonl`;
 				const destination = `${dir}/readback-held.jsonl`;
 				const e1 = entry("b1000001", null, "spooled on the source");
 				const e2 = entry("b1000002", e1.id, "spooled on the destination");
+				const live = header("retention") + entry("c0000001", null, "another client's rewrite").line;
 				await main.writeText(source, header("retention"));
-				await main.writeText(destination, header("retention"));
-				expect(peer.spoolAccept?.(source, [e1], header("retention"), true)).toBe(true);
-				expect(peer.spoolAccept?.(destination, [e2], header("retention"), true)).toBe(true);
+				const writer = writerOf(peer, source, "retention");
+				expect(writer.accept(source, [e1], header("retention"), true)).toBe(true);
+				await peer.rename(source, destination);
+				expect(writer.accept(destination, [e2], undefined, true)).toBe(true);
 				await thread.fault("hold-readback");
 				const body = header("retention") + e1.line + e2.line;
-				expect(await outcome(peer.writeTextAtomic(destination, body))).toBe("answered");
+				expect(await outcome(peer.writeTextAtomic(destination, body, { writerHandle: writer.id }))).toBe(
+					"answered",
+				);
 				await settlesWithin(thread.held("readback"), 2_000);
-				if (overwritten) await main.writeTextAtomic(destination, header("retention-live"));
+				if (overwritten) await main.writeTextAtomic(destination, live);
 				await thread.fault("release-readback");
 				await closePeer(thread, main, peer);
 				await main.drainAndRelease(EXIT_BOUND_MS);
 				expect({ source: await stored(main, source), destination: await stored(main, destination) }).toEqual(
 					overwritten
-						? { source: header("retention") + e1.line, destination: header("retention-live") }
-						: { source: header("retention"), destination: body },
+						? { source: "absent", destination: live + e1.line + e2.line }
+						: { source: "absent", destination: body },
 				);
 			}, 60_000);
 		}
 
-		// A drop the store confirmed ends the path's transcript generation: every spooling client's spool of the path
-		// closes, also one that spooled nothing there, and refuses the old generation's entries. A body that recreates
-		// the session starts the next generation, whose entries the thread keeps and the takeover writes. Before the
-		// fix a dropped path refused every later entry, the recreated session's too. Control: no drop.
+		// A drop the store confirmed ends the transcript at the key: every handle of it, of every client, keeps nothing
+		// more. A body that recreates the session is a new transcript, reserved by a handle of its own (a manager's lazy
+		// create), whose entries the thread keeps and the takeover writes. Before the fix a dropped path refused every
+		// later entry, the recreated session's too. Control: no drop, and both clients' entries are written.
 		for (const dropped of [false, true]) {
-			it(`${dropped ? "keeps the entries of a session recreated after a drop, and refuses the old generation's" : "keeps every entry of a session no drop ended (control)"}`, async () => {
+			it(`${dropped ? "keeps the entries of a session recreated after a drop, and refuses the dropped transcript's" : "keeps every entry of a session no drop ended (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
 				const other = thread.client("other");
 				const path = `${dir}/generation.jsonl`;
@@ -476,18 +527,23 @@ for (const { adapter, url } of BACKENDS) {
 				const e4 = entry("b1000004", e3.id, "made after the recreation");
 				const otherEntry = entry("c0000001", e2.id, "another client's");
 				await main.writeText(path, header("generation"));
-				expect(peer.spoolAccept?.(path, [e1], header("generation"), true)).toBe(true);
-				// A call of the other client's answered: the thread has taken in that it spools.
-				expect(await other.exists(path)).toBe(true);
+				const writer = writerOf(peer, path, "generation");
+				const otherWriter = writerOf(other, path, "generation");
+				expect(writer.accept(path, [e1], header("generation"), true)).toBe(true);
 				if (dropped) await main.unlink(path);
 				const accepted = {
-					old: peer.spoolAccept?.(path, [e2], undefined, true),
-					other: other.spoolAccept?.(path, [otherEntry], undefined, true),
+					old: writer.accept(path, [e2], undefined, true),
+					other: otherWriter.accept(path, [otherEntry], header("generation"), true),
 				};
 				if (dropped) {
+					const recreating = writerOf(peer, path, "generation-2", true);
 					const recreated = header("generation-2") + e3.line;
-					expect(await outcome(peer.writeTextAtomic(path, recreated, { expectedSize: null }))).toBe("answered");
-					const next = peer.spoolAccept?.(path, [e4], undefined, true);
+					expect(
+						await outcome(
+							peer.writeTextAtomic(path, recreated, { expectedSize: null, writerHandle: recreating.id }),
+						),
+					).toBe("answered");
+					const next = recreating.accept(path, [e4], header("generation-2"), true);
 					await closePeer(thread, main, peer);
 					await closePeer(thread, main, other);
 					await main.drainAndRelease(EXIT_BOUND_MS);
@@ -508,10 +564,11 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		// Another session's body holds an entry with the id of an entry the client spooled on another path: ids are
-		// unique within one session only, so the body carries nothing, and the takeover writes the spooled entry on its
-		// own path. Before the fix a body carried, and its read-back retired, any spooled entry whose id it held, so the
-		// source entry was written nowhere. Control: the other entry's id differs.
+		// Another session's body holds an entry with the id of an entry the client spooled for its transcript at another
+		// key: ids are unique within one session only, and a read of another transcript retires nothing of this one, so
+		// the takeover writes the spooled entry into its own transcript. Before the fix a body carried, and its
+		// read-back retired, any spooled entry whose id it held, so the source entry was written nowhere. Control: the
+		// other entry's id differs.
 		for (const collide of [false, true]) {
 			it(`keeps a spooled entry on its path after another session's body ${collide ? "that holds an entry with the same id" : "with no such id (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
@@ -521,10 +578,15 @@ for (const { adapter, url } of BACKENDS) {
 				const unrelated = entry(collide ? original.id : "c1000001", null, "an entry of another session");
 				await main.writeText(source, header("identity-source"));
 				await main.writeText(destination, header("identity-other"));
-				expect(peer.spoolAccept?.(source, [original], header("identity-source"), true)).toBe(true);
-				expect(peer.spoolAccept?.(destination, [unrelated], header("identity-other"), true)).toBe(true);
+				expect(
+					writerOf(peer, source, "identity-source").accept(source, [original], header("identity-source"), true),
+				).toBe(true);
+				const writer = writerOf(peer, destination, "identity-other");
+				expect(writer.accept(destination, [unrelated], header("identity-other"), true)).toBe(true);
 				const body = header("identity-other") + unrelated.line;
-				expect(await outcome(peer.writeTextAtomic(destination, body))).toBe("answered");
+				expect(await outcome(peer.writeTextAtomic(destination, body, { writerHandle: writer.id }))).toBe(
+					"answered",
+				);
 				await closePeer(thread, main, peer);
 				await main.drainAndRelease(EXIT_BOUND_MS);
 				expect({ source: await stored(main, source), destination: await stored(main, destination) }).toEqual({
@@ -534,10 +596,10 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		// A drop closed the client's spool of a path, and the client's body that would have made the file again was
-		// refused: the spool stays closed, so a later entry of the old session is not kept, and the takeover writes
-		// nothing into the transcript another client made at the path since. Before the fix the refused body reopened
-		// the spool. Control: no body was sent.
+		// A drop ended the transcript a handle of the client is bound to, and the client's body that would have made the
+		// file again was refused: the handle stays ended, so a later entry of it is not kept, and the takeover writes
+		// nothing into the transcript another client made at the key since. Before the fix the refused body reopened the
+		// spool. Control: no body was sent.
 		for (const refused of [false, true]) {
 			it(`keeps a dropped session's spool closed ${refused ? "after the client's recreating body was refused" : "with no recreating body (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
@@ -547,13 +609,16 @@ for (const { adapter, url } of BACKENDS) {
 				const e1 = entry("b1000001", null, "accepted before the drop");
 				const stale = entry("b1000002", null, "made after the refused body");
 				await main.writeText(path, old);
-				expect(peer.spoolAccept?.(path, [e1], old, true)).toBe(true);
+				const writer = writerOf(peer, path, "recreation-old");
+				expect(writer.accept(path, [e1], old, true)).toBe(true);
 				await main.unlink(path);
 				const answer = refused
-					? await outcome(peer.writeTextAtomic(path, old + e1.line, { expectedSize: 10_000 }))
+					? await outcome(
+							peer.writeTextAtomic(path, old + e1.line, { expectedSize: 10_000, writerHandle: writer.id }),
+						)
 					: "";
 				await main.writeTextAtomic(path, replacement, { expectedSize: null });
-				const accepted = peer.spoolAccept?.(path, [stale], old, true);
+				const accepted = writer.accept(path, [stale], old, true);
 				await closePeer(thread, main, peer);
 				const exit = await main.drainAndRelease(EXIT_BOUND_MS);
 				expect({
@@ -565,12 +630,12 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		// A delete removed the transcript, its reply was lost and the read of its outcome failed; another client then
-		// made a new session at the path. The takeover reads whose transcript the path holds: another session's, so the
-		// drop removed the old one, and its entry is reported dropped and written nowhere. Before the fix the takeover
-		// took the path's existence for the old transcript and wrote the old session's entry into the new one.
-		// Control: the delete failed before it removed anything, so the path holds the session's own transcript and the
-		// takeover writes the entry after it.
+		// A delete removed the transcript, its reply was lost and the first read of its outcome failed; the thread read
+		// again, found no file, and ended the transcript before the delete answered. Another client then made a new
+		// session at the key: the old transcript's entry is written nowhere. Before the fix the takeover took the key's
+		// existence for the old transcript and wrote the old session's entry into the new one. Control: the delete
+		// failed before it removed anything, so the read shows the session's own transcript and the takeover writes the
+		// entry after it.
 		for (const removed of [false, true]) {
 			it(`${removed ? "writes nothing into another session made at a path after a delete with an unread outcome" : "writes the entry after a delete with an unread outcome that removed nothing (control)"}`, async () => {
 				const { thread, main, peer, dir } = await open();
@@ -579,7 +644,7 @@ for (const { adapter, url } of BACKENDS) {
 				const replacement = header("unread-new");
 				const e1 = entry("b1000001", null, "accepted for the old session");
 				await main.writeText(path, old);
-				expect(peer.spoolAccept?.(path, [e1], old, true)).toBe(true);
+				expect(writerOf(peer, path, "unread-old").accept(path, [e1], old, true)).toBe(true);
 				await thread.fault("undecided-unlinks");
 				await expect(main.unlink(path)).rejects.toThrow(
 					removed ? "the reply was lost after the store deleted" : "unreachable before it deleted",
@@ -590,9 +655,43 @@ for (const { adapter, url } of BACKENDS) {
 				const { confirmed, dropped, diverged } = exit.spool;
 				expect({ stored: await stored(main, path), confirmed, dropped, diverged }).toEqual(
 					removed
-						? { stored: replacement, confirmed: 0, dropped: 1, diverged: 0 }
+						? { stored: replacement, confirmed: 0, dropped: 0, diverged: 0 }
 						: { stored: old + e1.line, confirmed: 1, dropped: 0, diverged: 0 },
 				);
+			}, 60_000);
+		}
+
+		// The same session made again at the key while a delete of it still runs: the delete removed the transcript,
+		// its reply was lost, and the read of its outcome is held, so the thread has not ended the old transcript when
+		// another client's body, fenced on no file, recreates the session there. The recreation is a new transcript:
+		// the old one's entry is written nowhere. Without the fence and the running drop, the same session id made the
+		// body read as the old transcript's rewrite, and the takeover wrote the old entry after the recreation. Control:
+		// with no drop, a rewrite of the same session fenced on its size continues the transcript, and the takeover
+		// writes the entry after it.
+		for (const recreated of [true, false]) {
+			it(`${recreated ? "writes nothing into the same session made again at a path while its delete runs" : "writes the entry after a rewrite of the same session fenced on its size (control)"}`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const path = `${dir}/same-session/undecided-deleted.jsonl`;
+				const old = header("unread-same");
+				const e1 = entry("b1000001", null, "accepted for the first transcript");
+				const body = old + entry("b2000001", null, "the body's own").line;
+				await main.writeText(path, old);
+				expect(writerOf(peer, path, "unread-same").accept(path, [e1], old, true)).toBe(true);
+				if (recreated) {
+					await thread.fault("undecided-unlinks");
+					await thread.fault("hold-failed-readback", "/same-session/undecided-deleted.jsonl");
+					const unlinking = outcome(main.unlink(path));
+					await thread.held("failed-readback");
+					await main.writeTextAtomic(path, body, { expectedSize: null });
+					await thread.fault("release-failed-readback");
+					expect(await unlinking).toContain("the reply was lost after the store deleted");
+				} else {
+					await main.writeTextAtomic(path, body, { expectedSize: Buffer.byteLength(old) });
+				}
+				await closePeer(thread, main, peer);
+				const exit = await main.drainAndRelease(EXIT_BOUND_MS);
+				console.log(JSON.stringify({ row: "same-session recreation", recreated, exit: exit.spool }));
+				expect(await stored(main, path)).toBe(recreated ? body : body + e1.line);
 			}, 60_000);
 		}
 
@@ -609,7 +708,7 @@ for (const { adapter, url } of BACKENDS) {
 				const saved = entry("b1000001", null, "accepted before the close");
 				const replacement = header("admission-live");
 				await main.writeText(path, initial);
-				expect(peer.spoolAccept?.(path, [saved], initial, true)).toBe(true);
+				expect(writerOf(peer, path, "admission").accept(path, [saved], initial, true)).toBe(true);
 				await thread.fault("hold-takeover-write");
 				await closePeer(thread, main, peer);
 				await thread.held("takeover-write");
@@ -631,6 +730,166 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
+		// A handle the manager detached is one the thread no longer holds: an accept that names it keeps nothing and
+		// binds nothing, though another manager's handle keeps the transcript installed at the key, and the takeover
+		// writes nothing of it. Control: a handle the client holds keeps the entry, and the takeover writes it.
+		for (const detached of [true, false]) {
+			it(`${detached ? "keeps nothing of an accept that names a handle the client detached" : "keeps an accept through a handle the client holds (control)"}`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const path = `${dir}/detached-handle.jsonl`;
+				const head = header("detached-handle");
+				const e1 = entry("b1000001", null, "accepted through the handle");
+				await main.writeText(path, head);
+				const handle = writerOf(peer, path, "detached-handle");
+				// Another manager of the session: its handle keeps the transcript installed after the first detached.
+				writerOf(peer, path, "detached-handle");
+				if (detached) handle.detach();
+				const kept = handle.accept(path, [e1], head, true);
+				await closePeer(thread, main, peer);
+				await main.drainAndRelease(EXIT_BOUND_MS);
+				expect({ kept, stored: await stored(main, path) }).toEqual(
+					detached ? { kept: false, stored: head } : { kept: true, stored: head + e1.line },
+				);
+			}, 60_000);
+		}
+
+		// A move's answer applies to the transcript the move found at the source, never to whatever the key holds when
+		// the answer comes, and the transcript's spool goes with it. The store renamed A to B, and before the thread
+		// heard it another client made another session at A, which a manager of that session then opened and wrote to.
+		// The mover's manager spooled entries before the move and while its answer was held, before and after that
+		// body. The new body is another transcript, not an end of the moving one: the new session stays at A with its
+		// manager's entry, and each of the mover's entries lands at B once. When the rename's reply is lost after the
+		// store renamed, no read can prove where the transcript is (a body landed at A): its entries are reported held,
+		// never written and never dropped. Control: with no new session at A, the transcript goes to B with the entries
+		// spooled before and during the move.
+		for (const form of ["answered", "answer lost", "control"] as const) {
+			it(`${form === "control" ? "moves the transcript the move found to the destination (control)" : `keeps a session made at the source before a move's answer where it was made (${form})`}`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const other = thread.client("other");
+				const a = `${dir}/late-answer/a.jsonl`;
+				const b = `${dir}/late-answer/b.jsonl`;
+				const moved = header("late-moved");
+				const made = header("late-made");
+				const e1 = entry("b1000001", null, "the mover's, before the move");
+				const e3 = entry("b1000002", e1.id, "the mover's, while the answer is held");
+				const e4 = entry("b1000003", e3.id, "the mover's, after the new body");
+				const e2 = entry("b2000001", null, "the new session's");
+				await main.writeText(a, moved);
+				const mover = writerOf(peer, a, "late-moved");
+				const kept = [mover.accept(a, [e1], moved, true)];
+				await thread.fault("hold-rename-answers", "/late-answer/a.jsonl");
+				const moving = outcome(peer.renameNoReplace?.(a, b) ?? Promise.reject(new Error("no renameNoReplace")));
+				await thread.held("rename-answer-1");
+				kept.push(mover.accept(a, [e3], moved, true));
+				if (form !== "control") {
+					await main.writeTextAtomic(a, made, { expectedSize: null });
+					kept.push(writerOf(other, a, "late-made").accept(a, [e2], made, true));
+					kept.push(mover.accept(a, [e4], moved, true));
+				}
+				await thread.fault(form === "answer lost" ? "release-rename-answer-lost-1" : "release-rename-answer-1");
+				expect(await moving).toContain(form === "answer lost" ? "was lost after the store renamed" : "answered");
+				await closePeer(thread, main, other);
+				await closePeer(thread, main, peer);
+				const exit = await main.drainAndRelease(EXIT_BOUND_MS);
+				console.log(JSON.stringify({ row: "late move answer", form, exit: exit.spool }));
+				const { held, diverged, dropped } = exit.spool;
+				const mine = moved + e1.line + e3.line;
+				const expected = {
+					answered: { kept: [true, true, true, true], a: made + e2.line, b: mine + e4.line, held: 0 },
+					"answer lost": { kept: [true, true, true, true], a: made + e2.line, b: moved, held: 1 },
+					control: { kept: [true, true], a: "absent", b: mine, held: 0 },
+				}[form];
+				expect({ kept, a: await stored(main, a), b: await stored(main, b), held, diverged, dropped }).toEqual({
+					...expected,
+					diverged: 0,
+					dropped: 0,
+				});
+			}, 60_000);
+		}
+
+		// A failed delete's outcome read ends only what the delete found at the key when it began. A manager reserved
+		// the key for a lazy create while the read was held: the read then showed no file, the delete answered, and
+		// the reservation still holds, so the manager's entry makes the file at the takeover. Control: a reservation
+		// made before the delete began is the delete's, and ends with it: its entry is kept nowhere.
+		for (const during of [true, false]) {
+			it(`${during ? "keeps a reservation made while a failed delete's outcome is read" : "ends a reservation made before the delete began (control)"}`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const path = `${dir}/later-reserved/undecided-deleted.jsonl`;
+				const made = header("later-reserved");
+				const e1 = entry("b1000001", null, "the new manager's");
+				await main.writeText(path, header("later-old"));
+				await thread.fault("undecided-unlinks");
+				await thread.fault("hold-failed-readback", "/later-reserved/undecided-deleted.jsonl");
+				const early = during ? undefined : writerOf(peer, path, "later-reserved", true);
+				const unlinking = outcome(main.unlink(path));
+				await thread.held("failed-readback");
+				const handle = early ?? writerOf(peer, path, "later-reserved", true);
+				await thread.fault("release-failed-readback");
+				expect(await unlinking).toContain("the reply was lost after the store deleted");
+				const kept = handle.accept(path, [e1], made, true);
+				await closePeer(thread, main, peer);
+				await main.drainAndRelease(EXIT_BOUND_MS);
+				expect({ kept, stored: await stored(main, path) }).toEqual(
+					during ? { kept: true, stored: made + e1.line } : { kept: false, stored: "absent" },
+				);
+			}, 60_000);
+		}
+
+		// A reserved transcript is installed only by the read-back of its own create. While the create is held before
+		// the store runs it, another manager's verified open of the session finds no file and keeps nothing: it binds
+		// to no transcript the store has not shown. Control: once the create answered, the open binds to the
+		// transcript the create made, and the takeover writes its entry.
+		for (const inFlight of [true, false]) {
+			it(`${inFlight ? "binds no verified open to a reserved transcript while its create is in flight" : "binds a verified open to the transcript a create made (control)"}`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const other = thread.client("other");
+				const path = `${dir}/reserved-open.jsonl`;
+				const head = header("reserved-open");
+				const body = head + entry("b1000001", null, "held-publish-a").line;
+				const e2 = entry("b2000001", null, "the opener's");
+				const creator = writerOf(peer, path, "reserved-open", true);
+				await thread.fault("hold-marked-publishes");
+				const options = { expectedSize: null, writerHandle: creator.id };
+				const creating = outcome(peer.writeTextAtomic(path, body, options));
+				await thread.held("publish-a");
+				let kept: boolean | undefined;
+				if (inFlight) kept = writerOf(other, path, "reserved-open").accept(path, [e2], head, true);
+				await thread.fault("release-publish-a");
+				expect(await creating).toBe("answered");
+				if (!inFlight) kept = writerOf(other, path, "reserved-open").accept(path, [e2], head, true);
+				await closePeer(thread, main, other);
+				await closePeer(thread, main, peer);
+				await main.drainAndRelease(EXIT_BOUND_MS);
+				expect({ kept, stored: await stored(main, path) }).toEqual(
+					inFlight ? { kept: false, stored: body } : { kept: true, stored: body + e2.line },
+				);
+			}, 60_000);
+		}
+
+		// A delete of a session takes the transcripts under its directory (a subagent's) with it: a manager of such a
+		// transcript keeps nothing after the delete. Control: an unlink of the session's file alone leaves the
+		// transcript under its directory, whose entry the takeover writes.
+		for (const root of [true, false]) {
+			it(`${root ? "ends a transcript under a session's directory with the session's delete" : "keeps a transcript under a session's directory at an unlink of the session's file (control)"}`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const session = `${dir}/root-drop.jsonl`;
+				const child = `${dir}/root-drop/child.jsonl`;
+				const childHead = header("root-child");
+				const e1 = entry("b1000001", null, "the subagent's");
+				await main.writeText(session, header("root-drop"));
+				await main.writeText(child, childHead);
+				const handle = writerOf(peer, child, "root-child");
+				if (root) await main.deleteSessionWithArtifacts(session);
+				else await main.unlink(session);
+				const kept = handle.accept(child, [e1], childHead, true);
+				await closePeer(thread, main, peer);
+				await main.drainAndRelease(EXIT_BOUND_MS);
+				expect({ kept, stored: await stored(main, child) }).toEqual(
+					root ? { kept: false, stored: "absent" } : { kept: true, stored: childHead + e1.line },
+				);
+			}, 60_000);
+		}
+
 		// Another client made a different session at a path the client spooled an entry on, with no drop: the takeover
 		// writes nothing after another session's transcript, though the entry (with no parent) would follow it, and
 		// reports the entry diverged. Before the fix it appended the entry to the other session. Control: the same
@@ -642,7 +901,7 @@ for (const { adapter, url } of BACKENDS) {
 				const own = header("replaced-own");
 				const e1 = entry("b1000001", null, "spooled with no parent");
 				await main.writeText(path, own);
-				expect(peer.spoolAccept?.(path, [e1], own, true)).toBe(true);
+				expect(writerOf(peer, path, "replaced-own").accept(path, [e1], own, true)).toBe(true);
 				const rewritten = otherSession ? header("replaced-other") : own;
 				await main.writeTextAtomic(path, rewritten);
 				await closePeer(thread, main, peer);
@@ -652,6 +911,54 @@ for (const { adapter, url } of BACKENDS) {
 					otherSession
 						? { stored: rewritten, confirmed: 0, diverged: 1 }
 						: { stored: own + e1.line, confirmed: 1, diverged: 0 },
+				);
+			}, 60_000);
+		}
+
+		// A handle names the binding current when it was attached. Moves of another client that take the transcript
+		// away and bring it back end that binding: the handle's accept, and a whole-body write that names the handle,
+		// are refused by name (StaleWriterError), so its manager can tell them from a drop. Controls: after one move the
+		// handle follows the transcript, and keeps entries and writes at its new key; a drop that removed the
+		// transcript answers the accept with false.
+		for (const form of ["round trip", "one move, control", "dropped, control"] as const) {
+			it(`refuses a handle whose transcript another client moved away and back, by name (${form})`, async () => {
+				const { thread, main, peer, dir } = await open();
+				const mover = thread.client("mover");
+				const a = `${dir}/a/stale-handle.jsonl`;
+				const b = `${dir}/b/stale-handle.jsonl`;
+				const head = header("stale-handle");
+				await main.writeText(a, head);
+				const handle = writerOf(peer, a, "stale-handle");
+				// The mover's own manager holds the transcript too, as a verified open binds it.
+				writerOf(mover, a, "stale-handle");
+				if (form === "dropped, control") await main.unlink(a);
+				else {
+					await mover.rename(a, b);
+					if (form === "round trip") await mover.rename(b, a);
+				}
+				let accepted: string;
+				try {
+					accepted = String(handle.accept(a, [entry("c1000001", null, "after the moves")], undefined, true));
+				} catch (error) {
+					accepted = (error as Error).name;
+				}
+				// The whole-body write goes to the key the transcript is at now, fenced on what it holds.
+				const at = form === "one move, control" ? b : a;
+				const body = head + entry("c1000002", null, "a whole body").line;
+				const options = { expectedSize: Buffer.byteLength(head), writerHandle: handle.id };
+				const written =
+					form === "dropped, control"
+						? "not written"
+						: await peer.writeTextAtomic(at, body, options).then(
+								() => "answered",
+								(error: Error) => error.name,
+							);
+				expect({ accepted, written }).toEqual(
+					{
+						"round trip": { accepted: "StaleWriterError", written: "StaleWriterError" },
+						"one move, control": { accepted: "true", written: "answered" },
+						"dropped, control": { accepted: "false", written: "not written" },
+					}[form],
 				);
 			}, 60_000);
 		}

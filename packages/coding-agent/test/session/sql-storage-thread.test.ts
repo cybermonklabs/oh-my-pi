@@ -27,7 +27,12 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { StorageThreadHost } from "@oh-my-pi/pi-coding-agent/session/storage-thread-host";
-import { ClientSpool } from "@oh-my-pi/pi-coding-agent/session/storage-thread-spool";
+import {
+	type BindingTable,
+	ClientSpool,
+	Transcript,
+	type TranscriptSpool,
+} from "@oh-my-pi/pi-coding-agent/session/storage-thread-spool";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -312,30 +317,60 @@ function spooled(id: string, parentId: string | null): { id: string; parentId: s
 
 const SPOOL_HEADER = `${JSON.stringify({ type: "session", version: 3, id: "spool", cwd: "/spool" })}\n`;
 
+/** A client's spool over keys kept in a map, as the thread's path records keep them (`storage-thread-entry`). */
+function testSpool(): ClientSpool {
+	const installed = new Map<string, Transcript>();
+	const bindings: BindingTable = {
+		installedAt: key => installed.get(key),
+		install(transcript) {
+			transcript.state = "bound";
+			transcript.grant = false;
+			transcript.keys.add(transcript.key);
+			transcript.revision++;
+			installed.set(transcript.key, transcript);
+		},
+		released() {},
+		attemptStarted() {},
+		attemptEnded() {},
+	};
+	return new ClientSpool(bindings);
+}
+
+/** The one spool of `spool` that holds entries. */
+function only(spool: ClientSpool): TranscriptSpool {
+	const [held] = spool.pendingSpools();
+	if (!held) throw new Error("UNKNOWN: the spool holds no entry");
+	return held;
+}
+
 describe("a client's spool", () => {
-	// The client sent a whole body, then an append made after it. The body's entry stays spooled until a read of the
-	// store shows it: a refusal retires the attempt and keeps both entries, and an answer the read does not bear out
-	// (the store said it wrote, but holds other content) keeps them too; the adoption writes both. The control: the
-	// store took the body, the read shows its entry, and only the later append stays for the adoption to write.
+	// The client sent a whole body of its transcript, then an append made after it. The body's entry stays spooled
+	// until a read of the store shows it: a refusal retires the attempt and keeps both entries, and an answer the read
+	// does not bear out (the store said it wrote, but holds other content) keeps them too; the adoption writes both.
+	// The control: the store took the body, the read shows its entry, and only the later append stays for the adoption
+	// to write.
 	for (const answer of ["refused", "answered, the read shows other content", "answered (control)"] as const) {
 		it(`keeps an append accepted after a whole body the store ${answer}`, async () => {
 			using tmp = TempDir.createSync("@omp-spool-");
 			const file = tmp.join("session.jsonl");
 			const storage = new FileSessionStorage();
-			const spool = new ClientSpool();
+			const spool = testSpool();
+			const transcript = new Transcript("spool", file, "bound");
+			const writer = spool.attach("w", transcript);
 			const before = spooled("b1000001", null);
 			const later = spooled("b1000002", before.id);
 			const body = SPOOL_HEADER + before.line;
 			await storage.writeText(file, SPOOL_HEADER);
-			spool.accept(file, [before], SPOOL_HEADER, true);
-			const attempt = spool.stage(file, () => body, 0, Buffer.byteLength(SPOOL_HEADER), false);
+			spool.accept(writer, file, [before], SPOOL_HEADER, true);
+			const attempt = spool.stage(file, "w", transcript, false, Buffer.byteLength(SPOOL_HEADER), false);
 			if (!attempt) throw new Error("UNKNOWN: a spooling client staged no attempt");
-			spool.accept(file, [later], undefined, true);
-			expect(spool.pendingCount(file)).toBe(2);
+			spool.accept(writer, file, [later], undefined, true);
+			expect(spool.pendingCount(only(spool))).toBe(2);
 			if (answer === "answered (control)") await storage.writeText(file, body);
 			await spool.answer(attempt, Promise.resolve(answer === "refused" ? "refused" : "answered"), storage);
-			const pending = spool.pendingCount(file);
-			const adopted = await spool.settle(storage, file);
+			const held = only(spool);
+			const pending = spool.pendingCount(held);
+			const adopted = await spool.settle(storage, held);
 			const persisted = (await storage.readText(file))
 				.trim()
 				.split("\n")
@@ -350,85 +385,91 @@ describe("a client's spool", () => {
 		});
 	}
 
-	// A body for one path carried an entry spooled on another (a manager that moved its session). The carried entry
-	// stays on its own path while the body is in flight, and an append to that path after the body joins it. A refusal
-	// keeps both there. The control: the store took the body, the read of its path shows the carried entry, and only
-	// that entry leaves the other path.
+	// A manager moved its session (the thread moved its transcript from a to b), and handed entries naming either
+	// key: all of them are the transcript's, whichever key they name. A body of the transcript at b is in flight, and
+	// an entry accepted after it joins them. A refusal keeps all three. The control: the store took the body, its read
+	// at b shows the two it holds, and only the later one stays.
 	for (const refused of [false, true]) {
-		it(`keeps another path's entries while a whole body that carried one is ${refused ? "refused" : "taken (control)"}`, async () => {
+		it(`keeps a moved transcript's entries while a whole body of it is ${refused ? "refused" : "taken (control)"}`, async () => {
 			using tmp = TempDir.createSync("@omp-spool-");
 			const a = tmp.join("a.jsonl");
 			const b = tmp.join("b.jsonl");
 			const storage = new FileSessionStorage();
-			const spool = new ClientSpool();
+			const spool = testSpool();
+			const transcript = new Transcript("spool", a, "bound");
+			const writer = spool.attach("w", transcript);
 			const moved = spooled("a1000001", null);
 			const carried = spooled("b1000001", moved.id);
 			const after = spooled("b1000002", carried.id);
-			spool.accept(a, [moved], SPOOL_HEADER, true);
-			spool.accept(b, [carried], SPOOL_HEADER, true);
+			spool.accept(writer, a, [moved], SPOOL_HEADER, true);
+			// The move, as the thread settles it: the transcript is installed at b now.
+			transcript.key = b;
+			transcript.keys.add(b);
+			transcript.revision++;
+			const acceptedAtOldKey = spool.accept(writer, a, [carried], undefined, true);
 			const body = SPOOL_HEADER + moved.line + carried.line;
-			const attempt = spool.stage(a, () => body, 0, null, false);
+			const attempt = spool.stage(b, "w", transcript, false, null, false);
 			if (!attempt) throw new Error("UNKNOWN: a spooling client staged no attempt");
-			const staged = {
-				a: spool.pendingCount(a),
-				b: spool.pendingCount(b),
-				touching: spool.attemptsTouching(b).length,
-			};
-			spool.accept(b, [after], undefined, true);
-			if (!refused) await storage.writeText(a, body);
+			const staged = spool.pendingCount(only(spool));
+			spool.accept(writer, b, [after], undefined, true);
+			if (!refused) await storage.writeText(b, body);
 			await spool.answer(attempt, Promise.resolve(refused ? "refused" : "answered"), storage);
-			expect({ staged, a: spool.pendingCount(a), b: spool.pendingCount(b) }).toEqual({
-				staged: { a: 1, b: 1, touching: 1 },
-				a: refused ? 1 : 0,
-				b: refused ? 2 : 1,
+			expect({ acceptedAtOldKey, staged, left: spool.pendingCount(only(spool)) }).toEqual({
+				acceptedAtOldKey: true,
+				staged: 2,
+				left: refused ? 3 : 1,
 			});
 		});
 	}
 
-	// A read of the path (a flush's) shows another session's transcript, which holds an entry with the id of the
-	// spooled one: ids are unique within one session only, so the entry stays spooled, and the adoption writes
-	// nothing after that transcript. Before the fix the read retired the entry by its id, and the adoption reported
-	// it confirmed. Control: the path holds the entry in the spool's own session.
+	// A read of the key (a flush's) shows another session's transcript, which holds an entry with the id of the
+	// spooled one: ids are unique within one session only, so the entry stays spooled, and the adoption writes nothing
+	// after that transcript. Control: the key holds the entry in the transcript's own session.
 	for (const otherSession of [false, true]) {
-		it(`keeps a spooled entry when a read of its path shows ${otherSession ? "another session with the same id" : "it in its own session (control)"}`, async () => {
+		it(`keeps a spooled entry when a read of its key shows ${otherSession ? "another session with the same id" : "it in its own session (control)"}`, async () => {
 			using tmp = TempDir.createSync("@omp-spool-");
 			const file = tmp.join("session.jsonl");
 			const storage = new FileSessionStorage();
-			const spool = new ClientSpool();
+			const spool = testSpool();
+			const writer = spool.attach("w", new Transcript("spool", file, "bound"));
 			const kept = spooled("b1000001", null);
 			const other = `${JSON.stringify({ type: "session", version: 3, id: "other", cwd: "/spool" })}\n`;
-			spool.accept(file, [kept], SPOOL_HEADER, true);
+			spool.accept(writer, file, [kept], SPOOL_HEADER, true);
+			const held = only(spool);
 			await storage.writeText(file, (otherSession ? other : SPOOL_HEADER) + kept.line);
 			await spool.prune(storage, file, 0);
-			const pending = spool.pendingCount(file);
-			expect({ pending, adopted: await spool.settle(storage, file) }).toEqual(
+			const pending = spool.pendingCount(held);
+			expect({ pending, adopted: await spool.settle(storage, held) }).toEqual(
 				otherSession ? { pending: 1, adopted: "diverged" } : { pending: 0, adopted: "confirmed" },
 			);
 		});
 	}
 
-	// A read showed the path holding the spool's transcript, and the file is gone at the adoption with no drop this
-	// spool heard of (another process deleted it): the adoption makes no file again. Before the fix it made the file
-	// from the header the manager sent, bringing the deleted session back. Control: no read ever showed the file (the
-	// manager had not made it yet), so the adoption makes it.
-	for (const seen of [false, true]) {
-		it(`${seen ? "makes no file again where a read showed the transcript before" : "makes the file no read showed yet (control)"}`, async () => {
+	// Where the store holds no file, the adoption makes one only for a first create: a transcript reserved by a lazy
+	// create whose create the store never answered. A transcript installed at the key (a verified open found it), or
+	// a reserved one whose create the store answered (even when the read after it failed), is gone: a drop removed it,
+	// and the adoption makes no file again. Control: the first create, which the adoption completes.
+	for (const how of ["installed", "create answered", "first create (control)"] as const) {
+		it(`${how === "first create (control)" ? "makes the file of a first create (control)" : `makes no file again for a transcript ${how === "installed" ? "installed at the key" : "whose create the store answered"}`}`, async () => {
 			using tmp = TempDir.createSync("@omp-spool-");
 			const file = tmp.join("session.jsonl");
 			const storage = new FileSessionStorage();
-			const spool = new ClientSpool();
+			const spool = testSpool();
+			const transcript = new Transcript("spool", file, how === "installed" ? "bound" : "pending");
+			const writer = spool.attach("w", transcript);
 			const kept = spooled("b1000001", null);
-			spool.accept(file, [kept], SPOOL_HEADER, true);
-			if (seen) {
-				await storage.writeText(file, SPOOL_HEADER);
-				await spool.prune(storage, file, 0);
-				await storage.unlink(file);
+			spool.accept(writer, file, [kept], SPOOL_HEADER, true);
+			if (how === "create answered") {
+				const attempt = spool.stage(file, "w", transcript, true, null, false);
+				if (!attempt) throw new Error("UNKNOWN: a spooling client staged no attempt");
+				// The store says it wrote; the read after it finds no file (a drop removed it since).
+				await spool.answer(attempt, Promise.resolve("answered"), storage);
 			}
-			const adopted = await spool.settle(storage, file);
+			const adopted = await spool.settle(storage, only(spool));
 			expect({ adopted, stored: await storage.readText(file).catch(() => "absent") }).toEqual(
-				seen
-					? { adopted: "dropped", stored: "absent" }
-					: { adopted: "confirmed", stored: SPOOL_HEADER + kept.line },
+				how === "first create (control)"
+					? { adopted: "confirmed", stored: SPOOL_HEADER + kept.line }
+					: { adopted: "dropped", stored: "absent" },
 			);
 		});
 	}
@@ -758,7 +799,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const { host, file, sessionId } = await seeded(db.dsn, db.sql);
 			expect(await waitFor(async () => (await leaseRows(db.sql, sessionId)).length === 0, 5_000)).toBe(true);
 			const { storage, end } = await reviewPeer(host, "w-rewrite");
-			if (!storage.spoolAccept) throw new Error("UNKNOWN: this client serves no spoolAccept");
+			if (!storage.attachWriter) throw new Error("UNKNOWN: this client serves no attachWriter");
+			const writer = storage.attachWriter(file, { session: sessionId, create: false });
 			expect(await storage.acquireSessionClaim?.(sessionId, file, { writer: true })).toBeFunction();
 			const original = await storedText(db.dsn, file);
 			const tail: { id: string; message: { content: unknown } } = JSON.parse(
@@ -771,7 +813,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				message: { ...tail.message, content: [{ type: "text", text: "spooled turn 0" }] },
 			};
 			const line = `${JSON.stringify(entry)}\n`;
-			storage.spoolAccept(file, [{ id: entry.id, parentId: entry.parentId, line }], undefined, true);
+			writer.accept(file, [{ id: entry.id, parentId: entry.parentId, line }], undefined, true);
 			// A rewrite that drops a committed turn and states a size the store does not hold: the store refuses it,
 			// and the refusal is the writer's answer.
 			const kept = original.split("\n").filter(row => !row.includes("original turn 0"));
@@ -941,12 +983,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const { host, file, sessionId } = await seeded(db.dsn, db.sql);
 			expect(await waitFor(async () => (await leaseRows(db.sql, sessionId)).length === 0, 5_000)).toBe(true);
 			const { storage, end } = await reviewPeer(host, "w-lost");
-			if (!storage.spoolAccept) throw new Error("UNKNOWN: this client serves no spoolAccept");
+			if (!storage.attachWriter) throw new Error("UNKNOWN: this client serves no attachWriter");
+			const writer = storage.attachWriter(file, { session: sessionId, create: false });
 			expect(await storage.acquireSessionClaim?.(sessionId, file, { writer: true })).toBeFunction();
 			const original = await storedText(db.dsn, file);
 			const tail: { id: string } = JSON.parse(original.trimEnd().split("\n").at(-1) ?? "{}");
 			const entry = { ...tail, id: "a11cebad", parentId: tail.id };
-			storage.spoolAccept(
+			writer.accept(
 				file,
 				[{ id: entry.id, parentId: entry.parentId, line: `${JSON.stringify(entry)}\n` }],
 				undefined,
@@ -978,10 +1021,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const thread = await faultThread(db.dsn);
 			const main = thread.client("main");
 			const peer = thread.client("w-fault");
-			if (!peer.spoolAccept) throw new Error("UNKNOWN: this client serves no spoolAccept");
+			if (!peer.attachWriter) throw new Error("UNKNOWN: this client serves no attachWriter");
 			const file = `/the-row/${adapter}-failed-adoption.jsonl`;
 			// The peer's manager made an entry on the path: when the peer is gone, its takeover has the path to adopt.
-			peer.spoolAccept(file, [{ id: "fa11ed00", parentId: null, line: '{"id":"fa11ed00"}\n' }], undefined, true);
+			const writer = peer.attachWriter(file, { session: "failed-adoption", create: true });
+			writer.accept(file, [{ id: "fa11ed00", parentId: null, line: '{"id":"fa11ed00"}\n' }], undefined, true);
 			peer.coordination.put("storage-thread-row", "w-fault", true);
 			expect(await peer.coordination.get("storage-thread-row", "w-fault")).toBe(true);
 			const cleared = main.coordination.whenClear("storage-thread-row", "w-fault");

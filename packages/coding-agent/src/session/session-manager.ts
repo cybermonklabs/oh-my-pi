@@ -293,6 +293,7 @@ import {
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	type SessionWriterHandle,
 	SessionWriteRefusalsError,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -2705,8 +2706,14 @@ export class SessionManager {
 	#moveRollbackDirs?: string[];
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
-	/** The session file whose title slot and header went to the storage thread's spool with its first entry. */
-	#spooledPrefixFile: string | undefined;
+	/**
+	 * This manager's writer handle on the session storage thread ({@link #writerHandle}), for the transcript of
+	 * `session` at `file`: `create` when it was attached for a transcript this manager makes, `prefixSent` once an
+	 * accepted entry carried the title slot and header.
+	 */
+	#spoolWriter:
+		| { handle: SessionWriterHandle; file: string; session: string; create: boolean; prefixSent: boolean }
+		| undefined;
 	// A move owns the journal descriptor, not the manager's lifetime claim. Async operations
 	// that retain a path across an await must settle before we can hand that descriptor over.
 	readonly #moveWriter = new ProjectMoveWriter();
@@ -3294,6 +3301,8 @@ export class SessionManager {
 
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
+		// The transcript this manager wrote is not its transcript any more: the storage thread keeps nothing more of it.
+		if (this.#spoolWriter?.file !== this.#sessionFile) this.#detachSpoolWriter();
 		this.#notifyLocationListeners();
 	}
 
@@ -4030,11 +4039,16 @@ export class SessionManager {
 		const onPublished = (identity: string | undefined): void => {
 			body.identity = identity;
 		};
+		// On a worker's client of the session storage thread, a body of this manager's own transcript names its writer
+		// handle: only then does the thread take the body as that transcript's (its rewrite, or the create it reserved).
+		const writerHandle =
+			target === this.#sessionFile ? this.#writerHandle(target, stored.size === null)?.id : undefined;
+		const named = writerHandle === undefined ? {} : { writerHandle };
 		if (stored.size === null || !this.#keepsStored()) {
-			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished };
+			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished, ...named };
 		}
 		logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
-		return { expectedSize: null, onPublished };
+		return { expectedSize: null, onPublished, ...named };
 	}
 
 	/**
@@ -5899,6 +5913,33 @@ export class SessionManager {
 	}
 
 	/**
+	 * On a subagent worker's client of the session storage thread: this manager's writer handle for `file`'s
+	 * transcript. The one attached serves while it names this file and session; else a new one is attached in its
+	 * place. `create`: this manager makes the transcript (it holds no stored size), so a handle attached for an open
+	 * gives way to one that reserves the transcript it makes (a recreation is a new transcript). `undefined` on every
+	 * other store.
+	 */
+	#writerHandle(file: string, create: boolean): SessionWriterHandle | undefined {
+		const attachWriter = this.#storage.attachWriter;
+		if (!attachWriter) return undefined;
+		const current = this.#spoolWriter;
+		if (current && current.file === file && current.session === this.#sessionId && (current.create || !create)) {
+			return current.handle;
+		}
+		const handle = attachWriter(file, { session: this.#sessionId, create });
+		this.#spoolWriter = { handle, file, session: this.#sessionId, create, prefixSent: false };
+		current?.handle.detach();
+		return handle;
+	}
+
+	/** Leave the attached writer handle's transcript (a switch, a drop, a seal, a close): the thread keeps no more of it. */
+	#detachSpoolWriter(): void {
+		const current = this.#spoolWriter;
+		this.#spoolWriter = undefined;
+		current?.handle.detach();
+	}
+
+	/**
 	 * On a subagent worker's client of the session storage thread: hand `entry` to the thread before it counts as made,
 	 * held or not, so the worker's death loses none of what its session made (the thread writes what its own read of
 	 * the store does not show; `./storage-thread-spool`). The call waits for the thread's acceptance.
@@ -5907,23 +5948,24 @@ export class SessionManager {
 	 * a takeover writes is this copy, so an unmasked one would put a held secret into the store in clear text.
 	 */
 	#spoolEntry(entry: SessionEntry, file: string): void {
-		const spoolAccept = this.#storage.spoolAccept;
-		if (!spoolAccept) return;
-		const prefix = this.#spooledPrefixFile === file ? undefined : this.#titleSlotLine() + this.#lineFor(this.#header);
-		const kept = spoolAccept(
+		const handle = this.#writerHandle(file, this.#expectedDiskSize === null);
+		const attached = this.#spoolWriter;
+		if (!handle || !attached) return;
+		const prefix = attached.prefixSent ? undefined : this.#titleSlotLine() + this.#lineFor(this.#header);
+		const kept = handle.accept(
 			file,
 			[{ id: entry.id, parentId: entry.parentId ?? null, line: this.#lineFor(entry) }],
 			prefix,
 			this.#shouldHaveSessionFile(),
 		);
 		if (kept) {
-			this.#spooledPrefixFile = file;
+			attached.prefixSent = true;
 			return;
 		}
-		// The thread holds nothing of this call, nor of the path's spool if another client dropped it: the next entry
-		// sends the title slot and header again. The path's session is being dropped; this manager's own drop of it
-		// expects that, and any other drop is told.
-		if (this.#spooledPrefixFile === file) this.#spooledPrefixFile = undefined;
+		// The thread holds nothing of this call, nor of the transcript if a drop removed it or another replaced it: the
+		// next entry attaches again, to what the store holds then, and sends the title slot and header again. This
+		// manager's own drop of its session expects that, and any other drop is told.
+		if (this.#spoolWriter === attached) this.#detachSpoolWriter();
 		if (file === this.#sessionFile && this.#pendingDropOfSessionFile()) return;
 		const error = new Error(
 			`The session store dropped ${file} while this session wrote to it: entry ${entry.id} is kept by no stored session.`,
@@ -8662,6 +8704,7 @@ export class SessionManager {
 	/** End the persistence of `sessionFile`, which {@link dropSession} deleted, when it is still the current file. */
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
+		this.#detachSpoolWriter();
 		this.#droppedSessionFile = sessionFile;
 		this.#sessionFile = undefined;
 		this.#durable = undefined;
@@ -10052,6 +10095,8 @@ export class SessionManager {
 				// for an owner that stays open, see seal's `keepEntries`) still reads them: the store then goes when
 				// the hold ends (see #unhold), or when the entries are released (see releaseRetainedEntries).
 				if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+				// A close that landed, or that holds nothing to send later, writes nothing more of this transcript.
+				if (!failed || !this.#heldBasis) this.#detachSpoolWriter();
 				else this.#closeLeftColdStore = true;
 				// Owner closes revoke claims, including in-flight switches, after the final
 				// publish. An internal appender returns only its valid loan; it does not
@@ -10695,6 +10740,7 @@ export class SessionManager {
 			this.#rewriteRequired;
 		this.#released = true;
 		this.#bumpDiskEpoch();
+		this.#detachSpoolWriter();
 	}
 
 	/**
