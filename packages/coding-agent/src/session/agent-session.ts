@@ -5181,6 +5181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
+			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			getServerManagedOccupancy: (model, messages) => this.#stats.getServerManagedOccupancy(model, messages),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),

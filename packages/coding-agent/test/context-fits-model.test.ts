@@ -11,6 +11,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	type ContextAnswerReader,
+	SessionStatsTracker,
+	type SessionStatsTrackerHost,
+} from "@oh-my-pi/pi-coding-agent/session/session-stats";
 
 const active = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.1-sol");
 // Same encoding, another model: it gets the turns re-encoded without their reasoning.
@@ -49,27 +54,49 @@ function responsesTurn(producer: Model, text: string, timestamp: number): Assist
 
 const codexTurn = (text: string, timestamp: number) => responsesTurn(active, text, timestamp);
 
-/** Maintenance over `messages`; `usageTokens` adds provider usage anchored to the active model's last request. */
+/**
+ * Maintenance over `messages` for a session on `activeModel` (the codex model when omitted); `usageTokens` adds
+ * provider usage anchored to the active model's last request. With `tracked`, a real `SessionStatsTracker` reads that
+ * usage off the anchor on `sessionManager`'s branch instead.
+ */
 function maintenance(
 	messages: AgentMessage[],
 	options: {
+		activeModel?: Model;
 		usageTokens?: number;
+		tracked?: boolean;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		sessionManager?: SessionManager;
 	} = {},
 ): SessionMaintenance {
-	const agent = new Agent({ initialState: { model: active, systemPrompt: [], tools: [], messages } });
+	const activeModel = options.activeModel ?? active;
+	const agent = new Agent({ initialState: { model: activeModel, systemPrompt: [], tools: [], messages } });
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+	// The tracker reads no model registry for the context figure.
+	const stats = options.tracked
+		? new SessionStatsTracker({
+				session: {},
+				agent,
+				sessionManager,
+				model: () => activeModel,
+			} as unknown as SessionStatsTrackerHost)
+		: undefined;
 	const host = {
 		agent,
 		settings: Settings.isolated({ "compaction.reserveTokens": 200 }),
-		model: () => active,
+		model: () => activeModel,
 		messages: () => agent.state.messages,
 		nonMessageTokenSource: () => ({}),
 		providerSessionState: options.providerSessionState,
 		sessionManager,
-		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
+		buildDisplaySessionContext: (model: Model = activeModel) => sessionManager.buildSessionContext({ model }),
 		getContextBreakdown: () => (options.usageTokens === undefined ? undefined : { usedTokens: options.usageTokens }),
+		// Stubbed usage adds no answer to the provider's prompt.
+		getContextAnswer: () => undefined,
+		...(stats && {
+			getContextBreakdown: (usageOptions: { contextWindow: number }) => stats.getContextBreakdown(usageOptions),
+			getContextAnswer: (reader: ContextAnswerReader) => stats.getContextAnswer(reader),
+		}),
 	} as unknown as SessionMaintenanceHost;
 	return new SessionMaintenance(host);
 }
@@ -197,5 +224,86 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(live, { sessionManager }).contextFitsModel(deepseek)).toBe(false);
 		// Control: a reader of the frames fits the same window.
 		expect(maintenance(live, { sessionManager }).contextFitsModel({ ...claude, contextWindow: 60_000 })).toBe(true);
+	});
+
+	describe("the latest answer, which the context figure adds after the provider's prompt", () => {
+		const claudeApi = getBundledModel("anthropic", "claude-opus-5-5");
+		const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
+
+		/** A session whose last request reported `input` prompt tokens and a 3,000-token answer with `payload`. */
+		function claudeSession(input: number, payload: AssistantMessage["content"][number]): SessionManager {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage(user("Find the call sites.", 1));
+			sessionManager.appendMessage({
+				role: "assistant",
+				// ~1,000 tokens of visible answer; the payload carries the rest of the billed output.
+				content: [payload, { type: "text", text: "x".repeat(4_000) }],
+				api: claudeApi.api,
+				provider: claudeApi.provider,
+				model: claudeApi.id,
+				usage: {
+					input,
+					output: 3_000,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: input + 3_000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			});
+			return sessionManager;
+		}
+
+		// A 14,117-token window less its 15% reserve (2,117) leaves a 12,000-token budget.
+		const fits = (sessionManager: SessionManager, target: Model): boolean =>
+			maintenance(sessionManager.buildSessionContext().messages, {
+				activeModel: claudeApi,
+				tracked: true,
+				sessionManager,
+			}).contextFitsModel({ ...target, contextWindow: 14_117 });
+
+		it.each([
+			["signed thinking", { type: "thinking", thinking: "Check a.ts.", thinkingSignature: "s".repeat(16_000) }],
+			["redacted thinking", { type: "redactedThinking", data: "r".repeat(16_000) }],
+		] as const)("fits a fallback whose request drops the latest answer's %s", (_label, payload) => {
+			// Bedrock's replay strips the Claude API's reasoning payload: 10,000 prompt tokens and the visible answer.
+			expect(fits(claudeSession(10_000, payload), bedrock)).toBe(true);
+			// Control: the producing model's next request carries the prompt and the whole 3,000-token answer.
+			expect(fits(claudeSession(10_000, payload), claudeApi)).toBe(false);
+			// The visible answer still reaches the fallback: 11,500 prompt tokens and ~1,000 of answer overflow it.
+			expect(fits(claudeSession(11_500, payload), bedrock)).toBe(false);
+		});
+
+		/** A native Responses answer to an `input`-token prompt, its ~5,000 reasoning tokens replayed only to `active`. */
+		function responsesSession(input: number, stopReason: AssistantMessage["stopReason"]) {
+			const turn = codexTurn("x".repeat(1_600), 2);
+			const answer: AssistantMessage = { ...turn, usage: { ...turn.usage, input }, stopReason };
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage(user("Question?", 1));
+			sessionManager.appendMessage(answer);
+			const messages = sessionManager.buildSessionContext().messages;
+			return {
+				answer: messages[1] as AssistantMessage,
+				session: maintenance(messages, { tracked: true, sessionManager }),
+			};
+		}
+
+		it("takes the latest answer's replayed reasoning off once, not again as replayed history", () => {
+			// The candidate's budget is 1,800: 1,700 prompt tokens and ~400 of visible answer overflow it.
+			expect(responsesSession(1_700, "stop").session.contextFitsModel(candidate)).toBe(false);
+			expect(responsesSession(1_300, "stop").session.contextFitsModel(candidate)).toBe(true);
+			// Control: the producing model replays the ~5,000 reasoning tokens as well.
+			expect(responsesSession(1_300, "stop").session.contextFitsModel(smallActive)).toBe(false);
+		});
+
+		it("takes a failed latest answer off once when the retry drops it", () => {
+			// The retry sends the 1,700-token prompt without the length-stopped answer: it fits the 1,800 budget.
+			const fitting = responsesSession(1_700, "length");
+			expect(fitting.session.contextFitsModel(candidate, fitting.answer)).toBe(true);
+			// A 1,900-token prompt overflows it on its own.
+			const overflowing = responsesSession(1_900, "length");
+			expect(overflowing.session.contextFitsModel(candidate, overflowing.answer)).toBe(false);
+		});
 	});
 });

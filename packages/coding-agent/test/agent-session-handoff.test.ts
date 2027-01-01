@@ -569,10 +569,12 @@ describe("AgentSession handoff", () => {
 			});
 			const compactSpy = mockCompact("pre-prompt compacted");
 
+			// The provider's prompt, and the answer at the output the provider reported for it: the opaque reasoning
+			// payload is not charged at its byte size.
 			expect(session.getContextUsage({ contextWindow: 10_000 })).toMatchObject({
-				tokens: 1_000,
+				tokens: 1_000 + 10,
 				contextWindow: 10_000,
-				percent: 10,
+				percent: ((1_000 + 10) / 10_000) * 100,
 			});
 			await session.prompt("small pending prompt");
 
@@ -593,8 +595,9 @@ describe("AgentSession handoff", () => {
 			});
 			const compactSpy = mockCompact("pre-prompt compacted");
 
-			// Display keeps the provider-anchored usage; only the compaction decision takes the floor.
-			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000);
+			// Display keeps the provider-anchored usage, the answer at its reported output; only the compaction
+			// decision takes the floor.
+			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000 + 10);
 			await session.prompt("small pending prompt");
 
 			expect(compactSpy).toHaveBeenCalled();
@@ -607,15 +610,65 @@ describe("AgentSession handoff", () => {
 					{ content: ["ok"], stopReason: "stop" },
 				],
 				{
-					systemPrompt: ["expanded system prompt ".repeat(30_000)],
+					// A system prompt the provider's 8,500-token prompt already holds, large enough that counted a
+					// second time the figure passes the 9,500-token threshold, and far under the window, where a
+					// fixed context past the recovery band would stop threshold compaction whatever the figure.
+					systemPrompt: ["expanded system prompt ".repeat(500)],
 					settings: { "compaction.enabled": false, "compaction.thresholdTokens": 9_500 },
 				},
 			);
 			await session.prompt("seed prompt");
 			expect(mock.calls).toHaveLength(1);
-			cfgCompactionEnabled.set(session.settings, true);
+			// An override: a plain set sits under the session's own `compaction.enabled: false` and changes nothing.
+			cfgCompactionEnabled.override(session.settings, true);
 			const compactSpy = mockCompact("pre-prompt compacted");
 
+			await session.prompt("small pending prompt");
+			await drainMaintenance();
+
+			expect(compactSpy).not.toHaveBeenCalled();
+			expect(countEvents("auto_compaction_start")).toBe(0);
+			expect(mock.calls).toHaveLength(2);
+		});
+
+		/** A first turn: 5,000 prompt tokens and a reply of several hundred tokens, reported at 400 output. */
+		const settledReply = {
+			content: ["The fifth check passes on every target after the cache fix. ".repeat(60)],
+			stopReason: "stop",
+			usage: usage(5_000, 400),
+		} as const;
+
+		it("compact before the next prompt once the prompt and the settled reply pass the threshold", async () => {
+			// Over the prompt alone, under the prompt and the reply: only a figure that holds the reply reaches it.
+			// Compaction is off for the first turn; the second request carries the summary of the check before it.
+			const mock = await rebuildOpenAI([settledReply, { content: ["ok"], stopReason: "stop" }], {
+				settings: { "compaction.enabled": false, "compaction.thresholdTokens": 5_200 },
+			});
+			await session.prompt("seed prompt");
+			cfgCompactionEnabled.override(session.settings, true);
+			const compactSpy = mockCompact("pre-prompt compacted");
+
+			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(5_000 + 400);
+			await session.prompt("small pending prompt");
+			await drainMaintenance();
+
+			expect(compactSpy).toHaveBeenCalled();
+			expect(countEvents("auto_compaction_start")).toBeGreaterThan(0);
+			expect(mock.calls).toHaveLength(2);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("pre-prompt compacted");
+		});
+
+		it("do not count the settled reply twice against the threshold", async () => {
+			// Over the prompt and the reply by less than the reply: a reply counted twice would pass it, after the
+			// first turn or before the next prompt.
+			const mock = await rebuildOpenAI([settledReply, { content: ["ok"], stopReason: "stop" }], {
+				settings: { "compaction.thresholdTokens": 5_000 + 400 + 100 },
+			});
+			const compactSpy = mockCompact("pre-prompt compacted");
+			await session.prompt("seed prompt");
+			await drainMaintenance();
+
+			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(5_000 + 400);
 			await session.prompt("small pending prompt");
 			await drainMaintenance();
 
