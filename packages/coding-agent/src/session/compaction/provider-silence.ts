@@ -38,11 +38,23 @@ function requestSilenceMs(model: Model, settings: Settings): number {
 		idleSeconds > 0
 			? idleSeconds * 1000
 			: getStreamIdleTimeoutMs(compat && "streamIdleTimeoutMs" in compat ? compat.streamIdleTimeoutMs : undefined);
+	const firstEventMs = compat && "streamFirstEventTimeoutMs" in compat ? compat.streamFirstEventTimeoutMs : undefined;
 	return Math.max(
-		getStreamFirstEventTimeoutMs(idleMs) ?? Number.POSITIVE_INFINITY,
-		getOpenAIStreamFirstEventTimeoutMs(idleMs) || Number.POSITIVE_INFINITY,
+		getStreamFirstEventTimeoutMs(idleMs, firstEventMs) || Number.POSITIVE_INFINITY,
+		getOpenAIStreamFirstEventTimeoutMs(idleMs, firstEventMs) || Number.POSITIVE_INFINITY,
 	);
 }
+
+/** How a request that no stream of ours carries reports itself to {@link ProviderSilence.bound}. */
+export interface RemoteRequest {
+	/** Called before each attempt. */
+	sent: () => void;
+	/** Called as the answer comes in: for its headers, then for each part. */
+	answered: (part: "headers" | "content") => void;
+}
+
+/** What a request or a pause does now; `"ended"` is final, since a transport that was aborted can still report. */
+type RequestState = "idle" | "waiting" | "answering" | "ended";
 
 /**
  * The time an automatic compaction may go without an answer from any model provider: one limit over each request, each
@@ -51,6 +63,10 @@ function requestSilenceMs(model: Model, settings: Settings): number {
  *
  * The limit is the silence one request is allowed, and a minute for the next model. A model that reads a million
  * tokens is as silent as a dead one, so a shorter limit would end answers that were about to come.
+ *
+ * One count runs for all requests, since two summaries can be asked for at once. It goes on after the headers of an
+ * answer, which a silent model's gateway can send too, but the limit ends nothing while an answer is under way: what
+ * ends a request then is its own timeout.
  */
 export class ProviderSilence {
 	readonly #settings: Settings;
@@ -63,7 +79,10 @@ export class ProviderSilence {
 	#waiting = 0;
 	/** Requests whose answer has begun. */
 	#answering = 0;
+	#stopListening: (() => void) | undefined;
 	#providerRetried = false;
+	/** The replies and errors of failed requests that the provider itself had sent again. */
+	readonly #repeatedByProvider = new WeakSet<object>();
 	/** By `provider/id`, the timeout of each model that let a whole request pass in silence. */
 	readonly #silentModels = new Map<string, AIError.StreamTimeoutError>();
 
@@ -76,7 +95,7 @@ export class ProviderSilence {
 		return this.#ended.signal.aborted;
 	}
 
-	/** Whether the provider itself sent the latest request again after a failure. */
+	/** Whether the provider itself had sent the request again that failed last. */
 	get providerRetried(): boolean {
 		return this.#providerRetried;
 	}
@@ -84,7 +103,7 @@ export class ProviderSilence {
 	/** What a loop that sends the pass's requests again reports to this limit, and learns from it. */
 	retryOptions(): Required<Pick<OneshotRetryOptions, "providerRetried" | "onRetry">> {
 		return {
-			providerRetried: () => this.#providerRetried,
+			providerRetried: failure => this.#repeatedByProvider.has(failure),
 			onRetry: info => {
 				if (!info.fromRetryHint) this.countPause(info.delayMs);
 			},
@@ -93,21 +112,26 @@ export class ProviderSilence {
 
 	/**
 	 * Runs `work`, which asks providers, under `signal` and this limit; what the limit ends fails with its error. `work`
-	 * calls `sent` before a request that does not go through {@link complete}: its answer is not seen, so the time
-	 * counts until `work` ends.
+	 * reports a request that does not go through {@link complete} to the {@link RemoteRequest} it is given.
 	 */
-	async bound<T>(signal: AbortSignal, work: (signal: AbortSignal, sent: () => void) => Promise<T>): Promise<T> {
+	async bound<T>(signal: AbortSignal, work: (signal: AbortSignal, request: RemoteRequest) => Promise<T>): Promise<T> {
 		const limit = this.#ended.signal;
 		limit.throwIfAborted();
 		const enter = this.#track();
 		this.#providerRetried = false;
 		try {
-			return await work(AbortSignal.any([signal, limit]), () => enter("waiting"));
+			return await work(AbortSignal.any([signal, limit]), {
+				sent: () => enter("waiting"),
+				answered: part => {
+					enter("answering");
+					if (part === "content") this.#restart();
+				},
+			});
 		} catch (error) {
 			if (!signal.aborted) limit.throwIfAborted();
 			throw error;
 		} finally {
-			enter(undefined);
+			enter("ended");
 		}
 	}
 
@@ -126,39 +150,34 @@ export class ProviderSilence {
 	): Promise<AssistantMessage> {
 		const key = `${model.provider}/${model.id}`;
 		const alreadySilent = this.#silentModels.get(key);
-		this.#providerRetried = alreadySilent !== undefined;
-		if (alreadySilent) throw alreadySilent;
-		this.#limitMs = Math.max(this.#limitMs, requestSilenceMs(model, this.#settings) + NEXT_MODEL_MS);
+		if (alreadySilent) {
+			this.#noteFailure(alreadySilent, true);
+			throw alreadySilent;
+		}
+		const silenceMs = requestSilenceMs(model, this.#settings);
+		this.#limitMs = Math.max(this.#limitMs, silenceMs + NEXT_MODEL_MS);
 
 		const enter = this.#track();
 		const gaveUp = new AbortController();
 		let begun = false;
+		let repeated = false;
 		let askedAt: number | undefined;
-		let lastSignAt: number | undefined;
-		const sign = () => {
-			enter("answering");
-			lastSignAt = performance.now();
-		};
-		// Headers, or a part of an answer, and then nothing until the attempt failed is silence too.
-		const spendSilentEnd = () => {
-			if (lastSignAt !== undefined) this.#spend(performance.now() - lastSignAt);
-			lastSignAt = undefined;
-		};
+		let gotHeaders = false;
 		const dispatched = () => {
-			spendSilentEnd();
 			askedAt = performance.now();
+			gotHeaders = false;
 			enter("waiting");
 		};
 		const noteSilence = (status: number | undefined, failure: string | undefined) => {
 			if (begun || askedAt === undefined || status !== undefined) return;
 			if (!AIError.is(AIError.classify(failure), AIError.Flag.Timeout)) return;
-			// A gateway reports the timeout of a server behind it at once, and the next attempt may go well.
-			if (performance.now() - askedAt < MIN_SILENCE_MS) return;
+			// A gateway that gives up on a server behind it was not silent: it says so sooner than the request's own
+			// watchdog, which starts a moment before the request is sent, and the next attempt may go well.
+			if (performance.now() - askedAt < (gotHeaders ? 0.9 * silenceMs : MIN_SILENCE_MS)) return;
 			const timeout = new AIError.StreamTimeoutError(failure);
 			this.#silentModels.set(key, timeout);
 			gaveUp.abort(timeout);
 		};
-		const stopListening = agentPauseGate.onChange(() => this.#count());
 		try {
 			const message = await send(
 				{
@@ -170,14 +189,17 @@ export class ProviderSilence {
 						return held ? held.then(dispatched) : dispatched();
 					},
 					onProviderRetry: (retry, retried) => {
-						this.#providerRetried = true;
-						// The provider answered this attempt, and its report does not tell a wait it asked for from any other.
-						if (retry.status !== undefined) enter(undefined);
+						repeated = true;
 						noteSilence(retry.status, retry.reason);
+						// The provider answered this attempt, and its report does not tell a wait it asked for from any other.
+						enter(retry.status === undefined ? "waiting" : "idle");
 						options.onProviderRetry?.(retry, retried);
 					},
 					onResponse: (response, responder, signal) => {
-						if (response.status < 400) sign();
+						if (response.status < 400) {
+							gotHeaders = true;
+							enter("answering");
+						}
 						return options.onResponse?.(response, responder, signal);
 					},
 				},
@@ -185,8 +207,8 @@ export class ProviderSilence {
 					// Providers open a stream with `start` before they connect.
 					if (event.type === "start" || event.type === "error") return;
 					begun = true;
-					sign();
-					this.#spentMs = 0;
+					enter("answering");
+					this.#restart();
 				},
 			);
 			if (message.stopReason === "aborted") {
@@ -195,15 +217,16 @@ export class ProviderSilence {
 			}
 			if (message.stopReason === "error") {
 				noteSilence(message.errorStatus, message.errorMessage);
+				this.#noteFailure(message, repeated);
 			} else {
-				lastSignAt = undefined;
-				this.#spentMs = 0;
+				this.#restart();
 			}
 			return message;
+		} catch (error) {
+			this.#noteFailure(error, repeated);
+			throw error;
 		} finally {
-			enter(undefined);
-			stopListening();
-			spendSilentEnd();
+			enter("ended");
 		}
 	}
 
@@ -211,40 +234,49 @@ export class ProviderSilence {
 	countPause(delayMs: number): void {
 		const enter = this.#track();
 		enter("waiting");
-		setTimeout(() => enter(undefined), delayMs).unref();
+		setTimeout(() => enter("ended"), delayMs).unref();
+	}
+
+	#noteFailure(failure: unknown, repeated: boolean): void {
+		this.#providerRetried = repeated;
+		if (repeated && typeof failure === "object" && failure !== null) this.#repeatedByProvider.add(failure);
 	}
 
 	/** The state of one request or pause; returns what changes it. */
-	#track(): (next: "waiting" | "answering" | undefined) => void {
-		let state: "waiting" | "answering" | undefined;
+	#track(): (next: RequestState) => void {
+		let state: RequestState = "idle";
 		return next => {
-			if (next === state) return;
+			if (next === state || state === "ended") return;
 			this.#waiting += Number(next === "waiting") - Number(state === "waiting");
 			this.#answering += Number(next === "answering") - Number(state === "answering");
 			state = next;
 			this.#count();
+			if (this.#waiting + this.#answering > 0) {
+				this.#stopListening ??= agentPauseGate.onChange(() => this.#count());
+			} else {
+				this.#stopListening?.();
+				this.#stopListening = undefined;
+			}
 		};
 	}
 
-	/** Starts or stops the count, as the requests and the pause gate stand now. */
+	/** Adds the time since the last call when it counted, and goes on as the requests and the pause gate stand now. */
 	#count(): void {
-		const counting = !this.over && this.#waiting > 0 && this.#answering === 0 && !agentPauseGate.paused;
-		if (counting === (this.#countingSince !== undefined)) return;
-		if (this.#countingSince === undefined) {
-			this.#countingSince = performance.now();
-			const leftMs = Math.min(this.#limitMs - this.#spentMs, MAX_TIMER_MS);
-			this.#timer = setTimeout(() => this.#end(), leftMs);
-			return;
-		}
+		const now = performance.now();
+		if (this.#countingSince !== undefined) this.#spentMs += now - this.#countingSince;
 		clearTimeout(this.#timer);
-		const spentMs = performance.now() - this.#countingSince;
-		this.#countingSince = undefined;
-		this.#spend(spentMs);
+		this.#countingSince = this.#waiting + this.#answering > 0 && !agentPauseGate.paused ? now : undefined;
+		if (this.#answering > 0 || this.over) return;
+		if (this.#spentMs >= this.#limitMs) this.#end();
+		else if (this.#countingSince !== undefined) {
+			this.#timer = setTimeout(() => this.#end(), Math.min(this.#limitMs - this.#spentMs, MAX_TIMER_MS));
+		}
 	}
 
-	#spend(ms: number): void {
-		this.#spentMs += ms;
-		if (this.#spentMs >= this.#limitMs) this.#end();
+	/** An answer came: the time without one starts again. */
+	#restart(): void {
+		this.#spentMs = 0;
+		if (this.#countingSince !== undefined) this.#countingSince = performance.now();
 	}
 
 	#end(): void {

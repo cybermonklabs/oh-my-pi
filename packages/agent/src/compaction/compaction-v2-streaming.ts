@@ -342,6 +342,8 @@ export async function requestCompactionV2Streaming(
 		fetch?: FetchImpl;
 		/** Awaited before each attempt, on either transport; see `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: () => void | Promise<void>;
+		/** See `SummaryOptions.onRemoteAnswer`. */
+		onAnswer?: (part: "headers" | "content") => void;
 		timeoutMs?: number;
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
@@ -399,6 +401,7 @@ export async function requestCompactionV2Streaming(
 				isolateCompactionTransport: options?.isolateCompactionTransport === true,
 				callerSignal: signal,
 				timeoutMs: options?.timeoutMs,
+				onAnswer: options?.onAnswer,
 			});
 		} catch (err) {
 			const error = toError(err);
@@ -439,6 +442,7 @@ async function attemptCompactionV2Streaming(
 		isolateCompactionTransport: boolean;
 		callerSignal: AbortSignal | undefined;
 		timeoutMs: number | undefined;
+		onAnswer: ((part: "headers" | "content") => void) | undefined;
 	},
 ): Promise<CompactionV2Response> {
 	assertModelCallAllowed(model);
@@ -471,7 +475,8 @@ async function attemptCompactionV2Streaming(
 				implementation: "responses_compaction_v2",
 			}),
 		});
-		return collectCompactionV2Events(eventStream, request);
+		options.onAnswer?.("headers");
+		return collectCompactionV2Events(eventStream, request, options.onAnswer);
 	}
 
 	const { headers, endpoint: resolvedEndpoint } = buildCompactionV2Transport(
@@ -493,8 +498,9 @@ async function attemptCompactionV2Streaming(
 			timeoutMs: options.timeoutMs,
 		});
 		if (eventStream) {
+			options.onAnswer?.("headers");
 			try {
-				return await collectCompactionV2Events(eventStream, request);
+				return await collectCompactionV2Events(eventStream, request, options.onAnswer);
 			} catch (error) {
 				if (
 					error instanceof ResponsesWebSocketTransportError &&
@@ -542,7 +548,8 @@ async function attemptCompactionV2Streaming(
 		);
 	}
 
-	return collectCompactionV2Output(response, request);
+	options.onAnswer?.("headers");
+	return collectCompactionV2Output(response, request, options.onAnswer);
 }
 
 function buildCompactionV2Transport(
@@ -633,9 +640,11 @@ function createCompactionV2CollectionState(): CompactionV2CollectionState {
 async function collectCompactionV2Events(
 	events: AsyncIterable<Record<string, unknown>>,
 	request: CompactionV2Request,
+	onAnswer: ((part: "headers" | "content") => void) | undefined,
 ): Promise<CompactionV2Response> {
 	const state = createCompactionV2CollectionState();
 	for await (const event of events) {
+		onAnswer?.("content");
 		handleCompactionV2Event(event, undefined, state);
 	}
 	return finishCompactionV2Collection(state, request);
@@ -644,6 +653,7 @@ async function collectCompactionV2Events(
 async function collectCompactionV2Output(
 	response: Response,
 	request: CompactionV2Request,
+	onAnswer: ((part: "headers" | "content") => void) | undefined,
 ): Promise<CompactionV2Response> {
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -662,6 +672,7 @@ async function collectCompactionV2Output(
 				eventName = undefined;
 				return;
 			}
+			onAnswer?.("content");
 			handleCompactionV2SseEvent(dataLines.join("\n"), eventName, state);
 			eventName = undefined;
 			dataLines = [];

@@ -267,13 +267,13 @@ Compaction within a turn, and idle and cold-resume passes, are back once a pass 
 
 An automatic pass has one limit on the time in which no model provider answers, over all its requests, pauses and methods (`ProviderSilence`, `packages/coding-agent/src/session/compaction/provider-silence.ts`). It is six minutes: the five minutes that one request may stay silent by default, since a model that reads a long history is as silent as a dead one, and a minute for the next model. A longer first-event timeout (`providers.streamFirstEventTimeoutSeconds`, `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`, or the model's catalog rule) lengthens the limit by as much; with that timeout off there is no limit on a request that is on its way.
 
-An answer that begins starts the time again, and its stream may run as long as its own idle timeout allows. A wait that the provider asked for (`retry-after`, a usage reset), a wait for a request slot and `/pause` do not count. OpenAI's compaction endpoints and `compaction.remoteEndpoint` are not watched as they answer: each of their requests has a limit of five minutes of its own.
+An answer that begins starts the time again, and its stream may run as long as its own idle timeout allows. A wait that the provider asked for (`retry-after`, a usage reset), a wait for a request slot and `/pause` do not count. Two summaries that are asked for at once count as one: the time in which neither gets an answer. OpenAI's compaction endpoints and `compaction.remoteEndpoint` are followed the same way, and each attempt there has a limit of five minutes of its own.
 
 Past the limit, the methods that need a provider are skipped, `snapcompact` and `shake` still run, and the pass ends as a failed one. A background run has a limit of its own, and a pass that waits for that run goes on with it. `/compact` has no such limit.
 
-A model that let a whole request pass in silence is not asked again in the pass, so the time that is left goes to the next model. Response headers count as the start of an answer: when nothing follows them, the request's own first-event timeout ends it, and all its time counts.
+A model that let a whole request pass in silence is not asked again in the pass, so the time that is left goes to the next model. After its response headers a request is left to its own first-event timeout: when nothing follows them, that ends it, and all its time counts. A gateway that reports the timeout of a server behind it sooner than that is not silent, and its model is asked again.
 
-Within the limit a request is repeated by one loop. On the last model of the last method that is the pass's own, with the `retry.*` settings, and the provider makes one attempt for each request. Elsewhere it is the provider's, and the pass repeats only what the provider did not. A connection that does not come up within ten seconds is given up as a failed attempt.
+Within the limit a request is repeated by one loop. On the last model of the last method that is the pass's own, with the `retry.*` settings, and the provider makes one attempt for each request. Elsewhere, and with `retry.maxRetries` under ten, it is the provider's, and the pass repeats only what the provider did not. A connection that does not come up within ten seconds is given up as a failed attempt.
 
 ### Display transcript
 

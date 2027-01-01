@@ -9,13 +9,19 @@ export function connectTimeoutError(peer: URL, timeoutMs: number): Error {
 	});
 }
 
-/** The addresses a request can connect to. Bun's fetch reads the standard proxy variables by rules of its own. */
+/** Steps of the second half of the limit, see {@link fetchConnectingWithin}. */
+const PROBE_STEPS = 5;
+
+/**
+ * The addresses to try for a request: the proxy it goes through, else its own. With `NO_PROXY` set it is both: Bun
+ * reads that list by rules of its own (`*.host`, address ranges), so either can be the one.
+ */
 function connectPeers(url: URL, init: RequestInit | undefined): URL[] {
-	const proxy = init && "proxy" in init ? init.proxy : undefined;
-	return [url, proxy, getStandardProxyForUrl(url)].flatMap(peer => {
-		const parsed = peer instanceof URL ? peer : typeof peer === "string" ? URL.parse(peer) : null;
-		return parsed ? [parsed] : [];
-	});
+	const given = init && "proxy" in init ? init.proxy : undefined;
+	const named = given ?? getStandardProxyForUrl(url);
+	const proxy = named instanceof URL ? named : typeof named === "string" ? URL.parse(named) : null;
+	if (!proxy) return [url];
+	return given === undefined && (Bun.env.NO_PROXY || Bun.env.no_proxy) ? [url, proxy] : [proxy];
 }
 
 /**
@@ -23,6 +29,10 @@ function connectPeers(url: URL, init: RequestInit | undefined): URL[] {
  * not say when it connected, so a request without a response after half the time has a second connection to the same
  * address tried. Only when nothing answers that one either does the request end: a refusal is the request's own to
  * report, and a slow answer is no reason to end it.
+ *
+ * Bun sends the request on a thread of its own, so the server can have it while this one is busy, and a busy event loop
+ * runs the timers that are due before it looks at a socket. So the second try has its half from when it began, in steps:
+ * a busy stretch costs it one step, however long it was.
  */
 export async function fetchConnectingWithin(
 	timeoutMs: number,
@@ -36,19 +46,26 @@ export async function fetchConnectingWithin(
 	const expired = new AbortController();
 	const probes: net.Socket[] = [];
 	const disarm = (): void => {
-		clearTimeout(probeTimer);
-		clearTimeout(limitTimer);
+		clearTimeout(timer);
 		for (const probe of probes.splice(0)) probe.destroy();
 	};
-	const limitTimer = setTimeout(() => expired.abort(connectTimeoutError(url, timeoutMs)), timeoutMs);
-	const probeTimer = setTimeout(() => {
-		for (const peer of connectPeers(url, init)) {
+	const step = (left: number): void => {
+		if (left === 0) expired.abort(connectTimeoutError(url, timeoutMs));
+		else timer = setTimeout(step, timeoutMs / 2 / PROBE_STEPS, left - 1);
+	};
+	let timer = setTimeout(() => {
+		const peers = connectPeers(url, init);
+		let open = peers.length;
+		for (const peer of peers) {
 			const port = Number(peer.port) || (peer.protocol === "https:" ? 443 : 80);
 			const probe = net.connect({ host: peer.hostname.replace(/^\[|\]$/g, ""), port });
 			probe.once("connect", disarm);
-			probe.once("error", disarm);
+			probe.once("error", () => {
+				if (--open === 0) disarm();
+			});
 			probes.push(probe);
 		}
+		step(PROBE_STEPS);
 	}, timeoutMs / 2);
 	try {
 		const signal = caller ? AbortSignal.any([caller, expired.signal]) : expired.signal;
