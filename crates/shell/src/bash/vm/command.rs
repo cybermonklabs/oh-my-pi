@@ -2450,14 +2450,19 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
 				},
 				hashed => {
+					let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+					// zsh searches its `path` array: none while `PATH` is unset
+					// (`unset path`, `unset PATH`), where an empty `PATH` is the
+					// working directory.
 					let path = if std_path {
-						BString::from(probe::standard_path(k.engine.config().platform))
+						Some(BString::from(probe::standard_path(k.engine.config().platform)))
 					} else {
 						state::lookup(&k.root, cx.store, vp, b"PATH")
 							.ok()
 							.flatten()
+							.filter(|v| !(zsh && v.attrs.contains(Attrs::INVISIBLE)))
 							.and_then(|v| v.as_scalar().map(BString::from))
-							.unwrap_or_default()
+							.or_else(|| (!zsh).then(BString::default))
 					};
 					// `checkhash`: the hashed path first, if it is still an
 					// executable file.
@@ -2466,19 +2471,18 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					let mut cands: Vec<BString> = hashed
 						.map(|(p, _)| absolute(&vp.cwd, &p))
 						.into_iter()
-						.chain(
-							(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && name.contains(&b'/'))
-								.then(|| absolute(&vp.cwd, &name)),
-						)
+						.chain((zsh && name.contains(&b'/')).then(|| absolute(&vp.cwd, &name)))
 						.collect();
-					let extensions = probe::executable_extensions(k, cx, vp);
-					cands.extend(candidates(
-						&path,
-						&name,
-						&vp.cwd,
-						k.engine.config().platform,
-						&extensions,
-					));
+					if let Some(path) = path {
+						let extensions = probe::executable_extensions(k, cx, vp);
+						cands.extend(candidates(
+							&path,
+							&name,
+							&vp.cwd,
+							k.engine.config().platform,
+							&extensions,
+						));
+					}
 					sc.io().search =
 						Some(Box::new(PathSearch { cands, idx: 0, checking_exec: false, nonexec: None }));
 				},

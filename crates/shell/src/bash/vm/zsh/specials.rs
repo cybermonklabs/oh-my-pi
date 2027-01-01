@@ -1103,7 +1103,10 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		},
 		Special::TiedArray(t) => {
 			// The array side is unset with its scalar (`unset MANPATH`).
-			let Some(v) = state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())? else {
+			let Some(v) = tie_scalar(ex, t)?
+				.var
+				.filter(|v| !v.attrs.contains(Attrs::INVISIBLE))
+			else {
 				return Ok(None);
 			};
 			let sep = t.separator(ex.k.engine.config().platform);
@@ -1723,17 +1726,13 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 		Special::TiedArray(t) => {
 			let sep = t.separator(ex.k.engine.config().platform);
 			let joined = BString::from(as_array(value).join(&[sep][..]));
-			let attrs = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
-				.map_or(crate::bash::store::Attrs::NONE, |v| v.attrs)
-				.without(crate::bash::store::Attrs::INVISIBLE);
-			state::store_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				Some(state::Var::scalar(joined, attrs)),
-				state::Level::Dynamic,
-			);
+			let at = tie_scalar(ex, t)?;
+			let attrs = at
+				.var
+				.as_ref()
+				.map_or(Attrs::NONE, |v| v.attrs)
+				.without(Attrs::INVISIBLE);
+			store_tie_scalar(ex, &at, t.scalar().as_bytes(), Some(Var::scalar(joined, attrs)));
 			// zsh `arrfixenv`: a new `path` empties the command hash table.
 			if t.scalar() == "PATH" {
 				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
@@ -1943,6 +1942,65 @@ fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
 	Ok(())
 }
 
+/// The binding of special tie `t`'s scalar that holds the tie's value
+/// ([`tie_scalar`]).
+pub(super) struct TieScalar {
+	/// Its scope (`None`: global).
+	pub scope:  Option<usize>,
+	/// The variable there, an unset one with its attributes; `None`: no
+	/// binding.
+	pub var:    Option<Var>,
+	/// A `typeset -h` local of the scalar's name hides it.
+	pub hidden: bool,
+}
+
+/// The binding of special tie `t`'s scalar that the tie reads and writes:
+/// the visible one, or, under `typeset -h` locals of its name (ordinary
+/// parameters hiding the special), the innermost binding below them that
+/// is no such local. zsh 5.9: `export PATH=/aa; f() { typeset -h
+/// PATH=/l; print $path; path=(/p); print $PATH; }; f; print $PATH`
+/// prints `/aa`, `/l`, `/p`.
+///
+/// # Errors
+/// A store failure.
+pub(super) fn tie_scalar(ex: &mut Expander<'_, '_>, t: Tie) -> X<TieScalar> {
+	let name = t.scalar().as_bytes();
+	let (var, scope) = state::lookup_declared_scoped(&ex.k.root, ex.cx.store, ex.vp, name)?;
+	let var = var.cloned();
+	let Some(top) = scope.filter(|_| {
+		var.as_ref()
+			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE))
+	}) else {
+		return Ok(TieScalar { scope, var, hidden: false });
+	};
+	for i in (0..top).rev() {
+		match state::scope_var(ex.cx.store, ex.vp, i, name)? {
+			Some(Some(v)) if v.attrs.contains(Attrs::ZSH_HIDE) => {},
+			Some(var) => return Ok(TieScalar { scope: Some(i), var, hidden: true }),
+			None => {},
+		}
+	}
+	let var = state::binding(&ex.k.root, ex.cx.store, ex.vp, name, state::Level::Global)?.cloned();
+	Ok(TieScalar { scope: None, var, hidden: true })
+}
+
+/// Store `var` (`None`: remove the binding) as the binding `at` of a
+/// special tie's scalar `name` ([`tie_scalar`]).
+pub(super) fn store_tie_scalar(
+	ex: &mut Expander<'_, '_>,
+	at: &TieScalar,
+	name: &[u8],
+	var: Option<Var>,
+) {
+	match at.scope {
+		Some(i) if at.hidden => state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, i, name, var),
+		None if at.hidden => {
+			state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, name, var, state::Level::Global);
+		},
+		_ => state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, name, var, state::Level::Dynamic),
+	}
+}
+
 /// Unset the computed special `sp` (zsh unsets the value and keeps the
 /// special; `unset argv` empties the positional parameters).
 ///
@@ -1970,13 +2028,44 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			Ok(())
 		},
 		Special::TiedArray(t) => {
-			state::unset_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				state::UnsetKeeps::AllScoped,
-			);
+			let scalar = t.scalar().as_bytes();
+			let at = tie_scalar(ex, t)?;
+			// zsh `unsetparam_pm` unsets the scalar too, which fails when it
+			// is read-only (`readonly PATH; unset path`).
+			if at
+				.var
+				.as_ref()
+				.is_some_and(|v| v.attrs.contains(Attrs::READONLY))
+			{
+				return Err(Stop::Fail(Diag::Readonly { name: BString::from(scalar) }));
+			}
+			if !at.hidden {
+				// zsh keeps the scalar that holds the array's value, unset,
+				// with its flags (`export`): zsh 5.9's `PATH=$A; unset path;
+				// PATH=$C` exports `PATH` again ([`super::params::keep_unset`]).
+				if t == Tie::ZshEvalContext || !super::params::keep_unset(ex, scalar)? {
+					state::unset_var(
+						&mut ex.k.root,
+						ex.cx.store,
+						ex.vp,
+						scalar,
+						state::UnsetKeeps::AllScoped,
+					);
+				}
+			} else if let Some(var) = at.var.clone() {
+				// Below a `typeset -h` local the special's own binding is
+				// unset, and a global one is removed: zsh's `unsetparam_pm`
+				// takes the global node out of the table when a local hides
+				// it (zsh 5.9: `export PATH=/aa; f() { typeset -h PATH=/l;
+				// unset path; print $PATH; }; f; print ${PATH-unset}` prints
+				// `/l`, `unset`).
+				let kept = at.scope.map(|_| super::params::unset_kept(var));
+				store_tie_scalar(ex, &at, scalar, kept);
+			}
+			// zsh `arrfixenv`: a new `path` empties the command hash table.
+			if t == Tie::Path {
+				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+			}
 			Ok(())
 		},
 		Special::Mapfile => crate::bash::vm::builtins::zsh_mod_mapfile::unset_whole(ex),

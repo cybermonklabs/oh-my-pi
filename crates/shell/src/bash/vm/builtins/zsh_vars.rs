@@ -239,8 +239,14 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		return done(if matched == 0 { 1 } else { returnval });
 	}
 	let mut returnval = 0;
-	// zsh `unsetparam_pm`'s errors are `zerr`s: the other operands are
-	// still unset, then the command line is abandoned.
+	// zsh reports each operand's error with `zerr` or `zerrnam`, which set
+	// `errflag` and print nothing while it is set: only the first message
+	// shows (`typeset -r X=1 Y=2; unset X Y` names only `X`, and `unset
+	// PATH path` of a read-only `PATH` says it once). The other operands are
+	// still unset, then the command line is abandoned. A scalar or array
+	// element operand runs with no error set, and its own is cleared after
+	// it (builtin.c:3786-3787): its error shows, the status is its own, and
+	// a later operand reports its own error.
 	let mut errflag = false;
 	for s in args {
 		let (name, sub) = match s.find_byte(b'[') {
@@ -250,12 +256,16 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		if sub.is_some_and(|sub| !sub.ends_with(b"]"))
 			|| !params::isident(name, params::wide_idents_ctx(ctx))
 		{
-			ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			if !errflag {
+				ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			}
+			errflag = true;
 			returnval = 1;
 			continue;
 		}
 		let full = s.to_vec();
 		let base = name.to_vec();
+		let mut element = false;
 		let r = zx(ctx, |ex| {
 			// zsh `bin_unset` (`gethashnode2`) does not load the module
 			// of an autoloadable parameter: the stub goes.
@@ -273,19 +283,33 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 			{
 				return Ok(Some(false));
 			}
+			element = sub.is_some() && pm_type(p.flags.bits()) != super::zsh_typeset::PM_HASHED;
 			params::unsetparam(ex, &full)?;
 			Ok(Some(true))
 		})?;
+		if element {
+			errflag = false;
+		}
 		match r {
 			Ok(Some(false)) => {
-				ctx.usage(format!("{}: invalid element for unset", s.as_bstr()));
+				// zsh's operand holds a NUL at its `[` here: the name alone.
+				if !errflag {
+					ctx.usage(format!("{}: invalid element for unset", name.as_bstr()));
+				}
+				errflag = true;
 				returnval = 1;
 			},
 			Ok(_) => {},
 			Err(d) => {
-				ctx.diag(d);
+				if !errflag {
+					ctx.diag(d);
+				}
 				errflag = true;
 			},
+		}
+		if element {
+			returnval = i32::from(errflag);
+			errflag = false;
 		}
 	}
 	if errflag {
