@@ -469,3 +469,64 @@ describe("a read that needs the store ends at the call's abort or at the deadlin
 		expect(listed.filter(dir => dir.startsWith(tempDir.path()))).toEqual([]);
 	});
 });
+
+/** `write <url>` of a message from the main session, whose tree lives in the hung store. */
+async function sendMessage(url: string, options: { signal?: AbortSignal } = {}) {
+	const session: ToolSession = {
+		cwd: tempDir.path(),
+		hasUI: false,
+		getSessionFile: () => rootSessionFile,
+		getSessionSpawns: () => "*",
+		getAgentId: () => "Main",
+		agentRegistry: AgentRegistry.global(),
+		settings: Settings.isolated(),
+		sessionManager: {
+			getStorage: () => store.storage,
+			getEntries: () => [],
+		} as unknown as ToolSession["sessionManager"],
+	};
+	return await new AgentProtocolHandler().write(new URL(url) as never, "go on", {
+		session,
+		signal: options.signal,
+	});
+}
+
+describe("a message to an agent the caller's tree may hold ends at the call's abort or at the deadline", () => {
+	it("sends to a parked subagent the registry holds in the caller's tree without the store", async () => {
+		registerSub("Parked", { status: "parked" });
+
+		const sent = await withoutStore(sendMessage("agent://Parked"));
+
+		// The revival fails: this test installs no reviver. The send reached it without asking the store.
+		expect(sent).not.toBe("asked the store");
+	});
+
+	it("keeps waiting on the store for the recipient before one minute", async () => {
+		const controller = new AbortController();
+		vi.useFakeTimers();
+		const sent = track(sendMessage("agent://Ghost", { signal: controller.signal }));
+		await store.asked();
+
+		await afterFakeTime(59_999);
+
+		expect(sent.state).toBe("pending");
+		controller.abort();
+		await nextTurn();
+		expect(sent.state).toBe("rejected");
+		expect(sent.error?.name).toBe("ToolAbortError");
+		expect(sent.error?.message).toContain("Message to agent://Ghost not sent");
+	});
+
+	it("ends a message whose recipient does not resolve at one minute, saying nothing was sent", async () => {
+		vi.useFakeTimers();
+		const sent = track(sendMessage("agent://Ghost"));
+		await store.asked();
+
+		await afterFakeTime(60_000);
+
+		expect(sent.state).toBe("rejected");
+		expect(sent.error?.message).toContain("Message to agent://Ghost not sent");
+		expect(sent.error?.message).toContain("did not resolve within 1m");
+		expect(sent.error?.message).toContain("Nothing was delivered");
+	});
+});

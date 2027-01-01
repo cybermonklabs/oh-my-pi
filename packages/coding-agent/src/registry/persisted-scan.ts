@@ -5,7 +5,7 @@ import { ConcatSink, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
-import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
+import { awaitSessionArtifactsCopied, pendingArtifactCopyInto } from "../session/artifact-copies";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { assistantTurnContent } from "../session/entry-patches";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
@@ -1125,4 +1125,90 @@ async function registerPersistedSubagentsFromDir(
 			);
 		}
 	}
+}
+
+/**
+ * Registers the one transcript `<root>/<fsId>.jsonl`, a direct child of the root session `rootSessionFile`, as a
+ * parked ref, as the roster scan ({@link scanPersistedSubagents}) would, reading only that transcript's first
+ * records, its tombstone and the root's header: a message to one known agent need not walk every transcript of the
+ * tree. Returns `fsId` once the registry holds that transcript under it, or undefined when this cannot tell without
+ * the scan: no such transcript, a Vibe child (`vibeChildIds`, the root's own spawn records), an incomplete
+ * transcript, a copy into the tree still running, or the id held by another ref (a ref of another tree or store is
+ * the scan's to replace).
+ */
+export async function registerPersistedRootChild(
+	registry: AgentRegistryApi,
+	rootSessionFile: string,
+	fsId: string,
+	options: { storage?: SessionStorage; vibeChildIds: () => ReadonlySet<string> },
+): Promise<string | undefined> {
+	const storage = customSessionStorage(options.storage);
+	const name = `${fsId}.jsonl`;
+	// A name with a separator or a dot segment is no child of the root; an advisor transcript is never a message target.
+	if (path.basename(name) !== name || !isSubSessionTranscriptName(name) || isAdvisorTranscriptName(name)) {
+		return undefined;
+	}
+	// The scan waits for a copy into the tree; a transcript read meanwhile can be a part of one.
+	if (pendingArtifactCopyInto(rootSessionFile)) return undefined;
+	const dir = rootSessionFile.slice(0, -".jsonl".length);
+	// The key a store lists the transcript under in the scan.
+	const sessionFile = path.join(storage ? path.resolve(dir) : dir, name);
+	// The id the scan gives it: its bare name, or the qualified id a scoped scan gave this transcript before.
+	const heldAs = (): string | undefined => {
+		const id = rosterPersistedAgentId(registry, MAIN_AGENT_ID, fsId, sessionFile);
+		const ref = registry.get(id);
+		if (!ref) return undefined;
+		return id === fsId && ref.sessionFile === sessionFile && agentTranscriptStorage(ref) === storage ? id : undefined;
+	};
+	const claimed = () => registry.get(rosterPersistedAgentId(registry, MAIN_AGENT_ID, fsId, sessionFile)) !== undefined;
+	if (claimed()) return heldAs();
+	if (options.vibeChildIds().has(fsId)) return undefined;
+	const stored = storage
+		? await storage.exists(sessionFile)
+		: await fs.promises.stat(sessionFile).then(
+				stat => stat.isFile(),
+				() => false,
+			);
+	if (!stored) return undefined;
+	let tombstoned = false;
+	try {
+		if (storage) {
+			tombstoned =
+				(await storage.exists(getAgentTombstonePath(sessionFile))) ||
+				localMarkerOfStoredAgent(sessionFile) !== undefined;
+		} else {
+			await fs.promises.access(getAgentTombstonePath(sessionFile));
+			tombstoned = true;
+		}
+	} catch (error) {
+		// A missing tombstone is the normal case; the scan rethrows any other fault, and so does this.
+		if (isFilesystemError(error)) throw error;
+	}
+	const sidecars = hasLocalSidecars(storage) ? await localDirEntries(dir) : [];
+	const [metadata, rootId] = await Promise.all([
+		retryRacedRead(() => readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, sidecars), storage)),
+		readPersistedHeaderId(rootSessionFile, storage),
+	]);
+	if (metadata.incomplete && !tombstoned) return undefined;
+	// The reads yield: a spawn or a scan may have claimed the id meanwhile.
+	if (claimed()) return heldAs();
+	const registered = registry.registerIfAvailable(
+		{
+			id: fsId,
+			displayName: fsId,
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: null,
+			sessionFile,
+			sessionStorage: storage,
+			activity: metadata.activity,
+			createdAt: metadata.createdAt,
+			lastActivity: metadata.lastActivity,
+			history: { ...metadata.history, rootSessionId: rootId },
+			status: tombstoned ? "aborted" : "parked",
+			...(metadata.ranElsewhere ? { runsElsewhere: true as const } : {}),
+		},
+		null,
+	);
+	return registered ? fsId : heldAs();
 }

@@ -13,6 +13,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { sessionJsonl } from "../helpers/ucodingagen8";
 
 const received = new Map<string, IrcMessage[]>();
@@ -255,6 +256,103 @@ describe("write agent:// messaging", () => {
 			expect(result.content).toEqual([{ type: "text", text: "Queued for Older7 (was parked; revived)." }]);
 			expect(registry.get("Older7")?.sessionFile).toBe(parked.peerFile);
 			expect(parked.messages).toMatchObject([{ from: "Sender", to: "Older7", body: "report status" }]);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	/**
+	 * A root session `root.jsonl` of the main agent, its ended helper `root/Helper.jsonl`, and two more transcripts,
+	 * `root/Other.jsonl` and `root/Other/Deep.jsonl`, that only a scan of the whole tree registers. `rootEntries` are
+	 * the root's records, on disk and in the main session's memory.
+	 */
+	async function rootWithEndedHelper(
+		dir: TempDir,
+		rootEntries: Array<{ id: string; type: string; [key: string]: unknown }> = [],
+	) {
+		const rootFile = dir.join("root.jsonl");
+		const init = [
+			{ type: "session_init", id: "init", systemPrompt: ["test"], task: "earlier work", tools: ["read"] },
+		];
+		const parked = await coldParkedPeer(dir, "Helper");
+		await Bun.write(rootFile, sessionJsonl("root-child-root", rootEntries));
+		await Bun.write(dir.join("root", "Other.jsonl"), sessionJsonl("root-child-other", init));
+		await Bun.write(dir.join("root", "Other", "Deep.jsonl"), sessionJsonl("root-child-deep", init));
+		registry.unregister("Main");
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null, sessionFile: rootFile });
+		const tool = new WriteTool({
+			...makeSession(),
+			cwd: dir.path(),
+			getSessionFile: () => rootFile,
+			sessionManager: { getEntries: () => rootEntries } as unknown as ToolSession["sessionManager"],
+		});
+		return { ...parked, tool };
+	}
+
+	it("finds the root session's ended helper by its own transcript, without reading the rest of the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, peerFile, messages } = await rootWithEndedHelper(dir);
+		try {
+			const result = await tool.execute("root-child", { path: "agent://Helper", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Queued for Helper (was parked; revived)." }]);
+			expect(registry.get("Helper")?.sessionFile).toBe(peerFile);
+			expect(messages).toMatchObject([{ from: "Main", to: "Helper", body: "go on" }]);
+			// No scan of the tree ran: the transcripts beside the helper's and under it stay unregistered.
+			expect(registry.get("Other")).toBeUndefined();
+			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	it("leaves a Vibe child of the root session to the scan, which keeps it out of the roster", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const spawn = {
+			type: "custom",
+			id: "vibe-spawn",
+			customType: VIBE_LIFECYCLE_CUSTOM_TYPE,
+			data: {
+				version: VIBE_LIFECYCLE_VERSION,
+				action: "spawn",
+				id: "Helper",
+				ownerId: "Main",
+				parentSessionId: "root-child-root",
+				cli: "fast",
+				agent: "sonic",
+				childSessionFile: "Helper.jsonl",
+				createdAt: 1,
+			},
+		};
+		const { tool, messages } = await rootWithEndedHelper(dir, [spawn]);
+		try {
+			const result = await tool.execute("vibe-child", { path: "agent://Helper", content: "go on" });
+			expect(result.isError).toBeTrue();
+			expect(registry.get("Helper")).toBeUndefined();
+			expect(messages).toEqual([]);
+			// The scan ran instead: it registered the tree's other transcripts.
+			expect(registry.get("Other")).toBeDefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	it("revives a parked helper already registered in the caller's tree without scanning the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, peerFile, messages } = await rootWithEndedHelper(dir);
+		registry.register({
+			id: "Helper",
+			displayName: "Helper",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: peerFile,
+			status: "parked",
+		});
+		try {
+			const result = await tool.execute("registered", { path: "agent://Helper", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Queued for Helper (was parked; revived)." }]);
+			expect(messages).toMatchObject([{ from: "Main", to: "Helper", body: "go on" }]);
+			expect(registry.get("Other")).toBeUndefined();
 		} finally {
 			await AgentLifecycleManager.global().dispose();
 		}
