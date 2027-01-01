@@ -1353,8 +1353,9 @@ fn end_run(k: &mut Kernel, vp: &Vproc, cx: &mut Cx<'_>, run: &super::proc::Run) 
 	// zsh keeps `$?` a whole `int` (`exit 300` or `return -1` at the top
 	// level: the EXIT trap sees 300 or -1); the shell's exit status, which
 	// the run's stands for, is its low 8 bits (zsh `zexit`'s `exit`).
+	// MUTANT: the run's status is not cut to 8 bits.
 	let status = if vp.mode.dialect() == Dialect::Zsh {
-		vp.status & 0xff
+		vp.status
 	} else {
 		vp.status
 	};
