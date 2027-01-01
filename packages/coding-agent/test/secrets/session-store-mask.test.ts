@@ -1442,6 +1442,68 @@ describe("a cut of a held value", () => {
 		]);
 	});
 
+	// Each password below was masked, printed alone, before a cut of an account name stopped being held.
+	it.each([
+		{
+			form: "a `dsn` key",
+			name: "DATABASE_SECRET",
+			password: "Vq8Lz3Rk7Xw2Nc9Hy4Bt6Md1Fs5Jp0",
+			connection: (password: string) => `app:${password}@db.example.com`,
+			document: (connection: string) => ({ dsn: connection }),
+		},
+		{
+			form: "an Oracle `connect` key",
+			name: "ORACLE_SECRET",
+			password: "Gm4Tn8Wq1Ze6Yc3Ka7Px2Rv9Bu5Lh0",
+			connection: (password: string) => `scott/${password}@db.example.com`,
+			document: (connection: string) => ({ connect: connection }),
+		},
+		{
+			form: "the value of a name and value list",
+			name: "ECS_TASK_SECRET",
+			password: "Hd2Js6Mf0Qk4Xt8Cb1Nw5Ep9Gy3Ua7",
+			connection: (password: string) => `app:${password}@db.prod.example.com`,
+			document: (connection: string) => [{ name: "DATABASE_DSN", value: connection }],
+		},
+	])(
+		"masks the password of a connection string without `://` under $form, printed alone and whole",
+		({ name, password, connection, document }) => {
+			const whole = connection(password);
+			const mask = maskerFor({ [name]: JSON.stringify(document(whole)) }).snapshot(cwd);
+			expect([password, whole].map(text => mask.maskText(`a ${text} b`))).toEqual([
+				`a [REDACTED:env:${name}] b`,
+				`a [REDACTED:env:${name}] b`,
+			]);
+		},
+	);
+
+	// Each string below is not an account name, or is held where a key names a secret, so its cuts are held.
+	it.each([
+		{
+			shape: "a host-shaped token whose last label holds upper-case letters, under a key that names no secret",
+			document: (secret: string) => [{ name: "SIGNING_SEED", value: secret }],
+			secret: "q7Vk2.Lm9X4p.Rk3P8z.W6w1Nz.AbQxRt",
+		},
+		{
+			shape: "a string with two `@`, under a key that names no secret",
+			document: (secret: string) => ({ value: secret }),
+			secret: "svc@Kp7Rt2Yz9Ud4Fs1@vault.example.com",
+		},
+		{
+			shape: "an e-mail in an array at the top of the document",
+			document: (secret: string) => [secret],
+			secret: "recovery-owner-4412@acme-prod.example.com",
+		},
+		{
+			shape: "a host-shaped token under the camelCase key `clientSecretValue`",
+			document: (secret: string) => ({ clientSecretValue: secret }),
+			secret: "k9f2q7.x4m8p1.v6n3z0.r5t2w8.example",
+		},
+	])("masks a cut of $shape", ({ document, secret }) => {
+		const mask = maskerFor({ VAULT_SECRET: JSON.stringify(document(secret)) }).snapshot(cwd);
+		expect(mask.maskText(`a ${secret.slice(2, 32)} b`)).toBe("a [REDACTED:env:VAULT_SECRET] b");
+	});
+
 	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
 		const upper = CUT_VALUE.toUpperCase();
 		await Bun.write(
