@@ -290,7 +290,7 @@
     {"path": ".github/sami-checks/set.sh", "pinned": "whole file", "sha256": "4817b2ba426779ba86691eb2213d52738159b7d922c41f4e2a381061b748e142"},
     {"path": ".github/sami-checks/skip-forms-not-markers.txt", "pinned": "whole file", "sha256": "b5ab8e8da284713784967e0a8e91d3afe4b0629e171f507963a9e5c54f354e99"},
     {"path": ".github/sami-checks/tools.sh", "pinned": "whole file", "sha256": "5dac7dc6ede0b32b0eec5c400614a412d3beed94a44ac8c7004d1fe0ebf29c5d"},
-    {"path": ".github/sami-checks/ts.sh", "pinned": "whole file", "sha256": "f14d3677d00d46db43d1a8dd15d9ba066ded9324715f3f0cebf41d0a39b4938b"},
+    {"path": ".github/sami-checks/ts.sh", "pinned": "whole file", "sha256": "330782e943511c77be9fc193c8a5f031c47488e436696d30c142cfc7897d0069"},
     {"path": ".github/sami-checks/upstream-base.sh", "pinned": "whole file", "sha256": "53ec8778ee88f34d755e500e1c34dae0e4bea9bc5343fc59e7cb08c0ad87f5ea"},
     {"path": ".github/sami/bazel-lock.sh", "pinned": "whole file", "sha256": "a1f63e71f544d9e03812e6cd058481711ad25a4882605352272a18f52f2e97a6"},
     {"path": ".github/sami/carried-drops.txt", "pinned": "whole file", "sha256": "7ade8301a5972f469179bfb389e04386a7885401a9a8101abf8dd3c72235a901"},
