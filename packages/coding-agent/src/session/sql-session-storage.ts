@@ -8950,7 +8950,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				let ownCheck: string | undefined;
 				if (declared === PG_DECLARED_COLUMNS.receipts) {
 					const checks = (await run(executor, PG_CHECK_CONSTRAINTS, { table: relation })) as CheckConstraintRow[];
-					ownCheck = checks.find(check => check.definition.replaceAll('"', "") === PG_RECEIPT_STATE_CHECK)?.name;
+					ownCheck = checks.find(check => check.name.endsWith("_reqs_state_check"))?.name;
 				}
 				for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
 					if (object.kind === "constraint" && ownCheck !== undefined && object.name === ownCheck) {
