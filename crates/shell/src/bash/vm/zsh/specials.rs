@@ -2128,7 +2128,6 @@ pub fn unset_tie_side(ex: &mut Expander<'_, '_>, t: Tie) -> X<()> {
 		(Some(v), Some(_)) if !v.attrs.contains(Attrs::ZSH_ORDINARY)
 	);
 	if local_special {
-		mark_array_unset(ex, t, true)?;
 	}
 	Ok(())
 }
