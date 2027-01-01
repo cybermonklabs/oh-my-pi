@@ -891,7 +891,7 @@ const streamOpenAIResponsesOnce = (
 						scope,
 						headers,
 						proxy: getProxyForUrl(model.provider, endpoint),
-						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
+						connectTimeoutMs: Math.min(options?.connectTimeoutMs ?? 30_000, requestTimeoutMs ?? 30_000),
 						role: routingSessionId !== undefined && !isSameSessionFork ? "main" : "fork",
 					});
 				}

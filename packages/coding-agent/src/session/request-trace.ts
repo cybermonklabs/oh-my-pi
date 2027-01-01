@@ -239,9 +239,9 @@ export class RequestTrace {
 				this.#recordFrame(event);
 				onSseEvent?.(event, model);
 			},
-			onProviderRetry: (retry, model) => {
+			onProviderRetry: (retry, model, requested) => {
 				this.#recordRetry(retry);
-				onProviderRetry?.(retry, model);
+				onProviderRetry?.(retry, model, requested);
 			},
 			stallSignal: this.#stall.signal,
 		};

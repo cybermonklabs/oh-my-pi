@@ -53,7 +53,7 @@ describe("RequestMonitor.finish", () => {
 		at(1_000);
 		hooks.onSseEvent?.(frame("message_start"));
 		at(2_000);
-		hooks.onProviderRetry?.(retry);
+		hooks.onProviderRetry?.(retry, undefined, true);
 		at(3_000);
 		hooks.onSseEvent?.(frame("content_block_delta"));
 		at(70_000);
@@ -65,7 +65,7 @@ describe("RequestMonitor.finish", () => {
 		expect(message.providerRetries).toEqual([retry]);
 		expect(message.longestSilenceMs).toBe(67_000);
 		expect(onSseEvent).toHaveBeenCalledTimes(3);
-		expect(onProviderRetry).toHaveBeenCalledWith(retry, undefined);
+		expect(onProviderRetry).toHaveBeenCalledWith(retry, undefined, true);
 	});
 
 	it("does not count keepalive pings as data: a silence padded with pings is still recorded", () => {

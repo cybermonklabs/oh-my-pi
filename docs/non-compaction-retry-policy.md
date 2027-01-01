@@ -171,6 +171,7 @@ Settings:
 - `retry.baseDelayMs` (default `500`)
 - `retry.maxDelayMs` (default `300000`, 5 minutes; `<= 0` disables the fail-fast cap)
 - `retry.waitForUsageReset` (default `false`; allows provider-timed usage resets to exceed the delay cap)
+- `retry.giveUpAfterMinutes` (default `0`, off; see [While no provider answers](#while-no-provider-answers))
 
 Attempt numbering:
 
@@ -197,6 +198,18 @@ Usage-limit waits run to a wall-clock deadline, so time the machine spends aslee
 An empty Anthropic prepaid balance (`Your credit balance is too low`) goes to another account or a fallback at once. Without either, the same request is repeated after 30 to 37.5 seconds, or after a longer wait the provider names, within `retry.maxRetries`: with the default of 10 retries at least five minutes, in which a top-up or an automatic reload lets the turn go on. Other spent balances and spend caps end the turn, since waiting does not lift them.
 
 A provider repeats a refused request itself before its error reaches this policy: up to 10 times on Anthropic Messages and 5 on the OpenAI APIs, each after the wait it was told. A rate limit (HTTP 429) is not repeated there while another route could take the turn: every request asks the router first, and with an answer the 429 comes back after one request and the turn goes to that route. The repeats stay on when no route can take it, `retry.fallbackOn` is `usage-limit`, the context is past `retry.rateLimitFallbackMaxContextTokens`, or the turn would be retried on its model anyway because of signed thinking. Auto-compaction, advisors, titles and `omp auth-gateway stdio` do the same with their own next model.
+
+### While no provider answers
+
+A turn's retries hold the provider's own, so with the default settings and an Anthropic model it sends up to 121 requests before it ends. That takes about ten minutes where the connection is refused, half an hour where packets vanish, since a request gives up a connection after ten seconds, and ten hours with a provider that takes each request and stays silent for the five minutes of the first-event timeout (`providers.streamFirstEventTimeoutSeconds`, `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`). A turn that outlasts the outage goes on by itself.
+
+`retry.giveUpAfterMinutes` ends such a turn after that many minutes without an answer, also with `retry.enabled: false` (`ProviderSilence`, `packages/coding-agent/src/session/compaction/provider-silence.ts`). The count runs over the turn's requests and the waits between them, and starts again when an answer begins. Error replies are no answer. A wait that the provider asked for, a usage reset, a wait for a request slot or for a cooling model, and `/pause` do not count. Past the limit:
+
+- a request in flight is ended, unless its response headers have come: that one is left to its own first-event timeout, and its answer, if one comes, is taken
+- no retry, credential switch or fallback follows, and an open retry chain ends with `auto_retry_end { success: false }`
+- the turn ends with `No model provider answered for 15m, so the turn ended (retry.giveUpAfterMinutes). Last error: …`, and the session takes the next prompt with the whole conversation
+
+An automatic compaction inside a turn has [a limit of its own](./compaction.md#while-no-provider-answers), and its time does not count here.
 
 ## Abort mechanics
 
@@ -257,6 +270,7 @@ Defined in `packages/coding-agent/src/session/settings.ts`:
 - `retry.baseDelayMs`
 - `retry.maxDelayMs`
 - `retry.waitForUsageReset` (default `false`)
+- `retry.giveUpAfterMinutes` (default `0`, off)
 - `retry.modelFallback` (default `true`; gates configured retry model-fallback switching)
 - `retry.fallbackOn` (default `"any"`; `"usage-limit"` or `"except-usage-limit"` restrict which errors walk the chains)
 - `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn, including after signed thinking, instead of keeping the failing model for its whole retry budget)
@@ -369,6 +383,7 @@ Retry stops and will not auto-continue when any of these occur:
 - error is context overflow (delegated to compaction path)
 - max retries are exceeded and no fallback model is available
 - provider-requested delay exceeds `retry.maxDelayMs`, no credential/model switch is available, and the authoritative usage-reset opt-in does not apply
+- no model provider has answered for `retry.giveUpAfterMinutes`, when that is set
 - user cancels retry (`abort_retry` or `Esc` during retry loader)
 - global abort (`abort`) cancels retry first
 

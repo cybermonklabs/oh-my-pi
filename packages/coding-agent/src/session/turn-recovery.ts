@@ -14,6 +14,7 @@ import {
 import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
+	AssistantMessageEventStream,
 	AssistantRetryRecovery,
 	AssistantRetryRecoveryKind,
 	CodexCompactionContext,
@@ -21,6 +22,7 @@ import type {
 	Message,
 	Model,
 	ModelUsageHealth,
+	SimpleStreamOptions,
 	TextContent,
 	ToolChoice,
 	AnthropicFallbackCreditHandle,
@@ -88,6 +90,7 @@ import { type ConfiguredThinkingLevel, previewLine } from "../utils/render-utils
 import type { AgentSessionEvent } from "./agent-session-events";
 import { observedPromptCacheTier, resolvePromptCacheTier } from "./cache-warmer";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { ProviderSilence } from "./compaction/provider-silence";
 import type {
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
@@ -206,6 +209,7 @@ import {
 	cfgRetryFallbackNotice,
 	cfgRetryFallbackReturn,
 	cfgRetryFallbackReturnMaxTokens,
+	cfgRetryGiveUpAfterMinutes,
 	cfgRetryModelFallback,
 	cfgRetryRateLimitFallbackMaxContextTokens,
 	cfgRetryUsageAwareFallback,
@@ -562,6 +566,8 @@ export interface RouteRequestOptions {
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
+	/** `text` of a provider with the session's secrets masked, as its replies have them. */
+	maskSecrets(text: string): string;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -843,6 +849,8 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/** How long the turn's requests have gone without an answer; undefined without `retry.giveUpAfterMinutes`. */
+	#silence: ProviderSilence | undefined;
 	/**
 	 * How many assistant replies the session saw end ({@link noteReplyEnded}), and how many had ended when the
 	 * retry saga's latest attempt began. A reply's settle work ({@link onAssistantSettledSuccessfully}) runs after
@@ -866,6 +874,11 @@ export class TurnRecovery {
 	readonly #stoppedAttempts = new WeakSet<AssistantMessage>();
 	/** The copy the session holds of a loop's last reply, by the loop's own object. */
 	readonly #heldReplies = new WeakMap<AssistantMessage, AssistantMessage>();
+	/**
+	 * The loop's own object of such a reply, which `agent_end` carries, by the session's copy. The copy stays as the
+	 * transcript's entry after a compaction moved its body to the store, so it must not hold the loop's whole object.
+	 */
+	readonly #loopReplies = new WeakMap<AssistantMessage, WeakRef<AssistantMessage>>();
 	/** Identifies the latest scheduled retry continuation; a newer one or a new saga invalidates it. */
 	#retryContinuation = 0;
 	#closingRetry: { settled: Promise<void>; releaseExtensionWait: () => void } | undefined;
@@ -1243,6 +1256,8 @@ export class TurnRecovery {
 		this.#activeFallbackCreditRedemption = undefined;
 		this.#usageLimitFailedCredentialIds.clear();
 		this.#cyberPolicyWalk = new RefusalWalk();
+		// The run that a session change cut off left its count: no loop end was routed for it.
+		this.#silence = undefined;
 	}
 
 	/** Resets precise-mode auto-correction tracking (on abort or mode exit). */
@@ -1373,6 +1388,50 @@ export class TurnRecovery {
 		);
 	}
 
+	/** Sends one main-loop request, under the turn's limit without an answer when `retry.giveUpAfterMinutes` sets one. */
+	sendTurnRequest(
+		options: SimpleStreamOptions,
+		send: (options: SimpleStreamOptions) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
+	): AssistantMessageEventStream | Promise<AssistantMessageEventStream> {
+		const minutes = cfgRetryGiveUpAfterMinutes.get(this.#host.settings);
+		if (minutes <= 0) {
+			this.#silence = undefined;
+			return send(options);
+		}
+		this.#silence ??= new ProviderSilence(this.#host.settings);
+		return this.#silence.stream(options, minutes * 60_000, send);
+	}
+
+	/** Ends the count of {@link sendTurnRequest} with its turn. */
+	endSilenceCount(): void {
+		this.#silence = undefined;
+	}
+
+	/**
+	 * Gives up the turn of the failed `message` once its time without an answer has passed: the failure says so, and an
+	 * open retry saga ends with it. What goes on after it all the same, such as a stop hook, gets the whole time again.
+	 * @returns false while the time has not passed
+	 */
+	async giveUpUnanswered(message: AssistantMessage): Promise<boolean> {
+		const silence = this.#silence;
+		if (!silence?.endedBy || message.stopReason !== "error") return false;
+		this.#silence = undefined;
+		const cause = silence.lastFailure ? ` Last error: ${this.#host.maskSecrets(silence.lastFailure)}` : "";
+		const failureText = `${silence.endedBy.message}, so the turn ended (retry.giveUpAfterMinutes).${cause}`;
+		if (this.#retryAttempt === 0) {
+			await this.#rewordFailure(message, failureText);
+		} else {
+			await this.#closeRetrySaga(
+				{ success: false, attempt: this.#retryAttempt, finalError: failureText },
+				{ terminalTurn: message, failureText, retryErrors: { status: "superseded" } },
+			);
+		}
+		// An RPC client reads the turn's outcome from the loop's own reply.
+		const loopReply = this.#loopReplies.get(message)?.deref();
+		if (loopReply) loopReply.errorMessage = failureText;
+		return true;
+	}
+
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
 		this.endHoldOnSettledFailure(message, compaction);
@@ -1399,6 +1458,7 @@ export class TurnRecovery {
 	/** Records that `loopReply`, the object a loop ends with, and `held`, the copy recovery works on, are one reply. */
 	noteLoopReply(held: AssistantMessage, loopReply: AssistantMessage): void {
 		this.#heldReplies.set(loopReply, held);
+		this.#loopReplies.set(held, new WeakRef(loopReply));
 	}
 
 	/**
@@ -5531,16 +5591,33 @@ export class TurnRecovery {
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();
+		const backOff = (signal: AbortSignal): Promise<unknown> => {
+			if (usageResetDeadline === undefined) return sleepLong(delayMs, signal);
+			if (usageResetWait && !staleUsageLimit) return usageResetWait.until(usageResetDeadline, signal);
+			return sleepUntil(usageResetDeadline, signal);
+		};
+		const providerAskedForWait =
+			usageResetDeadline !== undefined || (parsedRetryAfterMs !== undefined && parsedRetryAfterMs >= delayMs);
+		const silence = this.#silence;
 		try {
-			if (usageResetDeadline !== undefined && usageResetWait && !staleUsageLimit) {
-				await usageResetWait.until(usageResetDeadline, retryAbortController.signal);
-			} else if (usageResetDeadline !== undefined) {
-				await sleepUntil(usageResetDeadline, retryAbortController.signal);
+			if (silence && !providerAskedForWait) {
+				await silence.bound(retryAbortController.signal, (signal, pause) => {
+					pause.sent();
+					return backOff(signal);
+				});
 			} else {
-				await sleepLong(delayMs, retryAbortController.signal);
+				await backOff(retryAbortController.signal);
 			}
 		} catch {
 			if (this.#retryAbortController !== retryAbortController) {
+				return false;
+			}
+			if (silence?.over && !retryAbortController.signal.aborted) {
+				this.#retryAbortController = undefined;
+				await droppedTurnRecorded;
+				// The turn left the context for its retry: without this, `omp -p` reads a run without an error.
+				this.#host.retainTerminalFailure(message);
+				await this.giveUpUnanswered(message);
 				return false;
 			}
 			// Aborted during sleep - emit end event so UI can clean up

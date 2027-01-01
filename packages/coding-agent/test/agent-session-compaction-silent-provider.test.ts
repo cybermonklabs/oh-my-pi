@@ -1,5 +1,4 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { scheduler } from "node:timers/promises";
 import { agentPauseGate, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type FetchImpl, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -9,6 +8,15 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-8";
 import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
+import {
+	headersOnly,
+	refused,
+	silent,
+	slowReply,
+	timeOnFakeClock,
+	useFakeOutageClock,
+	withPlainRequestBodies,
+} from "./helpers/provider-outage";
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -25,55 +33,9 @@ function haiku(): Model {
 	return model;
 }
 
-const refused: FetchImpl = async () => {
-	throw Object.assign(new TypeError("Unable to connect. Is the computer able to access the url?"), {
-		code: "ECONNREFUSED",
-	});
-};
-
-/** Takes the request and never sends a byte; only an abort ends it. */
-const silent: FetchImpl = (_input, init) => {
-	const { promise, reject } = Promise.withResolvers<Response>();
-	init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
-	return promise;
-};
-
-const sse = (events: readonly { type: string; [field: string]: unknown }[]): Uint8Array =>
-	new TextEncoder().encode(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
-
-/** An Anthropic reply whose headers come after `firstByteMs`: the heading a handoff needs, then a word each `gapMs`. */
-async function slowReply(firstByteMs: number, gapMs: number, words: number): Promise<Response> {
-	await Bun.sleep(firstByteMs);
-	const message = { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], stop_reason: null };
-	const body = new ReadableStream<Uint8Array>({
-		async start(controller) {
-			controller.enqueue(
-				sse([
-					{ type: "message_start", message: { ...message, usage: { input_tokens: 10, output_tokens: 0 } } },
-					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "## Goal\n" } },
-				]),
-			);
-			for (let i = 0; i < words; i++) {
-				await Bun.sleep(gapMs);
-				const delta = { type: "text_delta", text: `word${i} ` };
-				controller.enqueue(sse([{ type: "content_block_delta", index: 0, delta }]));
-			}
-			controller.enqueue(
-				sse([
-					{ type: "content_block_stop", index: 0 },
-					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
-					{ type: "message_stop" },
-				]),
-			);
-			controller.close();
-		},
-	});
-	return new Response(body, { headers: { "content-type": "text/event-stream" } });
-}
-
 describe("automatic compaction while no provider answers", () => {
 	withOfficialAnthropicEndpoint();
+	withPlainRequestBodies();
 	const harness = useSessionHarness();
 
 	// The provider's modules load on the first request, and the fake clock would run on while they do.
@@ -108,19 +70,7 @@ describe("automatic compaction while no provider answers", () => {
 			earlierTurnTokens?: number;
 		} = {},
 	) {
-		vi.useFakeTimers();
-		// Bun's fake clock leaves node:timers/promises on the real one.
-		vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
-			options?.signal?.throwIfAborted();
-			const { promise, resolve, reject } = Promise.withResolvers<void>();
-			const timer = setTimeout(resolve, delayMs);
-			const onAbort = () => {
-				clearTimeout(timer);
-				reject(options?.signal?.reason);
-			};
-			options?.signal?.addEventListener("abort", onAbort, { once: true });
-			await promise;
-		});
+		useFakeOutageClock();
 		vi.spyOn(harness.modelRegistry, "getAvailable").mockReturnValue(models);
 
 		const sessionManager = SessionManager.inMemory(harness.cwd);
@@ -178,22 +128,9 @@ describe("automatic compaction while no provider answers", () => {
 			else if (event.type === "auto_compaction_end" && event.errorMessage) errors.push(event.errorMessage);
 		});
 
-		/** How long the turn of `prompt` takes on the fake clock; undefined when the test stops waiting for it. */
-		const timeTurn = async (prompt: string, onMinute: typeof atMinute): Promise<number | undefined> => {
-			const startedAt = Date.now();
-			let endedAfterMs: number | undefined;
-			const turn = session.prompt(prompt).then(() => (endedAfterMs = Date.now() - startedAt));
-			for (let passedMs = 0; endedAfterMs === undefined && passedMs < GIVE_UP; passedMs += SECOND / 2) {
-				onMinute[passedMs / MINUTE]?.();
-				for (let i = 0; i < 20; i++) await scheduler.yield();
-				if (endedAfterMs === undefined) vi.advanceTimersByTime(SECOND / 2);
-			}
-			if (endedAfterMs !== undefined) await turn;
-			return endedAfterMs;
-		};
-		if (earlierTurnTokens !== undefined) await timeTurn("start", {});
+		if (earlierTurnTokens !== undefined) await timeOnFakeClock(() => session.prompt("start"), GIVE_UP);
 		const requestsBefore = requests.length;
-		const endedAfterMs = await timeTurn("go on", atMinute);
+		const endedAfterMs = await timeOnFakeClock(() => session.prompt("go on"), GIVE_UP, atMinute);
 		return {
 			endedAfterMs: endedAfterMs ?? Number.POSITIVE_INFINITY,
 			requests,
@@ -233,17 +170,7 @@ describe("automatic compaction while no provider answers", () => {
 	});
 
 	it("ends the turn when a provider sends headers and then nothing", async () => {
-		const { endedAfterMs, summary } = await endTurn(
-			async (_input, init) =>
-				new Response(
-					new ReadableStream({
-						start(controller) {
-							init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason));
-						},
-					}),
-					{ headers: { "content-type": "text/event-stream" } },
-				),
-		);
+		const { endedAfterMs, summary } = await endTurn(headersOnly);
 		expect(summary).toBeUndefined();
 		expect(endedAfterMs).toBeLessThanOrEqual(LIMIT);
 	});

@@ -1049,9 +1049,11 @@ export interface StreamOptions {
 	 * Optional observer of retries a provider makes on its own: called as it starts
 	 * waiting to resend a request whose attempt failed (overload, rate limit,
 	 * transport error). Covers provider retry loops and `fetchWithRetry`'s HTTP
-	 * retries. Diagnostic only: providers ignore observer failures.
+	 * retries. `requested` is true when the provider asked for the wait, as with
+	 * `retry-after`, and not the retry loop's own backoff. Diagnostic only:
+	 * providers ignore observer failures.
 	 */
-	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>, requested?: boolean) => void;
 	/**
 	 * Optional observer of sticky provider-session serialization changes: called
 	 * once when a provider flips a latch that alters the bytes of later requests
