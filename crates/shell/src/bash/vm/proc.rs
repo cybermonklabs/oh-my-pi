@@ -88,6 +88,11 @@ pub struct Vproc {
 	pub held_write:      bool,
 	/// Signal traps deferred until the foreground command completes.
 	pub pending_traps:   SigSet,
+	/// A signal came, or a trap's run ended with others still pending,
+	/// since a pending trap last started (bash's `catch_flag`): inside a
+	/// signal's trap, bash checks the pending traps again only then
+	/// ([`Self::trap_batch_holds`]).
+	pub trap_catch:      bool,
 	/// Stopped by a virtual `STOP` (job control).
 	pub stopped:         bool,
 	/// Exit once its frames are done (subshell vprocs).
@@ -582,6 +587,43 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// zsh's state of the `wait` builtin and of the jobs that end
+	/// ([`ZshWait`]).
+	#[serde(default)]
+	pub wait:               ZshWait,
+}
+
+/// zsh's `last_signal` as the `wait` builtin reads it, and `lastval2`
+/// ([`VprocZsh::wait`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZshWait {
+	/// zsh's `last_signal` as `zwaitjob` and `waitforpid` read it once
+	/// `signal_suspend` returns: the last signal zsh's handler took since
+	/// the `wait` began to block, a trapped one or `SIGCHLD` (a child of the
+	/// shell ended), `SIGWINCH`. A trap runs inside the wait; once it is
+	/// over, the wait ends with 128 + the signal if it is a signal still
+	/// trapped, else it waits on ([`super::wait_signal`]).
+	#[serde(default)]
+	pub signal:   Option<WaitSignal>,
+	/// zsh's `lastval2`: the status of the last job that ended (jobs.c
+	/// `update_job`: a background job, a forked command or pipeline; not a
+	/// command substitution), which `wait` gives for a job spec, and for a
+	/// pid whose status is gone ([`Vproc::zsh_job_ended`]).
+	#[serde(default)]
+	pub lastval2: i32,
+}
+
+/// A signal the shell took while a `wait` builtin waited
+/// ([`ZshWait::signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitSignal {
+	/// The signal.
+	pub sig:   crate::bash::signal::Signal,
+	/// The frame, by index, of the innermost `wait` that waited then
+	/// ([`Vproc::wait_builtin_frame`]). A `wait` a trap runs inside it
+	/// leaves the signal to it until it blocks itself (zsh checks
+	/// `last_signal` only once a signal woke the wait).
+	pub frame: u32,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -615,6 +657,8 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.wait.signal.is_none()
+			&& self.wait.lastval2 == 0
 	}
 }
 
@@ -1865,24 +1909,33 @@ impl Vproc {
 		self.has_code() || !self.out.is_empty()
 	}
 
-	/// Bash defers trapped signals while waiting for a foreground command.
-	/// Not between the commands of a `${ ;}` or `${| ;}` body that bash runs
-	/// in the shell itself (in a simple command's words, a compound
-	/// command's own redirection): bash runs a pending trap as each command
-	/// there ends (`run_pending_traps`), before a later `break` can leave the
-	/// trap nothing to run. bash expands a program's redirections, and a
-	/// `( … )`'s, in its forked child, so a trap set off there waits for
-	/// that child; this shell expands a simple command's redirections before
-	/// its name resolves, so it holds a trap from them back whatever the
-	/// name runs.
-	pub fn waiting_foreground(&self) -> bool {
+	/// Whether a pending `sig` trap waits. Bash defers trapped signals
+	/// while waiting for a foreground command. Not between the commands of a
+	/// `${ ;}` or `${| ;}` body that bash runs in the shell itself (in a
+	/// simple command's words, a compound command's own redirection): bash
+	/// runs a pending trap as each command there ends (`run_pending_traps`),
+	/// before a later `break` can leave the trap nothing to run. bash expands
+	/// a program's redirections, and a `( … )`'s, in its forked child, so a
+	/// trap set off there waits for that child; this shell expands a simple
+	/// command's redirections before its name resolves, so it holds a trap
+	/// from them back whatever the name runs. zsh holds none for a `$( )` it
+	/// reads: `readoutput` takes signals as they come, and `waitforpid` runs
+	/// the traps it queued before `getoutput` sets `$?` from the
+	/// substitution. zsh runs its `CHLD` trap as a job ends, from the handler
+	/// (jobs.c `update_job` calls `dotrap`, which no wait queues): also while
+	/// the shell waits for a foreground job.
+	pub fn holds_trap(&self, sig: crate::bash::signal::Signal) -> bool {
+		let zsh = self.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		// A wait for a forked child: a job's process, an external, a `$( )`.
+		let forks = !(zsh && sig == crate::bash::signal::Signal::Chld);
+		let comsub = forks && !zsh;
 		self
 			.frames
 			.last()
 			.is_some_and(super::exec::redirected_subshell_starts)
 			|| self.frames.iter().enumerate().any(|(i, frame)| {
 				frame.scratch.as_ref().is_some_and(|scratch| {
-					!scratch.children.is_empty()
+					(forks && !scratch.children.is_empty())
 						|| match scratch.sub {
 							Some(PendingSub::NoFork { .. }) => {
 								!self
@@ -1895,13 +1948,34 @@ impl Vproc {
 										.is_some_and(|exec| exec.stage == Stage::Redirect)
 									|| super::exec::subshell_redirection(frame)
 							},
+							Some(PendingSub::Fork { .. }) => comsub,
 							Some(_) => true,
 							None => false,
 						}
-						|| matches!(
-							scratch.exec.as_ref().and_then(|exec| exec.waiting),
-							Some(Awaited::Call(_) | Awaited::Task(_) | Awaited::Ext { .. })
-						)
+						|| match scratch.exec.as_ref().and_then(|exec| exec.waiting) {
+							Some(Awaited::Call(_) | Awaited::Task(_)) => true,
+							Some(Awaited::Ext { .. }) => forks,
+							_ => false,
+						}
+				})
+			})
+	}
+
+	/// bash: whether the pending traps wait for the signal trap that runs.
+	/// bash runs the traps pending at a check one after another, in signal
+	/// order, each to its end (`run_pending_traps`'s loop), each with the
+	/// `$?` from before the check. Inside a signal's trap it checks again
+	/// only once a signal came since (`catch_flag`, [`Self::trap_catch`]),
+	/// and that check runs every trap then pending inside it: one pending
+	/// with the trap that runs waits until that trap is over, one whose
+	/// signal came while it ran runs at once.
+	pub fn trap_batch_holds(&self) -> bool {
+		self.mode.dialect() == crate::bash::ids::Dialect::Bash
+			&& !self.trap_catch
+			&& self.frames.iter().any(|frame| {
+				matches!(frame.kind, FrameKind::Script {
+					what: ScriptKind::Trap { key: crate::bash::store::TrapKey::Signal(_), .. },
+					..
 				})
 			})
 	}
@@ -1925,7 +1999,13 @@ impl Vproc {
 	/// Whether the `wait` builtin is waiting for its jobs (bash's
 	/// `this_shell_builtin == wait_builtin` while it waits).
 	pub fn in_wait_builtin(&self) -> bool {
-		self.frames.iter().any(|frame| {
+		self.wait_builtin_frame().is_some()
+	}
+
+	/// The innermost frame, by index, whose `wait` builtin waits for its
+	/// jobs ([`Self::in_wait_builtin`]).
+	pub fn wait_builtin_frame(&self) -> Option<usize> {
+		self.frames.iter().rposition(|frame| {
 			frame
 				.scratch
 				.as_ref()
@@ -1939,6 +2019,85 @@ impl Vproc {
 						&& !e.wait_for.is_empty()
 				})
 		})
+	}
+
+	/// zsh `update_job`: child `vpid` of this vproc ended with `status`.
+	/// Once the job it is a process of is done, `lastval2` is the status of
+	/// that job's last process, `pipefail` or not ([`ZshWait::lastval2`]): a
+	/// background job's once it is done; a pipeline's once each of its
+	/// forked stages ended: that of the process its last stage forked, if
+	/// it forked one ([`PipelineWait::stage_forked`]), else of its last
+	/// forked stage (a last stage the shell runs itself is no process of
+	/// the job; the list of processes takes `pipefail` only once the
+	/// pipeline is over); else the child's own. A command substitution's
+	/// child is none of zsh's jobs (`cmdoutpid`).
+	pub fn zsh_job_ended(&mut self, vpid: Vpid, status: i32, platform: crate::bash::Platform) {
+		let mut ended = Some(status);
+		let mut stage = None;
+		for (i, f) in self.frames.iter().enumerate() {
+			let Some(sc) = f.scratch.as_deref() else {
+				continue;
+			};
+			if matches!(sc.sub, Some(PendingSub::Fork { vpid: v, .. }) if v == vpid) {
+				return;
+			}
+			let pipeline = sc.pipeline.as_deref();
+			if let Some(p) = pipeline.filter(|p| p.procs.list.iter().any(|p| p.vpid == vpid)) {
+				let done = p
+					.procs
+					.list
+					.iter()
+					.all(|p| !matches!(p.state, ProcState::Running | ProcState::Stopped(_)));
+				ended = done.then(|| {
+					p.stage_forked
+						.unwrap_or_else(|| procs_status(&p.procs, platform))
+				});
+				break;
+			}
+			if sc.children.iter().any(|&(v, _)| v == vpid) {
+				// A zsh pipeline's forked stages: the last process of its job is
+				// the one its last stage forked, once that one ended, though a
+				// stage before it ends later.
+				let last = pipeline.and_then(|p| p.stage_forked).unwrap_or(status);
+				ended = (sc.children.last().map(|&(v, _)| v) == Some(vpid)).then_some(last);
+				stage = i.checked_sub(1);
+				break;
+			}
+		}
+		if let Some(job) = self.jobs.by_vpid(vpid) {
+			stage = None;
+			ended = match job.state {
+				JobState::Done(s) => Some(s),
+				_ => None,
+			};
+		}
+		if let Some(status) = ended {
+			if let Some(below) = stage {
+				self.zsh_stage_forked(below, status);
+			}
+			self.zsh_lastval2(status);
+		}
+	}
+
+	/// zsh: a process that the last stage of the pipeline whose `Spawn`
+	/// runs in frame `below` forked ended with `status`, if that stage runs
+	/// in this shell in the frame above ([`PipelineWait::stage_forked`]).
+	pub fn zsh_stage_forked(&mut self, below: usize, status: i32) {
+		let pipeline = self
+			.frames
+			.get_mut(below)
+			.and_then(|f| f.scratch.as_deref_mut())
+			.and_then(|sc| sc.pipeline.as_deref_mut());
+		if let Some(p) = pipeline.filter(|p| p.inline == Some(InlineStage::Running)) {
+			p.stage_forked = Some(status);
+		}
+	}
+
+	/// zsh `update_job`'s `lastval2 = val`: a job of this vproc (a program
+	/// it ran, [`Self::zsh_job_ended`]) ended with `status`.
+	pub fn zsh_lastval2(&mut self, status: i32) {
+		self.zsh_state().wait.lastval2 = status;
+		self.trim_zsh();
 	}
 
 	/// The innermost frame running a `CHLD` trap action, by index.
@@ -2849,14 +3008,20 @@ impl Scratch {
 #[derive(Default)]
 pub struct PipelineWait {
 	/// Its last stage running in this shell (`lastpipe`).
-	pub inline: Option<InlineStage>,
+	pub inline:       Option<InlineStage>,
 	/// Its processes, when the shell waits for it (bash's foreground job's
 	/// `PROCESS` list), each with how it ended as it is reaped, and the
 	/// `pipefail` it ended under: the notice of one a signal killed names
 	/// them ([`super::killed::pipeline_ended`]). None under `lastpipe`, nor
 	/// for the pipeline that is a background job's command (that job's,
 	/// [`Job::procs`]).
-	pub procs:  JobProcs,
+	pub procs:        JobProcs,
+	/// zsh: the status of the last process its last stage, running in this
+	/// shell, forked and saw end (a `( … )`, a program or what stands for
+	/// one): the last process of zsh's job for the pipeline, whose status is
+	/// `lastval2` once the job is done (`update_job`'s `val`), whichever of
+	/// its processes ends last ([`Vproc::zsh_job_ended`]).
+	pub stage_forked: Option<i32>,
 }
 
 /// The I/O progress of an op: redirections, the fds they saved, file
@@ -3198,9 +3363,12 @@ pub struct ExecState {
 	/// one, not the last (`command builtin export` is `command`'s).
 	pub prefix:      Prefix,
 	/// The awaited frame was pushed by the builtin, which runs again when
-	/// it returns ([`Control::Resume`](super::builtins::Control::Resume)).
+	/// it returns ([`Control::Resume`](super::builtins::Control::Resume));
+	/// or zsh's `wait` runs again once the child it waits for is done with
+	/// ([`Wait::resume`](super::builtins::Wait::resume)).
 	pub resume:      bool,
-	/// Times the builtin ran again after a frame it pushed returned.
+	/// Times the builtin ran again after a frame it pushed returned; for
+	/// zsh's `wait`, the operand it goes on with.
 	pub resumed:     u32,
 	/// A forked pipeline element's builtin or function was put one
 	/// subshell level down ([`super::exec::raise_element_level`]), once.
@@ -3474,14 +3642,24 @@ pub enum Awaited {
 	/// Without `force` (`wait -f`) a job that stops ends the wait (status
 	/// 128 + the stop signal), as in bash with job control.
 	Jobs {
-		force: bool,
+		force:   bool,
+		/// zsh: the number of the job a job spec named, which the wait
+		/// blocked on: `zwaitjob` waits on that slot. Cleared as the wait
+		/// takes it.
+		#[serde(default)]
+		zsh_job: Option<u32>,
 	},
 	/// Every background child (`wait` without operands); the status is 0.
 	AllJobs {
 		/// No job has been consumed in this pass. Internal synchronization
 		/// and output waits retain it; waiting for a running job starts a
 		/// new pass. Independent of whether queued notices have drained.
-		first: bool,
+		first:   bool,
+		/// zsh: the number of the job the wait blocked on (`bin_fg`'s loop
+		/// index), kept while the job may leave the table: `zwaitjob` waits
+		/// on that slot. Cleared as the wait goes past the job.
+		#[serde(default)]
+		zsh_job: Option<u32>,
 	},
 	/// The first of the children to finish (`wait -n`); its status. Once it
 	/// waited, `waited` is how many of them had finished then: when one

@@ -4749,6 +4749,7 @@ fn run_builtin(
 			ctx.compound.clone_from(&e.compound);
 			ctx.arrayref.clone_from(&e.arrayref);
 			ctx.resumed = e.resumed;
+			ctx.waited = e.status;
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
@@ -4918,13 +4919,22 @@ fn settle_builtin(
 			e.waiting = Some(if w.any {
 				Awaited::AnyJob { waited: None }
 			} else if w.all {
-				Awaited::AllJobs { first: true }
+				Awaited::AllJobs { first: true, zsh_job: None }
 			} else {
-				Awaited::Jobs { force: w.force }
+				Awaited::Jobs { force: w.force, zsh_job: None }
 			});
 			if !w.any && !w.all {
 				let targets = e.wait_for.clone();
 				super::trap_waits(vp, &targets);
+			}
+			// zsh's `wait` with operands runs again for the next one once this
+			// one is over ([`builtins::Ctx::waited`]).
+			if let Some(at) = w.resume {
+				e.resume = true;
+				e.resumed = at;
+			}
+			if id == IntrinsicId::Wait && vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+				super::zsh_wait_begins(vp);
 			}
 			e.stage = Stage::Await;
 			None
@@ -5297,10 +5307,18 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			}
 			status
 		},
-		Some(Awaited::Jobs { force }) => {
+		Some(Awaited::Jobs { force, .. }) => {
 			let mut last = st(vp).status;
 			let mut waited = None;
 			let keep = keeps_statuses(k, cx, vp);
+			// zsh checks the last signal as the wait wakes, before it looks
+			// at its child (`waitforpid`, `zwaitjob`): a trapped one whose trap
+			// ran inside the wait ends it, whether or not the child ended.
+			if let Some(status) = zsh_wait_interrupted(k, vp, cx) {
+				last = status;
+				st(vp).wait_for.clear();
+			}
+			let zsh = zsh_wait_operand(vp);
 			while let Some(&v) = st(vp).wait_for.first() {
 				// A job this shell copied from its parent (a command
 				// substitution's, [`super::proc::Job::own`]) is no child
@@ -5339,6 +5357,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 									.find(|p| p.state == crate::bash::store::ProcState::Running)
 							})
 							.map_or(v, |p| p.vpid);
+						zsh_wait_block(vp);
 						if let Some(flow) = write_out(k, vp, cx, line) {
 							return Some(flow);
 						}
@@ -5361,6 +5380,11 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					last = s;
 					waited_notice(k, vp, cx, v, line);
 					forget_job(vp, v);
+					// zsh: a job spec's status is that of the last job that ended
+					// (`bin_fg`'s `retval = lastval2`), a pid's its own.
+					if zsh == Some(ZshOperand::Spec) {
+						last = zsh_lastval2(vp);
+					}
 					// A posix `wait PID` forgets the status (`bgp_delete`).
 					if !keep {
 						state::forget_status(&mut k.root, cx.store, vp, v);
@@ -5371,11 +5395,32 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				{
 					// bash with job control: a stop ends the wait for that job.
 					last = sig.exit_status(platform);
+				} else if zsh.is_some() && k.child_state(cx.store, v).is_none() {
+					// zsh: a `wait` a trap ran inside this one took the child and
+					// its status: it is gone (`waitforpid`'s `kill(pid, 0)` fails,
+					// `zwaitjob` finds its job deleted), and `bin_fg` gives the
+					// status of the last job that ended. For a job spec `zwaitjob`
+					// waits on the job's slot: a job the trap started in that slot
+					// since is waited for in its place.
+					forget_job(vp, v);
+					let slot = take_zsh_job(vp).filter(|_| zsh == Some(ZshOperand::Spec));
+					if let Some(w) = slot.and_then(|n| zsh_job_in_slot(vp, n)) {
+						st(vp).wait_for[0] = w;
+						continue;
+					}
+					last = zsh_lastval2(vp);
 				} else {
 					// bash writes each job's notice as it reaps it (`wait_for`'s
 					// `notify_and_cleanup`), before it waits for the next.
+					zsh_wait_block(vp);
 					if let Some(flow) = write_out(k, vp, cx, line) {
 						return Some(flow);
+					}
+					if zsh == Some(ZshOperand::Spec) {
+						let number = vp.jobs.by_vpid(v).map(|j| j.number);
+						if let Some(Awaited::Jobs { zsh_job, .. }) = &mut st(vp).waiting {
+							*zsh_job = number;
+						}
 					}
 					return Some(Flow::Block(WaitKey::Proc(v)));
 				}
@@ -5385,9 +5430,18 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			if let Some(pid) = waited {
 				waited_into(k, vp, cx, line, pid);
 			}
+			// zsh's `wait` runs again for its next operand.
+			if st(vp).resume {
+				let s = st(vp);
+				s.resume = false;
+				s.status = last;
+				s.waiting = None;
+				s.stage = Stage::Dispatch;
+				return None;
+			}
 			last
 		},
-		Some(Awaited::AllJobs { mut first }) => {
+		Some(Awaited::AllJobs { mut first, .. }) => {
 			// bash waits for the first job still running, again and again
 			// (`wait_for_background_pids`): it reports that one, and drops a
 			// later one that ended meanwhile unreported, as it drops one that
@@ -5398,8 +5452,24 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			// began, `$!` last: it ends in the pass that keeps it.
 			let last = vp.last_bg;
 			let bash = vp.mode.dialect() == crate::bash::ids::Dialect::Bash;
+			let zsh_wait = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+				&& st(vp).target == Some(Target::Intrinsic(IntrinsicId::Wait));
 			let mut kept = None;
 			let mut at = 0;
+			// zsh checks the last signal as the wait wakes (`zwaitjob`): a
+			// trapped one whose trap ran inside the wait ends the wait for the
+			// job it blocked on, the first of the list, with 128 + its number,
+			// whether or not that job ended meanwhile; `bin_fg` goes on to the
+			// next job.
+			if zsh_wait
+				&& let Some(status) = zsh_wait_interrupted(k, vp, cx)
+				&& let Some(&v) = st(vp).wait_for.first()
+			{
+				let number = vp.jobs.by_vpid(v).map(|j| j.number).or(take_zsh_job(vp));
+				st(vp).status = status;
+				st(vp).wait_for.remove(0);
+				zsh_wait_later_jobs(vp, number);
+			}
 			while let Some(&v) = st(vp).wait_for.get(at) {
 				// A job this shell's `kill` sent `KILL` while a stage was still
 				// deciding its pid, possibly after another stage started running,
@@ -5424,6 +5494,8 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					st(vp).wait_for.remove(at);
 					continue;
 				}
+				// zsh's job number of it, before a finished job leaves the table.
+				let number = vp.jobs.by_vpid(v).map(|j| j.number);
 				let keep = !first
 					&& last.is(v)
 					&& (matches!(k.proc_state(cx.store, v), Some(super::ProcState::Exited(_)))
@@ -5435,18 +5507,39 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 						waited_notice(k, vp, cx, v, line);
 					}
 					exec::reap_coproc(k, vp, cx, v);
+				} else if zsh_wait && k.child_state(cx.store, v).is_none() {
+					// zsh: a `wait` a trap ran inside this one took the job, gone
+					// from the table. `zwaitjob` waits on the job's slot, so a job
+					// the trap started in that slot since is waited for in its
+					// place (it returns 0 once that one is done); then `bin_fg`
+					// goes on to the jobs after it.
+					st(vp).wait_for.remove(at);
+					let slot = number.or(take_zsh_job(vp));
+					zsh_wait_later_jobs(vp, slot.map(|n| n.saturating_sub(1)));
+					continue;
 				} else if !matches!(vp.jobs.by_vpid(v).map(|j| j.state), Some(JobState::Stopped(_))) {
+					// zsh's `bin_fg` waits for each job in turn (`zwaitjob`), and
+					// returns what the last one it waited for returned: 128 + a
+					// trapped signal whose trap ran inside the wait (above), else
+					// 0.
+					if zsh_wait {
+						st(vp).status = 0;
+					}
+					zsh_wait_block(vp);
 					// A job stopped meanwhile is skipped (job control). The
 					// notices so far are out before the wait for this one.
 					if let Some(flow) = write_out(k, vp, cx, line) {
 						return Some(flow);
 					}
-					st(vp).waiting = Some(Awaited::AllJobs { first: true });
+					st(vp).waiting = Some(Awaited::AllJobs { first: true, zsh_job: number });
 					return Some(Flow::Block(WaitKey::Proc(v)));
 				}
 				first = false;
-				st(vp).waiting = Some(Awaited::AllJobs { first });
+				st(vp).waiting = Some(Awaited::AllJobs { first, zsh_job: None });
 				st(vp).wait_for.remove(at);
+				if zsh_wait {
+					zsh_wait_later_jobs(vp, number);
+				}
 			}
 			// Only logically reaped held-KILL jobs with pending real exits
 			// remain. Their propagation must finish, but cannot delay the real
@@ -5730,8 +5823,24 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 		},
 		None => st(vp).status,
 	};
-	if reaped {
-		super::owe_chld(k, cx, vp, None, None, false);
+	// A host tool or native command that ended stands for the external
+	// program bash and zsh fork for: its end is a child's too (bash's
+	// `waitchld` counts it, zsh's `update_job` sees its job end), though no
+	// frame waits for an OS child (`forked`). Not one run with `exec`, which
+	// ends the shell.
+	let stood_in = !reaped
+		&& matches!(waiting, Some(Awaited::Call(_) | Awaited::Task(_)))
+		&& !matches!(st(vp).control, Some(Transfer::Exec));
+	if reaped || stood_in {
+		// zsh `update_job`: the program the shell forked is a job that ended,
+		// or the last process of the pipeline whose last stage forked it.
+		if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+			if let Some(below) = vp.frames.len().checked_sub(2) {
+				vp.zsh_stage_forked(below, status);
+			}
+			vp.zsh_lastval2(status);
+		}
+		super::owe_chld(k, cx, vp, None, None, stood_in);
 	} else if matches!(waiting, Some(Awaited::AllJobs { .. } | Awaited::AnyJob { .. })) {
 		super::trap_waited(vp);
 	}
@@ -5764,9 +5873,30 @@ fn forget_job(vp: &mut Vproc, v: crate::bash::ids::Vpid) {
 		return;
 	}
 	if let Some(number) = vp.jobs.by_vpid(v).map(|j| j.number) {
-		vp.jobs.remove(number);
+		// zsh's `printjob` moves the current and previous jobs by zsh's rules
+		// (`setprevjob` never picks the current job), not bash's
+		// `reset_current`.
+		if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+			builtins::zsh_jobs::delete(vp, number);
+		} else {
+			vp.jobs.remove(number);
+		}
 	}
 	super::killed::cleanup_dead_jobs(vp);
+}
+
+/// zsh `getbgstatus`: the status of finished child `v` is read once. The
+/// child is collected, its job leaves the table and its kept status goes,
+/// so a later operand that names it finds no child (127).
+pub(super) fn zsh_take_status(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	v: crate::bash::ids::Vpid,
+) {
+	let _ = k.proc_collect(cx.store, v);
+	forget_job(vp, v);
+	state::forget_status(&mut k.root, cx.store, vp, v);
 }
 
 /// Whether `wait` keeps the statuses it collects for a later `wait PID`
@@ -5814,6 +5944,187 @@ fn known_status(vp: &Vproc, v: crate::bash::ids::Vpid) -> Option<i32> {
 	match vp.jobs.by_vpid(v).map(|j| j.state) {
 		Some(JobState::Done(status)) => Some(status),
 		_ => vp.jobs.bgp_search(v),
+	}
+}
+
+/// zsh: the `wait` builtin on top of `vp`'s frames stops waiting for its
+/// job as it wakes, a trapped signal's trap having run inside it
+/// ([`super::wait_signal`]): 128 + the signal's number.
+fn zsh_wait_interrupted(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<i32> {
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh
+		|| st(vp).target != Some(Target::Intrinsic(IntrinsicId::Wait))
+	{
+		return None;
+	}
+	let platform = k.engine.config().platform;
+	super::wait_signal(k, cx, vp).map(|sig| sig.exit_status(platform))
+}
+
+/// zsh: the `wait` builtin on top of `vp`'s frames blocks
+/// ([`super::zsh_wait_blocks`]).
+fn zsh_wait_block(vp: &mut Vproc) {
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& st(vp).target == Some(Target::Intrinsic(IntrinsicId::Wait))
+	{
+		super::zsh_wait_blocks(vp);
+	}
+}
+
+/// What the operand zsh's `wait` waits for is ([`zsh_wait_operand`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZshOperand {
+	/// A number: `waitforpid`, then the child's status (`getbgstatus`).
+	Pid,
+	/// A job spec: `zwaitjob`, then `lastval2`.
+	Spec,
+}
+
+/// The operand zsh's `wait` on top of `vp`'s frames waits for, the one
+/// before the one it goes on with ([`super::proc::ExecState::resumed`]),
+/// of its words ([`builtins::flow::zsh_wait_operands`]); `None` for any
+/// other wait.
+fn zsh_wait_operand(vp: &mut Vproc) -> Option<ZshOperand> {
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh {
+		return None;
+	}
+	let e = st(vp);
+	if e.target != Some(Target::Intrinsic(IntrinsicId::Wait)) || !e.resume {
+		return None;
+	}
+	let at = usize::try_from(e.resumed).ok()?.checked_sub(1)?;
+	let word = builtins::flow::zsh_wait_operands(e.argv.get(1..)?).get(at)?;
+	Some(if builtins::flow::zsh_isanum(word) {
+		ZshOperand::Pid
+	} else {
+		ZshOperand::Spec
+	})
+}
+
+/// zsh's `lastval2`, the status of the last job of `vp` that ended
+/// ([`super::proc::ZshWait::lastval2`]).
+fn zsh_lastval2(vp: &Vproc) -> i32 {
+	vp.zsh.as_ref().map_or(0, |z| z.wait.lastval2)
+}
+
+/// zsh's `wait` without operands walks the job table in job number order
+/// up to its end as it is then (`bin_fg`'s loop to `maxjob`): once it is
+/// done with job `after`, a job a trap started meanwhile with a higher
+/// number is waited for too, in its place by number.
+fn zsh_wait_later_jobs(vp: &mut Vproc, after: Option<u32>) {
+	let Some(after) = after else {
+		return;
+	};
+	let listed = std::mem::take(&mut st(vp).wait_for);
+	let number = |v: crate::bash::ids::Vpid| vp.jobs.by_vpid(v).map_or(u32::MAX, |j| j.number);
+	let mut list = listed.clone();
+	for job in vp.jobs.iter() {
+		if job.number > after
+			&& !job.foreground
+			&& job.own()
+			&& job.state == JobState::Running
+			&& !listed.contains(&job.vpid)
+		{
+			let at = list
+				.iter()
+				.position(|&v| number(v) > job.number)
+				.unwrap_or(list.len());
+			list.insert(at, job.vpid);
+		}
+	}
+	st(vp).wait_for = list;
+}
+
+/// zsh: the number of the job the `wait` on top of `vp`'s frames blocked
+/// on (`zsh_job` of [`Awaited::AllJobs`] and [`Awaited::Jobs`]), taken.
+fn take_zsh_job(vp: &mut Vproc) -> Option<u32> {
+	match &mut st(vp).waiting {
+		Some(Awaited::AllJobs { zsh_job, .. } | Awaited::Jobs { zsh_job, .. }) => zsh_job.take(),
+		_ => None,
+	}
+}
+
+/// zsh: the vproc of the job of `vp` in slot `number`, one of its own
+/// still running in the background (`zwaitjob` waits on a slot).
+fn zsh_job_in_slot(vp: &Vproc, number: u32) -> Option<crate::bash::ids::Vpid> {
+	vp.jobs
+		.iter()
+		.find(|j| j.number == number && !j.foreground && j.own() && j.state == JobState::Running)
+		.map(|j| j.vpid)
+}
+
+/// zsh: the status of the `wait` builtin on top of `vp`'s frames as a
+/// function trap that `return`s non-zero inside it ends it (not `INT` or
+/// `QUIT`'s, whose flag `zwaitjob` does not see): the error flag it sets
+/// ends `zwaitjob`'s and `waitforpid`'s loops, and `bin_fg` goes through
+/// the rest of its operands, blocking on none
+/// ([`builtins::flow::zsh_wait_errflag`]). The check as the wait wakes
+/// comes first: 128 + the last signal the shell took, if it is a trapped
+/// one. Else, for the job it waited for: without operands 0, as every later
+/// job gives; a pid's child's status if it ended, read once (`getbgstatus`:
+/// the same pid again is no child), else `lastval2`; a job spec's
+/// `lastval2`. `None`: no zsh `wait` waits on top of `vp`'s frames.
+pub fn zsh_wait_error_status(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<i32> {
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh {
+		return None;
+	}
+	let e = current_exec(vp)?;
+	if e.target != Some(Target::Intrinsic(IntrinsicId::Wait)) {
+		return None;
+	}
+	let child = e.wait_for.first().copied()?;
+	let all = match e.waiting {
+		Some(Awaited::Jobs { .. }) => false,
+		Some(Awaited::AllJobs { .. }) => true,
+		_ => return None,
+	};
+	let interrupted = zsh_wait_interrupted(k, vp, cx);
+	if all {
+		// `bin_fg` goes on to the jobs after the one the wait blocked on, a
+		// job a trap started among them: each gives 0.
+		let number = vp
+			.jobs
+			.by_vpid(child)
+			.map(|j| j.number)
+			.or(take_zsh_job(vp));
+		st(vp).wait_for.remove(0);
+		zsh_wait_later_jobs(vp, number);
+		let later = st(vp)
+			.wait_for
+			.iter()
+			.any(|&v| k.child_state(cx.store, v) == Some(super::ProcState::Running));
+		return Some(if later { 0 } else { interrupted.unwrap_or(0) });
+	}
+	let status = match interrupted {
+		Some(status) => status,
+		None => match zsh_wait_operand(vp) {
+			Some(ZshOperand::Pid) => {
+				let state = k.child_state(cx.store, child);
+				let status = match state {
+					Some(super::ProcState::Exited(status)) => status,
+					_ => known_status(vp, child).unwrap_or_else(|| zsh_lastval2(vp)),
+				};
+				if state != Some(super::ProcState::Running) {
+					zsh_take_status(k, vp, cx, child);
+				}
+				status
+			},
+			_ => zsh_lastval2(vp),
+		},
+	};
+	let (argv, resumed) = {
+		let e = st(vp);
+		(e.argv.clone(), e.resumed)
+	};
+	let mut ctx = Ctx::new(k, cx, vp, &[], 0, "wait");
+	ctx.resumed = resumed;
+	let rest = builtins::flow::zsh_wait_errflag(&mut ctx, argv.get(1..).unwrap_or_default(), status);
+	match rest {
+		Ok(status) => Some(status),
+		Err(Need::Store(err)) => {
+			k.fail(err);
+			Some(status)
+		},
+		Err(_) => Some(status),
 	}
 }
 
@@ -6479,7 +6790,7 @@ fn not_found_hook(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) ->
 	k.spawned.push(Box::new(child));
 	let s = st(vp);
 	s.wait_for = vec![vpid];
-	s.waiting = Some(Awaited::Jobs { force: true });
+	s.waiting = Some(Awaited::Jobs { force: true, zsh_job: None });
 	s.stage = Stage::Await;
 	Some(Flow::Block(WaitKey::Proc(vpid)))
 }
