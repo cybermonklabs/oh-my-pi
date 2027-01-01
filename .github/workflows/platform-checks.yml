@@ -36,8 +36,11 @@
 # failed jobs keeps the older attempts' artifacts; the report of a re-run reads, for each build
 # and leg, the attempt that job last ran in (from the run's job list), and a job with no
 # artifact from that attempt reads UNKNOWN. Each test leg runs the archive of the newest attempt
-# whose build succeeded for its tree (never the highest artifact id: ids do not follow the
-# attempts); a leg with none reads UNKNOWN and names the build.
+# whose build succeeded for its tree and that `zstd -t` reads whole (never the highest artifact
+# id: ids do not follow the attempts); a leg with none, or whose archive download did not
+# complete in two 5-minute tries, reads UNKNOWN and names the build. A report job whose download
+# of the leg results or build records did not complete reads no file of it, and the run reads
+# UNKNOWN.
 #
 # Clippy (the clippy input, empty by default): the head build job of macOS and of Windows lints
 # each crate named, before it builds the tests (.github/platform-checks/clippy.py), since code
@@ -355,15 +358,23 @@ jobs:
           persist-credentials: false
       # Each artifact's root holds one folder named after it, attempt included, so merging them
       # keeps them apart (download-artifact puts a single match straight into `path`).
+      # Each download has a 2-minute bound (both take about a second), so one that hangs leaves
+      # the job's 15 minutes to the other steps. A download that fails or is stopped can leave
+      # part of a file that reads as whole, so the report is given each step's outcome and reads
+      # no file of a download that did not complete: its rows and the run read UNKNOWN.
       - name: Leg results
+        id: results
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pc-results-*
           merge-multiple: true
           path: ${{ runner.temp }}/results
       - name: Build records
+        id: builds
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pc-build-*
@@ -394,6 +405,8 @@ jobs:
           PC_BUILDS_JSON: ${{ needs.plan.outputs.builds }}
           PC_PLANT_TREE: ${{ needs.plan.outputs.plant_tree }}
           PC_ATTEMPTS_DIR: ${{ runner.temp }}/attempts
+          PC_RESULTS_DOWNLOAD: ${{ steps.results.outcome }}
+          PC_BUILDS_DOWNLOAD: ${{ steps.builds.outcome }}
         run: |
           python3 .github/platform-checks/pc.py report "$RUNNER_TEMP/results" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/report/pc-report" >> "$GITHUB_STEP_SUMMARY"
       - name: Scan the report

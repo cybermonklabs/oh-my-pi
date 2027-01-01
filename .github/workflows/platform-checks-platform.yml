@@ -198,16 +198,46 @@ jobs:
           fi
       # Every attempt's archive of this leg's build, each in its own folder
       # pc-archive-<platform>-<build>-a<attempt> (a single match lands as its folder too).
+      # A download takes 4 to 90 s; the longest seen, 3.25 GB, took 2m13s (run 53143085354's
+      # re-run), and that run's first try hung for 40 minutes, until the cancel. So each try has a
+      # 5-minute bound, over twice the longest, and a try that fails or is stopped is made once
+      # more on an empty folder. The job's 345 minutes less leg.sh's 325-minute watchdog leave 20
+      # for every step but the tests, upload included; the two tries take at most 10 of them.
+      # A try that does not complete can leave part of an archive, and one a byte short still
+      # runs and passes: after two such tries the folder is emptied, pick-archive reads no folder
+      # unless a try completed, and it takes no archive that `zstd -t` does not read whole.
       - name: Archives (each attempt's)
+        id: archives
         continue-on-error: true
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pc-archive-${{ matrix.platform }}-${{ matrix.build }}-a*
           merge-multiple: true
           path: ${{ runner.temp }}/pc/archives
-      # The newest attempt whose build succeeded for this leg's tree, moved to $PC/archive where
-      # leg.sh reads it. With none, meta.env names the build and the report reads UNKNOWN.
+      - name: Archives (empty the folder after a failed or stopped try)
+        if: steps.archives.outcome != 'success'
+        run: rm -rf "$PC/archives"
+      - name: Archives (second try)
+        id: archives2
+        if: steps.archives.outcome != 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pc-archive-${{ matrix.platform }}-${{ matrix.build }}-a*
+          merge-multiple: true
+          path: ${{ runner.temp }}/pc/archives
+      - name: Archives (empty the folder after a failed or stopped second try)
+        if: steps.archives.outcome != 'success' && steps.archives2.outcome != 'success'
+        run: rm -rf "$PC/archives"
+      # The newest attempt whose build succeeded for this leg's tree and whose archive is whole,
+      # moved to $PC/archive where leg.sh reads it. With none, or when neither try completed,
+      # meta.env names the build and the report reads UNKNOWN.
       - name: Choose the archive
+        env:
+          PC_ARCHIVES_TRY1: ${{ steps.archives.outcome }}
+          PC_ARCHIVES_TRY2: ${{ steps.archives2.outcome }}
         run: $PY .github/platform-checks/pc.py pick-archive "$PC/archives" "pc-archive-$PC_PLATFORM-$PC_BUILD" "$PC_TREE"
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:

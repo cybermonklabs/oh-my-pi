@@ -20,14 +20,19 @@
                            failed (a test, a build, a plant not caught, clippy), else 2
                            (UNKNOWN: something is not there or not this attempt's).
                            Each build and leg reads its folder NAME-a<attempt> for the attempt
-                           its job last ran in (on a re-run, from PC_ATTEMPTS_DIR)
+                           its job last ran in (on a re-run, from PC_ATTEMPTS_DIR). A download
+                           whose step outcome (PC_RESULTS_DOWNLOAD, PC_BUILDS_DOWNLOAD) is not
+                           success is not read: its rows and the run read UNKNOWN
   pc.py pick-archive ARCHIVES STEM TREE
                            the archive a test leg of TREE runs: of the folders STEM-a<attempt>
                            under ARCHIVES (every attempt's pc-archive of the leg's build), the
-                           newest attempt whose build succeeded for TREE, never the highest
-                           artifact id; moves its contents to $PC/archive. When none did, writes
-                           $PC/results/meta.env with a note that names the build and each
-                           attempt seen (PC_PLATFORM, PC_BUILD, PC_WHO, PC_LEG), and exits 1
+                           newest attempt whose build succeeded for TREE and whose archive
+                           `zstd -t` reads whole, never the highest artifact id; moves its
+                           contents to $PC/archive. When none qualifies, or neither download
+                           try completed (PC_ARCHIVES_TRY1, PC_ARCHIVES_TRY2: the steps'
+                           outcomes), writes $PC/results/meta.env with a note that names the
+                           build and each attempt seen (PC_PLATFORM, PC_BUILD, PC_WHO, PC_LEG),
+                           and exits 1
   pc.py test-features CRATE...
                            `CRATE/test-support` a line for each CRATE that declares that
                            feature, from `cargo metadata --no-deps` on stdin: the features its
@@ -490,19 +495,75 @@ def archive_refusal(c, tree):
     return ""
 
 
-def pick_archive(candidates, tree):
+def pick_archive(candidates, tree, fault=lambda c: ""):
     """The candidate a test leg of `tree` runs, or None: the newest attempt whose build succeeded
-    for that tree. Never the highest artifact id, which is what a download by name returns: ids
-    do not follow attempts (run 52275580885: attempt 2's archive has id 18046686611, attempt 3's
-    18046559006)."""
-    return max((c for c in candidates if not archive_refusal(c, tree)), key=lambda c: c["attempt"], default=None)
+    for that tree and whose archive `fault` finds whole (it returns why not, or ""). Never the
+    highest artifact id, which is what a download by name returns: ids do not follow attempts (run
+    52275580885: attempt 2's archive has id 18046686611, attempt 3's 18046559006). Sets c["why"]
+    on each candidate it reads, newest first: why it was refused, or "" for the one it chose."""
+    for c in sorted(candidates, key=lambda c: c["attempt"], reverse=True):
+        c["why"] = archive_refusal(c, tree) or fault(c)
+        if not c["why"]:
+            return c
+    return None
 
 
-def choose_archive(root, stem, tree, dest, meta_path, fields):
-    """Moves the contents of the folder <stem>-a<attempt> under root that pick_archive chooses
-    into dest, and returns 0. When no attempt qualifies, writes meta_path with `fields` (platform,
-    tree, who, leg) and a note that names the build and why each attempt seen was refused, and
-    returns 1. A leg cannot see artifact ids, so each candidate's id is None."""
+# How long `zstd -t` may take on one archive; past it the archive is not taken. The largest archive
+# seen is 3.25 GB (run 53143085354).
+ZSTD_SECONDS = 300
+
+
+def archive_fault(path):
+    """Why the archive at path is not whole, or "": `zstd -t` decompresses every frame to its end
+    and writes nothing. nextest reads an archive only as far as the end of its tar, so an archive
+    one byte short still extracted, and its tests ran and passed; zstd -t reads it as a premature
+    end. An archive zstd cannot test is not taken either."""
+    path = Path(path)
+    zstd = shutil.which("zstd")
+    if not zstd:
+        return f"{path.name} not tested: zstd is not on PATH"
+    try:
+        p = subprocess.run([zstd, "-t", "-q", str(path)], capture_output=True, text=True, errors="replace",
+                           timeout=ZSTD_SECONDS)
+    except subprocess.TimeoutExpired:
+        return f"{path.name} not tested: zstd -t did not end in {ZSTD_SECONDS} s"
+    except OSError as err:
+        return f"{path.name} not tested: zstd -t did not start ({err})"
+    if p.returncode != 0:
+        said = " ".join(p.stderr.replace(str(path), path.name).split())[-200:] or "no message"
+        return f"{path.name} is not whole: zstd -t exit {p.returncode}: {said}"
+    return ""
+
+
+def download_gap(what, tries):
+    """"" when a try of a download completed, else why no file of it may be read. tries: each
+    try's step outcome (steps.<id>.outcome: success, failure, cancelled or skipped; "" when not
+    given). A try that fails or hits its time bound can leave part of a file that reads as whole:
+    an archive one byte short runs and passes, a build.env cut short reads FAILED (exit ?), and a
+    meta.env that lost its last line, cancelled=deadline, turns an UNKNOWN leg into a PASS."""
+    if "success" in tries:
+        return ""
+    return f"the download of {what} did not complete (its tries: {', '.join(t or 'no outcome given' for t in tries)})"
+
+
+def choose_archive(root, stem, tree, dest, meta_path, fields, tries):
+    """Moves the contents of the folder <stem>-a<attempt> under root that pick_archive chooses, its
+    archive tested by archive_fault, into dest, and returns 0. tries: the download's step outcomes;
+    when none is success, no folder is read. When no attempt qualifies, writes meta_path with
+    `fields` (platform, tree, who, leg) and a note that names the build and why each attempt seen
+    was refused, and returns 1. A leg cannot see artifact ids, so each candidate's id is None."""
+    def refuse(note):
+        path = Path(meta_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ident = {"run_id": os.environ.get("GITHUB_RUN_ID", ""), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "")}
+        path.write_text("".join(f"{k}={fields[k]}\n" for k in ("platform", "tree", "who", "leg"))
+                        + "".join(f"{k}={v}\n" for k, v in ident.items()) + f"note={note}\n", encoding="utf-8")
+        print(f"::error::{note}")
+        return 1
+
+    gap = download_gap(f"the archives of build {fields['build']} on {fields['platform']}", tries)
+    if gap:
+        return refuse(f"no archive of {tree} is read: {gap}, and a try that fails can leave part of an archive")
     root = Path(root)
     candidates = []
     for d in sorted(root.glob(f"{stem}-a*")) if root.is_dir() else []:
@@ -514,19 +575,18 @@ def choose_archive(root, stem, tree, dest, meta_path, fields):
                            "plant_exit": kv.get("plant_exit", ""),
                            "archives": {f.name for f in d.glob("*.tar.zst") if f.is_file() and f.stat().st_size > 0}})
     candidates.sort(key=lambda c: c["attempt"])
-    seen = ", ".join(f"a{c['attempt']}: {archive_refusal(c, tree) or 'usable'}" for c in candidates)
+    chosen = pick_archive(candidates, tree, lambda c: archive_fault(c["dir"] / f"{tree}.tar.zst"))
+
+    def said(c):
+        if "why" not in c:  # older than the one chosen, so not tested
+            return archive_refusal(c, tree) or "not tested: a newer attempt was chosen"
+        return c["why"] or "chosen"
+
+    seen = ", ".join(f"a{c['attempt']}: {said(c)}" for c in candidates)
     seen = seen or f"none: no {stem}-a<attempt> folder was downloaded"
-    chosen = pick_archive(candidates, tree)
     if chosen is None:
-        note = (f"no archive of {tree} from a build that succeeded: build {fields['build']} on "
-                f"{fields['platform']}, attempts seen [{seen}]")
-        meta_path = Path(meta_path)
-        meta_path.parent.mkdir(parents=True, exist_ok=True)
-        ident = {"run_id": os.environ.get("GITHUB_RUN_ID", ""), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "")}
-        meta_path.write_text("".join(f"{k}={fields[k]}\n" for k in ("platform", "tree", "who", "leg"))
-                             + "".join(f"{k}={v}\n" for k, v in ident.items()) + f"note={note}\n", encoding="utf-8")
-        print(f"::error::{note}")
-        return 1
+        return refuse(f"no archive of {tree} from a build that succeeded: build {fields['build']} on "
+                      f"{fields['platform']}, attempts seen [{seen}]")
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     for f in chosen["dir"].iterdir():
@@ -627,6 +687,11 @@ def report(results_dir, builds_dir, out_dir):
     run_attempt = int(env.get("GITHUB_RUN_ATTEMPT") or "1")
     attempts, attempts_why = job_attempts(env.get("PC_ATTEMPTS_DIR"), run_attempt) if run_attempt > 1 else ({}, "")
     read_from = []
+    # A download of this job that did not complete (its step failed or hit its time bound) may
+    # have left part of a file that reads as whole: no file of it is read, its rows read UNKNOWN,
+    # and so does the run, whatever the other download's files say.
+    gaps = {"results": download_gap("the leg results (pc-results-*)", [env.get("PC_RESULTS_DOWNLOAD", "")]),
+            "builds": download_gap("the build records (pc-build-*)", [env.get("PC_BUILDS_DOWNLOAD", "")])}
 
     md.append("## Commits")
     md.append("")
@@ -643,6 +708,13 @@ def report(results_dir, builds_dir, out_dir):
               f"{'counts as a pass' if flaky_passes else 'fails the run'}), time bound per test "
               f"{env['PC_TIMEOUT_MINUTES']} min, as root on ubuntu: {env['PC_AS_ROOT']}")
     md.append("")
+    if any(gaps.values()):
+        md.append("## Downloads")
+        md.append("")
+        md.extend(f"- UNKNOWN: {gap}. A download that fails or hits its time bound can leave part of a file that reads "
+                  "as whole, so the report reads no file of it. A re-run of this job downloads it again."
+                  for gap in gaps.values() if gap)
+        md.append("")
     attempts_at = len(md)
 
     images = defaultdict(set)
@@ -654,6 +726,10 @@ def report(results_dir, builds_dir, out_dir):
         job = f"{b['platform']} / build {b['tree']}"
         d, n, why = newest_folder(builds_dir, f"pc-build-{b['platform']}-{b['tree']}", job, run_attempt, attempts, attempts_why)
         read_from.append((job, n, d.is_dir(), why))
+        if gaps["builds"]:
+            ok = False
+            md.append(f"| {b['platform']} | {b['tree']} | UNKNOWN (not read: {gaps['builds']}) | | | | | |")
+            continue
         kv = read_kv(d / "build.env")
         if not kv:
             ok = False
@@ -704,6 +780,10 @@ def report(results_dir, builds_dir, out_dir):
             d, n, why = newest_folder(results_dir, f"pc-results-{platform}-{tree}-{who}-{leg['leg']}", job,
                                       run_attempt, attempts, attempts_why)
             read_from.append((job, n, d.is_dir(), why))
+            if gaps["results"]:
+                listed = False
+                notes.append(f"leg {leg['leg']}: not read: {gaps['results']}")
+                continue
             meta = read_kv(d / "meta.env")
             if meta.get("image"):
                 images[platform].add(meta["image"])
@@ -830,8 +910,12 @@ def report(results_dir, builds_dir, out_dir):
     # Clippy on the macOS and Windows head trees (clippy.py), when the clippy input names crates:
     # a platform whose result is not PASS or KNOWN fails the run. A reader that fails is named.
     # Its record is read from the head build's folder of the attempt that job last ran in, as the
-    # build row is, and from no other attempt.
-    if env.get("PC_CLIPPY"):
+    # build row is, and from no other attempt, and not at all when the build records' download did
+    # not complete.
+    if env.get("PC_CLIPPY") and gaps["builds"]:
+        ok = False
+        md.extend(["## Clippy on the macOS and Windows head trees", "", f"UNKNOWN: not read: {gaps['builds']}", ""])
+    elif env.get("PC_CLIPPY"):
         try:
             import importlib.util
             spec = importlib.util.spec_from_file_location("pc_clippy", Path(__file__).resolve().parent / "clippy.py")
@@ -853,9 +937,16 @@ def report(results_dir, builds_dir, out_dir):
         except (OSError, ValueError, AttributeError):
             pass
 
-    md.append("Run conclusion: " + ("PASS: head" + (" and base" if env.get("PC_BASE") else "") + " passed everywhere"
-                                    + (", and every plant was caught." if caught else ".")
-                                    if ok else "not PASS (see the verdicts and comparisons above)."))
+    if any(gaps.values()):
+        # No PASS and no FAILED from files that may be cut short: the run is UNKNOWN (exit 2).
+        ok, fault = False, False
+        conclusion = "UNKNOWN: a download of this job did not complete, so the report read no file of it (see Downloads above)."
+    elif ok:
+        conclusion = ("PASS: head" + (" and base" if env.get("PC_BASE") else "") + " passed everywhere"
+                      + (", and every plant was caught." if caught else "."))
+    else:
+        conclusion = "not PASS (see the verdicts and comparisons above)."
+    md.append("Run conclusion: " + conclusion)
     # Each verdict names the run and the attempt of this report: a later attempt that does not run
     # the report again keeps this one, and its reader reads it as stale.
     with open(out_dir / "verdicts.tsv", "w", encoding="utf-8") as f:
@@ -996,6 +1087,18 @@ def scan(paths):
 
 
 # ---------------------------------------------------------------- controls on hand-made inputs
+
+
+# The report job's two downloads, each completed: the controls that call report() give it these.
+DOWNLOADED = {"PC_RESULTS_DOWNLOAD": "success", "PC_BUILDS_DOWNLOAD": "success"}
+
+
+def _zst(data):
+    """A whole zstd frame holding `data` (under 256 bytes) as one raw block: the magic number, a
+    single-segment frame header with a one-byte content size, the last block's header, the bytes.
+    `zstd -t` reads it whole, and the same frame one byte short as a premature end."""
+    assert len(data) < 256
+    return b"\x28\xb5\x2f\xfd" + bytes([0x20, len(data)]) + (1 | len(data) << 3).to_bytes(3, "little") + data
 
 
 def _junit(runs):
@@ -1375,7 +1478,7 @@ def attempts_selftest():
                    "PC_HEAD": head, "PC_BASE": base, "PC_PLANT": plant, "PC_PLANT_TREE": planted, "PC_CRATES": "pi-shell",
                    "PC_FILTER": "all()", "PC_RETRIES": "0", "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false",
                    "PC_FLAKY_PASSES": "false", "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": str(attempt),
-                   "PC_ATTEMPTS_DIR": str(attempts_dir), **(extra or {})}
+                   "PC_ATTEMPTS_DIR": str(attempts_dir), **DOWNLOADED, **(extra or {})}
             saved = {k: os.environ.get(k) for k in env}
             os.environ.update(env)
             out = root / f"report-{attempt}-{Path(attempts_dir).name}"
@@ -1495,7 +1598,7 @@ def identity_selftest():
                    "PC_BUILDS_JSON": json.dumps([{"platform": "windows", "runner": "windows-2025", "tree": "head"}]),
                    "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
                    "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
-                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "2", "PC_ATTEMPTS_DIR": str(att)}
+                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "2", "PC_ATTEMPTS_DIR": str(att), **DOWNLOADED}
             saved = {k: os.environ.get(k) for k in env}
             os.environ.update(env)
             try:
@@ -1545,6 +1648,113 @@ def identity_selftest():
     return int(bad)
 
 
+def download_selftest():
+    """The report job's downloads. A download whose step failed or hit its time bound may leave a
+    file cut short that still reads as whole, so the report reads no file of it, and the run reads
+    UNKNOWN (exit 2), never PASS or FAILED. One ubuntu head leg of one repeat. The same files after
+    a completed download are the controls, as a review replayed them: they read PASS, a build.env
+    cut before exit= reads FAILED (exit ?) and exit 1, and a meta.env that lost its last line,
+    cancelled=deadline, reads PASS where the whole one reads UNKNOWN."""
+    head = "1" * 40
+    listing = json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+        "a::x": {"ignored": False, "filter-match": {"status": "matches"}}}}}})
+    meta = ("platform=ubuntu\ntree=head\nwho=user\nleg=1\nrun_id=7\nattempt=1\noffset=0\ncount=1\nimage=ubuntu24/1\n"
+            "list_exit=0\nrun_exit=0\n")
+    cut = meta + "cancelled=deadline\n"
+    record = f"sha={head}\nimage=ubuntu24/1\nexit=0\nseconds=60\n"
+    short_record = record.split("exit=")[0]
+
+    def replay(results, builds, meta_text=meta, record_text=record):
+        """(the leg's verdict, the build's row, the conclusion, the exit) of one report. results,
+        builds: the two downloads' step outcomes (None: not given)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / "results" / "pc-results-ubuntu-head-user-1-a1"
+            d.mkdir(parents=True)
+            (d / "meta.env").write_text(meta_text, encoding="utf-8")
+            (d / "list.json").write_text(listing, encoding="utf-8")
+            (d / "junit.xml").write_bytes(_junit([[("pi-shell", "a::x", "pass")]]))
+            b = root / "builds" / "pc-build-ubuntu-head-a1"
+            b.mkdir(parents=True)
+            (b / "build.env").write_text(record_text, encoding="utf-8")
+            legs = [{"platform": "ubuntu", "runner": "ubuntu-24.04", "tree": "head", "build": "head", "who": "user",
+                     "leg": 1, "offset": 0, "count": 1}]
+            env = {"PC_REPEAT": "1", "PC_LEGS": "1", "PC_LEGS_JSON": json.dumps(legs),
+                   "PC_BUILDS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-24.04", "tree": "head"}]),
+                   "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
+                   "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
+                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1",
+                   "PC_RESULTS_DOWNLOAD": results, "PC_BUILDS_DOWNLOAD": builds}
+            saved = {k: os.environ.get(k) for k in env}
+            for k, v in env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = report(root / "results", root / "builds", root / "report")
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            md = (root / "report" / "summary.md").read_text(encoding="utf-8").splitlines()
+            verdict = (root / "report" / "verdicts.tsv").read_text(encoding="utf-8").splitlines()[1].split("\t")[3]
+            built = md[md.index("## Builds") + 4] if "## Builds" in md else "no Builds section"
+            said = next((ln for ln in md if ln.startswith("Run conclusion: ")), "no conclusion")
+            return verdict, built, said, rc
+
+    def leg(*a, **kw):
+        v, _, _, rc = replay(*a, **kw)
+        return f"{v} [exit {rc}]"
+
+    def build(*a, **kw):
+        _, row, _, rc = replay(*a, **kw)
+        return f"exit {rc}; {row}"
+
+    def word(*a, **kw):
+        v, _, _, rc = replay(*a, **kw)
+        return f"{v.split(' ')[0]} [exit {rc}]"
+
+    unread = ("UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? (leg 1: not "
+              "read: the download of the leg results (pc-results-*) did not complete (its tries: failure)) [exit 2]")
+    rows = [
+        ("  control: both downloads completed: PASS, exit 0", "PASS (1 passed in 1 of 1 repeats) run=1 ignored=0 [exit 0]",
+         lambda: leg("success", "success")),
+        ("the leg results' download failed: the leg is not read, UNKNOWN, exit 2", unread, lambda: leg("failure", "success")),
+        ("  the conclusion says a download did not complete", "Run conclusion: UNKNOWN: a download of this job did not complete",
+         lambda: replay("failure", "success")[2]),
+        ("the build records' download failed: the build is not read, exit 2",
+         "exit 2; | ubuntu | head | UNKNOWN (not read: the download of the build records (pc-build-*) did not complete "
+         "(its tries: failure)) |", lambda: build("success", "failure")),
+        ("  control: a build.env cut before exit=, its download completed: FAILED (exit ?), exit 1",
+         "exit 1; | ubuntu | head | FAILED (exit ?)", lambda: build("success", "success", record_text=short_record)),
+        ("a build.env cut before exit=, its download failed: no FAILED, exit 2", "exit 2; | ubuntu | head | UNKNOWN (not read:",
+         lambda: build("success", "failure", record_text=short_record)),
+        ("  control: a leg its deadline cut, its download completed: UNKNOWN, exit 2", "UNKNOWN [exit 2]",
+         lambda: word("success", "success", meta_text=cut)),
+        ("  control: that meta.env without its last line, cancelled=deadline, its download completed: PASS, exit 0",
+         "PASS (1 passed in 1 of 1 repeats) run=1 ignored=0 [exit 0]", lambda: leg("success", "success", meta_text=meta)),
+        ("that meta.env without its last line, its download failed: UNKNOWN, exit 2", unread,
+         lambda: leg("failure", "success", meta_text=meta)),
+        ("a download whose step was cancelled: UNKNOWN, exit 2", unread.replace("tries: failure", "tries: cancelled"),
+         lambda: leg("cancelled", "success")),
+        ("no outcome given for either download: UNKNOWN, exit 2", unread.replace("tries: failure", "tries: no outcome given"),
+         lambda: leg(None, None)),
+    ]
+    bad = 0
+    for name, want, fn in rows:
+        try:
+            got = fn()
+        except Exception as err:  # noqa: BLE001 - a reader that raises is a red row, never a stopped selftest
+            got = f"raised {type(err).__name__}: {err}"[:300]
+        ok = got.startswith(want)
+        print(f"{'OK      ' if ok else 'MISMATCH'} download: {name}: {got[:260]}")
+        bad |= not ok
+    return int(bad)
+
 
 def refusal_selftest():
     """A leg whose user namespace the host refused says nothing about the tests that need one, so
@@ -1584,7 +1794,7 @@ def refusal_selftest():
                                                  for t in trees if t != "plant"]),
                    "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
                    "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
-                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"}
+                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", **DOWNLOADED}
             if "base" in trees:
                 env["PC_BASE"] = base
             if "plant" in trees:
@@ -1646,7 +1856,7 @@ def refusal_selftest():
                    "PC_BUILDS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-24", "tree": "head"}]),
                    "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
                    "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
-                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"}
+                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", **DOWNLOADED}
             saved = {k: os.environ.get(k) for k in env}
             os.environ.update(env)
             out = root / "report"
@@ -1729,7 +1939,7 @@ def record_selftest():
                    "PC_BUILDS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-latest", "tree": "head"}]),
                    "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
                    "PC_TIMEOUT_MINUTES": "5", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
-                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"}
+                   "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", **DOWNLOADED}
             saved = {k: os.environ.get(k) for k in env}
             os.environ.update(env)
             try:
@@ -1870,9 +2080,11 @@ def leg_selftest():
 
 
 def archive_selftest():
-    """The archive control: a leg runs the newest attempt whose build succeeded for its tree,
-    never the highest artifact id (what download-artifact returns for one name), and a leg with
-    no such attempt writes a note that names the build and the report reads it."""
+    """The archive control: a leg runs the newest attempt whose build succeeded for its tree and
+    whose archive `zstd -t` reads whole, never the highest artifact id (what download-artifact
+    returns for one name), and a leg with no such attempt, or whose download did not complete,
+    writes a note that names the build and the report reads it. An archive one byte short is the
+    case a review showed running and passing through leg.sh; whole archives are the control."""
     def rec(attempt, id_, exit_="0", plant_exit="0", archives=("head.tar.zst", "plant.tar.zst")):
         return {"attempt": attempt, "id": id_, "exit": exit_, "plant_exit": plant_exit, "archives": set(archives)}
 
@@ -1899,8 +2111,10 @@ def archive_selftest():
     with tempfile.TemporaryDirectory() as tmp:
         runs = iter(range(1000))
 
-        def choose(tree, attempts):
-            """choose_archive over fresh folders. attempts: {n: (build.env text or None, archive files)}."""
+        def choose(tree, attempts, tries=("success", "skipped"), path=None):
+            """choose_archive over fresh folders. attempts: {n: (build.env text or None, archive
+            files)}; a file is a name, whose content is a whole zstd frame holding "attempt <n>",
+            or (name, content). tries: the download's step outcomes. path: PATH while it runs."""
             d = Path(tmp) / f"run{next(runs)}"
             (d / "archives").mkdir(parents=True)
             for n, (record, files) in attempts.items():
@@ -1909,27 +2123,46 @@ def archive_selftest():
                 if record is not None:
                     (a / "build.env").write_text(record, encoding="utf-8")
                 for name in files:
-                    (a / name).write_text(f"attempt {n}", encoding="utf-8")
+                    name, content = name if isinstance(name, tuple) else (name, _zst(f"attempt {n}".encode()))
+                    (a / name).write_bytes(content)
             fields = {"platform": "macos", "build": "head", "tree": tree, "who": "user", "leg": "1"}
-            with contextlib.redirect_stdout(io.StringIO()):
-                rc = choose_archive(d / "archives", "pc-archive-macos-head", tree, d / "archive",
-                                    d / "results" / "meta.env", fields)
+            saved = os.environ.get("PATH")
+            if path is not None:
+                os.environ["PATH"] = path
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = choose_archive(d / "archives", "pc-archive-macos-head", tree, d / "archive",
+                                        d / "results" / "meta.env", fields, tries=list(tries))
+            finally:
+                if saved is not None:
+                    os.environ["PATH"] = saved
             f = d / "archive" / f"{tree}.tar.zst"
-            return rc, f.read_text(encoding="utf-8") if f.is_file() else "no archive", d
+            return rc, f.read_bytes()[9:].decode(errors="replace") if f.is_file() else "no archive", d
 
         three = {9: ("exit=0\nplant_exit=0\n", ["head.tar.zst", "plant.tar.zst"]),
                  10: ("exit=0\nplant_exit=does not apply\n", ["head.tar.zst"]),
                  11: ("exit=101\nplant_exit=not built: the head did not build\n", [])}
         late = {n: three[n] for n in (10, 11)}
 
-        def refused(tree, attempts):
-            rc, _, d = choose(tree, attempts)
+        def refused(tree, attempts, **kw):
+            rc, _, d = choose(tree, attempts, **kw)
             meta = read_kv(d / "results" / "meta.env")
             return f"rc {rc}, " + " ".join(f"{k}={meta.get(k)}" for k in ("platform", "tree", "who", "leg")) + f", {meta.get('note')}"
 
-        def reported(tree, attempts):
-            _, _, d = choose(tree, attempts)
+        def reported(tree, attempts, **kw):
+            _, _, d = choose(tree, attempts, **kw)
             return leg_results(d / "results", 0, 1)[4]
+
+        def took(tree, attempts, **kw):
+            return "rc {}, {}".format(*choose(tree, attempts, **kw)[:2])
+
+        built = "exit=0\nplant_exit=0\n"
+        short = ("head.tar.zst", _zst(b"attempt 2")[:-1])
+        nobody = "rc 1, platform=macos tree=head who=user leg=1, no archive of head from a build that succeeded: build head on macos, "
+        undone = ("rc 1, platform=macos tree=head who=user leg=1, no archive of head is read: the download of the archives of "
+                  "build head on macos did not complete (its tries: ")
+        empty_path = Path(tmp) / "no-tools"
+        empty_path.mkdir()
 
         rows += [
             ("folders: the head leg takes attempt 10, not 9 (attempts compare as numbers)", "rc 0, attempt 10",
@@ -1949,6 +2182,27 @@ def archive_selftest():
              lambda: refused("head", {1: (None, ["head.tar.zst"])})),
             ("the report reads that leg's note", "no archive of plant from a build that succeeded: build head on macos",
              lambda: reported("plant", late)),
+            ("folders: a newer archive one byte short beside a whole older one: the older", "rc 0, attempt 1",
+             lambda: took("head", {1: (built, ["head.tar.zst"]), 2: (built, [short])})),
+            ("  control: both whole: the newer", "rc 0, attempt 2",
+             lambda: took("head", {1: (built, ["head.tar.zst"]), 2: (built, ["head.tar.zst"])})),
+            ("folders: the only archive one byte short: none, and the note gives zstd -t's reason",
+             nobody + "attempts seen [a2: head.tar.zst is not whole: zstd -t exit 1: ",
+             lambda: refused("head", {2: (built, [short])})),
+            ("folders: an archive that is no zstd frame: none", nobody + "attempts seen [a1: head.tar.zst is not whole: zstd -t exit 1: ",
+             lambda: refused("head", {1: (built, [("head.tar.zst", b"attempt 1")])})),
+            ("folders: no zstd on PATH: none, and the note says so",
+             nobody + "attempts seen [a1: head.tar.zst not tested: zstd is not on PATH]",
+             lambda: refused("head", {1: (built, ["head.tar.zst"])}, path=str(empty_path))),
+            ("folders: both download tries failed, a whole archive left: none, the note names the tries",
+             undone + "failure, failure), and a try that fails can leave part of an archive",
+             lambda: refused("head", {1: (built, ["head.tar.zst"])}, tries=("failure", "failure"))),
+            ("folders: no download outcome given: none", undone + "no outcome given, no outcome given)",
+             lambda: refused("head", {1: (built, ["head.tar.zst"])}, tries=("", ""))),
+            ("  control: the first try failed and the second completed: the archive", "rc 0, attempt 1",
+             lambda: took("head", {1: (built, ["head.tar.zst"])}, tries=("failure", "success"))),
+            ("the report reads the download's note", "no archive of head is read: the download of the archives",
+             lambda: reported("head", {1: (built, ["head.tar.zst"])}, tries=("failure", "failure"))),
         ]
         for name, want, fn in rows:
             try:
@@ -1986,6 +2240,7 @@ def selftest():
     bad = probe_selftest() or bad
     bad = attempts_selftest() or bad
     bad = identity_selftest() or bad
+    bad = download_selftest() or bad
     bad = archive_selftest() or bad
     bad = refusal_selftest() or bad
     bad = record_selftest() or bad
@@ -2028,7 +2283,8 @@ def main(argv):
         pc = Path(env["PC"])
         return choose_archive(argv[2], argv[3], argv[4], pc / "archive", pc / "results" / "meta.env",
                               {"platform": env["PC_PLATFORM"], "build": env["PC_BUILD"], "tree": argv[4],
-                               "who": env["PC_WHO"], "leg": env["PC_LEG"]})
+                               "who": env["PC_WHO"], "leg": env["PC_LEG"]},
+                              [env.get("PC_ARCHIVES_TRY1", ""), env.get("PC_ARCHIVES_TRY2", "")])
     if cmd == "test-features" and len(argv) > 2:
         test_features(argv[2:])
         return 0

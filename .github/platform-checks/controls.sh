@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The tool's own controls on real nextest output: builds the fixture crate at the paths a build
 # job uses, runs leg.sh on its archive as a test leg does (as the runner's user and as root),
-# and checks the verdict pc.py gives each row. Prints OK or MISMATCH per row; exit 1 on any
-# mismatch. Needs PC, PY and CARGO_TARGET_DIR (tree.sh setup) and cargo-nextest.
+# and checks the verdict pc.py gives each row; then pc.py pick-archive on whole archives and on
+# one cut a byte short, each followed by leg.sh when it takes one. Prints OK or MISMATCH per
+# row; exit 1 on any mismatch. Needs PC, PY and CARGO_TARGET_DIR (tree.sh setup), cargo-nextest
+# and zstd.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 rm -rf "$PC/tree" "$PC/archive"
@@ -65,4 +67,65 @@ row "a leg cut short by its deadline inside the second repeat" "$cut" user 3 0 '
 has "  the first repeat's TIMEOUT stays; the stopped repeat is not a failure" "pc-fixture tests::hangs TIMEOUT 0/3"
 row "the same, as root (sudo passes the deadline's SIGTERM on)" "$cut" root 3 0 'test(=tests::hangs)' 9 5
 has "  as root too" "pc-fixture tests::hangs TIMEOUT 0/3"
+
+# The archive a leg takes, on the fixture's real archive: one a byte short still extracts, and
+# its tests run and pass through leg.sh, so pick-archive must refuse it (zstd -t) and take a
+# whole older attempt, or none, and the leg reads UNKNOWN. A folder of a download that no try
+# completed is not read either. Whole archives and a completed second try are the controls.
+whole=$PC/fixture-archive/whole.tar.zst
+short=$PC/fixture-archive/short.tar.zst
+mkdir -p "$PC/fixture-archive"
+cp "$PC/archive/head.tar.zst" "$whole"
+head -c "$(($(wc -c < "$whole") - 1))" "$whole" > "$short"
+picked() { # NAME WANT-VERDICT-PREFIX WANT-PICK-PREFIX TRY1 TRY2 ARCHIVE...: attempts 1, 2, ... hold the ARCHIVEs
+	n=$((n + 1))
+	local name=$1 want=$2 pick=$3 t1=$4 t2=$5 a=0 f d got line
+	shift 5
+	rm -rf "$PC/archives" "$PC/archive" "$PC/results"
+	mkdir -p "$PC/results"
+	for f in "$@"; do
+		a=$((a + 1))
+		d=$PC/archives/pc-archive-ubuntu-head-a$a
+		mkdir -p "$d"
+		cp "$f" "$d/head.tar.zst"
+		echo "exit=0" > "$d/build.env"
+	done
+	if PC_PLATFORM=ubuntu PC_BUILD=head PC_TREE=head PC_WHO=user PC_LEG=1 PC_ARCHIVES_TRY1=$t1 PC_ARCHIVES_TRY2=$t2 \
+		"$PY" "$here/pc.py" pick-archive "$PC/archives" pc-archive-ubuntu-head head > "$PC/logs/control-$n.pick" 2>&1; then
+		PC_PLATFORM=ubuntu PC_TREE=head PC_WHO=user PC_LEG=1 PC_OFFSET=0 PC_COUNT=1 PC_RETRIES=0 \
+			PC_FILTER='test(=tests::passes) | test(=integration_passes)' PC_TIMEOUT_MINUTES=30 PC_SLOW_PERIOD=1s \
+			PC_GRACE=1s PC_LEG_DEADLINE=600 bash "$here/leg.sh" > "$PC/logs/control-$n.console" 2>&1
+	fi
+	got=$("$PY" "$here/pc.py" verdict "$PC/results")
+	got=${got%%$'\n'*}
+	line=$(grep -m 1 -E '^(ARCHIVE|::error::)' "$PC/logs/control-$n.pick")
+	cp -R "$PC/results" "$PC/logs/control-$n"
+	case "$got" in
+	"$want"*) case "$line" in
+		"$pick"*) echo "OK       $name: $got; $line" ;;
+		*)
+			echo "MISMATCH $name: want a pick line '$pick...', got: $line"
+			bad=1
+			;;
+		esac ;;
+	*)
+		echo "MISMATCH $name: want $want, got: $got; $line"
+		bad=1
+		;;
+	esac
+}
+passed="PASS (2 passed in 1 of 1 repeats)"
+unread="UNKNOWN (no test list: no archive, the list failed, or the leg did not run)"
+picked "a newer archive a byte short beside a whole older one: the older, which passes" "$passed" \
+	"ARCHIVE head: attempt 1 of pc-archive-ubuntu-head" success skipped "$whole" "$short"
+picked "  control: both whole: the newer" "$passed" "ARCHIVE head: attempt 2 of pc-archive-ubuntu-head" success skipped \
+	"$whole" "$whole"
+picked "the only archive a byte short: none, UNKNOWN" "$unread" \
+	"::error::no archive of head from a build that succeeded: build head on ubuntu, attempts seen [a1: head.tar.zst is not whole: zstd -t" \
+	success skipped "$short"
+picked "a whole archive from a download no try completed: none, UNKNOWN" "$unread" \
+	"::error::no archive of head is read: the download of the archives of build head on ubuntu did not complete (its tries: failure, failure)" \
+	failure failure "$whole"
+picked "  control: the first try failed and the second completed: the archive" "$passed" \
+	"ARCHIVE head: attempt 1 of pc-archive-ubuntu-head" failure success "$whole"
 exit $bad
