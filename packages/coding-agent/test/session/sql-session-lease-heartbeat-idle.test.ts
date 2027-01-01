@@ -893,31 +893,84 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// out, and under a deadline-only order
 		// a row that times out keeps its low validUntil and so keeps the front: the single slot never reaches
 		// the target. The target's own lock clears inside the bound, so a beat that does reach it renews it.
-		// One wait per beat (budget 250 ms), five beats per expiry: capacity is five waits an expiry, and three
-		// rows are contended, so a fair order can reach each within its expiry. A deadline-only order cannot: a
-		// held row times out, keeps its low validUntil, keeps the front, and the one slot never rotates off it.
-		const paced = { expiryMs: 2500, heartbeatMs: 500 };
+		// One wait per beat (budget 250 ms), and three rows are contended, so a fair order reaches the target at
+		// every third beat. A deadline-only order never does: a held row times out, keeps its low validUntil,
+		// keeps the front, and the one slot never rotates off it.
+		// The expiry is ten beats, so that one database stall does not fail the row. A stall of up to 800 ms (WAL
+		// writes of up to 823 ms were measured on the test cluster) can fail the target's turn, which costs a
+		// whole rotation (three beats), and hold up the first passes of two beats: eight beats in all, two short
+		// of the expiry. So the expiry no longer tells a fair order from one that only reaches the target late;
+		// the turns do. A turn is a beat that waited, and the most starved row waits first, so a fair order waits
+		// for each contended row at least once in every `contended` turns in a row, stalls or not: a stalled
+		// wait still takes its turn, and a beat whose waits a stall cut out takes none.
+		const paced = { expiryMs: 5000, heartbeatMs: 500 };
 		const olderIds = Array.from(
 			{ length: 2 },
 			(_, index) => `01a2a555-9191-7000-8000-0000000008${String(index).padStart(2, "0")}`,
 		);
 		const targetId = "01a2a555-9191-7000-8000-000000000899";
+		const contended = olderIds.length + 1;
+		/** A beat's wait for a row its first pass left behind, with its lock bound. */
+		const waiting = /SET LOCAL lock_timeout = \d+; UPDATE .*heartbeat_at <= /s;
 		let armed = false;
-		let targetLocked = false;
-		/** First passes that found the target locked: from the first, only a wait can renew it. */
-		let armedLocks = 0;
+		/** The hold of the target that the armed first pass in flight runs under. */
+		let holding: object | undefined;
+		/** Settles once the last hold's unlock has committed. */
+		let released: Promise<void> = Promise.resolve();
+		/**
+		 * From the first armed pass on, in order: each first pass, and whether its own hold of the target lasted
+		 * from before it was sent until it answered; and each wait, whether it was for the target, and whether it
+		 * answered (a wait that spends its bound throws).
+		 */
+		const trace: Array<{ pass: true; locked: boolean } | { pass: false; target: boolean; answered: boolean }> = [];
+		let waitsInFlight = 0;
 		// Only the target is locked across each first pass (and freed inside the bound); the older rows are held
 		// continuously below. So the first pass takes neither, and only a wait can renew either.
+		// The target is freed 120 ms after its first pass reached this wrapper, or when that pass answers if that
+		// is later: counted from the pass, not from the lock. The beat counts its wait's budget from its own
+		// start, and each lock opens a new connection, so a hold counted from the lock ran past the wait's bound
+		// whenever that setup was slow (a 143 ms setup left a 103 ms bound against the 120 ms hold). Counted from
+		// the pass, a slow setup shortens the hold instead, and the pass, sent only once the lock is taken, still
+		// finds the target locked.
+		// A pass that answers late frees the target at once, and the next pass can come before that unlock has
+		// committed. Each pass therefore waits for the last hold's unlock and takes a hold of its own: no pass
+		// goes out while the target's lock is being let go, which would let it find the target free and renew it.
 		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
-				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
-					targetLocked = true;
+				if (armed && query.includes("SKIP LOCKED")) {
+					const passAt = performance.now();
+					await released;
 					const unlock = await db.lockLeaseRow(targetId);
-					armedLocks++;
-					setTimeout(() => {
-						targetLocked = false;
-						void unlock();
-					}, 120);
+					const hold = {};
+					holding = hold;
+					const unlocked = Promise.withResolvers<void>();
+					released = unlocked.promise;
+					const pass = { pass: true as const, locked: true };
+					trace.push(pass);
+					try {
+						return await connection.unsafe(query, values);
+					} finally {
+						pass.locked = holding === hold;
+						setTimeout(
+							() => {
+								holding = undefined;
+								void unlock().then(unlocked.resolve, unlocked.resolve);
+							},
+							Math.max(0, passAt + 120 - performance.now()),
+						);
+					}
+				}
+				if (armed && trace.length > 0 && waiting.test(query)) {
+					const wait = { pass: false as const, target: query.includes(targetId), answered: false };
+					trace.push(wait);
+					waitsInFlight++;
+					try {
+						const answer = await connection.unsafe(query, values);
+						wait.answered = true;
+						return answer;
+					} finally {
+						waitsInFlight--;
+					}
 				}
 				return connection.unsafe(query, values);
 			},
@@ -948,7 +1001,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			armed = true;
 			// Read after a first pass found the target locked, so no first pass can have renewed it since: a pass
 			// already on its way when the row was armed could have.
-			await until(() => armedLocks > 0, EVENT_WAIT_MS, { what: "a first pass that finds the target locked" });
+			await until(() => trace.length > 0, EVENT_WAIT_MS, { what: "a first pass that finds the target locked" });
 			const before = (await heartbeatAt(db, targetId)) ?? 0;
 			// A deadline-only order never reaches the target, so this waits for the event (EVENT_WAIT_MS); how
 			// old the target got before it was renewed is judged below, on the database clock.
@@ -965,18 +1018,69 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 				() => false,
 			);
 			armed = false;
+			// The renewal can be read before the wait that made it has answered here.
+			await until(() => waitsInFlight === 0, EVENT_WAIT_MS, { what: "the beat's waits to answer" });
 			const lagMs = await control.stop();
-			console.log(JSON.stringify({ row: "starved", reachedMs: after - before, lagMs }));
+			// The turns up to the target's first answered wait: how many went by in a row with no wait for it.
+			let waitAnswered = false;
+			let turnsWithoutTarget = 0;
+			let mostTurnsWithoutTarget = 0;
+			let turn: { waited: boolean; target: boolean } | undefined;
+			const turns: string[] = [];
+			const endTurn = (): void => {
+				if (!turn?.waited) return;
+				turns.push(turn.target ? "T" : "o");
+				turnsWithoutTarget = turn.target ? 0 : turnsWithoutTarget + 1;
+				mostTurnsWithoutTarget = Math.max(mostTurnsWithoutTarget, turnsWithoutTarget);
+			};
+			for (const entry of trace) {
+				if (waitAnswered) break;
+				if (entry.pass) {
+					endTurn();
+					turn = { waited: false, target: false };
+					continue;
+				}
+				if (!turn) continue;
+				turn.waited = true;
+				if (entry.target) {
+					turn.target = true;
+					waitAnswered = entry.answered;
+				}
+			}
+			endTurn();
+			console.log(
+				JSON.stringify({
+					row: "starved",
+					reachedMs: after - before,
+					lagMs,
+					turns: turns.join(""),
+					passes: trace.filter(entry => entry.pass).length,
+				}),
+			);
 			expect({
 				renewed,
+				// Only a wait renews the target while every armed first pass runs under its own hold of it, so the
+				// renewal came from the wait on the target that answered.
+				everyPassLocked: trace.every(entry => !entry.pass || entry.locked),
+				renewedByWait: waitAnswered,
+				// The order, counted in turns: a fair order waits for the target within `contended` of them.
+				targetWithinTurns: mostTurnsWithoutTarget < contended,
 				// The age the target reached before its renewal: inside the expiry, widened by the lag the same run
 				// measured (schedulingControl).
 				insideExpiry: after - before < paced.expiryMs + lagMs,
 				lost: storage.sessionClaimLost?.(targetId),
-			}).toEqual({ renewed: true, insideExpiry: true, lost: false });
+			}).toEqual({
+				renewed: true,
+				everyPassLocked: true,
+				renewedByWait: true,
+				targetWithinTurns: true,
+				insideExpiry: true,
+				lost: false,
+			});
 		} finally {
 			armed = false;
 			for (const unlock of olderUnlocks) await unlock();
+			await released;
 			for (const release of releases) release?.();
 			await storage.drain();
 		}
