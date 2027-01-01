@@ -1484,6 +1484,47 @@ describe("the start replay and the first frame of the history", () => {
 		expect(chat.wholeText()).toContain("REPLY_19");
 		term.dispose();
 	});
+
+	/** Saves a row without events at the first yield of each pass that yields; gives the count saved. */
+	function saveEachPass(chat: ReturnType<typeof liveChat>, manager: SessionManager): () => number {
+		let saved = 0;
+		let pass = -1;
+		const save = () => {
+			if (pass !== chat.passes.length) {
+				pass = chat.passes.length;
+				manager.appendCustomMessageEntry(
+					"fleet-probe",
+					`FLEET_${saved++}_END`,
+					true,
+					undefined,
+					"agent",
+					Date.now(),
+					true,
+				);
+			}
+			chat.atFirstChunk(save);
+		};
+		chat.atFirstChunk(save);
+		return () => saved;
+	}
+
+	for (const [name, options] of [
+		["the start replay", { preserveExistingChat: true }],
+		["a replay", {}],
+	] as const) {
+		it(`draws the last pass in one piece when each pass meets a row saved without events, so none stays hidden (${name})`, async () => {
+			const manager = history();
+			const chat = liveChat(manager);
+			const saved = saveEachPass(chat, manager);
+			await chat.ctx.renderInitialMessages(options);
+
+			const text = chat.wholeText();
+			// How often each saved row shows: once each.
+			expect(Array.from({ length: saved() }, (_, row) => count(text, `FLEET_${row}_END`))).toEqual([1, 1, 1, 1]);
+			expect(count(text, "REPLY_19")).toBe(1);
+			expect(chat.passes.map(pass => pass.sync)).toEqual([false, false, false, false, true]);
+		});
+	}
 });
 
 describe("a newer replay that takes the start replay's place before it commits", () => {

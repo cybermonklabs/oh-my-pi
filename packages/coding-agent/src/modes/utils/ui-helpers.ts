@@ -1409,11 +1409,11 @@ export class UiHelpers {
 			if (superseded()) return undefined;
 			const latest = viewKey(ctx.session);
 			if (sameViewKey(key, latest)) break;
-			// A rewind must win even on the last allowed pass. Events appended after the final
-			// snapshot are delivered by the serialized focus subscription once the replay commits.
+			// A catch-up that keeps meeting new entries gives way to the full replay, whose last pass draws in one
+			// piece: a row saved without events during its own last pass would stay hidden.
+			if (pass >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) return undefined;
 			const next = buildContext();
 			if (!canExtendView(key, latest) || !end.matches(next)) return undefined;
-			if (pass >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) break;
 			resume.from = end.length;
 			resume.entriesFrom = key.entries;
 			context = next;
@@ -1544,6 +1544,8 @@ export class UiHelpers {
 			ctx.updatePendingMessagesDisplay();
 			let irc: IrcExpiryReplay | undefined;
 			let paintedAhead = false;
+			// The last pass allowed runs in one piece from its context to its commit: nothing saved meanwhile stays hidden.
+			let onePiece = false;
 			while (true) {
 				const passRendererSetVersion = this.#textRendererSetVersion;
 				irc =
@@ -1553,12 +1555,15 @@ export class UiHelpers {
 				// Live events mutate the same maps; keep their replay atomic so a delta cannot land
 				// halfway through rebuilding its pending tool block. A focus change queues the
 				// view's events behind its rebuild, so its replay may yield to input.
-				let yielded = true;
+				let yielded = !onePiece;
 				if (transcript.repairing || irc) {
-					await this.#renderChunks(
-						this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc),
-					);
-				} else if (ctx.viewSession.isStreaming && !options.focus) {
+					const steps = this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc);
+					if (onePiece)
+						batch(() => {
+							while (!steps.next().done) {}
+						});
+					else await this.#renderChunks(steps);
+				} else if (onePiece || (ctx.viewSession.isStreaming && !options.focus)) {
 					ctx.renderSessionContext(context, renderOptions);
 					yielded = false;
 				} else {
@@ -1576,8 +1581,7 @@ export class UiHelpers {
 				// finds it painted instead of painting all of it in one piece. At most one pass paints: when rows keep
 				// arriving, the passes after it are as short as without the painting, and the first frame paints the
 				// last one. A pass that starts over paints nothing, and a replaced replay stops before its next block.
-				const last = replayAttempts + 1 >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS;
-				if (yielded && !paintedAhead && !superseded() && (last || !startsOver())) {
+				if (yielded && !paintedAhead && !superseded() && !startsOver()) {
 					paintedAhead = true;
 					await this.#renderChunks(transcript.paintStaged(superseded));
 				}
@@ -1585,15 +1589,22 @@ export class UiHelpers {
 				if (!startsOver()) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
-					// A source keeps persisting entries faster than a full replay pass
-					// completes. Accept the transcript just replayed instead of
-					// restarting forever (see TRANSCRIPT_REPLAY_MAX_ATTEMPTS).
+					// Only a change made while the one-piece pass drew (not a save) gets here.
 					logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
 						attempts: replayAttempts,
 						replayEntryCount,
 						currentEntryCount: ctx.viewSession.sessionManager.getEntries().length,
 					});
 					break;
+				}
+				onePiece = replayAttempts + 1 >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS;
+				if (onePiece) {
+					// Its link targets first, the one wait; the context, the counts and the drawing follow in one step.
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+					if (superseded()) return;
+					logger.warn("renderInitialMessages: entries kept arriving; drawing the last replay pass in one piece", {
+						attempts: replayAttempts,
+					});
 				}
 				// An extension persisted a display message, or the extension text renderer set
 				// changed, while the transcript replay yielded. The display callback stayed gated by
@@ -1602,8 +1613,10 @@ export class UiHelpers {
 				context = buildContext();
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 				rewrites = rewriteMark(ctx.viewSession.sessionManager);
-				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
-				if (superseded()) return;
+				if (!onePiece) {
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+					if (superseded()) return;
+				}
 				transcript.abort();
 				stage();
 				ctx.transcriptBlocks = new WeakMap();
