@@ -359,3 +359,203 @@ fn unset_module_parameters() {
 		("1\n0\n".into(), String::new(), 0)
 	);
 }
+
+#[test]
+fn zmodload_m_takes_a_pattern_that_does_not_compile_as_a_plain_name() {
+	// zsh 5.9 compiles each `-m` pattern with no message: one that does
+	// not compile is compared as a plain name. The first two cases are
+	// controls with patterns that compile.
+	let not_loaded = "zsh:zmodload:1: module `zsh/datetime' is not yet loaded\n";
+	let cases: [(&str, &str, String, i32); 10] = [
+		(
+			"zmodload -F -m zsh/datetime 'b-*'; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no feature matching: `b-*'\n".into(),
+			0,
+		),
+		("zmodload -F -m -l zsh/datetime 'b:*'; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -l zsh/datetime '('; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -L zsh/datetime '('; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -e zsh/datetime '('; print st=$?", "st=1\n", String::new(), 0),
+		(
+			"zmodload -F -m -lP arr zsh/datetime '('; print st=$? ${#arr}",
+			"st=1 0\n",
+			not_loaded.into(),
+			0,
+		),
+		(
+			"zmodload -F -m zsh/datetime '('; print st=$?; zmodload -F -L zsh/datetime",
+			"st=1\n",
+			format!("zsh:1: module `zsh/datetime' has no such feature: `('\n{not_loaded}"),
+			1,
+		),
+		(
+			"zmodload -F -m zsh/datetime '+b:strf('; print st=$?; zmodload -F -m zsh/datetime \
+			 '-p:E['; print st=$?",
+			"st=1\nst=1\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:strf('\nzsh:1: module \
+			 `zsh/datetime' has no such feature: `p:E['\n"
+				.into(),
+			0,
+		),
+		(
+			"zmodload -F -m zsh/datetime '-p:*' '('; print st=$?; zmodload -F -L zsh/datetime",
+			"st=1\n",
+			format!("zsh:1: module `zsh/datetime' has no such feature: `('\n{not_loaded}"),
+			1,
+		),
+		(
+			"zmodload -F -m -a zsh/datetime '('; print st=$?; zmodload -F -m -la zsh/datetime '('; \
+			 print st=$?",
+			"st=1\nst=1\n",
+			"zsh:zmodload:1: -m cannot be used with -a\n".into(),
+			0,
+		),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(zsh(src), (out.into(), err, st), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_fmae_compares_the_text_a_pattern_leaves() {
+	// zsh 5.9 tokenizes each `-m` argument after its sign in place, and
+	// `patcompile` drops its quote tokens in place, also when it fails.
+	// `-a -e` then compares that text with each autoloaded name as a
+	// plain string (`linknodebystring`), never as a pattern. The last two
+	// cases are controls.
+	let cases: [(&str, &str); 9] = [
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fmae zsh/datetime 'b:probe('; print \
+			 st=$?",
+			"st=1\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fmae zsh/datetime '+b:probe('; print \
+			 st=$?; zmodload -Fmae zsh/datetime '-b:probe('; print st=$?",
+			"st=1\nst=0\n",
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fmae zsh/datetime 'b:probe\('; print st=$?",
+			"st=0\n",
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:probe\('; zmodload -Fmae zsh/datetime 'b:probe\('; print st=$?",
+			"st=1\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:a=b'; zmodload -Fmae zsh/datetime 'b:a=b'; print st=$?; \
+			 zmodload -Fae zsh/datetime 'b:a=b'; print st=$?",
+			"st=1\nst=0\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:pro*'; zmodload -Fmae zsh/datetime 'b:pro*'; print st=$?; \
+			 zmodload -Fae zsh/datetime 'b:pro*'; print st=$?",
+			"st=1\nst=0\n",
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:x\y'; zmodload -Fmae zsh/datetime 'b:x\y'; print st=$?; zmodload -Fmae zsh/datetime 'b:x\\y'; print st=$?",
+			"st=0\nst=0\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fae zsh/datetime 'b:probe('; print st=$?",
+			"st=0\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -Fmae zsh/datetime b:probe; print st=$?; \
+			 zmodload -Fmae zsh/datetime 'b:pro*'; print st=$?",
+			"st=0\nst=1\n",
+		),
+	];
+	for (src, out) in cases {
+		assert_eq!(zsh(src), (out.into(), String::new(), 0), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_fm_compares_and_prints_the_text_a_pattern_leaves() {
+	// An enable keeps the text `patcompile` left (tokenized, no quote
+	// tokens). A cancelled autoload drops only an enable whose program
+	// matches its name or whose text is its name, so a pattern that did
+	// not compile stays and gets its own message. Messages print that text
+	// untokenized. The last three cases are controls.
+	let cancelled = |f: &str| {
+		format!("zsh:1: module `zsh/datetime' has no such feature: `{f}': autoload cancelled\n")
+	};
+	let no_such = |f: &str| format!("zsh:1: module `zsh/datetime' has no such feature: `{f}'\n");
+	let cases: [(&str, &str, String); 7] = [
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fm zsh/datetime 'b:probe('; print \
+			 st=$?; zmodload -e zsh/datetime; print loaded=$?",
+			"st=1\nloaded=1\n",
+			cancelled("b:probe(") + &no_such("b:probe("),
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:probe(' b:other; zmodload -Fm zsh/datetime 'b:probe(' \
+			 b:other; print st=$?",
+			"st=1\n",
+			cancelled("b:other") + &cancelled("b:probe(") + &no_such("b:probe("),
+		),
+		(
+			r"zmodload -Fm zsh/datetime 'b:probe\('; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no feature matching: `b:probe('\n".into(),
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fml zsh/datetime '-b:x\*'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: module `zsh/datetime' has no feature matching: `-b:x*'\n".into(),
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fm zsh/datetime 'b:probe\('; print st=$?; zmodload -e zsh/datetime; print loaded=$?",
+			"st=1\nloaded=1\n",
+			cancelled("b:probe("),
+		),
+		(r"zmodload -F zsh/datetime 'b:probe\('; print st=$?", "st=1\n", no_such(r"b:probe\(")),
+		(
+			r"zmodload -Fa zsh/datetime 'b:x\y'; zmodload -Fm zsh/datetime 'b:x\\y'; print st=$?",
+			"st=1\n",
+			cancelled(r"b:x\y"),
+		),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(zsh(src), (out.into(), err, 0), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_f_cancelled_autoload_drops_only_the_first_enable_naming_it() {
+	// zsh 5.9 (`setfeatureenables`) removes the first enable that names a
+	// cancelled autoload and stops looking: a later enable that names it
+	// is not found and gets its own message. The last case is a control.
+	let cancelled =
+		"zsh:1: module `zsh/datetime' has no such feature: `b:probe': autoload cancelled\n";
+	let cases: [(&str, &str, String); 4] = [
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -Fm zsh/datetime 'b:pro*' b:probe; print \
+			 st=$?",
+			"st=1\n",
+			format!("{cancelled}zsh:1: module `zsh/datetime' has no feature matching: `b:probe'\n"),
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -F zsh/datetime b:probe b:probe; print st=$?",
+			"st=1\n",
+			format!("{cancelled}zsh:1: module `zsh/datetime' has no such feature: `b:probe'\n"),
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -Fm zsh/datetime b:probe 'b:pro*'; print \
+			 st=$?",
+			"st=1\n",
+			format!("{cancelled}zsh:1: module `zsh/datetime' has no feature matching: `b:pro*'\n"),
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -F zsh/datetime b:probe; print st=$?; \
+			 zmodload -e zsh/datetime; print loaded=$?",
+			"st=1\nloaded=1\n",
+			cancelled.into(),
+		),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(zsh(src), (out.into(), err, 0), "{src}");
+	}
+}
