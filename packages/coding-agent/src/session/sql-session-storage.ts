@@ -6794,6 +6794,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const oneShot = work === undefined;
 					const statements = oneShot ? [...resolvedAfter, "COMMIT"] : resolvedAfter;
 					let first: SqlSessionStorageResult;
+					// PLANT (scratch, not for push): 20 ms more in each of the beat's statements, its first pass and each wait.
+					if (operation === "heartbeat") await Bun.sleep(20);
 					try {
 						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...statements].join("; "));
 					} catch (err) {
