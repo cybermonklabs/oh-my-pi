@@ -506,8 +506,10 @@ pub struct VprocZsh {
 	/// zsh `exit_pending`: `exit N` ran inside a function: `(N, the call
 	/// depth then)` (zsh `exit_val`, `exit_level`). The functions return one
 	/// by one down from that depth (their `always` lists and `EXIT` traps
-	/// run; a call those lists make runs to its end), then the shell exits
-	/// with N.
+	/// run; a call those lists make runs to its end, and its caller returns
+	/// in turn when the call was as deep as the `exit`), then the shell
+	/// exits with N. A fork keeps it with status 0, its depth counted from
+	/// the fork ([`crate::bash::vm::zsh::zexit::fork`]).
 	pub exit_pending:       Option<(i32, u32)>,
 	/// The diagnostic site a subshell of zsh code inherits (zsh forks keep
 	/// `scriptname`): its parent's script name and the script line its
@@ -545,6 +547,15 @@ pub struct VprocZsh {
 	/// [`Self::exit_pending`] once the functions have returned).
 	#[serde(default)]
 	pub exit_from_function: bool,
+	/// zsh `exit_val` while the shell exits and its hooks have not started
+	/// (`shell_exiting == -1`, [`crate::bash::vm::zsh::zexit::mark`]): the
+	/// status it leaves with, which an `exit` in the `EXIT` trap changes
+	/// while `$?` keeps the trap's; also `realexit`'s status when `errexit`
+	/// ends the shell with an `exit` pending. `None`: the shell is not
+	/// exiting, or the hooks hold it ([`crate::bash::vm::zsh::zexit::ZExit`]).
+	/// A fork made while the shell exits starts with 0 (zsh `entersubsh`).
+	#[serde(default)]
+	pub exit_val:           Option<i32>,
 	/// zsh's error (`errflag`) that a bad argument of `exit`, `bye` or
 	/// `logout` set inside a function, while the functions return for the
 	/// pending `exit`: their `EXIT` traps do not run (`dotrapargs` returns
@@ -628,6 +639,7 @@ impl VprocZsh {
 			&& self.curses.is_none()
 			&& self.zexit.is_none()
 			&& !self.exit_from_function
+			&& self.exit_val.is_none()
 			&& !self.exit_error
 			&& !self.return_error
 			&& self.try_errflag.is_none()

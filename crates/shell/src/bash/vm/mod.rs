@@ -5918,6 +5918,7 @@ impl Vproc {
 			let z = vp.zsh.get_or_insert_with(Box::default);
 			z.site = Some(site);
 			z.context = zsh::specials::eval_context(self);
+			zsh::zexit::fork(self, z);
 			if let Some(parent) = self.zsh.as_deref() {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
