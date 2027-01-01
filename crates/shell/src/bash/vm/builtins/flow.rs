@@ -582,9 +582,8 @@ pub fn zsh_return(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Err(outcome) => return Ok(outcome),
 	};
 	let status = arg.num.map_or(ctx.vp.status, |n| n as i32);
-	if arg.errored && zsh_return_returns(ctx) {
-		ctx.vp.zsh_state().return_error = true;
-	}
+	// MUTANT: a bad return argument sets no error.
+	let _ = zsh_return_returns;
 	Ok(Outcome { status, control: Control::Return })
 }
 
