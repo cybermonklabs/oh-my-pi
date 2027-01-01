@@ -54,7 +54,7 @@ import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from ".
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
-import { asyncJobIds, asyncJobState } from "./transcript/tool-execution";
+import { asyncJobState } from "./transcript/tool-execution";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
@@ -278,12 +278,13 @@ export interface BuildSessionContextOptions {
 	 */
 	transcriptHistoryMessages?: number;
 	/**
-	 * With `transcriptHistoryMessages`: the background jobs still running, by job id and by the call
-	 * ids their progress frames name. A bounded transcript then starts no later than the turn of the
-	 * earliest `task` call it would skip whose job is among them, so the replay draws that call and its
-	 * card stays parked for the job's later frames.
+	 * With `transcriptHistoryMessages`: the calls that started the background jobs still running in this
+	 * process. A bounded transcript then starts no later than the turn of the earliest such `task` call
+	 * it would skip, so the replay draws that call and its card stays parked for the job's later frames.
+	 * A job that no call started (an agent's later turn, an agent revived after a restart) pins no call,
+	 * though it can share the job id a call's saved result names.
 	 */
-	transcriptRunningJobs?: { readonly jobIds: ReadonlySet<string>; readonly callIds: ReadonlySet<string> };
+	transcriptRunningJobs?: { readonly callIds: ReadonlySet<string> };
 	/** In the interactive replay only, project finished voice turns from journal metadata. */
 	includeLiveTranscript?: boolean;
 	/**
@@ -705,7 +706,7 @@ function runningJobTurnStart(
 	from: number,
 	running: BuildSessionContextOptions["transcriptRunningJobs"],
 ): number {
-	if (from === 0 || !running || (running.jobIds.size === 0 && running.callIds.size === 0)) return from;
+	if (from === 0 || !running || running.callIds.size === 0) return from;
 	let turnStart = 0;
 	for (let index = 0; index < from; index++) {
 		const entry = path[index];
@@ -717,9 +718,7 @@ function runningJobTurnStart(
 		const message = entry.message;
 		if (message.role !== "toolResult" || message.toolName !== "task") continue;
 		if (asyncJobState(message.details) !== "running") continue;
-		if (running.callIds.has(message.toolCallId) || asyncJobIds(message.details).some(id => running.jobIds.has(id))) {
-			return turnStart;
-		}
+		if (running.callIds.has(message.toolCallId)) return turnStart;
 	}
 	return from;
 }

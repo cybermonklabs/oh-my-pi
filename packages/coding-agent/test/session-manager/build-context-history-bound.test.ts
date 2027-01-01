@@ -346,34 +346,29 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 	});
 
 	it.each([
-		{ name: "its job id", toolName: "task", jobIds: ["job-0"], callIds: [], first: "background-prompt" },
-		{ name: "its call's frames", toolName: "task", jobIds: [], callIds: ["call-0"], first: "background-prompt" },
-		{ name: "another job only", toolName: "task", jobIds: ["job-1"], callIds: ["call-1"], first: "old9-prompt" },
+		{ name: "the call that started it", toolName: "task", callIds: ["call-0"], first: "background-prompt" },
+		{ name: "another call only", toolName: "task", callIds: ["call-1"], first: "old9-prompt" },
 		{
 			name: "a bash job, which does not park everywhere",
 			toolName: "bash",
-			jobIds: ["job-0"],
-			callIds: [],
+			callIds: ["call-0"],
 			first: "old9-prompt",
 		},
-	])(
-		"reaches back to the turn of a task call whose job still runs ($name)",
-		({ toolName, jobIds, callIds, first }) => {
-			const path = new PathBuilder();
-			path.turn("oldest");
-			backgroundTurn(path, toolName);
-			for (let index = 0; index < 10; index++) path.turn(`old${index}`);
-			const kept = path.turn("kept");
-			path.compaction(kept);
-			path.turn("after");
-			const running = { jobIds: new Set(jobIds), callIds: new Set(callIds) };
+	])("reaches back to the turn of a task call whose job still runs ($name)", ({ toolName, callIds, first }) => {
+		const path = new PathBuilder();
+		path.turn("oldest");
+		backgroundTurn(path, toolName);
+		for (let index = 0; index < 10; index++) path.turn(`old${index}`);
+		const kept = path.turn("kept");
+		path.compaction(kept);
+		path.turn("after");
+		const running = { callIds: new Set(callIds) };
 
-			const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
+		const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
 
-			expectSuffix(build(path.entries, {}), bounded);
-			expect(texts(bounded)[0]).toBe(first);
-		},
-	);
+		expectSuffix(build(path.entries, {}), bounded);
+		expect(texts(bounded)[0]).toBe(first);
+	});
 
 	it("builds the same bounded transcript on main's mirror of a worker-homed session", () => {
 		const path = new PathBuilder();
@@ -393,7 +388,7 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 		});
 		remote.applyEntries({ kind: "replace", entries: path.entries });
 		remote.applyViewPatch({ leafId: path.entries.at(-1)!.id });
-		const running = { jobIds: new Set(["job-0"]), callIds: new Set<string>() };
+		const running = { callIds: new Set(["call-0"]) };
 
 		for (const [options, first] of [
 			[{ transcriptHistoryMessages: 2 }, "old9-prompt"],
