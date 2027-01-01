@@ -692,6 +692,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const periodicUpdate = (query: string) =>
 				heartbeat.test(query) && (adapter !== "postgres" || /\bCOMMIT\b/.test(query));
 			let delaying = false;
+			// PLANT: the early write's first statement is held 1200 ms on its way back, as a database stall would.
+			let stallEarly = false;
 			/**
 			 * When the last periodic beat that was answered at once was sent, on the store's clock. The store counts
 			 * that beat's validity from a moment no later, as it reads its clock before the beat goes out.
@@ -715,6 +717,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							watched.admittedAt = sentAt;
 						}
 						const result = await executor.unsafe(query, values);
+						if (stallEarly && !beat && !heldBy.test(query)) {
+							stallEarly = false;
+							console.log(JSON.stringify({ row: "selffence-stall", stalled: query.slice(0, 80) }));
+							await Bun.sleep(1200);
+						}
 						if (delay) await Bun.sleep(answerDelayMs);
 						else if (beat) {
 							answeredSentAt = Math.max(answeredSentAt, sentAt);
@@ -751,7 +758,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// come after, and take what the database takes.
 			const early: { admittedAt?: number } = {};
 			watched = early;
+			stallEarly = true;
 			await storage.writeText(first, transcript(ID, "early"));
+			stallEarly = false;
 			expect((early.admittedAt ?? Number.POSITIVE_INFINITY) - answeredSentAt).toBeLessThan(validityMs);
 
 			// Past that validity, and before the expiry from the same send, a write waits. The late answers carry
