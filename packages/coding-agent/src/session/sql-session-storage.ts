@@ -10731,8 +10731,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (answer.state === "done") {
 					return this.#answerReceipt(path, request, { state: "done", result: answer.result }, err.cause);
 				}
-				if (answer.state === "void") throw new SessionWriteVoidError(path, undefined, err.cause);
-				throw new SessionWriteOutcomeUnknownError(path, err.cause);
+				throw new SessionWriteVoidError(path, undefined, err.cause);
 			}
 			// Not sent: no attempt handed its COMMIT over, so the request left no receipt, and the store keeps nothing of it.
 			this.#forgetUnsent(id);
