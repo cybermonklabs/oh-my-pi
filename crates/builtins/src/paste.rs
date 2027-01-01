@@ -128,7 +128,7 @@ fn paste(
 	// Writer first: `stdout_writer` method-borrows `host`, which must not
 	// overlap the `&mut host.stdin` held by the readers.
 	let mut stdout = host.stdout_writer();
-	let limit = host.input_limit();
+	let limit = usize::MAX;
 	let stdin = Rc::new(RefCell::new(BufReader::new(&mut host.stdin)));
 	let mut sources = prepared
 		.into_iter()
