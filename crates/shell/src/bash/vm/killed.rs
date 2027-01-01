@@ -1170,6 +1170,14 @@ pub(super) fn ignored_by_trap(cx: &mut Cx<'_>, vp: &Vproc, sig: Signal) -> bool 
 /// it passes into compound commands, into a `for` body only on the loop's
 /// last word (`execfor`: `do_exec && args && empty(args)`).
 fn no_fork(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
+	exiting_at(vp, op)
+		&& !counts_a_trap(k, cx, vp, vp.mode.dialect() == Dialect::Bash).unwrap_or(true)
+}
+
+/// Whether op `op` of the top frame is in the real shell's last list, as
+/// [`no_fork`] decides without the traps: the code is at its end and the op's
+/// node is in [`Unit::tails`] on a path every loop around it passes.
+fn exiting_at(vp: &Vproc, op: Op) -> bool {
 	let Some(f) = vp.frames.last() else {
 		return false;
 	};
@@ -1184,9 +1192,21 @@ fn no_fork(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
 		FrameKind::Subshell => !bash && vp.in_place() && vp.frames.len() == 1,
 		_ => false,
 	};
-	let last =
-		u.tails.binary_search(&op.node).is_ok() && (bash || f.loops.iter().all(zsh_last_pass));
-	at_end && last && !counts_a_trap(k, cx, vp, bash).unwrap_or(true)
+	at_end && u.tails.binary_search(&op.node).is_ok() && (bash || f.loops.iter().all(zsh_last_pass))
+}
+
+/// zsh `execlist` run with `exiting` ends at op `op`: `if (exiting &&
+/// sigtrapped[SIGEXIT]) dotrap(SIGEXIT)` (`exec.c:1597`) runs the EXIT trap
+/// there, before the shell exits, inside the loops around the list. The
+/// lists [`exiting_at`] finds that end in code of their own: a `for` body on
+/// the loop's last word (its `LoopBack`; `execfor` passes `exiting` to it
+/// only then) and a `try`'s always-list (its `AlwaysEnd`, before the
+/// try-list's status comes back). The list ends of a `{ }`, an `if` branch
+/// or a `case` arm are those of the list around them.
+pub(super) fn zsh_exiting_list_ends(vp: &Vproc, op: Op) -> bool {
+	vp.mode.dialect() == Dialect::Zsh
+		&& matches!(op.code, Opcode::LoopBack | Opcode::AlwaysEnd)
+		&& exiting_at(vp, op)
 }
 
 /// Whether loop record `rec`, around a command zsh may run in place
