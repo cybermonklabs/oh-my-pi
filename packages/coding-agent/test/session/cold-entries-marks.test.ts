@@ -311,6 +311,28 @@ describe("cold-entry marks across copying and hydration", () => {
 		}
 	});
 
+	it("refuses direct writes to a cold user's rich text", () => {
+		using dir = TempDir.createSync("@omp-cold-mark-writes-");
+		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
+		try {
+			const entry = {
+				...fields("user"),
+				type: "message",
+				message: { role: "user", content: BODY, timestamp: 1, richText: ["original"] },
+			} satisfies SessionMessageEntry;
+			// Keep rich text on the shell as data so the write reaches the mark guard.
+			Object.defineProperty(entry.message, "richText", { enumerable: false });
+			expect(convertToColdEntry(entry, () => store, { imagesExternalized: true })).toBe(true);
+			expect(isColdEntry(entry)).toBe(true);
+			expect(() => {
+				entry.message.richText = ["edited"];
+			}).toThrow(TypeError);
+			expect(entry.message.richText).toEqual(["original"]);
+		} finally {
+			store.close();
+		}
+	});
+
 	// A session stamps each entry it writes with a `runtime` whose unset `label` is undefined. A check of the marks
 	// that refused such a value would read the record of each of these entries back on every walk of the branch.
 	it("answers unchanged entries this process wrote from their marks, reading no record", () => {
