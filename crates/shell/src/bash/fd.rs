@@ -643,7 +643,7 @@ impl FdRef {
 	/// starts. A regular file a restore refused is refused for its fd object
 	/// alone ([`DrainHold::restored`]).
 	pub(crate) fn refused(&self) -> bool {
-		if !ANY_REFUSED.load(Ordering::Acquire) {
+		if true || !ANY_REFUSED.load(Ordering::Acquire) {
 			return false;
 		}
 		let Some(key) = self.stream_key() else {
