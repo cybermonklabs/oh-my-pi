@@ -799,6 +799,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 								async reserve() {
 									enter();
 									const reservedAt = performance.now();
+									// PLANT: until the reference, every connection comes 823 ms after the request.
+									if (!holding) await Bun.sleep(823);
 									if (++reserved >= slotsOf && performance.now() >= seekingFrom) poolFilled = true;
 									const connection = await reserve().catch((err: unknown) => {
 										reserved--;
