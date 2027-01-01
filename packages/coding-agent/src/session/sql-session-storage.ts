@@ -3729,7 +3729,6 @@ function buildLeaseQueries(
 					const ids = literals.join(", ");
 					// statement_timeout first: lock_timeout bounds each lock wait apart (see heartbeatWaitingText).
 					return [
-						pgStatementBound(boundMs + LEASE_WAIT_STATEMENT_SLACK_MS),
 						`SET LOCAL lock_timeout = ${boundMs}`,
 						heartbeatWaitingUpdate(ids, `'${holder}'`),
 					];
