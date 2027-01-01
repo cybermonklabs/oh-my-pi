@@ -915,7 +915,7 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 				Special::TiedArray(t) => specials::array_left_unset(ex, t)?,
 				_ => false,
 			};
-			let mut p = if pstate.unset || tie_unset {
+			let mut p = if pstate.unset || (tie_unset && false) {
 				// `unset` kept the special, `PM_UNSET`.
 				let flags = sp.flags().with(PmFlags::UNSET);
 				let value = match flags.type_bits() {
