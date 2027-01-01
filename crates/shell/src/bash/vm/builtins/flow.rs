@@ -527,7 +527,8 @@ fn zsh_arg(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Result<Result<ZshArg, Out
 				Ok(n) => ZshArg { num: Some(n), errored: false },
 				Err(d) => {
 					ctx.diag(d);
-					ZshArg { num: Some(0), errored: true }
+					// MUTANT: a bad argument reads as 1.
+					ZshArg { num: Some(1), errored: true }
 				},
 			}))
 		},
