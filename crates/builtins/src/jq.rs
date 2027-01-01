@@ -2997,7 +2997,7 @@ impl Write for &Paced<'_> {
 			pending.extend_from_slice(buf);
 			pending.len() >= Paced::CAPACITY
 		};
-		if full { self.deliver() } else { Ok(()) }
+		self.deliver()
 	}
 
 	fn flush(&mut self) -> io::Result<()> {
