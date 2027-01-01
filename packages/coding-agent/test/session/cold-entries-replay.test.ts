@@ -648,6 +648,7 @@ describe("load-time replay of cold entries", () => {
 					sweep: async () => ({ candidates: 0, deleted: 0, bytes: 0 }),
 				};
 				const manager = await open(file, coldStore, Object.assign(new FileSessionStorage(), { blobTier: tier }));
+				if (coldStore) expect(manager.coldStoreStats().materializations).toBe(0);
 				for (const { id } of images) expect(coldEntries.isColdEntry(entryOf(manager, id))).toBe(coldStore);
 				const held = images.map(({ id }) => contentOf(manager, id));
 				return { references: references.get(manager.getSessionFile()!), held };
