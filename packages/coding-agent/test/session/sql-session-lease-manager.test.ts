@@ -1684,7 +1684,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 									holder !== undefined &&
 									query.includes("SELECT holder FROM ") &&
 									query.includes(db.leaseTable) &&
-									query.includes("FOR SHARE") &&
+									/FOR (?:KEY )?SHARE/.test(query) &&
 									(values?.includes(ID) || query.includes(`'${ID}'`)) &&
 									(values?.includes(holder) || query.includes(`'${holder}'`));
 								const form = query.startsWith("BEGIN ") ? "opening" : "standalone";
