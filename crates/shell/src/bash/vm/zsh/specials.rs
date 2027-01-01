@@ -2036,7 +2036,7 @@ pub fn store_tied_array(ex: &mut Expander<'_, '_>, t: Tie, value: PValue) -> X<(
 		.map_or(Attrs::NONE, |v| v.attrs)
 		.without(Attrs::INVISIBLE);
 	let var = state::Var::scalar(joined, attrs);
-	state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
+	state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var), state::Level::Dynamic);
 	if !array_bound_locally(ex, t)? {
 		mark_array_unset(ex, t, false)?;
 	}
@@ -2291,7 +2291,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			// A global `PATH` that `typeset -h` hid stays, unset and hidden,
 			// past a local hiding it too ([`super::params::keep_hidden_path`]).
 			if !super::params::keep_hidden_path(ex, scalar, true)? {
-				state::unset_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar);
+				state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, scalar, state::UnsetKeeps::AllScoped);
 			}
 			// zsh `arrfixenv`: `unset path` unsets `PATH` with it and
 			// empties the command hash table, as an assignment does. Over
