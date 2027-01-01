@@ -92,7 +92,7 @@ fn run_bounded(fs: &MemFs, src: &str) -> Option<(String, String)> {
 /// Each row: its name (the file its substitution writes, if any), its
 /// code, and what zsh 5.9 prints with an empty command table and with one
 /// an earlier command filled (`: ${#commands}`), on a tree like [`world`].
-const ROWS: [(&str, &str, &str, &str); 21] = [
+const ROWS: [(&str, &str, &str, &str); 26] = [
 	(
 		"quoted",
 		r#"echo $commands[ls] "$(echo x >> /runs/quoted; echo hi)"; print ok"#,
@@ -206,6 +206,27 @@ const ROWS: [(&str, &str, &str, &str); 21] = [
 		"cat=40; for (( i = commands[nosuch] + $#; i < 1; i++ )); do print i=$i; done",
 		"i=0\n",
 		"i=0\n",
+	),
+	(
+		"mathonce",
+		"cat=40; n=0; (( n++, y = commands[nosuch] + $(echo x >> /runs/mathonce; echo 0) )); print \
+		 n=$n y=$y",
+		"n=1 y=0\n",
+		"n=1 y=0\n",
+	),
+	("mathplain", "n=0; (( n++, y = commands[nosuch] )); print n=$n y=$y", "n=1 y=0\n", "n=1 y=0\n"),
+	("mathunset", "unset m; (( m += 2, y = commands[nosuch] )); print m=$m", "m=2\n", "m=2\n"),
+	(
+		"mathinteger",
+		"integer k=3; (( k *= 2, y = commands[nosuch] )); print k=$k; typeset -p k",
+		"k=6\ntypeset -i k=6\n",
+		"k=6\ntypeset -i k=6\n",
+	),
+	(
+		"mathindex",
+		"a=(10 20 30); i=1; (( y = a[i++] + commands[nosuch] )); print i=$i y=$y",
+		"i=2 y=10\n",
+		"i=2 y=10\n",
 	),
 ];
 

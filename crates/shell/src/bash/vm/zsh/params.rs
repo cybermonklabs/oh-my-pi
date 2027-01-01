@@ -3465,29 +3465,42 @@ pub fn setnparam(
 	Ok(assigned)
 }
 
-/// [`setnparam`] of a plain name that is a direct integer or float
-/// ([`direct_var`]), stored without the text a scalar target would take
-/// (the evaluator need not format the number first); `None` for any other
-/// target.
+/// [`setnparam`] of a plain name that is a direct variable
+/// ([`direct_var`]), read and stored in place: the type assigned and the
+/// text it replaced (the arithmetic evaluator puts it back when it parks).
+/// `text` gives the number as printed, for a scalar; an integer or float
+/// takes the number without it. `None` for any other target.
 ///
 /// # Errors
 /// As [`setnparam`].
-pub fn setnparam_number(
+pub fn setnparam_direct(
 	ex: &mut Expander<'_, '_>,
 	lval: &[u8],
 	val: Number,
-) -> X<Option<Assigned>> {
-	let Some((ty, base)) = direct_var(ex, lval)? else {
+	text: impl FnOnce() -> BString,
+) -> X<Option<(Assigned, BString)>> {
+	if !plain_ident(lval) || specials::lookup(lval).is_some() {
+		return Ok(None);
+	}
+	let Some((ty, base, old)) =
+		read_var(ex, lval)?
+			.0
+			.and_then(|v| match (&v.value, direct_type(v)) {
+				(VarValue::Str(s), Some(ty)) => Some((ty, v.attrs.base(), s.clone())),
+				_ => None,
+			})
+	else {
 		return Ok(None);
 	};
 	if opt(ex, ZshOpt::Warnnestedvar)? {
 		return Ok(None);
 	}
-	let Some((value, assigned)) = number_text(ex, ty, base, val)? else {
-		return Ok(None);
+	let (value, assigned) = match number_text(ex, ty, base, val)? {
+		Some(numeric) => numeric,
+		None => (text(), Assigned::Other),
 	};
 	store_number(ex, lval, ty, &value)?;
-	Ok(Some(assigned))
+	Ok(Some((assigned, old)))
 }
 
 /// The stored text of number `val` in a direct variable of type `ty`
