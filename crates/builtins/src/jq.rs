@@ -3128,7 +3128,7 @@ fn real_main(
 			// it) and the values bound for the run: its load fails once they
 			// together pass the limit, and the read then fails as for input
 			// past the limit in it.
-			let beside = session.input.held.get().saturating_add(session.input.bound.get());
+			let beside = session.input.bound.get();
 			let (name, loaded) = if name.as_os_str() == "-" {
 				(String::from("<stdin>"), read::read_beside(stdin, beside, limit))
 			} else {
