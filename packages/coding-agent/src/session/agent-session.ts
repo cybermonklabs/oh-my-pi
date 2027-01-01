@@ -72,6 +72,7 @@ import {
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
+	AssistantMessageEventStream,
 	AudioContent,
 	CodexCompactionContext,
 	Context,
@@ -4352,6 +4353,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#setHostMcpManager = config.setHostMcpManager;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
+			maskSecrets: text => {
+				const { obfuscator } = this;
+				return obfuscator?.obfuscates() ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text;
+			},
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
@@ -9402,24 +9407,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else await endRun(true);
 				return;
 			}
-			const requestBodyTimeoutRecovery = await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
+			const givenUp = await this.#recovery.giveUpUnanswered(msg);
+			if (givenUp) maintenanceRoute("no-provider-answered");
+			const requestBodyTimeoutRecovery = givenUp
+				? "not-applicable"
+				: await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
 			if (requestBodyTimeoutRecovery === "handled-retry") {
 				maintenanceRoute("responses-request-body-timeout-retry");
 				endLoop({ continuing: true });
 				return;
 			}
-			const requestBodyTimeoutTerminal = requestBodyTimeoutRecovery === "handled-terminal";
+			const retriesOver = givenUp || requestBodyTimeoutRecovery === "handled-terminal";
 			// Fireworks Fast variants degrade to their base model on a failed turn —
 			// including hard router errors the generic retry classifier rejects — so
 			// run this gate before the standard retryability check.
-			if (!requestBodyTimeoutTerminal && this.#recovery.isFireworksFastFallbackEligible(msg)) {
+			if (!retriesOver && this.#recovery.isFireworksFastFallbackEligible(msg)) {
 				const didRetry = await this.#recovery.handleRetryableError(msg, { fireworksFastFallback: true });
 				if (didRetry) {
 					endLoop({ continuing: true });
 					return;
 				}
 			}
-			if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+			if (!retriesOver && this.#recovery.handleCommittedTextStreamStall(msg)) {
 				// The stream died after text rendered: keep the partial turn and
 				// continue from where it stopped. Replay would duplicate committed text
 				// and a trailing assistant prefill is rejected.
@@ -9428,7 +9437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
-			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
+			if (!retriesOver && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
 					resumeResolvedStreamStall ? { preserveFailedTurn: true } : undefined,
@@ -9437,14 +9446,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleMalformedFunctionCallStop(msg)) {
+			} else if (!retriesOver && this.#recovery.handleMalformedFunctionCallStop(msg)) {
 				// A malformed call with committed text cannot be replayed, but it
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
 				endLoop({ continuing: true });
 				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.isCommittedTextRateLimit(msg)) {
+			} else if (!retriesOver && this.#recovery.isCommittedTextRateLimit(msg)) {
 				// A rate limit cut the reply after its text rendered: the turn cannot be sent
 				// again, so keep it, wait the limit out or change the model, and go on from there.
 				const didRetry = await this.#recovery.handleRetryableError(msg, { continueCommittedText: true });
@@ -9452,7 +9461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
+			} else if (!retriesOver && this.#recovery.isHardErrorFallbackEligible(msg)) {
 				// A non-retryable hard error on a model covered by a configured
 				// fallback chain: retrying the SAME model is pointless, but a
 				// DIFFERENT model is a fresh chance — consult the chain before
@@ -10278,9 +10287,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#loopEnd = end;
 		if (continuing) this.#pauseLoop(end);
-		// What was stopped has ended for an extension, whatever gets the next turn: with the run's own end it would
-		// hear of the stop only once the turn of a waiting message had begun, as of one turn that went on.
-		else if (this.#abortInProgress) this.#tellExtensionsLoopEnd(end);
+		else {
+			this.#recovery.endSilenceCount();
+			// What was stopped has ended for an extension, whatever gets the next turn: with the run's own end it would
+			// hear of the stop only once the turn of a waiting message had begun, as of one turn that went on.
+			if (this.#abortInProgress) this.#tellExtensionsLoopEnd(end);
+		}
 		this.#scheduleRunCheck();
 	}
 
@@ -27387,5 +27399,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether a rate limit on `model` would give the turn to another route now ({@link TurnRecovery.hasRateLimitFallback}). */
 	hasRateLimitFallback(model: Model): boolean {
 		return this.#recovery.hasRateLimitFallback(model);
+	}
+
+	/** Sends one main-loop request under the turn's limit without an answer ({@link TurnRecovery.sendTurnRequest}). */
+	sendTurnRequest(
+		options: SimpleStreamOptions,
+		send: (options: SimpleStreamOptions) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
+	): AssistantMessageEventStream | Promise<AssistantMessageEventStream> {
+		return this.#recovery.sendTurnRequest(options, send);
 	}
 }

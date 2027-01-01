@@ -914,6 +914,26 @@ export const cfgRetryWaitForUsageReset = register({
 	},
 });
 
+export const cfgRetryGiveUpAfterMinutes = register({
+	id: "retry.giveUpAfterMinutes",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Give Up After",
+		description:
+			"Minutes without an answer from any model provider after which the turn makes no new try and ends with an error. 0 never gives up, so the turn goes on by itself when the provider is back within its retries. An answer that begins starts the count again; a wait the provider asked for, a wait for a request slot and /pause do not count. Choose more than your slowest model needs to begin an answer. Subagents follow it too.",
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "10", label: "10 minutes" },
+			{ value: "15", label: "15 minutes" },
+			{ value: "30", label: "30 minutes" },
+			{ value: "60", label: "1 hour" },
+		],
+	},
+});
+
 export const cfgRetryModelFallback = register({
 	id: "retry.modelFallback",
 	type: "boolean",

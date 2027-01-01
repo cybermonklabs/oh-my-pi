@@ -391,6 +391,13 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 3 });
 	});
 
+	it("gives up a WebSocket that does not open within the connect limit, and sends over HTTP", async () => {
+		const f = endpoint(undefined, { rejectUpgrade: () => new Promise(() => {}) });
+		const startedAt = performance.now();
+		expectText(await f.run({ connectTimeoutMs: 100, streamFirstEventTimeoutMs: 4_000 }), "HTTP");
+		expect(performance.now() - startedAt).toBeLessThan(2_000);
+	});
+
 	it("omits SSE-only WS options while preserving HTTP and payload hooks", async () => {
 		const f = endpoint();
 		const model = { ...f.model, compat: { ...f.model.compat, supportsObfuscationOptOut: true } };
