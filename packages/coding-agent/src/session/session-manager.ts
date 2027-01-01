@@ -4423,7 +4423,7 @@ export class SessionManager {
 					if (ownJournal) {
 						const header = raw as SessionHeader;
 						headerTitle = { title: header.title, titleSource: header.titleSource };
-						if (!sameHeaderBytes(header, this.#header)) heldChanged = true;
+						if (!sameHeaderBytes(header, this.#header) && header.id === "") heldChanged = true;
 					}
 					return ownJournal;
 				}
