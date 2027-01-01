@@ -12,6 +12,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+import { collectGarbage } from "./helpers/heap-snapshot";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** Kit whose sessions discover rules from disk (`rules` left unset). */
@@ -56,6 +58,35 @@ describe("AgentSession sticky RULES.md reload on session reset", () => {
 		expect(session.systemPrompt.join("\n")).toContain("UPDATED_STICKY");
 		expect(session.systemPrompt.join("\n")).not.toContain("ORIGINAL_STICKY");
 	});
+
+	it(
+		"releases the startup project rule after clearing the session context",
+		async () => {
+			await using kit = newKit();
+			const rulePath = kit.dir.join(".omp", "RULES.md");
+			await Bun.write(rulePath, "ORIGINAL_CLEAR_RULE");
+			const session = await kit.start({ toolNames: [], restrictToolNames: true });
+			expect(session.systemPrompt.join("\n")).toContain("ORIGINAL_CLEAR_RULE");
+
+			// Keep only a weak reference to the discovered object across the reset.
+			const startupRule = await session.inheritableContext().then(({ rules }) => {
+				const rule = rules?.find(rule => rule._source.path === rulePath);
+				if (!rule) throw new Error(`Expected the startup rule from ${rulePath}`);
+				expect(rule._source.level).toBe("project");
+				return new WeakRef(rule);
+			});
+			await collectGarbage();
+			expect(startupRule.deref() !== undefined).toBe(true);
+
+			await Bun.write(rulePath, "UPDATED_CLEAR_RULE");
+			expect(await session.resetSessionContext()).toEqual({ droppedCount: 0 });
+
+			const released = await collected(startupRule, COLLECT_DEADLINE_MS);
+			expect(session.systemPrompt.join("\n")).toContain("UPDATED_CLEAR_RULE");
+			expect(released).toBe(true);
+		},
+		COLLECT_DEADLINE_MS + 5_000,
+	);
 });
 
 it("resolves rule://<name> for a rulebook rule created after startup once the context resets", async () => {
