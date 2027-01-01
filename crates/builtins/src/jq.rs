@@ -2128,7 +2128,8 @@ mod read {
 						0
 					};
 					let cost = self
-						.decoded
+						.reader
+						.buf
 						.len()
 						.saturating_mul(STRING_BYTE)
 						.saturating_add(value);
