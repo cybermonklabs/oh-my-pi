@@ -1,0 +1,101 @@
+# Writes the synthetic compacted session the macOS resume check opens (evidence-mac-resume.yml) with the session writer
+# of v18.18.6-sami.20261226-233647 (c0944ab1), the published build whose `omp --resume` exits on such a session.
+# See .github/evidence-mac-resume/gen/mac-resume-fixture.gen.test.ts for the shape and why it triggers the fault.
+# The artifact holds made-up text only. A push of a change to the generator starts it; GitHub dispatches only a
+# workflow file that ran before.
+name: evidence, mac resume fixture
+
+on:
+  push:
+    branches: [evidence/mac-resume-compacted]
+    paths:
+      - .github/evidence-mac-resume/gen/**
+      - .github/workflows/evidence-mac-resume-fixture.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TREE_COMMIT: c0944ab14dedb91f1c461e8908b7dee79cd21a3f
+  # sami checks on c0944ab1: its sc-natives artifact is the host addon the tree's TypeScript tests load.
+  ADDON_RUN: "52025670820"
+  FIXTURE_CWD: /Users/runner/omp-resume-project
+
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: kit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.TREE_COMMIT }}
+          persist-credentials: false
+      - name: bun 1.4.5 (the release zip sami-checks pins)
+        run: |
+          zip=$RUNNER_TEMP/bun-linux-x64.zip
+          curl -fsSL --retry 3 --retry-delay 5 -o "$zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+          echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $zip" | sha256sum -c -
+          unzip -q -o -d "$RUNNER_TEMP/bun" "$zip"
+          mkdir -p "$HOME/.bun/bin"
+          install -m 0755 "$RUNNER_TEMP/bun/bun-linux-x64/bun" "$HOME/.bun/bin/bun"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - name: The host addon of c0944ab1 (sami checks run ${{ env.ADDON_RUN }}, artifact sc-natives)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$ADDON_RUN" -R "$GITHUB_REPOSITORY" -n sc-natives -D tree/packages/natives/native
+          ls -l tree/packages/natives/native/*.node
+          sha256sum tree/packages/natives/native/*.node
+      - name: The working directory the session records
+        run: |
+          sudo mkdir -p "$FIXTURE_CWD"
+          sudo chown -R "$(id -u):$(id -g)" /Users
+      - name: Write the session with c0944ab1's writer
+        working-directory: tree/packages/coding-agent
+        env:
+          FIXTURE_OUT: ${{ runner.temp }}/fixture/session.jsonl
+        run: |
+          cp ../../../kit/.github/evidence-mac-resume/gen/mac-resume-fixture.gen.test.ts test/session/
+          bun test test/session/mac-resume-fixture.gen.test.ts --timeout 300000
+      - name: Describe it
+        working-directory: ${{ runner.temp }}/fixture
+        run: |
+          sha256sum session.jsonl | tee session.jsonl.sha256
+          wc -c session.jsonl
+          gzip -9nc session.jsonl > session.jsonl.gz
+          sha256sum session.jsonl.gz | tee session.jsonl.gz.sha256
+          python3 - <<'PY'
+          import json
+          lines = open("session.jsonl", encoding="utf-8").read().splitlines()
+          offset = 0
+          for n, line in enumerate(lines):
+              entry = json.loads(line)
+              kind = entry.get("type")
+              if n < 4 or kind in ("compaction", "session") or n >= len(lines) - 3:
+                  extra = ""
+                  if kind == "compaction":
+                      r = entry.get("resume") or {}
+                      extra = f" resume_bytes={len(json.dumps(r))} cutEntryId={r.get('cutEntryId')} entryCount={r.get('entryCount')} firstKeptEntryId={entry.get('firstKeptEntryId')}"
+                  print(f"line {n} offset {offset} type={kind} id={entry.get('id')} len={len(line)}{extra}")
+              offset += len(line.encode()) + 1
+          print(f"lines={len(lines)} bytes={offset}")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-resume-fixture
+          path: ${{ runner.temp }}/fixture/
+          retention-days: 30
