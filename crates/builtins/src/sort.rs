@@ -991,7 +991,7 @@ pub fn read<T: Read>(
 	holding.held = holding.held.saturating_sub(held + carry_over.len());
 	let cap = Cap {
 		limit: settings.input_limit,
-		hard:  input_beside_keys(settings, settings.input_limit.saturating_sub(holding.held)),
+		hard:  input_beside_keys(settings, settings.input_limit),
 		soft:  holding.share,
 	};
 	let start_offset = carry_over.len();
