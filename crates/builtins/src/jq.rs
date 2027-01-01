@@ -2778,7 +2778,7 @@ impl Utility for Jq {
 				let paced = !host.stdout.is_terminal()
 					&& !cli.unbuffered
 					&& !matches!(stdout, crate::host::StreamWriter::Shared(_));
-				let (ret, exit_status) = real_main(&cli, host, &mut stdout, &out, &session, paced);
+				let (ret, exit_status) = real_main(&cli, host, &mut stdout, &out, &session, false);
 				// as jq's `jq_exit_with_status` and `jq_exit`, through `exit(3)`
 				let code = if exit_status { ret.abs() } else { ret.max(0) };
 				code & 0xff
