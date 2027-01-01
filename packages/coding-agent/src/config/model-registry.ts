@@ -1985,18 +1985,7 @@ export class ModelRegistry {
 	retryUnavailableDiscovery(): Promise<void> | undefined {
 		if (this.#discoveryRetry) return this.#discoveryRetry;
 		const now = Date.now();
-		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return undefined;
-		const providers: string[] = [];
-		const refreshedOnline = this.#lastOnlineRefreshAt !== undefined;
-		let isAvailable: ((provider: string) => boolean) | undefined;
-		for (const { provider, status, stale } of this.#providerDiscoveryStates.values()) {
-			if (status === "unavailable") {
-				providers.push(provider);
-			} else if (refreshedOnline && status === "idle" && stale) {
-				isAvailable ??= this.#createProviderAvailabilityCheck();
-				if (isAvailable(provider)) providers.push(provider);
-			}
-		}
+		const providers = this.#discoveryRetryProviders(now);
 		if (providers.length === 0) return undefined;
 		this.#lastDiscoveryRetryAt = now;
 		const pass = this.isBackgroundRefreshPending()
@@ -2014,6 +2003,28 @@ export class ModelRegistry {
 			});
 		this.#discoveryRetry = retry;
 		return retry;
+	}
+
+	/** Whether {@link retryUnavailableDiscovery} would start or join a pass now. It starts none. */
+	discoveryRetryDue(): boolean {
+		return this.#discoveryRetry !== undefined || this.#discoveryRetryProviders(Date.now()).length > 0;
+	}
+
+	/** The providers a discovery retry at `now` asks again: none while the last pass is recent. */
+	#discoveryRetryProviders(now: number): string[] {
+		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return [];
+		const providers: string[] = [];
+		const refreshedOnline = this.#lastOnlineRefreshAt !== undefined;
+		let isAvailable: ((provider: string) => boolean) | undefined;
+		for (const { provider, status, stale } of this.#providerDiscoveryStates.values()) {
+			if (status === "unavailable") {
+				providers.push(provider);
+			} else if (refreshedOnline && status === "idle" && stale) {
+				isAvailable ??= this.#createProviderAvailabilityCheck();
+				if (isAvailable(provider)) providers.push(provider);
+			}
+		}
+		return providers;
 	}
 
 	/**
