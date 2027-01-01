@@ -563,6 +563,22 @@ function resultEntry(revision: RequestRevision | undefined, mtimeMs: number): In
 	return revision === undefined || revision.size < 0 ? null : { size: revision.size, mtimeMs };
 }
 
+/**
+ * Whether `pin` does not hold the row's contents ({@link JournalPin.proved}), also where a write of unknown outcome
+ * left it naming no revision and the pin before it did not.
+ */
+function unprovedPin(pin: Pin | undefined): boolean {
+	return pin?.proved === false || pin?.unknown?.proved === false;
+}
+
+/**
+ * Whether a request replaces the bytes or the title of a row it finds: every kind but an append, which adds after
+ * whatever the row holds, and a removal.
+ */
+function replacesRow(effect: RequestEffect): boolean {
+	return effect.kind !== "append" && effect.kind !== "remove";
+}
+
 /** `stored` fed `lines` after the bytes it holds, in a copy: the bytes an append of them leaves. None stays none. */
 function storedAfter(stored: Bun.CryptoHasher | undefined, lines: readonly string[]): Bun.CryptoHasher | undefined {
 	if (!stored) return undefined;
@@ -1369,6 +1385,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#loadedAll = backend.scopeReads === undefined;
 		// A failed publish's read-back compares the stored bytes as they are, without the title.
 		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
+		// A backend that compares tags takes receipts (CHAIN9): the pins its tags serve are settled by request id, and a
+		// failed publish is never read back by bytes. So the manager's first-publish read back, which runs only on a
+		// store that takes none (session-manager.ts #recoverOwnFirstPublish), never meets a store it could pin.
+		if (backend.comparesTags && backend.takesReceipts !== true) {
+			throw new Error("A session storage backend that compares tags must take receipts");
+		}
 		this.#takesReceipts = backend.takesReceipts === true;
 		if (this.#takesReceipts) {
 			this.takesReceipts = true;
@@ -1396,6 +1418,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					...(revision.stored ? { stored: revision.stored } : {}),
 					...(revision.title ? { title: revision.title } : {}),
 					...(revision.unknown ? { unknown: revision.unknown } : {}),
+					...(revision.proved === false ? { proved: false as const } : {}),
 				});
 			};
 			this.unpinRevision = (path, owner) => {
@@ -1419,7 +1442,9 @@ export class IndexedSessionStorage implements SessionStorage {
 				const pin = pins?.get(owner);
 				if (!pins || !pin || revision === "absent") return undefined;
 				const known = pin.unknown ?? pin;
-				if (known.stored === undefined) return undefined;
+				// A pin that does not hold the row's contents proves nothing by them: the same bytes again prove only
+				// that the row is still one the owner did not account for.
+				if (known.stored === undefined || known.proved === false) return undefined;
 				// A slot replaced since the caller's read began (a restore of a newer revision of the same bytes): the
 				// read is older than the slot, and the slot stays (CHAIN9 section 7).
 				if (this.#tokenOf(path, owner) !== token) return false;
@@ -3885,10 +3910,19 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#formExpectations(entry, pin, callerBase);
 		}
 		const pinned = pin !== undefined && callerBase?.expectedTag === undefined && callerBase?.expectedSize !== null;
+		// A pin that does not hold the row's contents (or, after a write of unknown outcome, whose pin before it did not)
+		// lets no write replace them: not on the pin's own tag, and not on a tag the caller read for itself (the held
+		// send's, {@link SessionStorage.pinMatches}), which would land on the row this owner did not prove. Such a write
+		// is sent with a tag no row has, and is refused with the row as the other writer left it.
+		const unproved = replacesRow(entry.effect) && unprovedPin(pin);
 		let admitted = true;
 		const base: JournalWriteBase = {
 			...callerBase,
-			...(pinned ? { expectedSize: pin.size, expectedTag: pin.tag, pinned: true } : {}),
+			...(pinned
+				? { expectedSize: pin.size, expectedTag: unproved ? NO_JOURNAL_TAG : pin.tag, pinned: true }
+				: unproved && callerBase?.expectedTag !== undefined
+					? { expectedTag: NO_JOURNAL_TAG }
+					: {}),
 			request: entry.request,
 			admit: () => {
 				admitted = this.#tokensHold(entry);
@@ -3954,14 +3988,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * revision for the path it writes (a pin that names no revision expects one no row has, so the write is refused
 	 * until a read settles it); an unpinned append expects `any`; a create-only write `absent`; a caller's tagged base
 	 * its revision; a no-replace move's destination `absent`. Any other row's expectation the first attempt captures
-	 * under its lock ({@link JournalWriteBase.onBase}).
+	 * under its lock ({@link JournalWriteBase.onBase}). A request that replaces a row's bytes or title expects a
+	 * revision no row has where the owner's pin of that row does not hold its contents ({@link JournalPin.proved}),
+	 * also in place of a caller's tag: every attempt of it is refused, and the row stays as the other writer left it.
 	 */
 	#formExpectations(entry: RequestEntry, pin: Pin | undefined, callerBase: JournalWriteBase | undefined): void {
 		const owner = entry.owner;
-		const fromPin = (at: string, held: Pin | undefined): void => {
-			if (held) entry.expect.set(at, { size: held.size, tag: held.tag });
-		};
 		const effect = entry.effect;
+		const replaces = replacesRow(effect);
+		const fromPin = (at: string, held: Pin | undefined): void => {
+			if (held)
+				entry.expect.set(at, { size: held.size, tag: replaces && unprovedPin(held) ? NO_JOURNAL_TAG : held.tag });
+		};
 		switch (effect.kind) {
 			case "append":
 				if (pin) fromPin(effect.path, pin);
@@ -3972,7 +4010,10 @@ export class IndexedSessionStorage implements SessionStorage {
 			case "truncate":
 				if (callerBase?.expectedSize === null) entry.expect.set(effect.path, "absent");
 				else if (callerBase?.expectedTag !== undefined && callerBase.expectedSize !== undefined) {
-					entry.expect.set(effect.path, { size: callerBase.expectedSize, tag: callerBase.expectedTag });
+					entry.expect.set(effect.path, {
+						size: callerBase.expectedSize,
+						tag: unprovedPin(pin) ? NO_JOURNAL_TAG : callerBase.expectedTag,
+					});
 				} else fromPin(effect.path, pin);
 				return;
 			case "move":
@@ -4147,7 +4188,8 @@ export class IndexedSessionStorage implements SessionStorage {
 						stored: new Bun.CryptoHasher("sha256").update(effect.text),
 					};
 				}
-				this.#setPin(effect.path, owner, next);
+				// An append from a pin that does not hold the row's contents adds to them: it holds them no better.
+				this.#setPin(effect.path, owner, next && held?.proved === false ? { ...next, proved: false } : next);
 				return;
 			}
 			case "write":
