@@ -9833,7 +9833,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		// trap between ends. `eval` keeps the return a `TRAPNAL` function's
 		// non-zero `return` forced too (a `.` file clears `retflag`): the
 		// function returns with `eval`'s status, as a return no trap forced.
-		if (source || eval)
+		if false && (source || eval)
 			&& let Some(exit) = pending
 			&& exit_flag_reaches(vp, i)
 		{
