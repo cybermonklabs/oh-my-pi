@@ -269,7 +269,7 @@ impl UniqState {
 		);
 		buffer.clear();
 		let mut read = |kept: &Vec<u8>| {
-			held::read_until_beside(reader, line_terminator, buffer, kept.capacity(), self.input_limit)
+			held::read_until_beside(reader, line_terminator, buffer, kept.len(), self.input_limit)
 		};
 		let mut result = read(&*kept);
 		if result.as_ref().is_err_and(held::is_too_long) && kept.capacity() > kept.len() {
