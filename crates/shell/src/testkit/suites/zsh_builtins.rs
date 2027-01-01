@@ -299,3 +299,41 @@ fn print_p_expands_prompt_escapes() {
 	let (out, ..) = zsh(r#"print -P "%% %?""#);
 	assert_eq!(out, "% 0\n");
 }
+
+#[test]
+fn builtin_warns_of_no_such_builtin_before_its_redirections() {
+	// zsh 5.9 `execcmd_exec` (exec.c): `builtin NAME` with no enabled
+	// builtin NAME (a disabled one, a function, an alias or a program
+	// included) warns "no such builtin: NAME" with no command name
+	// (`zwarn`), status 1, and returns before the redirections are opened;
+	// the line goes on. The shell gave bash's "builtin: NAME: not a shell
+	// builtin" and opened them. The first case is a control, and so is
+	// `builtin true > /tmp/out`, which makes the file.
+	let e = "exists=$([[ -f /tmp/out ]] && print yes || print no)";
+	let miss = |n: &str| format!("zsh:1: no such builtin: {n}\n");
+	let cases: [(String, &str, String, i32); 10] = [
+		("builtin print -r x; print st=$?".into(), "x\nst=0\n", String::new(), 0),
+		("builtin nosuch; print st=$?".into(), "st=1\n", miss("nosuch"), 0),
+		("disable echo; builtin echo hi; print st=$?".into(), "st=1\n", miss("echo"), 0),
+		("f() { print f; }; builtin f; print st=$?".into(), "st=1\n", miss("f"), 0),
+		("builtin ls; print st=$?".into(), "st=1\n", miss("ls"), 0),
+		(format!("builtin true > /tmp/out; print st=$? {e}"), "st=0 exists=yes\n", String::new(), 0),
+		(
+			format!("builtin nosuch > /tmp/out; print st=$? {e}"),
+			"st=1 exists=no\n",
+			miss("nosuch"),
+			0,
+		),
+		("alias a=print; builtin a x; print st=$?".into(), "st=1\n", miss("a"), 0),
+		("builtin nosuch || print alt=$?; print end".into(), "alt=1\nend\n", miss("nosuch"), 0),
+		("setopt errexit; builtin nosuch; print after".into(), "", miss("nosuch"), 1),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(super::zsh_mem(&src), (out.to_owned(), err, st), "{src}");
+	}
+	// bash 5.2 keeps its message.
+	assert_eq!(
+		super::run("builtin nosuch; echo st=$?"),
+		("st=1\n".into(), "bash: line 1: builtin: nosuch: not a shell builtin\n".into(), 0)
+	);
+}
