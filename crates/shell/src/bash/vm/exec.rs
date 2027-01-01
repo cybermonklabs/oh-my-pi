@@ -9271,7 +9271,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 			let (depth, exit, next) = (rec.depth, rec.exit, rec.cont);
 			// zsh `execwhile`: a test the count stands in may end its loop
 			// ([`test_ends`]).
-			let ends = test_ends(f, rec, status);
+			let ends = false;
 			let left = if ends { rec.status } else { status };
 			let try_always = match rec.kind {
 				LoopKind::Try { always, .. } => Some(always),
