@@ -941,7 +941,7 @@ pub fn tie_locals(ex: &mut Expander<'_, '_>) -> X<Vec<Tie>> {
 			state::scope_var(ex.cx.store, ex.vp, top, t.array().as_bytes())?,
 			Some(Some(v)) if v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL)
 		);
-		if scalar || array {
+		if scalar && array == array {
 			ties.push(t);
 		}
 	}
