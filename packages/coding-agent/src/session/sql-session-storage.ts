@@ -798,6 +798,19 @@ interface IdQueries {
 	/** MySQL: the row of `@path` (`path`, `session_id`), locked for the rest of the transaction. */
 	lockRow: Statement | undefined;
 	/**
+	 * Which of `count` paths, bound as `@p0` to `@p<count - 1>`, have a session row, each with the id its id row names
+	 * (`session_id`, `null` where it has none), read without a lock. Where a store that claims sessions finds the lease
+	 * of a session file whose name holds no session id, before the write's transaction (see `#writeFences`).
+	 */
+	leasesOf: (count: number) => Statement;
+	/**
+	 * PostgreSQL, MySQL and MariaDB: the id rows of `count` paths, bound as `@p0` to `@p<count - 1>` (`path`,
+	 * `session_id`), share-locked for the rest of the transaction. A locking read, so it reads the rows as they stand
+	 * and fixes no REPEATABLE READ snapshot; run after the write holds those paths' session rows (see
+	 * `#uncheckedLeases`).
+	 */
+	lockIdsOf: ((count: number) => Statement) | undefined;
+	/**
 	 * The newlines of the bytes of `@path` before byte `@start` (its row's own
 	 * content and its parts that start before it), the one a whole read gives
 	 * them: whether an append from there can complete the file's header line
@@ -1281,6 +1294,12 @@ interface IdRow {
 	session_id: string;
 }
 
+/** A session row's path with the id its id row names, `null` where it has none (see `IdQueries.leasesOf`). */
+interface PathLeaseRow {
+	path: string;
+	session_id: string | null;
+}
+
 /** The values a directory delete binds (see `DialectQueries.deleteStagedUnder`); a type, so it binds as statement values. */
 type UnderDirectory = {
 	/** The directory, with its final "/". */
@@ -1436,14 +1455,15 @@ class FenceLockRefused extends Error {
 }
 
 /**
- * A directory delete's lock took rows under leases its fences did not check: sessions another store committed under
- * the directory after the delete's caller listed its paths, each named by one of its files and its session id. The
- * delete's transaction is thrown away, having changed nothing, and the delete runs again with those leases' fences too
- * (see {@link SqlSessionStorageBackend.remove}). Never leaves the store.
+ * A write's lock took rows under leases its fences did not check: sessions another store committed under a directory
+ * after the delete's caller listed its paths, or a session file whose name holds no session id and whose id row names
+ * a session the write checked no lease of (see {@link SqlSessionStorageBackend.remove} and `#uncheckedLeases`), each
+ * named by one of its files and its session id. The write's transaction is thrown away, having changed nothing, and the
+ * write runs again with those leases' fences too. Never leaves the store.
  */
 class UnfencedRows extends Error {
 	constructor(readonly rows: ReadonlyArray<{ readonly file: string; readonly sessionId: string }>) {
-		super("SqlSessionStorage: a directory delete locked rows under leases it had not checked");
+		super("SqlSessionStorage: a write locked rows under leases it had not checked");
 	}
 }
 
@@ -3228,6 +3248,19 @@ function buildQueries(
 							)
 					: undefined,
 			lockRow: mysql ? sql(`SELECT path, session_id FROM ${ids} WHERE path = @path FOR UPDATE`) : undefined,
+			leasesOf: count =>
+				sql(
+					`SELECT f.path AS path, i.session_id AS session_id FROM ${table} AS f ` +
+						`LEFT JOIN ${ids} AS i ON i.path = f.path WHERE f.path IN (${inList("p", count)})`,
+				),
+			lockIdsOf:
+				adapter === "sqlite"
+					? undefined
+					: count =>
+							sql(
+								`SELECT path, session_id FROM ${ids} WHERE path IN (${inList("p", count)}) ORDER BY path` +
+									(mysql ? " LOCK IN SHARE MODE" : " FOR SHARE"),
+							),
 			newlinesBefore: sql(`SELECT ${newlinesBefore("@start")} AS newlines`),
 			byId: sql(
 				`SELECT f.path AS path, f.mtime_ms AS mtime_ms, f.byte_len AS byte_len FROM ${ids} AS i ` +
@@ -5553,19 +5586,95 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim on the path, by the key it was claimed under (a relative key is
 	 * its own path, not the absolute one it resolves to), else the session the
 	 * path belongs to by its name (see {@link sessionLeaseId}), which this
-	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease. `startedAt` is the write's start, which
-	 * bounds the claims' wait ({@link #awaitClaims}).
+	 * store may hold no claim on, else the session `ids` names for it (a
+	 * session file whose name holds no session id, see {@link #writeFences}).
+	 * A path with none of these is under no lease. `startedAt` is the write's
+	 * start, which bounds the claims' wait ({@link #awaitClaims}).
 	 */
-	#fencesOf(files: readonly string[], startedAt = performance.now()): LeaseFence[] {
+	#fencesOf(files: readonly string[], startedAt = performance.now(), ids?: ReadonlyMap<string, string>): LeaseFence[] {
 		const fences: LeaseFence[] = [];
 		for (const file of files) {
 			const claim = this.#leasedPaths.get(file);
-			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
+			const sessionId = claim?.sessionId ?? sessionLeaseId(file) ?? ids?.get(file);
 			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
 			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file, startedAt });
 		}
 		return fences;
+	}
+
+	/**
+	 * The session files among `files` whose lease neither their name nor a
+	 * claim of this store gives ({@link #fencesOf}), on a store that claims
+	 * sessions with lease rows and keeps id rows: `.jsonl` files whose name
+	 * holds no session id (`current.jsonl`, a subagent's `<name>.jsonl`).
+	 * Another store can claim such a file under the id its caller gives, the
+	 * id its header names (`SessionManager` claims a session under its
+	 * header's id), so the file's id row names that lease.
+	 */
+	#unnamedSessionFiles(files: readonly string[]): string[] {
+		if (this.#gate !== "row" || !this.#ids) return [];
+		return [...new Set(files)].filter(
+			file => file.endsWith(".jsonl") && !this.#leasedPaths.has(file) && sessionLeaseId(file) === undefined,
+		);
+	}
+
+	/**
+	 * A write's fences of `files` ({@link #fencesOf}), before its transaction:
+	 * the lease of each session file whose name holds no session id
+	 * ({@link #unnamedSessionFiles}) is the session its id row names, read
+	 * here without a lock. `unnamed` holds those of the files that had a
+	 * session row: the write's transaction locks those rows and reads their
+	 * id rows again ({@link #uncheckedLeases}), since a header can change
+	 * before the lock. A file with no session row when read is not read
+	 * again: it had no header then, and no id row to name a lease.
+	 */
+	async #writeFences(
+		operation: PgOperation,
+		files: readonly string[],
+		startedAt = performance.now(),
+	): Promise<{ fences: LeaseFence[]; unnamed: ReadonlySet<string> | undefined; ids: ReadonlyMap<string, string> }> {
+		const paths = this.#unnamedSessionFiles(files);
+		const ids = new Map<string, string>();
+		if (paths.length === 0) return { fences: this.#fencesOf(files, startedAt), unnamed: undefined, ids };
+		const there = new Set<string>();
+		for (const batch of batches(paths.sort(), BLOB_READ_BATCH)) {
+			const query = this.#q.ids.leasesOf(batch.length);
+			const rows = (await this.#readOne(operation, query, listValues("p", batch))) as PathLeaseRow[];
+			for (const row of rows) {
+				there.add(row.path);
+				if (row.session_id !== null) ids.set(row.path, row.session_id);
+			}
+		}
+		return { fences: this.#fencesOf(files, startedAt, ids), unnamed: there.size > 0 ? there : undefined, ids };
+	}
+
+	/**
+	 * In a write's transaction, once it holds the session rows of `paths`
+	 * (session files whose name holds no session id, see
+	 * {@link #writeFences}): the sessions their id rows name that none of
+	 * `fences` checks, each with its file. The id rows are read with a share
+	 * lock, as they stand: a locking read fixes no REPEATABLE READ snapshot,
+	 * and only a writer of the file, which waits for its session row, changes
+	 * its id row. On MySQL and MariaDB an id row that is not there locks its
+	 * gap until the write commits.
+	 */
+	async #uncheckedLeases(
+		transaction: SqlSessionStorageTransaction,
+		paths: readonly string[],
+		fences: readonly LeaseFence[],
+	): Promise<Array<{ file: string; sessionId: string }>> {
+		const lock = this.#q.ids.lockIdsOf;
+		if (!lock || paths.length === 0) return [];
+		const checked = new Set(fences.map(({ sessionId }) => sessionId));
+		const unchecked: Array<{ file: string; sessionId: string }> = [];
+		for (const batch of batches([...new Set(paths)].sort(), BLOB_READ_BATCH)) {
+			const rows = (await run(transaction, lock(batch.length), listValues("p", batch))) as IdRow[];
+			for (const { path, session_id: sessionId } of rows) {
+				if (checked.has(sessionId) || unchecked.some(row => row.sessionId === sessionId)) continue;
+				unchecked.push({ file: path, sessionId });
+			}
+		}
+		return unchecked;
 	}
 
 	/**
@@ -5683,33 +5792,77 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * already rolled back (see {@link retryLockRefusals}); past the bound it
 	 * refuses the write: another process holds the session. A SQLite claim has
 	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
-	 * and its OS lock keeps every other claimant.
+	 * and its OS lock keeps every other claimant. With `unnamed` (see
+	 * {@link #writeFences}) the fences are followed by the lock of those
+	 * files' session rows, in path order, and a read of their id rows: a
+	 * session one names that no fence checked throws the transaction away,
+	 * and the write runs again with that session's fence too; a write that
+	 * finds one at each of {@link WRITE_ATTEMPTS} attempts is refused with
+	 * {@link SessionLeaseFenceTimeoutError}.
 	 */
 	async #fencedTransaction(
 		operation: PgOperation,
 		fences: readonly LeaseFence[],
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		lane?: PgLane,
+		unnamed?: ReadonlySet<string>,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work, lane);
+		if (!lease || this.#gate !== "row" || (fences.length === 0 && !unnamed)) {
+			return this.#transaction(operation, work, lane);
+		}
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
-		for (;;) {
+		let checked = fences;
+		for (let attempt = 1; ;) {
+			// Only this check's own throw runs the write again; `work` may throw UnfencedRows to its caller (remove).
+			const round: { recheck?: UnfencedRows } = {};
 			try {
 				await this.#transaction(
 					operation,
 					async transaction => {
-						await this.#runFences(transaction, lease, fences, deadline);
+						await this.#runFences(transaction, lease, checked, deadline);
+						if (unnamed) {
+							await this.#lockSessionRowsForWrite(transaction, [...unnamed], unnamed);
+							const unchecked = await this.#uncheckedLeases(transaction, [...unnamed], checked);
+							if (unchecked.length > 0) throw (round.recheck = new UnfencedRows(unchecked));
+						}
 						await work(transaction);
 					},
 					lane,
 				);
 				return;
 			} catch (err) {
+				if (round.recheck && err === round.recheck) {
+					checked = [...checked, ...(await this.#fencesOfUnfenced(round.recheck, attempt++))];
+					continue;
+				}
 				if (!(err instanceof FenceLockRefused)) throw err;
 				await Bun.sleep(NOWAIT_RETRY_MS);
 			}
 		}
+	}
+
+	/**
+	 * The fences a write's next attempt adds for the sessions `unfenced` names,
+	 * once their claims of this store are answered ({@link #awaitClaims});
+	 * after the last of {@link WRITE_ATTEMPTS} attempts, the write's refusal.
+	 */
+	async #fencesOfUnfenced(unfenced: UnfencedRows, attempt: number): Promise<LeaseFence[]> {
+		const [row] = unfenced.rows;
+		if (attempt >= WRITE_ATTEMPTS && row) {
+			throw new SessionLeaseFenceTimeoutError(
+				row.file,
+				row.sessionId,
+				unfenced,
+				undefined,
+				`The write to ${row.file} found it under the lease of session ${row.sessionId}, which it had not ` +
+					`checked, at each of its ${WRITE_ATTEMPTS} attempts, so it was refused. Nothing was written.`,
+			);
+		}
+		const ids = new Map(unfenced.rows.map(({ file, sessionId }) => [file, sessionId]));
+		const added = this.#fencesOf([...ids.keys()], performance.now(), ids);
+		await this.#awaitClaims(added);
+		return added;
 	}
 
 	/**
@@ -5786,15 +5939,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * third. Within its bound the fence refuses as {@link #runFences} does,
 	 * and a fence whose wait passed it refuses the write the same way. A fence
 	 * of a session id that is not canonical runs as {@link #fencedTransaction}
-	 * runs it, its values bound, in round trips of its own.
+	 * runs it, its values bound, in round trips of its own, and so does the
+	 * append of a session file whose name holds no session id (`unnamed`, see
+	 * {@link #writeFences}), whose transaction locks its row and reads its id
+	 * row again before the append.
 	 */
 	async #appendTransaction(
 		operation: "append" | "appendBatch",
 		fences: readonly LeaseFence[],
+		unnamed: ReadonlySet<string> | undefined,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work);
+		if (this.#adapter !== "postgres" || unnamed) {
+			return this.#fencedTransaction(operation, fences, work, undefined, unnamed);
+		}
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
 		let after: string[] = [];
 		if (lease && fence) {
@@ -7514,7 +7673,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(content);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("writeFull", [path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
 		// PostgreSQL: the stored parts at the session's end that this content leaves as they are stay (see
@@ -7542,6 +7701,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#addRefs(transaction, path, named, allowGone, true);
 				},
 				expectedSize === null ? "interactive" : undefined,
+				unnamed,
 			),
 		);
 	}
@@ -7583,13 +7743,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const prefix = this.#stagingPrefix(path);
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
 		const staging = `${stagingAt(now)}-${Snowflake.next()}`;
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("writeFullStream", [path]);
 		// A write that creates the session is part of opening it (see pgTransactionLane): its staging, its swap
 		// and its cleanup alike.
 		const lane = expectedSize === null ? "interactive" : undefined;
 		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work, lane);
+			await this.#fencedTransaction("writeFullStream", fences, work, lane, unnamed);
 		};
 		let landed = false;
 		try {
@@ -7863,7 +8023,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("updateSessionTitle", [path]);
 		await this.#awaitClaims(fences);
 		const values = {
 			path,
@@ -7872,7 +8032,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title.updatedAt,
 			mtime: mtimeMs,
 		};
-		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
+		const update = async (transaction: SqlSessionStorageTransaction): Promise<void> => {
 			this.#wrote(path);
 			const result = await run(transaction, this.#q.updateTitle, values);
 			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
@@ -7892,7 +8052,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			throw enoent(path);
-		});
+		};
+		await this.#fencedTransaction("updateSessionTitle", fences, update, undefined, unnamed);
 	}
 
 	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
@@ -7901,10 +8062,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(line);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("append", [path]);
 		await this.#awaitClaims(fences);
 		await this.#withBlobRefs(named, allowGone =>
-			this.#appendTransaction("append", fences, async transaction => {
+			this.#appendTransaction("append", fences, unnamed, async transaction => {
 				if (this.#adapter === "postgres") {
 					// A line appended alone is one part of its own length.
 					const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
@@ -8127,11 +8288,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("blob.reference", [path]);
 		await this.#awaitClaims(fences);
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("blob.reference", fences, transaction =>
-				this.#addRefs(transaction, path, named, allowGone),
+			this.#fencedTransaction(
+				"blob.reference",
+				fences,
+				transaction => this.#addRefs(transaction, path, named, allowGone),
+				undefined,
+				unnamed,
 			),
 		);
 	}
@@ -8602,7 +8767,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("appendBatch", [path]);
 		await this.#awaitClaims(fences);
 		let len = 0;
 		for (const line of lines) len += Buffer.byteLength(line, "utf8");
@@ -8620,7 +8785,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let statementFailure: { error: unknown } | undefined;
 		try {
 			await this.#withBlobRefs(named, allowGone =>
-				this.#appendTransaction("appendBatch", fences, async transaction => {
+				this.#appendTransaction("appendBatch", fences, unnamed, async transaction => {
 					statementFailure = undefined;
 					try {
 						if (pgParts) {
@@ -8718,27 +8883,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// row (#awaitClaims: a claim statement it starts gets the delete's deadline, counted from its start, for its
 		// lock waits, as #runClaim bounds them; one already running keeps its own bounds). A directory that gains a
 		// session under a new lease before every one of WRITE_ATTEMPTS attempts refuses the delete, as a lease check
-		// that could not finish, with a message that says so.
+		// that could not finish, with a message that says so. A session file whose name holds no session id is under
+		// the lease its id row names (#writeFences), read before the first attempt and again under each attempt's lock
+		// (#uncheckedLeases); a new id there ends the attempt the same way.
 		const startedAt = performance.now();
+		const ids = new Map((await this.#writeFences("remove", paths, startedAt)).ids);
 		let fenced: readonly string[] = paths;
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await this.#removeFenced(paths, under, this.#fencesOf(fenced, startedAt));
+				await this.#removeFenced(paths, under, this.#fencesOf(fenced, startedAt, ids));
 				return;
 			} catch (err) {
 				if (!(err instanceof UnfencedRows)) throw err;
 				const [row] = err.rows;
-				if (attempt >= WRITE_ATTEMPTS && row && under) {
+				if (attempt >= WRITE_ATTEMPTS && row) {
 					throw new SessionLeaseFenceTimeoutError(
 						row.file,
 						row.sessionId,
 						err,
 						undefined,
-						`The delete of ${under.dir} found a session under a lease it had not checked at each of its ` +
-							`${WRITE_ATTEMPTS} attempts, the last one session ${row.sessionId} at ${row.file}, so it was ` +
-							"refused. Nothing was deleted.",
+						`The delete of ${under?.dir ?? row.file} found a session under a lease it had not checked at each ` +
+							`of its ${WRITE_ATTEMPTS} attempts, the last one session ${row.sessionId} at ${row.file}, so ` +
+							"it was refused. Nothing was deleted.",
 					);
 				}
+				for (const { file, sessionId } of err.rows) ids.set(file, sessionId);
 				fenced = [...fenced, ...err.rows.map(({ file }) => file)];
 			}
 		}
@@ -8747,7 +8916,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * One attempt of {@link remove} behind `fences`. On a store that claims sessions with lease rows it throws
 	 * {@link UnfencedRows}, changing nothing, when its lock takes a row under `under` whose lease none of `fences`
-	 * checks.
+	 * checks, or a session file whose name holds no session id whose id row names a session none of `fences` checks.
 	 */
 	async #removeFenced(
 		paths: string[],
@@ -8781,7 +8950,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Elsewhere no fence checks a lease in the transaction (see #fencedTransaction), so none is looked for.
 			if (this.#gate === "row") {
 				const checked = new Set(fences.map(({ sessionId }) => sessionId));
-				const unfenced = this.#fencesOf(lockedUnder).filter(({ sessionId }) => !checked.has(sessionId));
+				const unfenced: Array<{ file: string; sessionId: string }> = this.#fencesOf(lockedUnder).filter(
+					({ sessionId }) => !checked.has(sessionId),
+				);
+				const unnamed = this.#unnamedSessionFiles([...owned, ...lockedUnder]);
+				for (const row of await this.#uncheckedLeases(transaction, unnamed, fences)) {
+					if (!unfenced.some(({ sessionId }) => sessionId === row.sessionId)) unfenced.push(row);
+				}
 				if (unfenced.length > 0) throw new UnfencedRows(unfenced);
 			}
 			for (const path of ordered) this.#wrote(path);
@@ -8958,18 +9133,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (rows.length === 0) throw enoent(src);
 			return;
 		}
-		const fences = this.#fencesOf([src, dst]);
+		let { fences } = await this.#writeFences("move", [src, dst]);
 		await this.#awaitClaims(fences);
 		// A replacing rename whose `dst` another client creates after the read of which rows there are (on MySQL a
 		// `dst` with no row is not locked; PostgreSQL locks no row that is not there) meets that row in its
 		// UPDATE, on the primary key. It runs again, bounded as a deadlock's retry: the next attempt reads `dst`,
 		// locks it in path order, and replaces it; past the bound it throws SessionRenameRaceError. `noReplace`
-		// rejects with EEXIST instead.
+		// rejects with EEXIST instead. An attempt whose lock finds a session file whose name holds no session id under
+		// a lease it did not check (#uncheckedLeases) runs again with that lease's fence, within the same bound.
 		for (let attempt = 1; ; attempt++) {
 			try {
 				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
 				break;
 			} catch (err) {
+				if (err instanceof UnfencedRows) {
+					fences = [...fences, ...(await this.#fencesOfUnfenced(err, attempt))];
+					continue;
+				}
 				if (!isPrimaryKeyViolation(err)) throw err;
 				if (noReplace) throw eexist(dst);
 				if (attempt >= WRITE_ATTEMPTS) throw new SessionRenameRaceError(src, dst, attempt, err);
@@ -8992,7 +9172,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#sqliteWrites) this.#sqliteWrites.renames++;
 			// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
-			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			const { present, locked } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			// A session file whose name holds no session id is under the lease its id row names (see #writeFences).
+			if (this.#gate === "row") {
+				const held = present ? [...present] : locked.map(({ path }) => path);
+				const unchecked = await this.#uncheckedLeases(transaction, this.#unnamedSessionFiles(held), fences);
+				if (unchecked.length > 0) throw new UnfencedRows(unchecked);
+			}
 			if (present && !present.has(src)) throw enoent(src);
 			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
 			// One statement renames the row, so the primary key refuses a `dst`
