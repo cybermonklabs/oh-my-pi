@@ -1941,7 +1941,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				what: ScriptKind::Trap { key: TrapKey::Exit, .. },
 				..
 			}))
-		.then(|| exit_owner(vp, vp.frames.len() - 1))
+		.then(|| vp.zsh.as_ref().and_then(|z| z.exit_origin))
 		.flatten();
 		// A function trap's forced return with status 0 forces nothing
 		// (`dotrapargs`): a `return 0` the trap ran before its `exit`.
