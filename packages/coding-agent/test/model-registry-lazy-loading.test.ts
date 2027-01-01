@@ -4,7 +4,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
+import { litellmModelManagerOptions, resolvePiNativeModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern, tryResolveStartupModelRole } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -144,6 +144,45 @@ describe("ModelRegistry lazy bundled composition", () => {
 
 		await registry.hydrateCredentialScopedModelCaches(new Set(["litellm"]));
 		expect(availableApi(registry, model => model.id === cached.id)).toBe("typesafe");
+	});
+
+	// A credential-named provider behind a pi-native gateway takes its roster from the gateway, whose stored list its
+	// configured address and key name (`#rosterPlan`), so the startup catalog reads that list and the startup check
+	// reads the same source (`#storedRosterSource`). neuralwatt bundles no native judge, so only that list can hold
+	// one. If this regresses, the check rules out a native judge that the startup catalog offers.
+	test("counts the stored gateway list of a credential-named provider it offers", async () => {
+		const { dir, authStorage } = await fixtureDir("startup-judge-gateway");
+		const source = authStorage.keys.source.bind(authStorage.keys);
+		track(
+			spyOn(authStorage.keys, "source").mockImplementation((provider, authOptions) => {
+				const auth = source(provider, authOptions);
+				return auth?.kind === "env" ? undefined : auth;
+			}),
+		);
+		const provider = "neuralwatt";
+		const gateway = { baseUrl: "https://startup-judge-gateway.example.invalid", apiKey: "startup-judge-gateway-key" };
+		const modelsPath = path.join(dir, "models.yml");
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({ providers: { [provider]: { ...gateway, transport: "pi-native" } } }),
+		);
+		const cacheDbPath = path.join(dir, "models.db");
+		authStorage.keys.setRuntime(provider, "neuralwatt-startup-key");
+		const make = () => new ModelRegistry(authStorage, modelsPath, { settings: Settings.isolated(), cacheDbPath });
+		// Control: with no stored list at the gateway, the check rules a native judge out.
+		expect(await canRuleOut(make())).toBe(true);
+		const cached = nativeJudgeFixture(provider);
+		writeModelCache(
+			resolvePiNativeModelCacheProviderId(provider, gateway),
+			Date.now(),
+			[cached],
+			true,
+			"",
+			cacheDbPath,
+		);
+		const registry = make();
+		expect(await canRuleOut(registry)).toBe(false);
+		expect(availableApi(registry, model => model.provider === provider && model.id === cached.id)).toBe("typesafe");
 	});
 
 	test("leaves native-judge API overrides and unreadable cache contents to the full resolver", async () => {
@@ -404,8 +443,9 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const findFirst = await createRegistry("find-first");
 		const foundBeforeAll = findFirst.find("anthropic", "claude-sonnet-4-5");
 		const availableBeforeAll = findFirst.getAvailable();
+		// getAvailable composes the full catalog once and then returns the same array while nothing changes.
 		const availableAgain = findFirst.getAvailable();
-		expect(availableAgain).not.toBe(availableBeforeAll);
+		expect(availableAgain).toBe(availableBeforeAll);
 		availableAgain.forEach((model, index) => expect(model).toBe(availableBeforeAll[index]));
 		expect(availableAgain).toHaveLength(availableBeforeAll.length);
 		const allAfterSelective = findFirst.getAll();
