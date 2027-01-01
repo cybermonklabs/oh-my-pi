@@ -933,7 +933,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	get description(): string {
 		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
 		const agents =
-			publishedAgentDiscovery(this.session.cwd, this.session.effectiveExtensionRoots?.()) ?? this.#discoveredAgents;
+			publishedAgentDiscovery(
+				this.session.cwd,
+				this.session.turnExtensionRoots?.() ?? this.session.effectiveExtensionRoots?.(),
+			) ?? this.#discoveredAgents;
 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
