@@ -2288,6 +2288,33 @@ async function tearDownProcessState(): Promise<void> {
 	}
 }
 
+/**
+ * Runs teardown steps in order, each whatever the steps before it threw, and returns what they threw, in step order.
+ * A step that fails must not keep the later ones from releasing what they hold.
+ */
+async function runEachStep(steps: Iterable<() => unknown>): Promise<unknown[]> {
+	const errors: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	return errors;
+}
+
+/**
+ * Throws what teardown steps threw (`errors`, in step order), so the caller gets every error: a single error as it is,
+ * several in one AggregateError whose message names each. Returns when there is none.
+ */
+function throwStepErrors(errors: readonly unknown[], summary: string): void {
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) {
+		throw new AggregateError(errors, `${summary}: ${errors.map(error => toError(error).message).join("; ")}`);
+	}
+}
+
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
 	if (
 		(options.systemPromptTemplate !== undefined || options.promptFiles?.systemPromptTemplateFile !== undefined) &&
@@ -7476,81 +7503,86 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `processExit`: the dispose of a session that binds process state, unless it closes the session while the
 			// process goes on serving other sessions (`closeSession`). Only the process exit tears process-wide state down.
 			const endSession = async (processExit: boolean, disposeOptions?: AgentSessionDisposeOptions) => {
+				const errors: unknown[] = [];
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
-					// From here the session's own dispose (the extensions' shutdown, the agent's detach, the transcript's
-					// close) runs whatever a step before it throws. The caller gets each error: one as it is, a step's and
-					// the dispose's together in an AggregateError, the step's first.
-					let stepFailure: { error: unknown } | undefined;
-					try {
-						await lspSession.dispose();
-						if (agentKind === "main") {
-							// The global agent lifecycle (park timers, adopted subagent sessions,
-							// revivers) holds every session's agents. The process exit tears it
-							// down while shared resources (kernels, MCP, LSP) are still live.
-							// Subagent disposal must NOT touch the global lifecycle.
-							const vibeRegistry = VibeSessionRegistry.global();
-							const vibeParentSession = {
-								getAgentId: () => resolvedAgentId,
-								getSessionId: () => sessionManager.getSessionId(),
-								getSessionFile: () => sessionManager.getSessionFile() ?? null,
-								sessionManager,
-								asyncJobManager: scopedAsyncJobManager,
-								settings,
-								getActiveModelString,
-							};
-							await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
+				} catch (error) {
+					errors.push(error);
+				}
+				// Once disposal has begun, each step runs whatever the steps before it threw, the session's own dispose
+				// (the extensions' shutdown, the agent's detach, the transcript's close) last.
+				if (errors.length === 0) {
+					const disposeSteps: Array<() => unknown> = [() => lspSession.dispose()];
+					if (agentKind === "main") {
+						// The global agent lifecycle (park timers, adopted subagent sessions,
+						// revivers) holds every session's agents. The process exit tears it
+						// down while shared resources (kernels, MCP, LSP) are still live.
+						// Subagent disposal must NOT touch the global lifecycle.
+						disposeSteps.push(
+							() => {
+								const vibeRegistry = VibeSessionRegistry.global();
+								const vibeParentSession = {
+									getAgentId: () => resolvedAgentId,
+									getSessionId: () => sessionManager.getSessionId(),
+									getSessionFile: () => sessionManager.getSessionFile() ?? null,
+									sessionManager,
+									asyncJobManager: scopedAsyncJobManager,
+									settings,
+									getActiveModelString,
+								};
+								return vibeRegistry.suspendScope(
+									vibeRegistry.ownerScope(vibeParentSession),
+									scopedAsyncJobManager,
+								);
+							},
 							// A helper session ends before its host, and a closed session before the others the process
 							// serves: their subagents must stay.
-							const lifecycle = AgentLifecycleManager.global();
-							await (processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
-						}
-					} catch (error) {
-						stepFailure = { error };
-					}
-					try {
-						await originalDispose(disposeOptions);
-					} catch (error) {
-						if (!stepFailure) throw error;
-						const step = toError(stepFailure.error).message;
-						throw new AggregateError(
-							[stepFailure.error, error],
-							`${step}; the session's own dispose also failed: ${toError(error).message}`,
+							() => {
+								const lifecycle = AgentLifecycleManager.global();
+								return processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId);
+							},
 						);
 					}
-					if (stepFailure) throw stepFailure.error;
-				} finally {
+					disposeSteps.push(() => originalDispose(disposeOptions));
+					errors.push(...(await runEachStep(disposeSteps)));
+				}
+				// The releases of what the session bound run whatever the disposal did, each whatever the ones before it
+				// threw; each dispose callback is a step of its own.
+				const releaseErrors = await runEachStep([
 					// The model clients are process singletons shared by every session. Only the
 					// process exit drops their connections, once: that fails every request still
 					// in flight, and a repeat dispose must not cancel requests other sessions made
 					// since. After a close the session's own dispose is done and left the
 					// embedding client up, so the exit drops both clients itself.
-					if (processExit && !modelClientsReleased) {
+					async () => {
+						if (!processExit || modelClientsReleased) return;
 						modelClientsReleased = true;
 						setProcessExitTeardown(undefined);
 						await releaseProcessModelClients();
-					}
-					unregisterUnlessParked();
-					unsubscribeCredentialDisabled();
-					unsubscribeMediaCredentials?.();
-					unbindSessionEffects?.();
-					restoreProviderToggles?.();
-					unsubscribeMcpNotifications?.();
-					unregisterMcpPostmortem?.();
-					try {
-						for (const callback of disposeCallbacks) callback();
-					} finally {
-						disposeCallbacks.clear();
-						await releaseDsmReferences(toolSession);
-					}
-					// Drop refs so the process-global postmortem list doesn't retain
-					// the bridge closure past explicit dispose.
-					unsubscribeMcpNotifications = undefined;
-					unregisterMcpPostmortem = undefined;
-				}
+					},
+					unregisterUnlessParked,
+					unsubscribeCredentialDisabled,
+					() => unsubscribeMediaCredentials?.(),
+					() => unbindSessionEffects?.(),
+					() => restoreProviderToggles?.(),
+					() => unsubscribeMcpNotifications?.(),
+					() => unregisterMcpPostmortem?.(),
+					...disposeCallbacks,
+					() => disposeCallbacks.clear(),
+					() => releaseDsmReferences(toolSession),
+					() => {
+						// Drop refs so the process-global postmortem list doesn't retain
+						// the bridge closure past explicit dispose.
+						unsubscribeMcpNotifications = undefined;
+						unregisterMcpPostmortem = undefined;
+					},
+				]);
+				errors.push(...releaseErrors);
+				// The caller gets every error, in step order: one as it is, several in one AggregateError.
+				throwStepErrors(errors, "Ending the session failed");
 			};
 			session.dispose = disposeOptions => endSession(bindsProcessState, disposeOptions);
 			setSessionClose(session, async disposeOptions => {
@@ -8012,28 +8044,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
-		try {
-			await lspSession.dispose();
-			if (hasSession) {
-				await session.dispose();
-				if (hasRegistered) unregisterUnlessParked();
-			} else {
-				if (hasRegistered) unregisterUnlessParked();
-				if (asyncJobManager) {
+		// Each cleanup step runs whatever the steps before it threw. The caller gets the startup error, and the log gets
+		// each cleanup error.
+		const unregister = () => {
+			if (hasRegistered) unregisterUnlessParked();
+		};
+		const cleanupSteps: Array<() => unknown> = [() => lspSession.dispose()];
+		if (hasSession) {
+			cleanupSteps.push(() => session.dispose(), unregister);
+		} else {
+			cleanupSteps.push(
+				unregister,
+				async () => {
+					if (!asyncJobManager) return;
 					if (AsyncJobManager.instance() === asyncJobManager) {
 						AsyncJobManager.setInstance(undefined);
 					}
 					await asyncJobManager.dispose({ timeoutMs: 3_000 });
-				}
-				await releaseComputerSessionsForOwner(evalKernelOwnerId);
-				await disposeKernelSessionsByOwner(evalKernelOwnerId);
-				await disposeVmContextsByOwner(evalKernelOwnerId);
-				ownedModelRegistry?.dispose();
-				if (ownsAuthStorage) authStorage.close();
-			}
-		} catch (cleanupError) {
+				},
+				() => releaseComputerSessionsForOwner(evalKernelOwnerId),
+				() => disposeKernelSessionsByOwner(evalKernelOwnerId),
+				() => disposeVmContextsByOwner(evalKernelOwnerId),
+				() => ownedModelRegistry?.dispose(),
+				() => {
+					if (ownsAuthStorage) authStorage.close();
+				},
+			);
+		}
+		const cleanupErrors = await runEachStep(cleanupSteps);
+		for (const cleanupError of cleanupErrors) {
 			logger.warn("Failed to clean up createAgentSession resources after startup error", {
-				error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+				error: toError(cleanupError).message,
 			});
 		}
 		throw error;
