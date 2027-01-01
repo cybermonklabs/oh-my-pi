@@ -2024,8 +2024,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyAutoGraphSetting();
 
 		const composer = this.composer;
-		// Enter waits for init: a submission before the pipeline exists would clear the draft into nowhere.
-		if (!this.isInitialized) composer.setDisableSubmit(true);
+		// Enter waits for init: a submission before the pipeline exists would clear the draft into nowhere. The
+		// Enter is held and sent when the mode first asks for input, after the start's own questions and turns.
+		if (!this.isInitialized) composer.setDisableSubmit(true, { holdEnter: true });
 		this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		composer.setWordCompletion(this.#wordCompletion);
 		this.#syncEditorMaxHeight();
@@ -3092,6 +3093,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.onInputCallback = undefined;
 			resolve(input);
 		};
+		this.composer.sendHeldEnter();
 		this.#scheduleLoopAutoSubmit();
 		this.#scheduleGoalContinuation();
 
