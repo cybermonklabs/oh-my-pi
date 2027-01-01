@@ -239,7 +239,10 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		return done(if matched == 0 { 1 } else { returnval });
 	}
 	let mut returnval = 0;
-	// zsh `unsetparam_pm`'s errors are `zerr`s: the other operands are
+	// zsh reports each operand's error with `zerr` or `zerrnam`, which set
+	// `errflag` and print nothing while it is set: only the first message
+	// shows (`typeset -r X=1 Y=2; unset X Y` names only `X`, and `unset
+	// PATH path` of a read-only `PATH` says it once). The other operands are
 	// still unset, then the command line is abandoned.
 	let mut errflag = false;
 	for s in args {
@@ -250,7 +253,10 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		if sub.is_some_and(|sub| !sub.ends_with(b"]"))
 			|| !params::isident(name, params::wide_idents_ctx(ctx))
 		{
-			ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			if !errflag {
+				ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			}
+			errflag = true;
 			returnval = 1;
 			continue;
 		}
@@ -278,12 +284,18 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		})?;
 		match r {
 			Ok(Some(false)) => {
-				ctx.usage(format!("{}: invalid element for unset", s.as_bstr()));
+				// zsh's operand holds a NUL at its `[` here: the name alone.
+				if !errflag {
+					ctx.usage(format!("{}: invalid element for unset", name.as_bstr()));
+				}
+				errflag = true;
 				returnval = 1;
 			},
 			Ok(_) => {},
 			Err(d) => {
-				ctx.diag(d);
+				if !errflag {
+					ctx.diag(d);
+				}
 				errflag = true;
 			},
 		}

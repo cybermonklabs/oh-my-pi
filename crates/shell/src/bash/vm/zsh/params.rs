@@ -921,9 +921,9 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 			// `typeset -U path`: the array side of a special tie is unique,
 			// marked on the record of its scalar, which holds its value.
 			if let Special::TiedArray(t) = sp
-				&& state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
-					.is_some_and(|v| v.attrs.contains(Attrs::ZSH_UNIQUE))
-			{
+				&& specials::tie_scalar(ex, t)?.var.is_some_and(|v| {
+					v.attrs.contains(Attrs::ZSH_UNIQUE) && !v.attrs.contains(Attrs::INVISIBLE)
+				}) {
 				p.flags = p.flags.with(PmFlags::UNIQUE);
 			}
 			return Ok(Some(p));
@@ -1824,6 +1824,20 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 		_ => pm,
 	};
 	let mut attrs = pm.flags.to_attrs(pm.width, pm.base);
+	// The array side's `typeset -U path` is marked on its scalar's record
+	// ([`set_flags`]); a value for the scalar keeps the mark of the record
+	// it replaces (the scalar's view drops it: see [`getparam_in`]). zsh
+	// 5.9: `typeset -U path; unset PATH; PATH=/a; path=(/a /a)` leaves
+	// `path` unique.
+	if matches!(pm.special, Some(Special::TiedScalar(_))) {
+		let marked = state::binding(&ex.k.root, ex.cx.store, ex.vp, &pm.name, level_for(pm))?
+			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_UNIQUE));
+		attrs = if marked {
+			attrs.with(Attrs::ZSH_UNIQUE)
+		} else {
+			attrs.without(Attrs::ZSH_UNIQUE)
+		};
+	}
 	let value = match &pm.value {
 		PValue::Scalar(s) => VarValue::Str(s.clone()),
 		PValue::Array(a) => {
@@ -2104,27 +2118,16 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &other, state::UnsetKeeps::AllScoped);
 	}
 	drop_shadowing_privates(ex, pm)?;
+	// zsh `arrfixenv` (from the unset): an unset `PATH` empties the command
+	// hash table (zsh 5.9: a command hashed before `unset PATH` is not
+	// found after it).
+	if pm.special == Some(Special::TiedScalar(specials::Tie::Path)) {
+		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+	}
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
 	// unset, with its flags (`export`, its type), so a later assignment
 	// exports it again.
-	if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
-		&& let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &pm.name)?.cloned()
-	{
-		let var = Var {
-			attrs: var
-				.attrs
-				.with(Attrs::INVISIBLE)
-				.without(Attrs::ZSH_DEFAULTED),
-			value: VarValue::Str(BString::default()),
-		};
-		state::edit_var(
-			&mut ex.k.root,
-			ex.cx.store,
-			ex.vp,
-			&pm.name,
-			Level::Dynamic,
-			state::VarEdit::Replace(var),
-		)?;
+	if kept_special(pm.special) && keep_unset(ex, &pm.name)? {
 		return Ok(());
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
@@ -2136,6 +2139,68 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	}
 	// zsh `unsetparam_pm` clears `PM_DECLARED` (like ksh, not bash).
 	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)
+}
+
+/// A special `unset` keeps (zsh `unsetparam_pm`): one stored as a plain
+/// parameter, and the scalar of a special tie, which holds its own value
+/// (`PATH`, `FPATH`, `CDPATH`, `MANPATH`, …; not `ZSH_EVAL_CONTEXT`, which
+/// the call stack gives). zsh 5.9's `PATH=$A; unset PATH; PATH=$C` exports
+/// `PATH` again (`${(t)PATH}` is `scalar-tied-export-special`).
+fn kept_special(sp: Option<Special>) -> bool {
+	match sp {
+		Some(Special::Plain(i)) => i != u8::MAX,
+		Some(Special::TiedScalar(t)) => t != specials::Tie::ZshEvalContext,
+		_ => false,
+	}
+}
+
+/// A special `unset` kept ([`kept_special`]) set again: its flags,
+/// `export` included, and, as [`create`] gives a new parameter, `export`
+/// under `ALLEXPORT` (zsh 5.9: `typeset +x PATH; unset path; setopt
+/// allexport; PATH=/a` exports `PATH`).
+///
+/// # Errors
+/// A store failure.
+fn revive_kept(ex: &mut Expander<'_, '_>, pm: &mut Param) -> X<()> {
+	pm.flags = pm.flags.without(PmFlags::UNSET);
+	if opt(ex, ZshOpt::Allexport)? && !pm.flags.intersects(PmFlags::ARRAY.with(PmFlags::HASHED)) {
+		pm.flags = pm.flags.with(PmFlags::EXPORTED);
+	}
+	Ok(())
+}
+
+/// Keep the visible binding of `name`, unset ([`Attrs::INVISIBLE`]), with
+/// its attributes (`export`, its type), as zsh keeps the node of a special
+/// it unsets; `false` when there is none.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub(super) fn keep_unset(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
+	let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?.cloned() else {
+		return Ok(false);
+	};
+	let var = unset_kept(var);
+	state::edit_var(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		name,
+		Level::Dynamic,
+		state::VarEdit::Replace(var),
+	)?;
+	Ok(true)
+}
+
+/// `var` as [`keep_unset`] keeps it: unset, no value, its attributes but
+/// `ZSH_DEFAULTED`.
+pub(super) fn unset_kept(var: Var) -> Var {
+	Var {
+		attrs: var
+			.attrs
+			.with(Attrs::INVISIBLE)
+			.without(Attrs::ZSH_DEFAULTED),
+		value: VarValue::Str(BString::default()),
+	}
 }
 
 /// Drop `attrs` from the visible variable `name` when it has them.
@@ -2873,6 +2938,18 @@ pub(super) fn assignsparam_meta(
 				store_param(ex, &pm)?;
 				created = true;
 			},
+			// A special `unset` kept ([`kept_special`]) is set again with its
+			// type and flags (`export`) before the element is assigned: zsh
+			// `createparam` reuses its node. zsh 5.9's `export PATH=/a;
+			// unset path; PATH[1,1]=/b` leaves a scalar `PATH=/b` exported.
+			Some(mut pm) if pm.flags.contains(PmFlags::UNSET) && kept_special(pm.special) => {
+				if pm.flags.contains(PmFlags::READONLY) {
+					return Err(readonly(name));
+				}
+				revive_kept(ex, &mut pm)?;
+				store_param(ex, &pm)?;
+				created = true;
+			},
 			Some(pm) if pm.flags.contains(PmFlags::UNSET) && !pm.flags.contains(PmFlags::DECLARED) => {
 				let pm = create_new(ex, name, PmFlags::ARRAY)?;
 				store_param(ex, &pm)?;
@@ -2932,10 +3009,10 @@ pub(super) fn assignsparam_meta(
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
-					// A stored special `unset` kept (`unsetparam_pm`): set
-					// again with its flags, `export` included.
-					Some(mut pm) if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX) => {
-						pm.flags = pm.flags.without(PmFlags::UNSET);
+					// A special `unset` kept ([`kept_special`]): set again
+					// with its flags, `export` included.
+					Some(mut pm) if kept_special(pm.special) => {
+						revive_kept(ex, &mut pm)?;
 						revived = Some(Value::of(pm));
 					},
 					_ => {
@@ -3410,15 +3487,15 @@ pub fn setnparam(
 	if was_unset {
 		v = None;
 	}
-	// A stored special `unset` kept (`unsetparam_pm`) is set again with
-	// its flags, `export` included.
+	// A special `unset` kept ([`kept_special`]) is set again with its
+	// flags, `export` included.
 	if v.is_none()
 		&& !sub
 		&& let Some(mut pm) = getparam(ex, name)?
 		&& pm.flags.contains(PmFlags::UNSET)
-		&& matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
+		&& kept_special(pm.special)
 	{
-		pm.flags = pm.flags.without(PmFlags::UNSET);
+		revive_kept(ex, &mut pm)?;
 		v = Some(Value::of(pm));
 	}
 	let mut v = if let Some(v) = v {

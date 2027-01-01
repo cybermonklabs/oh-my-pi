@@ -3,9 +3,11 @@
 //! `zshexit` hooks and `zsh_directory_name` run in the current shell.
 //! Expected output comes from `/bin/zsh -f -c` 5.9 with the same files.
 
+use std::sync::{Arc, Mutex};
+
 use crate::{
-	bash::{ModeId, Script, ShellInit},
-	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+	bash::{ModeId, Script, ShellInit, SpawnSpec},
+	testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init},
 };
 
 /// Run `src` as `zsh -f -c src` with `/tmp/pz/sf.zsh` (prints its
@@ -272,6 +274,505 @@ fn misc_started_as_sh_has_no_zsh_only_specials_and_no_ties() {
 			0
 		)
 	);
+}
+
+/// Run `src` as zsh with an external `p` in `/aa` and `/cc`: stdout, and
+/// for each external started, in order, the value of `name` in its
+/// environment (`-` where it has none).
+fn zsh_env(src: &str, name: &'static str) -> (String, Vec<String>) {
+	let fs = MemFs::new();
+	for d in ["aa", "cc"] {
+		fs.add_file(&format!("/{d}/p"), b"", 0o755);
+	}
+	let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+	let log = Arc::clone(&seen);
+	let host = FakeHost::new()
+		.with_fs(fs)
+		.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+			let v = spec
+				.env
+				.get(name.as_bytes())
+				.map_or_else(|| "-".to_owned(), ToString::to_string);
+			log.lock().expect("env log").push(v);
+			Err(std::io::Error::other("spawned"))
+		}));
+	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	let mut rig = Rig::new(host, init);
+	rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+	let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+	let env = seen.lock().expect("env log").clone();
+	(out, env)
+}
+
+/// zsh 5.9 keeps the scalar of a special tie through `unset` (of either
+/// side), unset, with its flags: a later value is exported again (zsh's
+/// `unsetparam_pm` keeps the node of a special). After `export PATH=/aa;
+/// unset PATH`, `PATH=/cc` (also `path=(/cc)`, `PATH+=/cc`, `typeset
+/// PATH=/cc`, `PATH[1,1]=/cc`, the assignment in a function, a second
+/// `unset`, a `typeset PATH` while unset) gives `${(t)PATH}`
+/// `scalar-tied-export-special`, and an external started then gets
+/// `PATH=/cc`; so do `FPATH`, `MANPATH` and `CDPATH`, the exported local
+/// `PATH` of a function (the global one stays unexported), and an
+/// arithmetic assignment (`(( MANPATH = 5 ))` keeps the scalar). A value
+/// for a kept scalar that `typeset +x` left unexported is exported under
+/// `ALLEXPORT`, as a new parameter is. While unset it stays out of the
+/// environment, `typeset -p PATH` prints nothing with status 0, and
+/// `export PATH` or `typeset PATH` leaves it unset. The join removed the
+/// scalar's binding at the unset, so the new value was not exported
+/// (`scalar-tied-special`, no `PATH` in the external's environment; the
+/// arithmetic assignment made an `integer-tied-special`, the element
+/// assignment an `array-tied-special`), `typeset -p PATH` failed with `no
+/// such variable` and `export PATH` or `typeset PATH` set it, empty. The
+/// controls read the same at the join: an assignment with no unset before
+/// it, an unset of a `PATH` that `typeset +x` left unexported, the unset
+/// scalar out of the environment and the command search, and `export
+/// PATH` while unset, which exports the next value itself. One assertion
+/// holds every case.
+#[test]
+fn an_unset_tie_scalar_keeps_its_export_flag() {
+	let x = "scalar-tied-export-special\n";
+	let cases: [(&str, &str, &str, &[&str]); 23] = [
+		// Controls.
+		("PATH", "export PATH=/aa; PATH=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		(
+			"PATH",
+			"typeset +x PATH; PATH=/aa; unset PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			"scalar-tied-special\n",
+			&["-"],
+		),
+		("PATH", "export PATH=/aa; unset PATH; /cc/p", "", &["-"]),
+		("PATH", "export PATH=/aa; unset PATH; p; print -r -- st=$?", "st=127\n", &[]),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; export PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		// The export flag kept.
+		("PATH", "export PATH=/aa; unset PATH; PATH=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset path; PATH=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset PATH; path=(/cc); print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset PATH; PATH+=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset PATH; typeset PATH=/cc; print -r -- ${(t)PATH}; p", x, &[
+			"/cc",
+		]),
+		(
+			"PATH",
+			r#"export PATH=/aa; unset path; PATH[1,1]=/cc; print -r -- "${(t)PATH}/$PATH"; p"#,
+			"scalar-tied-export-special//cc\n",
+			&["/cc"],
+		),
+		(
+			"PATH",
+			r#"export PATH=/aa; unset PATH; PATH[1]=/cc; print -r -- "${(t)PATH}/$PATH"; p"#,
+			"scalar-tied-export-special//cc\n",
+			&["/cc"],
+		),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; g() { PATH=/cc; }; g; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; unset PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; typeset PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		(
+			"FPATH",
+			"PATH=/cc; export FPATH=/aa; unset FPATH; FPATH=/bb; print -r -- ${(t)FPATH}; p",
+			x,
+			&["/bb"],
+		),
+		(
+			"MANPATH",
+			"PATH=/cc; export MANPATH=/aa; unset manpath; MANPATH=/bb; print -r -- ${(t)MANPATH}; p",
+			x,
+			&["/bb"],
+		),
+		(
+			"CDPATH",
+			"PATH=/cc; export CDPATH=/aa; unset cdpath; CDPATH=/bb; print -r -- ${(t)CDPATH}; p",
+			x,
+			&["/bb"],
+		),
+		(
+			"PATH",
+			"typeset +x PATH; PATH=/aa; f() { local PATH=/aa; export PATH; unset PATH; PATH=/cc; p; \
+			 }; f; /aa/p; print -r -- ${(t)PATH}",
+			"scalar-tied-special\n",
+			&["/cc", "-"],
+		),
+		(
+			"MANPATH",
+			"PATH=/cc; export MANPATH=/aa; unset MANPATH; (( MANPATH = 5 )); print -r -- \
+			 ${(t)MANPATH} $MANPATH; p",
+			"scalar-tied-export-special 5\n",
+			&["5"],
+		),
+		// Exported under `ALLEXPORT`.
+		(
+			"PATH",
+			"typeset +x PATH; PATH=/aa; unset path; setopt allexport; PATH=/cc; print -r -- \
+			 ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		(
+			"FPATH",
+			"PATH=/cc; typeset +x FPATH; FPATH=/aa; unset fpath; setopt allexport; FPATH=/bb; print \
+			 -r -- ${(t)FPATH}; p",
+			x,
+			&["/bb"],
+		),
+		// While unset.
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; typeset -p PATH; print -r -- st=$? x${(t)PATH}x ${+PATH}; \
+			 export PATH; print -r -- x${(t)PATH}x ${+PATH}; typeset PATH; print -r -- ${+PATH}",
+			"st=0 xx 0\nxx 0\n0\n",
+			&[],
+		),
+	];
+	let seen: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(name, src, ..)| zsh_env(src, name))
+		.collect();
+	let want: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(_, _, out, env)| ((*out).to_owned(), env.iter().map(|&e| e.to_owned()).collect()))
+		.collect();
+	assert_eq!(seen, want, "five controls, then the kept export flag, then the unset scalar");
+}
+
+/// zsh 5.9 takes a parameter out of the environment of commands while a
+/// local of its name hides it, also after an `unset` of that local (zsh
+/// `createparam` deletes the outer parameter's environment entry): after
+/// `export PATH=/aa; f() { local PATH=/cc; unset path; … }`, a command
+/// started in `f` gets no `PATH`, and one started after `f` gets `/aa`;
+/// so with `unset PATH`, an exported local, a local `path`, a local
+/// `FPATH`, a command in a function `f` calls, and a plain `FOO`. The
+/// join kept a local `unset` left as a hidden binding out of the count,
+/// so the command got the outer value. The control: a value for the
+/// exported local after its `unset`, which the command gets. One
+/// assertion holds every case.
+#[test]
+fn an_unset_local_hides_the_outer_value_from_commands() {
+	let cases: [(&str, &str, &str, &[&str]); 8] = [
+		// Control.
+		(
+			"PATH",
+			"export PATH=/aa; f() { local -x PATH=/cc; unset PATH; PATH=/cc; p; }; f; p",
+			"",
+			&["/cc", "/aa"],
+		),
+		// The outer value hidden.
+		(
+			"PATH",
+			r#"export PATH=/aa; f() { local PATH=/cc; export PATH; unset path; print -r -- "${+PATH}/${+path}"; /cc/p; }; f; /aa/p"#,
+			"0/0\n",
+			&["-", "/aa"],
+		),
+		("PATH", "export PATH=/aa; f() { local PATH=/cc; unset PATH; /cc/p; }; f; /aa/p", "", &[
+			"-", "/aa",
+		]),
+		(
+			"PATH",
+			"export PATH=/aa; f() { local PATH=/cc; unset path; /cc/p; PATH=/cc; /cc/p; }; f; /aa/p",
+			"",
+			&["-", "-", "/aa"],
+		),
+		("PATH", "export PATH=/aa; f() { local path=(/cc); unset path; /cc/p; }; f; p", "", &[
+			"-", "/aa",
+		]),
+		(
+			"FPATH",
+			"PATH=/aa; export FPATH=/aa; f() { local FPATH=/cc; unset fpath; p; }; f; p",
+			"",
+			&["-", "/aa"],
+		),
+		(
+			"PATH",
+			"export PATH=/aa; f() { local PATH=/cc; unset PATH; g; }; g() { /aa/p; }; f",
+			"",
+			&["-"],
+		),
+		("FOO", "PATH=/aa; export FOO=/o; f() { local FOO=/i; unset FOO; p; }; f; p", "", &[
+			"-", "/o",
+		]),
+	];
+	let seen: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(name, src, ..)| zsh_env(src, name))
+		.collect();
+	let want: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(_, _, out, env)| ((*out).to_owned(), env.iter().map(|&e| e.to_owned()).collect()))
+		.collect();
+	assert_eq!(seen, want, "one control, then the hidden outer value");
+}
+
+/// zsh 5.9 empties the command hash table when either side of `PATH` is
+/// unset (zsh `arrfixenv`): `export PATH=/aa; p; unset path; p` finds no
+/// `p` the second time (status 127, `command not found`). The join kept
+/// `p` hashed and started `/aa/p` with no `PATH`. The control: `unset
+/// fpath` leaves the table as it is. One assertion holds every case.
+#[test]
+fn an_unset_path_empties_the_command_hash() {
+	let cases: [(&str, &str, &str, &[&str]); 3] = [
+		// Control.
+		("PATH", "export PATH=/aa; p; unset fpath; p", "", &["/aa", "/aa"]),
+		// The table emptied.
+		("PATH", "export PATH=/aa; p; unset path; p; print -r -- st=$?", "st=127\n", &["/aa"]),
+		("PATH", "export PATH=/aa; p; unset PATH; p; print -r -- st=$?", "st=127\n", &["/aa"]),
+	];
+	let seen: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(name, src, ..)| zsh_env(src, name))
+		.collect();
+	let want: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(_, _, out, env)| ((*out).to_owned(), env.iter().map(|&e| e.to_owned()).collect()))
+		.collect();
+	assert_eq!(seen, want, "one control, then the emptied table");
+}
+
+/// A `typeset -h` local of a special tie's scalar is an ordinary
+/// parameter hiding the special; the array side stays the special's. zsh
+/// 5.9: `export PATH=/aa; f() { typeset -h PATH=/l; … }` reads `$path` as
+/// `/aa` in `f`, a value for `path` sets the special (`$PATH` is `/l` in
+/// `f` and the new value after it), `typeset -U path` before `f` still
+/// marks `path` in it, `unset PATH` unsets only the local, and `unset
+/// path` unsets the special, whose global node zsh removes (`inner /l
+/// 0`, then `outer missing 0`; a later `PATH=/cc` is not exported). The
+/// join took the local as the array's scalar for all of these. The
+/// control: a `typeset -h` local of the array side, with `unset PATH`.
+/// One assertion holds every case.
+#[test]
+fn a_hidden_local_leaves_the_tie_array_on_the_special() {
+	let cases: [(&str, &str, &str, &[&str]); 6] = [
+		// Control.
+		(
+			"PATH",
+			r#"export PATH=/aa; f() { typeset -h path=(/l); unset PATH; print -r -- "$path ${+PATH}"; }; f; print -r -- "${PATH-missing} ${+path}""#,
+			"/l 0\nmissing 0\n",
+			&[],
+		),
+		// The array side on the special.
+		(
+			"PATH",
+			"export PATH=/aa; f() { typeset -h PATH=/l; print -r -- $path; path=(/cc); print -r -- \
+			 $PATH; }; f; print -r -- $PATH; p",
+			"/aa\n/l\n/cc\n",
+			&["/cc"],
+		),
+		(
+			"PATH",
+			r#"export PATH=/aa; f() { typeset -h PATH=/l; unset PATH; print -r -- "${+PATH} $path"; }; f; print -r -- $PATH"#,
+			"0 /aa\n/aa\n",
+			&[],
+		),
+		(
+			"PATH",
+			r#"export PATH=/aa; f() { typeset -h PATH=/l; unset path; print -r -- "inner $PATH ${+path}"; }; f; print -r -- "outer ${PATH-missing} ${+path}""#,
+			"inner /l 0\nouter missing 0\n",
+			&[],
+		),
+		("PATH", "export PATH=/aa; f() { typeset -h PATH=/l; unset path; }; f; PATH=/cc; p", "", &[
+			"-",
+		]),
+		(
+			"PATH",
+			"export PATH=/aa; typeset -U path; f() { typeset -h PATH=/l; print -r -- ${(t)path}; \
+			 path=(/aa /aa); print -r -- $path; }; f; print -r -- $PATH",
+			"array-tied-unique-special\n/aa\n/aa\n",
+			&[],
+		),
+	];
+	let seen: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(name, src, ..)| zsh_env(src, name))
+		.collect();
+	let want: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(_, _, out, env)| ((*out).to_owned(), env.iter().map(|&e| e.to_owned()).collect()))
+		.collect();
+	assert_eq!(seen, want, "one control, then the array side on the special");
+}
+
+/// zsh 5.9's `unset` of a special tie's array side also unsets its
+/// scalar, so a read-only scalar refuses it: `export PATH=/aa; readonly
+/// PATH; (unset path; print reached)` prints `read-only variable: PATH`
+/// and not `reached`; so with `FPATH`, and with a read-only local `PATH`.
+/// `unset PATH path` and `unset path PATH` say it once. The join unset
+/// the array without the check. The control: `unset PATH` of the
+/// read-only scalar itself. One assertion holds every case.
+#[test]
+fn an_array_side_unset_refuses_a_read_only_scalar() {
+	let cases: [(&str, &str, &str); 5] = [
+		// Control.
+		(
+			"export PATH=/aa; readonly PATH; (unset PATH; print -r -- reached); print -r -- $PATH",
+			"/aa\n",
+			"zsh:1: read-only variable: PATH\n",
+		),
+		// Refused.
+		(
+			"export PATH=/aa; readonly PATH; (unset path; print -r -- reached); print -r -- $PATH",
+			"/aa\n",
+			"zsh:1: read-only variable: PATH\n",
+		),
+		(
+			"readonly FPATH; (unset fpath; print -r -- reached); print -r -- ${(t)fpath}",
+			"array-tied-special\n",
+			"zsh:1: read-only variable: FPATH\n",
+		),
+		(
+			"f() { local PATH=/aa; readonly PATH; unset path; print -r -- reached; }; (f); print -r \
+			 -- end",
+			"end\n",
+			"f: read-only variable: PATH\n",
+		),
+		(
+			"typeset -r PATH=/r; (unset PATH path; print -r -- reached); (unset path PATH; print -r \
+			 -- r2); print -r -- end",
+			"end\n",
+			"zsh:1: read-only variable: PATH\nzsh:1: read-only variable: PATH\n",
+		),
+	];
+	let seen: Vec<(String, String)> = cases
+		.iter()
+		.map(|(src, ..)| {
+			let (out, err, _) = zsh(src);
+			(out, err)
+		})
+		.collect();
+	let want: Vec<(String, String)> = cases
+		.iter()
+		.map(|(_, out, err)| ((*out).to_owned(), (*err).to_owned()))
+		.collect();
+	assert_eq!(seen, want, "one control, then the refused unset");
+}
+
+/// zsh 5.9's `unset` reports an operand's error with `zerr` or `zerrnam`,
+/// which print nothing once one error is reported: `typeset -r X=1 Y=2;
+/// unset X Y` names only `X`. An invalid name or element is such an
+/// error too, so the command line is abandoned after it (`unset 1bad;
+/// print reached` prints no `reached` and ends with status 1), and the
+/// element message names the parameter alone (`i: invalid element for
+/// unset`). The join printed each error and went on after an invalid
+/// name. The control: two `unset` commands, each with its own message.
+/// One assertion holds every case.
+#[test]
+fn an_unset_reports_only_its_first_error() {
+	let cases: [(&str, &str, &str, i32); 8] = [
+		// Control.
+		(
+			"typeset -r X=1; (unset X); (unset X); print -r -- end",
+			"end\n",
+			"zsh:1: read-only variable: X\nzsh:1: read-only variable: X\n",
+			0,
+		),
+		// The first error only.
+		(
+			"typeset -r X=1 Y=2; (unset X Y; print -r -- reached); print -r -- end",
+			"end\n",
+			"zsh:1: read-only variable: X\n",
+			0,
+		),
+		(
+			"typeset -r X=1; (unset X 1bad; print -r -- reached); print -r -- end",
+			"end\n",
+			"zsh:1: read-only variable: X\n",
+			0,
+		),
+		(
+			"typeset -r X=1; (unset 1bad X; print -r -- reached); print -r -- end",
+			"end\n",
+			"zsh:unset:1: 1bad: invalid parameter name\n",
+			0,
+		),
+		(
+			"(unset 1bad; print -r -- reached); print -r -- end",
+			"end\n",
+			"zsh:unset:1: 1bad: invalid parameter name\n",
+			0,
+		),
+		("unset 1bad; print -r -- reached", "", "zsh:unset:1: 1bad: invalid parameter name\n", 1),
+		(
+			"a=(1 2); (unset 'a[1' 'a[2'; print -r -- reached); print -r -- $a",
+			"1 2\n",
+			"zsh:unset:1: a[1: invalid parameter name\n",
+			0,
+		),
+		(
+			"integer i=3; (unset 'i[1]' 'i[2]'; print -r -- reached); print -r -- $i",
+			"3\n",
+			"zsh:unset:1: i: invalid element for unset\n",
+			0,
+		),
+	];
+	let seen: Vec<(String, String, i32)> = cases.iter().map(|(src, ..)| zsh(src)).collect();
+	let want: Vec<(String, String, i32)> = cases
+		.iter()
+		.map(|(_, out, err, st)| ((*out).to_owned(), (*err).to_owned(), *st))
+		.collect();
+	assert_eq!(seen, want, "one control, then the first error only");
+}
+
+/// `typeset -U path` marks the array side unique; a value for `PATH` keeps
+/// the mark (zsh 5.9: `typeset -U path; PATH=/aa:/aa:/cc; path=(/aa /aa
+/// /cc)` gives `array-tied-unique-special` and `PATH=/aa:/cc`), also after
+/// `unset PATH` or `unset path`. The join dropped the mark at the value
+/// for `PATH`. The control: `path=(…)` after `unset path` with no value
+/// for `PATH` between. One assertion holds every case.
+#[test]
+fn a_scalar_value_keeps_the_unique_mark_of_the_array_side() {
+	let cases: [(&str, &str, &str, &[&str]); 4] = [
+		// Control.
+		(
+			"PATH",
+			r#"export PATH=/aa; typeset -U path; unset path; path=(/aa /aa /cc); print -r -- "${(t)path} $PATH"; p"#,
+			"array-tied-unique-special /aa:/cc\n",
+			&["/aa:/cc"],
+		),
+		// The mark kept.
+		(
+			"PATH",
+			r#"export PATH=/aa; typeset -U path; PATH=/aa:/aa:/cc; path=(/aa /aa /cc); print -r -- "${(t)path} $PATH"; p"#,
+			"array-tied-unique-special /aa:/cc\n",
+			&["/aa:/cc"],
+		),
+		(
+			"PATH",
+			r#"export PATH=/aa; typeset -U path; unset PATH; PATH=/aa:/aa:/cc; path=(/aa /aa /cc); print -r -- "${(t)path} $PATH"; p"#,
+			"array-tied-unique-special /aa:/cc\n",
+			&["/aa:/cc"],
+		),
+		(
+			"PATH",
+			r#"export PATH=/aa; typeset -U path; unset path; PATH=/aa:/aa:/cc; print -r -- "${(t)path} $PATH"; p"#,
+			"array-tied-unique-special /aa:/aa:/cc\n",
+			&["/aa:/aa:/cc"],
+		),
+	];
+	let seen: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(name, src, ..)| zsh_env(src, name))
+		.collect();
+	let want: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(_, _, out, env)| ((*out).to_owned(), env.iter().map(|&e| e.to_owned()).collect()))
+		.collect();
+	assert_eq!(seen, want, "one control, then the kept mark");
 }
 
 #[test]
