@@ -255,7 +255,6 @@ fn reverse_lines(
 			let read = BLOCK.max(end).min(max_window - end).min(start);
 			if window.len() < read + end {
 				// Exactly: amortized growth would double the window past it.
-				window.reserve_exact(read + end - window.len());
 				window.resize(read + end, 0);
 			}
 			held::keep_within(
