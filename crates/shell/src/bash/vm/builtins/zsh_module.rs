@@ -422,7 +422,7 @@ fn zfmt(fmt: &str, args: &[&[u8]]) -> BString {
 /// (`mbrtowc`), whatever `MULTIBYTE` says.
 fn nice_charset(ctx: &mut Ctx<'_, '_>) -> Result<Charset, Need> {
 	let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
-	Ok(Charset { utf8, ..charset(ctx)? })
+	charset(ctx).map(|c| Charset { utf8: utf8 && c.utf8, ..c })
 }
 
 /// Message text `s` as zsh's `zerrmsg` prints it: every argument goes
