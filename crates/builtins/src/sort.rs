@@ -4828,7 +4828,7 @@ impl SortError {
 	fn named(self, file: &OsStr) -> Self {
 		match self {
 			Self::TooLong { file: None, error } => {
-				Self::TooLong { file: Some(file.to_owned()), error }
+				Self::TooLong { file: None, error }
 			},
 			error => error,
 		}
