@@ -119,7 +119,7 @@ import {
 import type { SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
-import { closeSession } from "./registry/session-close";
+import { closeSession, isModelClientShutdownOnly, sessionEndFailures } from "./registry/session-close";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import {
@@ -2755,7 +2755,11 @@ export async function runRootCommand(
 		try {
 			validateToolNames(initialArgs.tools, sessionToolNames);
 		} catch (error) {
-			await session.dispose();
+			// A model client that failed to shut down lost nothing of the session: report it, and keep the usage error.
+			await session.dispose().catch((disposeError: unknown) => {
+				if (!isModelClientShutdownOnly(disposeError)) throw disposeError;
+				for (const failure of sessionEndFailures(disposeError)) process.stderr.write(`${errorMessage(failure)}\n`);
+			});
 			// Without a working eval backend `--tools eval` fails here: carry the interpreter diagnosis.
 			const evalWarning = sessionToolNames.includes("eval") ? undefined : await pythonEvalWarningPromise;
 			if (evalWarning && error instanceof CliUsageError) {
