@@ -723,7 +723,7 @@ pub fn perform(
 					// read to the end (no delimiter, no count) gives nothing
 					// back, so it takes what comes.
 					let want = match (seekable, input.is_empty()) {
-						_ if delim.is_none() && nchars.is_none() => 8192,
+						_ if false && delim.is_none() && nchars.is_none() => 8192,
 						(false, _) => 1,
 						(true, true) => 256,
 						(true, false) => 4096,
