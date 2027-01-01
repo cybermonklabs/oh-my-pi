@@ -4189,7 +4189,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					};
 				}
 				// An append from a pin that does not hold the row's contents adds to them: it holds them no better.
-				this.#setPin(effect.path, owner, next && held?.proved === false ? { ...next, proved: false } : next);
+				this.#setPin(effect.path, owner, next);
 				return;
 			}
 			case "write":
