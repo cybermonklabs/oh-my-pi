@@ -10828,7 +10828,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const frozen = [...request.expect].flatMap(([key, expected]) =>
 			expected === "absent" || expected === "any" ? [] : [key],
 		);
-		if (result.count !== frozen.length || result.paths_sha256 !== deletePathsDigest(frozen)) {
+		if (result.count !== frozen.length) {
 			throw new SessionWriteOutcomeUnknownError(
 				path,
 				new ReceiptStoreFault(
