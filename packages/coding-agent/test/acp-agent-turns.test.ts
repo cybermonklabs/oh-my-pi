@@ -20,7 +20,9 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/exten
 import { ACP_BOOTSTRAP_RACE_GUARD_MS, AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
@@ -1100,6 +1102,337 @@ describe("ACP agent turns that end early", () => {
 		await Bun.sleep(50);
 		expect(harness.reportKinds()).toEqual(["start", "end"]);
 	});
+});
+
+describe("ACP stop while messages wait for the model", () => {
+	/** Longer than any delay with which a settled session starts a run. */
+	const QUIET_MS = 1_000;
+	const TEXT = "CHANGE COURSE";
+
+	/** Sends `TEXT` into the run that streams, on one of the ways in which a message can reach it. */
+	const send = {
+		"a client's message": async (harness: Harness) => {
+			expect(
+				await harness.agent.extMethod("_session/steering", {
+					sessionId: harness.sessionId,
+					prompt: [{ type: "text", text: TEXT }],
+				}),
+			).toEqual({ outcome: "injected", queue: "steering" });
+		},
+		"a plugin's steering": async (harness: Harness) => harness.card(TEXT, "steer"),
+		"a plugin's aside": async (harness: Harness) => harness.card(TEXT, "aside"),
+		"a peer's message": async (harness: Harness) => {
+			await harness.session.deliverIrcMessage({ id: "peer-1", from: "Peer", to: OWNER, body: TEXT, ts: Date.now() });
+		},
+	};
+
+	/** How many times each model request held `TEXT`. */
+	const copies = (harness: Harness): number[] =>
+		harness.mock.calls.map(call => JSON.stringify(call.context.messages).split(TEXT).length - 1);
+
+	// `session/cancel` is the one way in which a client ends a turn, and it says nothing of who asked for that.
+	const stops = [
+		{ client: "takes agent turns", omp: AGENT_TURNS, turn: "a prompted turn" },
+		{ client: "takes agent turns", omp: AGENT_TURNS, turn: "an agent turn" },
+		{ client: "takes no agent turns", omp: undefined, turn: "a prompted turn" },
+	] as const;
+	const waiting = Object.keys(send) as Array<keyof typeof send>;
+
+	it.each(stops.flatMap(stop => waiting.map(waits => ({ ...stop, waits }))))(
+		"stays idle after the stop of $turn and gives $waits to the next prompt once, for a client that $client",
+		async ({ omp, turn, waits }) => {
+			const held = heldResponse("never sent");
+			const harness = await openSession({ omp, responses: [held.handler, { content: ["next answer"] }] });
+			const answer = turn === "a prompted turn" ? harness.prompt("go") : undefined;
+			if (!answer) harness.card("CARD");
+			await held.started();
+			await send[waits](harness);
+			await harness.agent.cancel({ sessionId: harness.sessionId });
+			held.release();
+			if (answer) expect((await answer).stopReason).toBe("cancelled");
+			else await harness.turnEnds(1);
+			await harness.settled();
+			await Bun.sleep(QUIET_MS);
+			expect(copies(harness)).toEqual([0]);
+
+			expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+			await harness.settled();
+			await Bun.sleep(QUIET_MS);
+			expect(copies(harness)).toEqual([0, 1]);
+			expect(harness.reportKinds()).toEqual(answer ? [] : ["start", "end"]);
+		},
+	);
+
+	it("starts a run for a message that comes after the stop, which takes the one that waited along", async () => {
+		const held = heldResponse("never sent");
+		const harness = await openSession({ omp: AGENT_TURNS, responses: [held.handler, { content: ["card answer"] }] });
+		const answer = harness.prompt("go");
+		await held.started();
+		await send["a client's message"](harness);
+		await harness.agent.cancel({ sessionId: harness.sessionId });
+		held.release();
+		await answer;
+		await harness.settled();
+		harness.card("LATER");
+		await harness.turnEnds(1);
+		await harness.settled();
+		expect(copies(harness)).toEqual([0, 1]);
+		expect(JSON.stringify(harness.mock.calls[1].context.messages)).toContain("LATER");
+	});
+
+	it("gives what waited to the prompt that replaces a running one, and starts no run of its own", async () => {
+		const held = heldResponse("never sent");
+		const harness = await openSession({ omp: AGENT_TURNS, responses: [held.handler, { content: ["next answer"] }] });
+		const replaced = harness.prompt("go");
+		await held.started();
+		await send["a client's message"](harness);
+		const next = harness.prompt("do this instead");
+		expect((await replaced).stopReason).toBe("cancelled");
+		held.release();
+		expect((await next).stopReason).toBe("end_turn");
+		await harness.settled();
+		await Bun.sleep(QUIET_MS);
+		expect(copies(harness)).toEqual([0, 1]);
+		expect(harness.reports()).toEqual([]);
+	});
+
+	it("stays idle after the stop of an agent turn that a peer's message starts, while the turn still prepares, and gives the message to the next prompt once", async () => {
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let hold = true;
+		const harness = await openSession({
+			omp: AGENT_TURNS,
+			responses: [{ content: ["next answer"] }],
+			extension: pi => {
+				pi.on("before_agent_start", async () => {
+					if (!hold) return;
+					hold = false;
+					preparing.resolve();
+					await release.promise;
+				});
+			},
+		});
+		cleanups.push(release.resolve);
+		await send["a peer's message"](harness);
+		await withTimeout(preparing.promise, WAIT_MS, "the peer's turn never prepared");
+		const stopped = harness.agent.cancel({ sessionId: harness.sessionId });
+		release.resolve();
+		await stopped;
+		await harness.settled();
+		await Bun.sleep(QUIET_MS);
+		expect(copies(harness)).toEqual([]);
+
+		expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+		await harness.settled();
+		await Bun.sleep(QUIET_MS);
+		expect(copies(harness)).toEqual([1]);
+	});
+
+	it.each([
+		{ client: "takes agent turns", omp: AGENT_TURNS },
+		{ client: "takes no agent turns", omp: undefined },
+	])(
+		"stays idle after a stop between turns while a peer's message waits to start one, and gives it to the next prompt once, for a client that $client",
+		async ({ omp }) => {
+			const harness = await openSession({ omp, responses: [{ content: ["next answer"] }] });
+			await send["a peer's message"](harness);
+			expect(harness.session.isStreaming).toBe(false);
+			await harness.agent.cancel({ sessionId: harness.sessionId });
+			await harness.settled();
+			// The message's delivery window, about a second from its delivery, closes within the first of these.
+			await Bun.sleep(2 * QUIET_MS);
+			expect(copies(harness)).toEqual([]);
+			expect(harness.reports()).toEqual([]);
+
+			expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+			await harness.settled();
+			await Bun.sleep(QUIET_MS);
+			expect(copies(harness)).toEqual([1]);
+		},
+	);
+
+	/** Waits until the idle delivery of a peer's message has taken it, so a transition that is open holds it. */
+	const peerTaken = () => {
+		const taken = Promise.withResolvers<void>();
+		const drain = IrcBridge.prototype.drainIdleWakes;
+		const spy = spyOn(IrcBridge.prototype, "drainIdleWakes").mockImplementation(function (this: IrcBridge) {
+			const records = drain.call(this);
+			if (records.some(record => JSON.stringify(record).includes(TEXT))) taken.resolve();
+			return records;
+		});
+		cleanups.push(() => spy.mockRestore());
+		return withTimeout(taken.promise, WAIT_MS, "the peer's message never left its queue");
+	};
+
+	it.each(
+		[false, true].flatMap(stop =>
+			(["a peer's message", "a plugin's steering", "a plugin's aside"] as const).map(waits => ({ stop, waits })),
+		),
+	)(
+		"with a stop: $stop, gives $waits that a refused new session held to a run of its own only without the stop",
+		async ({ stop, waits }) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const harness = await openSession({
+				omp: AGENT_TURNS,
+				responses: [{ content: ["own answer"] }, { content: ["next answer"] }],
+			});
+			const detach = spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders").mockImplementationOnce(async () => {
+				entered.resolve();
+				await release.promise;
+				throw new Error("new session refused");
+			});
+			cleanups.push(() => detach.mockRestore(), release.resolve);
+			const reset = harness.session.newSession().catch((error: Error) => error.message);
+			await withTimeout(entered.promise, WAIT_MS, "the new session never began");
+			if (waits === "a peer's message") {
+				const taken = peerTaken();
+				await send[waits](harness);
+				await taken;
+			} else await send[waits](harness);
+			if (stop) await harness.agent.cancel({ sessionId: harness.sessionId });
+			release.resolve();
+			expect(await reset).toBe("new session refused");
+			await harness.settled();
+			await Bun.sleep(2 * QUIET_MS);
+			expect(copies(harness)).toEqual(stop ? [] : [1]);
+
+			expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+			await harness.settled();
+			expect(copies(harness).at(-1)).toBe(1);
+			expect(copies(harness)).toHaveLength(stop ? 1 : 2);
+		},
+	);
+
+	it.each([false, true])(
+		"with a stop: %p, gives a peer's message that a refused switch of the session put back to a run of its own only without the stop",
+		async stop => {
+			const flushing = Promise.withResolvers<void>();
+			const flushed = Promise.withResolvers<void>();
+			const loading = Promise.withResolvers<void>();
+			const loaded = Promise.withResolvers<void>();
+			const harness = await openSession({
+				omp: AGENT_TURNS,
+				responses: [{ content: ["own answer"] }, { content: ["next answer"] }],
+			});
+			const manager = harness.session.sessionManager;
+			const flushBeforeLeaving = manager.flushBeforeLeaving.bind(manager);
+			const flush = spyOn(manager, "flushBeforeLeaving").mockImplementationOnce(async () => {
+				flushing.resolve();
+				await flushed.promise;
+				await flushBeforeLeaving();
+			});
+			const load = spyOn(manager, "setSessionFile").mockImplementationOnce(async () => {
+				loading.resolve();
+				await loaded.promise;
+				throw new Error("switch refused");
+			});
+			cleanups.push(
+				() => flush.mockRestore(),
+				() => load.mockRestore(),
+				flushed.resolve,
+				loaded.resolve,
+			);
+			const switching = harness.session
+				.switchSession(path.join(manager.getCwd(), "refused.jsonl"), { keepModel: true })
+				.catch((error: Error) => error.message);
+			await withTimeout(flushing.promise, WAIT_MS, "the switch never began");
+			await send["a peer's message"](harness);
+			flushed.resolve();
+			// The switch has taken what waited by now, to put it back if it is refused.
+			await withTimeout(loading.promise, WAIT_MS, "the switch never loaded");
+			if (stop) await harness.agent.cancel({ sessionId: harness.sessionId });
+			loaded.resolve();
+			expect(await switching).toBe("switch refused");
+			await harness.settled();
+			await Bun.sleep(2 * QUIET_MS);
+			expect(copies(harness)).toEqual(stop ? [] : [1]);
+
+			expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+			await harness.settled();
+			expect(copies(harness).at(-1)).toBe(1);
+			expect(copies(harness)).toHaveLength(stop ? 1 : 2);
+		},
+	);
+
+	it("takes a stop while a switch of the session holds a prompt of its hook, which gets its turn once after the switch", async () => {
+		const prompted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const harness = await openSession({
+			omp: AGENT_TURNS,
+			responses: [{ content: ["first answer"] }, { content: ["second answer"] }],
+			extension: pi => {
+				pi.on("session_switch", async () => {
+					pi.sendUserMessage(TEXT);
+					prompted.resolve();
+					await release.promise;
+				});
+			},
+		});
+		cleanups.push(release.resolve);
+		const manager = harness.session.sessionManager;
+		const switching = harness.session.switchSession(path.join(manager.getCwd(), "next.jsonl"), { keepModel: true });
+		await withTimeout(prompted.promise, WAIT_MS, "the hook never sent its prompt");
+		// The prompt waits for the end of the switch.
+		expect(harness.session.queuedMessageCount).toBe(1);
+		await harness.agent.cancel({ sessionId: harness.sessionId });
+		release.resolve();
+		expect(await switching).toBe(true);
+		await harness.turnEnds(1);
+		await harness.settled();
+		expect(copies(harness)).toEqual([1]);
+
+		expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+		await harness.settled();
+		expect(copies(harness)).toEqual([1, 1]);
+	});
+
+	it.each(
+		[false, true].flatMap(stop =>
+			(["a peer's message", "a plugin's steering"] as const).map(waits => ({ stop, waits })),
+		),
+	)(
+		"with a stop: $stop, gives $waits that came during a turn, and that a refused switch of the session put back, to a run of its own only without the stop",
+		async ({ stop, waits }) => {
+			const loading = Promise.withResolvers<void>();
+			const loaded = Promise.withResolvers<void>();
+			const held = heldResponse("never sent");
+			const harness = await openSession({
+				omp: AGENT_TURNS,
+				responses: [held.handler, { content: ["own answer"] }, { content: ["next answer"] }],
+			});
+			cleanups.push(held.release, loaded.resolve);
+			const first = harness.prompt("go");
+			await held.started();
+			// The message waits for the turn that streams.
+			await send[waits](harness);
+			const manager = harness.session.sessionManager;
+			const load = spyOn(manager, "setSessionFile").mockImplementationOnce(async () => {
+				loading.resolve();
+				await loaded.promise;
+				throw new Error("switch refused");
+			});
+			cleanups.push(() => load.mockRestore());
+			const switching = harness.session
+				.switchSession(path.join(manager.getCwd(), "refused.jsonl"), { keepModel: true })
+				.catch((error: Error) => error.message);
+			await withTimeout(loading.promise, WAIT_MS, "the switch never loaded");
+			const stopped = stop ? harness.agent.cancel({ sessionId: harness.sessionId }) : undefined;
+			loaded.resolve();
+			held.release();
+			await stopped;
+			expect(await switching).toBe("switch refused");
+			await first;
+			await harness.settled();
+			await Bun.sleep(2 * QUIET_MS);
+			expect(copies(harness)).toEqual(stop ? [0] : [0, 1]);
+
+			expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+			await harness.settled();
+			expect(copies(harness).at(-1)).toBe(1);
+			expect(copies(harness)).toHaveLength(stop ? 2 : 3);
+		},
+	);
 });
 
 describe("ACP steering into an agent turn", () => {
