@@ -1257,10 +1257,7 @@ mod chunks {
 				// with a delimiter thus goes as soon as `num_print` lines start
 				// after it, before the check counts its bytes against the limit.
 				if let Some(first) = self.chunks.pop_front_if(|first| {
-					let ends = |buffer: &[u8]| u64::from(buffer.ends_with(&[self.delimiter]));
-					(self.lines - first.lines as u64 + ends(first.get_buffer()))
-						.saturating_sub(ends(chunk.get_buffer()))
-						>= self.num_print
+					self.lines - first.lines as u64 > self.num_print
 				}) {
 					chunk = first;
 	
