@@ -61,6 +61,7 @@ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
@@ -7477,29 +7478,47 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
-					await lspSession.dispose();
-					if (agentKind === "main") {
-						// The global agent lifecycle (park timers, adopted subagent sessions,
-						// revivers) holds every session's agents. The process exit tears it
-						// down while shared resources (kernels, MCP, LSP) are still live.
-						// Subagent disposal must NOT touch the global lifecycle.
-						const vibeRegistry = VibeSessionRegistry.global();
-						const vibeParentSession = {
-							getAgentId: () => resolvedAgentId,
-							getSessionId: () => sessionManager.getSessionId(),
-							getSessionFile: () => sessionManager.getSessionFile() ?? null,
-							sessionManager,
-							asyncJobManager: scopedAsyncJobManager,
-							settings,
-							getActiveModelString,
-						};
-						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						// A helper session ends before its host, and a closed session before the others the process
-						// serves: their subagents must stay.
-						const lifecycle = AgentLifecycleManager.global();
-						await (processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
+					// From here the session's own dispose (the extensions' shutdown, the agent's detach, the transcript's
+					// close) runs whatever a step before it throws. The caller gets each error: one as it is, a step's and
+					// the dispose's together in an AggregateError, the step's first.
+					let stepFailure: { error: unknown } | undefined;
+					try {
+						await lspSession.dispose();
+						if (agentKind === "main") {
+							// The global agent lifecycle (park timers, adopted subagent sessions,
+							// revivers) holds every session's agents. The process exit tears it
+							// down while shared resources (kernels, MCP, LSP) are still live.
+							// Subagent disposal must NOT touch the global lifecycle.
+							const vibeRegistry = VibeSessionRegistry.global();
+							const vibeParentSession = {
+								getAgentId: () => resolvedAgentId,
+								getSessionId: () => sessionManager.getSessionId(),
+								getSessionFile: () => sessionManager.getSessionFile() ?? null,
+								sessionManager,
+								asyncJobManager: scopedAsyncJobManager,
+								settings,
+								getActiveModelString,
+							};
+							await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
+							// A helper session ends before its host, and a closed session before the others the process
+							// serves: their subagents must stay.
+							const lifecycle = AgentLifecycleManager.global();
+							await (processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
+						}
+					} catch (error) {
+						stepFailure = { error };
 					}
-					await originalDispose(disposeOptions);
+					try {
+						await originalDispose(disposeOptions);
+					} catch (error) {
+						if (!stepFailure) throw error;
+						const step = toError(stepFailure.error).message;
+						throw new AggregateError(
+							[stepFailure.error, error],
+							`${step}; the session's own dispose also failed: ${toError(error).message}`,
+						);
+					}
+					if (stepFailure) throw stepFailure.error;
 				} finally {
 					// The model clients are process singletons shared by every session. Only the
 					// process exit drops their connections, once: that fails every request still
