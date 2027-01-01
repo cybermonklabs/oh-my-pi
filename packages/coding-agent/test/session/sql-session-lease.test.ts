@@ -899,6 +899,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							if (round) round.skipped = ids(answers.at(-2)).filter(id => !renewed.has(id)).length;
 							if (answers.at(-1)?.command === "ROLLBACK") carried.failed = true;
 						}
+						// PLANT: in the first case the held beat's readback answers 3292 ms late.
+						if (caseNo === 1 && open !== undefined && open === firstHeld) await Bun.sleep(3292);
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
 							if (firstHeld === undefined) {
