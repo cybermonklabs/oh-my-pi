@@ -61,6 +61,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { recordingClient } from "./sql-statement-recorder";
 import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
@@ -2063,6 +2064,73 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				await manager.close().catch(() => undefined);
 			}
 		}, 30_000);
+	}
+
+	// If this regresses, the manager takes the next session's identity while the move that another holder's takeover
+	// started is still being written.
+	for (const leave of ["newSession", "fork"] as const) {
+		it(`${leave} keeps the outgoing session until the sibling that a takeover moves it to is stored whole`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const file = await storeCompactedSession(db);
+			const atOpen = await readWhole(db, file);
+			const parked = Promise.withResolvers<string>();
+			const resumeWrite = Promise.withResolvers<void>();
+			let takenOver = false;
+			const storage = await db.open({
+				lease: STILL,
+				wrap: client =>
+					recordingClient(client, [], {
+						recording: () => false,
+						// The first statement that stores a transcript beside the session's own is the sibling's.
+						before: (sql, values) => {
+							if (!takenOver || !/\bINSERT INTO\b/.test(sql)) return undefined;
+							const target = values.find(
+								(value): value is string =>
+									typeof value === "string" && value.endsWith(".jsonl") && value !== file,
+							);
+							if (!target) return undefined;
+							parked.resolve(target);
+							return resumeWrite.promise;
+						},
+					}),
+			});
+			const { manager, notices } = await resume(storage, file);
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+			takenOver = true;
+			try {
+				const refused = manager.appendMessage(userTurn("refused by the fence"));
+				const sibling = await parked.promise;
+				const leftFile = () => ![file, sibling].includes(manager.getSessionFile() ?? file);
+				const leaving = leave === "newSession" ? manager.newSession() : manager.fork();
+				// Nothing between the drain and the identity change waits on I/O, so without the wait for the sibling
+				// the session has been left by the end of this read.
+				const whileWriting = { stored: (await db.row(sibling)) !== undefined, left: leftFile() };
+				resumeWrite.resolve();
+				await leaving;
+				await manager.flush();
+				expect({
+					whileWriting,
+					notices,
+					sibling: await readWhole(db, sibling),
+					original: (await readWhole(db, file)).ids,
+					left: leftFile(),
+				}).toEqual({
+					whileWriting: { stored: false, left: false },
+					notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
+					sibling: { id: expect.any(String), parentSession: atOpen.id, ids: [...atOpen.ids, kept, refused] },
+					original: [...atOpen.ids, kept],
+					left: true,
+				});
+			} finally {
+				resumeWrite.resolve();
+				await manager.close().catch(() => undefined);
+				releaseNext?.();
+			}
+		}, 60_000);
 	}
 });
 
