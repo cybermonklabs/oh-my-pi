@@ -20,6 +20,8 @@ import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
@@ -50,12 +52,19 @@ async function store(dir: string, content: string, timestamp: number) {
 	return manager;
 }
 
-async function start(dir: string) {
+/**
+ * `slowFirst`: the first model request streams until it is stopped. `interactive`: the session is a terminal's, whose
+ * queue gives an observed job's result (`holdsRun: false`) a turn when idle; without it, the session drops that result.
+ */
+async function start(dir: string, { slowFirst = false, interactive = false } = {}) {
 	const sessionManager = await store(dir, "outgoing session", 1);
 	const other = await store(dir, "other session", 2);
 	const otherFile = other.getSessionFile()!;
 	await other.close();
-	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+	const mock = createMockModel({
+		...(slowFirst ? { responses: [{ content: ["working"], delayMs: 60_000 }] } : {}),
+		handler: () => ({ content: ["Done"] }),
+	});
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const jobs = new AsyncJobManager({ retentionMs: 60_000 });
@@ -77,6 +86,9 @@ async function start(dir: string) {
 		modelRegistry: new ModelRegistry(authStorage, undefined, { settings }),
 		agentId: OWNER,
 		ownedAsyncJobManager: jobs,
+		...(interactive
+			? { evalToolSession: { backgroundLifecycle: "interactive", cwd: dir, settings } as ToolSession }
+			: {}),
 	});
 	session = live;
 	const notices: string[] = [];
@@ -105,16 +117,23 @@ async function until(ready: () => boolean, timeoutMs = 5_000): Promise<void> {
 	}
 }
 
-/** Register a job whose result is `text` and resolve once that result waits in the session's queue for its turn. */
-function queueResult(live: AgentSession, jobs: AsyncJobManager, text: string) {
+/**
+ * Register a job whose result is `text` and resolve once that result waits in the session's queue for its turn;
+ * `observed`: the job holds no run (`holdsRun: false`).
+ */
+function queueResult(live: AgentSession, jobs: AsyncJobManager, text: string, { observed = false } = {}) {
 	const queued = Promise.withResolvers<void>();
 	const enqueue = live.yieldQueue.enqueueWithReceipt.bind(live.yieldQueue);
 	vi.spyOn(live.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
 		const receipt = enqueue(kind, entry);
-		if (kind === "async-result") queued.resolve();
+		if (kind === (observed ? "passive-job-result" : "async-result")) queued.resolve();
 		return receipt;
 	});
-	jobs.register("task", "outgoing", async () => text, { id: "job", ownerId: OWNER });
+	jobs.register("task", "outgoing", async () => text, {
+		id: "job",
+		ownerId: OWNER,
+		...(observed ? { holdsRun: false } : {}),
+	});
 	return queued.promise;
 }
 
@@ -536,7 +555,7 @@ describe("a background result of the conversation that is left", () => {
 
 	for (const allocated of [false, true]) {
 		const where = allocated ? "writes its file" : "allocates its file";
-		it(`whose format step never ${where} holds newSession() 2 s at most, once, and its note says the conversation was left`, async () => {
+		it(`whose format step never ${where} holds newSession() 2 s at most, once, its note says the conversation was being left, and a warning comes only without a file`, async () => {
 			using dir = TempDir.createSync("leave-result-");
 			const { live, jobs, outgoingFile, notices } = await start(dir.path());
 			const manager = live.sessionManager;
@@ -570,21 +589,21 @@ describe("a background result of the conversation that is left", () => {
 				const second = performance.now();
 				expect(await live.newSession()).toBe(true);
 				const secondMs = performance.now() - second;
-				// The warning comes once storage has confirmed the preview.
+				// The warning comes once storage has confirmed the preview, and only for a result whose note names no file.
 				const warning = "Background job job finished while the conversation was being left;";
 				await until(() => notices.some(notice => notice.startsWith(warning)), 2_000).catch(() => {});
 
 				const outgoing = await Bun.file(outgoingFile).text();
 				const note = allocated
-					? `[Full output: ${file}, still being written when the conversation was left.]`
-					: "[Full output not saved: the conversation was left before its artifact was allocated.]";
+					? `[Full output: ${file}, still being written while the conversation was being left.]`
+					: "[Full output not saved: the conversation was being left before its artifact was allocated.]";
 				expect({
 					firstWithinBound: firstMs > 1_500 && firstMs < 4_000,
 					secondAtOnce: secondMs < 1_000,
 					copies: await copies(outgoingFile),
 					noted: outgoing.includes(JSON.stringify(note).slice(1, -1)),
 					told: notices.filter(notice => notice.startsWith(warning)).length,
-				}).toEqual({ firstWithinBound: true, secondAtOnce: true, copies: 1, noted: true, told: 1 });
+				}).toEqual({ firstWithinBound: true, secondAtOnce: true, copies: 1, noted: true, told: allocated ? 0 : 1 });
 			} finally {
 				never.resolve();
 			}
@@ -616,6 +635,227 @@ describe("a background result of the conversation that is left", () => {
 			inRequest: mostInOneRequest(mock),
 		}).toEqual({ outgoing: 1, turns: 1, inRequest: 1 });
 	});
+
+	/** A switch and a `/new` that do not go on; each answers whether it went on. */
+	const REFUSING = {
+		"a switch the folder question refuses": (live: AgentSession, dir: string) =>
+			REFUSED["a person who says no to the folder question"](live, dir),
+		"a newSession() the store refuses": (live: AgentSession) => {
+			vi.spyOn(live.sessionManager, "isSavedForNewSession").mockReturnValue(false);
+			return live.newSession().then(
+				() => true,
+				() => false,
+			);
+		},
+	} as const;
+
+	/** The copies of the result in the conversation's file and context, and the turns since `callsBefore`. */
+	async function held(live: AgentSession, mock: MockModel, file: string | undefined, callsBefore = 0) {
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+		return {
+			outgoing: await copies(file),
+			inContext: JSON.stringify(live.agent.state.messages).split(MARKER).length - 1,
+			turns: mock.calls.length - callsBefore,
+			inRequest: mostInOneRequest(mock),
+		};
+	}
+
+	/** Run one turn first: the store writes the conversation's file only once it holds an assistant message. */
+	async function onDisk(live: AgentSession, mock: MockModel): Promise<number> {
+		await live.prompt("prelude");
+		await live.waitForIdle();
+		return mock.calls.length;
+	}
+
+	// The 1 s step ends inside the transition's 2 s wait, and the result waits in the queue; the 4 s step does not, and
+	// the result goes in with a note as the wait ends. A terminal session's queue gives an observed job's result
+	// (`holdsRun: false`) its turn too.
+	for (const [name, refuse] of Object.entries(REFUSING)) {
+		for (const observed of [false, true]) {
+			for (const stepMs of [1_000, 4_000]) {
+				const whose = observed ? "an observed job's result in a terminal session" : "a result";
+				it(`${whose} still being formatted ${stepMs / 1_000} s into ${name} gets its one turn, once`, async () => {
+					using dir = TempDir.createSync("leave-result-");
+					const { live, jobs, mock, outgoingFile } = await start(dir.path(), { interactive: observed });
+					const callsBefore = await onDisk(live, mock);
+					const manager = live.sessionManager;
+					const formatting = Promise.withResolvers<void>();
+					const allocate = manager.allocateArtifactPath.bind(manager);
+					vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+						formatting.resolve();
+						await Bun.sleep(stepMs);
+						return allocate(...args);
+					});
+					jobs.register("task", "outgoing", async () => `${MARKER}${"x".repeat(200_000)}`, {
+						id: "job",
+						ownerId: OWNER,
+						holdsRun: observed ? false : undefined,
+					});
+					await formatting.promise;
+
+					expect(await refuse(live, dir.path())).toBe(false);
+					expect(live.sessionFile).toBe(outgoingFile);
+					// The format step ends meanwhile.
+					await Bun.sleep(stepMs);
+					await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+					await live.waitForIdle();
+					await Bun.sleep(200);
+
+					expect(await held(live, mock, outgoingFile, callsBefore)).toEqual({
+						outgoing: 1,
+						inContext: 1,
+						turns: 1,
+						inRequest: 1,
+					});
+				}, 30_000);
+			}
+		}
+	}
+
+	it("control: an observed job's result in an idle terminal session gets its one turn", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path(), { interactive: true });
+		await queueResult(live, jobs, MARKER, { observed: true });
+		await until(() => mock.calls.length > 0);
+		await Bun.sleep(200);
+
+		expect(await held(live, mock, outgoingFile)).toEqual({ outgoing: 1, inContext: 1, turns: 1, inRequest: 1 });
+	});
+
+	for (const [name, refuse] of Object.entries(REFUSING)) {
+		it(`of an observed job, waiting in a terminal session, gets its one turn when ${name}`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile } = await start(dir.path(), { interactive: true });
+			await queueResult(live, jobs, MARKER, { observed: true });
+
+			expect(await refuse(live, dir.path())).toBe(false);
+			await until(() => mock.calls.length > 0).catch(() => {});
+			await Bun.sleep(200);
+
+			expect(await held(live, mock, outgoingFile)).toEqual({ outgoing: 1, inContext: 1, turns: 1, inRequest: 1 });
+		});
+	}
+
+	it("whose format step starts while a refused newSession() waits for another one's gets its one turn, once", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path());
+		const callsBefore = await onDisk(live, mock);
+		const manager = live.sessionManager;
+		// The first step ends inside the 2 s wait, for a result that a read of the job has taken meanwhile; the other
+		// step starts during the wait and ends after it.
+		const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const stepMs = [800, 3_000];
+		let calls = 0;
+		const allocate = manager.allocateArtifactPath.bind(manager);
+		vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+			const call = calls++;
+			started[call]?.resolve();
+			await Bun.sleep(stepMs[call] ?? 0);
+			return allocate(...args);
+		});
+		jobs.register("task", "first", async () => `${FIRST}${"y".repeat(200_000)}`, { id: "first", ownerId: OWNER });
+		const gate = Promise.withResolvers<void>();
+		const text = `${MARKER}${"x".repeat(200_000)}`;
+		jobs.register("task", "outgoing", async () => gate.promise.then(() => text), { id: "job", ownerId: OWNER });
+		await started[0]!.promise;
+		jobs.acknowledgeDeliveries(["first"]);
+
+		const refusal = REFUSING["a newSession() the store refuses"](live);
+		// The transition waits for the first format step by now: the other job ends during that wait.
+		await Bun.sleep(200);
+		gate.resolve();
+		await started[1]!.promise;
+		expect(await refusal).toBe(false);
+		await Bun.sleep(stepMs[1]!);
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+		await live.waitForIdle();
+		await Bun.sleep(200);
+
+		expect({
+			first: (await Bun.file(outgoingFile).text()).split(FIRST).length - 1,
+			...(await held(live, mock, outgoingFile, callsBefore)),
+		}).toEqual({ first: 0, outgoing: 1, inContext: 1, turns: 1, inRequest: 1 });
+	}, 30_000);
+
+	/** Ways the idle turn of the queue folds a result into context without a turn; `slowFirst` as {@link start} takes it. */
+	const NO_IDLE_TURN = {
+		"after Escape": {
+			slowFirst: true,
+			stop: async (live: AgentSession, mock: MockModel) => {
+				const running = live.prompt("go").catch(() => {});
+				await until(() => mock.calls.length > 0);
+				await live.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+				await live.waitForIdle();
+			},
+		},
+		"under a client that defers agent turns": {
+			slowFirst: false,
+			stop: async (live: AgentSession, mock: MockModel) => {
+				await onDisk(live, mock);
+				live.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+			},
+		},
+	} as const;
+	for (const [when, { slowFirst, stop }] of Object.entries(NO_IDLE_TURN)) {
+		it(`control: ${when}, with no transition, is folded into context with no turn`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile } = await start(dir.path(), { slowFirst });
+			await stop(live, mock);
+			const callsBefore = mock.calls.length;
+			await queueResult(live, jobs, MARKER);
+			await Bun.sleep(1_500);
+
+			expect(await held(live, mock, outgoingFile, callsBefore)).toMatchObject({
+				outgoing: 1,
+				inContext: 1,
+				turns: 0,
+			});
+		});
+
+		for (const [name, refuse] of Object.entries(REFUSING)) {
+			it(`${when}, kept by ${name}, stays in the conversation once with no turn`, async () => {
+				using dir = TempDir.createSync("leave-result-");
+				const { live, jobs, mock, outgoingFile } = await start(dir.path(), { slowFirst });
+				await stop(live, mock);
+				const callsBefore = mock.calls.length;
+				await queueResult(live, jobs, MARKER);
+
+				expect(await refuse(live, dir.path())).toBe(false);
+				await Bun.sleep(1_500);
+
+				expect(await held(live, mock, outgoingFile, callsBefore)).toMatchObject({
+					outgoing: 1,
+					inContext: 1,
+					turns: 0,
+				});
+			});
+		}
+	}
+
+	// The idle turn's preparation holds a transition's abort as long as it lasts: a refusal comes only after it, and
+	// the idle turn that then finds the window closed takes the result it holds once.
+	for (const [name, refuse] of Object.entries(REFUSING)) {
+		it(`whose idle turn is prepared for a while as ${name} gets its one turn, once`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile } = await start(dir.path());
+			const wake = holdWake(live);
+			jobs.register("task", "outgoing", async () => MARKER, { id: "job", ownerId: OWNER });
+			await wake.waiting;
+
+			const refusal = refuse(live, dir.path());
+			await until(() => live.isSessionTransitioning);
+			await Bun.sleep(800);
+			wake.release();
+			expect(await refusal).toBe(false);
+			await until(() => mock.calls.length > 0);
+			await live.waitForIdle();
+			await Bun.sleep(1_000);
+
+			expect(await held(live, mock, outgoingFile)).toEqual({ outgoing: 1, inContext: 1, turns: 1, inRequest: 1 });
+		}, 30_000);
+	}
 
 	it("kept in a write that storage refuses, at a switch that is refused, reaches the conversation once", async () => {
 		using dir = TempDir.createSync("leave-result-");
