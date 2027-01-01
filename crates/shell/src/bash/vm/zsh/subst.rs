@@ -228,7 +228,8 @@ fn redo(
 ) -> X<()> {
 	let fresh = ex.record && ex.cursor >= ex.log.len();
 	let name = unmetafy(name);
-	let old = if fresh && !name.contains(&b'[') {
+	// Reading `RANDOM` draws: it is not put back, as a subscripted name is not.
+	let old = if fresh && !name.contains(&b'[') && name != b"RANDOM" {
 		saved(ex, &name)?
 	} else {
 		None
@@ -325,11 +326,15 @@ fn decided(ex: &mut Expander<'_, '_>, now: bool) -> bool {
 	}
 }
 
-/// A value computed once across replays (`$((…))`).
-fn once(
+/// A value computed once across replays (`$((…))`, a `$RANDOM` draw). One
+/// computed inside another logs nothing: the outer value is logged.
+pub(super) fn once(
 	ex: &mut Expander<'_, '_>,
 	f: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<u8>>,
 ) -> X<Vec<u8>> {
+	if ex.once_depth > 0 {
+		return f(ex);
+	}
 	match replay(ex) {
 		Some(Atom::Str(Some(s))) => return Ok(s.to_vec()),
 		// What the computation itself logged (a math function's call):
@@ -337,7 +342,10 @@ fn once(
 		Some(_) => ex.cursor -= 1,
 		None => {},
 	}
-	let v = f(ex)?;
+	ex.once_depth += 1;
+	let v = f(ex);
+	ex.once_depth -= 1;
+	let v = v?;
 	if ex.record && matches!(ex.log.get(ex.cursor), Some(Atom::Str(Some(_)))) {
 		ex.cursor += 1;
 	} else {

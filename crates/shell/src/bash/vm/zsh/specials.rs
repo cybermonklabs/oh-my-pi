@@ -1008,7 +1008,10 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			scalar(num(line))
 		},
 		Special::Ppid => scalar(num(ex.cx.host.ppid())),
-		Special::Random => scalar(num(ex.k.next_random(ex.cx, ex.vp) & 0x7fff)),
+		// Logged: a replay of the expansion takes the first pass's draw.
+		Special::Random => scalar(BString::from(super::subst::once(ex, |ex| {
+			Ok(num(ex.k.next_random(ex.cx, ex.vp) & 0x7fff).into())
+		})?)),
 		Special::Seconds => {
 			// Wrapping: an assignment may put the start before the host
 			// clock's origin (or after it: a negative value).

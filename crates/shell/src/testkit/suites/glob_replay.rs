@@ -8,7 +8,8 @@
 //! glob. Before, they kept it only for a word that runs a command:
 //! `a=( $((i++)) /t/*/* )` over 5,000 directories left `i=2` (bash 5.2:
 //! `i=1`), and with every file-system answer pending `i=5002`. zsh words
-//! keep the log whenever they hold a token, a glob character included.
+//! keep the log whenever they hold a token, a glob character included, but
+//! `$RANDOM` holds none: its draw is logged where the expansion reads it.
 
 use crate::{
 	bash::{ModeId, Script, ShellInit},
@@ -90,20 +91,34 @@ fn bash_words_beside_a_long_glob_expand_once() {
 
 /// zsh walks never give the turn back, but park while an answer is
 /// pending: an assignment, a redirection target (`multios` globs it) and
-/// an anonymous function's arguments, with `$((i++))` and a command
-/// substitution beside the glob.
+/// an anonymous function's arguments, with `$((i++))`, `$RANDOM` after
+/// `RANDOM=42` (its value and the next draw, against two draws with no
+/// park) and a command substitution beside the glob. A command
+/// substitution parks too: `$RANDOM` beside one, with no glob.
 const ZSH: &str = r#"cd /t
+RANDOM=42; r1=$RANDOM; r2=$RANDOM
+same() { [[ $1 == "$2" ]] && echo same || echo "differs: $1 against $2"; }
 i=0; a=( $((i++)) */* ); echo "assign i=$i n=${#a}"
+RANDOM=42; a=( $RANDOM */* ); x=$RANDOM; echo "assign random $(same "$a[1] $x" "$r1 $r2")"
+RANDOM=42; i=0; a=( $((i++ + RANDOM)) */* ); x=$RANDOM; echo "arithmetic i=$i $(same "$a[1] $x" "$r1 $r2")"
+RANDOM=42; a=( $RANDOM $(true) ); x=$RANDOM; echo "substitution random $(same "$a[1] $x" "$r1 $r2")"
 a=( $(echo x >> /runs/assign) */* )
 i=0; : >> ${z[$((i++))]}*/only; echo "redirect i=$i"
+RANDOM=42; : >> ${z[$RANDOM]}*/only; x=$RANDOM; echo "redirect random $(same "$x" "$r2")"
 : >> ${z[$(echo x >> /runs/redirect)0]}*/only
 i=0; () { echo "anonymous i=$i n=$#"; } $((i++)) */*
+RANDOM=42; () { x=$RANDOM; echo "anonymous random $(same "$1 $x" "$r1 $r2")"; } $RANDOM */*
 () { :; } $(echo x >> /runs/anonymous) */*
 "#;
 
 const ZSH_OUT: &str = "assign i=1 n=5002
+assign random same
+arithmetic i=1 same
+substitution random same
 redirect i=1
+redirect random same
 anonymous i=1 n=5002
+anonymous random same
 ";
 
 #[test]
