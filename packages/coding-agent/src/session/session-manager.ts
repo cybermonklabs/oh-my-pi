@@ -3208,7 +3208,7 @@ export class SessionManager {
 			// Only a refusal of the current file starts a follow (r6 section 13, 06:11Z): a late refusal of a file this
 			// transcript has already left, a follow done, would follow a parent that did not move and fork it.
 			if (
-				(ofCurrentFile && this.#followParentMove()) ||
+				this.#followParentMove() ||
 				subagent ||
 				!this.#released ||
 				this.#exclusiveStop ||
