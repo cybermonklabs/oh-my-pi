@@ -245,9 +245,10 @@ impl MemFs {
 	}
 
 	/// `path` with symbolic links at its end followed (at most 40, as
-	/// `SYMLOOP_MAX`).
+	/// `SYMLOOP_MAX`), after its `.` components are dropped as a system
+	/// drops them.
 	fn resolve_links(&self, path: &[u8]) -> BString {
-		let mut path = BString::from(trim(path));
+		let mut path = plain(path);
 		let nodes = self.nodes.lock();
 		for _ in 0..40 {
 			match nodes.get(path.as_slice()) {
@@ -370,6 +371,25 @@ const fn trim(path: &[u8]) -> &[u8] {
 		[rest @ .., b'/'] => rest,
 		_ => path,
 	}
+}
+
+/// The absolute `path` without its `.` components and empty components:
+/// `/a/./b` and `/a//b` name `/a/b`, as on a real file system. Any other
+/// path is only trimmed.
+fn plain(path: &[u8]) -> BString {
+	let path = trim(path);
+	let mut parts = path.split(|&c| c == b'/');
+	let absolute = parts.next().is_some_and(<[u8]>::is_empty);
+	if !absolute || !parts.any(|p| p.is_empty() || p == b".") {
+		return BString::from(path);
+	}
+	let parts: Vec<&[u8]> = path
+		.split(|&c| c == b'/')
+		.filter(|p| !p.is_empty() && *p != b".")
+		.collect();
+	let mut out = BString::from("/");
+	out.extend_from_slice(&parts.join(&b'/'));
+	out
 }
 
 /// A `Pending` answer that becomes ready on a timer thread, and never on its
