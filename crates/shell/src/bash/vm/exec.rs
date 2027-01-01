@@ -2810,7 +2810,7 @@ fn truncate(vp: &mut Vproc, d: Depths) {
 const fn bash_loop_frame(kind: &FrameKind) -> bool {
 	matches!(
 		kind,
-		FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Trap { .. }, .. }
+		FrameKind::Script { what: ScriptKind::Eval, .. }
 			| FrameKind::NoFork
 			| FrameKind::Stage
 			| FrameKind::Cat { .. }
