@@ -850,6 +850,7 @@ mod tests {
 			log_cursor: 0,
 			arrayref: Vec::new(),
 			resumed: 0,
+			carried: (0, None),
 			arith_at: None,
 			discard: false,
 		};
