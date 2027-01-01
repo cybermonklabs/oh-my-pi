@@ -1819,7 +1819,7 @@ fn zsh_builtin_miss(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<B
 /// zsh's warning for `builtin NAME` with no builtin NAME (`zwarn`: no
 /// command name), a disabled builtin included.
 fn zsh_no_such_builtin(name: BString) -> Diag {
-	Diag::Usage { msg: format!("no such builtin: {name}").into() }
+	Diag::NotABuiltin { name }.by("builtin")
 }
 
 /// zsh `execcmd`'s `AUTO_RESUME`: a command of one word that starts the
