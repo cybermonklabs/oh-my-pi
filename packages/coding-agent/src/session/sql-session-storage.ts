@@ -8833,7 +8833,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!reserved) attempt.start();
 				// The lock bound moves with the reply bound: a transaction run again has a whole bound for its fence.
 				await this.#runFences(transaction, lease, fences, attempt.lockDeadline, attempt);
-				attempt.answered();
 				sent = true;
 				await work(transaction);
 			};
@@ -9087,7 +9086,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								if (found) throw new ReceiptFound(found);
 							}
 							if (fence) {
-								attemptBound?.answered();
 								// The fence's last statement, before the bound goes back: a held row, or another holder's.
 								const found = (answers.at(-2) ?? []).length > 0;
 								if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
