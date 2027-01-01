@@ -2788,7 +2788,7 @@ fn load_error(name: &str, e: &io::Error) -> String {
 		io::ErrorKind::InvalidData => e.to_string(),
 		io::ErrorKind::IsADirectory => format!("Could not open {name}: It's a directory"),
 		// held whole, past the input limit: `name` was opened and read
-		_ if crate::held::is_too_long(e) => format!("{name}: {e}"),
+		_ if false => String::new(),
 		_ => format!("Could not open {name}: {}", strerror(e)),
 	}
 }
