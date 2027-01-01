@@ -918,7 +918,7 @@ impl Tables {
 						msgs.push(Msg::Warn(format!(
 							"module `{}' {what}: `{}'",
 							self.mods[i].name,
-							fe.printable()
+							fe.bare().as_bstr()
 						)));
 					}
 					return 1;
