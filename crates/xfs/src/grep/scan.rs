@@ -237,6 +237,23 @@ impl Scanner {
 		p: &ScanParams,
 		out: &mut Vec<Match>,
 	) -> Result<ScanOutcome, M::Error> {
+		// The matcher sees slices of `buf` only: record it so that the PCRE2
+		// matcher checks its UTF-8 once (see `grep_searcher::region`).
+		grep_searcher::region::record(buf, || {
+			self.scan_recorded(matcher, multiline, spans_lines, buf, p, out)
+		})
+	}
+
+	/// [`Self::scan`] inside the recording of `buf`.
+	fn scan_recorded<M: Matcher>(
+		&mut self,
+		matcher: &M,
+		multiline: bool,
+		spans_lines: bool,
+		buf: &[u8],
+		p: &ScanParams,
+		out: &mut Vec<Match>,
+	) -> Result<ScanOutcome, M::Error> {
 		let mut res = ScanOutcome::default();
 		let binary = !p.text && memchr::memchr(0, &buf[..buf.len().min(BINARY_WINDOW)]).is_some();
 		let multi = multiline && spans_lines;

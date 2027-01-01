@@ -24,6 +24,7 @@ omp-vfs.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+simdutf8 = "0.1.5"
 tokio.workspace = true
 xutf.workspace = true
 

@@ -247,12 +247,9 @@ crate.annotation(
     deps = ["@@//crates/vendor/grep-searcher:grep-searcher"],
 )
 
-# Release addons must never pick up a host libpcre2 (Homebrew paths leaked into
-# shipped dylibs before); always build the vendored static copy.
-crate.annotation(
-    build_script_env = {"PCRE2_SYS_STATIC": "1"},
-    crate = "pcre2-sys",
-)
+# pcre2-sys is a workspace member (crates/vendor/pcre2-sys, patched PCRE2),
+# not a registry crate: its BUILD.bazel sets PCRE2_SYS_STATIC=1, so release
+# addons still never pick up a host libpcre2.
 use_repo(crate, "crates")
 
 # --- msvc cross toolchain (owned by bazel/toolchains/msvc) ---------------------

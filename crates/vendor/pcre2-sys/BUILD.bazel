@@ -1,0 +1,43 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Vendored crate with patched PCRE2 sources (see README.md), promoted to a
+# workspace member so Bazel treats it as first-party (crate_universe's
+# path-dep rendering is machine-local and breaks lockfile portability).
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    crate_root = "build.rs",
+    data = glob(["upstream/**"]),
+    # Never pick up a host libpcre2 (Homebrew paths leaked into shipped
+    # dylibs before); always build the vendored static copy.
+    build_script_env = {"PCRE2_SYS_STATIC": "1"},
+    edition = "2024",
+    pkg_name = "pcre2-sys",
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    version = "0.2.10",
+    deps = all_crate_deps(build = True),
+)
+
+rust_library(
+    name = "pcre2-sys",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "pcre2_sys",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["--cap-lints=allow"],
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    version = "0.2.10",
+    deps = all_crate_deps(normal = True) + [":build_script"],
+)

@@ -5,17 +5,27 @@
 //! `Unlicense OR MIT`; this port is distributed under the Unlicense. It
 //! talks to the 8-bit `pcre2-sys` FFI directly instead of depending on
 //! those crates, and keeps the same builder method names, matching
-//! semantics (UTF, UCP, `MATCH_INVALID_UTF`, JIT), and error message text.
+//! semantics (UTF, UCP, JIT), and error message text.
+//!
+//! With UTF, PCRE2 gets only subjects it can trust. A subject that is valid
+//! UTF-8 is searched by the pattern compiled without
+//! `PCRE2_MATCH_INVALID_UTF`, JIT-compiled when asked, with
+//! `PCRE2_NO_UTF_CHECK`. Any other subject is searched by the pattern
+//! compiled with `PCRE2_MATCH_INVALID_UTF` and never JIT-compiled, built on
+//! first use: PCRE2's JIT code for invalid UTF is where its memory faults
+//! are. Validity is checked once per buffer that a search records (see
+//! [`grep_searcher::region`]), else once per subject.
 //!
 //! The matcher is `Send + Sync` and takes `&self` for every search: PCRE2
 //! needs a mutable match-data block per search, so one is taken from a
 //! small pool and returned when the search finishes.
 
 use std::{
+	cell::Cell,
 	collections::HashMap,
 	ffi::{CStr, c_void},
 	ptr, slice,
-	sync::{Arc, LazyLock},
+	sync::{Arc, LazyLock, OnceLock},
 };
 
 use grep_matcher::{Captures, Match, Matcher};
@@ -23,13 +33,13 @@ use parking_lot::Mutex;
 use pcre2_sys::{
 	PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD,
 	PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE,
-	PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP,
-	PCRE2_UNSET, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8,
-	pcre2_compile_context_8, pcre2_compile_context_create_8, pcre2_compile_context_free_8,
-	pcre2_config_8, pcre2_get_error_message_8, pcre2_get_ovector_count_8,
-	pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8, pcre2_match_data_8,
-	pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8, pcre2_pattern_info_8,
-	pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
+	PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF,
+	PCRE2_NO_UTF_CHECK, PCRE2_UCP, PCRE2_UNSET, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8,
+	pcre2_compile_8, pcre2_compile_context_8, pcre2_compile_context_create_8,
+	pcre2_compile_context_free_8, pcre2_config_8, pcre2_get_error_message_8,
+	pcre2_get_ovector_count_8, pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8,
+	pcre2_match_data_8, pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8,
+	pcre2_pattern_info_8, pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
 };
 
 /// A PCRE2 error.
@@ -92,11 +102,14 @@ impl Error {
 	fn error_message(&self) -> String {
 		// PCRE2 documents 120 bytes as enough; double it for safety.
 		let mut buf = [0u8; 240];
-		// SAFETY: `buf` is a valid, writable buffer of the given length, and
-		// `self.code` always comes from PCRE2.
+		// SAFETY: `buf` is a valid, writable buffer of the given length.
 		let rc = unsafe { pcre2_get_error_message_8(self.code, buf.as_mut_ptr(), buf.len()) };
-		assert!(rc >= 0, "expected a non-negative PCRE2 error message length, got {rc}");
-		String::from_utf8(buf[..rc as usize].to_vec()).expect("PCRE2 error messages are UTF-8")
+		// PCRE2 10.46's interpreter can return an internal code that has no
+		// message (-999 for some `(*ACCEPT)` in a called group).
+		let Ok(len) = usize::try_from(rc) else {
+			return format!("unknown error code {}", self.code);
+		};
+		String::from_utf8_lossy(&buf[..len]).into_owned()
 	}
 }
 
@@ -455,8 +468,19 @@ impl MatchData {
 		Self { data, ovector_ptr, ovector_count }
 	}
 
-	/// Runs a match of `code` on `subject` starting at `start`.
-	fn find(&mut self, code: &Code, subject: &[u8], start: usize) -> Result<Option<Match>, Error> {
+	/// Runs a match of `code` on `subject` starting at `start`, with the
+	/// match options `options`.
+	///
+	/// With `PCRE2_NO_UTF_CHECK` in `options`, `code` must be a UTF code,
+	/// `subject` valid UTF-8 and `start` a character boundary in it: PCRE2
+	/// then trusts the bytes.
+	fn find(
+		&mut self,
+		code: &Code,
+		subject: &[u8],
+		start: usize,
+		options: u32,
+	) -> Result<Option<Match>, Error> {
 		assert!(
 			start <= subject.len(),
 			"start ({start}) must be <= subject.len() ({})",
@@ -475,8 +499,10 @@ impl MatchData {
 
 		// SAFETY: `code` is valid, `ptr`/`len` describe a readable buffer,
 		// `self.data` is valid, and a null match context asks PCRE2 to use
-		// its defaults. No dangerous options are passed.
-		let rc = unsafe { pcre2_match_8(code.code, ptr, len, start, 0, self.data, ptr::null_mut()) };
+		// its defaults. The caller keeps the promise `PCRE2_NO_UTF_CHECK`
+		// makes (see above).
+		let rc =
+			unsafe { pcre2_match_8(code.code, ptr, len, start, options, self.data, ptr::null_mut()) };
 		if rc == PCRE2_ERROR_NOMATCH {
 			return Ok(None);
 		}
@@ -545,6 +571,106 @@ impl MatchDataPool {
 	}
 }
 
+thread_local! {
+	/// The recording number (see [`grep_searcher::region`]) of the buffer
+	/// last checked on this thread, and the length of its longest prefix that
+	/// is valid UTF-8.
+	static REGION_VALID_UP_TO: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+}
+
+/// The length of the longest prefix of `bytes` that is valid UTF-8.
+fn valid_up_to(bytes: &[u8]) -> usize {
+	// Most text is valid: the plain check is faster (22 against 29 ms per
+	// 100 MB in 64 KiB buffers), and only a failure needs the position.
+	if simdutf8::basic::from_utf8(bytes).is_ok() {
+		return bytes.len();
+	}
+	match simdutf8::compat::from_utf8(bytes) {
+		Ok(_) => bytes.len(),
+		Err(err) => err.valid_up_to(),
+	}
+}
+
+/// Whether byte `i` of `bytes` is no UTF-8 continuation byte (or `i` is the
+/// end).
+fn is_char_start(bytes: &[u8], i: usize) -> bool {
+	bytes.get(i).is_none_or(|&b| (b as i8) >= -0x40)
+}
+
+/// Whether `haystack` is valid UTF-8.
+///
+/// When `haystack` lies in the buffer a search recorded, the buffer is
+/// checked once, on its first slice, and a slice is valid when it lies in
+/// the buffer's valid prefix and starts and ends on character boundaries.
+/// Otherwise `haystack` itself is checked.
+fn is_valid_utf8(haystack: &[u8]) -> bool {
+	if haystack.is_empty() {
+		return true;
+	}
+	grep_searcher::region::with_recorded(|recorded| {
+		let Some((buf, id)) = recorded else {
+			return simdutf8::basic::from_utf8(haystack).is_ok();
+		};
+		let (base, at) = (buf.as_ptr() as usize, haystack.as_ptr() as usize);
+		if at < base || at + haystack.len() > base + buf.len() {
+			return simdutf8::basic::from_utf8(haystack).is_ok();
+		}
+		let start = at - base;
+		let end = start + haystack.len();
+		let up_to = REGION_VALID_UP_TO.with(|cache| match cache.get() {
+			Some((cached, up_to)) if cached == id => up_to,
+			_ => {
+				let up_to = valid_up_to(buf);
+				cache.set(Some((id, up_to)));
+				up_to
+			},
+		});
+		end <= up_to && is_char_start(buf, start) && (end == up_to || is_char_start(buf, end))
+	})
+}
+
+/// Builds the compile context the builder's options ask for.
+fn compile_context(crlf: bool, ascii_bsd: bool) -> CompileContext {
+	let mut ctx = CompileContext::new();
+	if crlf {
+		ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
+			.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
+	}
+	if ascii_bsd && *LINKED_HAS_ASCII_BSD {
+		ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
+			.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
+	}
+	ctx
+}
+
+/// The pattern compiled with `PCRE2_MATCH_INVALID_UTF`, for subjects that
+/// are not valid UTF-8. It is compiled on first use and never JIT-compiled.
+struct InvalidUtf {
+	/// The pattern as the valid-text code was compiled from it.
+	pattern:   String,
+	/// The valid-text code's options plus `PCRE2_MATCH_INVALID_UTF`.
+	options:   u32,
+	/// The builder's `crlf`.
+	crlf:      bool,
+	/// The builder's `ascii_bsd`.
+	ascii_bsd: bool,
+	/// The code, once compiled.
+	code:      OnceLock<Result<Code, Error>>,
+}
+
+impl InvalidUtf {
+	/// The code, compiled on the first call.
+	fn code(&self) -> Result<&Code, Error> {
+		self
+			.code
+			.get_or_init(|| {
+				Code::new(&self.pattern, self.options, compile_context(self.crlf, self.ascii_bsd))
+			})
+			.as_ref()
+			.map_err(Clone::clone)
+	}
+}
+
 /// A compiled PCRE2 matcher.
 ///
 /// Implements [`grep_matcher::Matcher`]; it is safe to use from several
@@ -554,8 +680,12 @@ pub struct RegexMatcher {
 	capture_names: HashMap<String, usize>,
 	/// Capture group count, including the implicit whole-match group.
 	capture_count: usize,
-	/// Match-data blocks for concurrent searches.
+	/// Match-data blocks for concurrent searches, sized for the main code,
+	/// which has the same groups as `invalid`'s.
 	pool:          MatchDataPool,
+	/// With UCP, the code for subjects that are not valid UTF-8; the main
+	/// code then lacks `PCRE2_MATCH_INVALID_UTF`.
+	invalid:       Option<Arc<InvalidUtf>>,
 }
 
 impl Clone for RegexMatcher {
@@ -564,6 +694,7 @@ impl Clone for RegexMatcher {
 			capture_names: self.capture_names.clone(),
 			capture_count: self.capture_count,
 			pool:          self.pool.shallow_clone(),
+			invalid:       self.invalid.clone(),
 		}
 	}
 }
@@ -576,13 +707,41 @@ impl std::fmt::Debug for RegexMatcher {
 	}
 }
 
+impl RegexMatcher {
+	/// Searches `haystack` from `at` into `md` with the code its bytes allow
+	/// (see the module documentation).
+	fn search(
+		&self,
+		md: &mut MatchData,
+		haystack: &[u8],
+		at: usize,
+	) -> Result<Option<Match>, Error> {
+		let Some(invalid) = &self.invalid else {
+			return md.find(&self.pool.code, haystack, at, 0);
+		};
+		// A start offset inside a character starts at the next one.
+		// `PCRE2_NO_UTF_CHECK` needs a character boundary; with
+		// `PCRE2_MATCH_INVALID_UTF`, PCRE2 would read back into the character
+		// and give another answer than on the same text made valid.
+		let mut at = at;
+		while !is_char_start(haystack, at) {
+			at += 1;
+		}
+		if is_valid_utf8(haystack) {
+			md.find(&self.pool.code, haystack, at, PCRE2_NO_UTF_CHECK)
+		} else {
+			md.find(invalid.code()?, haystack, at, 0)
+		}
+	}
+}
+
 impl Matcher for RegexMatcher {
 	type Captures = RegexCaptures;
 	type Error = Error;
 
 	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, Error> {
 		let mut md = self.pool.get();
-		let result = md.find(&self.pool.code, haystack, at);
+		let result = self.search(&mut md, haystack, at);
 		self.pool.put(md);
 		result
 	}
@@ -605,7 +764,7 @@ impl Matcher for RegexMatcher {
 		at: usize,
 		caps: &mut RegexCaptures,
 	) -> Result<bool, Error> {
-		Ok(caps.data.find(&self.pool.code, haystack, at)?.is_some())
+		Ok(self.search(&mut caps.data, haystack, at)?.is_some())
 	}
 }
 
@@ -704,23 +863,15 @@ impl RegexMatcherBuilder {
 			options |= PCRE2_MULTILINE;
 		}
 		if self.ucp {
-			options |= PCRE2_UCP | PCRE2_UTF | PCRE2_MATCH_INVALID_UTF;
+			// `PCRE2_MATCH_INVALID_UTF` goes on the second code only (see
+			// the module documentation).
+			options |= PCRE2_UCP | PCRE2_UTF;
 		}
 		if self.utf {
 			options |= PCRE2_UTF;
 		}
 
-		let mut ctx = CompileContext::new();
-		if self.crlf {
-			ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
-				.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
-		}
-		if self.ascii_bsd && *LINKED_HAS_ASCII_BSD {
-			ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
-				.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
-		}
-
-		let mut code = Code::new(&singlepat, options, ctx)?;
+		let mut code = Code::new(&singlepat, options, compile_context(self.crlf, self.ascii_bsd))?;
 		if self.jit {
 			// JIT is best-effort: on failure, fall back to non-JIT matching.
 			let _ = code.jit_compile();
@@ -734,7 +885,21 @@ impl RegexMatcherBuilder {
 				names.insert(name.clone(), i);
 			}
 		}
-		Ok(RegexMatcher { capture_names: names, capture_count, pool: MatchDataPool::new(code) })
+		let invalid = self.ucp.then(|| {
+			Arc::new(InvalidUtf {
+				pattern:   singlepat,
+				options:   options | PCRE2_MATCH_INVALID_UTF,
+				crlf:      self.crlf,
+				ascii_bsd: self.ascii_bsd,
+				code:      OnceLock::new(),
+			})
+		});
+		Ok(RegexMatcher {
+			capture_names: names,
+			capture_count,
+			pool: MatchDataPool::new(code),
+			invalid,
+		})
 	}
 
 	/// Enables case-insensitive matching.
@@ -863,6 +1028,133 @@ mod tests {
 			.unwrap();
 		let result = matcher.find_at(b"\xff\xfe", 0);
 		assert!(result.is_ok(), "invalid UTF-8 should not error: {result:?}");
+	}
+
+	/// A UCP matcher, JIT-compiled when `jit`.
+	fn ucp(pattern: &str, jit: bool) -> RegexMatcher {
+		RegexMatcherBuilder::new()
+			.utf(true)
+			.ucp(true)
+			.jit_if_available(jit)
+			.build(pattern)
+			.unwrap()
+	}
+
+	/// The span `matcher` finds in `haystack` from `at`.
+	fn span(matcher: &RegexMatcher, haystack: &[u8], at: usize) -> Option<(usize, usize)> {
+		matcher
+			.find_at(haystack, at)
+			.unwrap()
+			.map(|found| (found.start(), found.end()))
+	}
+
+	/// `pcre2_pattern_info` item `what` of `code`, for items that are a
+	/// `u32` or a `usize`.
+	fn info(code: &Code, what: u32) -> usize {
+		let mut value = 0usize;
+		// SAFETY: `code` is valid and `value` is wide enough for the item.
+		let rc = unsafe { pcre2_pattern_info_8(code.code, what, (&raw mut value).cast::<c_void>()) };
+		assert_eq!(rc, 0, "pattern info {what}");
+		value
+	}
+
+	/// Failure mode: every subject went to a code with
+	/// `PCRE2_MATCH_INVALID_UTF`, and that code's JIT reads outside the
+	/// subject. A valid subject now uses a code without the option
+	/// (JIT-compiled when asked); other subjects use a second code with it,
+	/// built when the first such subject comes and never JIT-compiled.
+	#[test]
+	fn invalid_utf8_goes_to_a_second_code_built_on_first_use() {
+		use pcre2_sys::{PCRE2_CONFIG_JIT, PCRE2_INFO_ARGOPTIONS, PCRE2_INFO_JITSIZE};
+		let mut jit_supported = 0u32;
+		// SAFETY: the item is a `u32`, written to a live local.
+		unsafe { pcre2_config_8(PCRE2_CONFIG_JIT, (&raw mut jit_supported).cast::<c_void>()) };
+		for jit in [false, true] {
+			let matcher = ucp(r"\w+", jit);
+			let main = &matcher.pool.code;
+			let invalid = matcher.invalid.as_ref().expect("UCP has a second code");
+			assert_eq!(info(main, PCRE2_INFO_ARGOPTIONS) as u32 & PCRE2_MATCH_INVALID_UTF, 0);
+			assert_eq!(info(main, PCRE2_INFO_JITSIZE) > 0, jit && jit_supported == 1, "jit {jit}");
+			assert_eq!(span(&matcher, "héllo wörld".as_bytes(), 0), Some((0, 6)));
+			assert!(invalid.code.get().is_none(), "valid text built the second code");
+			assert_eq!(span(&matcher, b"h\xffllo", 0), Some((0, 1)));
+			assert_eq!(span(&matcher, b"h\xffllo", 1), Some((2, 5)));
+			let second = invalid.code().expect("second code compiled");
+			assert_ne!(info(second, PCRE2_INFO_ARGOPTIONS) as u32 & PCRE2_MATCH_INVALID_UTF, 0);
+			assert_eq!(info(second, PCRE2_INFO_JITSIZE), 0, "the second code has no JIT code");
+		}
+		assert!(
+			RegexMatcherBuilder::new()
+				.build("a")
+				.unwrap()
+				.invalid
+				.is_none()
+		);
+	}
+
+	/// Failure mode: with `PCRE2_NO_UTF_CHECK`, PCRE2 takes a start offset
+	/// inside a character as the start of one. Such an offset moves on to
+	/// the next character. Look-behind still sees the subject before the
+	/// start. Text that is not valid UTF-8 moves the offset too, so it gives
+	/// what the same text made valid gives: with `PCRE2_MATCH_INVALID_UTF`,
+	/// PCRE2 10.50 finds no `\b` from inside `é` after an invalid byte, and
+	/// `\b` at the end from the next character.
+	#[test]
+	fn start_inside_a_character_moves_to_the_next() {
+		let hay = "é!ü".as_bytes();
+		for jit in [false, true] {
+			assert_eq!(span(&ucp(r".", jit), hay, 1), Some((2, 3)), "jit {jit}");
+			assert_eq!(span(&ucp(r"(?!x)", jit), hay, 1), Some((2, 2)), "jit {jit}");
+			assert_eq!(span(&ucp(r"(?<=é)!", jit), hay, 1), Some((2, 3)), "jit {jit}");
+			assert_eq!(span(&ucp(r"(?!x)", jit), hay, 4), Some((5, 5)), "jit {jit}");
+			assert_eq!(span(&ucp(r".", jit), hay, 4), None, "jit {jit}");
+			let matcher = ucp(r"(.)", jit);
+			let mut caps = matcher.new_captures().unwrap();
+			assert!(matcher.captures_at(hay, 1, &mut caps).unwrap());
+			let group = caps.get(1).unwrap();
+			assert_eq!((group.start(), group.end()), (2, 3), "jit {jit}");
+			assert_eq!(span(&ucp(r"\b", jit), "é".as_bytes(), 1), Some((2, 2)), "jit {jit}");
+			assert_eq!(span(&ucp(r"\b", jit), b"\xf5\xc3\xa9", 2), Some((3, 3)), "jit {jit}");
+			assert_eq!(span(&ucp(r"(?<=é)!", jit), b"\xff\xc3\xa9!", 2), Some((3, 4)), "jit {jit}");
+		}
+	}
+
+	/// A recorded buffer is checked once per recording: a slice in its valid
+	/// prefix that starts and ends on character boundaries is valid, any
+	/// other slice is not (also one past an invalid byte that is valid on its
+	/// own). A new recording of the same memory is checked again, so a cache
+	/// keyed by address would fail here. Outside the recorded buffer the slice
+	/// itself is checked.
+	#[test]
+	fn recorded_buffer_decides_for_its_slices() {
+		use grep_searcher::region::record;
+		let mut buf = b"a\xc3\xa9\nb\xffc\n".to_vec();
+		record(&buf, || {
+			assert!(is_valid_utf8(&buf[..3]), "aé");
+			assert!(is_valid_utf8(&buf[..5]), "aé\\nb, up to the invalid byte");
+			assert!(!is_valid_utf8(&buf[..2]), "ends inside é");
+			assert!(!is_valid_utf8(&buf[2..4]), "starts inside é");
+			assert!(!is_valid_utf8(&buf[6..]), "past the invalid byte");
+			assert!(!is_valid_utf8(&buf));
+			assert!(is_valid_utf8(b"c\n"), "outside the buffer: the slice itself");
+			assert!(is_valid_utf8(&buf[..0]));
+		});
+		buf[5] = b'x';
+		record(&buf, || assert!(is_valid_utf8(&buf), "same memory, new bytes"));
+		buf[5] = 0xff;
+		record(&buf, || assert!(!is_valid_utf8(&buf), "same memory, invalid again"));
+		assert!(is_valid_utf8(&buf[6..]), "no recording: the slice itself");
+		assert!(!is_valid_utf8(&buf[5..]));
+	}
+
+	/// Failure mode: PCRE2 10.46's interpreter can return -999, a code with
+	/// no message, and formatting that error panicked.
+	#[test]
+	fn unknown_error_code_is_reported() {
+		assert_eq!(
+			Error::matching(-999).to_string(),
+			"PCRE2: error matching: unknown error code -999"
+		);
 	}
 
 	/// Under UCP, `ascii_bsd` makes `٣` (an Arabic-Indic digit) no `\d` where
