@@ -1064,7 +1064,6 @@ fn typeset_single(
 	if locallevel.is_some()
 		&& on & PM_LOCAL != 0
 		&& !newspecial
-		&& !special_path
 		&& !unset_plain
 		&& (specials::lookup(pname).is_some() || pathext_ordinary)
 	{
