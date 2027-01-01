@@ -12495,7 +12495,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							noReplace &&
 							err instanceof SessionWriteConflictError &&
 							base?.request?.expect.get(dst) === "absent";
-						if (takenDst) throw eexist(dst);
+						void takenDst;
 						throw err;
 					}
 					if (present && !present.has(src)) throw enoent(src);
