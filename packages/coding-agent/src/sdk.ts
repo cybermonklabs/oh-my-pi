@@ -1299,6 +1299,11 @@ export interface CreateAgentSessionOptions {
 	backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 	/** External host only: shell jobs with a finite `timeout` hold the run until they finish. Default: false. */
 	waitShellJobs?: boolean;
+	/**
+	 * External host only: the host runs the turns the agent starts after a run ends (an ACP client with
+	 * `agentTurns`). Background jobs then deliver as in an interactive host. Default: false.
+	 */
+	hostTakesAgentTurns?: boolean;
 	strictJobScope?: boolean;
 	/**
 	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
@@ -3182,6 +3187,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
 			backgroundLifecycle: options.backgroundLifecycle ?? "externalHost",
 			waitShellJobs: options.waitShellJobs,
+			hostTakesAgentTurns: options.hostTakesAgentTurns,
 			strictJobScope:
 				options.strictJobScope ??
 				(isSubagentSession && (!options.parentAgentId || cfgTaskPendingJobs.get(settings) === "block")),

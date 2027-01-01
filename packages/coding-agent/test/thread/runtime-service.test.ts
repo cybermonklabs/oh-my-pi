@@ -143,6 +143,29 @@ describe("runtime thread services: async jobs", () => {
 		expect(pins).toBe(0);
 	});
 
+	it("marks main's row of a worker's job without a deadline, also once the worker's parent owns the job", async () => {
+		// If this regresses, a client that takes agent turns is told to wait for a command that never has to end, once
+		// a finished subagent handed it to the agent of the client.
+		const manager = newManager();
+		const probe = await startWorker();
+		const endless = await probe("register", manager, "Worker", false, true);
+		const bounded = await probe("register", manager, "Worker", false, false);
+		if (typeof endless !== "string" || typeof bounded !== "string") throw new Error("register returned no id");
+		const marks = () => [endless, bounded].map(id => [manager.getJob(id)?.ownerId, manager.getJob(id)?.noDeadline]);
+		expect(marks()).toEqual([
+			["Worker", true],
+			["Worker", undefined],
+		]);
+		manager.transferJobs("Worker", "Main");
+		expect(marks()).toEqual([
+			["Main", true],
+			["Main", undefined],
+		]);
+		await probe("finish", endless, "done");
+		await probe("finish", bounded, "done");
+		await manager.waitForAll();
+	});
+
 	it("returns and consumes a job settled during a worker-homed eval wait", async () => {
 		const manager = newManager();
 		const probe = await startWorker();

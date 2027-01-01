@@ -210,6 +210,12 @@ export interface ToolSession {
 	readonly backgroundLifecycle?: "interactive" | "externalHost";
 	/** An external host that waits for shell jobs with a finite `timeout` (`-p --wait-async`). */
 	readonly waitShellJobs?: boolean;
+	/**
+	 * An external host that runs the turns the agent starts after a run ends (an ACP client with
+	 * `agentTurns`). Jobs then deliver as in an interactive host: a shell job with a finite `timeout`
+	 * holds the run, and an observe-only job's result starts a turn instead of being dropped.
+	 */
+	readonly hostTakesAgentTurns?: boolean;
 	/** A subagent that cannot hand off must finish its anonymous jobs. */
 	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */

@@ -135,6 +135,7 @@ export interface WireRegisterOptions {
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
+	readonly noDeadline?: boolean;
 	readonly intent?: string;
 	readonly toolCallId?: string;
 	readonly feed?: WireJobFeed;
