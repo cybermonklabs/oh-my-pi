@@ -101,7 +101,10 @@ fn bash_words_beside_a_long_glob_expand_once() {
 /// seed in a word (its value, the draw after it and the next one). A math
 /// error ends the expansion: zsh reads `RANDOM` when the operator after
 /// it applies, so `RANDOM + 1/0` draws nothing and `RANDOM + f() + 1/0`
-/// draws once, before the call parks.
+/// draws once, before the call parks. A `${x::=2}` that runs in `$((…))`
+/// through a variable's value leaves `x` as it was for an earlier word,
+/// and the replay takes that `$((…))`'s value even when a math function
+/// called after it changed what it reads.
 const ZSH: &str = r#"cd /t
 RANDOM=42; r1=$RANDOM; r2=$RANDOM
 same() { [[ $1 == "$2" ]] && echo same || echo "differs: $1 against $2"; }
@@ -128,6 +131,9 @@ RANDOM=42; { a=( $(( RANDOM + 1/0 )) $(true) ) } always { TRY_BLOCK_ERROR=0 } 2>
 n=$RANDOM; echo "error $(same "$n" "$r1")"
 RANDOM=42; { a=( $(( RANDOM + f(4) + 1/0 )) $(true) ) } always { TRY_BLOCK_ERROR=0 } 2>/dev/null
 n=$RANDOM; echo "error after a call $(same "$n" "$r2")"
+x=old; z=(a b c); s='z[${x::=2}]'; a=( ${x} $(( s )) $(true) ); echo "wrote in math a=$a x=$x"
+x=old; i=0; z=(10 20 30); s='z[${x::=2}]'; t='z[$(print -r -- 3)]'; g() { i=1; (( 9 )) }; functions -M g 0 0
+a=( $(( s+0, i ? 7 : t )) $(( g() )) ); echo "wrote then call a=$a i=$i x=$x"
 "#;
 
 const ZSH_OUT: &str = "assign i=1 n=5002
@@ -146,6 +152,8 @@ mapfile arith w=4
 mapfile same
 error same
 error after a call same
+wrote in math a=old 0 x=2
+wrote then call a=30 9 i=1 x=2
 ";
 
 #[test]

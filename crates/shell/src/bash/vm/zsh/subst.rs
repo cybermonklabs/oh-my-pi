@@ -205,6 +205,10 @@ fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<
 	let at = ex.cursor;
 	match replay(ex) {
 		Some(Atom::Done) => return Ok(()),
+		Some(Atom::Wrote { name, new: Some(new), .. }) => {
+			params::assignsparam(ex, &name, &new, 0)?;
+			return effect(ex, f);
+		},
 		Some(_) => ex.cursor -= 1,
 		None => {},
 	}
@@ -215,11 +219,13 @@ fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<
 
 /// The step begun at `at` of the log is finished: its result `a` replaces
 /// what it logged, so a replay finds the result first and neither
-/// evaluates nor draws again.
+/// evaluates nor draws again; a `${name::=…}`'s `Wrote` stays in front.
 fn done(ex: &mut Expander<'_, '_>, at: usize, a: Atom) {
 	if ex.record {
-		ex.log.splice(at..ex.cursor, [a]);
-		ex.cursor = at + 1;
+		let w = |x: &Atom| matches!(x, Atom::Wrote { new: Some(_), .. });
+		let kept: Vec<Atom> = ex.log.drain(at..ex.cursor).filter(w).chain([a]).collect();
+		ex.cursor = at + kept.len();
+		ex.log.splice(at..at, kept);
 	}
 }
 
@@ -351,6 +357,10 @@ pub(super) fn once(
 	match replay(ex) {
 		Some(Atom::Str(Some(s))) => return Ok(s.to_vec()),
 		Some(Atom::Str(None)) => {},
+		Some(Atom::Wrote { name, new: Some(new), .. }) => {
+			params::assignsparam(ex, &name, &new, 0)?;
+			return once(ex, f);
+		},
 		Some(_) => ex.cursor -= 1,
 		None => note(ex, || Atom::Str(None)),
 	}
