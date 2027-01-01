@@ -427,7 +427,6 @@ fn lossy<'a>(
 		};
 		size.saturating_add(chunk.valid().len() + replacement)
 	});
-	crate::held::check_limit(held.saturating_add(size), limit)?;
 	let mut text = new_copy(size, *held, limit);
 	for chunk in bytes.utf8_chunks() {
 		text.push_str(chunk.valid());
