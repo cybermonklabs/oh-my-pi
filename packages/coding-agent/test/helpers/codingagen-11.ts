@@ -12,6 +12,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { $which, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./settings-test-state";
 import { trackedFilesPrefix } from "./tracked-files";
 
@@ -47,6 +48,8 @@ export function sharedJsRuntime(sessionId: string): () => JsRuntime {
 /**
  * Per-test sandbox for real `EvalTool` runs: isolated settings, a temp agent dir, and teardown of every
  * JS worker, Python kernel and tool bridge. `session()` builds a top-level session rooted in the temp dir.
+ * With `trackFileChanges`, the enclosing describe owns a daemon: a cell's file changes reach the host only
+ * over its touch channel, and the test runner opens none to the user's daemon.
  */
 export function evalToolSandbox(
 	prefix: string,
@@ -57,6 +60,14 @@ export function evalToolSandbox(
 } {
 	let temp: TempDir | undefined;
 	let settingsState: SettingsTestState;
+	if (options?.trackFileChanges) {
+		let daemon: IsolatedDaemon | undefined;
+		// Before each test's env snapshot, so the restore after it keeps `OMP_DAEMON_DIR`.
+		beforeAll(async () => {
+			daemon = await IsolatedDaemon.create();
+		});
+		afterAll(() => daemon?.dispose());
+	}
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
 		temp = TempDir.createSync(options?.trackFileChanges ? trackedFilesPrefix(`${prefix}-`) : `${prefix}-`);

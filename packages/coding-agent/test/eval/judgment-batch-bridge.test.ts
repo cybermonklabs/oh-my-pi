@@ -473,7 +473,13 @@ await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({ exitCode: one.ex
 process.exit(0);
 `,
 	);
-	const child = await $`${process.execPath} ${scriptPath}`.cwd(repoRoot).quiet().nothrow();
+	// PI_TEST_RUNTIME keeps the child a test process like this one: no daemon (touch routes, the judgment
+	// cache's maintenance ping) and no judgment cache of the user's, into which mocked answers would go.
+	const child = await $`${process.execPath} ${scriptPath}`
+		.cwd(repoRoot)
+		.env({ ...process.env, PI_TEST_RUNTIME: "1" })
+		.quiet()
+		.nothrow();
 	if (child.exitCode !== 0) {
 		throw new Error(
 			child.stderr.toString() ||
