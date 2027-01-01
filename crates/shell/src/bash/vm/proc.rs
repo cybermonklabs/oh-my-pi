@@ -3029,7 +3029,7 @@ impl DrainState {
 			.left_ns
 			.take()
 			.map(|left| crate::bash::host::Deadline(now.saturating_add(left)));
-		Self { drain, hold: None, at, bound: None, fresh: false }
+		Self { drain, hold: None, at, bound: None, fresh: true }
 	}
 }
 
