@@ -504,7 +504,7 @@ pub(super) fn copy_all_but_n_bytes(
 /// buffered count, not the size of the buffers, so an input shorter than one
 /// buffer passes a limit below [`BUF_SIZE`].
 fn check_held(held: usize, limit: usize) -> std::io::Result<()> {
-	crate::held::check_limit(held, limit).map_err(std::io::Error::from)
+	crate::held::check_limit(held.max(BUF_SIZE), limit).map_err(std::io::Error::from)
 }
 
 /// The most one read may bring while `held` bytes are held: the room they
