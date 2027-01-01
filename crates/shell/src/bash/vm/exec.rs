@@ -9463,7 +9463,8 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 	// that check, ends the `.` file, and `errexit` then applies to its
 	// 126 with the error cleared. Not where `errexit` is off for the
 	// command (a condition, or the `.` file runs in one).
-	if status != 0
+	// MUTANT: an error that leaves $? 0 also exits at once.
+	if (status != 0 || true)
 		&& catcher.is_some_and(|i| {
 			matches!(vp.frames[i].kind, FrameKind::Script { what: ScriptKind::Source, .. })
 		})
