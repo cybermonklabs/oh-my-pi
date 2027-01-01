@@ -103,6 +103,7 @@ mod test_chain_depth;
 mod tool_profile;
 mod trace;
 mod trap;
+mod trap_loops;
 mod vars;
 mod vpid_ceiling;
 mod windows_platform;

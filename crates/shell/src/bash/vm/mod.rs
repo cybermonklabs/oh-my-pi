@@ -5187,7 +5187,10 @@ pub fn trap_goes_on(p: &mut Vproc) {
 
 /// End a `wait` builtin that `p` is in with `status` (a trapped signal
 /// arrived): its `Exec` completes at once, keeping the jobs it waited for.
+/// A bash `wait` a signal ended already keeps its status: `wait_builtin`
+/// returned before the next signal came, whose trap runs after the first's.
 fn interrupt_wait(p: &mut Vproc, status: i32) {
+	let bash = p.mode.dialect() == crate::bash::ids::Dialect::Bash;
 	for frame in &mut p.frames {
 		let Some(e) = frame.scratch.as_mut().and_then(|sc| sc.exec.as_mut()) else {
 			continue;
@@ -5200,13 +5203,30 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 					| proc::Awaited::AnyJob { .. }
 			)
 		);
-		if waiting && e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait)) {
+		let ended =
+			bash && e.waiting == Some(proc::Awaited::Jobs { force: true }) && e.wait_for.is_empty();
+		if waiting
+			&& !ended
+			&& e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+		{
 			e.waiting = Some(proc::Awaited::Jobs { force: true });
 			e.wait_for.clear();
 			e.wait_into = None;
 			e.status = status;
 		}
 	}
+}
+
+/// The status of the `wait` builtin on top of `p` that a trapped signal
+/// ended ([`interrupt_wait`]): 128 + the signal's number. `None` when the
+/// command on top is no such `wait`.
+pub fn interrupted_wait(p: &Vproc) -> Option<i32> {
+	let e = p.frames.last()?.scratch.as_ref()?.exec.as_ref()?;
+	(e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+		&& e.stage == proc::Stage::Await
+		&& e.waiting == Some(proc::Awaited::Jobs { force: true })
+		&& e.wait_for.is_empty())
+	.then_some(e.status)
 }
 
 /// A signal reaches vproc `p`, whose trap for it has an action (bash

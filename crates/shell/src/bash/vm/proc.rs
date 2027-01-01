@@ -14,7 +14,7 @@ use crate::bash::{
 	fs::{FsPending, Stat},
 	host::{ExtProc, Resolved, Task},
 	ids::{CallId, CmdTag, IntrinsicId, JobId, ModeId, NativeRef, RunId, ToolRef, Vpid},
-	ir::Unit,
+	ir::{Op, Opcode, Unit},
 	mem::Capture,
 	signal::{SigSet, Signal},
 	syntax::Pos,
@@ -137,9 +137,11 @@ pub struct Vproc {
 	/// past 65,535 loops) that shares `trap_frames`'s former 4 bytes, so
 	/// `Vproc` keeps its size.
 	pub outer_loops:     u16,
-	/// The command being run (`BASH_COMMAND`): its unit and syntax node.
-	/// Externalized by unit id (a trap action continuing after a restore
-	/// still names the trapped command).
+	/// The command being run (`BASH_COMMAND`): its unit and syntax node, or
+	/// with [`COMMAND_OP`] set, the op index of a loop or `case` header bash
+	/// prints as the command ([`Vproc::command_text`]). Externalized by unit
+	/// id (a trap action continuing after a restore still names the trapped
+	/// command).
 	pub command:         Option<(Arc<Unit>, u32)>,
 	/// bash's `this_command_name` as a message made while a command's words
 	/// expand names it (a declaration's compound word that fails in
@@ -1841,16 +1843,117 @@ pub struct Coproc {
 	pub write: i32,
 }
 
+/// The bit of a [`Vproc::command`] value that makes it an op index: the
+/// header op of a `for`, `select` or `case` command or an arithmetic `for`
+/// expression, whose text bash makes for `BASH_COMMAND` ([`header_text`]).
+/// A syntax node id never has it (a unit's nodes are far fewer).
+pub const COMMAND_OP: u32 = 1 << 31;
+
+/// The text bash's `print_for_command_head`, `print_select_command_head`,
+/// `print_case_command_head` and `print_arith_command` leave in
+/// `the_printed_command` for the header op at `pc`: `for NAME in WORDS`
+/// (`select`), each word's source text after one space (`"$@"` for a list
+/// left out); `case WORD in `; an arithmetic `for` expression as `((EXPR))`
+/// with its leading blanks gone (bash's parser splits the header so; an empty
+/// one is `1`). bash prints an arithmetic `for` expression after expanding
+/// it; this is its source text.
+pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
+	let Some(&op) = unit.ops.get(pc as usize) else {
+		return Vec::new();
+	};
+	let src = |w: u32| -> &[u8] {
+		unit
+			.words
+			.get(w as usize)
+			.and_then(|w| unit.nodes.get(w.node as usize))
+			.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
+			.unwrap_or_default()
+	};
+	let mut text = Vec::new();
+	match op.code {
+		Opcode::Arith => {
+			let expr = unit
+				.ariths
+				.get(op.a as usize)
+				.map_or(&[][..], |t| t.trim_ascii_start());
+			text.extend_from_slice(b"((");
+			text.extend_from_slice(if expr.is_empty() { &b"1"[..] } else { expr });
+			text.extend_from_slice(b"))");
+		},
+		Opcode::CaseWord => {
+			text.extend_from_slice(b"case ");
+			text.extend_from_slice(src(op.a));
+			text.extend_from_slice(b" in ");
+		},
+		Opcode::ForIn | Opcode::ForNext => {
+			let head = if op.code == Opcode::ForIn {
+				Some(op)
+			} else {
+				unit.ops[..pc as usize]
+					.iter()
+					.rev()
+					.find(|o| o.code == Opcode::ForIn && o.node == op.node)
+					.copied()
+			};
+			let Some(head) = head else {
+				return text;
+			};
+			let keyword: &[u8] = if head.flags & Op::SELECT != 0 {
+				b"select "
+			} else {
+				b"for "
+			};
+			text.extend_from_slice(keyword);
+			let name = unit
+				.names
+				.get(head.b as usize)
+				.map_or(&[][..], |n| n.as_slice());
+			text.extend_from_slice(name.split(|&c| c == b'\n').next().unwrap_or_default());
+			text.extend_from_slice(b" in ");
+			if head.a == Op::POSITIONAL {
+				text.extend_from_slice(b"\"$@\"");
+			} else if let Some(list) = unit.lists.get(head.a as usize) {
+				for (i, &w) in list.iter().enumerate() {
+					if i > 0 {
+						text.push(b' ');
+					}
+					text.extend_from_slice(src(w));
+				}
+			}
+		},
+		_ => {},
+	}
+	text
+}
+
 impl Vproc {
-	/// `BASH_COMMAND`: the source text of the current command.
-	pub fn command_text(&self) -> &[u8] {
-		self.command.as_ref().map_or(&[][..], |(unit, node)| {
+	/// `BASH_COMMAND`: the source text of the current command, or the
+	/// header bash prints for a `for`, `select` or `case` command or an
+	/// arithmetic `for` expression ([`header_text`]).
+	pub fn command_text(&self) -> std::borrow::Cow<'_, [u8]> {
+		let Some((unit, at)) = self.command.as_ref() else {
+			return std::borrow::Cow::Borrowed(&[]);
+		};
+		if at & COMMAND_OP != 0 {
+			return std::borrow::Cow::Owned(header_text(unit, at & !COMMAND_OP));
+		}
+		std::borrow::Cow::Borrowed(
 			unit
 				.nodes
-				.get(*node as usize)
+				.get(*at as usize)
 				.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
-				.unwrap_or_default()
-		})
+				.unwrap_or_default(),
+		)
+	}
+
+	/// The unit and syntax node of the current command ([`Self::command`]),
+	/// a header's own node for a [`COMMAND_OP`] value.
+	pub fn command_node(&self) -> Option<(&Arc<Unit>, u32)> {
+		let (unit, at) = self.command.as_ref()?;
+		if at & COMMAND_OP == 0 {
+			return Some((unit, *at));
+		}
+		Some((unit, unit.ops.get((at & !COMMAND_OP) as usize)?.node))
 	}
 
 	/// Code left to run: a run or a frame.
@@ -1870,17 +1973,24 @@ impl Vproc {
 	/// in the shell itself (in a simple command's words, a compound
 	/// command's own redirection): bash runs a pending trap as each command
 	/// there ends (`run_pending_traps`), before a later `break` can leave the
-	/// trap nothing to run. bash expands a program's redirections, and a
-	/// `( … )`'s, in its forked child, so a trap set off there waits for
-	/// that child; this shell expands a simple command's redirections before
-	/// its name resolves, so it holds a trap from them back whatever the
-	/// name runs.
+	/// trap nothing to run. Nor between the commands of a `lastpipe`
+	/// pipeline's last stage, which runs in the shell ([`FrameKind::Stage`]):
+	/// the stages forked before it, which the frames below wait for, hold no
+	/// trap back. bash expands a program's redirections, and a `( … )`'s, in
+	/// its forked child, so a trap set off there waits for that child; this
+	/// shell expands a simple command's redirections before its name
+	/// resolves, so it holds a trap from them back whatever the name runs.
 	pub fn waiting_foreground(&self) -> bool {
+		let from = self
+			.frames
+			.iter()
+			.rposition(|f| f.kind == FrameKind::Stage)
+			.unwrap_or(0);
 		self
 			.frames
 			.last()
 			.is_some_and(super::exec::redirected_subshell_starts)
-			|| self.frames.iter().enumerate().any(|(i, frame)| {
+			|| self.frames.iter().enumerate().skip(from).any(|(i, frame)| {
 				frame.scratch.as_ref().is_some_and(|scratch| {
 					!scratch.children.is_empty()
 						|| match scratch.sub {
