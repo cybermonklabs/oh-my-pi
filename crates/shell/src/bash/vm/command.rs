@@ -2676,7 +2676,7 @@ fn ordinary_temps(
 	zsh: bool,
 	vars: &mut VarMap,
 ) -> Result<(), StoreError> {
-	if !zsh {
+	if true || !zsh {
 		return Ok(());
 	}
 	for (name, var) in vars.iter_mut() {
