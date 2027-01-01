@@ -8,7 +8,11 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/exten
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { RpcPromptResults, reportPromptResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { type AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	type AgentSession,
+	PromptDroppedError,
+	SessionBusyError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import {
@@ -17,9 +21,10 @@ import {
 	disposeTestSessions,
 	harnessDir,
 	holdApiKey,
+	onDispose,
 	type TestSessionOptions,
 } from "./helpers/t-agent-session-7";
-import { assistantMsg } from "./utilities";
+import { assistantMsg, userMsg } from "./utilities";
 
 const responses = [{ content: ["First done"] }, { content: ["Second done"] }, { content: ["Third done"] }];
 const create = (sessionManager?: TestSessionOptions["sessionManager"]) =>
@@ -111,6 +116,102 @@ describe("AgentSession concurrent prompt dispatch", () => {
 		gate.release();
 		await pending;
 		expect(JSON.stringify(manager.getEntries())).toContain("Still belongs here");
+	});
+
+	it.each([
+		["an entry fork", "followUp"],
+		["an entry fork", "steer"],
+		["a whole-session fork that requires idle", "followUp"],
+		["a tree move that requires idle", "followUp"],
+		["a tree move that requires idle", "steer"],
+	] as const)(
+		"refuses %s while a %s typed during its hook is still being prepared, and answers it where it was typed",
+		async (move, mode) => {
+			const typed = "Typed while the move waits, still being prepared.";
+			const hookEntered = Promise.withResolvers<void>();
+			const hookGate = Promise.withResolvers<void>();
+			onDispose(() => hookGate.resolve());
+			const hold = async () => {
+				hookEntered.resolve();
+				await hookGate.promise;
+			};
+			const { session, mock, sessionManager } = await createExtensionSession(
+				api => {
+					api.on("session_before_branch", hold);
+					api.on("session_before_switch", hold);
+					api.on("session_before_tree", hold);
+				},
+				{ sessionManager: "persisted", mock: { handler: () => ({ content: ["Done"] }) } },
+			);
+			sessionManager.appendMessage(userMsg("first prompt"));
+			const first = sessionManager.appendMessage(assistantMsg("first reply"));
+			sessionManager.appendMessage(userMsg("second prompt"));
+			sessionManager.appendMessage(assistantMsg("second reply"));
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			await sessionManager.flush();
+			const originalFile = session.sessionFile;
+			const moving =
+				move === "an entry fork"
+					? session.fork(first)
+					: move === "a whole-session fork that requires idle"
+						? session.fork(undefined, { requireIdle: true })
+						: session.navigateTree(first, { requireIdle: true });
+			await hookEntered.promise;
+			const preparing = Promise.withResolvers<void>();
+			const prepared = Promise.withResolvers<void>();
+			onDispose(() => prepared.resolve());
+			vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
+				preparing.resolve();
+				await prepared.promise;
+				return images;
+			});
+			const sending = session[mode](typed);
+			await preparing.promise;
+			hookGate.resolve();
+
+			await expect(moving).rejects.toBeInstanceOf(SessionBusyError);
+			expect(session.sessionFile).toBe(originalFile);
+			prepared.resolve();
+			await sending;
+			await session.waitForIdle();
+			const answered = mock.calls
+				.map(call => JSON.stringify(call.context.messages))
+				.filter(context => context.includes(typed));
+			expect(answered.map(context => context.includes("second prompt"))).toEqual([true]);
+		},
+	);
+
+	it("rewinds past a follow-up still being prepared that the rewind's stop dropped, and hands it back", async () => {
+		const typed = "Typed before the rewind, still being prepared.";
+		const { session, mock } = createTestSession({ responses, sessionManager: "persisted" });
+		const manager = session.sessionManager;
+		manager.appendMessage(userMsg("first prompt"));
+		const first = manager.appendMessage(assistantMsg("first reply"));
+		manager.appendMessage(userMsg("second prompt"));
+		manager.appendMessage(assistantMsg("second reply"));
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		await manager.flush();
+		const dropped: string[] = [];
+		session.setPromptDropped(prompt => dropped.push(prompt.text));
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		onDispose(() => prepared.resolve());
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
+			preparing.resolve();
+			await prepared.promise;
+			return images;
+		});
+		const sending = session.followUp(typed);
+		await preparing.promise;
+
+		expect(await session.abortForRewind()).toBe(false);
+		expect((await session.navigateTree(first, { requireIdle: true })).cancelled).toBe(false);
+		expect(manager.getLeafId()).toBe(first);
+		prepared.resolve();
+		await sending;
+		await session.waitForIdle();
+		expect(dropped).toEqual([typed]);
+		expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(typed))).toBe(false);
 	});
 
 	it("queues a prompt that loses the pre-dispatch race instead of racing a second turn", async () => {

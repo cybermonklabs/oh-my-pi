@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,7 +13,9 @@ import { RpcBtwController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-btw";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BtwAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
@@ -23,6 +25,7 @@ import {
 	createTestSession,
 	disposeTestSessions,
 	harnessDir,
+	holdApiKey,
 	onDispose,
 	sonnet,
 	type TestSessionOptions,
@@ -602,4 +605,221 @@ it("refuses when post-prompt work starts a turn while a branch hook is pending",
 	const { session } = harness;
 	session.queueDeferredMessage({ role: "custom", customType: "hidden", content: "", display: false, timestamp: 0 });
 	await expectBusy(harness);
+});
+
+const FOLLOW_UP = "A follow-up typed while the branch waits.";
+const TYPED = "A prompt typed while the branch waits.";
+const NOTICE = "A notice queued while the branch waits.";
+const PREPARING = "Input typed while the branch waits, still being prepared.";
+
+/** A seeded, persisted session whose model answers every request; custom messages reach it as the session sends them. */
+async function answeringSession() {
+	const { session, mock, modelRegistry } = createTestSession({
+		sessionManager: "persisted",
+		mock: { handler: () => ({ content: ["ok"] }) },
+		agent: { convertToLlm },
+	});
+	session.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
+	session.sessionManager.appendMessage(createAssistantMessage("seed response"));
+	session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
+	await session.sessionManager.flush();
+	return { session, mock, modelRegistry, originalFile: session.sessionFile };
+}
+
+/** Hold a store flush of the /btw branch until `open`: its first one, or the first after its sort took the yield queue. */
+function holdBranchFlush(session: AgentSession, which: "first" | "after the sort") {
+	const manager = session.sessionManager;
+	const flush = manager.flush.bind(manager);
+	const entered = Promise.withResolvers<void>();
+	const open = Promise.withResolvers<void>();
+	onDispose(() => open.resolve());
+	let sorted = which === "first";
+	let held = false;
+	if (!sorted) {
+		const take = session.yieldQueue.takeEntries.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "takeEntries").mockImplementation((...args) => {
+			sorted = true;
+			return take(...args);
+		});
+	}
+	vi.spyOn(manager, "flush").mockImplementation(async (...args) => {
+		if (sorted && !held) {
+			held = true;
+			entered.resolve();
+			await open.promise;
+		}
+		return flush(...args);
+	});
+	return { entered: entered.promise, open: () => open.resolve() };
+}
+
+/** Hold the agent's first `method` call until `release`: a run that is set up but has not started. */
+function holdRunStart(session: AgentSession, method: "continue" | "prompt") {
+	const reached = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	onDispose(() => gate.resolve());
+	const { agent } = session;
+	if (method === "continue") {
+		const start = agent.continue.bind(agent);
+		vi.spyOn(agent, "continue").mockImplementationOnce(async (...args) => {
+			reached.resolve();
+			await gate.promise;
+			return start(...args);
+		});
+	} else {
+		const { prompt } = agent;
+		vi.spyOn(agent, "prompt").mockImplementationOnce(async (...args) => {
+			reached.resolve();
+			await gate.promise;
+			return Reflect.apply(prompt, agent, args);
+		});
+	}
+	return { reached: reached.promise, release: () => gate.resolve() };
+}
+
+/** For each model request so far: whether it carried `text`, and whether it carried the /btw question. */
+function carried(mock: MockModel, text: string): { text: boolean; side: boolean }[] {
+	return mock.calls.map(call => {
+		const sent = JSON.stringify(call.context.messages);
+		return { text: sent.includes(text), side: sent.includes(SIDE_QUESTION) };
+	});
+}
+
+it.each(["first", "after the sort"] as const)(
+	"refuses to branch /btw when a follow-up typed during its store flush (%s) has a run set up that has not started",
+	async which => {
+		const { session, mock, originalFile } = await answeringSession();
+		const flush = holdBranchFlush(session, which);
+		const run = holdRunStart(session, "continue");
+		const branching = branch(session, SIDE_QUESTION);
+		await flush.entered;
+		await session.followUp(FOLLOW_UP);
+		await run.reached;
+		flush.open();
+
+		await expect(branching).rejects.toThrow(BUSY);
+		expect(session.sessionFile).toBe(originalFile);
+		run.release();
+		await session.waitForIdle();
+		expect(carried(mock, FOLLOW_UP)).toEqual([{ text: true, side: false }]);
+	},
+);
+
+it("refuses to branch /btw when post-prompt work sets up a turn during its store flush that has not started", async () => {
+	const { session, mock, originalFile } = await answeringSession();
+	const flush = holdBranchFlush(session, "first");
+	const run = holdRunStart(session, "prompt");
+	const branching = branch(session, SIDE_QUESTION);
+	await flush.entered;
+	session.queueDeferredMessage({
+		role: "custom",
+		customType: "btw-wait-notice",
+		content: NOTICE,
+		display: false,
+		timestamp: Date.now(),
+	});
+	await run.reached;
+	flush.open();
+
+	await expect(branching).rejects.toThrow(BUSY);
+	expect(session.sessionFile).toBe(originalFile);
+	run.release();
+	await session.waitForIdle();
+	expect(carried(mock, NOTICE)).toEqual([{ text: true, side: false }]);
+});
+
+it("refuses to branch /btw when a prompt typed during its store flush is past its setup and has not started", async () => {
+	const { session, mock, originalFile } = await answeringSession();
+	const flush = holdBranchFlush(session, "first");
+	const run = holdRunStart(session, "prompt");
+	const branching = branch(session, SIDE_QUESTION);
+	await flush.entered;
+	const prompting = session.prompt(TYPED);
+	await run.reached;
+	flush.open();
+
+	await expect(branching).rejects.toThrow(BUSY);
+	expect(session.sessionFile).toBe(originalFile);
+	run.release();
+	expect(await prompting).toBe(true);
+	await session.waitForIdle();
+	expect(carried(mock, TYPED)).toEqual([{ text: true, side: false }]);
+});
+
+it("refuses to branch /btw when a follow-up typed during its store flush waits behind a prompt still in setup", async () => {
+	const { session, mock, modelRegistry, originalFile } = await answeringSession();
+	const flush = holdBranchFlush(session, "after the sort");
+	const key = holdApiKey(modelRegistry);
+	const branching = branch(session, SIDE_QUESTION);
+	await flush.entered;
+	const prompting = session.prompt(TYPED);
+	await key.reached;
+	await session.followUp(FOLLOW_UP);
+	flush.open();
+
+	await expect(branching).rejects.toThrow(BUSY);
+	expect(session.sessionFile).toBe(originalFile);
+	key.release();
+	expect(await prompting).toBe(true);
+	await session.waitForIdle();
+	const sent = mock.calls.map(call => JSON.stringify(call.context.messages));
+	expect(sent.some(request => request.includes(TYPED))).toBe(true);
+	expect(sent.some(request => request.includes(FOLLOW_UP))).toBe(true);
+	expect(sent.some(request => request.includes(SIDE_QUESTION))).toBe(false);
+});
+
+it.each([
+	["followUp", "first"],
+	["steer", "first"],
+	["followUp", "after the sort"],
+	["steer", "after the sort"],
+] as const)(
+	"refuses to branch /btw when a %s typed during its store flush (%s) is still being prepared",
+	async (mode, which) => {
+		const { session, mock, originalFile } = await answeringSession();
+		const flush = holdBranchFlush(session, which);
+		const branching = branch(session, SIDE_QUESTION);
+		await flush.entered;
+		// Held from here on, after the branch prepared the images of its own question.
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		onDispose(() => prepared.resolve());
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
+			preparing.resolve();
+			await prepared.promise;
+			return images;
+		});
+		const sending = session[mode](PREPARING);
+		await preparing.promise;
+		flush.open();
+
+		await expect(branching).rejects.toThrow(BUSY);
+		expect(session.sessionFile).toBe(originalFile);
+		prepared.resolve();
+		await sending;
+		await session.waitForIdle();
+		expect(carried(mock, PREPARING)).toEqual([{ text: true, side: false }]);
+	},
+);
+
+it("branches /btw and drops a prompt typed during its store flush that is still in setup", async () => {
+	const { session, mock, modelRegistry, originalFile } = await answeringSession();
+	const dropped: string[] = [];
+	session.setPromptDropped(prompt => dropped.push(prompt.text));
+	const flush = holdBranchFlush(session, "first");
+	const key = holdApiKey(modelRegistry);
+	const branching = branch(session, SIDE_QUESTION);
+	await flush.entered;
+	const prompting = session.prompt(TYPED);
+	await key.reached;
+	flush.open();
+
+	expect((await branching).cancelled).toBe(false);
+	expect(session.sessionFile).not.toBe(originalFile);
+	key.release();
+	await prompting;
+	await session.waitForIdle();
+	expect(dropped).toEqual([TYPED]);
+	expect(carried(mock, TYPED)).toEqual([]);
+	expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain(TYPED);
 });
