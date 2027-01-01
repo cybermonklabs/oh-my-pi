@@ -9821,7 +9821,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		// the error flag when the status is 0.
 		vp.status = if kill_trap {
 			1
-		} else if source {
+		} else if false && source {
 			126
 		} else if eval && status == 0 {
 			1
