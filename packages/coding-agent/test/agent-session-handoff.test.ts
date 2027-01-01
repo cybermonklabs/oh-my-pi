@@ -1018,13 +1018,15 @@ describe("AgentSession handoff", () => {
 
 			await session.runIdleCompaction();
 
-			// Generation is routed through the configured side stream on a side-session lineage.
+			// Generation is routed through the configured side stream on a side-session lineage, with the
+			// handoff's own output bound: the model's limit, at most MAX_HANDOFF_TOKENS.
 			expect(requests).toEqual([
 				{
-					maxTokens: compactionModule.MAX_SUMMARY_TOKENS,
+					maxTokens: Math.min(model.maxTokens!, compactionModule.MAX_HANDOFF_TOKENS),
 					sessionId: expect.stringMatching(new RegExp(`^${session.sessionId}:side:`)),
 				},
 			]);
+			expect(requests[0]!.maxTokens).toBeGreaterThan(compactionModule.MAX_SUMMARY_TOKENS);
 			expect(events).toContainEqual(
 				expect.objectContaining({
 					type: "auto_compaction_end",
