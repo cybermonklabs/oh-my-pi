@@ -1,6 +1,11 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { artifactsTreeStems, customSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	artifactsTreeStems,
+	customSessionStorage,
+	existsReconciled,
+	type SessionStorage,
+} from "../session/session-storage";
 import { type AgentRef, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "./agent-registry";
 
 export interface PersistedScanOptions {
@@ -124,7 +129,10 @@ async function resolveRootSessionFile(
 	// top-level siblings invisible to deep children.
 	for (;;) {
 		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
+		if (
+			parentFile === current ||
+			!(await (storage ? existsReconciled(storage, parentFile) : Bun.file(parentFile).exists()))
+		)
 			return current;
 		current = parentFile;
 	}

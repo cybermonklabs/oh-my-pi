@@ -1,13 +1,17 @@
 /**
- * An append on PostgreSQL takes three round trips on a warm pooled
- * connection, from the store's call to its return, for a batch whose parts
- * fit the bound of one statement's bytes (1,023 MiB): the opening, the
- * read-only read and the lease fence in one simple query that carries the
- * store's own identifiers and no content; one statement whose values are all
- * bound (the size check, the row's growth, the parts, the id row of bytes
- * that land at offset 0 or complete the header line, the references);
- * `COMMIT`. Its error cases give the errors they gave in more round trips,
- * and write nothing.
+ * An append on PostgreSQL takes four round trips on a warm pooled
+ * connection, from the store's call to its return, whatever its length (one
+ * statement carries the whole line: Main, r6 section 13, 2027-01-01 03:57Z): the opening, the read-only
+ * read, the receipt lock and read, the delete of released receipts and the
+ * lease fence in one simple query that carries the store's own identifiers
+ * and no content; one statement whose values are all bound (the size check,
+ * the row's growth, the line as one part, the id row of bytes that land at offset 0 or
+ * complete the header line, the references); the receipt's result, bound;
+ * `COMMIT`. CHAIN9 adds the receipt's statement (r6 section 4 step 4); the
+ * delete of released receipts goes in the opening (section 4b, Main
+ * 2027-01-01 02:19Z), and each `append`/`appendSync` call is one request in
+ * its own transaction (U4). Its error cases give the errors they gave in
+ * more round trips, and write nothing.
  *
  * Counted through a counting proxy in this process
  * (`../helpers/postgres-counting-proxy.ts`): one round trip is one
@@ -29,11 +33,13 @@ import {
 	SessionWriteConflictError,
 	storedSessionId,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SESSION_TAIL_APPEND_CHUNK_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { type CountingProxy, type StatementRecord, startCountingProxy } from "../helpers/postgres-counting-proxy";
+import { controlLine, partSizes } from "./sql-chain9-fixture";
 import {
 	type LeaseDb,
 	openLeaseDb,
@@ -87,13 +93,13 @@ interface Rig extends AsyncDisposable {
 }
 
 /**
- * `connection`: start parameters of the store's connections (a superuser may set `max_stack_depth` there);
- * `statementBytes`: the store's `pgAppendStatementBytes`. The store has loaded every row (`refresh()`), as
+ * `connection`: start parameters of the store's connections (a superuser may set `max_stack_depth` there). The
+ * store has loaded every row (`refresh()`), as
  * `db.open()` loads its stores, before any measurement: the cases open writers synchronously on paths not written yet.
  */
 async function openRig(
 	url: string,
-	options: { claims?: boolean; connection?: Record<string, string>; statementBytes?: number } = {},
+	options: { claims?: boolean; connection?: Record<string, string> } = {},
 ): Promise<Rig> {
 	const db = await openLeaseDb("postgres", url);
 	const target = new URL(url);
@@ -109,7 +115,6 @@ async function openRig(
 		leaseTable: db.leaseTable,
 		claims,
 		lease: STILL,
-		pgAppendStatementBytes: options.statementBytes,
 	});
 	await storage.refresh();
 	const file = path.join(db.dir.path(), "sessions", "-append-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
@@ -161,45 +166,64 @@ async function queueTogether(writer: SessionStorageWriter, lines: readonly strin
 	await writer.flush();
 }
 
+/** The statements of one warm append on CHAIN9, each by its first word (see {@link expectWarmAppends}). */
+const ONE_REQUEST = ["BEGIN", "WITH", "INSERT", "COMMIT"];
+
 /**
- * The shape of one warm append: three round trips on the pool's connection, nothing prepared, no new connection;
- * the first a simple query of the opening, the read-only read and, for a claim, the fence with only the session id
- * and a holder token written in, and no content; the second one statement with every value bound; then `COMMIT`.
+ * The shape of `requests` warm appends, one request each (U4, r6:691): four round trips each on the pool's
+ * connection, nothing prepared, no new connection. The first a simple query of the opening, the read-only read, the
+ * receipt lock and read, the delete of the receipt the last append released (CHAIN9 r6 section 4b, Main 2027-01-01
+ * 02:19Z: inside the next journal write's transaction, so it takes no round trip) and, for a claim, the fence, with
+ * only the session id, request ids and a holder token written in, and no content; the second one statement with
+ * every value bound; the third the receipt's result, bound (r6 section 4 step 4, the one round trip more than
+ * before CHAIN9); then `COMMIT`.
  */
-function expectThreeRoundTrips(measured: Measured, table: string, claimed: boolean): void {
-	const [first, second, third, ...more] = measured.statements;
+function expectWarmAppends(measured: Measured, table: string, claimed: boolean, requests = 1): void {
 	expect({
 		roundTrips: measured.roundTrips,
 		parses: measured.parses,
 		newConnections: measured.newConnections,
-		statements: [first?.sql.slice(0, 6), second?.sql.slice(0, 14), third?.sql, more.length],
+		statements: measured.statements.map(record => record.sql.split(" ")[0] ?? ""),
 	}).toEqual({
-		roundTrips: 3,
+		roundTrips: 4 * requests,
 		parses: 0,
 		newConnections: 0,
-		statements: ["BEGIN ", "WITH size AS M", "COMMIT", 0],
+		statements: Array.from({ length: requests }, () => ONE_REQUEST).flat(),
 	});
-	const opening = first?.sql ?? "";
-	expect(first?.params).toEqual([]);
-	expect(opening).not.toContain("marker-");
-	expect(opening).not.toContain("append-round-trips");
-	// The check of the read-only default, which fails before the fence runs on a default the store honours, in plain
-	// SQL: a login may have no procedural language.
-	expect(opening).toContain(
-		"; SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' THEN 'omp_read_only_default' ELSE '0' END " +
-			"AS integer) FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only'",
-	);
-	expect(opening).not.toContain("; DO ");
-	if (claimed) {
+	for (let index = 0; index < requests; index++) {
+		const [first, second, third] = measured.statements.slice(4 * index, 4 * index + 3);
+		const opening = first?.sql ?? "";
+		expect(first?.params).toEqual([]);
+		expect(opening).not.toContain("marker-");
+		expect(opening).not.toContain("append-round-trips");
+		// The check of the read-only default, which fails before the fence runs on a default the store honours, in
+		// plain SQL: a login may have no procedural language.
+		expect(opening).toContain(
+			"; SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' THEN 'omp_read_only_default' ELSE '0' END " +
+				"AS integer) FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only'",
+		);
+		expect(opening).not.toContain("; DO ");
+		// The receipt gate (r6 section 4 step 1), then the delete of the last request's released receipt.
 		expect(opening).toMatch(
 			new RegExp(
-				`; SET LOCAL lock_timeout = 2000; SELECT holder FROM "public"\\.${table}_leases WHERE session_id = '${ID}' ` +
-					`AND holder = '[0-9a-f]{32}' FOR SHARE; SET LOCAL lock_timeout TO DEFAULT$`,
+				`; SELECT pg_catalog\\.pg_advisory_xact_lock\\(\\d+, pg_catalog\\.hashtext\\(pg_catalog\\.textcat\\('"public"\\.${table}_reqs:', '[0-9a-f]{32}'\\)\\)\\)` +
+					`; SELECT state, result FROM "public"\\.${table}_reqs WHERE request_id = '[0-9a-f]{32}'` +
+					`; DELETE FROM "public"\\.${table}_reqs WHERE request_id IN \\('[0-9a-f]{32}'\\)(?:;|$)`,
 			),
 		);
-	} else expect(opening).not.toContain("lock_timeout = 2000");
-	expect(second?.params.length).toBeGreaterThan(0);
-	expect(second?.params.some(value => value?.includes("marker-"))).toBe(true);
+		if (claimed) {
+			expect(opening).toMatch(
+				new RegExp(
+					`; SET LOCAL lock_timeout = 2000; SELECT holder FROM "public"\\.${table}_leases WHERE session_id = '${ID}' ` +
+						`AND holder = '[0-9a-f]{32}' FOR SHARE; SET LOCAL lock_timeout TO DEFAULT$`,
+				),
+			);
+		} else expect(opening).not.toContain("lock_timeout = 2000");
+		expect(second?.sql.startsWith("WITH size AS MATERIALIZED (")).toBe(true);
+		expect(second?.params.length).toBeGreaterThan(0);
+		expect(second?.params.some(value => value?.includes("marker-"))).toBe(true);
+		expect(third?.sql).toBe(`INSERT INTO "public".${table}_reqs (request_id, state, result) VALUES ($1, 'done', $2)`);
+	}
 }
 
 /** A measured call's round trips, prepares and statements, each by its first word. */
@@ -325,7 +349,7 @@ async function droppingProxy(url: string): Promise<DroppingProxy> {
 	};
 }
 
-describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three round trips", () => {
+describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in four round trips", () => {
 	const url = URL_ENV ?? "";
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir | undefined;
@@ -339,10 +363,11 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	});
 
 	it(
-		"takes 3 round trips for an append and a batch of appends of 1, 5 and 50 lines, and stores their bytes exactly",
+		"takes 4 round trips for an append of 1, 5 and 50 lines, and 4 for each line of a batch of 5 and 50, and stores their bytes exactly",
 		async () => {
-			// If this regresses, every transcript line on PostgreSQL costs more round trips than three (eight at the
-			// base), or its content travels in a simple query's text instead of a bound value.
+			// If this regresses, every transcript line on PostgreSQL costs more round trips than four (three before
+			// CHAIN9's receipt statement, eight at the base), or its content travels in a simple query's text instead
+			// of a bound value.
 			await using rig = await openRig(url);
 			const warm = await warmWriter(rig);
 			const writer = warm.writer;
@@ -353,27 +378,34 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			for (const count of [1, 5, 50]) {
 				const text = next(count).join("");
 				const measured = await rig.measure(() => writer.append(text));
-				expectThreeRoundTrips(measured, rig.db.table, true);
+				expectWarmAppends(measured, rig.db.table, true);
 				counts[`append of ${count}`] = measured.roundTrips;
 				stored += text;
 			}
 			for (const count of [5, 50]) {
 				const lines = next(count);
 				const measured = await rig.measure(() => queueTogether(writer, lines));
-				expectThreeRoundTrips(measured, rig.db.table, true);
-				// One part holds every line of a batch this short (the proxy keeps a value's first 512 characters).
-				const contents = measured.statements[1]?.params.filter(value => value?.includes("marker-")) ?? [];
-				expect(contents).toHaveLength(1);
-				expect(contents[0]?.startsWith(`${lines[0]}${lines[1]}`)).toBe(true);
-				counts[`appendBatch of ${count}`] = measured.roundTrips;
+				// U4 (r6:691): one request per `appendSync` call, so the batch is `count` requests, each in its own
+				// transaction, whose one statement carries its own line (the proxy keeps a value's first 512
+				// characters).
+				expectWarmAppends(measured, rig.db.table, true, count);
+				const contents = measured.statements
+					.filter(record => record.sql.startsWith("WITH size AS"))
+					.map(record => record.params.filter(value => value?.includes("marker-")));
+				expect(contents.map(values => values.length)).toEqual(lines.map(() => 1));
+				expect(contents.every((values, index) => values[0]?.startsWith(lines[index]?.slice(0, 100) ?? "?"))).toBe(
+					true,
+				);
+				counts[`${count} lines queued together`] = measured.roundTrips;
 				stored += lines.join("");
 			}
 			expect(counts).toEqual({
-				"append of 1": 3,
-				"append of 5": 3,
-				"append of 50": 3,
-				"appendBatch of 5": 3,
-				"appendBatch of 50": 3,
+				"append of 1": 4,
+				"append of 5": 4,
+				"append of 50": 4,
+				// One append per line: the backend's batch is deleted (r6 section 13, 2027-01-01 03:57Z).
+				"5 lines queued together": 20,
+				"50 lines queued together": 200,
 			});
 			await writer.close();
 			expect((await rig.db.row(rig.file))?.content).toBe(stored);
@@ -385,12 +417,12 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it(
-		"takes 3 round trips for an append of a store that claims no sessions, with no fence",
+		"takes 4 round trips for an append of a store that claims no sessions, with no fence",
 		async () => {
 			await using rig = await openRig(url, { claims: false });
 			const { writer, stored } = await warmWriter(rig);
 			const measured = await rig.measure(() => writer.append(line(1)));
-			expectThreeRoundTrips(measured, rig.db.table, false);
+			expectWarmAppends(measured, rig.db.table, false);
 			await writer.close();
 			expect((await rig.db.row(rig.file))?.content).toBe(stored + line(1));
 		},
@@ -413,7 +445,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it(
-		"sets the id row of appends that complete the header line after a title slot, in 3 round trips each",
+		"sets the id row of appends that complete the header line after a title slot, in 4 round trips each",
 		async () => {
 			// If this regresses, an append that completes the header line past offset 0 (the header after a title slot
 			// appended alone, a header line cut across appends, a batch of its pieces) costs PostgreSQL a statement
@@ -430,14 +462,15 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				const measured = await rig.measure(() => writer.append(piece));
 				shapes.push({ ids: await idRowsOf(rig, rig.file), shape: shapeOf(measured) });
 			}
-			const threeRoundTrips = { roundTrips: 3, parses: 0, statements: ["BEGIN", "WITH", "COMMIT"] };
+			// CHAIN9: the receipt's result is the one statement more (r6 section 4 step 4).
+			const fourRoundTrips = { roundTrips: 4, parses: 0, statements: ONE_REQUEST };
 			// The piece that holds the header line's end names the row, its ASCII letters in lower case; a later
 			// header changes nothing.
 			expect(shapes).toEqual([
-				{ ids: [], shape: threeRoundTrips },
-				{ ids: [], shape: threeRoundTrips },
-				{ ids: [ID], shape: threeRoundTrips },
-				{ ids: [ID], shape: threeRoundTrips },
+				{ ids: [], shape: fourRoundTrips },
+				{ ids: [], shape: fourRoundTrips },
+				{ ids: [ID], shape: fourRoundTrips },
+				{ ids: [ID], shape: fourRoundTrips },
 			]);
 			await writer.close();
 			// The header's pieces queued together after the slot: one batch, from byte 256, in its one statement.
@@ -479,8 +512,9 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				await writer.close();
 				expect((await rig.db.row(file))?.content).toBe(body);
 			}
-			const threeRoundTrips = { roundTrips: 3, parses: 0, statements: ["BEGIN", "WITH", "COMMIT"] };
-			expect(shapes).toEqual([threeRoundTrips, threeRoundTrips]);
+			// CHAIN9: the receipt's result is the one statement more (r6 section 4 step 4).
+			const fourRoundTrips = { roundTrips: 4, parses: 0, statements: ONE_REQUEST };
+			expect(shapes).toEqual([fourRoundTrips, fourRoundTrips]);
 			expect({ marked: await idRowsOf(rig, rig.file), plain: await idRowsOf(rig, plain) }).toEqual({
 				marked: [],
 				plain: [ID],
@@ -545,7 +579,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					first: shape.statements.slice(0, 2),
 					last: shape.statements.at(-1),
 					rolledBack: shape.statements.includes("ROLLBACK"),
-					readAgain: shape.statements.length > 3,
+					// More than one request's four statements (CHAIN9: the receipt's result is the fourth).
+					readAgain: shape.statements.length > ONE_REQUEST.length,
 				}).toEqual({
 					ids: [ID],
 					content: SLOT + header,
@@ -635,7 +670,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				await writer.append(body.slice(0, 30));
 				const shape = shapeOf(await rig.measure(() => writer.append(body.slice(30))));
 				await writer.close();
-				const decided = shape.statements.length === 3 && shape.statements.at(-1) === "COMMIT";
+				// One request's four statements (CHAIN9: the receipt's result is the fourth), and no read after them.
+				const decided = shape.statements.length === ONE_REQUEST.length && shape.statements.at(-1) === "COMMIT";
 				results.push({
 					name,
 					rule: storedSessionId(body) ?? null,
@@ -663,7 +699,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 						appended: row(rule),
 						stored: true,
 						statement,
-						roundTrips: statement === "decides" ? 3 : expect.any(Number),
+						roundTrips: statement === "decides" ? 4 : expect.any(Number),
 					};
 				}),
 			);
@@ -906,12 +942,14 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it(
-		"runs the lines of a batch whose statement the server refuses one append each, as before",
+		"sends each line of a batch as its own request: the line before one the server refuses lands, that one fails, the one after it is not sent",
 		async () => {
 			await using rig = await openRig(url);
 			const { writer, stored } = await warmWriter(rig);
-			// The batch rolls back whole; the line before the refused one then lands alone, the refused one fails, and
-			// the one after it is not sent.
+			// U4 (r6:691): one request per `appendSync` call, so no statement carries the three lines and nothing rolls
+			// back whole (r6 section 11 removes the batch's line-by-line fallback). The line before the refused one
+			// lands in its own request, the refused one fails (22021, before its `COMMIT`: not sent), and the one after
+			// it is not sent, as before.
 			const nul = '"customType":"nul"';
 			const measured = await rig.measure(async () => {
 				expect(await rejection(queueTogether(writer, [line(1), refused, line(2)]))).toMatchObject({
@@ -925,7 +963,6 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					.filter(record => record.sql.startsWith("WITH size AS"))
 					.map(record => ({ failed: record.error !== undefined, carried: carried(record) })),
 			).toEqual([
-				{ failed: true, carried: ["marker-1", nul, "marker-2"] },
 				{ failed: false, carried: ["marker-1"] },
 				{ failed: true, carried: [nul] },
 			]);
@@ -1262,14 +1299,14 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it.skipIf(!NO_PLPGSQL_URL)(
-		"appends where the login may not use plpgsql, in 3 round trips, and still refuses a read-only default the session keeps",
+		"appends where the login may not use plpgsql, in 4 round trips, and still refuses a read-only default the session keeps",
 		async () => {
 			// If this regresses, the read-only check uses a procedural language again, and every append of such a
 			// login fails.
 			await using rig = await openRig(NO_PLPGSQL_URL ?? "");
 			const { writer, stored } = await warmWriter(rig);
 			const measured = await rig.measure(() => writer.append(line(1)));
-			expectThreeRoundTrips(measured, rig.db.table, true);
+			expectWarmAppends(measured, rig.db.table, true);
 			await writer.close();
 			const readOnly = new SQL(rig.proxied, {
 				max: 1,
@@ -1331,12 +1368,14 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					completed: {
 						first: completed.statements.slice(0, 2),
 						last: completed.statements.at(-1),
-						readAgain: completed.statements.length > 3,
+						// More than one request's four statements (CHAIN9: the receipt's result is the fourth).
+						readAgain: completed.statements.length > ONE_REQUEST.length,
 					},
 				}).toEqual({
 					content: header + encoded(1),
 					ids: [ID],
-					appended: { roundTrips: 3, parses: 0, statements: ["BEGIN", "WITH", "COMMIT"] },
+					// CHAIN9: the receipt's result is the one statement more (r6 section 4 step 4).
+					appended: { roundTrips: 4, parses: 0, statements: ONE_REQUEST },
 					later: SLOT + header,
 					laterIds: [ID],
 					completed: { first: ["BEGIN", "WITH"], last: "COMMIT", readAgain: true },
@@ -1391,35 +1430,59 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	}
 
 	it(
-		"splits a batch past the statement's byte bound: the statement carries the parts within it, the rest go in after it, in the same transaction",
+		"Part split, PostgreSQL (Main, r6 section 13, 2027-01-01 03:57Z): the 4 MiB chunk and the 18 MB line each go in one append statement, with the whole line bound: BEGIN, WITH, the receipt's result, COMMIT",
 		async () => {
-			// If this regresses, one statement binds every part of a batch up to the largest rung, and a batch of a
-			// gigabyte makes a Bind message past PostgreSQL's 1 GiB limit, which ends the connection. Scaled down:
-			// the store's bound is 1.5 MiB here (1,023 MiB by default), and three lines of 600,000 bytes are three
-			// parts, of which two fit.
-			await using rig = await openRig(url, { statementBytes: 1536 * 1024 });
+			// The backend's appendBatch and the split of its parts past the statement's byte bound are deleted (Main,
+			// r6 section 13, 2027-01-01 03:57Z): PostgreSQL keeps one statement for an append, whatever its length, and
+			// stores the line as one part. If this regresses, a long append on PostgreSQL costs statements of its own
+			// past the one that carries it, or is cut into parts it does not need.
+			await using rig = await openRig(url);
 			const { writer, stored } = await warmWriter(rig);
-			const big = (n: number): string =>
-				`${JSON.stringify({ type: "custom", customType: "big", id: `b${n}`, data: `marker-${n} ${"x".repeat(600_000)}` })}\n`;
-			// The first batch prepares the statements; the second is measured warm.
-			const first = [big(1), big(2), big(3)];
-			await queueTogether(writer, first);
-			const second = [big(4), big(5), big(6)];
-			const measured = await rig.measure(() => queueTogether(writer, second));
-			const carried = (record: StatementRecord): string[] =>
-				["marker-4", "marker-5", "marker-6"].filter(mark => record.params.some(value => value?.includes(mark)));
-			expect({
-				shape: shapeOf(measured),
-				carried: measured.statements.map(carried),
-				newConnections: measured.newConnections,
-			}).toEqual({
-				shape: { roundTrips: 4, parses: 0, statements: ["BEGIN", "WITH", "INSERT", "COMMIT"] },
-				carried: [[], ["marker-4", "marker-5"], ["marker-6"], []],
-				newConnections: 0,
-			});
+			// Whole lines up to exactly the manager's chunk (session-manager.ts SESSION_TAIL_APPEND_CHUNK_BYTES).
+			const chunkLine = (n: number, bytes: number): string => {
+				const shell = `${JSON.stringify({ type: "custom", customType: "chunk", id: `k${n}`, data: "" })}\n`;
+				return shell.replace('"data":""', `"data":"${"x".repeat(bytes - Buffer.byteLength(shell))}"`);
+			};
+			const quarter = SESSION_TAIL_APPEND_CHUNK_BYTES / 4;
+			const chunk = [1, 2, 3, 4].map(n => chunkLine(n, quarter)).join("");
+			const control = controlLine("c-pg");
+			// Whether `record` bound `text` whole: the proxy records a long value as its head and its length in characters.
+			const bound = (record: StatementRecord | undefined, text: string): boolean =>
+				record?.params.some(value => {
+					if (value === null) return false;
+					const cut = value.lastIndexOf("…(");
+					return (
+						value === text || (value.endsWith(`…(${text.length} chars)`) && text.startsWith(value.slice(0, cut)))
+					);
+				}) ?? false;
+			const measured: Record<string, { shape: Shape; carried: boolean }> = {};
+			for (const [name, text] of [
+				["chunk", chunk],
+				["control line", control],
+			] as const) {
+				const counted = await rig.measure(() => writer.append(text));
+				measured[name] = {
+					shape: shapeOf(counted),
+					carried: bound(counted.statements[1], text),
+				};
+			}
 			await writer.close();
 			const content = (await rig.db.row(rig.file))?.content;
-			expect(content === stored + first.join("") + second.join("")).toBe(true);
+			const parts = await partSizes(rig.db, rig.file);
+			expect({
+				bytes: [Buffer.byteLength(chunk), Buffer.byteLength(control) > 16 * 1024 * 1024],
+				measured,
+				exact: content === stored + chunk + control,
+				parts: parts.slice(-2).map(part => part.bytes),
+			}).toEqual({
+				bytes: [SESSION_TAIL_APPEND_CHUNK_BYTES, true],
+				measured: {
+					chunk: { shape: { roundTrips: 4, parses: 0, statements: ONE_REQUEST }, carried: true },
+					"control line": { shape: { roundTrips: 4, parses: 0, statements: ONE_REQUEST }, carried: true },
+				},
+				exact: true,
+				parts: [SESSION_TAIL_APPEND_CHUNK_BYTES, Buffer.byteLength(control)],
+			});
 		},
 		TIMEOUT,
 	);
@@ -1449,7 +1512,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				unexpected: {
 					first: unexpected.statements.slice(0, 2),
 					last: unexpected.statements.at(-1),
-					readAgain: unexpected.statements.length > 3,
+					// More than one request's four statements (CHAIN9: the receipt's result is the fourth).
+					readAgain: unexpected.statements.length > ONE_REQUEST.length,
 				},
 				content: (await rig.db.row(rig.file))?.content,
 				ids: await idRowsOf(rig, rig.file),

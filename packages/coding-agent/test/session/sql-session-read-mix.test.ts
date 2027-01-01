@@ -193,7 +193,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const reader = await readerOf(db);
 			const moved = path.join(db.dir.path(), "sessions", "-moved-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 
-			const outcome = await racedRead(reader, file, 0, () => writer.rename(file, moved), {
+			const outcome = await racedRead(reader, file, 0, () => writer.rename(file, moved).then(() => {}), {
 				"old body": before.join(""),
 			});
 
@@ -213,7 +213,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const reader = await readerOf(db);
 			const fromByte = 2 * MiB + MiB / 2;
 
-			const outcome = await racedRead(reader, file, fromByte, () => writer.writeText(file, after), {
+			const outcome = await racedRead(reader, file, fromByte, () => writer.writeText(file, after).then(() => {}), {
 				"old body": Buffer.from(before).subarray(fromByte).toString("utf8"),
 				"new body": Buffer.from(after).subarray(fromByte).toString("utf8"),
 			});
@@ -233,7 +233,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await writer.writeText(file, before);
 				const reader = await readerOf(db);
 
-				const outcome = await racedRead(reader, file, 0, () => writer.writeText(file, after), {
+				const outcome = await racedRead(reader, file, 0, () => writer.writeText(file, after).then(() => {}), {
 					"old body": before,
 					"new body": after,
 				});

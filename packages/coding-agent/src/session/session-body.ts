@@ -7,7 +7,7 @@
  */
 import * as fs from "node:fs";
 import { countNewlines, logger, toError } from "@oh-my-pi/pi-utils";
-import { digestChunksSync, digestStream } from "../utils/file-hash";
+import { digestStream } from "../utils/file-hash";
 import {
 	openPrivateTempFile,
 	openPrivateTempFileAsync,
@@ -16,7 +16,7 @@ import {
 } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { SessionStorageBackend } from "./indexed-session-storage";
-import type { JournalWriteBase } from "./journal-revision";
+import type { JournalOutcome, JournalWriteBase } from "./journal-revision";
 import {
 	LINE_STREAM_CHUNK,
 	SessionLeaseLostError,
@@ -40,8 +40,9 @@ export interface FullBody {
 	title: SessionTitleUpdate | undefined;
 	/**
 	 * Check the commit guard before publishing, and again at the normal end of a streamed write. `base` is the
-	 * write's base for a backend that compares tags (`JournalWriteBase`), passed on as it is. Resolves true when
-	 * the backend write ran and committed, false when the commit guard cancelled it (nothing written): a pin is
+	 * write's base for a backend that compares tags (`JournalWriteBase`), passed on as it is. Resolves the backend
+	 * write's answer when it ran and committed (a backend that takes receipts answers its request's
+	 * {@link JournalOutcome}; another `true`), `false` when the commit guard cancelled it (nothing written): a pin is
 	 * kept across a cancelled publish.
 	 */
 	publish(
@@ -49,9 +50,14 @@ export interface FullBody {
 		expectedSize: number | null | undefined,
 		mayPublish?: () => boolean,
 		base?: JournalWriteBase,
-	): Promise<boolean>;
+	): Promise<JournalOutcome | true | false>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
+	/**
+	 * A SHA-256 hasher fed exactly the body's bytes, a new copy each call, which a storage that pins the revision a
+	 * write leaves keeps as the bytes it left there; none once the body is released.
+	 */
+	stored(): Bun.CryptoHasher | undefined;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
 	release?: () => void;
 }
@@ -67,6 +73,8 @@ export interface FullBody {
 interface KeptBody {
 	readonly byteLength: number;
 	readonly title: SessionTitleUpdate | undefined;
+	/** A SHA-256 hasher fed the body's bytes as it was kept; never fed again. */
+	readonly hashed: Bun.CryptoHasher;
 	/** The body in chunks of at most {@link LINE_STREAM_CHUNK} bytes, each a buffer of its own. */
 	chunks(): AsyncGenerator<Uint8Array>;
 	/** Free what the body holds; a later read throws {@link RELEASED_BODY_MESSAGE}. */
@@ -87,6 +95,7 @@ class BodySpool implements KeptBody {
 		file: PrivateTempFile,
 		readonly byteLength: number,
 		readonly title: SessionTitleUpdate | undefined,
+		readonly hashed: Bun.CryptoHasher,
 	) {
 		this.#file = file;
 	}
@@ -141,6 +150,7 @@ class BodySnapshot implements KeptBody {
 		blocks: readonly Uint8Array[],
 		readonly byteLength: number,
 		readonly title: SessionTitleUpdate | undefined,
+		readonly hashed: Bun.CryptoHasher,
 	) {
 		this.#blocks = blocks;
 	}
@@ -163,30 +173,42 @@ class BodySnapshot implements KeptBody {
 
 /**
  * Snapshot `lines` into a {@link BodySnapshot}, iterating them once, counting
- * their bytes and reading the title slot from their {@link LinesHead}, as the
+ * and hashing their bytes and reading the title slot from their {@link LinesHead}, as the
  * spool does ({@link spoolLinesSync}), compressing each block synchronously.
  */
 function snapshotLinesSync(lines: Iterable<string>): BodySnapshot {
 	const head = new LinesHead();
+	const hashed = new Bun.CryptoHasher("sha256");
 	const blocks: Uint8Array[] = [];
 	let bytes = 0;
 	for (const chunk of encodeLines(head.note(lines), true)) {
+		hashed.update(chunk);
 		blocks.push(Bun.zstdCompressSync(chunk, { level: BLOCK_ZSTD_LEVEL }));
 		bytes += chunk.byteLength;
 	}
-	return new BodySnapshot(blocks, bytes, head.title());
+	return new BodySnapshot(blocks, bytes, head.title(), hashed);
 }
 
 /** {@link snapshotLinesSync} with each block compressed off the event loop before the encoder reuses its buffer. */
 async function snapshotLines(lines: Iterable<string>): Promise<BodySnapshot> {
 	const head = new LinesHead();
+	const hashed = new Bun.CryptoHasher("sha256");
 	const blocks: Uint8Array[] = [];
 	let bytes = 0;
 	for (const chunk of encodeLines(head.note(lines), true)) {
+		hashed.update(chunk);
 		blocks.push(await Bun.zstdCompress(chunk, { level: BLOCK_ZSTD_LEVEL }));
 		bytes += chunk.byteLength;
 	}
-	return new BodySnapshot(blocks, bytes, head.title());
+	return new BodySnapshot(blocks, bytes, head.title(), hashed);
+}
+
+/** `lines` as they are, feeding each to `hashed` as it passes (a string is hashed as its UTF-8 bytes). */
+function* hashedLines(lines: Iterable<string>, hashed: Bun.CryptoHasher): Generator<string> {
+	for (const line of lines) {
+		hashed.update(line);
+		yield line;
+	}
 }
 
 /**
@@ -271,8 +293,9 @@ function spoolLinesSync(lines: Iterable<string>, uid: number): BodySpool {
 	const file = openPrivateTempFile(SPOOL_DIR_KIND, uid, "Session spool directory");
 	try {
 		const head = new LinesHead();
-		const bytes = writeLinesToDescriptorSync(file.fd, head.note(lines));
-		return new BodySpool(file, bytes, head.title());
+		const hashed = new Bun.CryptoHasher("sha256");
+		const bytes = writeLinesToDescriptorSync(file.fd, hashedLines(head.note(lines), hashed));
+		return new BodySpool(file, bytes, head.title(), hashed);
 	} catch (err) {
 		file.close();
 		throw err;
@@ -284,8 +307,9 @@ async function spoolLines(lines: Iterable<string>, uid: number): Promise<BodySpo
 	const file = await openPrivateTempFileAsync(SPOOL_DIR_KIND, uid, "Session spool directory");
 	try {
 		const head = new LinesHead();
-		const bytes = await writeLinesToDescriptor(file.fd, head.note(lines));
-		return new BodySpool(file, bytes, head.title());
+		const hashed = new Bun.CryptoHasher("sha256");
+		const bytes = await writeLinesToDescriptor(file.fd, hashedLines(head.note(lines), hashed));
+		return new BodySpool(file, bytes, head.title(), hashed);
 	} catch (err) {
 		file.close();
 		throw err;
@@ -304,6 +328,8 @@ function joinLines(lines: Iterable<string>): string {
 interface MeasuredLines {
 	bytes: number;
 	hash: string;
+	/** The SHA-256 hasher `hash` was read from, fed the same bytes; never fed again. */
+	hashed: Bun.CryptoHasher;
 	title: SessionTitleUpdate | undefined;
 	sessionId: string | undefined;
 }
@@ -343,8 +369,13 @@ export function* encodeLines(lines: Iterable<string>, reuse = false): Generator<
  */
 function measureLines(lines: Iterable<string>): MeasuredLines {
 	const head = new LinesHead();
-	const { bytes, hash } = digestChunksSync(encodeLines(head.note(lines), true));
-	return { bytes, hash, title: head.title(), sessionId: head.sessionId() };
+	const hashed = new Bun.CryptoHasher("sha256");
+	let bytes = 0;
+	for (const chunk of encodeLines(head.note(lines), true)) {
+		hashed.update(chunk);
+		bytes += chunk.byteLength;
+	}
+	return { bytes, hash: hashed.copy().digest("hex"), hashed, title: head.title(), sessionId: head.sessionId() };
 }
 
 /** Measure off the event loop, yielding between chunks before the encoder reuses its buffer. */
@@ -357,7 +388,13 @@ async function measureLinesAsync(lines: Iterable<string>): Promise<MeasuredLines
 		hasher.update(chunk);
 		bytes += chunk.byteLength;
 	}
-	return { bytes, hash: hasher.digest("hex"), title: head.title(), sessionId: head.sessionId() };
+	return {
+		bytes,
+		hash: hasher.copy().digest("hex"),
+		hashed: hasher,
+		title: head.title(),
+		sessionId: head.sessionId(),
+	};
 }
 
 /**
@@ -383,18 +420,16 @@ async function* streamLines(lines: Iterable<string>, measured: MeasuredLines): A
 type WriteFullStream = NonNullable<SessionStorageBackend["writeFullStream"]>;
 
 /**
- * The backend must consume the stream through its end before committing, including the final guard check. True
- * when the backend write committed, false when the guard refused it, before it began or at the stream's end.
+ * The backend must consume the stream through its end before committing, including the final guard check. The
+ * backend write's outcome (or true) when it committed, false when the guard refused it, before it began or at the
+ * stream's end.
  */
 async function publishStream(
-	write: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
+	write: (chunks: AsyncIterable<Uint8Array>) => Promise<JournalOutcome | void>,
 	chunks: AsyncIterable<Uint8Array>,
 	mayPublish: (() => boolean) | undefined,
-): Promise<boolean> {
-	if (!mayPublish) {
-		await write(chunks);
-		return true;
-	}
+): Promise<JournalOutcome | true | false> {
+	if (!mayPublish) return (await write(chunks)) ?? true;
 	if (!mayPublish()) return false;
 	let refused = false;
 	async function* guarded(guard: () => boolean): AsyncGenerator<Uint8Array> {
@@ -404,8 +439,7 @@ async function publishStream(
 		throw new Error("A session rewrite's commit guard failed while the store read its body");
 	}
 	try {
-		await write(guarded(mayPublish));
-		return true;
+		return (await write(guarded(mayPublish))) ?? true;
 	} catch (err) {
 		if (!refused) throw err;
 		return false;
@@ -439,10 +473,10 @@ export class FullBodies {
 			publish: async (mtimeMs, expectedSize, mayPublish, base) => {
 				if (held === undefined) throw new Error(RELEASED_BODY_MESSAGE);
 				if (mayPublish?.() === false) return false;
-				await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize, base);
-				return true;
+				return (await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize, base)) ?? true;
 			},
 			isStored: async () => held !== undefined && (await this.#backend.readFull(path))?.text === held,
+			stored: () => (held === undefined ? undefined : new Bun.CryptoHasher("sha256").update(held)),
 			release: () => {
 				held = undefined;
 			},
@@ -494,6 +528,7 @@ export class FullBodies {
 
 	/** The body `kept` holds, streamed and compared as exact stored bytes after a failed acknowledgement. */
 	#keptBody(path: string, kept: KeptBody, writeFullStream: WriteFullStream): FullBody {
+		let released = false;
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
@@ -520,7 +555,11 @@ export class FullBodies {
 				if (stored.bytes !== kept.byteLength) return false;
 				return stored.hash === (await digestStream(kept.chunks())).hash;
 			},
-			release: () => kept.close(),
+			stored: () => (released ? undefined : kept.hashed.copy()),
+			release: () => {
+				released = true;
+				kept.close();
+			},
 		};
 	}
 
@@ -602,6 +641,7 @@ export class FullBodies {
 				const stored = await digestStream(this.#storedChunks(path, measured.bytes));
 				return stored.bytes === measured.bytes && stored.hash === measured.hash;
 			},
+			stored: () => measured.hashed.copy(),
 		};
 	}
 }

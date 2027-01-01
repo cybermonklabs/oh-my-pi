@@ -28,6 +28,9 @@ const SQLITE_SCHEMA = [
 	`CREATE TABLE omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, byte_len INTEGER NOT NULL, mime_type TEXT, created_ms INTEGER NOT NULL)`,
 	`CREATE TABLE omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
 	`CREATE INDEX omp_session_files_rhash ON omp_session_files_refs (sha256)`,
+	// CHAIN9 r6 section 4 and U5: every journal write commits a receipt in `<table>_reqs`, so a store started with
+	// `createTable: false` needs that table too.
+	`CREATE TABLE omp_session_files_reqs (request_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('done', 'void')), result TEXT)`,
 ];
 
 const NO_FULL_CONTENT_SELECT = /SELECT\s+content\s+AS\s+content/i;
@@ -112,6 +115,33 @@ const READ_ONLY_CHECK =
 	"WHERE name = 'default_transaction_read_only'";
 /** An append's first round trip on a store that claims nothing: its opening and its read-only check, in one query. */
 const APPEND_OPENING = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
+/**
+ * The same round trip for an append that carries a request (CHAIN9 r6 section 4, the receipt gate): the receipt
+ * table's lock on the request id, then its read of the receipt, as literals in the same simple query.
+ */
+const GATED_APPEND_OPENING = expect.stringMatching(
+	new RegExp(
+		`^${escapeRegExp(APPEND_OPENING)}; ` +
+			String.raw`SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, pg_catalog\.hashtext\(pg_catalog\.textcat\('"public"\.omp_session_files_reqs:', '([0-9a-f]{32})'\)\)\); ` +
+			String.raw`SELECT state, result FROM "public"\.omp_session_files_reqs WHERE request_id = '\1'$`,
+	),
+);
+
+/** The receipt gate on PostgreSQL (CHAIN9 r6 section 4, step 1): the receipt table's lock on the request id... */
+const RECEIPT_LOCK = expect.stringMatching(
+	/^SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, pg_catalog\.hashtext\(pg_catalog\.textcat\('"public"\.omp_session_files_reqs:', '[0-9a-f]{32}'\)\)\)$/,
+);
+/** ...then the read of its receipt. */
+const RECEIPT_READ = 'SELECT state, result FROM "public".omp_session_files_reqs WHERE request_id = $1';
+/** A request's result, the last statement of its transaction on PostgreSQL (CHAIN9 r6 section 4, step 4). */
+const RECEIPT_DONE = `INSERT INTO "public".omp_session_files_reqs (request_id, state, result) VALUES ($1, 'done', $2)`;
+/** The session row's size and tag under its lock (CHAIN9 r6 section 3). */
+const LOCK_REVISION =
+	'SELECT byte_len, CAST(xmin AS text) AS tag FROM "public".omp_session_files WHERE path = $1 FOR UPDATE';
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /**
  * Records every rendered query; forwards to `real` when given (Postgres/MySQL can't run in-process, so they get a
@@ -125,6 +155,12 @@ function capturingClient(
 ): { client: SqlSessionStorageClient; queries: CapturedQuery[] } {
 	const queries: CapturedQuery[] = [];
 	let transactions = 0;
+	/**
+	 * PostgreSQL: the byte length of each session row a whole write of the stub made. A written request's result
+	 * holds the size and tag of the row it left, read under the row lock, and the index takes the path's size and
+	 * presence from that result (CHAIN9 r6 sections 3 and 5), so the stub answers that read as a server would.
+	 */
+	const pgRows = new Map<string, number>();
 	const handle = (
 		transaction: number | null,
 		executor?: SqlSessionStorageTransaction,
@@ -159,6 +195,9 @@ function capturingClient(
 				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 					return [{ setting: server.setting, reset_val: server.resetVal }];
 				}
+				// MySQL's receipt gate (CHAIN9 r6 section 4): the reservation inserts a new request's `done` row.
+				if (/^INSERT IGNORE INTO \S*omp_session_files_reqs /.test(sql))
+					return Object.assign([], { affectedRows: 1 });
 				if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet")) {
 					const packet = server.maxPacket ?? 64 * 1024 * 1024;
 					return [{ max_packet: packet, session_packet: packet }];
@@ -178,6 +217,17 @@ function capturingClient(
 				const locksSize = /^SELECT byte_len FROM \S*omp_session_files WHERE path = \? FOR UPDATE$/.test(sql);
 				if (size !== undefined && locksSize) return [{ byte_len: size }];
 				if (size !== undefined && sql.endsWith(" AS stored_end")) return [{ stored_end: size }];
+				// The revision the append left, which its request's result holds (CHAIN9 r6 section 3, `RequestResult`):
+				// the grown row, with no `write_id` of its own in the stub.
+				const locksRevision =
+					/^SELECT byte_len, write_id AS tag FROM \S*omp_session_files WHERE path = \? FOR UPDATE$/;
+				if (size !== undefined && locksRevision.test(sql)) return [{ byte_len: size, tag: null }];
+				if (sql.startsWith('INSERT INTO "public".omp_session_files (path, content, mtime_ms, title, ')) {
+					pgRows.set(String(values?.[0]), Number(values?.[5]));
+					return [];
+				}
+				const pgRow = pgRows.get(String(values?.[0]));
+				if (pgRow !== undefined && sql === LOCK_REVISION) return [{ byte_len: pgRow, tag: "1" }];
 				// A PostgreSQL title update answers the row it updated: the path it was bound.
 				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
 					return [{ path: values?.at(-1) }];
@@ -750,7 +800,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const path = "/sessions/p/same-size.jsonl";
 		// Three parts of 1 MiB: the first page, which spans 1 MiB, holds only the first.
 		const body = (fill: string): string => `${fill.repeat(3 * MiB - 1)}\n`;
-		await expectReadToFailWhenReplaced(path, reader => reader.writeText(path, body("a")), body("b"));
+		await expectReadToFailWhenReplaced(path, reader => reader.writeText(path, body("a")).then(() => {}), body("b"));
 	});
 
 	// The windowed readers (RPC subagent reads, the Agent Hub viewer) read
@@ -1219,11 +1269,12 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		const { client, queries } = capturingClient("postgres");
 		const storage = await createLoaded({ client });
 
-		// The stub has no tables, so start-up makes all five, with the reference and lease tables' indexes, in one statement batch.
+		// The stub has no tables, so start-up makes all six, with the reference and lease tables' indexes, in one statement
+		// batch: the receipt table `<table>_reqs` is the sixth (CHAIN9 r6 section 4 and U5).
 		const [made, ...more] = queries.filter(q => q.sql.includes("CREATE TABLE"));
 		expect(more).toHaveLength(0);
 		const tables = (made?.sql ?? "").split("; ").filter(sql => sql.startsWith("CREATE TABLE"));
-		expect(tables).toHaveLength(5);
+		expect(tables).toHaveLength(6);
 		expect(tables[0]).toContain("omp_session_files (path TEXT PRIMARY KEY");
 		expect(tables[0]).toContain("mtime_ms BIGINT");
 		expect(tables[0]).toContain("byte_len BIGINT");
@@ -1236,7 +1287,10 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		expect(made?.sql).toMatch(
 			/CREATE INDEX IF NOT EXISTS omp_session_files_rhash ON \S*omp_session_files_refs \(sha256\)/,
 		);
-		expect(tables[4]).toContain("omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL");
+		expect(tables[4]).toContain(
+			"omp_session_files_reqs (request_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('done', 'void')), result TEXT)",
+		);
+		expect(tables[5]).toContain("omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL");
 		// One transaction behind the start-up opening, which takes the start-up lock, looks again and makes them.
 		expect(inOneTransaction(queries.filter(query => query.transaction === made?.transaction))).toEqual([
 			...START_UP_OPENING,
@@ -1267,22 +1321,41 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		// statement that grows the row and inserts the part, binding only the appended line (its one slot) and never
 		// concatenating onto stored content.
 		const appended = queries.slice(appendStart);
+		// The request's result goes last (CHAIN9 r6 section 4, step 4).
 		expect(inOneTransaction(appended)).toEqual([
-			APPEND_OPENING,
+			GATED_APPEND_OPENING,
 			expect.stringContaining('INSERT INTO "public".omp_session_files_parts'),
+			RECEIPT_DONE,
 			"COMMIT",
 		]);
 		const append = appended[1];
 		expect(append?.sql).not.toContain("||");
 		expect(append?.values).toEqual(["/s/p.jsonl", null, expect.any(Number), 6, 0, "chunk\n", []]);
 
-		// A title update is one statement, alone in a transaction behind the write opening.
+		// A title update is one statement of the work, in a transaction behind the write opening. The write before it
+		// released its request, so the store deletes that receipt first, in a transaction of its own (CHAIN9 r6 section
+		// 4b). Around the update: the receipt gate first, the row's revision under its lock (section 3: the request
+		// freezes it at its first attempt), the revision the update left for its result (section 3, `RequestResult`),
+		// and the result last (section 4).
 		await storage.writeText("/s/titled.jsonl", "titled\n");
 		const titleStart = queries.length;
 		await storage.updateSessionTitle("/s/titled.jsonl", { title: "New", source: "user", updatedAt: "t2" });
-		expect(inOneTransaction(queries.slice(titleStart))).toEqual([
+		const releasedBeforeTitle = queries
+			.slice(titleStart)
+			.filter(query => query.transaction === queries[titleStart]?.transaction);
+		expect(inOneTransaction(releasedBeforeTitle)).toEqual([
 			...WRITE_OPENING,
+			'DELETE FROM "public".omp_session_files_reqs WHERE request_id IN ($1)',
+			"COMMIT",
+		]);
+		expect(inOneTransaction(queries.slice(titleStart + releasedBeforeTitle.length))).toEqual([
+			...WRITE_OPENING,
+			RECEIPT_LOCK,
+			RECEIPT_READ,
+			LOCK_REVISION,
 			expect.stringMatching(/^UPDATE "public"\.omp_session_files SET title = /),
+			LOCK_REVISION,
+			RECEIPT_DONE,
 			"COMMIT",
 		]);
 
@@ -1317,7 +1390,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		await expect(writer.append("chunk\n")).rejects.toThrow("default_transaction_read_only");
 		await expect(writer.close()).rejects.toThrow("default_transaction_read_only");
 		// The COMMIT after the check's error ends the transaction it aborted, answering ROLLBACK.
-		expect(inOneTransaction(queries.slice(appendStart))).toEqual([APPEND_OPENING, "COMMIT"]);
+		expect(inOneTransaction(queries.slice(appendStart))).toEqual([GATED_APPEND_OPENING, "COMMIT"]);
 	});
 
 	// Neither answer is a read-only default the session keeps, so the store
@@ -1334,7 +1407,8 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 
 			const [made, ...more] = queries.filter(q => q.sql.includes("CREATE TABLE"));
 			expect(more).toHaveLength(0);
-			expect((made?.sql ?? "").split("; ").filter(sql => sql.startsWith("CREATE TABLE"))).toHaveLength(5);
+			// Six tables, the receipt table `<table>_reqs` among them (CHAIN9 r6 section 4 and U5).
+			expect((made?.sql ?? "").split("; ").filter(sql => sql.startsWith("CREATE TABLE"))).toHaveLength(6);
 			expect(inOneTransaction(queries.filter(query => query.transaction === made?.transaction))).toEqual([
 				...START_UP_OPENING,
 				expect.stringMatching(/^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /),
@@ -1344,14 +1418,22 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 
 			const writeStart = queries.length;
 			await storage.writeText("/s/written.jsonl", "body\n");
+			// CHAIN9 r6 section 4: the receipt gate first (the lock on the request id, then the read of its receipt); the
+			// row's revision under its lock, which the request freezes (section 3: a first attempt with no pin); the work;
+			// the revision the write left, for its result (section 3, `RequestResult`); the result last (step 4).
 			expect(inOneTransaction(queries.slice(writeStart))).toEqual([
 				...WRITE_OPENING,
+				RECEIPT_LOCK,
+				RECEIPT_READ,
+				LOCK_REVISION,
 				expect.stringMatching(/^INSERT INTO "public"\.omp_session_files /),
 				expect.stringMatching(/^DELETE FROM "public"\.omp_session_files_parts /),
 				expect.stringMatching(/^INSERT INTO "public"\.omp_session_files_parts /),
 				// A full write replaces the session's references too: it reads them first, to lock their blobs'
 				// rows before it deletes them; it names no blob and the stub has none, so it locks, deletes and adds none.
 				expect.stringMatching(/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /),
+				LOCK_REVISION,
+				RECEIPT_DONE,
 				"COMMIT",
 			]);
 
@@ -1359,9 +1441,20 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			const writer = storage.openWriter("/s/appended.jsonl");
 			await writer.append("chunk\n");
 			await writer.close();
-			expect(inOneTransaction(queries.slice(appendStart))).toEqual([
-				APPEND_OPENING,
+			// The write above released its request, which got its terminal answer, so the store's next write deletes its
+			// receipt first, in a transaction of its own (CHAIN9 r6 section 4b); then the append.
+			const released = queries
+				.slice(appendStart)
+				.filter(query => query.transaction === queries[appendStart]?.transaction);
+			expect(inOneTransaction(released)).toEqual([
+				...WRITE_OPENING,
+				'DELETE FROM "public".omp_session_files_reqs WHERE request_id IN ($1)',
+				"COMMIT",
+			]);
+			expect(inOneTransaction(queries.slice(appendStart + released.length))).toEqual([
+				GATED_APPEND_OPENING,
 				expect.stringContaining('INSERT INTO "public".omp_session_files_parts'),
+				RECEIPT_DONE,
 				"COMMIT",
 			]);
 		});

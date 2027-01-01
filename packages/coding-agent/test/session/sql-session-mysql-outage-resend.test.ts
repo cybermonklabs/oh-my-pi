@@ -165,6 +165,9 @@ function binds(values: unknown, test: (value: string) => boolean): boolean {
  */
 const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
 
+/** The store's read of a row's revision (`DialectQueries.storedRevision`): its size and its tag, without a lock. */
+const REVISION_READ = /^SELECT byte_len, .+? AS tag FROM \S+ WHERE path = (?:\?|\$1|\?1)$/;
+
 /** What {@link plannedClient} does to the store's transactions, and what it counts of them. */
 interface Plan {
 	/** The refused session's file, once known. */
@@ -180,6 +183,11 @@ interface Plan {
 	pathTx: number;
 	markerTx: number;
 	earlierTx: number;
+	/**
+	 * Reads of {@link path}'s revision outside `transaction()` (on the client or a reserved connection), sent or not:
+	 * the read with which a session whose last write's outcome is unknown starts its next send.
+	 */
+	pathReads: number;
 	/** Answers taken away after a commit. */
 	lost: number;
 	/** The errors the store's transactions threw. */
@@ -187,7 +195,16 @@ interface Plan {
 }
 
 function newPlan(): Plan {
-	return { loseAfterCommit: 0, failRangeReads: 0, pathTx: 0, markerTx: 0, earlierTx: 0, lost: 0, thrown: [] };
+	return {
+		loseAfterCommit: 0,
+		failRangeReads: 0,
+		pathTx: 0,
+		markerTx: 0,
+		earlierTx: 0,
+		pathReads: 0,
+		lost: 0,
+		thrown: [],
+	};
 }
 
 /**
@@ -208,6 +225,8 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 				seen.path ||= bindsPath;
 				seen.marker ||= binds(values, value => value.includes(REFUSED));
 				seen.earlier ||= binds(values, value => value.includes(EARLIER));
+			} else if (bindsPath && REVISION_READ.test(query)) {
+				plan.pathReads++;
 			}
 			if (bindsPath && plan.failPath) throw plan.failPath();
 			// The read-back of a landed append: the store's window read in the append's transaction.
@@ -293,50 +312,6 @@ async function withMaxPacket<T>(db: LeaseDb, bytes: number, body: () => Promise<
 	}
 }
 
-/** What another writer appends to the refused session's file, in {@link lostAnswerClaimingNone}. */
-const INTERLEAVED = "a line another writer appended";
-
-/**
- * `client` on PostgreSQL, run as `plan` says. The store sends every statement of a write on a reserved connection,
- * and its `COMMIT` alone as the last round trip: each transaction is counted by what it binds when it ends, and the
- * `COMMIT` of one that bound {@link REFUSED}, while {@link Plan.loseAfterCommit} is above 0, runs and then reports a
- * lost connection, as Bun's client gives one.
- */
-function losingPgClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionStorageClient {
-	const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
-		let seen = { path: false, marker: false };
-		return {
-			async unsafe(query, values) {
-				const file = plan.path;
-				seen.path ||= file !== undefined && (query.includes(file) || binds(values, value => value === file));
-				seen.marker ||= query.includes(REFUSED) || binds(values, value => value.includes(REFUSED));
-				const result = await connection.unsafe(query, values);
-				if (!/^\s*(?:COMMIT|ROLLBACK)\s*;?\s*$/i.test(query)) return result;
-				const ended = seen;
-				seen = { path: false, marker: false };
-				if (ended.path) plan.pathTx++;
-				if (ended.marker) plan.markerTx++;
-				if (ended.marker && /^\s*COMMIT/i.test(query) && plan.loseAfterCommit > 0) {
-					plan.loseAfterCommit--;
-					plan.lost++;
-					throw Object.assign(new Error("Connection closed"), {
-						name: "PostgresError",
-						code: "ERR_POSTGRES_CONNECTION_CLOSED",
-					});
-				}
-				return result;
-			},
-		};
-	};
-	return {
-		options: client.options,
-		unsafe: (query, values) => client.unsafe(query, values),
-		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
-		end: () => client.end?.() ?? Promise.resolve(),
-		...reserveWrapped(client, wrap),
-	};
-}
-
 /**
  * `client` on PostgreSQL. While {@link Plan.failPath} is set, each statement that names the refused file (in its text
  * or a bound value) fails with it before it is sent, as on a pooled backend that keeps a read-only state no
@@ -360,92 +335,6 @@ function readOnlyPgClient(client: SqlSessionStorageClient, plan: Plan): SqlSessi
 		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
 		end: () => client.end?.() ?? Promise.resolve(),
 		...reserveWrapped(client, wrap),
-	};
-}
-
-/** Whether another writer appends to the session's file before its append, in {@link lostAnswerClaimingNone}. */
-type Before = "no other writer" | "another writer first";
-
-/**
- * On a store that claims none (the SDK's default), a session's append whose commit lands and whose answer is lost,
- * after another store appended a line to the same file or not (`before`); then another session's write lands, which
- * sends it again, and the session's own next append goes. The append's text holds characters of more than one byte.
- * What the store holds at each step, and what `plan` counted.
- */
-async function lostAnswerClaimingNone(
-	adapter: "mysql" | "postgres",
-	url: string,
-	before: Before,
-	wrap: (client: SqlSessionStorageClient, plan: Plan) => SqlSessionStorageClient,
-): Promise<Record<string, unknown>> {
-	await using db = await openLeaseDb(adapter, url);
-	const plan = newPlan();
-	const storage = await db.open({ wrap: client => wrap(client, plan), lease: STILL, claims: false });
-	const refused = await storedSession(db, storage, "refused");
-	const other = await storedSession(db, storage, "other");
-	const file = refused.getSessionFile() as string;
-	if (before === "another writer first") {
-		// The session does not know of this line, so its append lands past where it expects it.
-		const second = await db.open({ lease: STILL, claims: false });
-		await second.refresh({ paths: [file] });
-		await second
-			.openWriter(file)
-			.append(
-				`${JSON.stringify({ type: "custom", id: "feedface", parentId: null, customType: "another-writer", data: INTERLEAVED })}\n`,
-			);
-		await second.drain(file);
-	}
-	const interleavedBefore = copies(await storedText(db, file), INTERLEAVED);
-	plan.path = file;
-	plan.loseAfterCommit = 1;
-	const failure = firstFailure(refused);
-	refused.appendMessage(userTurn(`${REFUSED} \u03c0\u{1F30D}`));
-	await until(() => failure.error !== undefined, 15_000, { what: "the refused append's failure" });
-	const atFailure = copies(await storedText(db, file), REFUSED);
-	const pathTx = plan.pathTx;
-	other.appendMessage(userTurn("other: a write that lands"));
-	await other.flush();
-	await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again" });
-	await settled(storage);
-	const afterOther = copies(await storedText(db, file), REFUSED);
-	refused.appendMessage(userTurn(LATER));
-	const flushed = await refused.flush().then(
-		() => "flushed",
-		(error: unknown) => `rejected: ${codesOf(error).join(",")}`,
-	);
-	const text = await storedText(db, file);
-	failure.stop();
-	const result = {
-		lost: plan.lost,
-		closed: codesOf(failure.error).find(code => code.endsWith("_CONNECTION_CLOSED")),
-		interleavedBefore,
-		atFailure,
-		afterOther,
-		flushed,
-		copies: copies(text, REFUSED),
-		interleaved: copies(text, INTERLEAVED),
-		laterOnce: copies(text, LATER),
-		inOther: copies(await storedText(db, other.getSessionFile() as string), REFUSED),
-	};
-	await other.close();
-	await refused.close();
-	return result;
-}
-
-/** What {@link lostAnswerClaimingNone} finds when every entry is stored once. */
-function storedOnce(before: Before, closed: string): Record<string, unknown> {
-	const interleaved = before === "another writer first" ? 1 : 0;
-	return {
-		lost: 1,
-		closed,
-		interleavedBefore: interleaved,
-		atFailure: 1,
-		afterOther: 1,
-		flushed: "flushed",
-		copies: 1,
-		interleaved,
-		laterOnce: 1,
-		inOther: 0,
 	};
 }
 
@@ -669,404 +558,8 @@ async function sendLines(storage: SqlSessionStorage, file: string, lines: readon
 }
 
 const REPLAY_INIT = replayLine("r0000000", "stored before");
-const REPLAY_A = replayLine("r0000001", `the first append, ${LOST_MARK}`);
-const REPLAY_B = replayLine("r0000002", "the line after it");
-const REPLAY_PEER = replayLine("r0000009", "another writer's line, of another length than the first");
-
-/**
- * The rows of an append whose commit landed with its answer lost and that is sent again, on `adapter` at `url`. Each
- * line such an append sent keeps a receipt in the store; a send that starts with such lines leaves out those its own
- * file holds, read in that file under its lock, and sends the rest.
- */
-function replayRows(adapter: "mysql" | "postgres", url: string): void {
-	// Whether the file holds such a line is read in the file: where that append's transaction found the line landing,
-	// else anywhere in the file, since another writer may have moved, rewritten or renamed the file since. Only a whole
-	// line in the same bytes counts: other bytes of the same entry, or the same bytes run on from the line before them,
-	// are not the line. A line the file holds is not sent again; every other line is, in order.
-	const sameEntry = replayLine("r0000001", `THE FIRST APPEND, ${LOST_MARK.toUpperCase()}`);
-	const ranOn = `${REPLAY_INIT.slice(0, -1)} `;
-	for (const change of [
-		"untouched",
-		"appended to by another writer",
-		"moved by this store",
-		"moved by another store",
-		"rewritten by another writer, which moved the line",
-		"rewritten by another writer, which kept the line and dropped the one after it",
-		"rewritten by another writer, which put other bytes of the same entry where the line was",
-		"rewritten by another writer, which ran the line on from the one before it",
-	] as const) {
-		for (const claims of [false, true] as const) {
-			it(`stores once a line whose append's answer was lost, sent again after the file was ${change} (${claims ? "a store that claims sessions" : "a store that claims none"})`, async () => {
-				await using db = await openLeaseDb(adapter, url);
-				const plan: ReplayPlan = { lose: 1, lost: 0 };
-				const own = await db.open({ claims, lease: STILL, wrap: client => replayClient(client, adapter, plan) });
-				const other = await db.open({ claims: false, lease: STILL });
-				const file = db.dir.join("replay.jsonl");
-				const moved = db.dir.join("replay-moved.jsonl");
-				const lines = change.endsWith("dropped the one after it") ? [REPLAY_A, REPLAY_B] : [REPLAY_A];
-				await own.writeText(file, REPLAY_INIT);
-				const first = await sendLines(own, file, lines);
-				const atFirst = await storedText(db, file);
-				const rewrites: Partial<Record<typeof change, string>> = {
-					"rewritten by another writer, which moved the line": REPLAY_PEER + REPLAY_A,
-					"rewritten by another writer, which kept the line and dropped the one after it": REPLAY_INIT + REPLAY_A,
-					"rewritten by another writer, which put other bytes of the same entry where the line was":
-						REPLAY_INIT + sameEntry,
-					"rewritten by another writer, which ran the line on from the one before it": ranOn + REPLAY_A,
-				};
-				const rewrite = rewrites[change];
-				let target = file;
-				if (change === "appended to by another writer") {
-					expect(await sendLines(other, file, [REPLAY_PEER])).toBe("acknowledged");
-				} else if (change === "moved by this store") {
-					await own.refresh({ paths: [file] });
-					await own.rename(file, moved);
-					target = moved;
-				} else if (change === "moved by another store") {
-					await other.refresh({ paths: [file] });
-					await other.rename(file, moved);
-					target = moved;
-				} else if (rewrite !== undefined) {
-					await other.writeText(file, rewrite);
-					await other.drain(file);
-				}
-				if (change !== "untouched" && change !== "moved by this store") await own.refresh({ paths: [target] });
-				const again = await sendLines(own, target, lines);
-				const wanted = {
-					untouched: REPLAY_INIT + REPLAY_A,
-					"appended to by another writer": REPLAY_INIT + REPLAY_A + REPLAY_PEER,
-					"moved by this store": REPLAY_INIT + REPLAY_A,
-					"moved by another store": REPLAY_INIT + REPLAY_A,
-					"rewritten by another writer, which moved the line": REPLAY_PEER + REPLAY_A,
-					"rewritten by another writer, which kept the line and dropped the one after it":
-						REPLAY_INIT + REPLAY_A + REPLAY_B,
-					"rewritten by another writer, which put other bytes of the same entry where the line was":
-						REPLAY_INIT + sameEntry + REPLAY_A,
-					"rewritten by another writer, which ran the line on from the one before it": ranOn + REPLAY_A + REPLAY_A,
-				}[change];
-				expect({
-					firstRefused: first !== "acknowledged",
-					lost: plan.lost,
-					atFirst,
-					again,
-					content: await storedText(db, target),
-				}).toEqual({
-					firstRefused: true,
-					lost: 1,
-					atFirst: REPLAY_INIT + lines.join(""),
-					again: "acknowledged",
-					content: wanted,
-				});
-			}, 60_000);
-		}
-	}
-
-	// Every line of a store's last failed append keeps its receipt, however long the append: a batch longer than the
-	// receipts the store keeps of older appends is stored once.
-	it("stores once each line of a batch longer than the receipts kept of older appends, whose answer was lost", async () => {
-		await using db = await openLeaseDb(adapter, url);
-		const plan: ReplayPlan = { lose: 1, lost: 0 };
-		const own = await db.open({ claims: false, lease: STILL, wrap: client => replayClient(client, adapter, plan) });
-		const file = db.dir.join("replay-long.jsonl");
-		const lines = Array.from({ length: 9 }, (_, i) =>
-			replayLine(`q000000${i}`, `${LOST_MARK} ${String(i).repeat(1_000_000)}`),
-		);
-		await own.writeText(file, REPLAY_INIT);
-		const first = await sendLines(own, file, lines);
-		const again = await sendLines(own, file, lines);
-		expect({
-			firstRefused: first !== "acknowledged",
-			lost: plan.lost,
-			again,
-			ids: entryIds(await storedText(db, file)),
-		}).toEqual({
-			firstRefused: true,
-			lost: 1,
-			again: "acknowledged",
-			ids: ["r0000000", ...lines.map((_, i) => `q000000${i}`)],
-		});
-	}, 120_000);
-
-	// The budget is for older lines alone: another file's long failed append, kept whole as that file's last, leaves it
-	// as it is, so a line an older failed append sent keeps its receipt. The control: nothing on another file.
-	for (const elsewhere of [
-		"a long batch whose answer was lost on another file",
-		"nothing on another file (the control)",
-	] as const) {
-		it(`stores once two lines whose appends' answers were lost one after the other, after ${elsewhere}`, async () => {
-			await using db = await openLeaseDb(adapter, url);
-			const long = elsewhere !== "nothing on another file (the control)";
-			const plan: ReplayPlan = { lose: long ? 3 : 2, lost: 0 };
-			const own = await db.open({
-				claims: false,
-				lease: STILL,
-				wrap: client => replayClient(client, adapter, plan),
-			});
-			const file = db.dir.join("replay-two.jsonl");
-			const second = replayLine("r0000003", `the second append, ${LOST_MARK}`);
-			const refused: string[] = [];
-			if (long) {
-				const other = db.dir.join("replay-long-elsewhere.jsonl");
-				await own.writeText(other, REPLAY_INIT);
-				const lines = Array.from({ length: 9 }, (_, i) =>
-					replayLine(`s000000${i}`, `${LOST_MARK} ${String(i).repeat(1_000_000)}`),
-				);
-				refused.push(await sendLines(own, other, lines));
-			}
-			await own.writeText(file, REPLAY_INIT);
-			refused.push(await sendLines(own, file, [REPLAY_A]), await sendLines(own, file, [second]));
-			const again = await sendLines(own, file, [REPLAY_A, second]);
-			expect({
-				refused: refused.every(result => result !== "acknowledged"),
-				lost: plan.lost,
-				again,
-				content: await storedText(db, file),
-			}).toEqual({
-				refused: true,
-				lost: long ? 3 : 2,
-				again: "acknowledged",
-				content: REPLAY_INIT + REPLAY_A + second,
-			});
-		}, 120_000);
-	}
-
-	// The lines let go past the budget are the oldest of the other lines, never a file's last failed append: a long
-	// batch lost on another file, then a later line lost there, leaves that batch past the budget, older lines than
-	// this file's last, which keeps its receipt. The control: nothing on another file.
-	for (const elsewhere of [
-		"a long batch, then a line, whose answers were lost on another file",
-		"nothing on another file (the control)",
-	] as const) {
-		it(`stores once a line whose append's answer was lost, after ${elsewhere}`, async () => {
-			await using db = await openLeaseDb(adapter, url);
-			const long = elsewhere !== "nothing on another file (the control)";
-			const plan: ReplayPlan = { lose: long ? 3 : 1, lost: 0 };
-			const own = await db.open({
-				claims: false,
-				lease: STILL,
-				wrap: client => replayClient(client, adapter, plan),
-			});
-			const file = db.dir.join("replay-kept.jsonl");
-			await own.writeText(file, REPLAY_INIT);
-			const refused = [await sendLines(own, file, [REPLAY_A])];
-			if (long) {
-				const other = db.dir.join("replay-long-elsewhere.jsonl");
-				await own.writeText(other, REPLAY_INIT);
-				const lines = Array.from({ length: 9 }, (_, i) =>
-					replayLine(`s000000${i}`, `${LOST_MARK} ${String(i).repeat(1_000_000)}`),
-				);
-				refused.push(
-					await sendLines(own, other, lines),
-					await sendLines(own, other, [replayLine("s0000009", `a later line there, ${LOST_MARK}`)]),
-				);
-			}
-			const again = await sendLines(own, file, [REPLAY_A]);
-			expect({
-				refused: refused.every(result => result !== "acknowledged"),
-				lost: plan.lost,
-				again,
-				content: await storedText(db, file),
-			}).toEqual({
-				refused: true,
-				lost: long ? 3 : 1,
-				again: "acknowledged",
-				content: REPLAY_INIT + REPLAY_A,
-			});
-		}, 120_000);
-	}
-
-	// The control: with no answer lost, no line has a receipt, and the same sends append every line again.
-	for (const change of [
-		"untouched",
-		"rewritten by another writer, which kept the line and dropped the one after it",
-	] as const) {
-		it(`appends again every line of a send whose answer came, after the file was ${change} (the control)`, async () => {
-			await using db = await openLeaseDb(adapter, url);
-			const plan: ReplayPlan = { lose: 0, lost: 0 };
-			const own = await db.open({
-				claims: false,
-				lease: STILL,
-				wrap: client => replayClient(client, adapter, plan),
-			});
-			const other = await db.open({ claims: false, lease: STILL });
-			const file = db.dir.join("replay-control.jsonl");
-			const lines = change === "untouched" ? [REPLAY_A] : [REPLAY_A, REPLAY_B];
-			await own.writeText(file, REPLAY_INIT);
-			const first = await sendLines(own, file, lines);
-			if (change !== "untouched") {
-				await other.writeText(file, REPLAY_INIT + REPLAY_A);
-				await other.drain(file);
-				await own.refresh({ paths: [file] });
-			}
-			const again = await sendLines(own, file, lines);
-			expect({ first, again, ids: entryIds(await storedText(db, file)) }).toEqual({
-				first: "acknowledged",
-				again: "acknowledged",
-				ids:
-					change === "untouched"
-						? ["r0000000", "r0000001", "r0000001"]
-						: ["r0000000", "r0000001", "r0000001", "r0000002"],
-			});
-		}, 60_000);
-	}
-
-	// A line's receipt is the store's, not one file's: an answered append of the same line to another file, or to a
-	// copy put back where the file was, keeps it, and each file is read before the line is left out of an append to
-	// it. The control: with no answer lost, the file's own second send appends the line again.
-	for (const elsewhere of [
-		"another file's append of it, its answer lost too",
-		"another file's first append of it",
-		"a copy of the file put back where this store moved it from",
-		"no answer lost (the control)",
-	] as const) {
-		it(`stores a line once in each file after ${elsewhere}`, async () => {
-			await using db = await openLeaseDb(adapter, url);
-			const plan: ReplayPlan = {
-				lose:
-					elsewhere === "no answer lost (the control)"
-						? 0
-						: elsewhere === "another file's append of it, its answer lost too"
-							? 2
-							: 1,
-				lost: 0,
-			};
-			const own = await db.open({
-				claims: false,
-				lease: STILL,
-				wrap: client => replayClient(client, adapter, plan),
-			});
-			const x = db.dir.join("x.jsonl");
-			const y = db.dir.join("y.jsonl");
-			await own.writeText(x, REPLAY_INIT);
-			const sent: string[] = [await sendLines(own, x, [REPLAY_A])];
-			if (elsewhere === "a copy of the file put back where this store moved it from") {
-				await own.refresh({ paths: [x] });
-				await own.rename(x, y);
-				const copier = await db.open({ claims: false, lease: STILL });
-				await copier.writeText(x, await storedText(db, y));
-				await copier.drain(x);
-				await own.refresh({ paths: [x] });
-				sent.push(await sendLines(own, x, [REPLAY_A]), await sendLines(own, y, [REPLAY_A]));
-			} else {
-				await own.writeText(y, REPLAY_INIT);
-				sent.push(await sendLines(own, y, [REPLAY_A]));
-				if (elsewhere === "another file's append of it, its answer lost too") {
-					sent.push(await sendLines(own, y, [REPLAY_A]));
-				}
-				sent.push(await sendLines(own, x, [REPLAY_A]));
-			}
-			expect({
-				lost: plan.lost,
-				answered: sent.map(result => result === "acknowledged"),
-				x: entryIds(await storedText(db, x)),
-				y: entryIds(await storedText(db, y)),
-			}).toEqual(
-				{
-					"another file's append of it, its answer lost too": {
-						lost: 2,
-						answered: [false, false, true, true],
-						x: ["r0000000", "r0000001"],
-						y: ["r0000000", "r0000001"],
-					},
-					"another file's first append of it": {
-						lost: 1,
-						answered: [false, true, true],
-						x: ["r0000000", "r0000001"],
-						y: ["r0000000", "r0000001"],
-					},
-					"a copy of the file put back where this store moved it from": {
-						lost: 1,
-						answered: [false, true, true],
-						x: ["r0000000", "r0000001"],
-						y: ["r0000000", "r0000001"],
-					},
-					"no answer lost (the control)": {
-						lost: 0,
-						answered: [true, true, true],
-						x: ["r0000000", "r0000001", "r0000001"],
-						y: ["r0000000", "r0000001"],
-					},
-				}[elsewhere],
-			);
-		}, 60_000);
-	}
-
-	// A send of a line the file already holds before the size the index expects resolves with its bytes, and they leave
-	// the index, which counted them as the send was queued: the index stays at the stored size, and a store that claims
-	// sessions takes the next append. A rename queued while that send runs carries them to the destination. The
-	// control: with no refresh the index expects the size before the line, and nothing is counted twice.
-	for (const before of [
-		"no refresh (the control)",
-		"a refresh",
-		"a refresh, and a rename queued while the send runs",
-	] as const) {
-		it(`keeps the index at the stored size after a send of a line the file holds (${before}), and appends the next line`, async () => {
-			await using db = await openLeaseDb(adapter, url);
-			const plan: ReplayPlan = { lose: 1, lost: 0 };
-			const own = await db.open({ claims: true, lease: STILL, wrap: client => replayClient(client, adapter, plan) });
-			const file = db.dir.join("size.jsonl");
-			const moved = db.dir.join("size-moved.jsonl");
-			await own.writeText(file, REPLAY_INIT);
-			const first = await sendLines(own, file, [REPLAY_A]);
-			if (before !== "no refresh (the control)") await own.refresh({ paths: [file] });
-			let target = file;
-			let again: string;
-			if (before === "a refresh, and a rename queued while the send runs") {
-				// The send's read-back waits until the rename has moved the index entry the send counted.
-				const gate = Promise.withResolvers<void>();
-				plan.hold = gate.promise;
-				const renaming = own.rename(file, moved);
-				const writer = own.openWriter(file);
-				writer.appendSync?.(REPLAY_A);
-				const flushed = writer.flush().then(
-					() => "acknowledged",
-					(error: unknown) => (error instanceof Error ? error.name : String(error)),
-				);
-				await until(
-					() => {
-						try {
-							return own.existsSync(moved);
-						} catch {
-							return false;
-						}
-					},
-					10_000,
-					{ what: "the rename's index entry" },
-				);
-				plan.hold = undefined;
-				gate.resolve();
-				again = await flushed;
-				await renaming;
-				await writer.close().catch(() => undefined);
-				await own.drain().catch(() => undefined);
-				target = moved;
-			} else {
-				again = await sendLines(own, file, [REPLAY_A]);
-			}
-			const indexed = own.statSync(target).size;
-			const stored = (await db.row(target))?.byteLen;
-			const next = await sendLines(own, target, [REPLAY_B]);
-			expect({
-				firstRefused: first !== "acknowledged",
-				again,
-				indexedIsStored: indexed === stored,
-				next,
-				ids: entryIds(await storedText(db, target)),
-			}).toEqual({
-				firstRefused: true,
-				again: "acknowledged",
-				indexedIsStored: true,
-				next: "acknowledged",
-				ids: ["r0000000", "r0000001", "r0000002"],
-			});
-		}, 60_000);
-	}
-}
-
 describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another session's landed write", () => {
 	const url = MYSQL_URL ?? "";
-
-	replayRows("mysql", url);
 
 	// A send after an append whose answer was lost is checked against max_allowed_packet for what it sends once the
 	// read-back has left out what the file holds, on its own connection: the line the file lacks, which fits, is
@@ -1294,14 +787,6 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 			});
 			await other.close();
 			await refused.close();
-		}, 60_000);
-	}
-
-	for (const before of ["no other writer", "another writer first"] as const) {
-		it(`stores once an append whose commit landed and whose answer was lost, read back where it landed (a store that claims none; ${before})`, async () => {
-			expect(await lostAnswerClaimingNone("mysql", url, before, plannedClient)).toEqual(
-				storedOnce(before, "ERR_MYSQL_CONNECTION_CLOSED"),
-			);
 		}, 60_000);
 	}
 
@@ -2075,18 +1560,21 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 			plan.failPath = closedError;
 			refused.appendMessage(userTurn(REFUSED));
 			await until(() => refusedFailure.error !== undefined, 15_000, { what: "the refused append's failure" });
-			const pathTx = plan.pathTx;
+			// A send of the refused session: a transaction that binds its file, or the read of the file's revision
+			// with which a send starts while the outcome of the session's last write is unknown.
+			const sends = () => plan.pathTx + plan.pathReads;
+			const sent = sends();
 			other.appendMessage(userTurn("other: a write that lands"));
 			await other.flush();
-			await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again, and refused again" });
+			await until(() => sends() > sent, 10_000, { what: "the refused session sent again, and refused again" });
 			// The refused send settles; no drain of the whole store runs, which would take its failure.
 			await Bun.sleep(500);
 			if (own) {
 				// The session's own write, refused; settled by a drain of its path alone, since a drain of the whole
 				// store (the session's flush) would take the failure.
-				const sentBefore = plan.pathTx;
+				const sentBefore = sends();
 				refused.appendMessage(userTurn(LATER));
-				await until(() => plan.pathTx > sentBefore, 10_000, { what: "the refused session's own next write" });
+				await until(() => sends() > sentBefore, 10_000, { what: "the refused session's own next write" });
 				await storage.drain(file).catch(() => undefined);
 			}
 			const otherFlushed = await other.flush().then(
@@ -2160,16 +1648,6 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 
 describe.skipIf(!POSTGRES_URL)("a session a PostgreSQL store refused", () => {
 	const url = POSTGRES_URL ?? "";
-
-	replayRows("postgres", url);
-
-	for (const before of ["no other writer", "another writer first"] as const) {
-		it(`stores once an append whose COMMIT landed and whose answer was lost, read back where it landed (a store that claims none; ${before})`, async () => {
-			expect(await lostAnswerClaimingNone("postgres", url, before, losingPgClient)).toEqual(
-				storedOnce(before, "ERR_POSTGRES_CONNECTION_CLOSED"),
-			);
-		}, 60_000);
-	}
 
 	// A closed session has no next write of its own: a held send that meets a read-only transaction stays held, and a
 	// landed write sends it once the server takes writes. The control: the held send meets the full disk again.

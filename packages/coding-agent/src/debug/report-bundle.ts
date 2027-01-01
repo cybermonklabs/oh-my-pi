@@ -34,6 +34,7 @@ import {
 	type SessionStorage,
 } from "../session/session-storage";
 import { listTranscriptTree } from "../session/session-transcript-tree";
+import { SessionIndexUnconfirmedError } from "../session/session-storage-errors";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -485,7 +486,10 @@ async function listArtifactDirs(sessionsDir: string, storage: SessionStorage | u
 					storage?.existsSync(transcript) ? storage.statSync(transcript) : await fs.stat(transcript)
 				).mtime;
 				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
-			} catch {
+			} catch (error) {
+				// A transcript the store holds as unconfirmed (CHAIN9 section 5) is not gone: the listing fails, and the
+				// clear removes nothing in this pass.
+				if (error instanceof SessionIndexUnconfirmedError) throw error;
 				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
 			}
 			dirs.push({ path: dirPath, lastUsed });

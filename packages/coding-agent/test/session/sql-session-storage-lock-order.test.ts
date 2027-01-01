@@ -233,13 +233,24 @@ describe("SqlSessionStorage lock order", () => {
 							await storage.drain();
 						},
 					],
+					// A reference write carries the revision the hashes were read from (CHAIN9 section 9a).
 					[
 						"open-time write-back",
-						() => storage.blobTier.reference(c, [hashes[5] as string, hashes[0] as string]),
+						async () =>
+							storage.blobTier.reference(
+								c,
+								[hashes[5] as string, hashes[0] as string],
+								await storage.readStoredRevision!(c),
+							),
 					],
 					[
 						"reference backfill without a session claim",
-						() => storage.blobTier.backfillReferences!(c, [hashes[5] as string, hashes[0] as string]),
+						async () =>
+							storage.blobTier.backfillReferences!(
+								c,
+								[hashes[5] as string, hashes[0] as string],
+								await storage.readStoredRevision!(c),
+							),
 					],
 					["complete reference mark", () => storage.blobTier.markReferencesComplete!()],
 					["replacing rename, source before destination", () => storage.rename(a, c)],

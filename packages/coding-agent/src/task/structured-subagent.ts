@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { isEnoent, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -761,8 +761,10 @@ interface TemporaryArtifactHolds {
  * Remove a temporary lease only once both its result and its agent let go of it. A kept-alive agent parks
  * after its result is delivered; deleting the directory with the result would leave the parked agent with a
  * transcript path that no longer exists, so a later message could not revive it.
+ *
+ * @internal Exported for testing.
  */
-function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
+export function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 	let holders = 2;
 	let removal: Promise<void> | undefined;
 	const holder = (): (() => Promise<void>) => {
@@ -777,8 +779,16 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 						const storage = customSessionStorage(lease.storage);
 						if (storage) {
 							await storage.load?.({ dirs: [lease.artifactsDir] });
-							for (const file of listTranscriptTree(storage, lease.artifactsDir, "*"))
-								await storage.unlink(file);
+							for (const file of listTranscriptTree(storage, lease.artifactsDir, "*")) {
+								try {
+									await storage.unlink(file);
+								} catch (error) {
+									// A key whose create ended `void` is gone: the unlink's own settle-first decided it, and
+									// the reconcile after it found the key absent (Main, r6 section 13, case D). Any other
+									// failure, an undecided settle among them, fails the removal, which its holders report.
+									if (!isEnoent(error)) throw error;
+								}
+							}
 						}
 						await fs.rm(lease.artifactsDir, { recursive: true, force: true });
 						lease.unregister?.();

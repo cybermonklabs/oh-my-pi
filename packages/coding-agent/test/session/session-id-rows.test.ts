@@ -1152,7 +1152,7 @@ describe("session id rows", () => {
 				// The delete, after its statements on the session table, lets the writer write the file again first:
 				// until it holds its id row, or waits for a lock of the delete's (a gap the delete holds).
 				deleterHook?.arm(new RegExp(`\\b${ids}\\b`), async () => {
-					const writing = writer.writeText(back, body);
+					const writing = writer.writeText(back, body).then(() => {});
 					started.resolve({ writing });
 					await Promise.race([holding.promise, lockWait(holding.promise)]);
 				});

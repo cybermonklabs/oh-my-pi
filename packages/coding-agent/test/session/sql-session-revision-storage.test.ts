@@ -2,8 +2,8 @@
  * A SQL session store's revision tag beside the byte length: ST1 (every write moves the tag), ST2 (a second store's
  * change of equal length refuses each tagged write; its base-calls arm runs each write through the calls the base
  * store has), ST3 (PostgreSQL: a tagged append that waits for the row lock compares the row the lock finds), ST4
- * (PostgreSQL: a tagged append keeps three round trips), ST6 (the `write_id` column added to an older table) and the
- * mixed-builds row (an older build's equal-length rewrite).
+ * (PostgreSQL: a tagged append takes four round trips on CHAIN9, the receipt's `INSERT` the one more), ST6 (the
+ * `write_id` column added to an older table) and the mixed-builds row (an older build's equal-length rewrite).
  *
  * Each case names its row, its arm, its engine and whether the stores claim sessions, and asserts the database state
  * directly: the session row's bytes, `byte_len` and title, and its tag as the database holds it (`write_id` on MySQL
@@ -731,7 +731,8 @@ for (const claims of CLAIMS)
 	}
 
 // ---------------------------------------------------------------------------------------------------------------
-// ST4: PostgreSQL, a tagged append and an untagged 5-line batch each take three round trips.
+// ST4: PostgreSQL, a tagged append takes four round trips, and an untagged 5-line batch is five requests of four
+// round trips each (CHAIN9 r6 sections 4 and 4b, U4).
 // ---------------------------------------------------------------------------------------------------------------
 
 interface Measured {
@@ -794,27 +795,44 @@ async function openRig(url: string, claims: boolean) {
 	};
 }
 
-/** The shape of one warm append (`expectThreeRoundTrips` of the round-trip test), as numbers and first words. */
+/** A released receipt's delete, the ids written in (`pgReceiptDeleteText`). */
+const RELEASED_DELETE = /DELETE FROM \S+_reqs WHERE request_id IN \('[0-9a-f]{32}'/;
+/** The receipt's result, bound, the statement before `COMMIT` (CHAIN9 r6 section 4 step 4). */
+const RECEIPT_INSERT = /^INSERT INTO \S+_reqs \(request_id, state, result\) VALUES \(\$1, 'done', \$2\)$/;
+
+/** What each statement of a measured append is: its opening (and whether that deletes released receipts), and so on. */
+function statementKinds(measured: Measured): string[] {
+	return measured.statements.map(({ sql }) => {
+		if (sql.startsWith("BEGIN "))
+			return RELEASED_DELETE.test(sql) ? "opening, deleting released receipts" : "opening";
+		if (sql.startsWith("WITH size AS MATERIALIZED (")) return "append";
+		if (RECEIPT_INSERT.test(sql)) return "receipt";
+		return sql;
+	});
+}
+
+/** The shape of warm appends as numbers and the kind of each statement. */
 function roundTripShape(measured: Measured): unknown {
-	const [first, second, third, ...more] = measured.statements;
 	return {
 		roundTrips: measured.roundTrips,
 		parses: measured.parses,
 		newConnections: measured.newConnections,
-		statements: [first?.sql.slice(0, 6), second?.sql.slice(0, 14), third?.sql, more.length],
+		statements: statementKinds(measured),
 	};
 }
-const THREE_ROUND_TRIPS = {
-	roundTrips: 3,
-	parses: 0,
-	newConnections: 0,
-	statements: ["BEGIN ", "WITH size AS M", "COMMIT", 0],
-};
+/**
+ * One warm append on CHAIN9: four round trips. r6 section 4 step 4 (S2SqlRoundTrips design 14.2 :721-724) puts the
+ * receipt's result, bound, as the last statement before `COMMIT`: the one more than the three before. The receipt
+ * lock, its read and the delete of the receipt the last append released (section 4b, Main 2027-01-01 02:19Z: inside
+ * the next journal write's transaction) go in the opening's one simple query, so they take no round trip.
+ */
+const ONE_REQUEST = ["opening, deleting released receipts", "append", "receipt", "COMMIT"];
+const FOUR_ROUND_TRIPS = { roundTrips: 4, parses: 0, newConnections: 0, statements: ONE_REQUEST };
 
 for (const claims of CLAIMS) {
 	const arm = `postgres, claims ${claims ? "on" : "off"}`;
 	it.skipIf(!POSTGRES_URL)(
-		`ST4 a tagged append takes three round trips, its tag compared in its one statement (${arm})`,
+		`ST4 a tagged append takes four round trips, its tag compared in its one statement (${arm})`,
 		async () => {
 			await using rig = await openRig(POSTGRES_URL ?? "", claims);
 			await rig.storage.writeText(rig.file, body(rig.id, "aaaa"));
@@ -839,7 +857,7 @@ for (const claims of CLAIMS) {
 			}
 			await writer.close();
 			expect({ shapes, comparesTag, tagBound, content: (await rig.db.row(rig.file))?.content }).toEqual({
-				shapes: [THREE_ROUND_TRIPS],
+				shapes: [FOUR_ROUND_TRIPS],
 				comparesTag: true,
 				tagBound: true,
 				content: body(rig.id, "aaaa") + line(0) + line(1) + line(2),
@@ -849,7 +867,7 @@ for (const claims of CLAIMS) {
 	);
 
 	it.skipIf(!POSTGRES_URL)(
-		`ST4 an untagged 5-line batch takes three round trips, as one statement with no tag (${arm})`,
+		`ST4 an untagged 5-line batch is five requests of four round trips, each one statement with no tag (${arm})`,
 		async () => {
 			await using rig = await openRig(POSTGRES_URL ?? "", claims);
 			await rig.storage.writeText(rig.file, body(rig.id, "aaaa"));
@@ -862,12 +880,19 @@ for (const claims of CLAIMS) {
 			const lines = next();
 			const measured = await rig.measure(() => queueTogether(writer, lines));
 			await writer.close();
+			// U4 (r6:691): one request per `appendSync` call, so the five lines are five requests, each in its own
+			// transaction (S2SqlRoundTrips 14.2: no transaction joins several requests).
 			expect({
 				shape: roundTripShape(measured),
-				tagged: measured.statements[1]?.sql.includes("AS tag") ?? false,
+				tagged: measured.statements.some(({ sql }) => sql.startsWith("WITH size AS") && sql.includes("AS tag")),
 				content: (await rig.db.row(rig.file))?.content,
 			}).toEqual({
-				shape: THREE_ROUND_TRIPS,
+				shape: {
+					roundTrips: 20,
+					parses: 0,
+					newConnections: 0,
+					statements: Array.from({ length: 5 }, () => ONE_REQUEST).flat(),
+				},
 				tagged: false,
 				content: body(rig.id, "aaaa") + line(0) + warm.join("") + lines.join(""),
 			});
