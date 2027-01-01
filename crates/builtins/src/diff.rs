@@ -388,7 +388,7 @@ fn check_pair_held(
 	let held = (lines(bytes_a) + lines(bytes_b))
 		.saturating_mul(LINE_BYTES)
 		.saturating_add(bytes_a.len() + bytes_b.len());
-	crate::held::check_limit(held, limit).map(|()| held)
+	crate::held::check_limit(held, usize::MAX).map(|()| held)
 }
 
 /// An empty copy with room for `size` bytes, made beside the `held` bytes diff
