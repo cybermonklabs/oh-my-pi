@@ -34,6 +34,8 @@ const WAITING = /SET LOCAL lock_timeout = (\d+); UPDATE .*heartbeat_at <= /s;
 const OPENS_AT_MS = 180;
 const TABLE_CLEARS_AT_MS = 350;
 const CLOSES_AT_MS = 760;
+/** PLANT: how many cases still get one late release of B's lock. */
+let stallsLeft = 1;
 
 /** A row lock or the table lock, held on a client of its own until the returned function lets it go. */
 async function holdLock(client: SQL, statement: string): Promise<() => Promise<void>> {
@@ -127,6 +129,11 @@ async function waitBehindTableLock() {
 			throw new Error("UNKNOWN: the locked first pass did not answer");
 		// Real time sets this window against the server's own timeouts, which fake timers cannot drive.
 		await Bun.sleep(Math.max(0, sentAt + OPENS_AT_MS - performance.now()));
+		// PLANT: B's locker lets go 515 ms late, as a stalled COMMIT did, in this file's first case only.
+		if (stallsLeft > 0) {
+			stallsLeft--;
+			await Bun.sleep(515);
+		}
 		await unlockB();
 		unlockB = undefined;
 		const opened = Math.round(performance.now() - sentAt);
