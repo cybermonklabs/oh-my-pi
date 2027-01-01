@@ -347,6 +347,28 @@ export interface SessionStorageWriteOptions {
 	writerHandle?: string;
 }
 
+/** A write a store refused, as it reports it: the key the write went to and the store's error. */
+export interface SessionWriteRefusal {
+	readonly path: string;
+	readonly error: Error;
+}
+
+/**
+ * The rejection of a whole-store {@link SessionStorage.drain} that took several write failures. The drain takes
+ * each failure out of the store's record, so it carries every one with the key it was refused on
+ * ({@link failures}): one it took and dropped would be reported to nobody. A drain that took one failure rejects
+ * with that failure itself, so a caller reading its class (a lease loss, a conflict) still sees it.
+ */
+export class SessionWriteRefusalsError extends Error {
+	constructor(readonly failures: readonly SessionWriteRefusal[]) {
+		super(
+			`${failures.length} session writes were refused: ${failures.map(({ path, error }) => `${path}: ${error.message}`).join("; ")}`,
+			{ cause: failures[0]?.error },
+		);
+		this.name = "SessionWriteRefusalsError";
+	}
+}
+
 /**
  * The session changed after a writer loaded it, so replacing it would discard
  * another writer's durable entries.
@@ -1415,18 +1437,27 @@ export interface SessionStorage {
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: SessionWriterOptions): SessionStorageWriter;
 	/**
+	 * The key this store recorded `error` under, for a caller that caught it from a {@link drain}: a drain of one
+	 * path also reports another path's failure while no write has landed since it (the store may be refusing every
+	 * write), and the caller names the session that was refused, not the one that drained. An error recorded under
+	 * several keys answers `drained` when that is one of them, else the first. `undefined` for an error this store
+	 * never recorded. Absent on a store whose writes complete in their call (file, memory).
+	 */
+	refusalPath?(error: unknown, drained?: string): string | undefined;
+	/**
 	 * Wait for every backing write scheduled by this storage, or with `path`
 	 * for those to that path alone, to become durably visible.
 	 * Sync backends (file, memory) return immediately because their
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
-	 * `writeTextSync` publish is still on the wire. Rejects with a failure of
-	 * such a publish not reported before: one to `path`, or one to another
-	 * path while no write has landed on the store since it (it may be the
-	 * store refusing every write); with `path` omitted, the first to any path.
-	 * Once a later write lands, another session's failed write is never
-	 * reported to `path`'s drain.
+	 * `writeTextSync` publish is still on the wire. With `path`, rejects with a
+	 * failure of such a publish not reported before: one to `path`, or one to
+	 * another path while no write has landed on the store since it (it may be
+	 * the store refusing every write; {@link refusalPath} names its key). Once a
+	 * later write lands, another session's failed write is never reported to
+	 * `path`'s drain. With `path` omitted, rejects with every such failure: one
+	 * as itself, several as a {@link SessionWriteRefusalsError}.
 	 */
 	drain(path?: string): Promise<void>;
 	/**
