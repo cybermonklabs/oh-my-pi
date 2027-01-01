@@ -1,0 +1,965 @@
+/**
+ * Whether a claim lapsed is the lease row's to say, on the database clock, and not the clock of a JS thread that
+ * may have been blocked.
+ *
+ * A claimed session's write whose lease check is answered while the JS thread is blocked. The answer reaches the
+ * client on time, but the store handles it only after the block, when its own clock says the claim's validity
+ * (the last answered heartbeat, plus one expiry, less one heartbeat) has passed. The lease row still names this
+ * store the whole time, and no other holder exists, so the write must land.
+ *
+ * - "fresh": the block ends while the row is still fresh on the database clock (younger than one expiry).
+ * - "stale": the block ends past one expiry on the database clock (the heartbeat in the store is stale), and
+ *   still no other store takes the session. The row also tells each write's outcome apart: landed, refused (an
+ *   error the caller sees) or lost with no refusal (resolved, but its bytes are not in the store).
+ * - Control: another store takes the session over in the same window, before the lease check runs. The write is
+ *   refused as a lost claim and writes nothing.
+ *
+ * A write without a claim on a stale row, with the store's timer heartbeats held as a starved thread's are:
+ * - a held write opened on a fresh row and kept open past the row's expiry: a write without a claim that comes
+ *   then must not land while the held write is open;
+ * - an older build's write without a claim, let through on the expired row and still open: a held write must not
+ *   be stored while it is open (it waits for it, confirming its claim, and lands after it);
+ * - PostgreSQL: the same, with one heartbeat answered on the expired row just before the held write's fence. The
+ *   heartbeat must not refresh the row while that write without a claim can still be open.
+ * - PostgreSQL, heartbeat interval 100 ms: a heartbeat's update that tested the row just short of its lapse and then
+ *   waits for the row's lock past the expiry holds the session's lock, so an older build's write without a claim
+ *   waits for it and is not let through; in a batch, a row the update changed first stays so until it commits.
+ * - A row ahead of the database clock (the clock went back) is lapsed: an older build's write without a claim let
+ *   through while it was more than one expiry ahead keeps a held write out after it comes back within one expiry.
+ * - PostgreSQL: a write without a claim reads another holder's row once its row lock is granted, so a row that came
+ *   back within one expiry ahead during the wait refuses it. A write without a claim whose row lock another such write
+ *   holds past the bound is refused for now (`lock-wait`), on every engine.
+ * - two stores' writes without a claim of one session whose lease expired, sent at once, 20 times: every one lands
+ *   (the row lock each takes after its check must not make them refuse each other).
+ *
+ * The reason a lease check's refusal gives: `lock-wait` for a fence that waited past its bound for another
+ * transaction's lock (the claim is kept, on every dialect), `claim-unanswered` for a claim statement still
+ * unanswered behind a lock of the store's own lease row.
+ *
+ * PostgreSQL and MySQL/MariaDB when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a server.
+ */
+import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SQL } from "bun";
+import {
+	DB_NOW,
+	type GatedClient,
+	gatedClient,
+	type LeaseDb,
+	openLeaseDb,
+	POSTGRES_TRANSACTION_POOLER,
+	ROW_LEASE_BACKENDS,
+	rejection,
+	reserveWrapped,
+	STILL,
+	transcript,
+	until,
+	userTurn,
+} from "./sql-session-lease-fixture";
+
+const ID = "01a2a555-1a05-7000-8000-00000000a1a5";
+const LEASE = { expiryMs: 4000, heartbeatMs: 1000 };
+
+/** Busy-wait: nothing else runs on the JS thread, no timer and no answer, until `ms` has passed. */
+function block(ms: number): void {
+	const end = performance.now() + ms;
+	while (performance.now() < end) {}
+}
+
+function sessionFile(db: LeaseDb): string {
+	return path.join(db.dir.path(), "sessions", "-project-", `2027-01-01T00-00-00-000Z_${ID}.jsonl`);
+}
+
+/** What happened to a write: it resolved, or the caller got an error. */
+function outcomeOf(write: Promise<unknown>): Promise<string> {
+	return write.then(
+		() => "written",
+		(error: unknown) => {
+			if (error instanceof SessionLeaseFenceTimeoutError) {
+				const cause = error.cause instanceof Error ? error.cause.message : String(error.cause);
+				return `refused: SessionLeaseFenceTimeoutError (${cause})`;
+			}
+			if (error instanceof SessionLeaseLostError) return "refused: SessionLeaseLostError";
+			return `failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`;
+		},
+	);
+}
+
+interface Write {
+	name: string;
+	text: string;
+	run(storage: SessionStorage, file: string): Promise<void>;
+}
+
+const WRITES: readonly Write[] = [
+	{
+		name: "an append",
+		text: '{"type":"appended while blocked"}\n',
+		async run(storage, file) {
+			const writer = storage.openWriter(file);
+			try {
+				await writer.append(this.text);
+			} finally {
+				await writer.close().catch(() => undefined);
+			}
+		},
+	},
+	{
+		name: "a full write",
+		text: transcript(ID, "written while blocked"),
+		run(storage, file) {
+			return storage.writeText(file, this.text);
+		},
+	},
+];
+
+/** How the starver treats the next lease check of the held claim. */
+interface Plan {
+	/** Runs before the lease check is sent, the JS thread free meanwhile. */
+	beforeSend?: () => Promise<void>;
+	/** Runs on the check's own connection once it has answered, before the store gets the answer. */
+	afterAnswer?: (connection: SqlSessionStorageTransaction) => Promise<void>;
+	/** How long to block the thread once the check has answered; `ageMs` is the lease row's age then. */
+	blockMs?(ageMs: number): number;
+}
+
+/** What the starver did to the lease check it caught. */
+interface Starved {
+	/** The lease row's age on the database clock when the check answered. */
+	ageMs: number;
+	blockMs: number;
+	/** The row's age on the database clock when the block ended and the store got the answer. */
+	ageAtEndMs: number;
+}
+
+/**
+ * A client whose next lease check of a held claim (the fence's `SELECT holder ... AND holder = ... FOR SHARE`,
+ * alone or in the append's first simple query) is caught: `beforeSend` runs first, then the check goes out, and
+ * once it answers `afterAnswer` runs on its connection and the thread is blocked for the plan's time before the
+ * store gets the answer. `holdBeats` holds every heartbeat the store's timer sends until `releaseBeats`: PostgreSQL's
+ * in its transaction, MySQL's on the client, in no transaction.
+ */
+function starver(db: LeaseDb) {
+	const fence = new RegExp(
+		`SELECT holder\\b[^;]*? FROM \\S*${db.leaseTable}\\S* WHERE session_id = \\S+ AND holder = \\S+ (FOR SHARE|LOCK IN SHARE MODE)`,
+	);
+	const beat = new RegExp(`UPDATE \\S*${db.leaseTable}\\S* SET heartbeat_at = `);
+	let plan: Plan | undefined;
+	let starved: Starved | undefined;
+	let beatsHeld: PromiseWithResolvers<void> | undefined;
+	let beatsInFlight = 0;
+	let beatsAnswered = 0;
+	const age = async (): Promise<number> => {
+		const [row] = await db.sql(
+			`SELECT ${DB_NOW[db.adapter]} - heartbeat_at AS age FROM ${db.leaseTable} WHERE session_id = @1`,
+			[ID],
+		);
+		return Number(row?.age ?? Number.NaN);
+	};
+	// The heartbeat a timer sends: PostgreSQL's one simple query, with nothing bound, and MySQL's update on the
+	// client, in no transaction. A write's confirmation of its claim updates the row too, in its own transaction with
+	// its values bound: that one runs, as the write runs.
+	const watch = (connection: SqlSessionStorageTransaction, client = false): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (beat.test(query) && (client || !values?.length)) {
+				if (beatsHeld) await beatsHeld.promise;
+				beatsInFlight++;
+				try {
+					const answer = await connection.unsafe(query, values);
+					beatsAnswered++;
+					return answer;
+				} finally {
+					beatsInFlight--;
+				}
+			}
+			const caught = plan && fence.test(query) ? plan : undefined;
+			if (!caught) return connection.unsafe(query, values);
+			plan = undefined;
+			await caught.beforeSend?.();
+			const answer = await connection.unsafe(query, values);
+			await caught.afterAnswer?.(connection);
+			const readAt = performance.now();
+			const ageMs = await age();
+			const blockMs = Math.max(0, (caught.blockMs?.(ageMs) ?? 0) - (performance.now() - readAt));
+			block(blockMs);
+			starved = { ageMs, blockMs, ageAtEndMs: ageMs + (performance.now() - readAt) };
+			return answer;
+		},
+	});
+	return {
+		wrap: (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+			options: client.options,
+			unsafe: (query, values) => watch({ unsafe: (q, v) => client.unsafe(q, v) }, true).unsafe(query, values),
+			transaction: callback => client.transaction(connection => callback(watch(connection))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, watch),
+		}),
+		arm(next: Plan): void {
+			plan = next;
+			starved = undefined;
+		},
+		starved: (): Starved | undefined => starved,
+		/** How many statements that set a heartbeat have been answered. */
+		beatsAnswered: (): number => beatsAnswered,
+		async holdBeats(): Promise<void> {
+			beatsHeld ??= Promise.withResolvers<void>();
+			await until(() => beatsInFlight === 0, 10_000, { what: "the heartbeats in flight to answer", pollMs: 5 });
+		},
+		releaseBeats(): void {
+			beatsHeld?.resolve();
+			beatsHeld = undefined;
+		},
+	};
+}
+
+/**
+ * How long an older build's write without a claim stays open. A real delay: the rows measure how the store's lease
+ * check meets another client's transaction on the database server, which no fake clock can hold open.
+ */
+const OLDER_OPEN_MS = 1500;
+
+/**
+ * PostgreSQL: the transaction ids of the backends that wait for a row's lock while an update of `db`'s lease table is
+ * theirs (a heartbeat; a write's row lock takes a weaker table lock). A backend that has changed no row yet has none.
+ */
+async function heartbeatsWaiting(db: LeaseDb): Promise<string[]> {
+	const rows = await db.sql(
+		"SELECT coalesce(a.backend_xid::text, '') AS xid FROM pg_catalog.pg_stat_activity a " +
+			"WHERE a.wait_event_type = 'Lock' AND a.wait_event IN ('transactionid', 'tuple') AND EXISTS (SELECT 1 " +
+			"FROM pg_catalog.pg_locks l WHERE l.pid = a.pid AND l.locktype = 'relation' AND l.granted " +
+			"AND l.mode = 'RowExclusiveLock' AND l.relation = pg_catalog.to_regclass(@1))",
+		[`"public".${db.leaseTable}`],
+	);
+	return rows.map(row => String(row.xid));
+}
+
+/** PostgreSQL: how many requests for the store's lock of session `id` (class 0x6f6d70) wait now. */
+async function sessionLockWaits(db: LeaseDb, id = ID): Promise<number> {
+	const [row] = await db.sql(
+		"SELECT count(*) AS n FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND NOT granted " +
+			`AND classid = ${0x6f6d70} AND objid::bigint = ` +
+			"(pg_catalog.hashtext(pg_catalog.textcat(@1, @2))::bigint + 4294967296) % 4294967296",
+		[`"public".${db.leaseTable}:`, id],
+	);
+	return Number(row?.n ?? 0);
+}
+
+/** A write's refusal reason, or `written`, or the error's name when it has no reason. */
+function reasonOf(write: Promise<unknown>): Promise<string> {
+	return write.then(
+		() => "written",
+		(error: unknown) =>
+			error instanceof SessionLeaseFenceTimeoutError
+				? `SessionLeaseFenceTimeoutError ${error.reason ?? "(no reason)"}`
+				: error instanceof Error
+					? error.name
+					: String(error),
+	);
+}
+
+/**
+ * An older build's write without a claim, as release 4's store fences it, in a transaction of its own connection
+ * that stays open until `end`: on PostgreSQL the session's shared advisory lock (class 0x6f6d70, keyed by the store's
+ * lease table as PostgreSQL resolves it, then the session id) and a plain read of another holder's fresh row; on MySQL
+ * and MariaDB that read share-locked (`NOWAIT`). `letThrough` says the read found no fresh row, so that build writes.
+ * `end` commits and answers when its answer arrived. `beforeLock`, when given, runs once the transaction is open, before
+ * the lock and the read go out, so a caller can send those at a moment of its choosing. `id` is the session's id.
+ */
+async function olderWriteWithoutClaim(
+	db: LeaseDb,
+	expiryMs = LEASE.expiryMs,
+	beforeLock?: () => Promise<void>,
+	id = ID,
+): Promise<{ letThrough: boolean; end(): Promise<number> }> {
+	const older = new SQL(db.dsn, { max: 1 });
+	const connection = await older.reserve();
+	const close = async (): Promise<void> => {
+		connection.release();
+		await older.end();
+	};
+	try {
+		const now = DB_NOW[db.adapter];
+		const stale = `(heartbeat_at < ${now} - ${expiryMs} OR heartbeat_at > ${now} + ${expiryMs})`;
+		const table = db.adapter === "postgres" ? `"public".${db.leaseTable}` : db.leaseTable;
+		const read = `SELECT holder FROM ${table} WHERE session_id = '${id}' AND holder <> '${"0".repeat(32)}' AND NOT ${stale}`;
+		await connection.unsafe("BEGIN");
+		await beforeLock?.();
+		let found: unknown[];
+		if (db.adapter === "postgres") {
+			await connection.unsafe(
+				`SELECT pg_catalog.pg_advisory_xact_lock_shared(${0x6f6d70}, ` +
+					`pg_catalog.hashtext(pg_catalog.textcat('${table}:', '${id}')))`,
+			);
+			found = await connection.unsafe(read);
+		} else {
+			found = await connection.unsafe(
+				`${read} ${db.server === "mariadb" ? "LOCK IN SHARE MODE NOWAIT" : "FOR SHARE NOWAIT"}`,
+			);
+		}
+		return {
+			letThrough: found.length === 0,
+			async end() {
+				try {
+					await connection.unsafe("COMMIT");
+					return performance.now();
+				} finally {
+					await close();
+				}
+			},
+		};
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+const WINDOWS = [
+	{
+		name: "fresh",
+		what: "while the row is still fresh on the database clock",
+		// Half a heartbeat under one expiry: past the claim's validity on the store's clock, not past the row's.
+		blockMs: (ageMs: number) => LEASE.expiryMs - LEASE.heartbeatMs / 2 - ageMs,
+		stale: false,
+	},
+	{
+		name: "stale",
+		what: "past one expiry on the database clock, with no other holder",
+		blockMs: (ageMs: number) => LEASE.expiryMs + LEASE.heartbeatMs / 2 - ageMs,
+		stale: true,
+	},
+] as const;
+
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	// A transaction-mode pooler hands the store's reserved connections to others between transactions; the
+	// starver catches statements on the store's own connections only.
+	const skip = !url || (adapter === "postgres" && POSTGRES_TRANSACTION_POOLER);
+	describe.skipIf(skip)(`${adapter}: a write whose lease check is answered while the JS thread is blocked`, () => {
+		for (const window of WINDOWS) {
+			for (const write of WRITES) {
+				it(`lands ${write.name} whose check is handled ${window.what}`, async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const starve = starver(db);
+					const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+					const file = sessionFile(db);
+					const release = await storage.acquireSessionClaim?.(ID, file);
+					expect(release).toBeTruthy();
+					await storage.writeText(file, transcript(ID, "before"));
+					await storage.drain();
+					const before = (await db.row(file))?.content ?? "";
+					const [{ holder } = { holder: "" }] = await db.leases(ID);
+					starve.arm({ blockMs: window.blockMs });
+					const outcome = await outcomeOf(write.run(storage, file));
+					await storage.drain().catch(() => undefined);
+					const starved = starve.starved();
+					const stored = (await db.row(file))?.content ?? "";
+					const landed = write.name === "an append" ? stored === before + write.text : stored === write.text;
+					expect({
+						caught: starved !== undefined,
+						staleAtEnd: starved ? starved.ageAtEndMs > LEASE.expiryMs : undefined,
+						outcome,
+						// A write that resolved while its bytes are missing is lost with no refusal.
+						lostWithNoRefusal: outcome === "written" && !landed,
+						landed,
+						lost: storage.sessionClaimLost?.(ID),
+						holders: (await db.leases(ID)).map(row => row.holder),
+					}).toEqual({
+						caught: true,
+						staleAtEnd: window.stale,
+						outcome: "written",
+						lostWithNoRefusal: false,
+						landed: true,
+						lost: false,
+						holders: [holder],
+					});
+					release?.();
+				}, 40_000);
+			}
+		}
+
+		it("stores a session's entry once when its write's check is handled past one expiry, with no notice", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const starve = starver(db);
+			const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+			await manager.claimOpenedSession({});
+			await manager.flush();
+			const [{ holder } = { holder: "" }] = await db.leases(ID);
+			const stored = async () => ((await db.row(file))?.content ?? "").split("appended while blocked").length - 1;
+			starve.arm({ blockMs: WINDOWS[1].blockMs });
+			manager.appendMessage(userTurn("appended while blocked"));
+			await manager.flush().catch(() => undefined);
+			await until(async () => (await stored()) > 0, 15_000).catch(() => undefined);
+			const starved = starve.starved();
+			expect({
+				caught: starved !== undefined,
+				staleAtEnd: starved ? starved.ageAtEndMs > LEASE.expiryMs : undefined,
+				stored: await stored(),
+				notices,
+				lost: storage.sessionClaimLost?.(ID),
+				holders: (await db.leases(ID)).map(row => row.holder),
+			}).toEqual({ caught: true, staleAtEnd: true, stored: 1, notices: [], lost: false, holders: [holder] });
+			await manager.close();
+		}, 40_000);
+
+		for (const write of WRITES) {
+			it(`refuses ${write.name} as a lost claim when another store takes the session in the same window`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const starve = starver(db);
+				const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+				const other = await db.open({ lease: LEASE });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeTruthy();
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const before = (await db.row(file))?.content ?? "";
+				const [{ holder } = { holder: "" }] = await db.leases(ID);
+				let taken: (() => void) | null | undefined;
+				starve.arm({
+					// The thread is free here, but this store's heartbeats wait; the row ages past one expiry, and the
+					// other store takes the session before the lease check is sent.
+					async beforeSend() {
+						await starve.holdBeats();
+						await db.ageLease(ID, LEASE.expiryMs + 1000);
+						taken = await other.acquireSessionClaim?.(ID, file);
+					},
+					blockMs: () => LEASE.expiryMs,
+				});
+				const outcome = await outcomeOf(write.run(storage, file));
+				starve.releaseBeats();
+				await storage.drain().catch(() => undefined);
+				const holders = (await db.leases(ID)).map(row => row.holder);
+				expect({
+					caught: starve.starved() !== undefined,
+					taken: !!taken,
+					outcome,
+					stored: (await db.row(file))?.content,
+					lost: storage.sessionClaimLost?.(ID),
+					takenFromUs: holders.length === 1 && holders[0] !== holder,
+				}).toEqual({
+					caught: true,
+					taken: true,
+					outcome: "refused: SessionLeaseLostError",
+					stored: before,
+					lost: true,
+					takenFromUs: true,
+				});
+				taken?.();
+				release?.();
+			}, 40_000);
+		}
+	});
+
+	describe.skipIf(skip)(`${adapter}: a write without a claim on a stale row`, () => {
+		it("lands no write without a claim while a held write that stays open past the row's expiry is open", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const starve = starver(db);
+			const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+			const unclaimed = await db.open({ lease: LEASE });
+			const file = sessionFile(db);
+			// Another path of the same session (its lease is the session's), so that no row of the write itself
+			// serializes the two writes: only the lease check can.
+			const other = path.join(file.slice(0, -".jsonl".length), "subagent.jsonl");
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			expect(release).toBeTruthy();
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			// The thread that would send this store's heartbeats is starved too: no heartbeat waits for the row lock
+			// of the held write, so nothing but the lease check stands between the two writes.
+			await starve.holdBeats();
+			const holdMs = LEASE.expiryMs + 500;
+			let heldUntil = Number.NaN;
+			starve.arm({
+				// The held write's transaction stays open and busy on the server after its lease check, for longer
+				// than one expiry, while the row it holds goes stale.
+				async afterAnswer(connection) {
+					await connection.unsafe(
+						adapter === "postgres"
+							? `SELECT pg_catalog.pg_sleep(${holdMs / 1000})`
+							: `DO SLEEP(${holdMs / 1000})`,
+					);
+					heldUntil = performance.now();
+				},
+			});
+			const held = outcomeOf(WRITES[0].run(storage, file));
+			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > LEASE.expiryMs, holdMs, {
+				what: "the held row to go stale",
+			});
+			let unclaimedAt = Number.NaN;
+			const outcome = await outcomeOf(unclaimed.writeText(other, transcript(ID, "without a claim")));
+			unclaimedAt = performance.now();
+			const heldOutcome = await held;
+			starve.releaseBeats();
+			await storage.drain().catch(() => undefined);
+			// Refused or written after the held write: either keeps the two apart.
+			expect(outcome).not.toStartWith("failed");
+			expect({
+				caught: starve.starved() !== undefined,
+				heldOutcome,
+				unclaimedLandedWhileHeldOpen: outcome === "written" && !(unclaimedAt >= heldUntil),
+				heldLanded: (await db.row(file))?.content === `${transcript(ID, "before")}${WRITES[0].text}`,
+			}).toEqual({ caught: true, heldOutcome: "written", unclaimedLandedWhileHeldOpen: false, heldLanded: true });
+			release?.();
+		}, 40_000);
+
+		it("stores no held write while an older build's write without a claim, let through on the expired row, is open", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const starve = starver(db);
+			const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			expect(release).toBeTruthy();
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			// The thread is starved: no heartbeat of this store reaches the row, which expires on the database clock.
+			await starve.holdBeats();
+			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > LEASE.expiryMs + 200, 10_000, {
+				what: "the row to expire",
+			});
+			const older = await olderWriteWithoutClaim(db);
+			const ended = Bun.sleep(OLDER_OPEN_MS).then(() => older.end());
+			const outcome = await outcomeOf(WRITES[0].run(storage, file));
+			const heldAt = performance.now();
+			const endedAt = await ended;
+			starve.releaseBeats();
+			await storage.drain().catch(() => undefined);
+			expect({
+				olderLetThrough: older.letThrough,
+				outcome,
+				storedWhileOlderOpen: outcome === "written" && heldAt < endedAt,
+			}).toEqual({ olderLetThrough: true, outcome: "written", storedWhileOlderOpen: false });
+			release?.();
+		}, 40_000);
+
+		it.skipIf(adapter !== "postgres")(
+			"stores no held write after a heartbeat lands on the expired row while an older build's write without a claim is open",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const starve = starver(db);
+				const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeTruthy();
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				await starve.holdBeats();
+				await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > LEASE.expiryMs + 200, 10_000, {
+					what: "the row to expire",
+				});
+				const older = await olderWriteWithoutClaim(db);
+				const ended = Bun.sleep(OLDER_OPEN_MS).then(() => older.end());
+				// The thread wakes: a heartbeat is answered before the write's fence is sent. A heartbeat that renewed
+				// the expired row here would hide from the fence that the older write can still be open.
+				const answered = starve.beatsAnswered();
+				starve.releaseBeats();
+				await until(() => starve.beatsAnswered() > answered, 5000, {
+					what: "a heartbeat to be answered",
+					pollMs: 5,
+				});
+				const outcome = await outcomeOf(WRITES[0].run(storage, file));
+				const heldAt = performance.now();
+				const endedAt = await ended;
+				await storage.drain().catch(() => undefined);
+				expect({
+					olderLetThrough: older.letThrough,
+					outcome,
+					storedWhileOlderOpen: outcome === "written" && heldAt < endedAt,
+				}).toEqual({ olderLetThrough: true, outcome: "written", storedWhileOlderOpen: false });
+				release?.();
+			},
+			40_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"keeps an older build's write without a claim out while a heartbeat that tested the row before its lapse waits for the row's lock past the expiry, and stores no held write beside it",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// A heartbeat interval under the update's 500 ms lock bound: the row can pass its expiry while the update
+				// waits for the row's lock, after it tested the row.
+				const lease = { expiryMs: 1500, heartbeatMs: 100 };
+				let gate: GatedClient | undefined;
+				const storage = await db.open({
+					lease,
+					wrap: client => {
+						// The heartbeat's second pass, which waits for a locked row (the first skips it), held before it goes.
+						gate = gatedClient(
+							client,
+							new RegExp(
+								`^(?![\\s\\S]*SKIP LOCKED)[\\s\\S]*UPDATE \\S*${db.leaseTable}\\S* SET heartbeat_at = `,
+							),
+							"before",
+						);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the claiming store's client was not gated");
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeTruthy();
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const age = async (): Promise<number> => (await db.leases(ID))[0]?.ageMs ?? Number.NaN;
+				await until(async () => (await age()) < 200, 5000, { what: "a heartbeat to refresh the row" });
+				// The older write's transaction is open before the heartbeat goes: its lock goes out at once when sent.
+				const ready = Promise.withResolvers<void>();
+				const go = Promise.withResolvers<void>();
+				const admitted = olderWriteWithoutClaim(db, lease.expiryMs, async () => {
+					ready.resolve();
+					await go.promise;
+				});
+				await ready.promise;
+				gate.close();
+				const unlock = await db.lockLeaseRow(ID);
+				let sentAtAge = Number.NaN;
+				let olderAtAge = Number.NaN;
+				let beatWaited = false;
+				let olderWaited = false;
+				let beatStillWaiting = false;
+				try {
+					await gate.paused();
+					// Tested about 150 ms short of the lapse (expiry less one interval), it waits past the expiry for the
+					// lock, well within its 500 ms lock bound.
+					await until(async () => (await age()) >= lease.expiryMs - lease.heartbeatMs - 150, 5000, {
+						what: "the row to near its lapse",
+						pollMs: 5,
+					});
+					sentAtAge = await age();
+					gate.open();
+					beatWaited = await until(async () => (await heartbeatsWaiting(db)).length > 0, 400, {
+						what: "the heartbeat to wait for the row's lock",
+						pollMs: 5,
+					}).then(
+						() => true,
+						() => false,
+					);
+					await until(async () => (await age()) > lease.expiryMs + 20, 5000, {
+						what: "the row to expire",
+						pollMs: 5,
+					});
+					olderAtAge = await age();
+					go.resolve();
+					// The older write asks for the session's lock shared; the heartbeat holds it until it commits.
+					olderWaited = await Promise.race([
+						admitted.then(() => false),
+						until(async () => (await sessionLockWaits(db)) > 0, 300, { pollMs: 5 }).then(
+							() => true,
+							() => false,
+						),
+					]);
+					beatStillWaiting = (await heartbeatsWaiting(db)).length > 0;
+				} finally {
+					go.resolve();
+					gate.open();
+					await unlock();
+				}
+				const older = await admitted;
+				const ended = Bun.sleep(OLDER_OPEN_MS).then(() => older.end());
+				const outcome = await outcomeOf(storage.writeText(file, transcript(ID, "held")));
+				const heldAt = performance.now();
+				const endedAt = await ended;
+				expect({
+					sentBeforeTheLapse: sentAtAge < lease.expiryMs - lease.heartbeatMs,
+					beatWaited,
+					olderSentPastTheExpiry: olderAtAge > lease.expiryMs,
+					olderWaited,
+					beatStillWaiting,
+					olderLetThrough: older.letThrough,
+					outcome,
+					storedWhileOlderOpen: older.letThrough && outcome === "written" && heldAt < endedAt,
+				}).toEqual({
+					sentBeforeTheLapse: true,
+					beatWaited: true,
+					olderSentPastTheExpiry: true,
+					olderWaited: true,
+					beatStillWaiting: true,
+					olderLetThrough: false,
+					outcome: "written",
+					storedWhileOlderOpen: false,
+				});
+				release?.();
+			},
+			40_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"keeps an older build's write without a claim of a row a heartbeat updated out until the heartbeat commits, while it waits for a later row's lock",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const OTHER = `${ID.slice(0, -1)}b`;
+				let gate: GatedClient | undefined;
+				const storage = await db.open({
+					lease: { expiryMs: 60_000, heartbeatMs: 200 },
+					wrap: client => {
+						gate = gatedClient(
+							client,
+							new RegExp(
+								`^(?![\\s\\S]*SKIP LOCKED)[\\s\\S]*UPDATE \\S*${db.leaseTable}\\S* SET heartbeat_at = `,
+							),
+							"before",
+						);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the claiming store's client was not gated");
+				const files = [ID, OTHER].map(id =>
+					path.join(path.dirname(sessionFile(db)), `2027-01-01T00-00-00-000Z_${id}.jsonl`),
+				);
+				const releases = [];
+				for (const [index, id] of [ID, OTHER].entries()) {
+					releases.push(await storage.acquireSessionClaim?.(id, files[index] ?? ""));
+					await storage.writeText(files[index] ?? "", transcript(id, "before"));
+				}
+				await storage.drain();
+				const xmax = async (id: string): Promise<string> =>
+					String((await db.sql(`SELECT xmax::text AS x FROM ${db.leaseTable} WHERE session_id = @1`, [id]))[0]?.x);
+				// The update visits the rows in an order of the server's choosing: each round lets one row go and keeps
+				// the other locked, and counts once the update changed the row it let go and waits for the other.
+				let checked: { olderWaited: boolean; olderLetThrough: boolean } | undefined;
+				for (let round = 0; round < 6 && !checked; round++) {
+					const [early, late] = round % 2 === 0 ? [ID, OTHER] : [OTHER, ID];
+					const unlockEarly = await db.lockLeaseRow(early);
+					const unlockLate = await db.lockLeaseRow(late);
+					gate.close();
+					try {
+						await gate.paused();
+						await unlockEarly();
+						const lockedBy = await xmax(early);
+						gate.open();
+						await until(async () => (await heartbeatsWaiting(db)).length > 0, 400, {
+							what: "the heartbeat to wait for a row's lock",
+							pollMs: 5,
+						});
+						// Only the heartbeat changes `early` now: a new `xmax` (its transaction's, or its subtransaction's) says
+						// it updated the row, and, still waiting, it waits for `late`.
+						if ((await xmax(early)) === lockedBy) continue;
+						// The heartbeat changed `early` and waits for `late`: its change of `early` is not seen yet. The older
+						// write's wait is read from outside its transaction, once its lock request went out.
+						const admitted = olderWriteWithoutClaim(db, 60_000, undefined, early);
+						const olderWaited = await Promise.race([
+							admitted.then(() => false),
+							until(async () => (await sessionLockWaits(db, early)) > 0, 300, { pollMs: 5 }).then(
+								() => true,
+								() => false,
+							),
+						]);
+						await unlockLate();
+						const older = await admitted;
+						await older.end();
+						checked = { olderWaited, olderLetThrough: older.letThrough };
+					} finally {
+						gate.open();
+						await unlockEarly();
+						await unlockLate();
+					}
+				}
+				expect(checked).toEqual({ olderWaited: true, olderLetThrough: false });
+				for (const release of releases) release?.();
+			},
+			60_000,
+		);
+
+		it("stores no held write on a row ahead of the database clock, back within one expiry, while an older build's write without a claim let through when it was further ahead is open", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const starve = starver(db);
+			const storage = await db.open({ lease: LEASE, wrap: starve.wrap });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			expect(release).toBeTruthy();
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			await starve.holdBeats();
+			// The database clock went back: the row is more than one expiry ahead of it, expired to every other store.
+			await db.ageLease(ID, -(LEASE.expiryMs + 600));
+			const older = await olderWriteWithoutClaim(db);
+			// The row comes back within one expiry ahead, where no other store finds it expired, and is still ahead.
+			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > -LEASE.expiryMs + 100, 5000, {
+				what: "the row to come back within one expiry ahead",
+				pollMs: 10,
+			});
+			const aheadAtWrite = ((await db.leases(ID))[0]?.ageMs ?? 0) < 0;
+			const ended = Bun.sleep(OLDER_OPEN_MS).then(() => older.end());
+			const outcome = await outcomeOf(WRITES[0].run(storage, file));
+			const heldAt = performance.now();
+			const endedAt = await ended;
+			starve.releaseBeats();
+			await storage.drain().catch(() => undefined);
+			expect({
+				olderLetThrough: older.letThrough,
+				aheadAtWrite,
+				outcome,
+				storedWhileOlderOpen: outcome === "written" && heldAt < endedAt,
+			}).toEqual({ olderLetThrough: true, aheadAtWrite: true, outcome: "written", storedWhileOlderOpen: false });
+			release?.();
+		}, 40_000);
+
+		for (const write of WRITES) {
+			it.skipIf(adapter !== "postgres")(
+				`refuses ${write.name} without a claim whose row lock waited while another holder's row came back within one expiry ahead`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = sessionFile(db);
+					const holder = await db.open({ lease: STILL });
+					const release = await holder.acquireSessionClaim?.(ID, file);
+					expect(release).toBeTruthy();
+					await holder.writeText(file, transcript(ID, "before"));
+					await holder.drain();
+					// Another holder's row, more than one expiry ahead of a clock that went back: expired to this check.
+					await db.ageLease(ID, -(STILL.expiryMs + 1000));
+					const unclaimed = await db.open({ lease: STILL });
+					// A transaction that locked the row and changes nothing holds the write's row lock for 1.5 s, while the
+					// row comes back within one expiry ahead.
+					const unlock = await db.lockLeaseRow(ID);
+					const released = Bun.sleep(1500).then(() => unlock());
+					const outcome = await outcomeOf(write.run(unclaimed, file));
+					await released;
+					expect({ outcome, stored: (await db.row(file))?.content }).toEqual({
+						outcome: "refused: SessionLeaseLostError",
+						stored: transcript(ID, "before"),
+					});
+					release?.();
+				},
+				40_000,
+			);
+		}
+
+		it("refuses for now, as lock-wait, a write without a claim whose row lock another write without a claim holds past the bound", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const other = path.join(file.slice(0, -".jsonl".length), "subagent.jsonl");
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			expect(release).toBeTruthy();
+			await holder.writeText(file, transcript(ID, "before"));
+			await holder.drain();
+			await db.ageLease(ID, STILL.expiryMs + 60_000);
+			let gate: GatedClient | undefined;
+			const first = await db.open({
+				lease: STILL,
+				wrap: client => {
+					// Held once its row lock is taken, before it writes.
+					gate = gatedClient(client, / AS refuses FROM /);
+					return gate.client;
+				},
+			});
+			if (!gate) throw new Error("the first store's client was not gated");
+			const second = await db.open({ lease: STILL });
+			gate.close();
+			const firstWrite = reasonOf(first.writeText(file, transcript(ID, "first without a claim")));
+			let secondOutcome: string;
+			try {
+				await gate.paused();
+				secondOutcome = await reasonOf(second.writeText(other, transcript(ID, "second without a claim")));
+			} finally {
+				gate.open();
+			}
+			expect({ first: await firstWrite, second: secondOutcome, other: (await db.row(other))?.content }).toEqual({
+				first: "written",
+				second: "SessionLeaseFenceTimeoutError lock-wait",
+				other: undefined,
+			});
+			release?.();
+		}, 40_000);
+
+		it("lands two stores' writes without a claim of one session whose lease expired, sent at once", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			expect(release).toBeTruthy();
+			await holder.writeText(file, transcript(ID, "before"));
+			await db.ageLease(ID, STILL.expiryMs + 60_000);
+			const stores = [await db.open({ lease: STILL }), await db.open({ lease: STILL })];
+			// Each write locks the expired row after its check: the two wait for each other, and neither is refused.
+			const outcomes: Record<string, number> = {};
+			for (let round = 0; round < 20; round++) {
+				const writes = stores.map((store, index) => store.writeText(file, transcript(ID, `${index} ${round}`)));
+				for (const outcome of await Promise.all(writes.map(outcomeOf))) {
+					outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+				}
+			}
+			expect(outcomes).toEqual({ written: 40 });
+			release?.();
+		}, 60_000);
+	});
+
+	describe.skipIf(skip)(`${adapter}: the reason a lease check's refusal gives`, () => {
+		it("refuses a held write whose lease check waits past its bound for another transaction's lock as lock-wait, and keeps the claim", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			expect(release).toBeTruthy();
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const unlock = await db.lockLeaseRow(ID);
+			let error: unknown;
+			try {
+				error = await rejection(WRITES[0].run(storage, file));
+			} finally {
+				await unlock();
+			}
+			const after = await outcomeOf(WRITES[1].run(storage, file));
+			expect({
+				error: error instanceof Error ? error.name : String(error),
+				reason: error instanceof Error && "reason" in error ? error.reason : undefined,
+				lost: storage.sessionClaimLost?.(ID),
+				after,
+				stored: (await db.row(file))?.content === WRITES[1].text,
+			}).toEqual({
+				error: "SessionLeaseFenceTimeoutError",
+				reason: "lock-wait",
+				lost: false,
+				after: "written",
+				stored: true,
+			});
+			release?.();
+		}, 40_000);
+
+		it("refuses a write whose claim statement waits past its bound behind a lock of its own lease row as claim-unanswered", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			const first = await storage.acquireSessionClaim?.(ID, file);
+			expect(first).toBeTruthy();
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			// The release gives up behind the lock and leaves this store's row; the next claim's statement waits for
+			// that lock until its bound.
+			const unlock = await db.lockLeaseRow(ID);
+			let error: unknown;
+			try {
+				first?.();
+				await storage.drain().catch(() => undefined);
+				const again = storage.claimSession?.(ID, file);
+				expect(again).toBeTruthy();
+				error = await rejection(WRITES[1].run(storage, file));
+				again?.();
+			} finally {
+				await unlock();
+			}
+			expect({
+				error: error instanceof Error ? error.name : String(error),
+				reason: error instanceof Error && "reason" in error ? error.reason : undefined,
+				stored: (await db.row(file))?.content,
+			}).toEqual({
+				error: "SessionLeaseFenceTimeoutError",
+				reason: "claim-unanswered",
+				stored: transcript(ID, "before"),
+			});
+		}, 40_000);
+	});
+}
