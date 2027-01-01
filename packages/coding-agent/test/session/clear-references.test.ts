@@ -9,7 +9,7 @@ const BODY = "x".repeat(4096);
 const HISTORY_COUNT = 200;
 const REFERENCES = {
 	atomRefs: { image: 200, video: 0, audio: 0, attachment: 0 },
-	secretIds: ["first-secret", "second-secret"],
+	secretIds: ["skill-secret", "first-secret", "second-secret"],
 };
 
 async function writeReferences(dir: TempDir, boundary: "compaction" | "reset") {
@@ -18,6 +18,20 @@ async function writeReferences(dir: TempDir, boundary: "compaction" | "reset") {
 	});
 	const olderIds: string[] = [];
 	try {
+		olderIds.push(
+			writer.appendCustomMessageEntry(
+				"skill-prompt",
+				BODY,
+				true,
+				{
+					name: "example",
+					path: dir.join("SKILL.md"),
+					lineCount: 1,
+					richText: ["Use ", { type: "secret", id: "skill-secret" }],
+				},
+				"user",
+			),
+		);
 		for (let index = 0; index < HISTORY_COUNT; index++) {
 			const secretId = index % 2 === 0 ? "first-secret" : "second-secret";
 			olderIds.push(
@@ -50,10 +64,6 @@ async function expectColdReferences(boundary: "compaction" | "reset"): Promise<v
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
-	const whole = await open(false);
-	const expected = branchReferences(whole);
-	await whole.close();
-	expect(expected).toEqual(REFERENCES);
 	const cold = await open(true);
 	try {
 		const coldIds = cold
@@ -63,11 +73,15 @@ async function expectColdReferences(boundary: "compaction" | "reset"): Promise<v
 		expect(coldIds).toEqual(olderIds);
 		expect(cold.coldStoreStats().materializations).toBe(0);
 
-		expect(branchReferences(cold)).toEqual(expected);
+		expect(branchReferences(cold)).toEqual(REFERENCES);
 		expect(cold.coldStoreStats().materializations).toBe(0);
 	} finally {
 		await cold.close();
 	}
+	const whole = await open(false);
+	const expected = branchReferences(whole);
+	await whole.close();
+	expect(expected).toEqual(REFERENCES);
 }
 
 // Compaction already puts these messages in the store, so this case can catch a missing mark independently of reset cooling.
