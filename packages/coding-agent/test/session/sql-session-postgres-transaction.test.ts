@@ -2621,6 +2621,9 @@ function transactionProblems(fake: FakePostgres): string[] {
 	const readOpening = pgOpening("read", new Set(fake.server.parameters));
 	const problems: string[] = [];
 	for (const connection of fake.connections) {
+		// A connection the pool gives once the caller's wait is over goes back before anything is sent on it (the
+		// `reservedCheck` of the store's PostgreSQL transactions): it opened no transaction.
+		if (connection.messages.length === 0 && connection.releases === 1 && connection.closes === 0) continue;
 		const [first, second] = connection.messages;
 		const last = connection.messages.at(-1);
 		const probe = second !== undefined && PROBE.test(second.sql);
@@ -2681,6 +2684,49 @@ describe("every operation runs on reserved connections that begin with the openi
 			expect(fake.bare).toEqual([]);
 			expect(transactionProblems(fake)).toEqual([]);
 			expect(missingSites(fake, driver.sites)).toEqual([]);
+		});
+	}
+});
+
+/**
+ * When the pool gives the holder lookup its connection, past the acquire's wait: after the lookup's give-up ran, or
+ * in a synchronous stall of this process across the end of the wait, so the store reads the connection before that
+ * give-up runs.
+ */
+const LATE_LOOKUP = ["after the wait's give-up ran", "in a stall across the end of the wait"] as const;
+
+describe("a holder lookup whose connection the pool gives once the acquire's wait is over", () => {
+	for (const when of LATE_LOOKUP) {
+		it(`hands the connection back before anything is sent on it, and the acquire is refused: ${when}`, async () => {
+			const waitMs = 500;
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const fake = fakePostgres({ sessions: new Map([[FILE, 0]]) });
+			fake.server.foreign.add(OTHER_ID);
+			const storage = await claiming(fake);
+			const reserve = fake.client.reserve;
+			if (!reserve) throw new Error("the fake reserves connections");
+			// Each connection reserved after the refused claim's connection went back comes 50 ms after the wait ends.
+			const claimRefused = (): boolean =>
+				fake.connections.some(
+					connection =>
+						connection.releases + connection.closes > 0 &&
+						connection.messages.some(({ sql, values }) => CLAIM.test(sql) && values?.[0] === OTHER_ID),
+				);
+			const deadline = performance.now() + waitMs;
+			fake.client.reserve = async () => {
+				const late = claimRefused();
+				const reserved = await reserve();
+				if (!late) return reserved;
+				if (when === "after the wait's give-up ran") await Bun.sleep(deadline + 50 - performance.now());
+				else Bun.sleepSync(Math.max(0, deadline + 50 - performance.now()));
+				return reserved;
+			};
+			expect(await storage.acquireSessionClaim?.(OTHER_ID, OTHER_FILE, { waitMs })).toBeNull();
+			await storage.drain();
+			await fake.settled();
+			const unused = fake.connections.filter(connection => connection.messages.length === 0);
+			expect(unused.map(ends)).toEqual([{ releases: 1, closes: 0 }]);
+			expect(transactionProblems(fake)).toEqual([]);
 		});
 	}
 });

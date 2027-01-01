@@ -515,23 +515,32 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * MySQL and MariaDB, for a write under a claim, the last refusal of its
  * `NOWAIT` lock, errno 3572 or 1205), or for the lease table's metadata lock
  * (MySQL's run-time bound, errno 3024), or because the write's claim did so
- * while the row still names this process. The
- * check did not complete, so ownership is unconfirmed rather than lost: the
- * write changed nothing and the claim stands. It is a temporary store refusal
- * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
- * its pending changes, and sends them again until {@link retryUntil}, each
- * time under a new lease check.
+ * while the row still names this process, or because the database did not
+ * answer the lease check or the claim within its bound (`reason` then says
+ * which wait ended, and what the store could not confirm of it). The check
+ * did not complete, so ownership is unconfirmed rather than lost: the write
+ * changed nothing and the claim stands. It is a temporary store refusal
+ * ({@link isSessionStoreOutage}): after a lock wait, `SessionManager` keeps
+ * the session's id and its pending changes, and sends them again until
+ * {@link retryUntil}, each time under a new lease check. A database that did
+ * not answer within the bound has no {@link retryUntil}: the write fails as
+ * an outage at once.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
 	readonly path: string;
 	readonly sessionId: string;
-	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
+	/**
+	 * When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write, or
+	 * where the database did not answer within the bound (`reason`).
+	 */
 	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, reason?: string) {
 		super(
-			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			reason === undefined
+				? `The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`
+				: `The write to ${path} of session ${sessionId} was refused: ${reason}. Nothing was written.`,
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
@@ -702,12 +711,23 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
 	/**
+	 * Ends this caller's wait for a store that is still opening (a SQL store opened on its first use waits for its
+	 * start-up statements, which nothing bounds): the claim rejects with `SqlSessionOpenWaitAbortedError`. The open
+	 * goes on, and a later use gets its result.
+	 */
+	signal?: AbortSignal;
+	/**
 	 * Called when the claim is refused and its final attempt gave up on a lock
 	 * another database transaction held on the lease, whatever the lease row
 	 * says of its holder: its wait for the row's lock reached the attempt's
 	 * bound, or the session's lock was busy at each try until that bound ran
 	 * out. A final attempt refused for another reason (a live holder) does not
-	 * call it, whatever an earlier attempt met.
+	 * call it, whatever an earlier attempt met. One case misses it on MySQL,
+	 * where the store's login lacks the PROCESS privilege (it cannot read
+	 * `information_schema.INNODB_TRX`): an attempt whose lease `INSERT` waits
+	 * for another transaction's lock from less than about a second before the
+	 * attempt's bound gives up (the server's least lock wait), which the bound
+	 * ends, is refused without it.
 	 */
 	onLockedOut?: () => void;
 	/** Called when the claim, once held, is lost to another holder. */

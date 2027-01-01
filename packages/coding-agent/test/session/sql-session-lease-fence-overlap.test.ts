@@ -7,8 +7,8 @@
  * are both admitted, and so are a foreign write and a claim made between two statements of its fence.
  * Each case holds the other write open at a gate and asserts the foreign write's outcome before the gate opens,
  * so no timer decides which write ran first. The cases that depend on the isolation level run at REPEATABLE READ
- * and at READ COMMITTED: the store runs a MySQL write at the level of the login's session or the server. The
- * server is the one `OMP_TEST_SQL_MYSQL_URL` names, MySQL or MariaDB, as the fixture reads it (`server`);
+ * and at READ COMMITTED: the store runs a MySQL write at the level of the login's session or the server, which
+ * these cases set on each connection of the store ({@link openAtIsolation}). The server is the one `OMP_TEST_SQL_MYSQL_URL` names, MySQL or MariaDB, as the fixture reads it (`server`);
  * PostgreSQL's fence is not under test here.
  */
 import { describe, expect, it } from "bun:test";
@@ -89,6 +89,39 @@ function outcome(write: Promise<void>): Promise<unknown> {
 function causeErrno(err: unknown): unknown {
 	if (!(err instanceof Error) || !(err.cause instanceof Error) || !("errno" in err.cause)) return undefined;
 	return err.cause.errno;
+}
+
+/** The isolation levels the level-dependent cases run at. */
+type Isolation = "REPEATABLE READ" | "READ COMMITTED";
+
+/**
+ * A fixture at `isolation` whose stores run every transaction at that level. The fixture sets the level in the
+ * client's `transaction()` alone, and a store that claims sessions runs each claim attempt and each fenced write on
+ * a connection `reserve()` gives it (see `SqlSessionStorageClient.reserve`), at that connection's own level: so each
+ * store's reserved connection gets the level for its session (`SET SESSION`), below the case's own `wrap`. A
+ * transaction that sets its own level (a read's snapshot) still takes its own.
+ */
+async function openAtIsolation(adapter: LeaseDb["adapter"], url: string, isolation: Isolation): Promise<LeaseDb> {
+	const db = await openLeaseDb(adapter, url, { isolation });
+	const open = db.open;
+	const leveled = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
+		const reserve = client.reserve?.bind(client);
+		if (!reserve) return client;
+		return {
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			async reserve() {
+				const connection = await reserve();
+				await connection.unsafe(`SET SESSION TRANSACTION ISOLATION LEVEL ${isolation}`);
+				return connection;
+			},
+		};
+	};
+	db.open = (options = {}) =>
+		open({ ...options, wrap: client => (options.wrap ? options.wrap(leveled(client)) : leveled(client)) });
+	return db;
 }
 
 /**
@@ -237,7 +270,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 	describe.skipIf(!url)("SqlSessionStorage's fence for a write without a claim, MySQL or MariaDB", () => {
 		for (const isolation of ["REPEATABLE READ", "READ COMMITTED"] as const) {
 			it(`refuses it while a held write of the session is open after its row aged past expiry, and admits a later one, at ${isolation}`, async () => {
-				await using db = await openLeaseDb(adapter, url ?? "", { isolation });
+				await using db = await openAtIsolation(adapter, url ?? "", isolation);
 				const file = sessionFile(db);
 				let gate: GatedClient | undefined;
 				const holder = await db.open({
@@ -305,7 +338,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			}, 60_000);
 
 			it(`refuses it while another store's lease of the session is fresh, the holder idle or inside a write, at ${isolation}`, async () => {
-				await using db = await openLeaseDb(adapter, url ?? "", { isolation });
+				await using db = await openAtIsolation(adapter, url ?? "", isolation);
 				const file = sessionFile(db);
 				let gate: GatedClient | undefined;
 				const holder = await db.open({
@@ -363,7 +396,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			// COMMITTED it locks nothing (the claim is answered while the first write is open: a claim that starts
 			// after a write without a claim was admitted on no row is not held up there).
 			it(`takes no lock of a session with no lease row that another write without a claim waits for, and holds a claim behind it up only at REPEATABLE READ, at ${isolation}`, async () => {
-				await using db = await openLeaseDb(adapter, url ?? "", { isolation });
+				await using db = await openAtIsolation(adapter, url ?? "", isolation);
 				let gate: GatedClient | undefined;
 				const first = await db.open({
 					lease: STILL,
@@ -424,13 +457,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			}, 60_000);
 
 			it(`refuses it within the fence's bound behind another store's uncommitted claim insert, at ${isolation}`, async () => {
-				await using db = await openLeaseDb(adapter, url ?? "", { isolation });
+				await using db = await openAtIsolation(adapter, url ?? "", isolation);
 				let gate: GatedClient | undefined;
 				const claimer = await db.open({
 					lease: STILL,
 					wrap: client => {
-						// The claim's insert of the row (on MariaDB inside `SET STATEMENT ... FOR`), bound to this session.
-						gate = gatedClient(client, new RegExp(`INSERT INTO \\S*${db.leaseTable} \\(`), "after", ID);
+						// The claim's insert of the row, the one lease row this store inserts (the claim writes the session
+						// id in as a literal, so the statement binds no value to match).
+						gate = gatedClient(client, new RegExp(`INSERT INTO \\S*${db.leaseTable} \\(`));
 						return gate.client;
 					},
 				});
@@ -469,7 +503,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 		// The decision and the lock are one statement, so there is no such moment. At REPEATABLE READ the first
 		// statement's gap lock keeps the claim's insert out instead, so this case runs at READ COMMITTED alone.
 		it("refuses it when a claim inserted its row and started a held write after the write's transaction began, at READ COMMITTED", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "", { isolation: "READ COMMITTED" });
+			await using db = await openAtIsolation(adapter, url ?? "", "READ COMMITTED");
 			const file = sessionFile(db);
 			let foreignGate: GatedClient | undefined;
 			const admitted: number[] = [];
