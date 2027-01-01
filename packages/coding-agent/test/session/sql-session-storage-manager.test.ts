@@ -383,7 +383,7 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			// SQLite grows the session row with a plain upsert; PostgreSQL grows it inside its one append statement.
 			append: new RegExp(
 				`^(?:(?:WITH s AS \\()?INSERT INTO ${upsertSql} \\(path, content, mtime_ms, byte_len\\) VALUES|` +
-					`WITH size AS MATERIALIZED \\(SELECT byte_len FROM ${tableSql} WHERE path = .+? FOR UPDATE\\), ` +
+					`WITH size AS MATERIALIZED \\(SELECT byte_len FROM ${tableSql} WHERE path = .+? FOR NO KEY UPDATE\\), ` +
 					`grown AS \\(INSERT INTO ${upsertSql} \\(path, content, mtime_ms, byte_len\\) SELECT )`,
 			),
 			/**
