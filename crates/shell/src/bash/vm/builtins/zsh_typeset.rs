@@ -1144,7 +1144,6 @@ fn typeset_single(
 		};
 		assign(ex, pname, &value, array_param)?;
 		if let (true, Some(t)) = (marked, new_tie_local) {
-			specials::mark_array_unset(ex, t, true)?;
 		}
 		if readonly_on != 0 {
 			let p = params::getparam(ex, pname)?;
