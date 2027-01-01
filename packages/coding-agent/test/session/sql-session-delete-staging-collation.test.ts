@@ -6,11 +6,13 @@
  * below `<stem>0`. The case makes its own database on the server that
  * `OMP_TEST_SQL_POSTGRES_URL` names, and drops it after; it is skipped when
  * that login may not create a database or the server has no Thai ICU
- * collation. The last cases give the `path` columns a nondeterministic ICU
- * collation that ignores letter case, and check that the delete leaves the
- * staging parts of another session's write, and another session's image
- * references and rows, alone; they make a database of their own too, and are
- * skipped when the server cannot make such a collation.
+ * collation. The last cases give the `path` columns an ICU collation that
+ * sorts paths that differ only in letter case together. Start-up refuses the
+ * nondeterministic one, under which two such paths are one key; under the
+ * deterministic one the delete leaves the staging parts of another session's
+ * write, and another session's image references and rows, alone. They make a
+ * database of their own too, and are skipped when the server cannot make such
+ * a collation.
  */
 import type {
 	SqlSessionStorageClient,
@@ -175,7 +177,23 @@ describe.skipIf(SKIP !== undefined)(
 );
 
 const ND_DATABASE = `omp_nd_${process.pid}_${Date.now().toString(36)}`;
+/** Case-insensitive: "a" and "A" compare equal, so two paths that differ only in letter case are one key. */
 const ND_COLLATION = "path_ci";
+/** The same order, with ties broken by the code points: "a" sorts next to "A", and the two stay two keys. */
+const CASE_ORDER_COLLATION = "path_case_order";
+
+/** The store's tables whose `path` a delete compares, with `path` in `collation`: made by hand before it starts. */
+function pathTables(db: LeaseDb, collation: string): string[] {
+	return [
+		`CREATE TABLE ${db.table} (path TEXT COLLATE ${collation} PRIMARY KEY, content TEXT NOT NULL, ` +
+			"mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
+		`CREATE TABLE ${db.table}_parts (path TEXT COLLATE ${collation} NOT NULL, start_offset BIGINT NOT NULL, ` +
+			"content TEXT NOT NULL, PRIMARY KEY (path, start_offset))",
+		`CREATE TABLE ${db.table}_refs (path TEXT COLLATE ${collation} NOT NULL, sha256 TEXT NOT NULL, ` +
+			"PRIMARY KEY (path, sha256))",
+		`CREATE INDEX ${db.table}_rhash ON ${db.table}_refs (sha256)`,
+	];
+}
 
 /** Why the nondeterministic-collation case cannot run on `SERVER_URL`'s server, or `undefined` when it can. */
 async function nondeterministicSkipReason(): Promise<string | undefined> {
@@ -266,7 +284,7 @@ function holdSwapAfterStaging(): {
 }
 
 describe.skipIf(ND_SKIP !== undefined)(
-	`deleting a SQL session on PostgreSQL whose path column has a nondeterministic ICU collation${ND_SKIP ? ` (skipped: ${ND_SKIP})` : ""}`,
+	`deleting a SQL session on PostgreSQL whose path column has an ICU collation that sorts letter case together${ND_SKIP ? ` (skipped: ${ND_SKIP})` : ""}`,
 	() => {
 		/** The URL of {@link ND_DATABASE} on `SERVER_URL`'s server. */
 		const ndDatabaseUrl = (): string => {
@@ -284,9 +302,11 @@ describe.skipIf(ND_SKIP !== undefined)(
 			}
 			const db = new SQL(ndDatabaseUrl());
 			try {
-				// Case-insensitive: "a" and "A" compare equal.
 				await db.unsafe(
 					`CREATE COLLATION ${ND_COLLATION} (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`,
+				);
+				await db.unsafe(
+					`CREATE COLLATION ${CASE_ORDER_COLLATION} (provider = icu, locale = 'und-u-ks-level2', deterministic = true)`,
 				);
 			} finally {
 				await db.end();
@@ -302,19 +322,30 @@ describe.skipIf(ND_SKIP !== undefined)(
 			}
 		});
 
+		it("refuses to start on tables whose path is in the nondeterministic collation, under which two paths that differ only in letter case are one key, and writes nothing", async () => {
+			// Under that collation a session's path and another's that differs only in letter case are one primary key:
+			// the second session's upsert rewrites the first's row. Start-up refuses the tables and names each column.
+			await using db = await openLeaseDb("postgres", ndDatabaseUrl());
+			for (const ddl of pathTables(db, ND_COLLATION)) await db.sql(ddl);
+			const opened = await db.open({ claims: false }).then(
+				async store => {
+					await store.drain();
+					return "started";
+				},
+				(err: unknown) => String(err),
+			);
+			const named = [db.table, `${db.table}_parts`, `${db.table}_refs`].map(table =>
+				opened.includes(`${table} has a nondeterministic collation ${ND_COLLATION} on column path`),
+			);
+			expect({ named, paths: await db.paths() }).toEqual({ named: [true, true, true], paths: [] });
+		}, 120_000);
+
 		it("lets another session's staged first write under a directory named the same but for letter case finish with its body", async () => {
 			// If this regresses, deleting a session makes another session's subagent transcript, whose first save is
 			// under way in a directory whose name differs only in letter case, fail to save with a write conflict.
 			await using db = await openLeaseDb("postgres", ndDatabaseUrl());
-			// The tables, made by hand before the store starts, compare paths with the nondeterministic collation.
-			await db.sql(
-				`CREATE TABLE ${db.table} (path TEXT COLLATE ${ND_COLLATION} PRIMARY KEY, content TEXT NOT NULL, ` +
-					"mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
-			);
-			await db.sql(
-				`CREATE TABLE ${db.table}_parts (path TEXT COLLATE ${ND_COLLATION} NOT NULL, start_offset BIGINT NOT NULL, ` +
-					"content TEXT NOT NULL, PRIMARY KEY (path, start_offset))",
-			);
+			// The tables, made by hand before the store starts, sort paths that differ only in letter case together.
+			for (const ddl of pathTables(db, CASE_ORDER_COLLATION)) await db.sql(ddl);
 			const root = path.join(db.dir.path(), "sessions", "-project-");
 			const file = path.join(root, "a.jsonl");
 			const artifacts = `${path.join(root, "a")}/`;
@@ -359,17 +390,7 @@ describe.skipIf(ND_SKIP !== undefined)(
 			// another machine, it shows its images as missing.
 			await using db = await openLeaseDb("postgres", ndDatabaseUrl());
 			// The tables whose `path` the delete compares, made by hand before the store starts, with the collation.
-			for (const ddl of [
-				`CREATE TABLE ${db.table} (path TEXT COLLATE ${ND_COLLATION} PRIMARY KEY, content TEXT NOT NULL, ` +
-					"mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
-				`CREATE TABLE ${db.table}_parts (path TEXT COLLATE ${ND_COLLATION} NOT NULL, start_offset BIGINT NOT NULL, ` +
-					"content TEXT NOT NULL, PRIMARY KEY (path, start_offset))",
-				`CREATE TABLE ${db.table}_refs (path TEXT COLLATE ${ND_COLLATION} NOT NULL, sha256 TEXT NOT NULL, ` +
-					"PRIMARY KEY (path, sha256))",
-				`CREATE INDEX ${db.table}_rhash ON ${db.table}_refs (sha256)`,
-			]) {
-				await db.sql(ddl);
-			}
+			for (const ddl of pathTables(db, CASE_ORDER_COLLATION)) await db.sql(ddl);
 			const root = path.join(db.dir.path(), "sessions", "-project-");
 			const file = path.join(root, "a.jsonl");
 			const artifacts = `${path.join(root, "a")}/`;
