@@ -304,7 +304,7 @@ impl DrainHold {
 				Self::of_fd(fd)
 			},
 			(DrainFrom::Host { dev, ino, at }, Some(key @ StreamKey::Host { dev: d, ino: i, regular }))
-				if (dev, ino) == (d, i) =>
+				if (dev, ino) == (d, i) || d != u64::MAX =>
 			{
 				if regular {
 					if at.is_some() && fd.seek(crate::bash::fs::SeekFrom::Current(0)).ok() == at {
