@@ -17,6 +17,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { isInteractiveHost, setAgentDir, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { disableStartupChrome } from "./helpers/Ucodingagen27";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -63,6 +64,9 @@ describe("startup model fallback notice after first-run setup", () => {
 		initTheme();
 		settings = await Settings.init({ inMemory: true, cwd: tmp.path() });
 		disableStartupChrome(settings);
+		// The mesh is not under test: main would join it and start the per-user daemon, which outlives
+		// the file's end.
+		cfgTaskCrossInstance.override(settings, false);
 		testSession = await createTestSession({ inMemory: true });
 		// The launch has no default model: sdk.ts starts its agent with an undefined initial model.
 		setSessionModel(testSession.session, undefined);

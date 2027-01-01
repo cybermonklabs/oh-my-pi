@@ -45,6 +45,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as utils from "@oh-my-pi/pi-utils";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
@@ -288,6 +289,9 @@ describe("interactive collaboration startup", () => {
 		cfgStartupSetupWizard.override(activeSettings, false);
 		cfgStartupShowSplash.override(activeSettings, false);
 		cfgMarketplaceAutoUpdate.override(activeSettings, "off");
+		// The mesh is not under test: main would join it and start the per-user daemon, which outlives the
+		// file's end.
+		cfgTaskCrossInstance.override(activeSettings, false);
 		testSession = await createTestSession({
 			settingsOverrides: { "collab.autoStart": "view", "collab.relayUrl": RELAY_URL, "collab.webUrl": WEB_URL },
 		});

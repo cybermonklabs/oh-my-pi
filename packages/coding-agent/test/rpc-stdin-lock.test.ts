@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { isRecord, readJsonl } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
 async function expectRpcOwnsStdin(): Promise<void> {
 	const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
 	const extensionPath = path.join(import.meta.dir, "fixtures", "locked-stdin-reader.ts");
+	// The mesh is not under test: joining it would start the daemon of the runner's HOME, which outlives
+	// a quit by 3 to 18 s, past the file's end. An overlay turns it off without touching that HOME.
+	using dir = TempDir.createSync("@omp-rpc-stdin-lock-");
+	const overlay = dir.join("no-mesh.yml");
+	await Bun.write(overlay, JSON.stringify({ task: { crossInstance: false } }));
 	const child = Bun.spawn(
 		[
 			process.execPath,
@@ -20,7 +25,7 @@ async function expectRpcOwnsStdin(): Promise<void> {
 		],
 		{
 			cwd: path.join(import.meta.dir, ".."),
-			env: { ...Bun.env, PI_NO_TITLE: "1" },
+			env: { ...Bun.env, PI_NO_TITLE: "1", PI_CONFIG_FILES: overlay },
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",

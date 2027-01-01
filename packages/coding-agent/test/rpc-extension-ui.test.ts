@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
@@ -46,6 +47,10 @@ const SRC = path.resolve(import.meta.dir, "../src");
 
 /** Spawns `args` headless and isolated under `temp`, marked as a test runtime so it never reaches the OS keychain. */
 function spawnChild(temp: TempDir, args: string[], timeout = 20_000) {
+	// The mesh is not under test: an RPC CLI would join it and start the per-user daemon, which outlives a
+	// quit by 3 to 18 s, past the file's end.
+	fsSync.mkdirSync(temp.join("agent"), { recursive: true });
+	fsSync.writeFileSync(temp.join("agent", "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 	return Bun.spawn([process.execPath, ...args], {
 		cwd: temp.path(),
 		env: {
