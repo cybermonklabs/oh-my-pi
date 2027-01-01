@@ -2155,7 +2155,11 @@ mod read {
 		/// with [`held::TooLong`] named after the operand, and the run stops.
 		fn charge(&self, cost: usize) -> io::Result<()> {
 			self.pos.held.set(self.pos.held.get().saturating_add(cost));
-			self.pos.fits(0).map_err(|too_long| self.over(too_long))
+			held::check_limit(
+				self.pos.held.get().saturating_add(self.pos.beside.get()).saturating_add(self.pos.bound.get()),
+				self.pos.limit,
+			)
+			.map_err(|too_long| self.over(too_long))
 		}
 
 		/// `too_long`, which stops the run ([`Position::over`]), named after
