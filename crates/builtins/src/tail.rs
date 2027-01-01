@@ -2858,7 +2858,7 @@ fn run_reverse(matches: &ArgMatches, host: &mut Host) -> i32 {
 }
 
 fn reverse_main(settings: &Settings, sep: u8, all_lines: bool, host: &mut Host) -> TailResult<()> {
-	let limit = host.input_limit();
+	let limit = usize::MAX;
 	let mut stdout = host.stdout_writer();
 	let mut printer = HeaderPrinter::new(settings.verbose, true);
 	for input in &settings.inputs {
@@ -2988,7 +2988,7 @@ fn tail_main(settings: &Settings, host: &mut Host) -> TailResult<()> {
 }
 
 fn uu_tail(settings: &Settings, host: &mut Host) -> TailResult<()> {
-	let limit = host.input_limit();
+	let limit = usize::MAX;
 	let mut printer = HeaderPrinter::new(settings.verbose, true);
 	let mut observer = Observer::from(
 		settings,
@@ -3052,7 +3052,7 @@ fn tail_file(
 	host: &mut Host,
 ) -> TailResult<()> {
 	let fs = host.fs().clone();
-	let limit = host.input_limit();
+	let limit = usize::MAX;
 	let md = fs.metadata(path);
 	if let Err(ref e) = md
 		&& e.kind() == ErrorKind::NotFound
