@@ -134,7 +134,7 @@ async function anotherSessionSaves(db: LeaseDb, storage: SqlSessionStorage): Pro
 
 /** Counts the lease checks a store sends for the sessions it claimed: one for each write that reaches the database. */
 function countLeaseChecks(db: LeaseDb) {
-	const check = new RegExp(`${db.leaseTable} WHERE session_id = .* AND holder = .* FOR SHARE`);
+	const check = new RegExp(`${db.leaseTable} WHERE session_id = .* AND holder = .* FOR (?:KEY )?SHARE`);
 	let sent = 0;
 	const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		unsafe(query, values) {

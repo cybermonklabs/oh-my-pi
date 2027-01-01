@@ -1,7 +1,8 @@
 /**
- * No value from a session reaches SQL text in the PostgreSQL append's first round trip: session ids at
- * and past the canonical form, claimed and unclaimed (the fence of a session the store holds no claim on, whose id
- * comes from the file name), with the content and every simple query recorded by the proxy of rv-m4-helpers.ts.
+ * No content of a session reaches SQL text in the PostgreSQL append's first round trip, and a session id reaches it
+ * only as a plain literal of word characters and `.:@+=-`, or else as its UTF-8 bytes in hex, never raw: session ids
+ * at and past the canonical form, claimed and unclaimed (the fence of a session the store holds no claim on, whose
+ * id comes from the file name), with the content and every simple query recorded by the proxy of rv-m4-helpers.ts.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -23,6 +24,8 @@ const IDS: Array<[string, string]> = [
 	["dollar-quote tag", `$omp$${BASE}7$omp$`],
 ];
 const MARK = "rv-inj-content";
+/** The ids a fence may write in as themselves (`LEASE_LITERAL_ID_RE`); every other goes in as hex. */
+const PLAIN_ID = /^[\w.:@+=-]{1,512}$/;
 
 describe.skipIf(!URL_ENV)("rv-m4 identifiers in the first round trip", () => {
 	const original = getAgentDir();
@@ -68,6 +71,7 @@ describe.skipIf(!URL_ENV)("rv-m4 identifiers in the first round trip", () => {
 					const sidInSimple = simple.some(
 						t => t.includes(`'${sid}'`) || t.includes("pg_sleep(3)") || t.includes(`$omp$${BASE}`),
 					);
+					const hex = Buffer.from(sid, "utf8").toString("hex");
 					result = {
 						claimError,
 						rt: c.roundTrips,
@@ -75,6 +79,7 @@ describe.skipIf(!URL_ENV)("rv-m4 identifiers in the first round trip", () => {
 						contentInSimple: simple.some(t => t.includes(MARK)),
 						sidLiteralInSimple: simple.some(t => t.includes(`'${sid}'`)),
 						sidInSimple,
+						sidHexInSimple: simple.some(t => t.includes(`pg_catalog.decode('${hex}', 'hex')`)),
 						sidBound: c.statements.some(s => s.kind === "B" && s.params.includes(sid)),
 					};
 				} catch (err) {
@@ -83,13 +88,19 @@ describe.skipIf(!URL_ENV)("rv-m4 identifiers in the first round trip", () => {
 				release?.();
 				console.log(`RVINJ ${JSON.stringify({ label: LABEL, mode, name, ...result })}`);
 				expect(result.contentInSimple).toBe(false);
-				if (name !== "canonical") expect(result.sidInSimple).toBe(false);
+				if (!PLAIN_ID.test(sid)) {
+					expect({ name, sidInSimple: result.sidInSimple }).toEqual({ name, sidInSimple: false });
+					// Seen nothing is not a pass: a claimed append's fence wrote this id in, in hex.
+					if (mode === "claimed" && result.claimError === undefined && result.error === undefined) {
+						expect({ name, sidHexInSimple: result.sidHexInSimple }).toEqual({ name, sidHexInSimple: true });
+					}
+				}
 			}
 			// Every simple query this store sent in the whole test, opening and fences included.
 			expect(rig.proxy.everSimple.some(t => t.includes(MARK))).toBe(false);
-			for (const [name, sid] of IDS) {
-				if (name === "canonical") continue;
-				// The id quoted whole (the canonical id is a longer string that holds the 35-character prefix).
+			for (const [, sid] of IDS) {
+				if (PLAIN_ID.test(sid)) continue;
+				// Neither the id quoted whole nor the SQL or the dollar-quote tag it carries, in any simple query.
 				expect(
 					rig.proxy.everSimple.filter(
 						t => t.includes(`'${sid}'`) || t.includes("pg_sleep(3)") || t.includes(`$omp$${BASE}`),

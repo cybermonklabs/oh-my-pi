@@ -1464,7 +1464,7 @@ describe("session blobs in the SQL session storage", () => {
 				// The write waited for its blob before it began, so it ran once: without that wait its first
 				// transaction would find the row missing, roll back, and run again once the blob landed. A first
 				// write makes the row if it is missing, which MySQL spells `INSERT IGNORE INTO`.
-				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} (?:AS target )?\\(`);
 				expect(queries.filter(query => sessionRow.test(query))).toHaveLength(1);
 				await manager.close();
 			});
@@ -1847,7 +1847,7 @@ describe("session blobs in the SQL session storage", () => {
 								sweeperQueries.push(statement.sql);
 							}),
 					});
-					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} (?:AS target )?\\(`);
 					let gate: GatedClient | undefined;
 					const queries: string[] = [];
 					const writer = await db.open({
@@ -1953,7 +1953,7 @@ describe("session blobs in the SQL session storage", () => {
 								),
 						}),
 					];
-					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} (?:AS target )?\\(`);
 					const p = await writeImageSession(db, storage, [IMAGE_BYTES]);
 					const content = (await db.row(p))?.content ?? "";
 					const [a, k1, k2, z] = ["a", "k1", "k2", "z"].map(name => db.dir.join("sessions", `${name}.jsonl`)) as [
