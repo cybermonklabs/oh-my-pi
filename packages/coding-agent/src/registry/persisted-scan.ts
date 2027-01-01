@@ -18,6 +18,7 @@ import {
 	childKeyName,
 	customSessionStorage,
 	retryRacedRead,
+	SCAN_LINES_READ_BYTES,
 	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageStat,
@@ -82,10 +83,17 @@ async function transcriptStamp(sessionFile: string, storage?: SessionStorage): P
 	}
 }
 
+/**
+ * Bytes the metadata read asks a store for first. It stops at a subagent transcript's `session_init`, which holds
+ * the system prompt: in 829 stored transcripts of three session trees that record ended 95-140 KB into the file, none
+ * within 64 KiB. The rest leaves room for longer prompts.
+ */
+const METADATA_HEAD_BYTES = 256 * 1024;
+
 async function visitPersistedRecords(
 	sessionFile: string,
 	visit: (entry: unknown) => void | boolean,
-	options: { shouldContinue?: () => boolean; maxRecords?: number },
+	options: { shouldContinue?: () => boolean; maxRecords?: number; headBytes?: number },
 	storage?: SessionStorage,
 ): Promise<void> {
 	if (!storage) {
@@ -95,14 +103,18 @@ async function visitPersistedRecords(
 	let records = 0;
 	const maxRecords = options.maxRecords ?? Infinity;
 	if (storage.scanLines) {
-		await storage.scanLines(sessionFile, line => {
-			if (options.shouldContinue?.() === false || records >= maxRecords) return true;
-			const entry = tryParseJson(line);
-			// A fixed title slot or blank line is not a transcript record.
-			if (entry == null) return false;
-			records++;
-			return visit(entry) === false || records >= maxRecords;
-		});
+		await storage.scanLines(
+			sessionFile,
+			line => {
+				if (options.shouldContinue?.() === false || records >= maxRecords) return true;
+				const entry = tryParseJson(line);
+				// A fixed title slot or blank line is not a transcript record.
+				if (entry == null) return false;
+				records++;
+				return visit(entry) === false || records >= maxRecords;
+			},
+			options.headBytes,
+		);
 	} else {
 		for (const entry of await loadEntriesFromFile(sessionFile, storage)) {
 			if (options.shouldContinue?.() === false || records++ >= maxRecords || visit(entry) === false) break;
@@ -113,6 +125,11 @@ async function visitPersistedRecords(
 async function readPersistedHeaderId(sessionFile: string, storage?: SessionStorage): Promise<string | undefined> {
 	if (!storage) return readSessionHeaderId(sessionFile);
 	try {
+		// The header is the first record: the first page holds it unless it is long, and only then is 1 MiB read. A
+		// whole page decodes up to 3 bytes shorter, without the byte order mark it may start with.
+		const [head] = await storage.readTextSlices(sessionFile, SCAN_LINES_READ_BYTES, 0);
+		const id = sessionIdFromContent(head);
+		if (id !== undefined || Buffer.byteLength(head) < SCAN_LINES_READ_BYTES - 3) return id;
 		const [prefix] = await storage.readTextSlices(sessionFile, 1024 * 1024, 0);
 		return sessionIdFromContent(prefix);
 	} catch (error) {
@@ -530,7 +547,7 @@ async function readPersistedAgentMetadata(
 				};
 				return false;
 			},
-			{ maxRecords: MAX_METADATA_LINES },
+			{ maxRecords: MAX_METADATA_LINES, headBytes: METADATA_HEAD_BYTES },
 			storage,
 		);
 	} catch (error) {

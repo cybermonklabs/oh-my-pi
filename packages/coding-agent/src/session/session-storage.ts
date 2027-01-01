@@ -1180,9 +1180,11 @@ export interface SessionStorage {
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
 	 * {@link readTextSlices} windows. Optional: backends without cheap full scans
-	 * omit it and callers keep the window evidence.
+	 * omit it and callers keep the window evidence. `headBytes` is where the
+	 * caller expects `visit` to stop: a store that fetches in large stored parts
+	 * asks for that many bytes first, and reads on only when `visit` does.
 	 */
-	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
+	scanLines?(path: string, visit: (line: string) => boolean, headBytes?: number): Promise<void>;
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
