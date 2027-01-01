@@ -199,7 +199,7 @@ impl LineSource {
 		let LineSourceState::Open(reader) = &mut self.reader else {
 			return Ok(None);
 		};
-		let limit = host.input_limit();
+		let limit = usize::MAX;
 		let mut line = Vec::new();
 		let mut read = crate::held::read_until_beside(reader, separator, &mut line, beside, limit);
 		if read.as_ref().is_err_and(crate::held::is_too_long)
