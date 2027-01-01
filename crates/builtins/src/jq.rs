@@ -2126,7 +2126,7 @@ mod read {
 				self.pos.beside.set(0);
 				if let Some((name, opened)) = self.files.next() {
 					self.pos.enter(name);
-					let (read, beside) = opened.map_err(|too_long| self.over(too_long))?;
+					let (read, beside) = opened.map_err(|too_long| self.pos.too_long(too_long))?;
 					// An operand is loaded within the room all else the run
 					// holds leaves ([`Position::total`]), not within the
 					// whole limit.
