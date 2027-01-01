@@ -965,7 +965,7 @@ mod chunks {
 				} else {
 					*chunk = BytesChunk::new();
 				}
-				check_held(self.bytes, limit)?;
+				check_held(self.bytes.max(BUFFER_SIZE as u64), limit)?;
 			}
 	
 			// quit early if there are no chunks for example in case the pipe was empty
