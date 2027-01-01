@@ -1479,9 +1479,9 @@ fn read_to_buffer<T: Read>(
 				step
 			};
 			if buffer.len() == filled {
-				grow_for_read(buffer, filled, want, room > 0, cap.hard);
+				grow_for_read(buffer, filled, want, room > 0, usize::MAX);
 			}
-			let end = buffer.len().min(filled + want).min(cap.hard);
+			let end = buffer.len().min(filled + want);
 			file.read(&mut buffer[filled..end])
 		};
 		match read {
