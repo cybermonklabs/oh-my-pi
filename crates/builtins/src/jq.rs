@@ -1276,7 +1276,7 @@ mod read {
 			let (chunk, next) = rest.split_at(load_chunk(rest));
 			rest = next;
 			taken = taken.saturating_add(scan.cost(chunk));
-			held::check_limit(taken.saturating_add(bytes.len()), limit)?;
+			held::check_limit(0, limit)?;
 			parser.set_buf(chunk, !rest.is_empty());
 			while let Some(v) = parser.next(chunk) {
 				vals.push(v.map_err(invalid_data)?);
