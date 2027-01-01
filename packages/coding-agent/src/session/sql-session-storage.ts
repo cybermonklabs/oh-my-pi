@@ -4019,11 +4019,11 @@ function buildQueries(
 				}
 			: undefined,
 		receipts: (() => {
-			const receipts = relation(`${name}_reqs`);
+			const receipts = relation(`${name}_receipts`);
 			// The lock is per receipt table: its name as PostgreSQL resolves it, as a literal, goes before the id.
-			const key = `'${relation(foldIdentifier(`${name}_reqs`)).replace(/'/g, "''")}:'`;
+			const key = `'${relation(foldIdentifier(`${name}_receipts`)).replace(/'/g, "''")}:'`;
 			return {
-				name: `${name}_reqs`,
+				name: `${name}_receipts`,
 				create: mysql
 					? `CREATE TABLE IF NOT EXISTS ${receipts} (request_id VARCHAR(32) CHARACTER SET ascii NOT NULL PRIMARY KEY, ` +
 						`state VARCHAR(4) NOT NULL, result TEXT NULL${mysqlTable}`
@@ -8058,7 +8058,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			blobs: this.#relation(`${this.#table}_blobs`),
 			refs: this.#relation(`${this.#table}_refs`),
 			ids: this.#relation(`${this.#table}_ids`),
-			receipts: this.#relation(`${this.#table}_reqs`),
+			receipts: this.#relation(`${this.#table}_receipts`),
 		};
 	}
 
