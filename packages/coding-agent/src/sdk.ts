@@ -61,7 +61,7 @@ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
-import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { safeErrorMessage, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
@@ -244,7 +244,12 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./registry/agent-registry";
-import { setProcessExitTeardown, setSessionClose } from "./registry/session-close";
+import {
+	type ModelClient,
+	ModelClientShutdownError,
+	setProcessExitTeardown,
+	setSessionClose,
+} from "./registry/session-close";
 import {
 	deobfuscateToolArguments,
 	type NamedSecretEntry,
@@ -2260,37 +2265,42 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 }
 
 /**
- * Drops the connections of the process-wide model clients, as the process exit does: every request still in flight
- * fails. The embedding client is terminated directly: `shutdownMnemopiEmbedClient` leaves it up inside a session's close.
+ * Steps that drop the connections of the process-wide model clients, as the process exit does: every request still in
+ * flight fails. The embedding client is terminated directly: `shutdownMnemopiEmbedClient` leaves it up inside a
+ * session's close. Each is a step of its own (`runEachStep`): a client that fails to shut down keeps neither the
+ * other's shutdown nor its error from the caller. A failure comes as a `ModelClientShutdownError`, so the modes that
+ * end the process can tell it from a failure that loses some of the session.
  */
-async function releaseProcessModelClients(): Promise<void> {
+const processModelClientSteps: ReadonlyArray<() => Promise<void>> = [
+	() => shutDownModelClient("title model", shutdownTinyTitleClient),
+	() => shutDownModelClient("embedding", () => mnemopiEmbedClient.terminate()),
+];
+
+/** Runs `shutDown`, the shutdown of model client `client`, and throws what it throws as a ModelClientShutdownError. */
+async function shutDownModelClient(client: ModelClient, shutDown: () => Promise<void>): Promise<void> {
 	try {
-		await shutdownTinyTitleClient();
+		await shutDown();
 	} catch (error) {
-		logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
-	}
-	try {
-		await mnemopiEmbedClient.terminate();
-	} catch (error) {
-		logger.warn("Session dispose: embedding client shutdown failed", { error: String(error) });
+		throw new ModelClientShutdownError(client, error);
 	}
 }
 
 /**
  * The process exit's teardown of process-wide state, the global agent lifecycle and then the model clients, for a host
- * whose sessions all closed before it ended (`runProcessExitTeardown`).
+ * whose sessions all closed before it ended (`runProcessExitTeardown`). Each step runs whatever the steps before it
+ * threw, and the caller gets every error (`throwStepErrors`).
  */
 async function tearDownProcessState(): Promise<void> {
-	try {
-		await AgentLifecycleManager.global().dispose();
-	} finally {
-		await releaseProcessModelClients();
-	}
+	throwStepErrors(
+		await runEachStep([() => AgentLifecycleManager.global().dispose(), ...processModelClientSteps]),
+		"Tearing down the process state failed",
+	);
 }
 
 /**
  * Runs teardown steps in order, each whatever the steps before it threw, and returns what they threw, in step order.
- * A step that fails must not keep the later ones from releasing what they hold.
+ * A step that fails must not keep the later ones from releasing what they hold. `steps` is read one step at a time,
+ * each once the step before it is done.
  */
 async function runEachStep(steps: Iterable<() => unknown>): Promise<unknown[]> {
 	const errors: unknown[] = [];
@@ -2304,15 +2314,41 @@ async function runEachStep(steps: Iterable<() => unknown>): Promise<unknown[]> {
 	return errors;
 }
 
+/** `errors` (one or more) as one value to throw: a single error as it is, several in one AggregateError. */
+function combineErrors(errors: readonly unknown[], summary: string): unknown {
+	if (errors.length === 1) return errors[0];
+	return new AggregateError(errors, `${summary}: ${errors.map(safeErrorMessage).join("; ")}`);
+}
+
 /**
  * Throws what teardown steps threw (`errors`, in step order), so the caller gets every error: a single error as it is,
  * several in one AggregateError whose message names each. Returns when there is none.
  */
 function throwStepErrors(errors: readonly unknown[], summary: string): void {
-	if (errors.length === 1) throw errors[0];
-	if (errors.length > 1) {
-		throw new AggregateError(errors, `${summary}: ${errors.map(error => toError(error).message).join("; ")}`);
+	if (errors.length > 0) throw combineErrors(errors, summary);
+}
+
+/**
+ * What a failed startup rejects with: its error `error`, carrying what the cleanup after it threw (`cleanupErrors`) as
+ * its `cause`, one error as it is, several in one AggregateError. The caller still gets the startup error itself, so a
+ * check on it holds (`instanceof AgentIdOwnedError` in the task executor, a message match). A SuppressedError or an
+ * AggregateError around it would be a new object; a `cause` is also what the logger writes out and a worker's RPC
+ * carries across threads. A startup error that has a cause already, or is not an Error that takes one, cannot carry
+ * them without losing what it holds: the caller then gets one AggregateError of the startup error and the cleanup
+ * errors, in that order.
+ */
+function withCleanupErrors(error: unknown, cleanupErrors: readonly unknown[]): unknown {
+	if (cleanupErrors.length === 0) return error;
+	const carried = combineErrors(cleanupErrors, "Cleaning up after a failed createAgentSession failed");
+	try {
+		if (error instanceof Error && error.cause === undefined && Object.isExtensible(error)) {
+			error.cause = carried;
+			if (error.cause === carried) return error;
+		}
+	} catch {
+		// A cause that cannot be read or set: the AggregateError below carries both.
 	}
+	return combineErrors([error, ...cleanupErrors], "createAgentSession failed, and so did its cleanup");
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
@@ -7504,6 +7540,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// process goes on serving other sessions (`closeSession`). Only the process exit tears process-wide state down.
 			const endSession = async (processExit: boolean, disposeOptions?: AgentSessionDisposeOptions) => {
 				const errors: unknown[] = [];
+				let disposalRefused = false;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -7511,10 +7548,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.beginDispose();
 				} catch (error) {
 					errors.push(error);
+					// `beginDispose` refuses to begin a disposal only at its first statement, the project-move write fence
+					// (`this.#independentMoveWriter.assertWritable()` in session/agent-session.ts; the refusals are
+					// `ProjectMoveWriter.assertWritable`'s, session/project-move-writer.ts): a live project move froze the
+					// session's writers, or a failed one left their location unknown. A disposal writes the transcript, so
+					// none starts: the session stays undisposed and the steps below are skipped. Anything else it throws (a
+					// disposer's error) comes once it has marked the session disposed, and the disposal goes on.
+					disposalRefused = !session.isDisposed;
 				}
 				// Once disposal has begun, each step runs whatever the steps before it threw, the session's own dispose
 				// (the extensions' shutdown, the agent's detach, the transcript's close) last.
-				if (errors.length === 0) {
+				if (!disposalRefused) {
 					const disposeSteps: Array<() => unknown> = [() => lspSession.dispose()];
 					if (agentKind === "main") {
 						// The global agent lifecycle (park timers, adopted subagent sessions,
@@ -7550,37 +7594,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					errors.push(...(await runEachStep(disposeSteps)));
 				}
 				// The releases of what the session bound run whatever the disposal did, each whatever the ones before it
-				// threw; each dispose callback is a step of its own.
-				const releaseErrors = await runEachStep([
+				// threw; each dispose callback is a step of its own. `runEachStep` reads them one at a time, so a one-shot
+				// release is taken (read, then cleared) when its turn comes, in one synchronous step: an end that overlaps
+				// this one or comes after it finds it gone, and each runs once. The others are idempotent: the agent's
+				// unregister checks its ref, and each hold's release and listener's unsubscribe ends only its own.
+				function* releaseSteps(): Generator<() => unknown> {
 					// The model clients are process singletons shared by every session. Only the
 					// process exit drops their connections, once: that fails every request still
 					// in flight, and a repeat dispose must not cancel requests other sessions made
 					// since. After a close the session's own dispose is done and left the
 					// embedding client up, so the exit drops both clients itself.
-					async () => {
-						if (!processExit || modelClientsReleased) return;
+					if (processExit && !modelClientsReleased) {
 						modelClientsReleased = true;
 						setProcessExitTeardown(undefined);
-						await releaseProcessModelClients();
-					},
-					unregisterUnlessParked,
-					unsubscribeCredentialDisabled,
-					() => unsubscribeMediaCredentials?.(),
-					() => unbindSessionEffects?.(),
-					() => restoreProviderToggles?.(),
-					() => unsubscribeMcpNotifications?.(),
-					() => unregisterMcpPostmortem?.(),
-					...disposeCallbacks,
-					() => disposeCallbacks.clear(),
-					() => releaseDsmReferences(toolSession),
-					() => {
-						// Drop refs so the process-global postmortem list doesn't retain
-						// the bridge closure past explicit dispose.
-						unsubscribeMcpNotifications = undefined;
-						unregisterMcpPostmortem = undefined;
-					},
-				]);
-				errors.push(...releaseErrors);
+						yield* processModelClientSteps;
+					}
+					yield unregisterUnlessParked;
+					yield unsubscribeCredentialDisabled;
+					yield () => unsubscribeMediaCredentials?.();
+					yield () => unbindSessionEffects?.();
+					yield () => restoreProviderToggles?.();
+					// Dropped as they are taken, so the process-global postmortem list doesn't
+					// retain the bridge closure past explicit dispose.
+					const unsubscribeNotifications = unsubscribeMcpNotifications;
+					unsubscribeMcpNotifications = undefined;
+					if (unsubscribeNotifications) yield unsubscribeNotifications;
+					const unregisterPostmortem = unregisterMcpPostmortem;
+					unregisterMcpPostmortem = undefined;
+					if (unregisterPostmortem) yield unregisterPostmortem;
+					const callbacks = [...disposeCallbacks];
+					disposeCallbacks.clear();
+					yield* callbacks;
+					yield () => releaseDsmReferences(toolSession);
+				}
+				errors.push(...(await runEachStep(releaseSteps())));
 				// The caller gets every error, in step order: one as it is, several in one AggregateError.
 				throwStepErrors(errors, "Ending the session failed");
 			};
@@ -8044,8 +8091,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
-		// Each cleanup step runs whatever the steps before it threw. The caller gets the startup error, and the log gets
-		// each cleanup error.
+		// Each cleanup step runs whatever the steps before it threw. The caller gets the startup error carrying the
+		// cleanup errors (`withCleanupErrors`), and the log gets each cleanup error.
 		const unregister = () => {
 			if (hasRegistered) unregisterUnlessParked();
 		};
@@ -8071,12 +8118,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				},
 			);
 		}
+		// The holds the startup took, which its `using` would release once this throws: released here, so what they
+		// throw joins the cleanup errors, where the `using` would throw a SuppressedError in place of the startup error.
+		cleanupSteps.push(() => startupCleanup.dispose());
 		const cleanupErrors = await runEachStep(cleanupSteps);
 		for (const cleanupError of cleanupErrors) {
 			logger.warn("Failed to clean up createAgentSession resources after startup error", {
-				error: toError(cleanupError).message,
+				error: safeErrorMessage(cleanupError),
 			});
 		}
-		throw error;
+		throw withCleanupErrors(error, cleanupErrors);
 	}
 }

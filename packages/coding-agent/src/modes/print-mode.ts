@@ -12,6 +12,7 @@ import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } 
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
+import { ModelClientShutdownError, sessionEndFailures } from "../registry/session-close";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
@@ -943,21 +944,35 @@ async function runPrintModeCore(
 	// A latched store failure rethrows from `dispose()`; report it as lost
 	// durability rather than letting it escape as a raw fatal dump. The latch
 	// holds the latest failure, which may not be the one the observer first heard.
-	// An exclusive stop already wrote its reason to stderr.
+	// An exclusive stop already wrote its reason to stderr. A model client that
+	// failed to shut down did so after the transcript closed: report it and
+	// exit as without it. A dispose that failed at several steps rejects with
+	// one AggregateError of them, so each is looked for inside it; a rejection
+	// that holds any other failure escapes as before.
 	let durabilityFailure = false;
 	try {
 		await stdout
 			.drained()
 			.finally(() => session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS }));
 	} catch (error) {
-		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
-		else {
-			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
+		const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+		const failures = sessionEndFailures(error);
+		const known = failures.every(
+			failure =>
+				failure instanceof ModelClientShutdownError ||
+				failure instanceof SessionExclusiveStopError ||
+				(latched !== undefined && failure === latched),
+		);
+		if (failures.length === 0 || !known) throw error;
+		for (const failure of failures) {
+			if (failure instanceof ModelClientShutdownError) writeStderrLine(failure.message);
+		}
+		if (failures.some(failure => failure instanceof SessionExclusiveStopError)) durabilityFailure = true;
+		else if (latched && failures.includes(latched)) {
 			durabilityFailure = true;
 			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
-			await stderrTail;
 		}
+		await stderrTail;
 	}
 
 	// Event forwarding stays live during disposal (e.g. a settling tool).

@@ -18,6 +18,7 @@ import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
+import { isModelClientShutdownOnly, ModelClientShutdownError, sessionEndFailures } from "../registry/session-close";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
 import { type TanDispatch, TangentFeed } from "./tangents";
@@ -7151,6 +7152,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
 	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
+	 * A model client shuts down after the transcript closes, so a dispose that failed only there lost
+	 * nothing of the session: the teardown goes on and reports it on stderr once the terminal is back.
+	 * Any other dispose failure rejects, and the caller keeps the TUI open ({@link #handleTeardownError}).
 	 */
 	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
 		// A loop condition, auto-submit or goal continuation must not fire into a disposing session.
@@ -7162,6 +7166,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const stillClosingTimer = setTimeout(() => {
 			this.showStatus("Still closing… (flushing memory backend / network)");
 		}, STILL_CLOSING_DELAY_MS);
+		let clientFailures: ModelClientShutdownError[] = [];
 		try {
 			this.#streamPublisher?.dispose();
 			this.#streamPublisher = undefined;
@@ -7173,8 +7178,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#focusController.dispose();
 
 			// The memoized teardown shared with signals (registered in `init()`; before that, dispose directly).
-			if (this.#signalTeardown) await this.#signalTeardown(options?.reason);
-			else await this.#disposeSession(options?.reason);
+			try {
+				if (this.#signalTeardown) await this.#signalTeardown(options?.reason);
+				else await this.#disposeSession(options?.reason);
+			} catch (error) {
+				if (!isModelClientShutdownOnly(error)) throw error;
+				clientFailures = sessionEndFailures(error).filter(failure => failure instanceof ModelClientShutdownError);
+			}
 		} finally {
 			clearTimeout(stillClosingTimer);
 		}
@@ -7193,6 +7203,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (error) {
 			logger.warn("Terminal hand-back failed during teardown", { error: errorMessage(error) });
 		}
+		for (const failure of clientFailures) process.stderr.write(`${chalk.yellow(failure.message)}\n`);
 	}
 
 	requestShutdown(): void {

@@ -6,8 +6,48 @@
  * several top-level sessions in one process (an ACP server) ends one of them with {@link closeSession} instead, which
  * releases only the agents under that session and leaves the rest to the sessions still running. When such a host
  * ends, it runs the process exit's teardown itself ({@link runProcessExitTeardown}): its last session may have closed.
+ * A model client that fails to shut down in the process exit's teardown makes it reject with a
+ * {@link ModelClientShutdownError}.
  */
+import { findErrors, safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
+
+/** A process-wide model client that the process exit shuts down. */
+export type ModelClient = "title model" | "embedding";
+
+/**
+ * A process-wide model client that failed to shut down in the process exit's teardown; `cause` is what it threw. The
+ * clients shut down after the session's own dispose, so the transcript is closed by then and the failure loses nothing
+ * of the session: a mode that ends the process reports it and exits as it would without it.
+ */
+export class ModelClientShutdownError extends Error {
+	constructor(
+		readonly client: ModelClient,
+		cause: unknown,
+	) {
+		super(`The ${client} client failed to shut down: ${safeErrorMessage(cause)}`, { cause });
+		this.name = "ModelClientShutdownError";
+	}
+}
+
+/**
+ * Every failure that a session's end rejected with (`error`) holds: the errors of each AggregateError in it, at any
+ * depth, in order. An end that fails at several steps rejects with one AggregateError of what they threw. A failure's
+ * own `cause` is not a failure of the end: a {@link ModelClientShutdownError} is one failure, not two.
+ */
+export function sessionEndFailures(error: unknown): unknown[] {
+	return findErrors(error, candidate => !(candidate instanceof AggregateError));
+}
+
+/**
+ * Whether a session's end that rejected with `error` failed only at shutting down the model clients: every failure in
+ * it ({@link sessionEndFailures}) is a {@link ModelClientShutdownError}. Anything else, a failed close of the
+ * transcript included, makes it false.
+ */
+export function isModelClientShutdownOnly(error: unknown): boolean {
+	const failures = sessionEndFailures(error);
+	return failures.length > 0 && failures.every(failure => failure instanceof ModelClientShutdownError);
+}
 
 /** A session's end while the process goes on. */
 type SessionClose = (options?: AgentSessionDisposeOptions) => Promise<void>;
