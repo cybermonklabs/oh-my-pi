@@ -134,7 +134,7 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 export type SqlRefusal = "read-only" | "connection" | "permission";
 
 const SESSION_WRITE =
-	/^\s*(?:(?:INSERT|UPDATE|DELETE)\b|WITH size AS MATERIALIZED \(SELECT byte_len FROM \S+ WHERE .+? FOR UPDATE\), grown AS \(INSERT INTO \S+ \()/i;
+	/^\s*(?:(?:INSERT|UPDATE|DELETE)\b|WITH size AS MATERIALIZED \(SELECT byte_len FROM \S+ WHERE .+? FOR NO KEY UPDATE\), grown AS \(INSERT INTO \S+ \()/i;
 
 /**
  * SQLite behind the client interface the SQL store drives, failing as a PostgreSQL store behind a
