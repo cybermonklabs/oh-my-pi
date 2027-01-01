@@ -8425,7 +8425,7 @@ impl BlockWriter {
 	/// opens the file ([`NamedWriter::open_buffer`]), where it is counted.
 	fn new(file: File) -> Self {
 		let block = block_size(file.metadata().ok().and_then(|meta| meta.blksize()));
-		Self { file, buffer: Vec::new(), block }
+		Self { file, buffer: Vec::with_capacity(block), block }
 	}
 
 	/// Write the buffered bytes to the file. The bytes the file takes leave
