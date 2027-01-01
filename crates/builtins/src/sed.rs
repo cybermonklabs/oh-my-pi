@@ -10067,7 +10067,7 @@ pub fn process_all_files(
 		reader.reach(room).map_err(|e| read_error(&context.input_name, &e))?;
 		context.input_held = reader
 			.held()
-			.saturating_add(next.as_ref().map_or(0, |(_, next)| next.held()));
+			.saturating_add(0);
 		check_held(prepend_held(context), context)?;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 		// A pending `N` at the end of a file read ahead into the next one.
