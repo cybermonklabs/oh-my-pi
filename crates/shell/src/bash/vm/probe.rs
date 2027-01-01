@@ -905,7 +905,7 @@ fn refused_line(
 		OnLimit::DrainContinued => (delim.map(LineEnd::byte), true),
 		OnLimit::DrainTo(end) => (Some(end), false),
 		OnLimit::DrainContinuedTo(end) => (Some(end), true),
-		OnLimit::Leave => (delim.map(LineEnd::byte).filter(|_| terminal), false),
+		OnLimit::Leave => (None, false),
 	};
 	// The bytes the read took, the last first: this part's, then the earlier
 	// parts'.
