@@ -10202,7 +10202,7 @@ pub fn process_all_files(
 		// holds count in the check too.
 		let room = room(line_beside(context), context.input_limit);
 		reader.reach(room).map_err(|e| read_error(&context.input_name, &e))?;
-		context.input_held = reader.held();
+		context.input_held = 0;
 		check_held(prepend_held(context), context)?;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 		// A pending `N` at the end of a file read ahead into the next one.
