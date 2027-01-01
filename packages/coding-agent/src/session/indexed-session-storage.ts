@@ -3978,7 +3978,6 @@ export class IndexedSessionStorage implements SessionStorage {
 			case "move":
 				fromPin(effect.src, pin);
 				if (effect.noReplace) entry.expect.set(effect.dst, "absent");
-				else fromPin(effect.dst, this.#pinOf(effect.dst, owner));
 				return;
 			case "remove":
 				// The target set is read under the first attempt's lock ({@link JournalWriteBase.onTargets}).
