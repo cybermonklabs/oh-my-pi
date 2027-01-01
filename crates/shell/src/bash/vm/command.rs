@@ -569,6 +569,9 @@ pub fn exec(
 				if matches!(st(vp).target, Some(Target::Intrinsic(_))) {
 					catch_builtin(vp);
 				}
+				if vp.rare.is_some() && unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					exec::zsh_close_redir_procsubs(vp);
+				}
 				// A builtin, task or external runs: what follows reads the
 				// clock again (a function's `FuncEnter` shares the call's).
 				if k.clock.is_some() && !matches!(st(vp).target, Some(Target::Function(_))) {
@@ -5722,6 +5725,16 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				match event {
 					Poll::Ready(ProcEvent::Exited(status)) => break Some(status),
 					Poll::Ready(change) => {
+						// zsh's forked shell continues its own child that
+						// stopped (`zwaitjob` in a subshell).
+						if super::jobctl::zsh_job_own_event(vp, &change) {
+							if let (ProcEvent::Stopped(_), Live::Ext(child)) =
+								(&change, &mut scratch(vp).live)
+							{
+								let _ = child.cont();
+							}
+							continue;
+						}
 						if let Some(flow) = super::jobctl::ext_event(k, cx, vp, change) {
 							return Some(flow);
 						}
@@ -6236,6 +6249,19 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 			undo_own_redirections(vp);
 		}
 		exec::report_jump(k, vp, cx, 0, jump);
+	}
+	// zsh: whether the shell waits for the process substitutions of the
+	// command's redirections depends on what the command was.
+	exec::zsh_redir_waits_end(vp, vp.frames.len() - 1);
+	// zsh `zexit` runs the `EXIT` trap and the hooks inside the `exit` (or
+	// a `return` that leaves the shell), its redirections still in effect.
+	let leaves = match control {
+		Some(Transfer::Return(_)) => true,
+		Some(Transfer::Exit(_, jump)) => jump != exec::Jump::Errexit,
+		_ => false,
+	};
+	if leaves && vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		exec::zsh_keep_exit_fds(k, vp);
 	}
 	let sc = vp
 		.frames

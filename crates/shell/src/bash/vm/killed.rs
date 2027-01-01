@@ -1255,7 +1255,7 @@ fn no_fork(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
 /// ([`Unit::tails`]), passes `last1` on: a `for` on its last word (its
 /// variables took the last), and a `try`'s always-list. A tail is only ever
 /// in those.
-const fn zsh_last_pass(rec: &LoopRec) -> bool {
+pub(super) const fn zsh_last_pass(rec: &LoopRec) -> bool {
 	match &rec.kind {
 		LoopKind::For { items, next, .. } | LoopKind::ForMulti { items, next, .. } => {
 			*next as usize >= items.len()

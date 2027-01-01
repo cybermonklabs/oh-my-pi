@@ -26,7 +26,7 @@ use super::{
 	Cx, Kernel, TextKind,
 	builtins::{self, Lhs},
 	exec::{Flow, expanding},
-	expand::arith_value,
+	expand::{Expander, arith_value},
 	probe::{absolute, dev_fd},
 	proc::{
 		AssignValue, DeferPhase, Deferral, FrameKind, Probe, ProbeResult, Saved, Scratch, Slot,
@@ -701,12 +701,17 @@ fn zsh_target(
 		return document(k, vp, cx, unit, r, line);
 	}
 	let word = &unit.words[w as usize];
+	let kept = matches!(r.fd, RedirFdIr::Var(_));
 	if !multios {
-		return expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| ex.scalar(unit, word))
-			.map(|t| vec![t])
-			.map_err(Halt::Flow);
+		return expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| {
+			keep_procsubs(ex, kept);
+			ex.scalar(unit, word)
+		})
+		.map(|t| vec![t])
+		.map_err(Halt::Flow);
 	}
 	let (mut fields, globs) = expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| {
+		keep_procsubs(ex, kept);
 		let mut out = Vec::new();
 		let mut globs = Vec::new();
 		ex.fields_glob(unit, word, &mut out, &mut globs)?;
@@ -720,6 +725,15 @@ fn zsh_target(
 		return Err(fail(k, vp, cx, line, zsh_msg("file number expected".into())));
 	}
 	Ok(fields)
+}
+
+/// zsh `spawnpipes`: the shell does not wait for a process substitution a
+/// `{var}` redirection (`kept`) opens, whose fd outlives the command
+/// ([`super::exec::RedirSite::kept`]).
+fn keep_procsubs(ex: &mut Expander<'_, '_>, kept: bool) {
+	if kept && let Some(site) = ex.redirection.as_mut() {
+		site.kept = true;
+	}
 }
 
 /// The one word of a here-document or here-string ([`target_text`], which
@@ -738,10 +752,17 @@ fn document(
 	}
 }
 
-/// Set fd `fd` to `h` (or close it), saving the previous object.
+/// Set fd `fd` to `h` (or close it), saving the previous object. zsh
+/// `addfd` saves an fd once per command (`save[fd]`): a later redirection of
+/// the same fd drops what an earlier one put there, so with `MULTIOS` off
+/// `{ … } > >(…) >/dev/null` leaves the substitution no writer in the shell.
 fn set_fd(vp: &mut Vproc, fd: i32, h: Option<FdRef>) {
 	let prev = vp.fds.get(fd).cloned();
-	io(vp).saved.push(Saved { fd, prev });
+	let once = vp.mode.dialect() == Dialect::Zsh;
+	let saved = &mut io(vp).saved;
+	if !(once && saved.iter().any(|s| s.fd == fd)) {
+		saved.push(Saved { fd, prev });
+	}
 	vp.fds.set(fd, h);
 }
 
@@ -2229,6 +2250,12 @@ impl File for Tee {
 		None
 	}
 
+	fn held_fds(&self, f: &mut dyn FnMut(&FdRef)) {
+		for t in &self.0.state.lock().targets {
+			f(t);
+		}
+	}
+
 	/// The same tee: a duplicate shares the queue, so what each handle
 	/// writes reaches the targets in the order the tee took it.
 	fn dup(&self) -> std::io::Result<Box<dyn File>> {
@@ -2272,6 +2299,12 @@ impl File for Cat {
 
 	fn os_handle(&self) -> Option<OsHandle> {
 		None
+	}
+
+	fn held_fds(&self, f: &mut dyn FnMut(&FdRef)) {
+		for s in &self.sources {
+			f(s);
+		}
 	}
 
 	fn dup(&self) -> std::io::Result<Box<dyn File>> {

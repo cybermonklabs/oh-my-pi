@@ -19,7 +19,8 @@
 //! middle of moves to a new job vproc that runs on to the end of the
 //! top-level pipeline once continued (zsh forks the rest of a construct;
 //! a lone command is just that command), and the shell goes on after it
-//! with `$?` 128 + the signal. Stops and continues of other jobs reach the
+//! with `$?` 128 + the signal; zsh's shell goes on in its own copy of a
+//! construct as after an error. Stops and continues of other jobs reach the
 //! job table after the scheduler turn that saw them ([`Shell::job_events`]).
 
 use std::{
@@ -32,7 +33,10 @@ use bstr::BString;
 use super::{
 	Cx, Kernel, Shell,
 	exec::{self, Flow},
-	proc::{Frame, FrameKind, JobState, PendingWrite, Saved, Saves, Scratch, ScriptKind, Vproc},
+	proc::{
+		Frame, FrameKind, JobState, Live, PendingWrite, ProcsubWait, ResumeStatus, Saved, Saves,
+		Scratch, ScriptKind, Stage, StopNotice, Vproc,
+	},
 	state, untrapped as rule,
 };
 use crate::bash::{
@@ -839,15 +843,70 @@ fn undo_scratch(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sc: &Scratch) {
 	}
 }
 
+/// Whether op scratch `sc` waits only for the frame its command pushed (a
+/// function, `eval` or `.` called by an `Exec` at [`Stage::Await`]), with
+/// no process, substitution or pipeline of its own.
+fn waits_on_a_call(sc: &Scratch) -> bool {
+	sc.exec.as_ref().is_some_and(|e| e.stage == Stage::Await)
+		&& sc.sub.is_none()
+		&& sc.children.is_empty()
+		&& matches!(sc.live, Live::None)
+		&& sc
+			.pipeline
+			.as_deref()
+			.is_none_or(|p| p.inline.is_none() && p.procs.list.is_empty())
+}
+
+/// The shell's copy of the scratch of a call ([`waits_on_a_call`]) whose
+/// original went to a suspended job: what the call finishes with once its
+/// frame returns, as a restored image has it (its state, its words' logs,
+/// the fds its redirections saved).
+fn call_copy(sc: &Scratch) -> Box<Scratch> {
+	let mut copy = Box::<Scratch>::default();
+	copy.logs.clone_from(&sc.logs);
+	copy.exec.clone_from(&sc.exec);
+	if let Some(io) = sc.io.as_deref() {
+		copy.io().saved = copy_saves(&io.saved);
+	}
+	copy
+}
+
+/// The shell's copy of frame `f`, which a suspended job took, with op
+/// scratch `scratch`.
+fn shell_copy(f: &Frame, scratch: Option<Box<Scratch>>) -> Frame {
+	let mut c = Frame::new(f.unit.clone(), f.pc, f.kind.clone());
+	c.loops.clone_from(&f.loops);
+	c.enters.clone_from(&f.enters);
+	c.cases.clone_from(&f.cases);
+	c.times.clone_from(&f.times);
+	c.redirs = f.redirs.iter().map(|s| copy_saves(&s.fds).into()).collect();
+	c.scratch = scratch;
+	c.line_shift = f.line_shift;
+	c.debug_pc = f.debug_pc;
+	c.debug_trap_local = f.debug_trap_local;
+	c.err_trap_local = f.err_trap_local;
+	c.return_trap_local = f.return_trap_local;
+	c.trace_local = f.trace_local;
+	c.debug_errexit = f.debug_errexit;
+	c.err = f.err;
+	c.ignore_errexit = f.ignore_errexit;
+	c.flags = f.flags;
+	c.fork_line = f.fork_line;
+	c.getopts.clone_from(&f.getopts);
+	c
+}
+
 /// zsh's handling of a stopped foreground job of the shell itself
 /// (`waitjobs` seeing `STAT_STOPPED`, and the `list_pipe` fork when a
 /// construct of the shell was running): what the root was in the middle of
 /// becomes stopped job `[n]`, a new job vproc that runs on to the end of
 /// the top-level pipeline (or compound command) once continued, with the
-/// frames, op state, external and pipeline stages it owned; the root drops
-/// them as if they had returned and goes on after that pipeline with `$?`
-/// 128 + `sig`. The terminal comes back, the job's modes are kept for `fg`,
-/// and `zsh: suspended  text` is printed.
+/// frames, op state, external and pipeline stages it owned. A bash shell
+/// drops them as if they had returned and goes on after that pipeline with
+/// `$?` 128 + `sig`; zsh's keeps its copy of a construct and goes on in it
+/// as after an error (exec.c 1845-1851). The terminal comes back, the
+/// job's modes are kept for `fg`, and `zsh: suspended  text` is printed
+/// (after a zsh construct, once the shell's copy has ended).
 pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> Flow {
 	k.jobctl.fg_stop = None;
 	let platform = k.engine.config().platform;
@@ -873,8 +932,12 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 			.any(|f| f.kind != FrameKind::Stage);
 	let end = boundary(&unit, &vp.frames[base]);
 	// zsh names the job by the process that stopped inside a construct, by
-	// the pipeline otherwise.
-	let text = if construct {
+	// the pipeline otherwise; not while a function runs (exec.c 3396-3398:
+	// no text under `sfcontext`, nor for the super-job at 1949-1956).
+	let zsh = vp.mode.dialect() == Dialect::Zsh;
+	let text = if zsh && in_sfcontext(&vp.frames) {
+		BString::default()
+	} else if construct {
 		vp.frames
 			.last()
 			.and_then(|f| {
@@ -889,7 +952,9 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 			.map_or_else(BString::default, |op| node_text(&unit, op.node))
 	};
 	// The construct as a whole (zsh's super-job text).
-	let whole = if construct {
+	let whole = if zsh && in_sfcontext(&vp.frames[..=base]) {
+		construct.then(BString::default)
+	} else if construct {
 		let node = vp.frames[base]
 			.enters
 			.first()
@@ -899,9 +964,9 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	} else {
 		None
 	};
-	// After a construct the rest of the command line is dropped, as zsh's
-	// parent shell does after the `list_pipe` fork; after a plain pipeline
-	// the line goes on.
+	// A bash shell drops the rest of the command line after a construct,
+	// and after a plain pipeline goes on with the line. zsh's shell keeps
+	// its copy of a construct (below).
 	let resume = if construct {
 		unit
 			.ops
@@ -918,24 +983,44 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	}
 	job.stopped = true;
 	let mut children: Vec<Vpid> = Vec::new();
-	// Frames above the base move to the job; the shell pops stand-ins with
-	// the same kind and saved fds, so it returns from them as usual.
-	let mut moved: Vec<Frame> = Vec::new();
-	while vp.frames.len() > base + 1 {
-		let top = vp.frames.len() - 1;
-		let f = &mut vp.frames[top];
-		let mut stand_in = Frame::new(f.unit.clone(), f.pc, f.kind.clone());
-		stand_in.redirs = f.redirs.iter().map(|s| copy_saves(&s.fds).into()).collect();
-		stand_in.getopts.clone_from(&f.getopts);
-		let frame = std::mem::replace(f, stand_in);
-		if let Some(sc) = frame.scratch.as_deref() {
-			undo_scratch(k, cx, vp, sc);
-			live_children(sc, &mut children);
+	// zsh's shell keeps its own copy of a construct after the `list_pipe`
+	// fork and goes on in it as after an error ([`exec::zsh_stopped_list`]):
+	// the frames the job takes stay here as copies, each call in them still
+	// waiting for the frame above ([`call_copy`]). Not where a frame below
+	// the top one waits for more than a call (a pipeline's stages, a
+	// substitution): that wait went to the job, so the shell drops what
+	// the job took, as a bash shell does.
+	let top = vp.frames.len() - 1;
+	let keep = construct
+		&& vp.mode.dialect() == Dialect::Zsh
+		&& vp.frames[base..top]
+			.iter()
+			.all(|f| f.scratch.as_deref().is_none_or(waits_on_a_call));
+	let moved: Vec<Frame> = if keep {
+		// Out of the shell for now, not returned from: it keeps them.
+		vp.frames.split_off(base + 1)
+	} else {
+		// Frames above the base move to the job; the shell pops stand-ins
+		// with the same kind and saved fds, so it returns from them as
+		// usual.
+		let mut moved: Vec<Frame> = Vec::new();
+		while vp.frames.len() > base + 1 {
+			let top = vp.frames.len() - 1;
+			let f = &mut vp.frames[top];
+			let mut stand_in = Frame::new(f.unit.clone(), f.pc, f.kind.clone());
+			stand_in.redirs = f.redirs.iter().map(|s| copy_saves(&s.fds).into()).collect();
+			stand_in.getopts.clone_from(&f.getopts);
+			let frame = std::mem::replace(f, stand_in);
+			if let Some(sc) = frame.scratch.as_deref() {
+				undo_scratch(k, cx, vp, sc);
+				live_children(sc, &mut children);
+			}
+			exec::pop_frame(&mut k.root, cx.store, vp);
+			moved.push(frame);
 		}
-		exec::pop_frame(&mut k.root, cx.store, vp);
-		moved.push(frame);
-	}
-	moved.reverse();
+		moved.reverse();
+		moved
+	};
 	// The base frame's part: the op at the pc and the open compounds.
 	let f = &mut vp.frames[base];
 	let scratch = f.scratch.take();
@@ -943,15 +1028,51 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	let loops = std::mem::take(&mut f.loops);
 	let cases = std::mem::take(&mut f.cases);
 	let redirs = std::mem::take(&mut f.redirs);
-	f.pc = resume;
-	f.debug_pc = None;
-	let root_saves: Vec<Vec<Saved>> = redirs.iter().map(|s| copy_saves(&s.fds)).collect();
-	if let Some(sc) = scratch.as_deref() {
-		undo_scratch(k, cx, vp, sc);
-		live_children(sc, &mut children);
+	// zsh's try state and `intrap` copied into the job are what the shell
+	// keeps outside the frames and try records that the job takes.
+	if let Some(z) = job.zsh.as_deref_mut() {
+		exec::zsh_fork_state(vp, z);
 	}
-	for saves in root_saves.into_iter().rev() {
-		exec::restore(vp, saves);
+	if keep {
+		// The shell's copy. The op that stopped is the job's: the shell
+		// undoes what it did here.
+		let f = &mut vp.frames[base];
+		f.enters.clone_from(&enters);
+		f.loops.clone_from(&loops);
+		f.cases.clone_from(&cases);
+		f.redirs = redirs.iter().map(|s| copy_saves(&s.fds).into()).collect();
+		f.scratch = scratch.as_deref().filter(|_| top > base).map(call_copy);
+		vp.frames.extend(moved.iter().enumerate().map(|(i, m)| {
+			let calls = base + 1 + i < top;
+			shell_copy(m, m.scratch.as_deref().filter(|_| calls).map(call_copy))
+		}));
+		let stopped = if top > base {
+			moved.last().and_then(|m| m.scratch.as_deref())
+		} else {
+			scratch.as_deref()
+		};
+		if let Some(sc) = stopped {
+			undo_scratch(k, cx, vp, sc);
+		}
+		for sc in moved
+			.iter()
+			.filter_map(|m| m.scratch.as_deref())
+			.chain(scratch.as_deref())
+		{
+			live_children(sc, &mut children);
+		}
+	} else {
+		let f = &mut vp.frames[base];
+		f.pc = resume;
+		f.debug_pc = None;
+		let root_saves: Vec<Vec<Saved>> = redirs.iter().map(|s| copy_saves(&s.fds)).collect();
+		if let Some(sc) = scratch.as_deref() {
+			undo_scratch(k, cx, vp, sc);
+			live_children(sc, &mut children);
+		}
+		for saves in root_saves.into_iter().rev() {
+			exec::restore(vp, saves);
+		}
 	}
 	let jf = &mut job.frames[0];
 	jf.scratch = scratch;
@@ -961,6 +1082,36 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	jf.redirs = redirs;
 	jf.kind = FrameKind::Job { stop_at: end };
 	job.frames.extend(moved);
+	// zsh's forked shell goes on after the op it took with 128 + the
+	// signal (exec.c 1886-1899): the processes that stopped are its
+	// parent's, not waited for there.
+	if construct
+		&& vp.mode.dialect() == Dialect::Zsh
+		&& let Some(pc) = job.frames.last().map(|f| f.pc)
+	{
+		let depth = u32::try_from(job.frames.len() - 1).unwrap_or(u32::MAX);
+		let z = job.zsh.get_or_insert_with(Box::default);
+		z.resume_status = Some(ResumeStatus { depth, pc, status: sig.exit_status(platform) });
+		z.construct_job = true;
+	}
+	// zsh: the process substitutions the stopped job's commands started are
+	// in that job (`addproc`), which `waitjobs` leaves once it stops: the
+	// shell waits for none of them, the job for each once it goes on (`fg`
+	// waits for them with it). Its frames start at the shell's `base`.
+	if let Some(rare) = vp.rare.as_deref_mut()
+		&& rare.procsub_waits.iter().any(|w| w.depth as usize > base)
+	{
+		let shift = u32::try_from(base).unwrap_or(u32::MAX);
+		let (keep, moved): (Vec<_>, Vec<_>) = std::mem::take(&mut rare.procsub_waits)
+			.into_iter()
+			.partition(|w| w.depth as usize <= base);
+		rare.procsub_waits = keep;
+		job.rare_mut().procsub_waits.extend(
+			moved
+				.into_iter()
+				.map(|w| ProcsubWait { depth: w.depth - shift, ..w }),
+		);
+	}
 	job.trap_frames = u16::try_from(
 		job.frames
 			.iter()
@@ -1001,9 +1152,69 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	if let Some(text) = notice_line(k, cx, vp, number, how, platform) {
 		line.extend_from_slice(&text);
 	}
-	notice(k, vp, &line);
-	vp.status = sig.exit_status(platform);
+	let status = sig.exit_status(platform);
+	vp.status = status;
+	if keep {
+		// zsh prints the stopped job once the shell's copy of the pipeline
+		// has ended (exec.c 1845-1866 return to the outer `execpline`,
+		// which reports it): where the job stops ([`stop_notices_due`]).
+		let depth = u32::try_from(base).unwrap_or(u32::MAX);
+		let held = StopNotice { depth, end, line: line.into() };
+		vp.zsh
+			.get_or_insert_with(Box::default)
+			.stop_notices
+			.push(held);
+		exec::zsh_stopped_list(k, vp, cx, status);
+	} else {
+		notice(k, vp, &line);
+	}
 	Flow::Call
+}
+
+/// Print the held notices of [`suspend`] whose pipeline the shell's copy
+/// has left: its frame is gone or runs no code, or it reached the end
+/// where the job stops.
+pub fn stop_notices_due(k: &mut Kernel, vp: &mut Vproc) {
+	let Some(z) = vp.zsh.as_deref_mut() else {
+		return;
+	};
+	let frames = &vp.frames;
+	let (due, held): (Vec<StopNotice>, Vec<StopNotice>) = std::mem::take(&mut z.stop_notices)
+		.into_iter()
+		.partition(|n| {
+			let d = n.depth as usize;
+			frames
+				.get(d)
+				.is_none_or(|f| f.unit.is_none() || (frames.len() == d + 1 && f.pc >= n.end))
+		});
+	z.stop_notices = held;
+	vp.trim_zsh();
+	for n in due {
+		notice(k, vp, &n.line);
+	}
+}
+
+/// A zsh construct's job ([`VprocZsh::resume_status`]): whether `ev`, of
+/// a process it started after the op it took at the stop, is its own to
+/// handle, as zsh's forked shell does for its children: a stop is
+/// continued, and that continue is not the job table's.
+pub fn zsh_job_own_event(vp: &Vproc, ev: &ProcEvent) -> bool {
+	matches!(ev, ProcEvent::Stopped(_) | ProcEvent::Continued)
+		&& vp
+			.zsh
+			.as_deref()
+			.is_some_and(|z| z.construct_job && z.resume_status.is_none())
+}
+
+/// zsh's `sfcontext` is set: a function runs (called directly, or as a
+/// trap, hook or widget) in one of `frames`.
+fn in_sfcontext(frames: &[Frame]) -> bool {
+	frames.iter().any(|f| {
+		matches!(
+			f.kind,
+			FrameKind::Function { .. } | FrameKind::Script { what: ScriptKind::Hook, .. }
+		)
+	})
 }
 
 /// A job stopped: it becomes the current job and the old current one the

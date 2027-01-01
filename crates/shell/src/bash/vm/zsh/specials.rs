@@ -1673,7 +1673,10 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 			let v = super::params::parse_int(&as_scalar(&value));
 			crate::bash::vm::exec::set_try_block_error(ex.vp, v);
 		},
-		Special::TryBlockInterrupt => {},
+		Special::TryBlockInterrupt => {
+			let v = super::params::parse_int(&as_scalar(&value));
+			crate::bash::vm::exec::set_try_block_interrupt(ex.vp, v);
+		},
 		Special::Histsize | Special::Savehist => {
 			let v = super::params::parse_int(&as_scalar(&value));
 			let save = sp == Special::Savehist;

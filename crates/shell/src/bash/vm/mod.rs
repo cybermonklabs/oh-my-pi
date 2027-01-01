@@ -799,6 +799,10 @@ pub struct Kernel {
 	/// (`exec::stop_flow`); the arm that takes the flow reads and clears it.
 	/// Not imaged: set and read within one op.
 	pub zsh_quick_exit:     bool,
+	/// zsh: what the redirections of the `exit` or `return` the running op
+	/// ran made ([`exec::zsh_keep_exit_fds`]); the arm that takes the op's
+	/// flow reads and clears it. Not imaged: set and read within one op.
+	pub zsh_exit_fds:       exec::ExitFds,
 	/// Re-parsed `${ ;}` bodies ([`exec::NoforkUnits`]); not imaged.
 	pub nofork_units:       exec::NoforkUnits,
 	/// The functions each zsh word code digest (`.zwc`) holds, by path,
@@ -1135,6 +1139,7 @@ impl Kernel {
 			program_in_place: false,
 			top_level_cleanup: false,
 			zsh_quick_exit: false,
+			zsh_exit_fds: exec::ExitFds::default(),
 			nofork_units: HashMap::new(),
 			zsh_dumps: parking_lot::Mutex::new(HashMap::new()),
 			spare_tree: crate::bash::syntax::Tree::default(),
@@ -5937,6 +5942,8 @@ impl Vproc {
 				frame.flags.set_no_debug_trap(true);
 				z.not_exiting = true;
 			}
+			// The fork copies zsh's try state and `intrap`.
+			exec::zsh_fork_state(self, z);
 			if let Some(parent) = self.zsh.as_deref() {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
