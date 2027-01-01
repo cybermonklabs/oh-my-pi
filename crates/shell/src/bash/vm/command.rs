@@ -1432,7 +1432,7 @@ fn expand(
 			// it empties no hash table.
 			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 				match state::hidden_local(&k.root, cx.store, vp, &name) {
-					Ok(true) => var.attrs = var.attrs.with(Attrs::ZSH_ORDINARY),
+					Ok(true) => {},
 					Ok(false) => {},
 					Err(err) => {
 						k.fail(err);
