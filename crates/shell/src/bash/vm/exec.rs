@@ -16,7 +16,7 @@ use super::{
 	is_ident, probe,
 	proc::{
 		AssignValue, Atom, Bang, BangStage, CommandName, Coproc, DebugSkip, Depths, Frame, FrameKind,
-		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, ParseLevel, ParseSnapshot,
+		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, Owed, ParseLevel, ParseSnapshot,
 		PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run, Saved, Saves,
 		Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
 	},
@@ -268,13 +268,24 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		// A zsh list marker: the DEBUG trap point before or after a list.
 		if op.code == Opcode::Nop && unit.mode.dialect() == Dialect::Zsh {
 			let ran = vp.frames[fi].debug_pc == Some(vp.frames[fi].pc);
+			if !ran && op.b == Op::LIST_START {
+				zsh_list_start(vp);
+			}
 			if !ran && zsh_debug_trap(k, vp, cx, unit, op) {
 				continue;
 			}
 			unblock(k, cx, vp);
 			let frame = top_frame(vp);
 			frame.debug_pc = None;
+			let at = frame.pc;
 			frame.pc += 1;
+			// The checks the list's last pipeline left wait for its DEBUG
+			// trap (`execlist`, exec.c:1530-1578): now, on that command's line.
+			if let Some(owed) = frame.err.take_owed() {
+				let prev = at.checked_sub(1).and_then(|pc| unit.ops.get(pc as usize));
+				let err_line = prev.map_or(0, |o| line_of(vp, o.node));
+				failure_checks(k, vp, cx, true, fi, owed, err_line);
+			}
 			continue;
 		}
 		// bash runs the DEBUG trap of a background simple command, and of
@@ -354,7 +365,10 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			}
 		}
 		if fresh && starts {
-			vp.frames[fi].err_reported = false;
+			vp.frames[fi].err.set_done(false);
+		}
+		if matches!(op.code, Opcode::BrOk | Opcode::BrFail) && unit.mode.dialect() == Dialect::Zsh {
+			vp.frames[fi].err.set_cleared(false);
 		}
 		// A cancel trap is a trap frame: none on the stack, no scan.
 		let cancellation = if vp.trap_frames == 0 {
@@ -392,6 +406,16 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		{
 			push_script(vp, &src, hook_line, ScriptKind::Hook);
 		}
+		// zsh `execif`, `execcase`, the loops and `execcursh` set
+		// `this_noerrexit` as they end, however they end, as does a `!`
+		// pipeline that ends its list: the try command's check does not run
+		// after an always-list that left it set ([`always_end_check`]).
+		if matches!(op.code, Opcode::Leave | Opcode::Not)
+			&& unit.mode.dialect() == Dialect::Zsh
+			&& matches!(flow, Flow::Next | Flow::Jump(_))
+		{
+			zsh_this_noerrexit(vp, unit, fi, op);
+		}
 		// Nothing failed and control goes on: no ERR trap, errexit or
 		// transfer to decide (every check below starts from a failure or a
 		// transfer), only the op's state to drop.
@@ -424,7 +448,28 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				flow,
 				Flow::Return(_) | Flow::Abort(_) | Flow::Discard(_) | Flow::DiscardTop(_)
 			);
-		let failing = !ignore_errexit && vp.status != 0 && matches!(flow, Flow::Next | Flow::Jump(_));
+		// zsh `execlist` checks a list's status only while `this_noerrexit`
+		// and `donetrap` are clear (exec.c:1553): not after a compound
+		// command or a `!` pipeline ended it, nor after a call whose end left
+		// it set, nor once a ZERR trap ran for the command
+		// ([`super::proc::ErrFlags`]). The last stage of a pipeline, which
+		// the shell runs itself (`execpline2`), has no check of its own, nor
+		// do its `[[ ]]` and `(( ))`, which hold no list: the list's check
+		// after the pipeline (its `Spawn`) judges it.
+		let zsh_unit = unit.mode.dialect() == Dialect::Zsh;
+		let skips = zsh_unit
+			&& vp.frames.get(fi).is_some_and(|frame| {
+				frame.err.skips()
+					|| (frame.kind == FrameKind::Stage
+						&& frame.enters.iter().all(|&(node, _)| {
+							unit
+								.nodes
+								.get(node as usize)
+								.is_some_and(|n| matches!(n.kind, NodeKind::Cond | NodeKind::Arith))
+						}))
+			});
+		let failing =
+			!ignore_errexit && !skips && vp.status != 0 && matches!(flow, Flow::Next | Flow::Jump(_));
 		let failed_command = failing
 			&& match op.code {
 				Opcode::Spawn => true,
@@ -432,22 +477,27 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				// run it again (`donetrap`).
 				Opcode::Exec => {
 					unit.mode.dialect() == Dialect::Bash
-						|| !vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
+						|| !vp.frames.get(fi).is_some_and(|frame| frame.err.done())
 				},
-				Opcode::CallAnon => !vp.frames.get(fi).is_some_and(|frame| frame.err_reported),
+				Opcode::CallAnon => !vp.frames.get(fi).is_some_and(|frame| frame.err.done()),
 				Opcode::Redir => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave | Opcode::Arith | Opcode::CondTest => {
-					!vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
+					!vp.frames.get(fi).is_some_and(|frame| frame.err.done())
 				},
+				// zsh: a `!` pipeline that ends its list and ran a list since
+				// `!` set `this_noerrexit` (a function's, an `eval`'s, an
+				// always-list's): the list's checks apply to the inverted
+				// status ([`zsh_this_noerrexit`]).
+				Opcode::Not => zsh_unit,
 				_ => false,
 			};
 		// `set -e` exits on a failed simple command, subshell, pipeline,
 		// compound redirection, `[[ ]]` or `(( ))`; not on other compound
 		// commands, whose status comes from a command already judged.
-		let zsh_unit = unit.mode.dialect() == Dialect::Zsh;
 		let judged = (failing || (zsh_unit && vp.status != 0))
 			&& match op.code {
 				Opcode::Exec | Opcode::Spawn | Opcode::CallAnon => true,
+				Opcode::Not => zsh_unit,
 				Opcode::Redir => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave => unit
 					.nodes
@@ -461,12 +511,10 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let errreturn_failed = errexit_failed
 			|| (judged
 				&& zsh_unit
+				&& !skips
 				&& op.flags & Op::COND == 0
 				&& matches!(flow, Flow::Next | Flow::Jump(_))
-				&& vp
-					.frames
-					.get(fi)
-					.is_some_and(|f| !f.ignore_errexit || matches!(f.kind, FrameKind::Function { .. })));
+				&& errreturn_applies(vp, fi));
 		let err_line = if failed_command {
 			line_of(vp, op.node)
 		} else {
@@ -537,7 +585,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				if let Some(i) = target {
 					if vp.frames[i].kind == FrameKind::NoFork || !return_trap(k, vp, cx, i, status) {
 						vp.status = status;
+						let math = math_call(k, vp, i);
 						unwind(&mut k.root, cx.store, vp, i);
+						math_call_exit(k, cx, vp, math);
 					}
 				} else if vp.parent.is_some() && in_function_scope(k, cx, vp) {
 					exit_shell(k, vp, cx, status, Jump::Other);
@@ -554,6 +604,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				zsh_break(k, vp, cx, n, cont);
 			},
 			Flow::Break { n, cont } => break_loops(k, vp, cx, n, cont),
+			Flow::Exit(status, _) if std::mem::take(&mut k.zsh_quick_exit) => {
+				zsh_quick_exit(k, vp, cx, status);
+			},
 			Flow::Exit(status, jump) if unit.mode.dialect() == Dialect::Zsh => {
 				zsh_exit(k, vp, cx, status, jump);
 			},
@@ -619,29 +672,157 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			finish_cancel(&mut k.root, cx.store, vp, cancellation.expect("checked"));
 			continue;
 		}
-		let errexit = errexit_failed
-			&& (errexit_on(k, cx, vp)
-				|| (unit.mode.dialect() == Dialect::Zsh && zsh_errreturn_exits(k, cx, vp)));
-		if failed_command && start_trap(k, vp, cx, TrapKey::Err) {
-			set_trap_line(vp, err_line);
-			for frame in &mut vp.frames[..fi.saturating_add(1)] {
-				frame.err_reported = true;
-			}
-			if errexit {
-				mark_trap_exit(vp);
-			}
-		} else if errexit {
-			let status = vp.status;
-			report_jump(k, vp, cx, 0, Jump::Errexit);
-			errexit_exit(k, vp, cx, status);
-		} else if errreturn_failed && unit.mode.dialect() == Dialect::Zsh && zsh_errreturn(k, cx, vp)
+		let owed = Owed { err: failed_command, exit: errexit_failed, ret: errreturn_failed };
+		let zsh = unit.mode.dialect() == Dialect::Zsh;
+		// zsh `execlist` runs a list's DEBUG trap after the list (no
+		// `DEBUG_BEFORE_CMD`) before the checks its last pipeline left
+		// (exec.c:1530, 1553): they wait for the list's end marker.
+		if zsh
+			&& owed != Owed::default()
+			&& vp.frames.len() == fi + 1
+			&& unit
+				.ops
+				.get(vp.frames[fi].pc as usize)
+				.is_some_and(|o| o.code == Opcode::Nop && o.b == Op::LIST_END)
 		{
-			// zsh `ERR_RETURN`: a failed command returns from the function
-			// (or `.` file) it runs in.
-			let status = vp.status;
-			zsh_return(k, vp, cx, status);
+			vp.frames[fi].err.set_owed(owed);
+			continue;
 		}
+		failure_checks(k, vp, cx, zsh, fi, owed, err_line);
 	}
+}
+
+/// The checks a failed command of frame `fi` left ([`Owed`]): its ERR
+/// trap (which marks the frames it ran for, zsh `donetrap`), then
+/// `set -e`'s exit (after the trap, if any), else zsh's `ERR_RETURN`.
+/// `err_line`: the command's line, the trap's.
+fn failure_checks(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	zsh: bool,
+	fi: usize,
+	owed: Owed,
+	err_line: u32,
+) {
+	let errexit = owed.exit && (errexit_on(k, cx, vp) || (zsh && zsh_errreturn_exits(k, cx, vp)));
+	if owed.err && start_trap(k, vp, cx, TrapKey::Err) {
+		set_trap_line(vp, err_line);
+		for frame in &mut vp.frames[..fi.saturating_add(1)] {
+			frame.err.set_done(true);
+		}
+		if errexit {
+			mark_trap_exit(vp);
+		}
+	} else if errexit {
+		let status = vp.status;
+		report_jump(k, vp, cx, 0, Jump::Errexit);
+		errexit_exit(k, vp, cx, status);
+	} else if owed.ret && zsh && zsh_errreturn(k, cx, vp) {
+		// zsh `ERR_RETURN`: a failed command returns from the function
+		// (or `.` file) it runs in.
+		let status = vp.status;
+		zsh_return(k, vp, cx, status);
+	}
+}
+
+/// Whether zsh's `ERR_RETURN` applies in frame `fi`: outside a condition,
+/// and in a function called from one, as `doshfunc` clears
+/// `NOERREXIT_RETURN` (exec.c:5765), also in the `eval`s and `.` files the
+/// function runs, which keep its `noerrexit`, up to a condition of their
+/// own: the op that pushed a frame is at its caller's `pc`. An operand of
+/// `&&` or `||` is one only in a frame run outside a condition: zsh sets the
+/// bits for it only while none is set (exec.c:1429-1430), `if`, `while`,
+/// `until` and `!` always ([`cond_of_and_or`]).
+fn errreturn_applies(vp: &Vproc, fi: usize) -> bool {
+	let mut i = fi;
+	loop {
+		let Some(f) = vp.frames.get(i) else {
+			return false;
+		};
+		if !f.ignore_errexit || matches!(f.kind, FrameKind::Function { .. }) {
+			return true;
+		}
+		let Some(below) = i.checked_sub(1).and_then(|b| vp.frames.get(b)) else {
+			return false;
+		};
+		let cond = below
+			.unit
+			.as_deref()
+			.and_then(|u| u.ops.get(below.pc as usize))
+			.is_some_and(|o| o.flags & Op::COND != 0);
+		if cond
+			&& !(below.ignore_errexit
+				&& below
+					.unit
+					.as_deref()
+					.is_some_and(|u| cond_of_and_or(u, below.pc)))
+		{
+			return false;
+		}
+		i -= 1;
+	}
+}
+
+/// Whether the [`Op::COND`] of the zsh op at `pc` comes only from `&&` and
+/// `||` lists: no `!` pipeline holds it and it is in no `if`, `elif`,
+/// `while` or `until` condition, in the lists that hold it up to the first
+/// that is not a condition's (its `LIST_START`, whose `a` is its
+/// `LIST_END`, is not [`Op::COND`]). A condition's lists are followed by
+/// its branch.
+fn cond_of_and_or(unit: &Unit, pc: u32) -> bool {
+	let ops = &unit.ops;
+	let holds = |outer: u32, inner: u32| match (
+		unit.nodes.get(outer as usize),
+		unit.nodes.get(inner as usize),
+	) {
+		(Some(o), Some(i)) => o.kind != NodeKind::Cond && o.lo <= i.lo && i.hi <= o.hi,
+		_ => false,
+	};
+	let mut child = pc;
+	while let Some(start) = ops
+		.get(..child as usize)
+		.unwrap_or_default()
+		.iter()
+		.rposition(|o| o.code == Opcode::Nop && o.b == Op::LIST_START && o.a > pc)
+	{
+		let list = ops[start];
+		let Some(inner) = ops.get(child as usize).map(|o| o.node) else {
+			return false;
+		};
+		let negated = ops
+			.get(child as usize + 1..list.a as usize)
+			.unwrap_or_default()
+			.iter()
+			.any(|o| o.code == Opcode::Not && holds(o.node, inner));
+		if negated {
+			return false;
+		}
+		if list.flags & Op::COND == 0 {
+			return true;
+		}
+		let mut next = list.a + 1;
+		while let Some(o) = ops
+			.get(next as usize)
+			.filter(|o| o.code == Opcode::Nop && o.b == Op::LIST_START)
+		{
+			next = o.a + 1;
+		}
+		if ops.get(next as usize).is_some_and(|o| {
+			matches!(o.code, Opcode::BrOk | Opcode::BrFail)
+				&& matches!(
+					crate::bash::event::Construct::from_u32(o.b),
+					crate::bash::event::Construct::If
+						| crate::bash::event::Construct::Elif
+						| crate::bash::event::Construct::While
+						| crate::bash::event::Construct::Until
+				)
+		}) {
+			return false;
+		}
+		child = start as u32;
+	}
+	false
 }
 
 /// `Flow::Return` of an op of a zsh unit: zsh `bin_break` with `retflag`
@@ -710,7 +891,13 @@ fn zsh_return_flow(
 	// `LINENO` in the ZERR trap: the return's line, read in its own frame
 	// (the trap's frame, and [`run_always`], change the top one).
 	let line = line_of(vp, op.node);
-	if status != 0 && !ignore_errexit && errexit_on(k, cx, vp) {
+	// zsh `execlist` checks the list the `return` ends only while
+	// `this_noerrexit` is clear (exec.c:1553): not after `{ :; } && return 1`.
+	let noerrexit = vp.frames.last().is_some_and(|f| f.err.noerrexit());
+	// zsh's `intrap` as the `return` runs: a trap action runs no ZERR trap
+	// ([`zsh_in_trap`]); [`run_always`] below pops the trap's frame first.
+	let in_trap = zsh_in_trap(vp);
+	if status != 0 && !ignore_errexit && !noerrexit && errexit_on(k, cx, vp) {
 		// zsh `execlist` after `return N` (N ≠ 0) under `errexit`: the ZERR
 		// trap runs inside the function, then the shell exits (`realexit`).
 		if start_trap(k, vp, cx, TrapKey::Err) {
@@ -737,13 +924,16 @@ fn zsh_return_flow(
 		let fi = vp.frames.len() - 1;
 		if status != 0
 			&& !ignore_errexit
+			&& !noerrexit
+			&& !in_trap
 			&& op.code == Opcode::Exec
 			&& start_trap(k, vp, cx, TrapKey::Err)
 		{
 			set_trap_line(vp, line);
-			vp.frames[fi].err_reported = true;
+			vp.frames[fi].err.set_done(true);
 		}
 	} else if let Some(i) = target {
+		forced_return(vp, i);
 		mark_trap_return(vp, i);
 		zsh_leave(k, vp, cx, i);
 	} else if let Some(i) = input {
@@ -1062,12 +1252,35 @@ pub(super) fn spend_exit_trap(vp: &mut Vproc) {
 }
 
 /// zsh's traps in a new subshell `child` of a zsh shell
-/// ([`builtins::trap::zsh_enter_subshell`]): `keep` for a pipeline stage.
-fn zsh_subshell_traps(k: &mut Kernel, cx: &mut Cx<'_>, child: &mut Vproc, keep: bool) {
+/// ([`builtins::trap::zsh_enter_subshell`]): `keep` for a pipeline stage;
+/// `exit` its `EXIT` trap ([`kept_exit`] where `execcmd_fork` did not make
+/// it).
+fn zsh_subshell_traps(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	child: &mut Vproc,
+	keep: bool,
+	exit: builtins::trap::SubExit,
+) {
 	if child.mode.dialect() == Dialect::Zsh
-		&& let Err(err) = builtins::trap::zsh_enter_subshell(&mut k.root, cx.store, child, keep)
+		&& let Err(err) = builtins::trap::zsh_enter_subshell(&mut k.root, cx.store, child, keep, exit)
 	{
 		k.fail(err);
+	}
+}
+
+/// The `EXIT` trap of a subshell zsh shell `vp` makes with `entersubsh`
+/// alone (`$( )`, `<( )`, `>( )`, `=( )`, a `( … )` run in place): none
+/// where `vp` has none ([`builtins::trap::exit_func_cleared`]), else its
+/// `TRAPEXIT` function, which runs as the subshell ends unless `vp` runs
+/// its `EXIT` trap (zsh `dotrapargs` marks a running trap `ZSIG_IGNORED`,
+/// signals.c:1337). In a fork made in another trap the end of the list
+/// does not run it, but `exit` does (`zexit` clears `intrap`).
+fn kept_exit(vp: &Vproc) -> builtins::trap::SubExit {
+	if vp.own_traps.exit_cleared() {
+		builtins::trap::SubExit::Cleared
+	} else {
+		builtins::trap::SubExit::Kept { runs: !in_trap_action(vp, TrapKey::Exit) }
 	}
 }
 
@@ -1351,6 +1564,7 @@ fn top_frame(vp: &mut Vproc) -> &mut Frame {
 /// nested shell has no run: the end of its input is its exit, and its EXIT
 /// trap starts here (once; `exit` may have started it already).
 fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
+	let not_exiting = zsh_not_exiting(vp);
 	let Some(run) = vp.runs.front_mut() else {
 		if vp.transient
 			&& super::nested::is_nested_root(cx.store, vp)
@@ -1363,8 +1577,15 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 	};
 	if run.started && !run.exit_trap_started {
 		run.exit_trap_started = true;
-		// After `exit` (`exit_shell`), not when the commands ran out.
-		if k.exited == Some(run.id) {
+		// zsh runs the `EXIT` trap from `zexit` after `exit` (`exit_shell`)
+		// and at the end of a script file or standard input (`loop`, then
+		// init.c:1391); a `-c` string's `execlist` runs it with
+		// `shell_exiting` still 0 (exec.c:1597), unless a DEBUG trap cleared
+		// its `exiting`: then `zexit` runs it (init.c:1389).
+		let zexit = k.exited == Some(run.id)
+			|| matches!(run.chain.links[0].origin, Origin::File(_) | Origin::Stdin)
+			|| not_exiting;
+		if zexit {
 			zsh_commit_exit(vp);
 		}
 		if start_trap(k, vp, cx, TrapKey::Exit) {
@@ -1718,12 +1939,70 @@ pub(super) fn features(
 	Ok(f)
 }
 
+/// The function a trap or the not-found hook called directly, not as a
+/// command ([`run_func_trap`], `command::not_found_hook`), once it has
+/// returned to the empty frame that holds the call: a function trap's
+/// frame, or the hook fork's base (not `zexit`'s, which a fork pushes once
+/// its frames are gone). `None` for any other frame, and for one whose
+/// call was never made ([`no_direct_call`]).
+fn direct_call_name(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Option<BString> {
+	let Some(Frame { kind: FrameKind::Script { src, pos, what, stdin: false, .. }, .. }) =
+		vp.frames.last()
+	else {
+		return None;
+	};
+	if !src.is_empty() || pos.0 != 0 {
+		return None;
+	}
+	match what {
+		// Only a function trap runs an empty action (an empty text trap
+		// never runs). A function that removed itself, or the `EXIT` trap a
+		// function set (gone with its scope), goes by its first name.
+		ScriptKind::Trap { key, .. } => {
+			let platform = k.engine.config().platform;
+			builtins::trap::find_func_trap(cx.store, vp, *key, platform, |name, _| name)
+				.ok()
+				.flatten()
+				.or_else(|| {
+					builtins::trap::func_names(*key, platform)
+						.into_iter()
+						.next()
+				})
+		},
+		ScriptKind::Hook
+			if vp.parent.is_some()
+				&& vp.frames.len() == 1
+				&& vp.zsh.as_deref().is_none_or(|z| z.zexit.is_none()) =>
+		{
+			Some(BString::from(command::not_found_hook_name(vp)))
+		},
+		_ => None,
+	}
+}
+
+/// `frame`, the empty frame a direct call returns to ([`direct_call_name`]),
+/// holds no call: the function's body was lost. It ends at once, with no
+/// `FuncExit` (the call had no `FuncEnter`).
+pub(super) fn no_direct_call(frame: &mut Frame) {
+	if let FrameKind::Script { pos, .. } = &mut frame.kind {
+		pos.0 = 1;
+	}
+}
+
 /// Parse and compile the next command of the top script frame; pop the
 /// frame at end of input. A script read from stdin first reads lines until
 /// the command is complete; `Some` is the wait key while fd 0 has none.
 fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitKey> {
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
 	let depth = vp.frames.len();
+	// A direct call's `FuncExit` ([`direct_call_name`]); a command's call
+	// has its command's, which waits for it.
+	if k.mask.contains(crate::bash::event::EventKind::FuncExit)
+		&& let Some(name) = direct_call_name(k, cx, vp)
+	{
+		let data = EventData::FuncExit { name: BStr::new(&name), status: vp.status };
+		k.emit_op(cx, vp, 0, data);
+	}
 	if observed {
 		if let Some(sources) = k.trace_sources.get_mut(&vp.vpid) {
 			sources.retain(|at, _| *at <= depth);
@@ -1966,6 +2245,36 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		if source && return_trap(k, vp, cx, top, returns) {
 			return None;
 		}
+		// zsh `dotrapargs` after `exit` in a function trap (its function
+		// has returned for it): a forced return with the error set
+		// (signals.c:1399-1416), which the pending `exit` carries on past
+		// the trap's frame ([`zsh_exit`], [`trap_forced_status`]).
+		if func_trap
+			&& !exit
+			&& cancel.is_none()
+			&& mode.dialect() == Dialect::Zsh
+			&& let Some(pending) = zsh_exit_pending(vp)
+		{
+			if let Some(z) = vp.zsh.as_mut() {
+				z.exit_error = true;
+			}
+			zsh_exit(k, vp, cx, pending, Jump::Other);
+			return None;
+		}
+		// zsh `doshfunc` after `exit` in the not-found hook, which the
+		// command's fork calls directly (`commandnotfound`): no function is
+		// left, so the fork leaves through `zexit`, whose hooks run.
+		if top == 0
+			&& vp.parent.is_some()
+			&& empty_src
+			&& mode.dialect() == Dialect::Zsh
+			&& matches!(top_frame(vp).kind, FrameKind::Script { what: ScriptKind::Hook, .. })
+			&& vp.zsh.as_deref().is_none_or(|z| z.zexit.is_none())
+			&& let Some(pending) = zsh_exit_pending(vp)
+		{
+			zsh_exit(k, vp, cx, pending, Jump::Other);
+			return None;
+		}
 		pop_frame(&mut k.root, cx.store, vp);
 		if frozen_int {
 			super::killed::cleanup_dead_jobs(vp);
@@ -1987,7 +2296,13 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			vp.status = 0;
 		}
 		if sub_end {
-			start_exit_trap_once(k, vp, cx, false);
+			// A DEBUG trap cleared the substitution's `exiting`: it leaves
+			// without its `EXIT` trap ([`fork_ends`]).
+			if zsh_not_exiting(vp) {
+				spend_exit_trap(vp);
+			} else {
+				start_exit_trap_once(k, vp, cx, false);
+			}
 			return None;
 		}
 		if let Some(cancel) = cancel {
@@ -2021,7 +2336,9 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			vp.status = status;
 			if let Some((target, returns)) = return_target {
 				vp.status = returns;
+				let math = math_call(k, vp, target as usize);
 				unwind(&mut k.root, cx.store, vp, target as usize);
+				math_call_exit(k, cx, vp, math);
 			} else if debug
 				&& trap_status != 0
 				&& state::option(&mut k.root, cx.store, vp, OptId::Extdebug).unwrap_or(false)
@@ -2644,7 +2961,9 @@ fn end_unit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 			let target = vp.frames.len() - 1;
 			let returns = vp.status;
 			if !return_trap(k, vp, cx, target, returns) {
+				let math = math_call(k, vp, target);
 				pop_frame(&mut k.root, cx.store, vp);
+				math_call_exit(k, cx, vp, math);
 			}
 		},
 		FrameKind::NoFork | FrameKind::Stage | FrameKind::Cat { .. } => {
@@ -2653,7 +2972,7 @@ fn end_unit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 		FrameKind::Subshell | FrameKind::Job { .. } => {
 			let kept = kept_level(vp);
 			unwind(&mut k.root, cx.store, vp, 0);
-			exit_trap_keeps_level(k, vp, cx, kept);
+			fork_ends(k, vp, cx, kept);
 		},
 	}
 }
@@ -2692,6 +3011,24 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	}
 	while let Some(saves) = f.redirs.pop() {
 		restore(vp, saves.fds);
+	}
+	// zsh `this_noerrexit` outlives the function, `eval` or `.` file whose
+	// last command left it set, and the pipeline stage the shell ran
+	// ([`super::proc::ErrFlags`]).
+	if f.err.noerrexit()
+		&& match f.kind {
+			FrameKind::Function { .. } | FrameKind::Stage => f
+				.unit
+				.as_ref()
+				.is_some_and(|u| u.mode.dialect() == Dialect::Zsh),
+			FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Source, .. } => {
+				vp.mode.dialect() == Dialect::Zsh
+			},
+			_ => false,
+		}
+		&& let Some(below) = vp.frames.last_mut()
+	{
+		below.err.set_noerrexit(true);
 	}
 	let keep = vp.frames.len();
 	close_procsubs(vp, keep);
@@ -3782,6 +4119,16 @@ pub fn stop_flow(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32, sto
 			k.diag(cx, vp, line, Diag::Unsupported { what: "`=cmd` in this expansion".into() });
 			Flow::Discard(1)
 		},
+		// zsh `${name?}` outside an interactive shell: a fork (`mypid !=
+		// getpid()`) ends with `_exit(1)` (subst.c:3087-3096), the shell
+		// itself with `zexit` ([`zsh_quick_exit`]).
+		Stop::Fatal(d @ Diag::ParamUnset { .. })
+			if vp.mode.dialect() == Dialect::Zsh && super::subshell_depth(vp) > 0 =>
+		{
+			k.diag(cx, vp, line, d);
+			k.zsh_quick_exit = true;
+			Flow::Exit(1, Jump::Other)
+		},
 		// Under `set -e` bash's `report_error` exits the shell itself.
 		Stop::Fail(d) | Stop::Fatal(d) if report_error_exits(k, cx, vp, &d) => {
 			let status = report_error_status(vp, &d);
@@ -3861,11 +4208,17 @@ pub(super) fn force_eof_status(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> i
 /// list runs the compound (1). A background job that is one async pipeline
 /// passes its stored answer on: bash forks that pipeline's elements from
 /// the shell itself ([`async_pipeline`]), so obash's job vproc stands for no
-/// fork of bash's. A nested shell (depth 0) is its own shell.
+/// fork of bash's. So does the not-found hook's fork. A nested shell (depth
+/// 0) is its own shell.
 pub fn fatal_reaches_command_loop(vp: &Vproc) -> bool {
 	let Some(base) = vp.frames.first() else {
 		return super::subshell_depth(vp) == 0;
 	};
+	// The not-found hook's fork (bash `execute_disk_command`'s child) sets no
+	// `top_level` of its own: its copy is its forking shell's.
+	if vp.parent.is_some() && matches!(base.kind, FrameKind::Script { what: ScriptKind::Hook, .. }) {
+		return base.flags.command_loop();
+	}
 	if vp.parent.is_some()
 		&& let Some(unit) = base.unit.as_deref()
 	{
@@ -4088,7 +4441,7 @@ pub fn start_sub(
 				redir::leave_child(k, vp, cx, sc, shell);
 			}
 			k.bang_kin_add(vp.vpid, child.vpid);
-			zsh_subshell_traps(k, cx, &mut child, false);
+			zsh_subshell_traps(k, cx, &mut child, false, kept_exit(vp));
 			// bash runs the text with `parse_and_execute` (`command_substitute`):
 			// a level of its own unless the fork kept an older one.
 			let level = child.frames[0].flags.parse_level().substitution_base();
@@ -4209,7 +4562,7 @@ pub fn start_zsh_sub(
 	fds.set(1, Some(FdRef::mem(capture.clone())));
 	let mut child = vp.child_text(k, cx.store, text, line, fds);
 	k.bang_kin_add(vp.vpid, child.vpid);
-	zsh_subshell_traps(k, cx, &mut child, false);
+	zsh_subshell_traps(k, cx, &mut child, false, kept_exit(vp));
 	child.jobs = inherited_jobs(vp, vp.jobs.subshell);
 	child.outer_loops = fork_loops(vp, true);
 	sub_runs_no_debug_trap(vp, &mut child);
@@ -4262,7 +4615,7 @@ pub fn start_zsh_procsub(
 	let mut child = vp.child_text(k, cx.store, text, line, fds);
 	child.outer_loops = fork_loops(vp, true);
 	sub_runs_no_debug_trap(vp, &mut child);
-	zsh_subshell_traps(k, cx, &mut child, false);
+	zsh_subshell_traps(k, cx, &mut child, false, kept_exit(vp));
 	if !job_control(k, cx, vp) {
 		ignore_async_signals(k, cx, &mut child);
 	}
@@ -4436,7 +4789,7 @@ pub fn start_procsub(
 	if bash {
 		drop_finished_jobs(k, cx, vp, &mut child);
 	}
-	zsh_subshell_traps(k, cx, &mut child, false);
+	zsh_subshell_traps(k, cx, &mut child, false, kept_exit(vp));
 	// bash's `process_substitute` calls `setup_async_signals` too: without
 	// job control it ignores `INT` and `QUIT`.
 	if !job_control(k, cx, vp) {
@@ -4620,6 +4973,7 @@ fn control_flow(
 		Opcode::LoopExit if !k.mask.any_op(op.ev) => {
 			if let Some(rec) = top_frame(vp).loops.pop() {
 				vp.status = rec.status;
+				zsh_select_ends(vp, unit, &rec);
 			}
 			Some(Flow::Next)
 		},
@@ -4635,7 +4989,7 @@ fn control_flow(
 			}
 			let f = top_frame(vp);
 			if starts {
-				f.err_reported = false;
+				f.err.set_done(false);
 			}
 			f.enters.push((op.node, 0));
 			Some(Flow::Next)
@@ -4730,7 +5084,7 @@ fn plain_arith(
 /// commands after its loop. A failed test consumes one pending break level.
 fn arith_for_failed(vp: &mut Vproc, unit: &Unit, op: Op) -> Flow {
 	let frame = top_frame(vp);
-	frame.err_reported = true;
+	frame.err.set_done(true);
 	let pc = frame.pc;
 	let next = unit
 		.ops
@@ -4845,10 +5199,6 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			} else {
 				i32::from(vp.status == 0)
 			};
-			if zsh && !cond {
-				let pc = top_frame(vp).pc;
-				always_check_off(vp, unit, op, pc);
-			}
 			Flow::Next
 		},
 		Opcode::SetStatus => {
@@ -4894,10 +5244,6 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				let data = EventData::CmdEnd { status, dur_ns, pipestatus };
 				k.emit_op_at(cx, vp, op.node, data, end);
 			}
-			if unit.mode.dialect() == Dialect::Zsh {
-				let pc = top_frame(vp).pc;
-				always_check_off(vp, unit, op, pc);
-			}
 			Flow::Next
 		},
 		Opcode::LoopEnter => loop_enter(vp, op),
@@ -4921,6 +5267,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 		Opcode::LoopExit => {
 			if let Some(rec) = top_frame(vp).loops.pop() {
 				vp.status = rec.status;
+				zsh_select_ends(vp, unit, &rec);
 				if k.mask.any_op(op.ev) {
 					k.emit_op(cx, vp, op.node, EventData::LoopEnd { iterations: rec.iterations });
 				}
@@ -5075,7 +5422,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				// A subshell, pipeline stage or job ends: its EXIT trap runs.
 				let kept = kept_level(vp);
 				unwind(&mut k.root, cx.store, vp, 0);
-				exit_trap_keeps_level(k, vp, cx, kept, false);
+				fork_ends(k, vp, cx, kept);
 			}
 			Flow::Call
 		},
@@ -7376,6 +7723,22 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					&& super::killed::in_place(k, cx, vp, op);
 				let mut child = vp.child(k, cx.store, Arc::clone(unit), info.stages[0].entry, fds);
 				child.exit_trap_due = info.stages[0].exit_trap;
+				// zsh runs this `( … )` in the fork's own process
+				// ([`super::killed::zsh_fork_exec`]): the fork leaves with the
+				// subshell's status, which the child works out from the exit
+				// state it inherited.
+				if info.kind == SpawnKind::Subshell
+					&& vp.mode.dialect() == Dialect::Zsh
+					&& super::killed::zsh_fork_exec(
+						k,
+						cx,
+						vp,
+						op,
+						Some(info.end),
+						super::killed::zsh_files(vp),
+					) {
+					super::zsh::zexit::exec_ends_fork(vp);
+				}
 				let keeps =
 					info.kind == SpawnKind::Background && bash_job_keeps(unit, info.stages[0].entry);
 				child.outer_loops = fork_loops(vp, keeps);
@@ -7420,10 +7783,20 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 				{
 					super::set_subshell_depth(&mut child, super::subshell_depth(vp));
 				}
+				// zsh's `( … )` run in place has the shell's `EXIT` trap; any
+				// other is `execcmd_fork`'s child, which has none.
+				let exit = if in_place {
+					kept_exit(vp)
+				} else {
+					builtins::trap::SubExit::Cleared
+				};
 				if child.mode.dialect() != Dialect::Zsh
 					|| !async_subshell_body(unit, top_frame(vp).pc, info)
 				{
-					zsh_subshell_traps(k, cx, &mut child, false);
+					zsh_subshell_traps(k, cx, &mut child, false, exit);
+				} else {
+					// The job's process, whose `EXIT` trap is gone too.
+					child.own_traps = child.own_traps.with_exit_cleared(true);
 				}
 				if info.kind == SpawnKind::Background && !control {
 					ignore_async_signals(k, cx, &mut child);
@@ -7676,7 +8049,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					let vpid = reserved.get(i).copied();
 					let mut child = vp.child_as(k, cx.store, Arc::clone(unit), stage.entry, fds, vpid);
 					child.exit_trap_due = stage.exit_trap;
-					zsh_subshell_traps(k, cx, &mut child, true);
+					zsh_subshell_traps(k, cx, &mut child, true, builtins::trap::SubExit::Cleared);
 					// The shell ran a simple stage's DEBUG trap.
 					mark_debug_done(unit, &mut child.frames, stage.entry);
 					// bash keeps the loop level in a simple command it forks
@@ -8268,7 +8641,7 @@ fn start_coproc(
 	let mut child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
 	child.exit_trap_due = unit.spawns[op.a as usize].stages[0].exit_trap;
 	child.outer_loops = fork_loops(vp, false);
-	zsh_subshell_traps(k, cx, &mut child, false);
+	zsh_subshell_traps(k, cx, &mut child, false, builtins::trap::SubExit::Cleared);
 	if !job_control(k, cx, vp) {
 		ignore_async_signals(k, cx, &mut child);
 	}
@@ -8460,7 +8833,8 @@ pub const fn mode_of(vp: &Vproc) -> ModeId {
 
 /// zsh `execlist`'s DEBUG trap at the list marker `op` (a `Nop`): before
 /// the list under `DEBUG_BEFORE_CMD` (the default), after it otherwise;
-/// never inside a trap. `ERR_EXIT` is off while it runs (set by the trap,
+/// never inside a trap (a fork made inside one has none either,
+/// [`zsh_in_trap`]). `ERR_EXIT` is off while it runs (set by the trap,
 /// the list is skipped, [`zsh_debug_done`]); before the list
 /// `$ZSH_DEBUG_CMD` holds its text. Whether the trap started.
 fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, op: Op) -> bool {
@@ -8484,6 +8858,10 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 		k.fail(err);
 	}
 	let line = line_of(vp, op.node);
+	// zsh `execlist` writes `donetrap` over its `exiting` as the trap
+	// starts (exec.c:1383, 1538): that of a `-c` string's or a fork's own
+	// list ([`VprocZsh::not_exiting`]).
+	let exiting = in_exiting_list(vp).then(|| !zsh_donetrap(vp));
 	let frame = top_frame(vp);
 	frame.debug_pc = Some(frame.pc);
 	frame.debug_errexit = errexit;
@@ -8496,6 +8874,9 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 		return false;
 	}
 	set_trap_line(vp, line);
+	if let Some(cleared) = exiting {
+		vp.zsh_state().not_exiting = cleared;
+	}
 	if before {
 		// In the trap's own scope: gone when it ends (zsh unsets it).
 		let text = unit
@@ -8510,6 +8891,66 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 		}
 	}
 	true
+}
+
+/// Whether the top frame's list markers are those of the list zsh runs
+/// with `execlist`'s `exiting` set: the root's run (a `-c` string) outside
+/// any compound command, whose lists are `execlist`s of their own; a
+/// fork's own list (its base frame), or the body of the compound command
+/// that is the whole command of a pipeline stage or a background job
+/// (`execcmd_exec`'s `last1` makes its `do_exec`). Not a `zpty` child's:
+/// zsh runs its command with `exiting` 0 and leaves through `zexit`
+/// (zpty.c:433-436).
+fn in_exiting_list(vp: &Vproc) -> bool {
+	let [.., f] = vp.frames.as_slice() else {
+		return false;
+	};
+	if vp.parent.is_none() {
+		return f.enters.is_empty()
+			&& matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. });
+	}
+	if vp.frames.len() != 1 || vp.zsh.as_ref().is_some_and(|z| z.first_context.is_some()) {
+		return false;
+	}
+	match f.enters.as_slice() {
+		[] => true,
+		[(node, _)] => f.unit.as_deref().is_some_and(|u| {
+			super::killed::base_spawn(u, f.pc).is_some_and(|(s, i)| {
+				matches!(s.kind, SpawnKind::Pipeline | SpawnKind::Background)
+					&& u.ops[s.stages[i].entry as usize..]
+						.iter()
+						.find(|o| o.code != Opcode::Redir)
+						.is_some_and(|o| o.code == Opcode::Enter && o.node == *node)
+			})
+		}),
+		_ => false,
+	}
+}
+
+/// zsh's `donetrap` as a DEBUG trap starts at a list marker: whether a
+/// ZERR trap ran since the frame's last command started. After a list,
+/// that is a nested list's (a compound command's, a function's), which
+/// zsh's checks leave set for the lists that end around it
+/// (exec.c:1553-1558); the list's own checks wait for the DEBUG trap
+/// ([`failure_checks`]).
+fn zsh_donetrap(vp: &Vproc) -> bool {
+	vp.frames.last().is_some_and(|f| f.err.done())
+}
+
+/// zsh `execlist`'s `exiting` was cleared ([`VprocZsh::not_exiting`]).
+fn zsh_not_exiting(vp: &Vproc) -> bool {
+	vp.zsh.as_ref().is_some_and(|z| z.not_exiting)
+}
+
+/// A fork's commands ran out: its `EXIT` trap runs (`execlist` with
+/// `exiting` set, exec.c:1597), unless a DEBUG trap cleared `exiting`
+/// ([`zsh_not_exiting`]): then zsh's fork leaves (`_realexit`) without it.
+fn fork_ends(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, kept: ParseLevel) {
+	if zsh_not_exiting(vp) {
+		spend_exit_trap(vp);
+	} else {
+		exit_trap_keeps_level(k, vp, cx, kept, false);
+	}
 }
 
 /// After a zsh DEBUG trap started at a list marker ([`zsh_debug_trap`]):
@@ -8559,6 +9000,12 @@ pub fn start_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey)
 	if !pseudo_trap_maybe(k, cx, key) {
 		return false;
 	}
+	// zsh `dotrapargs`: no ZERR trap runs in a trap action, nor in a fork
+	// made while one runs, which keeps `intrap` ([`zsh_in_trap`],
+	// signals.c:1325-1332).
+	if key == TrapKey::Err && vp.mode.dialect() == Dialect::Zsh && zsh_in_trap(vp) {
+		return false;
+	}
 	// zsh has no `errtrace`/`functrace`: its ZERR and DEBUG traps run in
 	// every function (`localtraps` scopes them instead).
 	if matches!(key, TrapKey::Debug | TrapKey::Err | TrapKey::Return)
@@ -8603,8 +9050,14 @@ pub fn start_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey)
 	}
 	let (action, trap_mode) = match state::record(cx.store, vp, Key::Trap(key)) {
 		Ok(Some(Record::Trap { action, mode })) if !action.is_empty() => (action.clone(), *mode),
-		// zsh: a `TRAPNAL` function is the trap (zsh `ZSIG_FUNC`).
-		Ok(None) if vp.mode.dialect() == Dialect::Zsh => return start_func_trap(k, vp, cx, key),
+		// zsh: a `TRAPNAL` function is the trap (zsh `ZSIG_FUNC`), but not
+		// a `TRAPEXIT` a fork has cleared.
+		Ok(None) if vp.mode.dialect() == Dialect::Zsh => {
+			if builtins::trap::exit_func_cleared(vp, key) {
+				return false;
+			}
+			return start_func_trap(k, vp, cx, key);
+		},
 		Ok(_) => return false,
 		Err(err) => {
 			k.fail(err);
@@ -8826,6 +9279,16 @@ fn spawn_debug_done(debug_pc: Option<u32>) -> usize {
 /// base frame).
 fn runs_no_debug_trap(vp: &Vproc) -> bool {
 	vp.frames.first().is_some_and(|f| f.flags.no_debug_trap())
+}
+
+/// zsh's `intrap`: `vp` runs a trap action, or is a fork made while one
+/// ran, which keeps it (`entersubsh` leaves it; only `zexit` clears it,
+/// builtin.c:5885). No DEBUG trap runs then, nor the `EXIT` trap of a
+/// list's or a function's end (`dotrapargs`, signals.c:1325-1332). Such a
+/// fork's base frame runs no DEBUG trap ([`runs_no_debug_trap`]); so does a
+/// host callout's subshell, which has its own run.
+pub(super) fn zsh_in_trap(vp: &Vproc) -> bool {
+	vp.trap_frames != 0 || (runs_no_debug_trap(vp) && vp.runs.is_empty())
 }
 
 /// A command or process substitution (bash's or zsh's) a DEBUG trap action
@@ -9231,7 +9694,21 @@ fn always_end(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		};
 	}
 	match pending {
-		None => Flow::Next,
+		// zsh `exectry` sets no `this_noerrexit`: the lists of its try-list
+		// and always-list cleared it, and a `!` that ends the list with this
+		// try command leaves it so ([`zsh_this_noerrexit`]). With no list
+		// (`{} always {}`) nothing cleared it.
+		None => {
+			let f = top_frame(vp);
+			if f
+				.unit
+				.as_deref()
+				.is_none_or(|unit| try_runs_a_list(unit, f.pc))
+			{
+				f.err.set_cleared(true);
+			}
+			Flow::Next
+		},
 		Some(TryEnd::Return(_)) => Flow::Return(rec.status),
 		Some(TryEnd::Break { n, cont }) => Flow::Break { n, cont },
 		// zsh `exit` in a function sets `retflag` beside `exit_pending`: the
@@ -9248,9 +9725,9 @@ fn always_end(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 /// runs, then `errexit` leaves the shell (`realexit`) or `ERR_RETURN` sets
 /// `retflag`, which joins the pending end ([`merge_end`]), before the
 /// pending `return`, `break`, `continue` or `exit` resumes. Not after a
-/// ZERR trap for the always-list's last command (`donetrap`), nor when
-/// that command left `this_noerrexit` set ([`always_check_off`]): both
-/// mark [`Frame::err_reported`]. Nor with an error set (the check runs
+/// ZERR trap for the always-list's last command (`donetrap`), nor when the
+/// always-list left `this_noerrexit` set ([`zsh_this_noerrexit`]): both
+/// are in [`Frame::err`]. Nor with an error set (the check runs
 /// only after a clean try-list here), nor in a condition
 /// ([`try_check_cond`]); in a call from one only `ERR_RETURN` applies, in
 /// a function (`doshfunc` clears `NOERREXIT_RETURN`). Some flow when the
@@ -9262,16 +9739,15 @@ fn always_end_check(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> 
 		return None;
 	};
 	let status = *status;
-	if status == 0 || f.err_reported || try_check_cond(f) {
+	if status == 0 || f.err.skips() || try_check_cond(f) {
 		return None;
 	}
 	let from_cond = f.ignore_errexit;
-	let function = matches!(f.kind, FrameKind::Function { .. });
 	let fi = vp.frames.len() - 1;
-	vp.frames[fi].err_reported = true;
+	vp.frames[fi].err.set_done(true);
 	let errexit = !from_cond && (errexit_on(k, cx, vp) || zsh_errreturn_exits(k, cx, vp));
 	if !errexit
-		&& (!from_cond || function)
+		&& errreturn_applies(vp, fi)
 		&& zsh_errreturn(k, cx, vp)
 		&& let Some(LoopRec { kind: LoopKind::Try { pending, .. }, .. }) =
 			top_frame(vp).loops.last_mut()
@@ -9286,7 +9762,7 @@ fn always_end_check(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> 
 	if start_trap(k, vp, cx, TrapKey::Err) {
 		set_trap_line(vp, line);
 		for frame in &mut vp.frames[..=fi] {
-			frame.err_reported = true;
+			frame.err.set_done(true);
 		}
 		if errexit {
 			mark_trap_exit(vp);
@@ -9301,88 +9777,163 @@ fn always_end_check(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> 
 	None
 }
 
-/// zsh `this_noerrexit` as an always-list ends: a compound command
-/// (`execcursh`, `execif`, `execcase` and the loops set it as they end) or
-/// a `!` pipeline that ends its `&&`/`||` list, run as the always-list's
-/// last command, turns the try command's check off ([`always_end_check`],
-/// through [`Frame::err_reported`]). `op` at `pc` ends that command: a
-/// `Leave` (not a try's own, whose check already ran) or a `Not`; a `&&`
-/// or `||` that then skips the rest of the list passes it on. `select` is
-/// left out: with no words it returns before it sets it. Not modeled: a
-/// compound command earlier in that `&&`/`||` list, as the last stage of a
-/// pipeline, or at the end of a function the always-list calls last, which
-/// leave it set as well; a `select` with words, which sets it; a `for`
-/// with an empty literal list, which returns before it sets it.
-fn always_check_off(vp: &mut Vproc, unit: &Unit, op: Op, pc: u32) {
-	let at = |pc: u32| unit.ops.get(pc as usize).copied();
-	let ends = match op.code {
-		Opcode::Not => at(past_list_ends(unit, pc + 1)).is_some_and(|o| o.code == Opcode::AlwaysEnd),
+/// Whether the try command whose `AlwaysEnd` is at `pc` has a list in its
+/// try-list or always-list: the lowering is `TryEnter` (its `b` the pc after
+/// the `AlwaysEnd`), the try-list, `AlwaysEnter`, the always-list,
+/// `AlwaysEnd`, and each zsh list opens with a `Nop` `LIST_START`. The first
+/// list of either runs once the try command does.
+fn try_runs_a_list(unit: &Unit, pc: u32) -> bool {
+	let ops = unit.ops.get(..pc as usize).unwrap_or_default();
+	let Some(start) = ops
+		.iter()
+		.rposition(|o| o.code == Opcode::TryEnter && o.b == pc + 1)
+	else {
+		return true;
+	};
+	ops[start..]
+		.iter()
+		.any(|o| o.code == Opcode::Nop && o.b == Op::LIST_START)
+}
+
+/// zsh `execlist` as a list starts: `this_noerrexit` is cleared down to
+/// the innermost trap frame (each trap action puts it back, `execsave`;
+/// [`super::proc::ErrFlags`]). The frames below the top one record the
+/// clear: a `!` pipeline of theirs that ran this list sets no
+/// `this_noerrexit` as it ends.
+fn zsh_list_start(vp: &mut Vproc) {
+	// Checks left for an end marker the frame never reached (a jump out
+	// of the command) are void.
+	if let Some(f) = vp.frames.last_mut() {
+		f.err.take_owed();
+	}
+	let trap = trap_floor(vp);
+	let top = vp.frames.len().saturating_sub(1);
+	for (i, frame) in vp.frames.iter_mut().enumerate().skip(trap) {
+		frame.err.set_noerrexit(false);
+		frame.err.set_cleared(i < top);
+	}
+}
+
+/// zsh's `this_noerrexit` after op `op` (a `Leave` or `Not`) of frame
+/// `fi` ran: a compound command that sets it as it ends, or a `!`
+/// pipeline that ends its list, which set it before it ran, unless a list
+/// it ran (a function's, an `eval`'s) cleared it since
+/// ([`super::proc::ErrFlags::cleared`]).
+fn zsh_this_noerrexit(vp: &mut Vproc, unit: &Unit, fi: usize, op: Op) {
+	let Some(frame) = vp.frames.get_mut(fi) else {
+		return;
+	};
+	if !sets_this_noerrexit(unit, frame.pc) {
+		return;
+	}
+	if op.code == Opcode::Leave || !frame.err.cleared() {
+		frame.err.set_noerrexit(true);
+	}
+}
+
+/// Whether the op at `pc`, run, sets `this_noerrexit`: the `Leave` of
+/// `if`, `case`, `while`, `until`, `for`, an arithmetic `for` or `{ }`
+/// (not a try-list, whose `Leave` follows its `AlwaysEnd`, nor the braces
+/// of a function's body, which are part of the definition: the body unit
+/// opens with their `Enter`; nor a `for` over an empty literal list, which
+/// `execfor` leaves before it sets it, loop.c:91-95), or the `Not` of a
+/// `!` pipeline that ends its list (`execlist`: "suppress errexit for `!
+/// this_command`"). `select` sets it at its `LoopExit`
+/// ([`zsh_select_ends`]). Cheap: run as each compound command or `!`
+/// pipeline ends.
+fn sets_this_noerrexit(unit: &Unit, pc: u32) -> bool {
+	let Some(op) = unit.ops.get(pc as usize) else {
+		return false;
+	};
+	let Some(kind) = unit.nodes.get(op.node as usize).map(|n| n.kind) else {
+		return false;
+	};
+	let at = |p: u32| unit.ops.get(p as usize).copied();
+	match op.code {
 		Opcode::Leave => {
-			let compound = unit.nodes.get(op.node as usize).is_some_and(|n| {
-				matches!(
-					n.kind,
-					NodeKind::Brace
-						| NodeKind::If
-						| NodeKind::While
-						| NodeKind::Until
-						| NodeKind::For
-						| NodeKind::ArithFor
-						| NodeKind::Case
-				)
-			});
-			let try_end = pc
+			let body = || {
+				kind == NodeKind::Brace
+					&& unit
+						.ops
+						.iter()
+						.take(2)
+						.find(|o| o.code != Opcode::Redir)
+						.is_some_and(|o| o.code == Opcode::Enter && o.node == op.node)
+			};
+			// `LoopBack` (to the `ForNext` after the `ForIn`), `LoopExit`,
+			// `Leave`.
+			let no_words = || {
+				kind == NodeKind::For
+					&& pc
+						.checked_sub(2)
+						.and_then(at)
+						.filter(|back| back.code == Opcode::LoopBack)
+						.and_then(|back| back.a.checked_sub(1))
+						.and_then(at)
+						.filter(|o| o.code == Opcode::ForIn && o.node == op.node)
+						.is_some_and(|o| {
+							o.a != Op::POSITIONAL
+								&& unit.lists.get(o.a as usize).is_some_and(Vec::is_empty)
+						})
+			};
+			matches!(
+				kind,
+				NodeKind::Brace
+					| NodeKind::If
+					| NodeKind::While
+					| NodeKind::Until
+					| NodeKind::For
+					| NodeKind::ArithFor
+					| NodeKind::Case
+			) && !pc
 				.checked_sub(1)
 				.and_then(at)
-				.is_some_and(|o| o.code == Opcode::AlwaysEnd);
-			compound && !try_end && reaches_always_end(unit, pc + 1, vp.status)
+				.is_some_and(|prev| prev.code == Opcode::AlwaysEnd)
+				&& !body()
+				&& !no_words()
 		},
+		// A `[[ ! … ]]`'s `Not` is the condition's own. The `!` of `time !
+		// …` is the timed pipeline's (`exectime` runs it with `execpline`),
+		// not its list's: its `TimeEnd` follows.
+		Opcode::Not if kind != NodeKind::Cond => at(pc + 1)
+			.is_none_or(|o| o.code == Opcode::End || (o.code == Opcode::Nop && o.b == Op::LIST_END)),
 		_ => false,
-	};
-	if ends {
-		top_frame(vp).err_reported = true;
 	}
 }
 
-/// Whether control goes from `pc` straight to an `AlwaysEnd` with `$?`
-/// `status`: it is there, past the list-end markers, or a `&&`/`||` that
-/// skips the rest of its list leads there.
-fn reaches_always_end(unit: &Unit, mut pc: u32, status: i32) -> bool {
-	loop {
-		pc = past_list_ends(unit, pc);
-		let Some(o) = unit.ops.get(pc as usize) else {
-			return false;
-		};
-		let taken = match o.code {
-			Opcode::AlwaysEnd => return true,
-			Opcode::BrOk | Opcode::BrFail
-				if matches!(
-					crate::bash::event::Construct::from_u32(o.b),
-					crate::bash::event::Construct::And | crate::bash::event::Construct::Or
-				) =>
-			{
-				(status == 0) == (o.code == Opcode::BrOk)
-			},
-			_ => return false,
-		};
-		if !taken || o.a <= pc {
-			return false;
-		}
-		pc = o.a;
-	}
-}
-
-/// `pc` past the zsh list-end markers there (a `Nop` with `b`
-/// [`Op::LIST_END`], the DEBUG trap point after a list): no command runs
-/// at one.
-fn past_list_ends(unit: &Unit, mut pc: u32) -> u32 {
-	while unit
-		.ops
-		.get(pc as usize)
-		.is_some_and(|o| o.code == Opcode::Nop && o.b == Op::LIST_END)
+/// zsh `execselect` sets `this_noerrexit` as it ends, unless it had no
+/// words and returned at once (loop.c:258-262, 339): at its `LoopExit`,
+/// which popped `rec`.
+fn zsh_select_ends(vp: &mut Vproc, unit: &Unit, rec: &LoopRec) {
+	if unit.mode.dialect() == Dialect::Zsh
+		&& matches!(&rec.kind, LoopKind::Select { items, .. } if !items.is_empty())
 	{
-		pc += 1;
+		top_frame(vp).err.set_noerrexit(true);
 	}
-	pc
+}
+
+/// zsh `doshfunc` as `retflag` (`return`, `ERR_RETURN`, a pending `exit`)
+/// ends the function at frame `target`: `this_noerrexit` is cleared
+/// (exec.c:5923-5936), so the call's own checks apply.
+fn forced_return(vp: &mut Vproc, target: usize) {
+	if matches!(vp.frames.get(target).map(|f| &f.kind), Some(FrameKind::Function { .. })) {
+		for f in &mut vp.frames[target..] {
+			f.err.set_noerrexit(false);
+		}
+	}
+}
+
+/// The lowest frame whose `this_noerrexit` a zsh list start reaches: every
+/// trap action saves it (`execsave`), so it stops at the innermost trap
+/// frame.
+fn trap_floor(vp: &Vproc) -> usize {
+	if vp.trap_frames == 0 {
+		return 0;
+	}
+	vp.frames
+		.iter()
+		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }))
+		.unwrap_or(0)
 }
 
 /// Whether zsh checks the try command whose `AlwaysEnd` frame `f` is at
@@ -9502,24 +10053,7 @@ fn run_always(
 	error: bool,
 	through_always: bool,
 ) -> bool {
-	let found = vp
-		.frames
-		.iter()
-		.enumerate()
-		.skip(floor)
-		.rev()
-		.find_map(|(fi, f)| {
-			f.loops
-				.iter()
-				.rposition(|r| match r.kind {
-					LoopKind::Try { always, .. } => {
-						(through_always || !always) && !(always && f.pc.checked_add(1) == Some(r.cont))
-					},
-					_ => false,
-				})
-				.map(|ri| (fi, ri))
-		});
-	let Some((fi, ri)) = found else {
+	let Some((fi, ri)) = innermost_try(vp, floor, through_always) else {
 		return false;
 	};
 	unwind(&mut k.root, cx.store, vp, fi + 1);
@@ -9547,6 +10081,28 @@ fn run_always(
 	true
 }
 
+/// The try construct [`run_always`] takes above frame `floor`: the
+/// innermost whose try-list runs, or with `through_always` whose
+/// always-list runs and has not run out. Its frame and record.
+fn innermost_try(vp: &Vproc, floor: usize, through_always: bool) -> Option<(usize, usize)> {
+	vp.frames
+		.iter()
+		.enumerate()
+		.skip(floor)
+		.rev()
+		.find_map(|(fi, f)| {
+			f.loops
+				.iter()
+				.rposition(|r| match r.kind {
+					LoopKind::Try { always, .. } => {
+						(through_always || !always) && !(always && f.pc.checked_add(1) == Some(r.cont))
+					},
+					_ => false,
+				})
+				.map(|ri| (fi, ri))
+		})
+}
+
 /// zsh `ERR_RETURN` (`execlist`'s `retflag` after a failed command): leave
 /// the innermost function, `${ ;}` or `.` file, running the always-lists in
 /// the way; outside any, leave the shell (`zexit`). An explicit `return`
@@ -9569,6 +10125,7 @@ pub fn zsh_return(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 		return;
 	}
 	if let Some(i) = target {
+		forced_return(vp, i);
 		zsh_leave(k, vp, cx, i);
 	} else {
 		exit_shell(k, vp, cx, status, Jump::Other);
@@ -9582,7 +10139,7 @@ pub fn zsh_return(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 #[inline(never)]
 fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	unwind(&mut k.root, cx.store, vp, target + 1);
-	let zsh_function = vp.trap_frames == 0
+	let zsh_function = !zsh_in_trap(vp)
 		&& matches!(
 			vp.frames.get(target),
 			Some(Frame { kind: FrameKind::Function { zsh: true, .. }, .. })
@@ -9607,7 +10164,9 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	) {
 		restore_local_specials(k, vp, cx);
 	}
+	let math = math_call(k, vp, target);
 	pop_frame(&mut k.root, cx.store, vp);
+	math_call_exit(k, cx, vp, math);
 	match exit {
 		Some(builtins::trap::ScopeExit::Text { action, mode }) => {
 			push_trap(k, vp, cx, TrapKey::Exit, &action, mode);
@@ -9616,6 +10175,35 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 			run_func_trap(k, vp, cx, TrapKey::Exit, BString::from("TRAPEXIT"), rec);
 		},
 		None => {},
+	}
+}
+
+/// The name of the function frame `target` holds when it is a zsh user
+/// math function's call ([`command::start_math_call`]: the op that made it,
+/// in the frame below, waits for its value) and `FuncExit` is observed.
+/// No command waits for such a call to report its end
+/// ([`math_call_exit`]).
+fn math_call(k: &Kernel, vp: &Vproc, target: usize) -> Option<BString> {
+	if !k.mask.contains(crate::bash::event::EventKind::FuncExit) {
+		return None;
+	}
+	let Some(Frame { kind: FrameKind::Function { name, .. }, .. }) = vp.frames.get(target) else {
+		return None;
+	};
+	let caller = vp.frames.get(target.checked_sub(1)?)?;
+	caller
+		.scratch
+		.as_deref()
+		.is_some_and(|sc| matches!(sc.sub, Some(PendingSub::Math { .. })))
+		.then(|| name.clone())
+}
+
+/// The `FuncExit` of the math function call [`math_call`] named, once its
+/// frame is gone: at node 0 of the caller's frame, as its `FuncEnter`.
+fn math_call_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: Option<BString>) {
+	if let Some(name) = name {
+		let data = EventData::FuncExit { name: BStr::new(&name), status: vp.status };
+		k.emit_op(cx, vp, 0, data);
 	}
 }
 
@@ -9663,6 +10251,47 @@ pub fn zsh_loop_count(vp: &Vproc) -> u32 {
 	n
 }
 
+/// zsh `execcursh`, `execif`, `execcase`, `execselect` and the loops set
+/// `this_noerrexit` as they end, also when a `break` or `continue` in an
+/// always-list leaves them for the try command's check (exec.c:454,
+/// loop.c): the compound commands open in `f` above `depth`, not a try
+/// command's own braces (`exectry` sets nothing). The jump skips their
+/// `Leave` ([`sets_this_noerrexit`], [`zsh_select_ends`]). In a try-list
+/// the always-list's first list clears the flag again.
+fn zsh_unwinds_compounds(f: &mut Frame, depth: Depths) {
+	let Some(unit) = f.unit.as_deref() else {
+		return;
+	};
+	let try_braces = |node: u32| {
+		unit
+			.ops
+			.windows(2)
+			.any(|w| w[0].code == Opcode::Enter && w[0].node == node && w[1].code == Opcode::TryEnter)
+	};
+	let sets = f
+		.enters
+		.iter()
+		.skip(depth.enters as usize)
+		.any(|&(node, _)| {
+			unit.nodes.get(node as usize).is_some_and(|n| {
+				matches!(
+					n.kind,
+					NodeKind::Brace
+						| NodeKind::If
+						| NodeKind::While
+						| NodeKind::Until
+						| NodeKind::For
+						| NodeKind::ArithFor
+						| NodeKind::Select
+						| NodeKind::Case
+				)
+			}) && !try_braces(node)
+		});
+	if sets {
+		f.err.set_noerrexit(true);
+	}
+}
+
 /// zsh `break N` / `continue N` (`bin_break`, the loops' `breaks`
 /// handling): leave N loops (at most as many as run), across function
 /// calls unless `localloops` is set when the function returns; a try-list
@@ -9696,6 +10325,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					{
 						*pending = merge_end(*pending, Some(TryEnd::Break { n: remaining, cont }));
 					}
+					zsh_unwinds_compounds(top_frame(vp), depth);
 					truncate(vp, depth);
 					top_frame(vp).pc = next.saturating_sub(1);
 					return;
@@ -9752,6 +10382,16 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 	}
 }
 
+/// zsh `_exit(status)` in a fork (a `${name?}` error, [`stop_flow`]): the
+/// process ends at once, with no `EXIT` trap (the function's own neither),
+/// hook or always-list, and with `status` whatever `exit` is pending.
+fn zsh_quick_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
+	super::zsh::zexit::exec_ends_fork(vp);
+	spend_exit_trap(vp);
+	vp.status = status;
+	unwind(&mut k.root, cx.store, vp, 0);
+}
+
 /// zsh `exit N` (`bin_break`): inside a function the functions return one
 /// by one (always-lists and their `EXIT` traps run, zsh `exit_pending`),
 /// then the shell exits; elsewhere it exits at once (`zexit`). While the
@@ -9794,10 +10434,6 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, jump: 
 		_ => depth,
 	};
 	z.exit_pending = Some((status, level));
-	// `bin_break` returns 0: `$?` is 0 in the always-lists and `EXIT` traps
-	// that run while the functions return; the shell leaves with N.
-	vp.status = 0;
-	let error = vp.zsh.as_ref().is_some_and(|z| z.exit_error);
 	// Only the try-lists inside the innermost function end first (zsh's
 	// `retflag`): the caller's run when they see the pending `exit` in
 	// turn, and at the top level `doshfunc` calls `zexit` before any.
@@ -9806,6 +10442,11 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, jump: 
 		.iter()
 		.rposition(|f| matches!(f.kind, FrameKind::Function { .. }))
 		.unwrap_or(0);
+	// `bin_break` returns 0: `$?` is 0 in the always-lists and `EXIT` traps
+	// that run while the functions return; the shell leaves with N. A trap
+	// action the return leaves sets it ([`trap_forced_status`]).
+	vp.status = trap_forced_status(vp, target, level).unwrap_or(0);
+	let error = vp.zsh.as_ref().is_some_and(|z| z.exit_error);
 	if run_always(k, vp, cx, target, Some(TryEnd::Exit(status)), error, true) {
 		// The always-list runs with the error cleared (zsh `exectry`); the
 		// try record keeps it.
@@ -9814,7 +10455,38 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, jump: 
 		}
 		return;
 	}
+	forced_return(vp, target);
 	zsh_leave(k, vp, cx, target);
+}
+
+/// zsh `dotrapargs` after `exit` in a trap action that runs inside a
+/// function (`bin_break` sets `TRAP_STATE_FORCE_RETURN`, builtin.c:5723):
+/// the interrupted code's `$?` is `trap_return` (signals.c:1414), which
+/// `exit` never sets: -2 for a string trap, -1 for a function trap, one
+/// less for each function entered inside the trap (exec.c:96-115, 5760).
+/// Some such status when the innermost trap frame is above `target`, the
+/// function the pending `exit` (run `level` calls deep) leaves next; none
+/// while an always-list inside the trap action runs first: the trap has
+/// not returned, and its `$?` is `bin_break`'s 0.
+fn trap_forced_status(vp: &Vproc, target: usize, level: u32) -> Option<i32> {
+	let ti = vp
+		.frames
+		.iter()
+		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }))?;
+	if ti < target || innermost_try(vp, target, true).is_some_and(|(fi, _)| fi >= ti) {
+		return None;
+	}
+	let FrameKind::Script { src, .. } = &vp.frames[ti].kind else {
+		return None;
+	};
+	let below = vp.frames[..ti]
+		.iter()
+		.filter(|f| matches!(f.kind, FrameKind::Function { .. }))
+		.count();
+	let inside = i32::try_from((level as usize).saturating_sub(below)).unwrap_or(i32::MAX / 2);
+	// A function trap (no text) enters its own function first.
+	let base = if src.is_empty() { -1 } else { -2 };
+	Some(base - inside)
 }
 
 /// zsh `zexit` while the shell exits (`shell_exiting == -1`, builtin.c
@@ -9850,6 +10522,7 @@ fn zsh_exiting_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32
 	if matches!(vp.frames[target].kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
 		end_trap_action(k, vp, cx, target);
 	} else {
+		forced_return(vp, target);
 		zsh_leave(k, vp, cx, target);
 	}
 }
@@ -9966,10 +10639,12 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, loo
 		// zsh runs a `-c` string (`execstring`) and a subshell's list with
 		// `execlist`'s `exiting` set: at their end `dotrap(SIGEXIT)` does
 		// nothing while the error is set, and the trap is then dropped
-		// (exec.c), so the exit that follows runs none. A script file or
-		// standard input ends in `loop`, and `zexit` clears the error
-		// before it runs the trap.
-		if super::nested::in_subshell(cx.store, vp) || runs_c(cx, vp) {
+		// (exec.c:1597), so the exit that follows runs none. Once a DEBUG
+		// trap cleared `exiting` ([`zsh_not_exiting`]) it is left: a `-c`
+		// string's `zexit` runs it, a subshell leaves (`_realexit`) without.
+		// A script file or standard input ends in `loop`, and `zexit` clears
+		// the error before it runs the trap.
+		if super::nested::in_subshell(cx.store, vp) || (runs_c(cx, vp) && !zsh_not_exiting(vp)) {
 			spend_exit_trap(vp);
 		}
 		exit_shell(k, vp, cx, status, Jump::Other);
@@ -10102,7 +10777,12 @@ fn run_func_trap(
 	let number = builtins::trap::zsh_number(key, k.engine.config().platform);
 	let line = current_line(vp);
 	// A lost body leaves the empty trap frame, which ends at once.
-	command::call_record(k, vp, cx, name, &rec, vec![BString::from(number.to_string())], line);
+	let args = vec![BString::from(number.to_string())];
+	if !command::call_record(k, vp, cx, name, &rec, args, line, None)
+		&& let Some(frame) = vp.frames.last_mut()
+	{
+		no_direct_call(frame);
+	}
 	true
 }
 

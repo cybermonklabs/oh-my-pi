@@ -166,6 +166,17 @@ pub fn take_realexit(vp: &mut Vproc) {
 	take_exit(vp);
 }
 
+/// A fork's process becomes the external or runs the `( … )` it ends with
+/// (zsh's `last1`, [`crate::bash::vm::killed::zsh_fork_exec`]): it leaves
+/// with that one's status, not `exit_val` nor a pending `exit`'s
+/// ([`take_realexit`]).
+pub fn exec_ends_fork(vp: &mut Vproc) {
+	if let Some(z) = vp.zsh.as_deref_mut() {
+		z.exit_val = None;
+		z.exit_pending = None;
+	}
+}
+
 /// zsh `entersubsh` for `child`, a fork of `parent`: the child keeps
 /// `exit_pending` and `exit_level` (counted here from the fork, as the
 /// parent's function frames are not the child's) and `shell_exiting`, and
@@ -260,12 +271,14 @@ pub fn at_base(vp: &Vproc) -> bool {
 		.is_some_and(|z| z.step != Step::Done && vp.frames.len() == z.depth as usize + 1)
 }
 
-/// A new run of the root starts afresh (its end runs the hooks again).
+/// A new run of the root starts afresh (its end runs the hooks again, and
+/// its list starts with `execlist`'s `exiting` set).
 pub fn reset(vp: &mut Vproc) {
 	if let Some(z) = vp.zsh.as_deref_mut() {
 		z.zexit = None;
 		z.exit_from_function = false;
 		z.exit_val = None;
+		z.not_exiting = false;
 	}
 }
 

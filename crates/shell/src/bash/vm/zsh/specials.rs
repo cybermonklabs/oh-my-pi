@@ -984,14 +984,17 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 					if f.is_empty() {
 						continue;
 					}
-					let at_entry = match state::scope_zsh(ex.cx.store, ex.vp, i)? {
+					let zsh = state::scope_zsh(ex.cx.store, ex.vp, i)?;
+					let at_entry = match &zsh {
 						Some(z) if !z.restore_sticky => z.opts.get(ZshOpt::Functionargzero),
 						_ => {
 							state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Functionargzero)?
 						},
 					};
 					if at_entry {
-						return scalar(f);
+						// The call's first word when not the name
+						// (`command_not_found_handler`'s command).
+						return scalar(zsh.and_then(|z| z.argzero).unwrap_or(f));
 					}
 				}
 			}

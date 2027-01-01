@@ -146,6 +146,7 @@ fn zsh_scope_sample() -> ZshScope {
 		keep_underscore: true,
 		underscore: Some(bytes(b"last\xff")),
 		specials: vec![bytes(b"SECONDS")],
+		argzero: Some(bytes(b"cmd\xff")),
 	}
 }
 

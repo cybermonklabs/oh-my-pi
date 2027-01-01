@@ -1072,10 +1072,15 @@ impl Lower {
 			st::CommandKind::Subshell(body) => {
 				self.node(cid, NodeKind::Subshell, cspan);
 				// bash may run the simple command that ends the list with
-				// `exec` in the subshell's process ([`Unit::tails`]).
-				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Bash {
+				// `exec` in the subshell's process, zsh the command its `last1`
+				// reaches ([`Unit::tails`]).
+				{
 					let mut tail = Vec::new();
-					bash_tails(body, &mut tail);
+					if self.unit.mode.dialect() == crate::bash::ids::Dialect::Bash {
+						bash_tails(body, &mut tail);
+					} else {
+						zsh_tails(body, &mut tail);
+					}
 					for node in tail {
 						if let Err(at) = self.unit.tails.binary_search(&node) {
 							self.unit.tails.insert(at, node);
