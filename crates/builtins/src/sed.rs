@@ -9920,7 +9920,6 @@ fn process_file(
 				_ => panic!("invalid command code"),
 			} // match
 			// No command leaves the spaces past the limit together.
-			check_held(pattern.held_len(), context)?;
 			// Advance to next command.
 			current.clone_from(&command.next);
 		}
