@@ -9550,7 +9550,7 @@ fn zsh_exit_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 		&& at > target
 	{
 		let owner = exit_owner(vp, at);
-		if owner.is_none() || kill_waits(&vp.frames[at - 1]) {
+		if owner.is_none() {
 			if run_always(k, vp, cx, at, TryEnd::Exit(status)) {
 				return;
 			}
