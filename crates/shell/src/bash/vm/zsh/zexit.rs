@@ -262,6 +262,17 @@ pub fn spend(vp: &mut Vproc) {
 	}
 }
 
+/// [`start`] with the interrupt set (zsh `errflag` after the `EXIT` trap
+/// `zexit` ran): the hook functions it calls run no command, so only the
+/// modules' exit hooks run.
+pub fn skip_functions(vp: &mut Vproc) {
+	if let Some(z) = vp.zsh.as_deref_mut().and_then(|z| z.zexit.as_mut())
+		&& z.step == Step::Zshexit
+	{
+		z.step = Step::Modules;
+	}
+}
+
 /// The base frame is on top: the next step runs.
 #[inline]
 pub fn at_base(vp: &Vproc) -> bool {
@@ -279,6 +290,9 @@ pub fn reset(vp: &mut Vproc) {
 		z.exit_from_function = false;
 		z.exit_val = None;
 		z.not_exiting = false;
+		z.list_not_exiting = None;
+		z.exiting_items.clear();
+		z.break_after = None;
 	}
 }
 
@@ -420,8 +434,11 @@ fn modules(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<WaitKey> {
 		.and_then(|z| z.zexit.as_mut())
 		.expect("zexit under way");
 	z.step = Step::Done;
-	let (exit, depth) = (z.exit, z.depth as usize);
-	while vp.frames.len() > depth {
+	let exit = z.exit;
+	// The shell ends: every frame goes, those below the base frame too
+	// when the hooks started where the shell stood (`exit`'s own `zexit`,
+	// above the frames it leaves).
+	while !vp.frames.is_empty() {
 		pop_frame(&mut k.root, cx.store, vp);
 	}
 	vp.status = exit;

@@ -223,6 +223,11 @@ pub struct Expander<'e, 'c> {
 	/// which bash does not expand as an assignment's value
 	/// (`a=([0]=${v:-a:~u})` keeps `~u`).
 	indexed_element: bool,
+	/// The word being expanded is a redirection's target
+	/// ([`super::proc::Slot::Redirs`]): a zsh process substitution there is
+	/// `getpipe`'s, one the shell waits for only when it runs the command
+	/// itself ([`super::exec::start_zsh_procsub`]).
+	pub redirection: Option<super::exec::RedirSite>,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -316,6 +321,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			assign_operand: false,
 			rhs_word: false,
 			indexed_element: false,
+			redirection: None,
 		}
 	}
 

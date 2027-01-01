@@ -128,6 +128,7 @@ fn lower_command(
 	if mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		zsh_tails(cc.list(), &mut l.unit.tails);
 		l.unit.tails.sort_unstable();
+		zsh_exiting(cc.list(), &mut l.exiting);
 	} else {
 		bash_tails(cc.list(), &mut l.unit.tails);
 	}
@@ -230,6 +231,93 @@ fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 		st::CommandKind::Try(t) => zsh_tails(t.always(), out),
 		st::CommandKind::For(f) => zsh_tails(f.body(), out),
 		_ => {},
+	}
+}
+
+/// zsh's `execlist` with `exiting` set, which runs the `EXIT` trap as the
+/// list ends (exec.c:1597-1601): from `list` (a `-c` string's, a `( … )`'s,
+/// a substitution's, or the body of a compound command a fork runs as its
+/// whole command) on through `last1` (`execpline`, `execcmd_exec`'s
+/// `do_exec`) into the compound commands that end it, as [`zsh_tails`]
+/// follows it: of the last list item, unless it runs in the background,
+/// its and-or list's last pipeline, with no `!` or `time`; of that, its
+/// last stage, which zsh runs in the shell ([`zsh_exiting_body`]). Into
+/// `out`: the and-or lists of each such list (their list markers), each
+/// such list that is empty (`{ }`: its [`Op::LIST_EMPTY`] marker) and each
+/// pipeline of more than one stage whose last stage goes on with it.
+fn zsh_exiting(list: st::List<'_>, out: &mut Exiting) {
+	let items = list.items();
+	let Some(last) = items.last() else {
+		insert_node(&mut out.empty, list.node());
+		return;
+	};
+	for item in &items {
+		insert_node(&mut out.ids, item.and_or().id().0);
+	}
+	if matches!(last.sep(), syn::Sep::Amp | syn::Sep::Disown) {
+		return;
+	}
+	let ao = last.and_or();
+	let p = ao.rest().last().map_or_else(|| ao.first(), |(_, p)| p);
+	if p.bang() || p.time().is_some() {
+		return;
+	}
+	let stages = p.stages();
+	if stages.len() > 1 {
+		insert_node(&mut out.ids, p.id().0);
+	}
+	if let Some(cmd) = stages.last() {
+		zsh_exiting_body(cmd, out);
+	}
+}
+
+/// The `execlist` `exiting` chains of a unit found so far
+/// ([`zsh_exiting`]), whose list markers and `Spawn`s get
+/// [`Op::EXITING`].
+#[derive(Default)]
+struct Exiting {
+	/// The node ids, sorted, of the chains' and-or lists and pipelines.
+	ids:   Vec<u32>,
+	/// The tree indexes, sorted, of the chains' empty lists (a list
+	/// carries no node id).
+	empty: Vec<u32>,
+}
+
+/// The lists `cmd` runs with `execlist`'s `exiting` when zsh runs it with
+/// `do_exec` ([`zsh_exiting`]): the body of a `{ }`, the always-list of a
+/// `try` (`exectry`; not its try-list), every branch of an `if` (not a
+/// condition), each `case` arm that ends with `;;` (`;&` and `;|` run on)
+/// and the body of a `for` over words (`execfor`: on its last word only,
+/// which the run decides; not `for ((…))`). A `( … )`'s body is a chain of
+/// its own.
+fn zsh_exiting_body(cmd: st::Command<'_>, out: &mut Exiting) {
+	match cmd.kind() {
+		st::CommandKind::Brace(body) => zsh_exiting(body, out),
+		st::CommandKind::If(i) => {
+			for arm in i.arms() {
+				zsh_exiting(arm.body, out);
+			}
+			if let Some(body) = i.else_body() {
+				zsh_exiting(body, out);
+			}
+		},
+		st::CommandKind::Case(c) => {
+			for arm in c.arms() {
+				if arm.term() == syn::CaseTerm::Break {
+					zsh_exiting(arm.body(), out);
+				}
+			}
+		},
+		st::CommandKind::Try(t) => zsh_exiting(t.always(), out),
+		st::CommandKind::For(f) => zsh_exiting(f.body(), out),
+		_ => {},
+	}
+}
+
+/// Insert `node` into the sorted `out` once.
+fn insert_node(out: &mut Vec<u32>, node: u32) {
+	if let Err(at) = out.binary_search(&node) {
+		out.insert(at, node);
 	}
 }
 
@@ -710,6 +798,8 @@ struct Lower {
 	/// The next pipeline is a background job's body. A fork consumes this
 	/// flag: commands lowered inside the fork are no longer asynchronous.
 	async_job:     bool,
+	/// zsh: the `execlist` `exiting` chains found so far.
+	exiting:       Exiting,
 }
 
 /// The line starts of a unit's source (unit-relative offsets), scanned on
@@ -783,6 +873,7 @@ impl Lower {
 			dq: false,
 			arith: false,
 			async_job: false,
+			exiting: Exiting::default(),
 		}
 	}
 
@@ -832,17 +923,33 @@ impl Lower {
 		// zsh `execlist`: an empty list (`do done`, `{ }`) returns status 0.
 		if list.items().is_empty() && self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			self.emit(Opcode::SetStatus, 0, 0, 0);
+			// In an `execlist` `exiting` chain the `EXIT` trap still runs as
+			// the empty list ends (exec.c:1597).
+			if self.exiting.empty.binary_search(&list.node()).is_ok() {
+				let at = self.emit(Opcode::Nop, Op::LAST_ITEM, Op::LIST_EMPTY, 0);
+				self.unit.ops[at as usize].flags |= Op::EXITING;
+			}
 			return Ok(());
 		}
 		let zsh = self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
-		for item in list.items() {
+		let items = list.items().len();
+		for (i, item) in list.items().into_iter().enumerate() {
 			let ao = item.and_or();
 			let ao_id = ao.id().0;
 			let sep = item.sep();
+			// The list's markers in an `execlist` `exiting` chain.
+			let exiting = if zsh && self.exiting.ids.binary_search(&ao_id).is_ok() {
+				Op::EXITING
+			} else {
+				0
+			};
 			// zsh `execlist` runs the DEBUG trap before (`DEBUG_BEFORE_CMD`)
 			// or after each list: a `Nop` with `b` 1 marks its start (`a` the
 			// end marker, where a skipped list goes), one with `b` 2 its end.
 			let start = zsh.then(|| self.emit(Opcode::Nop, 0, Op::LIST_START, ao_id));
+			if let Some(start) = start {
+				self.unit.ops[start as usize].flags |= exiting;
+			}
 			if matches!(sep, syn::Sep::Amp | syn::Sep::Disown) {
 				let spawn = self.unit.spawns.len() as u32;
 				self.unit.spawns.push(SpawnIr {
@@ -868,6 +975,17 @@ impl Lower {
 					self.unit.ops[at as usize].flags |= Op::NEGATED;
 				}
 				let exit_trap = self.job_exit_trap(ao);
+				// zsh forks the job with `last1`: the compound command that is
+				// its whole command runs its lists with `exiting`, and so does
+				// the last stage of a pipeline that is its whole command, which
+				// the job runs itself (its `Spawn` flagged).
+				if zsh && ao.rest().len() == 0 {
+					let p = ao.first();
+					match p.stages().one() {
+						Some(cmd) => zsh_exiting_body(cmd, &mut self.exiting),
+						None => insert_node(&mut self.exiting.ids, p.id().0),
+					}
+				}
 				self.async_job = true;
 				let res = self.and_or(ao);
 				self.async_job = false;
@@ -882,7 +1000,13 @@ impl Lower {
 				self.and_or(ao)?;
 			}
 			if let Some(start) = start {
-				let end = self.emit(Opcode::Nop, 0, Op::LIST_END, ao_id);
+				let last = if exiting != 0 && i + 1 == items {
+					Op::LAST_ITEM
+				} else {
+					0
+				};
+				let end = self.emit(Opcode::Nop, last, Op::LIST_END, ao_id);
+				self.unit.ops[end as usize].flags |= exiting;
 				self.patch_a(start, end);
 			}
 		}
@@ -956,7 +1080,19 @@ impl Lower {
 				stages: Vec::new(),
 				end:    0,
 			});
-			self.emit(Opcode::Spawn, spawn, 0, pid);
+			let at = self.emit(Opcode::Spawn, spawn, 0, pid);
+			if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+				if self.exiting.ids.binary_search(&pid).is_ok() {
+					self.unit.ops[at as usize].flags |= Op::EXITING;
+				}
+				// zsh forks each stage but the last with `last1`, and the last
+				// in a fork of its own when the job is a background one: the
+				// compound command that is a stage's whole command runs its
+				// lists with `exiting` there.
+				for stage in stages {
+					zsh_exiting_body(stage, &mut self.exiting);
+				}
+			}
 			let mut irs = Vec::with_capacity(stages.len());
 			for stage in stages {
 				irs.push(StageIr {
@@ -1080,6 +1216,8 @@ impl Lower {
 						bash_tails(body, &mut tail);
 					} else {
 						zsh_tails(body, &mut tail);
+						// zsh `execsubsh`: the body runs with `exiting`.
+						zsh_exiting(body, &mut self.exiting);
 					}
 					for node in tail {
 						if let Err(at) = self.unit.tails.binary_search(&node) {
@@ -1374,6 +1512,9 @@ impl Lower {
 				});
 				self.emit(Opcode::Spawn, spawn, 0, id);
 				let entry = self.here();
+				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					zsh_exiting_body(c.body(), &mut self.exiting);
+				}
 				self.command(c.body())?;
 				self.emit(Opcode::SubExit, 0, 0, id);
 				let end = self.here();
@@ -1437,6 +1578,8 @@ impl Lower {
 			dq:            false,
 			arith:         false,
 			async_job:     false,
+			// zsh runs a function's body with no `exiting` (`runshfunc`).
+			exiting:       Exiting::default(),
 		};
 		sub.command(cmd)?;
 		sub.emit(Opcode::End, 0, 0, root);
@@ -1943,6 +2086,10 @@ impl Lower {
 			},
 			st::Part::Param(p) => out.push(Part::Param(Box::new(self.param(p, quoted)?))),
 			st::Part::Comsub(c) => {
+				// zsh `getoutput` runs the body with `exiting` (`execode`).
+				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					zsh_exiting(c.body(), &mut self.exiting);
+				}
 				let entry = self.block(c.body())?;
 				let ck = c.kind();
 				let kind = match ck {
@@ -1974,6 +2121,10 @@ impl Lower {
 			},
 			st::Part::Arith(a) => out.push(Part::Arith { text: a.src().into(), quoted }),
 			st::Part::ProcSub(p) => {
+				// zsh `getproc` runs the body with `exiting` (`execode`).
+				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					zsh_exiting(p.body(), &mut self.exiting);
+				}
 				let entry = self.block(p.body())?;
 				out.push(Part::ProcSub { entry, output: p.output() });
 			},

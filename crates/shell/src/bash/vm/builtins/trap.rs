@@ -234,7 +234,8 @@ pub fn start_scope(
 	store: &mut dyn StateStore,
 	vp: &mut Vproc,
 ) -> Result<Vec<(TrapKey, Option<Record>)>, StoreError> {
-	if vp.trap_frames != 0 {
+	// zsh `starttrapscope` under `intrap`, a fork of a trap action's too.
+	if crate::bash::vm::exec::zsh_in_trap(vp) {
 		return Ok(Vec::new());
 	}
 	let Some(rec) = current(root, store, vp, TrapKey::Exit)? else {
@@ -288,7 +289,7 @@ pub fn end_scope(
 	vp: &mut Vproc,
 	traps: Vec<(TrapKey, Option<Record>)>,
 ) -> Result<(), StoreError> {
-	if vp.trap_frames == 0 {
+	if !crate::bash::vm::exec::zsh_in_trap(vp) {
 		let rec = current(root, store, vp, TrapKey::Exit)?;
 		if rec.is_some() && !exit_posix(root, store, vp, rec.as_ref())? {
 			clear(root, store, vp, TrapKey::Exit);
