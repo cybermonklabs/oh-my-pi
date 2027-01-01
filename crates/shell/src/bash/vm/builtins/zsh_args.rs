@@ -370,6 +370,20 @@ impl ZPat {
 /// `tokenize` + `patcompile(…, PAT_STATIC, …)`). `Ok(None)` after
 /// queuing `bad pattern: TEXT` under the builtin's name.
 pub fn pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, Need> {
+	pattern_arg_warn(ctx, text, Some("bad pattern: "))
+}
+
+/// [`pattern_arg`] with the warning's text before the pattern given
+/// (`bin_unset -m` has `bad pattern : `), or no warning (`None`: zsh's
+/// `zwarnnam` prints nothing while an error is set).
+///
+/// # Errors
+/// As [`pattern_arg`].
+pub fn pattern_arg_warn(
+	ctx: &mut Ctx<'_, '_>,
+	text: &[u8],
+	warn: Option<&str>,
+) -> Result<Option<ZPat>, Need> {
 	let mut t = tok::metafy(text);
 	tokenize(&mut t);
 	let r = zx(ctx, |ex| {
@@ -380,7 +394,9 @@ pub fn pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, N
 	if let Ok(p) = r {
 		Ok(Some(p))
 	} else {
-		ctx.usage(format!("bad pattern: {}", bstr::BStr::new(text)));
+		if let Some(w) = warn {
+			ctx.usage(format!("{w}{}", bstr::BStr::new(text)));
+		}
 		Ok(None)
 	}
 }

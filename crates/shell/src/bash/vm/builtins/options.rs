@@ -48,15 +48,7 @@ const fn target_mode(cur: ModeId, name: &[u8]) -> ModeId {
 /// option`.
 pub fn dosetopt(ctx: &mut Ctx<'_, '_>, opt: ZshOpt, on: bool) -> Result<bool, Need> {
 	let cur = ctx.zsh_option(opt)?;
-	let interactive = match opt {
-		ZshOpt::Exec => ctx.zsh_option(ZshOpt::Interactive)?,
-		ZshOpt::Zle => {
-			ctx.zsh_option(ZshOpt::Interactive)?
-				&& crate::bash::vm::jobctl::shtty_file(ctx.k).is_some()
-		},
-		_ => false,
-	};
-	if opt.fixed(cur, on, interactive) {
+	if fixed(ctx, opt, cur, on)? {
 		return Ok(false);
 	}
 	// zsh: `monitor` comes on only with a terminal to take over.
@@ -68,7 +60,49 @@ pub fn dosetopt(ctx: &mut Ctx<'_, '_>, opt: ZshOpt, on: bool) -> Result<bool, Ne
 		return Ok(false);
 	}
 	ctx.set_zsh_option(opt, on)?;
+	// zsh `restrictparam` over `rparams` as `restricted` comes on.
+	if opt == ZshOpt::Restricted && on && !cur {
+		crate::bash::vm::zsh::params::restrict_params(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
+	}
 	Ok(true)
+}
+
+/// Whether zsh `dosetopt` refuses to change `opt` from `cur` to `on`
+/// ([`ZshOpt::fixed`]).
+fn fixed(ctx: &mut Ctx<'_, '_>, opt: ZshOpt, cur: bool, on: bool) -> Result<bool, Need> {
+	let interactive = match opt {
+		ZshOpt::Exec => ctx.zsh_option(ZshOpt::Interactive)?,
+		ZshOpt::Zle => {
+			ctx.zsh_option(ZshOpt::Interactive)?
+				&& crate::bash::vm::jobctl::shtty_file(ctx.k).is_some()
+		},
+		_ => false,
+	};
+	Ok(opt.fixed(cur, on, interactive))
+}
+
+/// zsh `parseopts` for `emulate`, whose `dosetopt` runs as each option is
+/// read: one that cannot change is reported (`can't change option:
+/// NAME`, `shown` as written) and left out; `restricted` coming on
+/// restricts its parameters at once (zsh `restrictparam`), `-c` or not.
+fn emulate_opt(
+	ctx: &mut Ctx<'_, '_>,
+	on: &mut Vec<ZshOpt>,
+	off: &mut Vec<ZshOpt>,
+	opt: ZshOpt,
+	value: bool,
+	shown: &str,
+) -> Result<(), Need> {
+	let cur = ctx.zsh_option(opt)?;
+	if fixed(ctx, opt, cur, value)? {
+		ctx.usage(format!("can't change option: {shown}"));
+		return Ok(());
+	}
+	if opt == ZshOpt::Restricted && value && !cur {
+		crate::bash::vm::zsh::params::restrict_params(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
+	}
+	note(on, off, opt, value);
+	Ok(())
 }
 
 /// `setopt`/`unsetopt` without arguments (zsh `printoptionnode` over every
@@ -301,7 +335,8 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 							ctx.err(Diag::NoSuchOption { name });
 							return done(1);
 						};
-						note(&mut on, &mut off, opt, value != inv);
+						let shown = name.to_string();
+						emulate_opt(ctx, &mut on, &mut off, opt, value != inv, &shown)?;
 					}
 					break;
 				},
@@ -310,7 +345,8 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						ctx.usage(format!("bad option: -{}", char::from(ch)));
 						return done(1);
 					};
-					note(&mut on, &mut off, opt, value != inv);
+					let shown = format!("-{}", char::from(ch));
+					emulate_opt(ctx, &mut on, &mut off, opt, value != inv, &shown)?;
 				},
 				_ => {
 					ctx.usage(format!("bad option: -{}", char::from(ch)));
@@ -355,6 +391,22 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	apply_listed(ctx, &on, &off, &bash_opts)?;
 	ctx.vp
 		.set_sticky(Some(Sticky { mode: target, full: reset, on, off }));
+	// What the option changes reported is `emulate`'s, under its name and
+	// line (`zsh:emulate:1: can't change option: restricted`), and out
+	// before the command runs (zsh `parseopts` prints it): queued now,
+	// before the eval frame would name the site `(eval)`.
+	for c in std::mem::take(&mut ctx.chunks) {
+		use crate::bash::vm::proc::PendingWrite;
+		let write = match c {
+			super::Chunk::Diag(d) => {
+				crate::bash::vm::zle::display::trash_for_message(ctx.k, ctx.cx, ctx.vp);
+				PendingWrite::new(2, ctx.k.render_diag(ctx.cx, ctx.vp, ctx.line, &d).into())
+			},
+			super::Chunk::Out(fd, b) => PendingWrite::new(fd, b.into()),
+			super::Chunk::Cont(id) => PendingWrite::then_continue(id),
+		};
+		ctx.vp.out.push_back(write);
+	}
 	// The command runs as `eval` text in the new mode (zsh's `eval`:
 	// `(eval)` diagnostics, lines from 1).
 	ctx.vp.status = 0;
