@@ -255,7 +255,7 @@ pub struct VprocRare {
 	/// expression the [`COMMAND_OP`] value of [`Vproc::command`] points at,
 	/// when the expression had something to expand: bash prints it after
 	/// `expand_arith_string` (`eval_arith_for_expr`), as `((TEXT))`. `None`
-	/// for any other command, whose text is its source.
+	/// for any other command ([`Vproc::command_text`]).
 	pub arith_command:   Option<BString>,
 	/// bash: the pipeline stages a `break` or `continue` from a stage's DEBUG
 	/// trap left running ([`LeftStage`]). bash forks each stage up to the one
@@ -1935,23 +1935,20 @@ pub const COMMAND_OP: u32 = 1 << 31;
 /// The text bash's `print_for_command_head`, `print_select_command_head`,
 /// `print_case_command_head` and `print_arith_command` leave in
 /// `the_printed_command` for the header op at `pc`: `for NAME in WORDS`
-/// (`select`), each word's source text after one space (`"$@"` for a list
-/// left out); `case WORD in `; an arithmetic `for` expression as `((EXPR))`
-/// with its leading blanks gone (bash's parser splits the header so; an empty
-/// one is `1`). bash prints an arithmetic `for` expression after expanding
-/// it: this source text is that text only when there was nothing to expand
-/// (else [`VprocRare::arith_command`]).
+/// (`select`), each word as bash stores it ([`word_text`]) after one space
+/// (`"$@"` for a list left out); `case WORD in `; an arithmetic `for`
+/// expression as `((EXPR))` with its leading blanks gone (bash's parser
+/// splits the header so; an empty one is `1`). bash prints an arithmetic
+/// `for` expression after expanding it: this source text is that text only
+/// when there was nothing to expand (else [`VprocRare::arith_command`]).
 pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
 	let Some(&op) = unit.ops.get(pc as usize) else {
 		return Vec::new();
 	};
-	let src = |w: u32| -> &[u8] {
-		unit
-			.words
-			.get(w as usize)
-			.and_then(|w| unit.nodes.get(w.node as usize))
-			.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
-			.unwrap_or_default()
+	let src = |w: u32, text: &mut Vec<u8>| {
+		if let Some(w) = unit.words.get(w as usize) {
+			word_text(unit, w.node, text);
+		}
 	};
 	let mut text = Vec::new();
 	match op.code {
@@ -1966,7 +1963,7 @@ pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
 		},
 		Opcode::CaseWord => {
 			text.extend_from_slice(b"case ");
-			text.extend_from_slice(src(op.a));
+			src(op.a, &mut text);
 			text.extend_from_slice(b" in ");
 		},
 		Opcode::ForIn | Opcode::ForNext => {
@@ -2001,7 +1998,7 @@ pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
 					if i > 0 {
 						text.push(b' ');
 					}
-					text.extend_from_slice(src(w));
+					src(w, &mut text);
 				}
 			}
 		},
@@ -2010,12 +2007,100 @@ pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
 	text
 }
 
+/// Which node of the syntax of bash unit `unit` is its node `node`, of
+/// tree kind `kind` ([`restored_node`]). `None` for a zsh unit or a node
+/// the syntax lacks.
+fn syntax_node(
+	unit: &Unit,
+	kind: crate::bash::syntax::tree::K,
+	node: u32,
+) -> Option<(Arc<crate::bash::trace::syntax::UnitSyntax>, u32)> {
+	if unit.mode.dialect() != crate::bash::ids::Dialect::Bash {
+		return None;
+	}
+	restored_node(unit, kind, node)
+}
+
+/// Which node of the syntax of `unit` is its node `node`, of tree kind
+/// `kind`: the syntax the engine kept for the unit, or restored from its
+/// source (with the aliases it used) the first time and then kept with it
+/// (`BASH_COMMAND` reads it at each command). A deferred function body
+/// keeps its parser offset; a re-parsed unit does not. `None` for a node
+/// the syntax lacks.
+fn restored_node(
+	unit: &Unit,
+	kind: crate::bash::syntax::tree::K,
+	node: u32,
+) -> Option<(Arc<crate::bash::trace::syntax::UnitSyntax>, u32)> {
+	let info = unit.nodes.get(node as usize)?;
+	let syntax = match unit.trace_syntax.get() {
+		Some(syntax) => Arc::clone(syntax),
+		None => {
+			let restored = Arc::new(crate::bash::trace::syntax::UnitSyntax::restore(unit)?);
+			Arc::clone(unit.trace_syntax.get_or_init(|| restored))
+		},
+	};
+	let at = syntax.tree.tree.nodes.iter().position(|n| {
+		n.kind == kind
+			&& n.id == node
+			&& ((n.lo, n.hi) == (info.lo, info.hi)
+				|| (n.lo.checked_sub(syntax.offset), n.hi.checked_sub(syntax.offset))
+					== (Some(info.lo), Some(info.hi)))
+	})?;
+	Some((syntax, at as u32))
+}
+
+/// zsh's `$ZSH_DEBUG_CMD` for the list at syntax node `node` of zsh unit
+/// `unit`, when the unit used aliases or was read from alias text an
+/// earlier command left: printed from the unit's syntax, where they are
+/// expanded ([`crate::bash::syntax::zsh::and_or_text`]). `None` for
+/// another unit (the text of its source is the same) or a list the syntax
+/// lacks.
+pub(super) fn zsh_list_text(unit: &Unit, node: u32) -> Option<Vec<u8>> {
+	if unit.aliases.is_empty() && unit.carried_syntax.is_none() {
+		return None;
+	}
+	let (syntax, at) = restored_node(unit, crate::bash::syntax::tree::K::AndOr, node)?;
+	Some(crate::bash::syntax::zsh::and_or_text(crate::bash::syntax::tree::AndOr::at(
+		&syntax.tree.tree,
+		at,
+	)))
+}
+
+/// Appends to `out` the text bash stores for the word at syntax node `node`
+/// of `unit` (command substitutions re-printed by the parser, `$'…'` decoded
+/// in single quotes, `$"…"` as `"…"`), as `ambiguous redirect` and
+/// `BASH_COMMAND` name it; its source text in zsh and where the unit's
+/// syntax lacks it.
+pub(super) fn word_text(unit: &Unit, node: u32, out: &mut Vec<u8>) {
+	if let Some((syntax, at)) = syntax_node(unit, crate::bash::syntax::tree::K::Word, node) {
+		crate::bash::syntax::word_text(crate::bash::syntax::Word::at(&syntax.tree.tree, at), out);
+	} else if let Some(n) = unit.nodes.get(node as usize) {
+		out.extend_from_slice(
+			unit
+				.source
+				.get(n.lo as usize..n.hi as usize)
+				.unwrap_or_default(),
+		);
+	}
+}
+
+/// bash's text for the command at syntax node `node` of `unit`
+/// ([`crate::bash::syntax::command_line_text`]). `None` for a zsh unit or a
+/// command the unit's syntax lacks: its source text stands.
+fn printed_command(unit: &Unit, node: u32) -> Option<Vec<u8>> {
+	let (syntax, at) = syntax_node(unit, crate::bash::syntax::tree::K::Command, node)?;
+	crate::bash::syntax::command_line_text(crate::bash::syntax::Command::at(&syntax.tree.tree, at))
+}
+
 impl Vproc {
-	/// `BASH_COMMAND`: the source text of the current command, or the
-	/// header bash prints for a `for`, `select` or `case` command or an
-	/// arithmetic `for` expression ([`header_text`], the expanded text of
-	/// an expression that had something to expand:
-	/// [`VprocRare::arith_command`]).
+	/// `BASH_COMMAND`: the current command as bash prints it (a simple
+	/// command, `[[ … ]]` or `(( … ))`:
+	/// [`crate::bash::syntax::command_line_text`]; the source text where the
+	/// unit's syntax lacks it, and in zsh), or the header bash prints for a
+	/// `for`, `select` or `case` command or an arithmetic `for` expression
+	/// ([`header_text`], the expanded text of an expression that had something
+	/// to expand: [`VprocRare::arith_command`]).
 	pub fn command_text(&self) -> std::borrow::Cow<'_, [u8]> {
 		let Some((unit, at)) = self.command.as_ref() else {
 			return std::borrow::Cow::Borrowed(&[]);
@@ -2025,6 +2110,9 @@ impl Vproc {
 				return std::borrow::Cow::Borrowed(text.as_slice());
 			}
 			return std::borrow::Cow::Owned(header_text(unit, at & !COMMAND_OP));
+		}
+		if let Some(text) = printed_command(unit, *at) {
+			return std::borrow::Cow::Owned(text);
 		}
 		std::borrow::Cow::Borrowed(
 			unit

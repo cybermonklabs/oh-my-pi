@@ -22,7 +22,7 @@ pub use self::{
 		parse_subst_string, parsestr, skipparens, tokstring, zle_curcmd,
 	},
 	text::{
-		body_text, command_text, function_text, function_text_expand, getjobtext, getpermtext,
-		herestring_word, list_text, quoted_name, reindent_function, source_body_text,
+		and_or_text, body_text, command_text, function_text, function_text_expand, getjobtext,
+		getpermtext, herestring_word, list_text, quoted_name, reindent_function, source_body_text,
 	},
 };

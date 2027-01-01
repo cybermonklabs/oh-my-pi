@@ -375,7 +375,13 @@ mod native {
 						V::Arr(
 							cc.aliases
 								.iter()
-								.map(|a| V::Obj(vec![("name", s(&a.name)), ("value", s(&a.value))]))
+								.map(|a| {
+									let mut f = vec![("name", s(&a.name)), ("value", s(&a.value))];
+									if a.global {
+										f.push(("global", V::Bool(true)));
+									}
+									V::Obj(f)
+								})
 								.collect(),
 						),
 					),

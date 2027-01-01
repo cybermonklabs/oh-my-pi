@@ -767,7 +767,79 @@ fn regular_global_and_suffix_aliases() {
 		.next_command()
 		.unwrap()
 		.unwrap();
-	assert_eq!(cc.aliases, [AliasUse { name: b"ll".to_vec(), value: b"echo -l".to_vec() }]);
+	assert_eq!(cc.aliases, [AliasUse {
+		name:   b"ll".to_vec(),
+		value:  b"echo -l".to_vec(),
+		global: false,
+	}]);
+	// A suffix alias records the text read in place of the word.
+	let cc = Parser::new(b"foo.txt\n", zf(), &t)
+		.next_command()
+		.unwrap()
+		.unwrap();
+	assert_eq!(cc.aliases, [AliasUse {
+		name:   b"foo.txt".to_vec(),
+		value:  b"vim foo.txt".to_vec(),
+		global: false,
+	}]);
+	// A global alias records that it is one.
+	let cc = Parser::new(b"echo a G\n", zf(), &t)
+		.next_command()
+		.unwrap()
+		.unwrap();
+	assert_eq!(cc.aliases, [AliasUse {
+		name:   b"G".to_vec(),
+		value:  b"| wc".to_vec(),
+		global: true,
+	}]);
+}
+
+/// Only the substitutions a parse recorded, as a restore of its unit looks
+/// them up: a global alias in any word position, the others where a command
+/// word may stand.
+struct Recorded(Vec<AliasUse>);
+
+impl Recorded {
+	fn find(&self, name: &[u8], global: bool) -> Option<&[u8]> {
+		self
+			.0
+			.iter()
+			.find(|a| a.global == global && a.name == name)
+			.map(|a| a.value.as_slice())
+	}
+}
+
+impl AliasLookup for Recorded {
+	fn alias(&self, name: &[u8]) -> Option<&[u8]> {
+		self.find(name, false)
+	}
+
+	fn global_alias(&self, name: &[u8]) -> Option<&[u8]> {
+		self.find(name, true)
+	}
+}
+
+#[test]
+fn recorded_alias_uses_reproduce_the_parse() {
+	let t = Table {
+		reg: vec![(b"ll", b"echo -l"), (b"a", b"b "), (b"b", b"c")],
+		global: vec![(b"G", b"| wc")],
+		suffix: vec![(b"txt", b"vim")],
+		..Table::default()
+	};
+	for src in [&b"ll x G\n"[..], b"echo a G\n", b"foo.txt a\n", b"a b\n", b"echo ll\n"] {
+		let first = Parser::new(src, zf(), &t).next_command().unwrap().unwrap();
+		let replay = Recorded(first.aliases.clone());
+		let again = Parser::new(src, zf(), &replay)
+			.next_command()
+			.unwrap()
+			.unwrap();
+		assert_eq!(again.aliases, first.aliases, "{src:?}");
+		assert_eq!(again.node_count, first.node_count, "{src:?}");
+		let text =
+			|cc: &CompleteCommand| zsh::and_or_text(cc.list().items().first().unwrap().and_or());
+		assert_eq!(bstr::BStr::new(&text(&again)), bstr::BStr::new(&text(&first)), "{src:?}");
+	}
 }
 
 #[test]

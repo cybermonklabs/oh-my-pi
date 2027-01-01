@@ -77,11 +77,7 @@ pub(crate) fn replay_hasher(
 	if !cc.source_replay {
 		return None;
 	}
-	let aliases: Vec<(BString, BString)> = cc
-		.aliases
-		.iter()
-		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
-		.collect();
+	let aliases: Vec<super::AliasUse> = cc.aliases.iter().map(Into::into).collect();
 	Some(super::source_hasher(mode, features.bits(), cc.span.slice(src), &aliases, cc.line))
 }
 
@@ -106,11 +102,14 @@ fn lower_command(
 	let bytes = cc.span.slice(src);
 	let mut unit = Unit::empty(bytes, mode, features.bits());
 	unit.line = cc.line;
-	unit.aliases = cc
-		.aliases
-		.iter()
-		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
-		.collect();
+	unit.aliases = cc.aliases.iter().map(Into::into).collect();
+	if cc.carried {
+		unit.carried_syntax = Some(
+			postcard::to_stdvec(&(cc.span.lo, &cc.tree, cc.root.index()))
+				.expect("parsed command serializes")
+				.into(),
+		);
+	}
 	if !deferred {
 		unit.nodes = vec![
 			NodeInfo { kind: NodeKind::Word, lo: 0, hi: 0, line: 0, col: 1 };
@@ -1442,6 +1441,8 @@ impl Lower {
 			body.seal_from(self.source_hash.clone());
 			return Ok(body);
 		}
+		// A body of a command read from alias text: the command's syntax.
+		body.carried_syntax.clone_from(&self.unit.carried_syntax);
 		let mut sub = Self {
 			unit:          body,
 			source_hash:   self.source_hash.clone(),

@@ -2380,8 +2380,9 @@ fn a_bash_debug_trap_break_starts_the_stages_before_it() {
 			1,
 		),
 		(
-			"c() { while read -r l; do echo \"$l\"; done; }; trap '[[ $BASH_COMMAND == \"echo e\"* \
-			 ]] && continue' DEBUG; for i in 1; do echo e >&2 | c; echo tail; done; echo \"st:$?\"",
+			"c() { while read -r l; do echo \"$l\"; done; }; trap '[[ $BASH_COMMAND == \"echo e \
+			 1>&2\" ]] && continue' DEBUG; for i in 1; do echo e >&2 | c; echo tail; done; echo \
+			 \"st:$?\"",
 			"st:0\n",
 			"e\n",
 			0,
@@ -2777,5 +2778,747 @@ fn a_bash_trap_action_leaves_pipestatus_as_it_found_it() {
 			0,
 		),
 		("trap 'x=1' DEBUG; false | (exit 3); echo \"$? ${PIPESTATUS[*]}\"", "3 1 3\n", "", 0),
+	]);
+}
+
+/// bash's `BASH_COMMAND` is the command as its printer makes it
+/// (`print_simple_command`, `print_cond_command`, `print_arith_command` and
+/// the `for`, `select` and `case` heads), not its source: words joined by
+/// one space, `$'…'` in single quotes, `$"…"` as `"…"`, command
+/// substitutions re-printed, the fd of a dup or close written out and a space
+/// after a redirection operator, a `|&` as `2>&1`, here-document bodies on
+/// the lines after, aliases expanded; `[[ … ]]` without its extra blanks,
+/// `(( … ))` as written. Also in an `eval`, a function body and a command
+/// substitution.
+#[test]
+fn a_bash_debug_trap_sees_the_command_as_bash_prints_it() {
+	check(ModeId::Bash, &[
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; echo   a    b\t c",
+			"<echo a b c>\na b c\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; x=q; echo 'a b' \"c  d\" $'x\\ty' \
+			 a\\ b \"$x\"'y'\\z",
+			"<x=q>\n<echo 'a b' \"c  d\" 'x\ty' a\\ b \"$x\"'y'\\z>\na b c  d x\ty a b qyz\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; echo $'a\\'b' $\"hi  there\"",
+			"<echo 'a'\\''b' \"hi  there\">\na'b hi  there\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; echo e >&2 2>/dev/null",
+			"<echo e 1>&2 2> /dev/null>\n",
+			"e\n",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; x=1 y=\"a b\" echo hi >/dev/null",
+			"<x=1 y=\"a b\" echo hi > /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; a=(1 2 \"x y\"); declare -a b=(1  \
+			 2); a[1]=x a[2]+=y",
+			"<a=(1 2 \"x y\")>\n<declare -a b=(1 2)>\n<a[1]=x a[2]+=y>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; declare -A m=([k]=v [j]=\"a b\"); \
+			 export  A=1   B",
+			"<declare -A m=([k]=v [j]=\"a b\")>\n<export A=1 B>\n",
+			"",
+			0,
+		),
+		// bash 5.2.37: stdout "<: > /dev/null < /dev/null 2>> /dev/null {fd}>
+		// /dev/null>\n<: >| /dev/null 0<> /dev/null &>> /dev/null>\n", stderr "",
+		// status 0.
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; : 1>/dev/null 0</dev/null \
+			 2>>/dev/null {fd}>/dev/null; : >| /dev/null <> /dev/null &>> /dev/null",
+			"<: > /dev/null < /dev/null 2>> /dev/null {fd}> /dev/null>\n<: >| /dev/null <> /dev/null \
+			 &>> /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; : >&- 2>&- 0<&-",
+			"<: 1>&- 2>&- 0>&->\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; : <<< $x; : <<< 'a  b'",
+			"<: <<< $x>\n<: <<< 'a  b'>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; read x <<EOF\nhi $y\nEOF\necho \
+			 \"[$x]\"",
+			"<read x <<EOF\nhi $y\nEOF\n>\n<echo \"[$x]\">\n[hi]\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; read x <<-EOF\n\thi\n\tEOF\necho \
+			 \"[$x]\"",
+			"<read x <<-EOF\nhi\nEOF\n>\n<echo \"[$x]\">\n[hi]\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; read x <<'EOF' >/dev/null\na  \
+			 b\nEOF\n",
+			"<read x <<'EOF' > /dev/null\na  b\nEOF\n>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; echo \"$(echo hi;   echo x)\" `echo  \
+			 y`",
+			"<echo \"$(echo hi; echo x)\" `echo  y`>\nhi\nx y\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; [[  -z  $x  ||  a ==  'b  c'* ]]; [[ \
+			 ab =~ ^(a)b$ ]]; [[ ! -n x && ( a < b ) ]]",
+			"<[[ -z $x || a == 'b  c'* ]]>\n<[[ ab =~ ^(a)b$ ]]>\n<[[ ! -n x && ( a < b ) ]]>\n",
+			"",
+			1,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; ((   x =  1   )); (( y=x+1 ))",
+			"<((   x =  1   ))>\n<(( y=x+1 ))>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; TIMEFORMAT=; time : 2>/dev/null",
+			"<TIMEFORMAT=>\n<: 2> /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; ! true; ! false >/dev/null",
+			"<true>\n<false > /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; f() { echo   in \"$1\"; }; f a  b",
+			"<f a b>\nin a\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; eval 'echo  x;   echo y'",
+			"<eval 'echo  x;   echo y'>\n<echo x>\nx\n<echo y>\ny\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias \
+			 e='echo  x'\ne  y",
+			"<shopt -s expand_aliases>\n<alias e='echo  x'>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; for i in $'a\\tb' $\"x  y\" 'c d'; \
+			 do :; done",
+			"<for i in 'a\tb' \"x  y\" 'c d'>\n<:>\n<for i in 'a\tb' \"x  y\" 'c d'>\n<:>\n<for i in \
+			 'a\tb' \"x  y\" 'c d'>\n<:>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; case $'a\\tb' in x) :;; esac; case \
+			 \"a  b\" in *) :;; esac",
+			"<case 'a\tb' in >\n<case \"a  b\" in >\n<:>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; select v in $'a\\tb' \"c  d\"; do \
+			 break; done <<< 1 2>/dev/null",
+			"<select v in 'a\tb' \"c  d\">\n<break>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; echo a \\\n  b >/dev/null",
+			"<echo a b > /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; set -T; f() { echo \"$(echo   in)\"; \
+			 }; x=$(f)",
+			"<set -T>\n<x=$(f)>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; echo \"a'b\" 'c\"d' \"\\$x\" \
+			 >/dev/null",
+			"<echo \"a'b\" 'c\"d' \"\\$x\" > /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap '[[ $BASH_COMMAND == *\"2>&1\" ]] && printf \"<%s>\\n\" \"$BASH_COMMAND\" >&2' \
+			 DEBUG; echo a |& read x; echo a 2>&1 | read x",
+			"",
+			"<echo a 2>&1>\n<echo a 2>&1>\n",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; set -T; f() { echo   in  \"$1\" \
+			 >/dev/null; }; f a",
+			"<set -T>\n<f a>\n<f a>\n<echo in \"$1\" > /dev/null>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; eval $'echo  a\\necho   b'",
+			"<eval 'echo  a\necho   b'>\n<echo a>\na\n<echo b>\nb\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\" >&2' DEBUG; set -T; x=$(echo   a  $'b\\tc'); \
+			 echo \"$x\"",
+			"a b\tc\n",
+			"<set -T>\n<x=$(echo a 'b\tc')>\n<echo a 'b\tc'>\n<echo \"$x\">\n",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; for w in \"$(echo   a)\"; do :; \
+			 done; case `echo  b` in b) :;; esac",
+			"<for w in \"$(echo a)\">\n<:>\n<case `echo  b` in >\n<:>\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias \
+			 e='echo  x'\n:; e  y",
+			"<shopt -s expand_aliases>\n<alias e='echo  x'>\n<:>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias a='b  \
+			 x' b='echo  y'\na  z",
+			"<shopt -s expand_aliases>\n<alias a='b  x' b='echo  y'>\n<echo y x z>\ny x z\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias a='b  \
+			 x' b='echo  y'\n:; a  z",
+			"<shopt -s expand_aliases>\n<alias a='b  x' b='echo  y'>\n<:>\n<echo y x z>\ny x z\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias \
+			 s='echo ' w='x  y'\ns w  z",
+			"<shopt -s expand_aliases>\n<alias s='echo ' w='x  y'>\n<echo x y z>\nx y z\n",
+			"",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias \
+			 s='echo ' w='x  y'\n:; s w  z",
+			"<shopt -s expand_aliases>\n<alias s='echo ' w='x  y'>\n<:>\n<echo x y z>\nx y z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG; set -T; f() {\ne  y\n}; f",
+			"<set -T>\n<f>\n<f>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG; set -T; f() { :; e  y; }; f",
+			"<set -T>\n<f>\n<f>\n<:>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\" \
+			 >&2' DEBUG; set -T; v=$(e  y); echo \"$v\"",
+			"x y\n",
+			"<set -T>\n<v=$(e y)>\n<echo x y>\n<echo \"$v\">\n",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\" \
+			 >&2' DEBUG; set -T; v=$(:; e  y); echo \"$v\"",
+			"x y\n",
+			"<set -T>\n<v=$(:; e y)>\n<:>\n<echo x y>\n<echo \"$v\">\n",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\" \
+			 >&2' DEBUG; set -T; v=$(\ne  y\n); echo \"$v\"",
+			"x y\n",
+			"<set -T>\n<v=$(e y)>\n<echo x y>\n<echo \"$v\">\n",
+			0,
+		),
+		(
+			"trap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' DEBUG; shopt -s expand_aliases; alias \
+			 e='echo  x'\ne  y >/dev/null; e  z",
+			"<shopt -s expand_aliases>\n<alias e='echo  x'>\n<echo x y > /dev/null>\n<echo x z>\nx \
+			 z\n",
+			"",
+			0,
+		),
+	]);
+}
+
+/// A command that starts with an alias is placed at the alias word: its
+/// lines (`LINENO`, `BASH_LINENO`, `caller`), its trace, the functions it
+/// defines (`declare -f`, `type`, `declare -F`), its error messages and the
+/// `BASH_COMMAND` of its DEBUG and ERR traps are bash's, also for an alias
+/// in an `eval`, with a here-document, with several commands or a newline
+/// in its value, and after an assignment, a redirection or `!`.
+#[test]
+fn a_command_that_starts_with_an_alias_keeps_its_lines_and_text() {
+	check(ModeId::Bash, &[
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne $LINENO\n:; e $LINENO\ne \\\n$LINENO",
+			"x 2\nx 3\nx 4\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nf() { e \"${BASH_LINENO[0]}\" \"$(caller)\" \
+			 $LINENO; }\nalias g='f'\n\ng\n:; g",
+			"x 5 5 NULL 2\nx 6 6 NULL 2\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nf() { caller 0; }\nalias g='f '\n\ng e",
+			"",
+			"",
+			1,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nset -x\ne  y\n:; e  z\ne $(e w)",
+			"x y\nx z\nx x w\n",
+			"+ echo x y\n+ :\n+ echo x z\n++ echo x w\n+ echo x x w\n",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nPS4='+$LINENO: '; set -x\ne y\n\ne z; (( \
+			 1+1 )); [[ a == a ]]; for i in 1; do :; done",
+			"x y\nx z\n",
+			"+3: echo x y\n+5: echo x z\n+5: ((  1+1  ))\n+5: [[ a == a ]]\n+5: for i in 1\n+5: :\n",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nf() {\ne  y\n:; e  z\n}\ndeclare -f f; type \
+			 f; f",
+			"f () \n{ \n    echo x y;\n    :;\n    echo x z\n}\nf is a function\nf () \n{ \n    echo \
+			 x y;\n    :;\n    echo x z\n}\nx y\nx z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne y; f() { e  z; }; declare -f f; f",
+			"x y\nf () \n{ \n    echo x z\n}\nx z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias d='f() { echo  in; }'\nd\ndeclare -f f; f",
+			"f () \n{ \n    echo in\n}\nin\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nalias fn='function '\nfn f { e  z; \
+			 }\ndeclare -f f; type f; f",
+			"f () \n{ \n    echo x z\n}\nf is a function\nf () \n{ \n    echo x z\n}\nx z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne ${x!}\necho after",
+			"after\n",
+			"bash: line 2: ${x!}: bad substitution\n",
+			0,
+		),
+		// bash 5.2.37: stdout "after\n", stderr "bash: line 2: 1+: syntax error:
+		// operand expected (error token is \"+\")\n", status 0.
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne $((1+))\necho after",
+			"after\n",
+			"bash: line 2: 1+: arithmetic syntax error: operand expected (error token is \"+\")\n",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne ${x?unset here}",
+			"",
+			"bash: line 2: x: unset here\n",
+			127,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne y )",
+			"",
+			"bash: -c: line 2: syntax error near unexpected token `)'\nbash: -c: line 2: `e y )'\n",
+			2,
+		),
+		(
+			"shopt -s expand_aliases; alias nf='false '\ntrap 'echo \"err[$BASH_COMMAND] $LINENO\"' \
+			 ERR\nnf x\n:; nf  y",
+			"err[false x] 3\nerr[false y] 4\n",
+			"",
+			1,
+		),
+		// bash 5.2.37: stdout "x y\nf 2 environment\n", stderr "", status 0.
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ne y; f() { :; }\nshopt -s extdebug; declare \
+			 -F f",
+			"x y\nf 2 bash\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG\neval $'e  y\\n:; e  z'",
+			"<eval 'e  y\n:; e  z'>\n<echo x y>\nx y\n<:>\n<echo x z>\nx z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'echo \"[$LINENO] $BASH_COMMAND\"' \
+			 DEBUG\ne y; if :; then\ne $LINENO\nfi",
+			"[3] echo x y\nx y\n[3] :\n[4] echo x $LINENO\nx 4\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias r='read -r v'\ntrap 'printf \"<%s>\\n\" \
+			 \"$BASH_COMMAND\"' DEBUG\nr <<EOF\nhello\nEOF\necho \"$v\"",
+			"<read -r v <<EOF\nhello\nEOF\n>\n<echo \"$v\">\nhello\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias two='echo a; echo'\ntrap 'printf \"<%s>\\n\" \
+			 \"$BASH_COMMAND\"' DEBUG\ntwo  c",
+			"<echo a>\na\n<echo c>\nc\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias nl=$'echo a\\necho'\ntrap 'echo \"[$LINENO] \
+			 $BASH_COMMAND\"' DEBUG\nnl b $LINENO",
+			"[3] echo a\na\n[3] echo b $LINENO\nb 3\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG\nv=1 e  y; >/dev/null e  z; ! e  w",
+			"<v=1 echo x y>\nx y\n<echo x z > /dev/null>\n<echo x w>\nx w\n",
+			"",
+			1,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG\n{\ne  y\n}",
+			"<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG\ne  y; {\ne  z\n}",
+			"<echo x y>\nx y\n<echo x z>\nx z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\ntrap 'printf \"<%s>\\n\" \"$BASH_COMMAND\"' \
+			 DEBUG\ne  y &&\ne  z",
+			"<echo x y>\nx y\n<echo x z>\nx z\n",
+			"",
+			0,
+		),
+		(
+			"shopt -s expand_aliases; alias e='echo  x'\nset -x\ne y; f() { e z; }; f",
+			"x y\nx z\n",
+			"+ echo x y\n+ f\n+ echo x z\n",
+			0,
+		),
+	]);
+}
+
+/// zsh parses the whole `-c` text first, so an alias it defines works in
+/// the text that an `eval` or a `$( )` parses later. A list there that
+/// starts with an alias starts at the alias word, and `$ZSH_DEBUG_CMD` is
+/// the list as zsh prints its code: aliases expanded, also after an
+/// assignment or `!`, in a function definition and where the alias text
+/// holds a `;`. `LINENO`, xtrace, `functions`, error messages and the
+/// ZERR trap of such lists stay as zsh has them.
+#[test]
+fn a_zsh_debug_trap_sees_an_aliased_list_as_zsh_prints_it() {
+	check(ModeId::Zsh, &[
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'e  y'",
+			"<eval 'e  y'>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 $'e  y\\n:; e  z'",
+			"<eval $'e  y\\n:; e  z'>\n<echo x y>\nx y\n<:>\n<echo x z>\nx z\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 ':; e  y'",
+			"<eval ':; e  y'>\n<:>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\nv=$(e  \
+			 y); print -r -- $v",
+			"<v=$(e  y) >\n<print -r -- $v>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\nv=$(\ne  y\n); print -r -- $v",
+			"<v=$(\ne  y\n) >\n<print -r -- $v>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'f() {\ne  y\n}'; f",
+			"<eval 'f() {\ne  y\n}'>\n<f () {\n\techo x y\n}>\n<f>\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'f() { :; e  y; }'; f",
+			"<eval 'f() { :; e  y; }'>\n<f () {\n\t:\n\techo x y\n}>\n<f>\n<:>\n<echo \
+			 x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'eval \"e  y\"'",
+			"<eval 'eval \"e  y\"'>\n<eval \"e  y\">\n<echo x y>\nx y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'v=1 e  y; ! e  w'",
+			"<eval 'v=1 e  y; ! e  w'>\n<v=1 echo x y>\nx y\n<! echo x w>\nx w\n",
+			"",
+			1,
+		),
+		(
+			"alias two='echo a; echo'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'two  c'",
+			"<eval 'two  c'>\n<echo a>\na\n<echo c>\nc\n",
+			"",
+			0,
+		),
+		(
+			"alias a='b  x' b='echo  y'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'a  z'",
+			"<eval 'a  z'>\n<echo y x z>\ny x z\n",
+			"",
+			0,
+		),
+		(
+			"alias s='echo ' w='x  y'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 's w  z'",
+			"<eval 's w  z'>\n<echo x y z>\nx y z\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'e  y && e  z'",
+			"<eval 'e  y && e  z'>\n<echo x y && echo x z>\nx y\nx z\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'print -r -- $(e  y)'",
+			"<eval 'print -r -- $(e  y)'>\n<print -r -- $(e  y)>\n<echo x y> x y\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\ne  y",
+			"<e y>\n",
+			"zsh:3: command not found: e\n",
+			127,
+		),
+		(
+			"trap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval 'echo  y; :'",
+			"<eval 'echo  y; :'>\n<echo y>\ny\n<:>\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\neval 'f() {\ne  y\n}'; functions f",
+			"f () {\n\techo x y\n}\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\neval $'e $LINENO\\n:; e $LINENO\\ne  $LINENO'",
+			"x 1\nx 2\nx 3\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\neval $'g() {\\ne  $LINENO\\n}'; g",
+			"x 1\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\nsetopt xtrace\neval $'e  y\\n:; e  z'",
+			"x y\nx z\n",
+			"+zsh:3> eval $'e  y\\n:; e  z'\n+(eval):1> echo x y\n+(eval):2> \
+			 :\n+(eval):2> echo x z\n",
+			0,
+		),
+		(
+			"alias e='echo  x'\neval $'f() {\\ne  y\\n}'; setopt xtrace; f",
+			"x y\n",
+			"+zsh:2> f\n+f:1> echo x y\n",
+			0,
+		),
+		(
+			"alias e='echo  x'\neval 'e ${x?unset here}'",
+			"",
+			"(eval):1: x: unset here\n",
+			1,
+		),
+		(
+			"alias e='echo  x'\neval 'e y )'",
+			"",
+			"(eval):1: parse error near `)'\n",
+			1,
+		),
+		(
+			"alias e='echo  x'\nTRAPZERR() { print -r -- \"err $LINENO\" }\nalias \
+			 nf='false '\neval $'nf x\\n:; nf  y'",
+			"err 0\nerr 0\n",
+			"",
+			1,
+		),
+		(
+			"alias -s txt='echo open'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'f.txt'",
+			"<eval 'f.txt'>\n<echo open f.txt>\nopen f.txt\n",
+			"",
+			0,
+		),
+		(
+			"alias -s txt='echo open '\nalias e='echo  x'\ntrap 'print -r -- \
+			 \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval 'f.txt e  y'",
+			"<eval 'f.txt e  y'>\n<echo open f.txt echo x y>\nopen f.txt echo x y\n",
+			"",
+			0,
+		),
+		(
+			"alias -g G='| tr a b'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'echo a G'",
+			"<eval 'echo a G'>\n<echo a | tr a b>\nb\n",
+			"",
+			0,
+		),
+		(
+			"alias -g G='echo  g'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'G  x'",
+			"<eval 'G  x'>\n<echo g x>\ng x\n",
+			"",
+			0,
+		),
+		(
+			"alias e='echo  x'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval \
+			 'e  e'",
+			"<eval 'e  e'>\n<echo x e>\nx e\n",
+			"",
+			0,
+		),
+		(
+			"alias -g G='| tr a b'\nalias e='echo  x'\ntrap 'print -r -- \
+			 \"<$ZSH_DEBUG_CMD>\"' DEBUG\neval 'e  a G'",
+			"<eval 'e  a G'>\n<echo x a | tr a b>\nx b\n",
+			"",
+			0,
+		),
+		(
+			"alias -g G='| tr a b'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'echo a \"G\"'",
+			"<eval 'echo a \"G\"'>\n<echo a \"G\">\na G\n",
+			"",
+			0,
+		),
+		(
+			"alias -g G='| tr a b'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'f() { echo a G; }'; f",
+			"<eval 'f() { echo a G; }'>\n<f () {\n\techo a | tr a b\n}>\n<f>\n<echo a \
+			 | tr a b>\nb\n",
+			"",
+			0,
+		),
+		(
+			"alias nl=$'echo a\\necho'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'nl b'",
+			"<eval 'nl b'>\n<echo a>\na\n<echo b>\nb\n",
+			"",
+			0,
+		),
+		(
+			"alias nl=$'echo a\\necho'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'nl b; :'",
+			"<eval 'nl b; :'>\n<echo a>\na\n<echo b>\nb\n<:>\n",
+			"",
+			0,
+		),
+		(
+			"alias nl=$'echo a;echo'\ntrap 'print -r -- \"<$ZSH_DEBUG_CMD>\"' \
+			 DEBUG\neval 'nl b'",
+			"<eval 'nl b'>\n<echo a>\na\n<echo b>\nb\n",
+			"",
+			0,
+		),
 	]);
 }

@@ -145,6 +145,7 @@ impl Parser<'_> {
 	/// One top-level command (`inputunit`); `None` at end of input.
 	pub(super) fn complete_command(&mut self) -> PResult<Option<CompleteCommand>> {
 		let source_replay = self.frames.is_empty() && self.in_source();
+		let carried = !self.in_source();
 		self.t.clear();
 		self.doc_nodes.clear();
 		let Some(top) = self.top_list()? else {
@@ -163,6 +164,7 @@ impl Parser<'_> {
 			root: top.list,
 			node_count,
 			source_replay: source_replay && self.alias_uses.is_empty(),
+			carried,
 			aliases: core::mem::take(&mut self.alias_uses),
 			warnings: core::mem::take(&mut self.warnings),
 		}))
@@ -175,6 +177,7 @@ impl Parser<'_> {
 		self.discard_line = false;
 		self.compound.clear();
 		self.alias_uses.clear();
+		self.alias_lo = None;
 		self.warnings.clear();
 		self.docs.clear();
 		self.pending.clear();
@@ -183,6 +186,7 @@ impl Parser<'_> {
 				T::Newline => {
 					self.take()?;
 					self.reset_lexer();
+					self.alias_lo = None;
 				},
 				T::Eof => {
 					self.la = None;
@@ -199,8 +203,11 @@ impl Parser<'_> {
 			self.toks.reserve_for(rest.min(1024));
 		}
 		let first = self.peek_tok()?;
-		let lo = first.lo;
-		let line = first.line;
+		let (first_lo, line) = (first.lo, first.line);
+		// A command that starts with an alias starts at the alias word (its
+		// first token, from the alias text, is placed just after the word):
+		// its source then holds the whole command.
+		let lo = self.alias_lo.map_or(first_lo, |at| at.min(first_lo));
 		let mark = self.t.open();
 		loop {
 			let and_or = self.and_or()?;

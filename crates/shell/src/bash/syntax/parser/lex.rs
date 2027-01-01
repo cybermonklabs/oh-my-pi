@@ -906,7 +906,11 @@ impl<'s> Parser<'s> {
 		if self.expand_aliases && !w.as_ref().is_some_and(|word| word.quoted) {
 			match plain {
 				Some(text) => {
+					let outer = self.in_source();
 					if self.alias_expand(text) {
+						if outer {
+							self.alias_lo.get_or_insert(lo);
+						}
 						return Ok(None);
 					}
 					self.lx.alexpnext = false;
@@ -1138,9 +1142,11 @@ impl<'s> Parser<'s> {
 		let Some(value) = aliases.alias(text) else {
 			return false;
 		};
-		self
-			.alias_uses
-			.push(AliasUse { name: text.to_vec(), value: value.to_vec() });
+		self.alias_uses.push(AliasUse {
+			name:   text.to_vec(),
+			value:  value.to_vec(),
+			global: false,
+		});
 		let expand_next = matches!(value.last(), Some(b' ' | b'\t'));
 		// bash returns a space after the last character of the expansion
 		// (unless it ends in a blank, newline, metacharacter or unquoted

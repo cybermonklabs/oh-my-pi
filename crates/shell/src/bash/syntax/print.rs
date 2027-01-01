@@ -156,6 +156,31 @@ pub fn comsub_text(list: List<'_>) -> Vec<u8> {
 	p.out
 }
 
+/// The text bash keeps as `BASH_COMMAND` (`the_printed_command`) for `cmd`
+/// as it starts: a simple command as `print_simple_command` prints it (its
+/// words, assignments first, then its redirections, a `|&` as `2>&1` and
+/// here-document bodies on the lines after), `[[ … ]]` as
+/// `print_cond_command` and `(( … ))` as `print_arith_command` print them,
+/// without redirections. `None` for a command of another kind.
+pub fn command_line_text(cmd: Command<'_>) -> Option<Vec<u8>> {
+	let mut p = Bp::new(false);
+	match cmd.kind() {
+		CommandKind::Simple(s) => p.simple(s, cmd.redirs(), cmd.pipe_stderr()),
+		CommandKind::Cond(e) => {
+			p.put(b"[[ ");
+			p.cond(e);
+			p.put(b" ]]");
+		},
+		CommandKind::Arith(a) => {
+			p.put(b"((");
+			p.put(a.src());
+			p.put(b"))");
+		},
+		_ => return None,
+	}
+	Some(p.out)
+}
+
 // ---- command tree ---------------------------------------------------------
 
 /// Command flags bash keeps on a command node.

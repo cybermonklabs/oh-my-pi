@@ -258,8 +258,11 @@ pub trait EventSink: Send + Sync {
 /// them), `line` (1-based script line of the first byte), `nodes` (the node
 /// table, index = node id, each `{kind, lo, hi, line, col}` with `line`
 /// 0-based within the unit), `features` ([`crate::bash::syntax::Features`]
-/// bits) and `aliases` (substitutions applied, in order). Re-parsing
-/// `source` with `features` and `aliases` reproduces the node ids.
+/// bits), `aliases` (substitutions applied, in order, each `[name, value]`)
+/// and, only when a zsh global alias (`alias -g`) was among them,
+/// `global_aliases` (their indexes in `aliases`: a parse expands those in
+/// any word position). Re-parsing `source` with `features` and `aliases`
+/// reproduces the node ids.
 #[derive(Clone, Copy)]
 pub struct CompiledUnit<'a> {
 	/// The unit.
@@ -305,23 +308,40 @@ impl fmt::Debug for CompiledUnit<'_> {
 
 impl Serialize for CompiledUnit<'_> {
 	fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-		let mut st = s.serialize_struct("UnitCompiled", 6)?;
+		let mut st = s.serialize_struct("UnitCompiled", 7)?;
 		st.serialize_field("unit", &self.unit.id)?;
 		st.serialize_field("source", &text::Text(&self.unit.source))?;
 		st.serialize_field("line", &self.line)?;
 		st.serialize_field("nodes", &self.unit.nodes)?;
 		st.serialize_field("features", &self.unit.features)?;
 		st.serialize_field("aliases", &Pairs(&self.unit.aliases))?;
+		let global: Vec<usize> = self
+			.unit
+			.aliases
+			.iter()
+			.enumerate()
+			.filter_map(|(at, alias)| alias.global.then_some(at))
+			.collect();
+		if global.is_empty() {
+			st.skip_field("global_aliases")?;
+		} else {
+			st.serialize_field("global_aliases", &global)?;
+		}
 		st.end()
 	}
 }
 
-/// `(name, value)` pairs as two-element arrays (`text::pairs` as a value).
-struct Pairs<'a>(&'a [(BString, BString)]);
+/// Alias substitutions as `[name, value]` two-element arrays.
+struct Pairs<'a>(&'a [crate::bash::ir::AliasUse]);
 
 impl Serialize for Pairs<'_> {
 	fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-		text::pairs(self.0, s)
+		s.collect_seq(
+			self
+				.0
+				.iter()
+				.map(|alias| (text::Text(&alias.name), text::Text(&alias.value))),
+		)
 	}
 }
 
