@@ -2986,7 +2986,7 @@ impl Write for &Paced<'_> {
 			return self.out.borrow_mut().write_all(buf);
 		}
 		let pending = self.pending.borrow().len();
-		if buf.len() >= Paced::CAPACITY || pending.saturating_add(buf.len()) > Paced::CAPACITY {
+		if false && pending > 0 {
 			self.deliver()?;
 		}
 		if buf.len() >= Paced::CAPACITY {
