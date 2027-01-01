@@ -2,17 +2,23 @@
  * Contract: the Git mention list reads its recent commits with one `git log` process, not the native log, and
  * branches, tags and status do not wait for it. Its rows are the ones the native log gave; without git, or with a
  * failing git, the list works without commits and shows no error. Reading them runs no program the repository names.
+ *
+ * A key matches a ref by fuzzy search only when fewer than 100 refs match by substring. The fuzzy texts of the ref names
+ * are built from a list's first query on, in slices, by name, and a refresh adds the new names before it publishes;
+ * they go 15 s after the list's last query. The list draws the rows, order and count it drew before.
  */
 import { afterEach, describe, expect, it, setSystemTime, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { arbitrateMentions } from "../../src/autocomplete/mentions/arbiter";
 import { UnifiedMentionEngine } from "../../src/autocomplete/mentions/engine";
 import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge";
 import { GitMentionSource } from "../../src/autocomplete/mentions/sources/git";
 import { GitRefsMentionPart } from "../../src/autocomplete/mentions/sources/vcs";
 import { MATCH_TIER, type MentionQuery, type MentionSourceResult } from "../../src/autocomplete/mentions/types";
+import { FuzzyQuery } from "../../src/utils/fuzzy";
 
 const SPECIAL_SUBJECT = `fix: ünïcödé "quotes" & <tags> $(echo no) \`ticks\` 100% {braces}`;
 
@@ -589,5 +595,261 @@ describe("GitRefsMentionPart recent commits", () => {
 		const after = picker.querySync([text], 0, text.length)!;
 		expect(after.mention.loading).toBe(false);
 		expect(found(after)).toBe(!failing);
+	});
+});
+
+/** Adds `names` as refs under `refs/<kind>/`, all at HEAD, in one `git update-ref` run. */
+function addRefs(dir: string, kind: "heads" | "tags", names: readonly string[]): void {
+	const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: dir }).stdout.toString().trim();
+	const input = names.map(name => `create refs/${kind}/${name} ${head}\n`).join("");
+	const result = Bun.spawnSync(["git", "update-ref", "--stdin"], { cwd: dir, stdin: Buffer.from(input) });
+	if (result.exitCode !== 0) throw new Error(`git update-ref: ${result.stderr.toString()}`);
+}
+
+/** `count` branches that match "alpha" by substring: `topic/alpha-000`, `topic/alpha-001`, ... */
+function alphaBranches(count: number): string[] {
+	return Array.from({ length: count }, (_, i) => `topic/alpha-${String(i).padStart(3, "0")}`);
+}
+
+/** A repository with the branches feature-parser and fix-lexer, the tag v1.0-parser and the commit "rework the parser". */
+function parserRepository(): string {
+	const dir = repository(["rework the parser"]);
+	addRefs(dir, "heads", ["feature-parser", "fix-lexer"]);
+	addRefs(dir, "tags", ["v1.0-parser"]);
+	return dir;
+}
+
+function gitQuery(query: string): MentionQuery {
+	return { trigger: "@", prefix: `@git:${query}`, query, rawBody: `git:${query}`, syntaxLock: "vcs" };
+}
+
+/** What the list draws for `result`: its rows in order (kind and name, a commit by subject) and the Git count. */
+function drawn(q: MentionQuery, result: MentionSourceResult): { rows: string[]; count: number | undefined } {
+	const { items, palette } = arbitrateMentions(q, [result], [{ id: "vcs", label: "Git" }]);
+	return {
+		rows: items.map(item => `${item.iconName} ${item.iconName === "commit" ? item.description : item.label}`),
+		count: palette.scopes.find(scope => scope.id === "git")?.count,
+	};
+}
+
+/** A part whose snapshot an open list's query has loaded, with the fuzzy texts of its names. */
+async function loaded(dir: string): Promise<GitRefsMentionPart> {
+	const part = new GitRefsMentionPart(() => dir);
+	expect(await answer(part, bareQuery)).not.toBe("no answer");
+	return part;
+}
+
+/**
+ * A part whose snapshot `warm()` loaded while no list was open, as at startup. The repository gets an untracked file,
+ * which shows the snapshot without a query.
+ */
+async function warmed(dir: string, cwd: () => string = () => dir): Promise<GitRefsMentionPart> {
+	fs.writeFileSync(path.join(dir, "untracked.txt"), "");
+	const part = new GitRefsMentionPart(cwd);
+	part.warm();
+	expect(await waitUntil(() => part.dirtyFiles().size > 0)).toBe(true);
+	return part;
+}
+
+/** The part's answer to `q` after its async refinement. */
+async function refined(part: GitRefsMentionPart, q: MentionQuery): Promise<MentionSourceResult> {
+	const result = await part.queryAsync(q, new AbortController().signal, () => {});
+	expect(result).not.toBeNull();
+	return result!;
+}
+
+/** Whether `a` and `b` hold the same objects in the same order. */
+function sameObjects(a: readonly unknown[], b: readonly unknown[]): boolean {
+	return a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+/** Under fake timers: lets a build run its next slices (ten, where 4,500 texts take three). */
+async function fakeSlices(): Promise<void> {
+	for (let i = 0; i < 10; i++) {
+		vi.advanceTimersByTime(1);
+		for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+	}
+}
+
+describe("GitRefsMentionPart fuzzy matches", () => {
+	const topRows = alphaBranches(25).map(name => `git-branch ${name}`);
+	/** The fuzzy texts `part`'s frame for `typed` matched against. */
+	function matchedTexts(part: GitRefsMentionPart, typed: string): unknown[] {
+		const match = spyOn(FuzzyQuery.prototype, "match");
+		try {
+			part.querySync(gitQuery(typed));
+			return match.mock.calls.map(([text]) => text);
+		} finally {
+			match.mockRestore();
+		}
+	}
+
+	// Besides the `topic/alpha-*` branches, four refs fail the substring tiers for "alpha": main, and alpxha-branch,
+	// v0-alpxha and the commit "alpxha: rework", which match by fuzzy search. Every case draws the first 25 branches
+	// and no count (100 or more matches in all).
+	it.each([
+		["120 substring matches", 120, 0],
+		["99 substring matches and 3 fuzzy ones", 99, 4],
+		["100 substring matches of branches alone, and a tag and a commit that match by fuzzy search", 100, 0],
+	])("draws what it drew before for %s", async (_case, count, fuzzyCalls) => {
+		const dir = repository(["alpxha: rework"]);
+		addRefs(dir, "heads", [...alphaBranches(count), "alpxha-branch"]);
+		addRefs(dir, "tags", ["v0-alpxha"]);
+		const part = await loaded(dir);
+		const match = spyOn(FuzzyQuery.prototype, "match");
+
+		const q = gitQuery("alpha");
+		expect(drawn(q, part.querySync(q))).toEqual({ rows: topRows, count: undefined });
+		expect(match).toHaveBeenCalledTimes(fuzzyCalls);
+	});
+
+	it("draws what it drew before, in the key's own frame, for a query that matches only by fuzzy search", async () => {
+		const part = await loaded(parserRepository());
+
+		const q = gitQuery("prsr");
+		expect(drawn(q, part.querySync(q))).toEqual({
+			rows: ["git-branch feature-parser", "commit rework the parser", "tag v1.0-parser"],
+			count: 3,
+		});
+	});
+
+	it("builds no fuzzy texts for a snapshot that warm() read while no list was open", async () => {
+		const part = await warmed(parserRepository());
+		await Bun.sleep(50);
+
+		expect(matchedTexts(part, "prsr")).toHaveLength(0);
+	});
+
+	it("builds the texts after a list's first query, so a later key matches by fuzzy search in its own frame", async () => {
+		const part = await warmed(parserRepository());
+
+		vi.useFakeTimers();
+		try {
+			part.querySync(bareQuery);
+			await fakeSlices();
+			expect(matchedTexts(part, "prsr")).toHaveLength(5);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("gives a key that came before the build ended its fuzzy rows after its frame", async () => {
+		const part = await warmed(parserRepository());
+		const q = gitQuery("prsr");
+
+		part.querySync(bareQuery);
+		const match = spyOn(FuzzyQuery.prototype, "match");
+		const frame = part.querySync(q);
+		expect(match).not.toHaveBeenCalled();
+		expect(frame.items).toHaveLength(0);
+		expect(frame.loading).toBe(true);
+		expect(drawn(q, await refined(part, q)).rows).toHaveLength(3);
+		expect(drawn(q, part.querySync(q)).rows).toHaveLength(3);
+	});
+
+	it("looks up no SHA for a key whose pass waited only for the texts, as before they could be pending", async () => {
+		const dir = parserRepository();
+		const part = await warmed(dir);
+		const details = spyOn(Object.getPrototypeOf(vcs.git(dir)!), "commitDetails");
+		const hex: MentionQuery = { trigger: "@", prefix: "@abcde", query: "abcde", rawBody: "abcde" };
+
+		part.querySync(bareQuery);
+		expect(part.querySync(hex).loading).toBe(true);
+		await refined(part, hex);
+		expect(details).not.toHaveBeenCalled();
+		await refined(part, gitQuery("abcde"));
+		expect(details).toHaveBeenCalledTimes(1);
+	});
+
+	it("goes on with the build when a later key comes, and stops it when the directory changes", async () => {
+		const dir = repository(["first"]);
+		addRefs(
+			dir,
+			"heads",
+			Array.from({ length: 4_500 }, (_, i) => `topic/branch-${i}`),
+		);
+		const other = repository(["other"]);
+		let cwd = dir;
+		const part = await warmed(dir, () => cwd);
+		const q = gitQuery("zqx");
+		vi.useFakeTimers();
+		try {
+			// The key's wait ends at the next key; the build goes on.
+			expect(matchedTexts(part, "zqx")).toHaveLength(0);
+			const key = new AbortController();
+			const waiting = part.queryAsync(q, key.signal, () => {});
+			key.abort();
+			expect(await waiting).toBeNull();
+			await fakeSlices();
+			expect(matchedTexts(part, "zqx")).toHaveLength(4_502);
+
+			// After the texts went, a build that a change of directory interrupts stops there. Each query is new, so no
+			// answer of the last one stands in for the texts.
+			vi.advanceTimersByTime(15_000);
+			expect(matchedTexts(part, "zqy")).toHaveLength(0);
+			cwd = other;
+			await fakeSlices();
+			cwd = dir;
+			expect(matchedTexts(part, "zqw")).toHaveLength(0);
+			await fakeSlices();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("reuses a new snapshot's texts by name, and a refresh adds the new names before it publishes", async () => {
+		const dir = parserRepository();
+		const part = await loaded(dir);
+		const first = matchedTexts(part, "prsr");
+		expect(first).toHaveLength(5);
+
+		addRefs(dir, "heads", ["new-parser"]);
+		const hold = holdFirstBranchRead(dir);
+		setSystemTime(new Date(Date.now() + 16_000));
+		try {
+			// While the refresh reads, the stale snapshot keeps its texts: its fuzzy rows still show.
+			const refresh = part.queryAsync(bareQuery, new AbortController().signal, () => {});
+			expect(hold.started()).toBe(true);
+			const stale = part.querySync(gitQuery("prs"));
+			expect(stale.loading).toBe(true);
+			expect(drawn(gitQuery("prs"), stale).rows).toContain("git-branch feature-parser");
+			hold.release();
+			expect(await refresh).not.toBeNull();
+		} finally {
+			setSystemTime();
+		}
+
+		// The first frame that shows the new branch has its text; the five others are the texts built before.
+		const after = matchedTexts(part, "prsr");
+		expect(after).toHaveLength(6);
+		expect(after.filter(text => first.includes(text))).toHaveLength(5);
+		expect(drawn(gitQuery("prsr"), part.querySync(gitQuery("prsr"))).rows).toContain("git-branch new-parser");
+	});
+
+	it("ranks a key's query once, and drops the texts 15 s after the list's last query", async () => {
+		const part = await loaded(parserRepository());
+
+		vi.useFakeTimers();
+		let first: unknown[] = [];
+		try {
+			first = matchedTexts(part, "prsr");
+			expect(first).toHaveLength(5);
+			// The same query again on the same snapshot (a key asks up to three times) reuses the answer.
+			expect(matchedTexts(part, "prsr")).toHaveLength(0);
+			vi.advanceTimersByTime(10_000);
+			expect(sameObjects(matchedTexts(part, "prs"), first)).toBe(true);
+			vi.advanceTimersByTime(10_000);
+			expect(sameObjects(matchedTexts(part, "prsr"), first)).toBe(true);
+			// 15 s without a query: the texts are gone, and the next key starts their build again.
+			vi.advanceTimersByTime(15_000);
+			expect(matchedTexts(part, "prs")).toHaveLength(0);
+			await fakeSlices();
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(drawn(gitQuery("prs"), await refined(part, gitQuery("prs"))).rows).toContain("git-branch feature-parser");
+		const rebuilt = matchedTexts(part, "prsr");
+		expect(rebuilt).toHaveLength(5);
+		expect(rebuilt.some(text => first.includes(text))).toBe(false);
 	});
 });
