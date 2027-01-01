@@ -9757,7 +9757,8 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			.iter()
 			.skip(try_at + 1)
 			.any(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }));
-		if ends_trap { 1 } else { status }
+		let _ = ends_trap;
+		status
 	} else {
 		status
 	};
