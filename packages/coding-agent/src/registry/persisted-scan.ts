@@ -1130,11 +1130,11 @@ async function registerPersistedSubagentsFromDir(
 /**
  * Registers the one transcript `<root>/<fsId>.jsonl`, a direct child of the root session `rootSessionFile`, as a
  * parked ref, as the roster scan ({@link scanPersistedSubagents}) would, reading only that transcript's first
- * records, its tombstone and the root's header: a message to one known agent need not walk every transcript of the
- * tree. Returns `fsId` once the registry holds that transcript under it, or undefined when this cannot tell without
- * the scan: no such transcript, a Vibe child (`vibeChildIds`, the root's own spawn records), an incomplete
- * transcript, a copy into the tree still running, or the id held by another ref (a ref of another tree or store is
- * the scan's to replace).
+ * records, its tombstone, the root's header and, on disk, the listing of the root's own folder: a message to one
+ * known agent need not walk every transcript of the tree. Returns `fsId` once the registry holds that transcript
+ * under it, or undefined when this cannot tell without the scan: no transcript of exactly that name, a Vibe child
+ * (`vibeChildIds`, the root's own spawn records), an incomplete transcript, a copy into the tree still running, or
+ * the id held by another ref (a ref of another tree or store is the scan's to replace).
  */
 export async function registerPersistedRootChild(
 	registry: AgentRegistryApi,
@@ -1163,12 +1163,13 @@ export async function registerPersistedRootChild(
 	const claimed = () => registry.get(rosterPersistedAgentId(registry, MAIN_AGENT_ID, fsId, sessionFile)) !== undefined;
 	if (claimed()) return heldAs();
 	if (options.vibeChildIds().has(fsId)) return undefined;
+	// The files beside the transcript, and on disk the transcript itself: a store compares keys exactly, but a folder
+	// on a filesystem that ignores case (macOS, Windows) opens `Worker.jsonl` for `worker.jsonl`, the transcript of
+	// another agent the registry may hold. So on disk only the root's own listing, by its exact name, finds it.
+	const sidecars = hasLocalSidecars(storage) ? await localDirEntries(dir) : [];
 	const stored = storage
 		? await storage.exists(sessionFile)
-		: await fs.promises.stat(sessionFile).then(
-				stat => stat.isFile(),
-				() => false,
-			);
+		: sidecars.some(entry => entry.isFile() && entry.name === name);
 	if (!stored) return undefined;
 	let tombstoned = false;
 	try {
@@ -1184,7 +1185,6 @@ export async function registerPersistedRootChild(
 		// A missing tombstone is the normal case; the scan rethrows any other fault, and so does this.
 		if (isFilesystemError(error)) throw error;
 	}
-	const sidecars = hasLocalSidecars(storage) ? await localDirEntries(dir) : [];
 	const [metadata, rootId] = await Promise.all([
 		retryRacedRead(() => readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, sidecars), storage)),
 		readPersistedHeaderId(rootSessionFile, storage),

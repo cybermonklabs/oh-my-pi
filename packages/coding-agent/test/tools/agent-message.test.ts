@@ -262,19 +262,20 @@ describe("write agent:// messaging", () => {
 	});
 
 	/**
-	 * A root session `root.jsonl` of the main agent, its ended helper `root/Helper.jsonl`, and two more transcripts,
-	 * `root/Other.jsonl` and `root/Other/Deep.jsonl`, that only a scan of the whole tree registers. `rootEntries` are
-	 * the root's records, on disk and in the main session's memory.
+	 * A root session `root.jsonl` of the main agent, its ended helper `root/<helperId>.jsonl`, and two more
+	 * transcripts, `root/Other.jsonl` and `root/Other/Deep.jsonl`, that only a scan of the whole tree registers.
+	 * `rootEntries` are the root's records, on disk and in the main session's memory.
 	 */
 	async function rootWithEndedHelper(
 		dir: TempDir,
 		rootEntries: Array<{ id: string; type: string; [key: string]: unknown }> = [],
+		helperId = "Helper",
 	) {
 		const rootFile = dir.join("root.jsonl");
 		const init = [
 			{ type: "session_init", id: "init", systemPrompt: ["test"], task: "earlier work", tools: ["read"] },
 		];
-		const parked = await coldParkedPeer(dir, "Helper");
+		const parked = await coldParkedPeer(dir, helperId);
 		await Bun.write(rootFile, sessionJsonl("root-child-root", rootEntries));
 		await Bun.write(dir.join("root", "Other.jsonl"), sessionJsonl("root-child-other", init));
 		await Bun.write(dir.join("root", "Other", "Deep.jsonl"), sessionJsonl("root-child-deep", init));
@@ -300,6 +301,42 @@ describe("write agent:// messaging", () => {
 			// No scan of the tree ran: the transcripts beside the helper's and under it stay unregistered.
 			expect(registry.get("Other")).toBeUndefined();
 			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	// On a case-sensitive filesystem (Linux) this is a control. On one that ignores case (macOS and Windows by
+	// default), `root/worker.jsonl` opens the live agent's `root/Worker.jsonl`: a lookup that trusted that open
+	// registered and revived a second agent on the same transcript, and the live agent got nothing.
+	it("delivers a message to a miscased name to the live agent of that name, with one ref on its transcript", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, peerFile, messages } = await rootWithEndedHelper(dir, [], "Worker");
+		const live: IrcMessage[] = [];
+		received.set("Worker", live);
+		registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "Main",
+			status: "running",
+			sessionFile: peerFile,
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					live.push(message);
+					return "injected";
+				},
+			} as AgentSession,
+		});
+		try {
+			const result = await tool.execute("miscased", { path: "agent://worker", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Delivered to Worker." }]);
+			expect(live).toMatchObject([{ from: "Main", to: "Worker", body: "go on" }]);
+			expect(messages).toEqual([]);
+			expect(registry.get("worker")).toBeUndefined();
+			expect(registry.list().filter(ref => ref.sessionFile?.toLowerCase() === peerFile.toLowerCase())).toHaveLength(
+				1,
+			);
 		} finally {
 			await AgentLifecycleManager.global().dispose();
 		}

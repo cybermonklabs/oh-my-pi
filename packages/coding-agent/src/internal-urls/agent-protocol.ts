@@ -673,11 +673,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
-		// The recipient is found: a registered ref delivers, and a parked one revives from its ref, so the send scans nothing.
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: null },
-			{ to, message: content, progress, remote },
-		);
+		// The recipient is found: a registered ref delivers, and a parked one revives from its ref.
+		const result = await executeSend({ registry, senderId }, { to, message: content, progress, remote });
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;
 		return {
