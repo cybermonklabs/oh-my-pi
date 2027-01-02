@@ -63,8 +63,15 @@ pub trait DataT: 'static {
 
     /// Called by `[f]` with the array it made, before it yields it: `held`
     /// is [`DataT::collect`]'s record of that array, given up here, so a
-    /// host can count the array from now on as the values it keeps.
-    fn collected<'a>(_data: &Self::Data<'a>, _held: Self::Held, _array: &Self::V<'a>) {}
+    /// host can count the array from now on as the values it keeps. An
+    /// error is yielded in place of the array.
+    fn collected<'a>(
+        _data: &Self::Data<'a>,
+        _held: Self::Held,
+        _array: &Self::V<'a>,
+    ) -> Result<(), Error<Self::V<'a>>> {
+        Ok(())
+    }
 
     /// Whether arithmetic goes through [`DataT::math`]: `l op r` (also as
     /// an index, `.[l op r]`) and `l op= r`.
