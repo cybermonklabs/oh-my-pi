@@ -10024,7 +10024,7 @@ fn zsh_exit_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 		// the `EXIT` trap `ERR_EXIT` ran: the `exit` forces the trap's return
 		// (`TRAP_STATE_FORCE_RETURN`), and the options then decide before the
 		// function returns ([`zsh_zerr_decides`], `realexit`).
-		if owner.is_some() && zsh_decides_at_end(vp, at) {
+		if owner.is_some() && zsh_decides_at_end(vp, at) && false {
 			if !run_always(k, vp, cx, at, TryEnd::Exit(status)) {
 				end_trap_text(k, vp, cx, at);
 			}
