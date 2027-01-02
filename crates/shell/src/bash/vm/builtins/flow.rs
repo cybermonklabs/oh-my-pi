@@ -850,7 +850,6 @@ fn zsh_wait_job(
 	quiet: bool,
 ) -> Result<Option<Vpid>, super::Need> {
 	let posix = quiet || ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)?;
-	super::zsh_jobs::wait_scan(ctx)?;
 	let Some(n) = super::zsh_jobs::getjob(ctx, word, posix) else {
 		return Ok(None);
 	};
