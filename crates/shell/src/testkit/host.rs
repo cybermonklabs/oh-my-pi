@@ -674,6 +674,36 @@ impl FakeHost {
 		self.native(name, make, Some(restore));
 	}
 
+	/// Register `sleep` as a [`Sleep`] task on this host's virtual clock:
+	/// `sleep SECONDS` ends once the clock reaches its deadline, to which
+	/// [`Self::fire_next_timer`] moves it when every vproc waits. Jobs that a
+	/// case orders by their sleeps end in that order, with no real wait. It
+	/// checkpoints its deadline and restores.
+	#[must_use]
+	pub fn with_sleep(mut self) -> Self {
+		let (clock, timers) = (Arc::clone(&self.clock), Arc::clone(&self.timers));
+		let make: NativeFn = Arc::new(move |argv: &[BString]| {
+			let wait = argv.get(1).map_or(0, |arg| Sleep::nanos(arg.as_bstr()));
+			let deadline = clock.load(Ordering::Acquire).saturating_add(wait);
+			Box::new(Sleep::arm(deadline, None, &clock, &timers)) as Box<dyn Task>
+		});
+		let (clock, timers) = (Arc::clone(&self.clock), Arc::clone(&self.timers));
+		let restore: RestoreFn = Arc::new(move |state: &[u8]| {
+			let (deadline, rest) = state
+				.split_first_chunk::<8>()
+				.ok_or(io::ErrorKind::InvalidData)?;
+			let status = match rest.first_chunk::<4>() {
+				Some(status) => Some(i32::from_le_bytes(*status)),
+				None if rest.is_empty() => None,
+				None => return Err(io::ErrorKind::InvalidData.into()),
+			};
+			let deadline = u64::from_le_bytes(*deadline);
+			Ok(Box::new(Sleep::arm(deadline, status, &clock, &timers)) as Box<dyn Task>)
+		});
+		self.native("sleep", make, Some(restore));
+		self
+	}
+
 	/// Offer the registered natives as [`crate::bash::Host::fallback`]s (a
 	/// process shell's stand-ins for missing tools) instead of resolving
 	/// them before `PATH`.
@@ -945,5 +975,79 @@ impl Task for Countdown {
 		let mut v = self.left.to_le_bytes().to_vec();
 		v.extend_from_slice(&self.status.to_le_bytes());
 		Some(v)
+	}
+}
+
+/// `sleep` on a [`FakeHost`]'s virtual clock ([`FakeHost::with_sleep`]):
+/// pending until the clock reaches its deadline, then status 0. A `TERM`,
+/// `INT` or `KILL` ends it with 128 + the signal's number, as it ends the
+/// program.
+pub struct Sleep {
+	deadline: u64,
+	timer:    FakeTimer,
+	/// The status a signal ended it with.
+	status:   Option<i32>,
+}
+
+impl Sleep {
+	fn arm(
+		deadline: u64,
+		status: Option<i32>,
+		clock: &Arc<AtomicU64>,
+		timers: &Arc<Mutex<Vec<Arc<TimerSlot>>>>,
+	) -> Self {
+		let slot =
+			Arc::new(TimerSlot { deadline, fired: AtomicBool::new(false), waker: Mutex::new(None) });
+		timers.lock().push(Arc::clone(&slot));
+		let timer = FakeTimer { slot, clock: Arc::clone(clock), timers: Arc::clone(timers) };
+		Self { deadline, timer, status }
+	}
+
+	/// `SECONDS` in nanoseconds: whole seconds and a decimal fraction
+	/// (`1`, `0.3`, `.1`); 0 for anything else.
+	fn nanos(arg: &BStr) -> u64 {
+		let (whole, frac) = arg
+			.split_once_str(".")
+			.unwrap_or_else(|| (arg.as_bytes(), b"".as_slice()));
+		if !whole.iter().chain(frac).all(u8::is_ascii_digit) {
+			return 0;
+		}
+		let digits = |part: &[u8], n: usize| {
+			part
+				.iter()
+				.chain(std::iter::repeat(&b'0'))
+				.take(n)
+				.fold(0u64, |v, d| v.saturating_mul(10).saturating_add(u64::from(d - b'0')))
+		};
+		digits(whole, whole.len())
+			.saturating_mul(1_000_000_000)
+			.saturating_add(digits(frac, 9))
+	}
+}
+
+impl Task for Sleep {
+	fn poll(&mut self, cx: &mut Context<'_>) -> Poll<i32> {
+		if let Some(status) = self.status {
+			return Poll::Ready(status);
+		}
+		self.timer.poll(cx).map(|()| 0)
+	}
+
+	fn signal(&mut self, sig: Signal) {
+		if matches!(sig, Signal::Term | Signal::Int | Signal::Kill) {
+			self.status = Some(128 + i32::from(sig.number(crate::bash::Platform::Linux)));
+			let waker = self.timer.slot.waker.lock().take();
+			if let Some(waker) = waker {
+				waker.wake();
+			}
+		}
+	}
+
+	fn checkpoint(&mut self) -> Option<Vec<u8>> {
+		let mut state = self.deadline.to_le_bytes().to_vec();
+		if let Some(status) = self.status {
+			state.extend_from_slice(&status.to_le_bytes());
+		}
+		Some(state)
 	}
 }
