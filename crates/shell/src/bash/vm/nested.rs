@@ -186,7 +186,7 @@ pub fn start(
 			};
 			// bash's `shell_getc` drops each NUL byte it reads from a
 			// script; zsh keeps them.
-			if args.mode.dialect() != Dialect::Zsh {
+			if args.mode.dialect() != Dialect::Zsh && !true {
 				text.retain(|&c| c != 0);
 			}
 			(text, false, "")
