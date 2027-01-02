@@ -2,9 +2,9 @@
  * Contract: `transcriptHistoryMessages` bounds a full display transcript to the newest stored
  * history before the collapsed transcript's start. The bounded transcript is a suffix of the full
  * one (messages and cache-miss markers alike), opens on a person's turn start, or from twice the
- * limit on also on an agent's custom message that stands between no call and its result, reaches
- * back to the turn of a `task` call whose background job still runs, and always holds the whole
- * collapsed transcript.
+ * limit on also on an agent's custom message that stands between no call and its result, and always
+ * holds the whole collapsed transcript. A `task` call it skips whose background job still runs is
+ * drawn ahead of it, the call alone and its result; the window does not move back for the job.
  */
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -108,6 +108,27 @@ function texts(context: SessionContext): string[] {
 		if (message.role === "custom") return typeof message.content === "string" ? message.content : "custom";
 		return message.role;
 	});
+}
+
+/**
+ * `bounded` is `heads` messages drawn ahead of its window, then a suffix of `full`, messages and cache-miss markers
+ * alike.
+ */
+function expectHeadsThenSuffix(full: SessionContext, bounded: SessionContext, heads: number): void {
+	const skipped = full.messages.length - (bounded.messages.length - heads);
+	expect(skipped).toBeGreaterThan(heads);
+	expect(bounded.messages.slice(heads)).toEqual(full.messages.slice(skipped));
+	expect(bounded.cacheMissExplainedAt!.slice(heads)).toEqual(full.cacheMissExplainedAt!.slice(skipped));
+	expect(bounded.nextCacheMissExplained).toBe(full.nextCacheMissExplained!);
+}
+
+/** The call `toolCallId` alone out of the reply that made it in `full`, then its result. */
+function callAndResult(full: SessionContext, toolCallId: string): SessionContext["messages"] {
+	const at = full.messages.findIndex(message => message.role === "toolResult" && message.toolCallId === toolCallId);
+	const reply = full.messages.slice(0, at).findLast(message => message.role === "assistant");
+	if (reply?.role !== "assistant") throw new Error("expected the reply that made the call");
+	const call = reply.content.filter(block => block.type === "toolCall" && block.id === toolCallId);
+	return [{ ...reply, content: call }, full.messages[at]!];
 }
 
 describe("buildSessionContext transcriptHistoryMessages", () => {
@@ -347,28 +368,91 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 	});
 
 	it.each([
-		{ name: "the call that started it", toolName: "task", callIds: ["call-0"], first: "background-prompt" },
-		{ name: "another call only", toolName: "task", callIds: ["call-1"], first: "old9-prompt" },
-		{
-			name: "a bash job, which does not park everywhere",
-			toolName: "bash",
-			callIds: ["call-0"],
-			first: "old9-prompt",
+		{ name: "the call that started it", toolName: "task", callIds: ["call-0"], heads: 2 },
+		{ name: "another call only", toolName: "task", callIds: ["call-1"], heads: 0 },
+		{ name: "a bash job, which does not park everywhere", toolName: "bash", callIds: ["call-0"], heads: 0 },
+	])(
+		"draws a task call whose job still runs and its result ahead of a window that does not move ($name)",
+		({ toolName, callIds, heads }) => {
+			const path = new PathBuilder();
+			path.turn("oldest");
+			backgroundTurn(path, toolName);
+			for (let index = 0; index < 10; index++) path.turn(`old${index}`);
+			const kept = path.turn("kept");
+			path.compaction(kept);
+			path.turn("after");
+			const running = { callIds: new Set(callIds) };
+			const full = build(path.entries, {});
+
+			const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
+
+			expectHeadsThenSuffix(full, bounded, heads);
+			expect(texts(bounded)[heads]).toBe("old9-prompt");
+			expect(bounded.messages.length).toBe(
+				build(path.entries, { transcriptHistoryMessages: 2 }).messages.length + heads,
+			);
+			if (heads > 0) expect(bounded.messages.slice(0, heads)).toEqual(callAndResult(full, "call-0"));
 		},
-	])("reaches back to the turn of a task call whose job still runs ($name)", ({ toolName, callIds, first }) => {
+	);
+
+	it("draws only the running call out of a reply that also speaks and calls other tools", () => {
 		const path = new PathBuilder();
 		path.turn("oldest");
-		backgroundTurn(path, toolName);
+		const reply = (content: AssistantMessage["content"]) =>
+			({
+				role: "assistant",
+				content,
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "model-a",
+				usage,
+				stopReason: "toolUse",
+				timestamp: 1,
+			}) satisfies AssistantMessage;
+		path.add((id, parentId) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: T,
+			message: reply([
+				{ type: "text", text: "starting work" },
+				{ type: "toolCall", id: "call-read", name: "read", arguments: {} },
+				{ type: "toolCall", id: "call-0", name: "task", arguments: {} },
+			]),
+		}));
+		for (const [toolCallId, toolName, details] of [
+			["call-read", "read", {}],
+			["call-0", "task", { async: { state: "running", jobId: "job-0" } }],
+		] as const) {
+			path.add((id, parentId) => ({
+				type: "message",
+				id,
+				parentId,
+				timestamp: T,
+				message: {
+					role: "toolResult",
+					toolCallId,
+					toolName,
+					content: [{ type: "text", text: `${toolCallId}-result` }],
+					details,
+					isError: false,
+					timestamp: 1,
+				},
+			}));
+		}
 		for (let index = 0; index < 10; index++) path.turn(`old${index}`);
 		const kept = path.turn("kept");
 		path.compaction(kept);
-		path.turn("after");
-		const running = { callIds: new Set(callIds) };
+		const full = build(path.entries, {});
 
-		const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
+		const bounded = build(path.entries, {
+			transcriptHistoryMessages: 2,
+			transcriptRunningJobs: { callIds: new Set(["call-0"]) },
+		});
 
-		expectSuffix(build(path.entries, {}), bounded);
-		expect(texts(bounded)[0]).toBe(first);
+		expectHeadsThenSuffix(full, bounded, 2);
+		expect(texts(bounded).slice(0, 3)).toEqual(["toolCall", "toolResult", "old9-prompt"]);
+		expect(bounded.messages.slice(0, 2)).toEqual(callAndResult(full, "call-0"));
 	});
 
 	it("reads the details of no task result whose call started no running job", () => {
@@ -409,7 +493,7 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 			transcriptRunningJobs: { callIds: new Set(["call-0"]) },
 		});
 
-		expect(texts(bounded)[0]).toBe("background-prompt");
+		expect(texts(bounded).slice(0, 3)).toEqual(["toolCall", "toolResult", "old9-prompt"]);
 	});
 
 	it("builds the same bounded transcript on main's mirror of a worker-homed session", () => {
@@ -434,7 +518,7 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 
 		for (const [options, first] of [
 			[{ transcriptHistoryMessages: 2 }, "old9-prompt"],
-			[{ transcriptHistoryMessages: 2, transcriptRunningJobs: running }, "background-prompt"],
+			[{ transcriptHistoryMessages: 2, transcriptRunningJobs: running }, "toolCall"],
 		] as const) {
 			const mirrored = remote.buildTranscriptSessionContext(options);
 			expect(texts(mirrored)).toEqual(texts(build(path.entries, options)));
@@ -698,11 +782,11 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 	});
 
 	it.each([
-		{ name: "its call", callIds: ["call-0"], first: "bg-card", clipped: undefined },
-		{ name: "another call only", callIds: ["call-1"], first: "s8-card", clipped: true },
+		{ name: "its call", callIds: ["call-0"], heads: 2 },
+		{ name: "another call only", callIds: ["call-1"], heads: 0 },
 	])(
-		"reaches back to the card that opened the turn of a task call whose job still runs ($name)",
-		({ callIds, first, clipped }) => {
+		"keeps the window at its card and draws a task call whose job still runs ahead of it ($name)",
+		({ callIds, heads }) => {
 			const path = new PathBuilder();
 			path.turn("human");
 			card(path, "bg");
@@ -714,12 +798,15 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 			path.turn("after");
 			const running = { callIds: new Set(callIds) };
 
+			const full = build(path.entries, {});
+
 			const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
 
-			expectSuffix(build(path.entries, {}), bounded);
-			expect(texts(bounded)[0]).toBe(first);
-			// The card that opened bg's turn follows a finished reply; s8 follows a tool result of a run.
-			expect(bounded.clipped).toBe(clipped);
+			expectHeadsThenSuffix(full, bounded, heads);
+			expect(texts(bounded)[heads]).toBe("s8-card");
+			if (heads > 0) expect(bounded.messages.slice(0, heads)).toEqual(callAndResult(full, "call-0"));
+			// s8 follows a tool result of a run, with or without the job.
+			expect(bounded.clipped).toBe(true);
 		},
 	);
 
@@ -764,7 +851,7 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 				});
 			}
 		}
-		// A call that ran nowhere on the path makes the walk for its turn pass the whole path before the window too.
+		// A call that ran nowhere on the path makes the walk for its result pass the whole path before the window too.
 		const running = { callIds: new Set(["call-elsewhere"]) };
 
 		expect(() => build(path.entries, {})).toThrow("read cold content");

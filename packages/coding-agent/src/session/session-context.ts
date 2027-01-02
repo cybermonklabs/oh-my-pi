@@ -300,10 +300,11 @@ export interface BuildSessionContextOptions {
 	transcriptHistoryMessages?: number;
 	/**
 	 * With `transcriptHistoryMessages`: the calls that started the background jobs still running in this
-	 * process. A bounded transcript then starts no later than the turn of the earliest such `task` call
-	 * it would skip, so the replay draws that call and its card stays parked for the job's later frames.
-	 * A job that no call started (an agent's later turn, an agent revived after a restart) pins no call,
-	 * though it can share the job id a call's saved result names.
+	 * process. A bounded transcript keeps its start; before it, it draws each such `task` call it would
+	 * skip, the call alone out of its reply and then its stored result, so the call's card stays parked
+	 * for the job's later frames however far back the call lies. A job that no call started (an agent's
+	 * later turn, an agent revived after a restart) pins no call, though it can share the job id a
+	 * call's saved result names.
 	 */
 	transcriptRunningJobs?: { readonly callIds: ReadonlySet<string> };
 	/** In the interactive replay only, project finished voice turns from journal metadata. */
@@ -1053,49 +1054,52 @@ function boundedTranscriptStart(path: readonly SessionEntry[], anchor: number, l
 }
 
 /**
- * Where a bounded transcript starting at `from` starts instead so that it draws every `task` call
- * whose background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}): the
- * start of the turn holding the earliest such call before `from`, else `from`. A turn starts where
- * {@link boundedTranscriptStart} may open, at a person's request or at an agent's custom message that
- * stands between no call and its result. Only a `task` card follows its job on every surface. A stowed
- * result keeps its call id and tool name in memory but not its details, so the walk reads the details,
- * a record read back from the store, only of a call whose job runs. Nothing is walked while no job runs.
+ * What a bounded transcript starting at `from` draws before it for each `task` call it skips whose
+ * background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}), by path index:
+ * at the reply that made the call, that reply with only the call; at the call's stored result, the
+ * result. The window does not move back for a job, so a job whose call lies far back costs its call
+ * and result, not every message since. A stowed result keeps its call id and tool name in memory but
+ * not its details, so the walk reads the details, a record read back from the store, only of a call
+ * whose job runs, and the content only of the reply before such a result. Nothing is walked while no
+ * job runs.
  */
-function runningJobTurnStart(
+function runningJobHeads(
 	path: readonly SessionEntry[],
 	from: number,
 	running: BuildSessionContextOptions["transcriptRunningJobs"],
-): number {
-	if (from === 0 || !running || running.callIds.size === 0) return from;
-	let turnStart = 0;
-	// The newest custom message in the model's context since the last reply or tool result: a turn start once the
-	// next of those comes and is a reply.
-	let card: number | undefined;
+): Map<number, AgentMessage> | undefined {
+	if (from === 0 || !running || running.callIds.size === 0) return undefined;
+	let heads: Map<number, AgentMessage> | undefined;
 	for (let index = 0; index < from; index++) {
 		const entry = path[index];
-		if (opensBoundedTranscript(entry)) {
-			turnStart = index;
-			card = undefined;
-			continue;
-		}
-		if (entry.type === "custom_message" && isTurnStartEntry(entry)) card = index;
-		const role = replyOrResultRole(entry);
-		if (role === undefined) continue;
-		if (role === "assistant" && card !== undefined) turnStart = card;
-		card = undefined;
 		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role !== "toolResult" || message.toolName !== "task") continue;
-		if (!running.callIds.has(message.toolCallId)) continue;
-		if (asyncJobState(message.details) === "running") return turnStart;
+		const result = entry.message;
+		if (result.role !== "toolResult" || result.toolName !== "task") continue;
+		if (!running.callIds.has(result.toolCallId)) continue;
+		if (asyncJobState(result.details) !== "running") continue;
+		// The reply that made the call: the newest reply before its result.
+		for (let back = index - 1; back >= 0; back--) {
+			const before = path[back];
+			if (before.type !== "message" || before.message.role !== "assistant") continue;
+			const reply = before.message;
+			const call = reply.content.find(block => block.type === "toolCall" && block.id === result.toolCallId);
+			if (call) {
+				heads ??= new Map();
+				const drawn = heads.get(back);
+				const calls = drawn?.role === "assistant" ? [...drawn.content, call] : [call];
+				heads.set(back, { ...reply, content: calls });
+				heads.set(index, result);
+			}
+			break;
+		}
 	}
-	return from;
+	return heads;
 }
 
 /**
  * Where the full display transcript bounded to `historyMessages` stored messages
- * ({@link BuildSessionContextOptions.transcriptHistoryMessages}) starts on `path`, before a running job reaches it
- * back ({@link runningJobTurnStart}): the window a chat that shows compacted history inline draws.
+ * ({@link BuildSessionContextOptions.transcriptHistoryMessages}) starts on `path`: the window a chat that shows
+ * compacted history inline draws. A running job does not move it ({@link runningJobHeads}).
  */
 export function displayWindowStart(path: readonly SessionEntry[], historyMessages: number): number {
 	const compactionIdx = path.findLastIndex(entry => entry.type === "compaction");
@@ -1363,24 +1367,24 @@ export function* buildBranchContextWork(
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them. An immediate frame-rescue replacement is
 		// the same compaction point and supersedes its source entry below.
-		// A bounded transcript (`transcriptHistoryMessages`) skips the oldest turns, but not the turn
-		// of a call whose background job still runs; the skipped entries still drive the cache-miss
-		// tracking, so the emitted messages carry the markers the whole path gives them.
-		const from = runningJobTurnStart(
+		// A bounded transcript (`transcriptHistoryMessages`) skips the oldest turns; of a skipped call
+		// whose background job still runs it draws the call and its result alone. The skipped entries
+		// still drive the cache-miss tracking, so the emitted messages carry the markers the whole path
+		// gives them.
+		const from = boundedTranscriptStart(
 			path,
-			boundedTranscriptStart(
-				path,
-				collapsedTranscriptStart(path, compaction, resetBoundaryIdx),
-				options.transcriptHistoryMessages,
-			),
-			options.transcriptRunningJobs,
+			collapsedTranscriptStart(path, compaction, resetBoundaryIdx),
+			options.transcriptHistoryMessages,
 		);
+		const heads = runningJobHeads(path, from, options.transcriptRunningJobs);
 		clipped = from > 0 && opensInsideRun(path, from);
 		for (let index = 0; index < from; index++) {
 			if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
 			const entry = path[index];
 			handleEntryResetTracking(entry);
-			if (entry.type === "message") trackMessageCacheState(entry.message);
+			const head = heads?.get(index);
+			if (head) pushMessage(head);
+			else if (entry.type === "message") trackMessageCacheState(entry.message);
 		}
 		for (let index = from; index < path.length; index++) {
 			if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
