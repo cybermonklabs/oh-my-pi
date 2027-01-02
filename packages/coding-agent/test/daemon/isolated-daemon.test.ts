@@ -194,6 +194,27 @@ describe.skipIf(process.platform === "win32")("IsolatedDaemon", () => {
 		}, 30_000);
 	}
 
+	it("create() with a signal that fired already rejects, and leaves a live shared connection open and the env as it was", async () => {
+		const harness = await IsolatedDaemon.create();
+		cleanups.push(() => harness.dispose());
+		const shared = daemonClient();
+		await shared;
+		const dir = process.env[DAEMON_DIR_ENV];
+		const tcp = process.env[DAEMON_TCP_ENV];
+		const before = isolatedDirs();
+		const controller = new AbortController();
+		controller.abort();
+
+		const outcome = await outcomeOf(IsolatedDaemon.create({ signal: controller.signal }));
+
+		expect(outcome).toContain("No isolated daemon was set up: its signal fired");
+		// The same shared connection, not closed: a close would have dropped it, and the next call would dial anew.
+		expect(daemonClient()).toBe(shared);
+		expect(process.env[DAEMON_DIR_ENV]).toBe(dir);
+		expect(process.env[DAEMON_TCP_ENV]).toBe(tcp);
+		expect(isolatedDirs()).toEqual(before);
+	}, 30_000);
+
 	const stoppedDaemonFaults: Array<[string, () => () => void]> = [
 		["", () => () => {}],
 		[

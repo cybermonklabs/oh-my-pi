@@ -147,7 +147,8 @@ export class IsolatedDaemon {
 	 * Makes the dir and points the env at it. A shared connection still being made dials whatever dir the env names
 	 * at each attempt, and could start its daemon in this one, so it is waited for first, for at most
 	 * {@link CLIENT_WAIT_MS}. When the budget ends or `signal` fires first, this throws at once with the env as it was;
-	 * a dir still being made then is removed once it is made, as nobody will dispose of it.
+	 * a dir still being made then is removed once it is made, as nobody will dispose of it. A signal that fired before
+	 * the call touches nothing, not even the shared connection.
 	 */
 	static async create(options: IsolatedDaemonOptions = {}): Promise<IsolatedDaemon> {
 		const { signal } = options;
@@ -156,6 +157,8 @@ export class IsolatedDaemon {
 		const left = () => Math.max(0, deadline - now());
 		const givenUp = () =>
 			signal?.aborted ? "its signal fired" : now() >= deadline ? `${timeoutMs} ms passed` : undefined;
+		// A signal that fired already touches nothing: not even the shared connection is closed.
+		if (signal?.aborted) throw new Error("No isolated daemon was set up: its signal fired");
 		const waited = await within(closeDaemonClient(), Math.min(CLIENT_WAIT_MS, left()), signal);
 		if (waited === TIMED_OUT && now() < deadline) {
 			throw new Error(
