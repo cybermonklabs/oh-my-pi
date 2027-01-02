@@ -1,9 +1,10 @@
 //! Git's `worktree prune` (git 2.54 and later start one in the background
 //! after a commit) removes at once a registration that has no `gitdir` yet
 //! and no `locked` file. Adds of linked worktrees made while prunes of stock
-//! git run beside them must all keep their registrations: 3000 adds, and not
-//! one may fail or lose its registration. A stress row: how many prunes land
-//! where it matters is chance. The unit row
+//! git run beside them must all keep their registrations: at least 3000 adds,
+//! and more until 200 prunes ran beside one, and not one may fail or lose its
+//! registration. A stress row: how many prunes land where it matters is
+//! chance. The unit row
 //! `a_git_prune_where_the_add_made_its_registration_dir_takes_nothing` runs
 //! one exactly there.
 //!
@@ -32,12 +33,15 @@ use omp_vcs::{
 /// The adds the row makes at least.
 const ADDS: usize = 3000;
 /// The prunes that must have run beside an add in progress before the row
-/// judges the adds: a count, not a time, so slow process starts only make
+/// judges its coverage: a count, not a time, so slow process starts only make
 /// the row longer.
 const OVERLAPS: usize = 200;
-/// The adds the row makes at most. Past it with fewer than [`OVERLAPS`]
-/// prunes beside an add, the row cannot tell, and fails as UNKNOWN.
-const MAX_ADDS: usize = 30_000;
+/// The prune runs after which the row stops adding, though fewer than
+/// [`OVERLAPS`] prunes ran beside an add; it then cannot tell, and fails as
+/// UNKNOWN. A count of prunes, not of adds: under load one prune can take
+/// seconds while an add takes milliseconds, and that must make the row
+/// longer, not blind.
+const PRUNE_BUDGET: usize = 4 * OVERLAPS;
 
 fn git(dir: &Path, args: &[&str]) {
 	let output = Command::new("git")
@@ -83,13 +87,15 @@ fn adds_keep_their_registrations_while_git_prunes_run() {
 	let stop = Arc::new(AtomicBool::new(false));
 	let adding = Arc::new(AtomicBool::new(false));
 	let started = Arc::new(AtomicUsize::new(0));
+	let runs = Arc::new(AtomicUsize::new(0));
 	let prunes = Arc::new(AtomicUsize::new(0));
 	let overlaps = Arc::new(AtomicUsize::new(0));
 	let pruner = {
-		let (stop, adding, started, prunes, overlaps) = (
+		let (stop, adding, started, runs, prunes, overlaps) = (
 			Arc::clone(&stop),
 			Arc::clone(&adding),
 			Arc::clone(&started),
+			Arc::clone(&runs),
 			Arc::clone(&prunes),
 			Arc::clone(&overlaps),
 		);
@@ -111,13 +117,21 @@ fn adds_keep_their_registrations_while_git_prunes_run() {
 						overlaps.fetch_add(1, Ordering::SeqCst);
 					}
 				}
+				runs.fetch_add(1, Ordering::SeqCst);
 			}
 		})
 	};
 
 	let mut lost = Vec::new();
 	let mut made = 0;
-	while made < ADDS || (overlaps.load(Ordering::SeqCst) < OVERLAPS && made < MAX_ADDS) {
+	// Past the first adds, adds go on until enough prunes ran beside one,
+	// however fast the adds are next to the prunes, or until the prune budget
+	// is spent. A lost registration already fails the row.
+	while made < ADDS
+		|| (lost.is_empty()
+			&& overlaps.load(Ordering::SeqCst) < OVERLAPS
+			&& runs.load(Ordering::SeqCst) < PRUNE_BUDGET)
+	{
 		let i = made;
 		made += 1;
 		let tree = trees.join(format!("wt{i}"));
@@ -143,17 +157,20 @@ fn adds_keep_their_registrations_while_git_prunes_run() {
 	stop.store(true, Ordering::SeqCst);
 	pruner.join().unwrap();
 
-	let (prunes, overlaps) = (prunes.load(Ordering::SeqCst), overlaps.load(Ordering::SeqCst));
-	assert!(
-		overlaps >= OVERLAPS,
-		"UNKNOWN: only {overlaps} of {prunes} prunes ran beside one of the {made} adds; the row \
-		 cannot tell"
-	);
+	let (runs, prunes, overlaps) =
+		(runs.load(Ordering::SeqCst), prunes.load(Ordering::SeqCst), overlaps.load(Ordering::SeqCst));
+	eprintln!("{made} adds; {overlaps} of {prunes} prunes ({runs} runs) ran beside an add");
+	// A lost registration fails the row whatever the coverage.
 	assert!(
 		lost.is_empty(),
-		"{} of {made} adds failed or lost their registration ({overlaps} prunes ran beside an add), \
-		 first: {:?}",
+		"{} of {made} adds failed or lost their registration ({overlaps} of {prunes} prunes ran \
+		 beside an add), first: {:?}",
 		lost.len(),
 		&lost[..lost.len().min(5)]
+	);
+	assert!(
+		overlaps >= OVERLAPS,
+		"UNKNOWN: only {overlaps} of {prunes} prunes ({runs} runs) ran beside one of the {made} \
+		 adds; the row cannot tell"
 	);
 }
