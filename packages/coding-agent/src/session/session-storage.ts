@@ -1230,8 +1230,10 @@ export interface SessionStorage {
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
-	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
-	 * key-indexed backends (`session.storage: sql`) implement it.
+	 * with `EEXIST` naming `nextPath` and changes neither path. A refusal of
+	 * the two paths by the store (on PostgreSQL,
+	 * `SessionRenameCollationError`) comes first. Optional: only key-indexed
+	 * backends (`session.storage: sql`) implement it.
 	 */
 	renameNoReplace?(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;

@@ -341,6 +341,25 @@ export interface SessionStorageBackend {
 	 * `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	/**
+	 * Reject a rename of `src` to `dst` that this backend refuses whatever
+	 * either path holds; resolve when it refuses none, and return no promise
+	 * when it has nothing to compare. {@link IndexedSessionStorage}'s `rename`
+	 * and `renameNoReplace` call it for two different paths in the paths' turn,
+	 * after earlier writes to either path and before they look at or change the
+	 * index, so a refusal changes nothing, and a write called after the rename
+	 * that reserves one of its two paths as spelled (`writeText`, `unlink`,
+	 * another rename) stays behind it. A write that changes the index when it
+	 * is called (`writeTextSync`, `writeLinesSync`, a writer's `append`,
+	 * `appendSync` or truncation) goes ahead of a rename that has not looked at
+	 * the index, as it always has: while this runs, it has not. A failed
+	 * earlier write of either path can fail the rename before this is called.
+	 * Optional: a backend without it refuses no such rename. The SQL backend
+	 * refuses, on PostgreSQL, two paths that compare equal under a
+	 * nondeterministic collation of a `path` column
+	 * (`SessionRenameCollationError`).
+	 */
+	refuseRename?(src: string, dst: string): Promise<void> | undefined;
 	/** See {@link SessionStorage.idLookupFallback}. */
 	readonly idLookupFallback?: SessionStorage["idLookupFallback"];
 	/**
@@ -2782,7 +2801,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * {@link rename} that never replaces: a `dst` in this store's view, or one
 	 * another client committed to the shared store, makes it reject with
-	 * `EEXIST` naming `dst`, and neither path changes.
+	 * `EEXIST` naming `dst`, and neither path changes. A refusal by the
+	 * backend's `refuseRename` comes first.
 	 */
 	renameNoReplace(src: string, dst: string): Promise<void> {
 		return this.#rename(src, dst, true);
@@ -2793,6 +2813,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
+			// In the paths' turn, so a write that waits for its turn stays behind this rename, and before the index's
+			// look and change, so a refusal leaves the index as it was; a write that changes the index when it is
+			// called, called before the comparison answers, goes first, as one called before the turn always has.
+			// A backend with nothing to compare returns no promise, so no wait is added there.
+			const refusal = src === dst ? undefined : this.#backend.refuseRename?.(src, dst);
+			if (refusal) await refusal;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
