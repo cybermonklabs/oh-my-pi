@@ -977,12 +977,12 @@ interface LeaseQueries {
 	 * more than the expiry window behind the clock, so at heartbeat + window + 1.
 	 * A heartbeat more than one window ahead of the clock is expired already,
 	 * and its expiry is the clock's reading.
-	 * On MySQL `expiry` comes from that test against the clock the store
-	 * writes alone, as an earlier build runs it; this build's test
-	 * ({@link mysqlLeaseChecks}) holds only where that one does, so near an
-	 * hour that the session's time zone repeats it can find the heartbeat
-	 * expired later than `expiry`, or not expired when `expiry` is the clock's
-	 * reading.
+	 * On MySQL the test is {@link mysqlLeaseChecks}'s, which near an hour
+	 * that the session's time zone repeats keeps a heartbeat past that, and
+	 * the clocks are UTC: `expiry` is the first millisecond at which that
+	 * test finds the heartbeat expired, and the row also gives `held_until`,
+	 * the millisecond from which it finds it expired for good while nothing
+	 * writes the row (see {@link mysqlLeaseRead}).
 	 */
 	read: Statement;
 	/**
@@ -1451,12 +1451,12 @@ export interface SqlSessionLease {
 	holder: string;
 	/**
 	 * The first database-clock millisecond since the epoch at which another store may take the lease over, as decimal
-	 * digits. On MySQL it is where an earlier build's takeover test finds the heartbeat expired: near an hour that the
-	 * session's time zone repeats, this build's test ({@link mysqlLeaseChecks}) can keep the lease for up to about that
-	 * hour longer (see {@link LeaseQueries.read}).
+	 * digits. On MySQL the clock is UTC, and the millisecond is where this build's takeover test
+	 * ({@link mysqlLeaseChecks}) finds the heartbeat expired, which near an hour that the session's time zone repeats
+	 * can be up to about that hour past the heartbeat's window (see {@link LeaseQueries.read}).
 	 */
 	expiry: string;
-	/** The database clock, in milliseconds since the epoch as decimal digits, when the statement read the row. */
+	/** The database clock (on MySQL its UTC time), in milliseconds since the epoch as decimal digits, when the statement read the row. */
 	readAt: string;
 }
 
@@ -1475,12 +1475,13 @@ export interface UnconfirmedLeaseRelease {
 	/**
 	 * Milliseconds since the epoch, by this host's clock, by which the row is expired and another store may take the
 	 * session over: when the release stopped waiting, or when a heartbeat this store sent before the release answered
-	 * later than that (it refreshed the row), plus the lease's expiry and 1 ms. On MySQL that is where an earlier
-	 * build's takeover test finds the row expired: near an hour that the session's time zone repeats, this build's
-	 * test ({@link mysqlLeaseChecks}) can keep the row for up to about that hour longer, and the release leaves the
-	 * list at this time all the same.
+	 * later than that (it refreshed the row), plus the lease's expiry and 1 ms. On MySQL, where this build's takeover
+	 * test ({@link mysqlLeaseChecks}) can keep a row up to about an hour longer near an hour that the session's time
+	 * zone repeats, it is also no earlier than the time the store reads for the row to be expired for good while
+	 * nothing writes it (`held_until`, see {@link LeaseQueries.read}), counted on this host's clock from the read's
+	 * answer; `undefined` until that read answers, and the release stays listed meanwhile.
 	 */
-	expiresBy: number;
+	expiresBy: number | undefined;
 }
 
 /**
@@ -3430,6 +3431,9 @@ function foldIdentifier(name: string): string {
 	return name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 }
 
+/** MySQL's UTC clock in milliseconds since the epoch, which no session time zone shifts. */
+const MYSQL_UTC_MS = "(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(3)) DIV 1000)";
+
 /**
  * A MySQL lease row's checks, as SQL: whether its heartbeat `column` is over `expiryMs` from the database's clock
  * (`stale`), and whether it is at least `sweepAgeMs` old (`swept`).
@@ -3447,18 +3451,41 @@ function foldIdentifier(name: string): string {
  * hours before. This build never reads a lease as expired, or sweeps it, where an earlier build would keep it. The
  * cost: a dead lease whose last heartbeat fell in a repeated hour can be held again for up to two expiries, about a
  * step later.
+ *
+ * `utc` is the UTC time the checks read and `round` the heartbeat's repeated-hour checks ({@link mysqlRepeatedHour}):
+ * the store's statements read the UTC clock and work those out from `column`; the read of a lease row for a report
+ * ({@link mysqlLeaseRead}) asks the same checks at other times, with those checks from its own columns.
  */
 function mysqlLeaseChecks(
 	column: string,
 	written: string,
 	expiryMs: number,
 	sweepAgeMs: number,
+	utc = MYSQL_UTC_MS,
+	round = mysqlRepeatedHour(column),
 ): { stale: string; swept: string } {
 	const expiry = Math.trunc(expiryMs);
-	const utc = "(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(3)) DIV 1000)";
 	// Each reading moves the clock, not `column`, and is written as `at + expiry`: arithmetic on a `bigint` heartbeat
 	// near its limits overflows.
 	const outside = (at: string) => `(${column} < ${at} - ${expiry} OR ${column} > ${at} + ${expiry})`;
+	const { later, earlier, comesRound, cameRound } = round;
+	const stale =
+		`(${outside(written)} AND ${outside(utc)} ` +
+		`AND NOT (${comesRound} AND NOT ${outside(`(${utc} - ${later} * 1000)`)}) ` +
+		`AND NOT (${cameRound} AND NOT ${outside(`(${utc} + ${earlier} * 1000)`)}))`;
+	const swept =
+		`(${column} <= ${written} - ${sweepAgeMs} AND ${column} <= ${utc} - ${sweepAgeMs} ` +
+		`AND NOT (${comesRound} AND ${column} > ${utc} - ${later} * 1000 - ${sweepAgeMs}))`;
+	return { stale, swept };
+}
+
+/**
+ * The checks {@link mysqlLeaseChecks} makes of a heartbeat `column` for an hour that the session's time zone repeats,
+ * as SQL: the seconds the zone's clocks go back within six hours after the heartbeat (`later`) and within the six
+ * hours before it (`earlier`), and whether the heartbeat's local time comes round again `later` seconds on
+ * (`comesRound`) or came round `earlier` seconds before (`cameRound`).
+ */
+function mysqlRepeatedHour(column: string): Record<"later" | "earlier" | "comesRound" | "cameRound", string> {
 	const seconds = `(${column} DIV 1000)`;
 	// The session time zone's local time at `at` seconds since the epoch, as seconds since 1970-01-01 00:00:00; NULL
 	// outside FROM_UNIXTIME's range. Compared as numbers: MariaDB 11.7 and later compare two FROM_UNIXTIME values as
@@ -3472,16 +3499,77 @@ function mysqlLeaseChecks(
 	// Whether the heartbeat's local time comes round again `later` seconds on, or came round `earlier` seconds before.
 	const sameLocalTime = (step: string, sign: "+" | "-") =>
 		`COALESCE(${step} > 0 AND ${local(seconds)} = ${local(`(${seconds} ${sign} ${step})`)}, FALSE)`;
-	const comesRound = sameLocalTime(later, "+");
-	const cameRound = sameLocalTime(earlier, "-");
-	const stale =
-		`(${outside(written)} AND ${outside(utc)} ` +
-		`AND NOT (${comesRound} AND NOT ${outside(`(${utc} - ${later} * 1000)`)}) ` +
-		`AND NOT (${cameRound} AND NOT ${outside(`(${utc} + ${earlier} * 1000)`)}))`;
-	const swept =
-		`(${column} <= ${written} - ${sweepAgeMs} AND ${column} <= ${utc} - ${sweepAgeMs} ` +
-		`AND NOT (${comesRound} AND ${column} > ${utc} - ${later} * 1000 - ${sweepAgeMs}))`;
-	return { stale, swept };
+	return { later, earlier, comesRound: sameLocalTime(later, "+"), cameRound: sameLocalTime(earlier, "-") };
+}
+
+/**
+ * MySQL's and MariaDB's read of `@sid`'s row in the lease table `leases` for a report ({@link LeaseQueries.read}),
+ * whose heartbeat the store writes with `written`: `holder`; `read_at`, the UTC time of the read; `expiry`, the first
+ * millisecond at which the takeover's test ({@link mysqlLeaseChecks}'s `stale`, as `lockRow` runs it) finds the
+ * heartbeat expired; and `held_until`, the millisecond from which the test finds it expired for good while nothing
+ * writes the row. When the test finds the heartbeat expired at the read, `expiry` is the heartbeat plus the window
+ * and 1 ms, or `read_at` when that is earlier, as on PostgreSQL.
+ *
+ * The test keeps a heartbeat `h` while the UTC time is within the window `E` of `h`, of `h` plus `later` when its
+ * local time comes round again, or of `h` less `earlier` when it came round before ({@link mysqlRepeatedHour}): spans
+ * that end at `h + E + 1`, `h + later + E + 1` and `h - earlier + E + 1`. It also keeps it while `written`, which
+ * reads a time in the second pass of a repeated hour as the same local time in the first, a step back, is within `E`
+ * of `h`. Past `h + E + 1` that clock can be within `E` of `h` only in the second pass of the repeated hour that
+ * `x = h + E + 1` falls in, and leaves it at `x` plus the hour's step when `x` is in the first pass, or where the
+ * second pass ends when `x` is in that. The test's answer changes only at those ends, so `expiry` is the least of
+ * them after the read at which the test finds the heartbeat expired, and `held_until` the greatest. Should none after
+ * the read be one (a zone whose clocks go back by more than six hours at once, which `mysqlRepeatedHour` does not
+ * see), `expiry` is the later of `held_until` and the read plus the window and 1 ms.
+ */
+function mysqlLeaseRead(leases: string, written: string, expiryMs: number, sweepAgeMs: number): string {
+	const past = Math.trunc(expiryMs) + 1;
+	const x = `(heartbeat_at + ${past})`;
+	const held = mysqlRepeatedHour("heartbeat_at");
+	const atX = mysqlRepeatedHour(x);
+	// `written` at `ms` milliseconds since the epoch: `* 0.001` keeps the milliseconds, which `/ 1000` drops under a
+	// `div_precision_increment` below 3.
+	const writtenAt = (ms: string) => `CAST(UNIX_TIMESTAMP(FROM_UNIXTIME(${ms} * 0.001)) * 1000 AS SIGNED)`;
+	const digit = (name: string, top: number) =>
+		`(${Array.from({ length: top + 1 }, (_, d) => `SELECT ${d} AS d`).join(" UNION ALL ")}) AS ${name}`;
+	// 1 to 29999: the seconds a step of up to six hours can take.
+	const seconds =
+		`(SELECT d0.d + 10 * d1.d + 100 * d2.d + 1000 * d3.d + 10000 * d4.d AS n FROM ${digit("d0", 9)} ` +
+		`CROSS JOIN ${digit("d1", 9)} CROSS JOIN ${digit("d2", 9)} CROSS JOIN ${digit("d3", 9)} CROSS JOIN ${digit("d4", 2)})`;
+	const row =
+		`SELECT holder, heartbeat_at AS hb, ${MYSQL_UTC_MS} AS read_at, ${held.later} AS later, ` +
+		`${held.earlier} AS earlier, CASE WHEN ${held.comesRound} THEN 1 ELSE 0 END AS comes, ` +
+		`CASE WHEN ${held.cameRound} THEN 1 ELSE 0 END AS came, ` +
+		`CASE WHEN ${atX.comesRound} THEN ${x} + ${atX.later} * 1000 END AS c4, ` +
+		`${x} DIV 1000 AS x_s, (${x} - ${writtenAt(x)}) DIV 1000 AS step FROM ${leases} WHERE session_id = @sid`;
+	// The ends: `x`, the ends of the two shifted spans, and where `written` leaves `h`'s window in the repeated hour:
+	// `x` plus the step (`c4`), or the end of the second pass, the first whole second after `x` that `written` reads as
+	// itself (`c5`; zone transitions fall on whole seconds).
+	const ends =
+		`SELECT r.*, r.hb + ${past} AS c1, CASE WHEN r.comes = 1 THEN r.hb + r.later * 1000 + ${past} END AS c2, ` +
+		`CASE WHEN r.came = 1 THEN r.hb - r.earlier * 1000 + ${past} END AS c3, ` +
+		`CASE WHEN r.step > 0 THEN (SELECT (r.x_s + MIN(s.n)) * 1000 FROM ${seconds} AS s ` +
+		`WHERE s.n BETWEEN 1 AND r.step AND UNIX_TIMESTAMP(FROM_UNIXTIME(r.x_s + s.n)) = r.x_s + s.n) END AS c5 ` +
+		`FROM (${row}) AS r`;
+	const stale = (at: string, clock: string) =>
+		mysqlLeaseChecks("k.hb", clock, expiryMs, sweepAgeMs, at, {
+			later: "k.later",
+			earlier: "k.earlier",
+			comesRound: "k.comes = 1",
+			cameRound: "k.came = 1",
+		}).stale;
+	const none = "9223372036854775807";
+	const first = (end: string) =>
+		`COALESCE(CASE WHEN ${end} > k.read_at AND ${stale(end, writtenAt(end))} THEN ${end} END, ${none})`;
+	const candidates = ["k.c1", "k.c2", "k.c3", "k.c4", "k.c5"];
+	const heldUntil = `GREATEST(k.c1, ${candidates
+		.slice(1)
+		.map(end => `COALESCE(${end}, k.c1)`)
+		.join(", ")})`;
+	return (
+		`SELECT holder, read_at, CASE WHEN ${stale(MYSQL_UTC_MS, written)} THEN LEAST(k.c1, k.read_at) ` +
+		`ELSE COALESCE(NULLIF(LEAST(${candidates.map(first).join(", ")}), ${none}), ` +
+		`GREATEST(${heldUntil}, k.read_at + ${past})) END AS expiry, ${heldUntil} AS held_until FROM (${ends}) AS k`
+	);
 }
 
 function buildLeaseQueries(
@@ -3646,12 +3734,15 @@ function buildLeaseQueries(
 			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale, holder, ` +
 				`CASE WHEN ${swept} THEN 1 ELSE 0 END AS swept FROM ${leases} WHERE session_id = @sid`,
 		),
-		// `stale`'s first disjunct holds once the clock passes heartbeat + window; its second already holds for a
-		// heartbeat ahead of `future`, which is tested first so the sum never meets a heartbeat near bigint's maximum.
+		// PostgreSQL: `stale`'s first disjunct holds once the clock passes heartbeat + window; its second already holds
+		// for a heartbeat ahead of `future`, which is tested first so the sum never meets a heartbeat near bigint's
+		// maximum. MySQL's test has more to it (see mysqlLeaseRead).
 		read: sql(
-			`SELECT ${sessionMatch ? "CAST(@holder AS text) AS holder" : "holder"}, CASE WHEN heartbeat_at > ${future} ` +
-				`THEN ${now} ELSE heartbeat_at + ${Math.trunc(expiryMs) + 1} END AS expiry, ${now} AS read_at ` +
-				`FROM ${leases} WHERE session_id = @sid`,
+			mysql
+				? mysqlLeaseRead(leases, now, expiryMs, sweepAge)
+				: `SELECT ${sessionMatch ? "CAST(@holder AS text) AS holder" : "holder"}, CASE WHEN heartbeat_at > ${future} ` +
+						`THEN ${now} ELSE heartbeat_at + ${Math.trunc(expiryMs) + 1} END AS expiry, ${now} AS read_at ` +
+						`FROM ${leases} WHERE session_id = @sid`,
 		),
 		sweepMarker: mysql
 			? sql(
@@ -4112,9 +4203,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * alone, on PostgreSQL in a `READ ONLY` transaction, and never claimed,
 	 * refreshed or written. `holder` is the row's, `expiry` the first
 	 * database-clock millisecond at which another store may take the lease
-	 * over, as the database computes it with this store's expiry window (see
-	 * `LeaseQueries.read`), and `readAt` the database clock in the statement
-	 * that read the row, each in the decimal digits the database returned.
+	 * over, as the database computes it with this store's expiry window and,
+	 * on MySQL, this build's takeover test (see `LeaseQueries.read`), and
+	 * `readAt` the database clock in the statement that read the row (on
+	 * MySQL both UTC), each in the decimal digits the database returned.
 	 * Rejects with the driver's error, and on SQLite, which keeps no lease rows.
 	 */
 	readLease(sessionId: string): Promise<SqlSessionLease | undefined> {
@@ -4124,8 +4216,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * The lease releases of this store not confirmed: each delete of a released session's lease row that did not
 	 * answer within the release's bound (2 s and 250 ms) or that the database refused, with the time by which the row
-	 * expires on its own. A release leaves the list when its delete lands late, when this store claims the session
-	 * again, or once that time passed. Each is also logged as it happens. Empty on SQLite, whose claims hold no row.
+	 * expires on its own (on MySQL and MariaDB none until the store has read the row for it, see
+	 * {@link UnconfirmedLeaseRelease.expiresBy}). A release leaves the list when its delete lands late, when this
+	 * store claims the session again, once that time passed, or on MySQL and MariaDB when that read finds the row gone
+	 * or another holder's. A call starts that read again for a release still without its time. Each is also logged as
+	 * it happens. Empty on SQLite, whose claims hold no row.
 	 */
 	unconfirmedReleases(): UnconfirmedLeaseRelease[] {
 		return this.#backend.unconfirmedReleases();
@@ -4686,6 +4781,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** The releases whose delete gave up or failed, by session id, until their row expired (see {@link unconfirmedReleases}). */
 	readonly #unconfirmed = new Map<string, UnconfirmedLeaseRelease>();
 	/**
+	 * MySQL and MariaDB: for each listed release, the least time it stays listed (its count from the give-up, raised
+	 * by a late heartbeat's answer), the number of such answers so far, and the read of its row in flight (see
+	 * {@link #boundRelease}).
+	 */
+	readonly #releaseBounds = new WeakMap<
+		UnconfirmedLeaseRelease,
+		{ floor: number; beats: number; read: Promise<void> | undefined }
+	>();
+	/**
 	 * Lease deletes of released claims still out, by session id, each until it lands or fails: the release stops
 	 * waiting for its delete after {@link LEASE_RELEASE_BOUND_MS}, and the delete names this store's holder, so one
 	 * that lands after this store claimed the session again would remove the new claim's row. A claim of the id
@@ -5224,6 +5328,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					},
 					() => undefined,
 				);
+				// On MySQL the store reads how long the row is kept (see #boundRelease), and waits for that read as long
+				// as it waits past the delete's own bound.
+				const bounding = this.#boundRelease(report);
+				if (bounding) await withinBound(bounding, LEASE_RELEASE_GRACE_MS);
 			})
 			.catch(err => {
 				// The row expires on its own once its heartbeat stops.
@@ -5402,25 +5510,77 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return [...new Set([named, latest])].filter(release => release !== undefined);
 	}
 
-	/** Record and log a release whose delete gave up or failed: its row stays until it expires on its own. */
+	/**
+	 * Record and log a release whose delete gave up or failed: its row stays until it expires on its own. On MySQL and
+	 * MariaDB that time stays unknown until {@link #boundRelease} reads the row.
+	 */
 	#notConfirmed(
 		sessionId: string,
 		failure: Pick<UnconfirmedLeaseRelease, "reason" | "error">,
 	): UnconfirmedLeaseRelease {
-		const report: UnconfirmedLeaseRelease = { sessionId, ...failure, expiresBy: Date.now() + this.#expiryMs + 1 };
+		const floor = Date.now() + this.#expiryMs + 1;
+		const mysql = this.#adapter === "mysql";
+		const report: UnconfirmedLeaseRelease = { sessionId, ...failure, expiresBy: mysql ? undefined : floor };
 		this.#unconfirmed.set(sessionId, report);
+		if (mysql) this.#releaseBounds.set(report, { floor, beats: 0, read: undefined });
 		logger.warn("SqlSessionStorage release not confirmed; the lease row expires on its own", {
 			...report,
-			expiresBy: new Date(report.expiresBy).toISOString(),
+			expiresBy: report.expiresBy === undefined ? "unknown" : new Date(report.expiresBy).toISOString(),
 		});
 		return report;
+	}
+
+	/**
+	 * MySQL and MariaDB: read `report`'s lease row ({@link LeaseQueries.read}) for the time from which this build's
+	 * takeover test finds it expired for good (`held_until`), and list the release until then, counted on this host's
+	 * clock from the read's answer and no earlier than its count from the give-up. A row that is gone, or names
+	 * another holder, leaves nothing of the release to expire: it leaves the list. A heartbeat of the claim that
+	 * answers meanwhile may have refreshed the row after the read, so that read's answer is dropped and the row read
+	 * again. A read that fails leaves the time unknown until {@link unconfirmedReleases} reads again. Answers the read
+	 * in flight, which never rejects, or `undefined` for a release that is not one of these.
+	 */
+	#boundRelease(report: UnconfirmedLeaseRelease): Promise<void> | undefined {
+		const bound = this.#releaseBounds.get(report);
+		const lease = this.#q.lease;
+		if (!bound || !lease) return undefined;
+		if (bound.read) return bound.read;
+		const { sessionId } = report;
+		const beats = bound.beats;
+		const read = this.#readOne("readLease", lease.read, { sid: sessionId, holder: this.#holder })
+			.then(
+				rows => {
+					if (this.#unconfirmed.get(sessionId) !== report || bound.beats !== beats) return;
+					const [row] = rows as Array<{
+						holder: string;
+						read_at: number | bigint | string;
+						held_until: number | bigint | string;
+					}>;
+					if (!row || row.holder !== this.#holder) {
+						this.#unconfirmed.delete(sessionId);
+						return;
+					}
+					report.expiresBy = Math.max(bound.floor, Date.now() + Number(row.held_until) - Number(row.read_at));
+				},
+				(err: unknown) =>
+					logger.debug("SqlSessionStorage could not read a released lease row", {
+						sessionId,
+						error: toError(err).message,
+					}),
+			)
+			.finally(() => {
+				bound.read = undefined;
+				if (bound.beats !== beats && this.#unconfirmed.get(sessionId) === report) void this.#boundRelease(report);
+			});
+		bound.read = read;
+		return read;
 	}
 
 	/** {@link SqlSessionStorage.unconfirmedReleases}. */
 	unconfirmedReleases(): UnconfirmedLeaseRelease[] {
 		const now = Date.now();
 		for (const [sessionId, report] of this.#unconfirmed) {
-			if (report.expiresBy <= now) this.#unconfirmed.delete(sessionId);
+			if (report.expiresBy === undefined) void this.#boundRelease(report);
+			else if (report.expiresBy <= now) this.#unconfirmed.delete(sessionId);
 		}
 		return [...this.#unconfirmed.values()].map(report => ({ ...report }));
 	}
@@ -5795,7 +5955,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			for (const claim of live) {
 				const report = this.#unconfirmed.get(claim.sessionId);
 				if (report && alive.has(claim.sessionId)) {
-					report.expiresBy = Math.max(report.expiresBy, answeredAt + this.#expiryMs + 1);
+					const bound = this.#releaseBounds.get(report);
+					if (!bound) report.expiresBy = Math.max(report.expiresBy ?? 0, answeredAt + this.#expiryMs + 1);
+					else {
+						// MySQL: how long the refreshed row is kept is read again (see #boundRelease).
+						bound.floor = Math.max(bound.floor, answeredAt + this.#expiryMs + 1);
+						bound.beats++;
+						report.expiresBy = undefined;
+						void this.#boundRelease(report);
+					}
 				}
 			}
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {

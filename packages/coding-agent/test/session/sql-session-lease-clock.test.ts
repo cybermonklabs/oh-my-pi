@@ -11,15 +11,27 @@
  *   store it, is not expired to this build fifteen seconds later.
  * - This build's heartbeat at 01:30:00.5 EST is not expired to an earlier build's check fifteen seconds later.
  * - A lease with a 24-hour expiry whose heartbeat fell at 01:30:00.5 EST is not swept 23.5 hours later.
+ * - The lease row read for a report, of a heartbeat at 01:30:00.5 EDT read at 01:30:15.5 EST, gives the read's UTC
+ *   time and the first millisecond at which this build takes the lease: a window past 01:30:00.5 EST.
+ * - A release of that lease whose delete gave up stays listed until then: about an hour and a window.
  *
- * Controls: the same instants in UTC (the lease stays held), and reads past the expiry (this build takes the lease,
- * the earlier build's check reads it as stale, the sweep deletes it). A test server need not have loaded its zone
- * tables, so each case writes a zone with New York's 2024 rules to them. MySQL only, when `OMP_TEST_SQL_MYSQL_URL`
- * names a throwaway database.
+ * Controls: the same instants in UTC (the lease stays held, the report reads it as expired a window after the
+ * heartbeat, the release is listed for a window), and reads past the expiry (this build takes the lease, the earlier
+ * build's check reads it as stale, the sweep deletes it). A test server need not have loaded its zone tables, so each
+ * case writes a zone with New York's 2024 rules to them. MySQL only, when `OMP_TEST_SQL_MYSQL_URL` names a throwaway
+ * database.
  */
 import { describe, expect, test } from "bun:test";
 import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "./sql-session-lease-fixture";
+import {
+	type GatedClient,
+	gatedClient,
+	LEASE_BACKENDS,
+	type LeaseDb,
+	openLeaseDb,
+	STILL,
+	until,
+} from "./sql-session-lease-fixture";
 
 const ID = ["01a1f000", "0000", "7000", "8000", "00000000dc71"].join("-");
 /** Unix seconds of 01:59:50.5 EST on 2024-11-03 in America/New_York: the second pass of the hour that repeats. */
@@ -272,5 +284,164 @@ describe("a live MySQL lease stays held through the hour New York's clocks repea
 			expect({ ran: deleted !== undefined, swept: deleted?.includes(ID) ?? false }).toEqual({ ran: true, swept });
 			release?.();
 		});
+	}
+
+	// The lease row read for a report gives the read's UTC time and the first millisecond at which this build takes the
+	// lease: a taker one millisecond before it is refused, and one at it takes the lease. In the last two rows only the
+	// clock the store writes keeps the heartbeat at the read, as it reads a time in the second pass as the same local
+	// time in the first. Where that clock reads the UTC time instead (MariaDB 11.7 and later), the heartbeat is expired
+	// at the read, and the takeover's first millisecond is `orUtc`.
+	const reports: Array<{
+		leg: string;
+		newYork: boolean;
+		lease: { expiryMs: number; heartbeatMs: number };
+		heldAt: number;
+		readAt: number;
+		firstTaken: number;
+		orUtc?: number;
+	}> = [
+		{
+			leg: "a heartbeat at 01:30:00.5 EDT, the hour's first pass, read at 01:30:15.5 EST, in its second",
+			newYork: true,
+			lease: STILL,
+			heldAt: FIRST_PASS_S,
+			readAt: SECOND_PASS_S + 15,
+			// This build keeps the heartbeat for a window past the same local time in the second pass.
+			firstTaken: SECOND_PASS_S * 1000 + expiry + 1,
+		},
+		{
+			leg: "control: a heartbeat and a read at the same instants in UTC, a window after which it expired",
+			newYork: false,
+			lease: STILL,
+			heldAt: FIRST_PASS_S,
+			readAt: SECOND_PASS_S + 15,
+			firstTaken: FIRST_PASS_S * 1000 + expiry + 1,
+		},
+		{
+			leg: "a heartbeat at 00:55:00.5 EDT, before the repeated hour, read at 01:02:00.5 EST, which the written clock reads as 01:02:00.5 EDT",
+			newYork: true,
+			lease: STILL,
+			heldAt: FIRST_PASS_S - 2100,
+			readAt: SECOND_PASS_S - 1680,
+			// Kept until the written clock leaves the window, at 01:05:00.501 EST.
+			firstTaken: (FIRST_PASS_S - 2100) * 1000 + expiry + 1 + HOUR_S * 1000,
+			orUtc: (FIRST_PASS_S - 2100) * 1000 + expiry + 1,
+		},
+		{
+			leg: "a 24-hour lease's heartbeat at 02:30:00.5 EDT the day before, read at 01:45:00.5 EST, which the written clock reads as 01:45:00.5 EDT",
+			newYork: true,
+			lease: DAY_LEASE,
+			heldAt: SECOND_PASS_S - 24 * HOUR_S,
+			readAt: SECOND_PASS_S + 900,
+			// Kept until the written clock leaves the second pass, at 02:00:00.000 EST.
+			firstTaken: (SECOND_PASS_S + 1799.5) * 1000,
+			orUtc: SECOND_PASS_S * 1000 + 1,
+		},
+	];
+	for (const { leg, newYork, lease: leaseOptions, heldAt, readAt, firstTaken, orUtc } of reports) {
+		test.skipIf(!mysql?.url)(`the lease row read for a report: ${leg}, on mysql`, async () => {
+			await using db = await openLeaseDb("mysql", mysql?.url ?? "");
+			await using zone = await newYork2024(db);
+			const zoneName = newYork ? zone.name : "+00:00";
+			const file = db.dir.join("sessions", "lease-clock.jsonl");
+			const [clock] = await asEarlierBuild(db, SECOND_PASS_S, zone.name, `SELECT ${EARLIER_CLOCK} AS written`, []);
+			const writesFirstPass = Number(clock?.written) === FIRST_PASS_S * 1000;
+			const holder = await db.open({ lease: leaseOptions, wrap: client => pinnedClock(client, heldAt, zoneName) });
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			expect(release).toBeFunction();
+
+			const reader = await db.open({
+				lease: leaseOptions,
+				load: false,
+				wrap: client => pinnedClock(client, readAt, zoneName),
+			});
+			const lease = await reader.readLease(ID);
+			const takenAt = async (ms: number): Promise<boolean> => {
+				const taker = await db.open({
+					lease: leaseOptions,
+					wrap: client => pinnedClock(client, ms / 1000, zoneName),
+				});
+				const taken = await taker.acquireSessionClaim?.(ID, file, { waitMs: 500 });
+				taken?.();
+				return typeof taken === "function";
+			};
+			const reported = Number(lease?.expiry);
+
+			expect({
+				readAt: lease?.readAt,
+				expiry: lease?.expiry,
+				takenJustBefore: await takenAt(reported - 1),
+				takenAt: await takenAt(reported),
+			}).toEqual({
+				readAt: String(readAt * 1000),
+				expiry: String(writesFirstPass || orUtc === undefined ? firstTaken : orUtc),
+				takenJustBefore: false,
+				takenAt: true,
+			});
+			release?.();
+		});
+	}
+
+	// A release whose delete gave up stays listed while this build's takeover keeps the row.
+	const releases = [
+		{
+			leg: "a heartbeat at 01:30:00.5 EDT, the hour's first pass, stays listed for a window past the same local time in the second pass",
+			newYork: true,
+			listedMs: HOUR_S * 1000 + expiry,
+		},
+		{
+			leg: "control: a heartbeat at the same instant in UTC is listed for a window",
+			newYork: false,
+			listedMs: expiry,
+		},
+	];
+	for (const { leg, newYork, listedMs } of releases) {
+		test.skipIf(!mysql?.url)(
+			`a release whose delete gave up: ${leg}, on mysql`,
+			async () => {
+				await using db = await openLeaseDb("mysql", mysql?.url ?? "");
+				await using zone = await newYork2024(db);
+				const zoneName = newYork ? zone.name : "+00:00";
+				const file = db.dir.join("sessions", "lease-clock.jsonl");
+				const releaseDelete = new RegExp(`^DELETE FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = `);
+				let gate: GatedClient | undefined;
+				const holder = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(pinnedClock(client, FIRST_PASS_S, zoneName), releaseDelete, "before");
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the store's client was not gated");
+				const release = await holder.acquireSessionClaim?.(ID, file);
+				expect(release).toBeFunction();
+				gate.close();
+				try {
+					const releasedAt = Date.now();
+					release?.();
+					await holder.drain();
+					const drainedAt = Date.now();
+					// The release's delete waits at the gate, not yet sent, and the release stopped waiting for it.
+					await gate.paused();
+					const [report, ...more] = holder.unconfirmedReleases();
+					const expiresBy = report?.expiresBy ?? 0;
+					expect({
+						more,
+						reason: report?.reason,
+						// Counted from when the store stopped waiting, as late as it kept the row then.
+						listed: releasedAt + listedMs < expiresBy && expiresBy <= drainedAt + listedMs + 1,
+					}).toEqual({ more: [], reason: "timeout", listed: true });
+
+					gate.open();
+					await until(() => holder.unconfirmedReleases().length === 0, 10_000, {
+						what: "the held delete to land",
+					});
+				} finally {
+					// A failed check lets the held delete go too, so the tables can be dropped.
+					gate.open();
+				}
+			},
+			30_000,
+		);
 	}
 });
