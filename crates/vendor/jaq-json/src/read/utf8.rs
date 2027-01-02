@@ -54,13 +54,31 @@ pub fn push_lossy(out: &mut Vec<u8>, mut bytes: &[u8]) {
     }
 }
 
-/// `bytes` with invalid sequences replaced, as jq's `jv_string_sized`.
+/// The length of `bytes` with invalid sequences replaced ([`push_lossy`]).
+pub fn lossy_len(mut bytes: &[u8]) -> usize {
+    let mut len = 0_usize;
+    loop {
+        let valid = xutf::valid_prefix(bytes).len();
+        len = len.saturating_add(valid);
+        bytes = &bytes[valid..];
+        if bytes.is_empty() {
+            return len;
+        }
+        len = len.saturating_add("\u{fffd}".len());
+        bytes = &bytes[invalid_len(bytes)..];
+    }
+}
+
+/// `bytes` with invalid sequences replaced, as jq's `jv_string_sized`. The
+/// text replaced goes into a buffer of its own length, counted before the
+/// buffer is made, so while `bytes` and the text are held together they
+/// take their two lengths, and no room a growing buffer reserved.
 pub fn lossy(bytes: Vec<u8>) -> Vec<u8> {
     let valid = xutf::valid_prefix(&bytes).len();
     if valid == bytes.len() {
         return bytes;
     }
-    let mut out = Vec::with_capacity(bytes.len() + 8);
+    let mut out = Vec::with_capacity(valid.saturating_add(lossy_len(&bytes[valid..])));
     out.extend_from_slice(&bytes[..valid]);
     push_lossy(&mut out, &bytes[valid..]);
     out
@@ -97,4 +115,23 @@ pub(crate) fn encode(codepoint: u32, out: &mut Vec<u8>) {
             0x80 | (codepoint & 0x3f) as u8,
         ]),
     }
+}
+
+/// A JSON string with invalid UTF-8 is held twice while it is decoded:
+/// its token, and the text with each invalid byte replaced by U+FFFD (3
+/// bytes). jq's reader counts the two lengths. So the text goes into a
+/// buffer of its own length: 29,900 `a` and 100 bytes 0xff decode to
+/// 30,200 bytes in 30,200 bytes of room, where a buffer that grew as it
+/// was written took 60,016, and the two buffers held 90,016 bytes at a
+/// count of 60,496 (the case was read at a limit of 65,536).
+#[test]
+fn a_replaced_string_takes_the_room_of_its_text() {
+    let mut bytes = b"a".repeat(29_900);
+    bytes.extend_from_slice(&[0xff; 100]);
+    let text = lossy(bytes);
+    assert_eq!((text.len(), text.capacity()), (30_200, 30_200));
+    let mut bytes = b"\xe2\x82".repeat(1_000);
+    bytes.push(b'a');
+    let text = lossy(bytes);
+    assert_eq!((text.len(), text.capacity()), (3_001, 3_001), "cut sequences");
 }
