@@ -11041,8 +11041,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The head a `committed-head` entry carries, or undefined when its data is malformed or the record of the cold
-	 * entry cannot be read back (the store file is damaged or gone). An unreadable head counts as absent, so the next
-	 * request builds its head anew, as it does for a transcript without one; only the first such read is reported.
+	 * entry cannot be read back (the store file is damaged or gone); only the first such read is reported. The lookup
+	 * passes over an unreadable head: it takes an older readable head of the same model, whose requests then carry the
+	 * current prompt in the prompt-change notice, or, where there is none, the next request builds its head anew.
 	 */
 	#readPersistedHead(entry: { readonly id: string; readonly data?: unknown }): PersistedHead | undefined {
 		try {
