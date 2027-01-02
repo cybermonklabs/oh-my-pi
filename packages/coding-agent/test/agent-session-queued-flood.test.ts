@@ -598,6 +598,30 @@ describe("AgentSession queued messages fit the window", () => {
 		expect(new Set(storedEventIds(session.sessionManager)).size).toBe(1_200);
 	});
 
+	it("delivers five short direct messages whole after one larger than the whole room, under the window", async () => {
+		const shortOne = (index: number) => ({
+			...directMessage(`PLEASE_STOP_${index}`),
+			details: { event_id: `stop-${index}`, envoyCard: `card-stop-${index}`, handOver: true, wake: true },
+		});
+		const { session, mock } = createSession({
+			during: async current => {
+				await current.sendCustomMessage(directMessage(`REPORT_START ${noise(900_000)}`), { deliverAs: "aside" });
+				for (const index of [1, 2, 3, 4, 5])
+					await current.sendCustomMessage(shortOne(index), { deliverAs: "aside" });
+			},
+		});
+		expect(await ends(session.prompt("go").then(() => session.waitForIdle()))).toBe(true);
+
+		expect(requestTokens(session, mock, 1)).toBeLessThan(WINDOW);
+		const sent = mock.calls[1]!.context.messages.map(textOf).join("\n");
+		for (const index of [1, 2, 3, 4, 5]) expect(sent).toContain(`PLEASE_STOP_${index}`);
+		expect(sent).toContain("REPORT_START");
+		expect(sent.indexOf("REPORT_START")).toBeLessThan(sent.indexOf("PLEASE_STOP_1"));
+		const url = READ_URL.exec(sent)?.[0];
+		expect(url).toBeDefined();
+		expect((await readQueued(session.sessionManager, tempDir.path(), url!)).length).toBeGreaterThan(900_000);
+	});
+
 	it("shows the beginning of one direct message larger than the room and keeps it whole in the file", async () => {
 		const body = `DIRECT_START ${noise(1_200_000)} DIRECT_END`;
 		const { session, mock } = createSession({

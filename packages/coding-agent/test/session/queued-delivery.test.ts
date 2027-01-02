@@ -111,7 +111,12 @@ describe("planQueuedDelivery", () => {
 			item(irc("c", { from: "P" }), 6_000, "direct"),
 		];
 		const plan = planQueuedDelivery(items, budget(13_000, 1_000_000, 1_000_000));
-		expect(plan.deliver.map(entry => entry.record)).toEqual([items[0]!.record, items[1]!.record]);
+		// The one left out shows its beginning with the room the whole ones left.
+		expect(plan.deliver).toEqual([
+			{ record: items[0]!.record },
+			{ record: items[1]!.record },
+			{ record: items[2]!.record, cutTo: 1_000 },
+		]);
 		expect(plan.surplus).toEqual([items[2]!.record]);
 	});
 
@@ -122,21 +127,26 @@ describe("planQueuedDelivery", () => {
 			item(irc("direct", { from: "P" }), 40_000, "direct"),
 		];
 		const plan = planQueuedDelivery(items, budget(100_000, 1_000_000));
-		expect(plan.deliver.map(entry => entry.record)).toEqual([items[2]!.record, items[0]!.record]);
+		expect(plan.deliver).toEqual([
+			{ record: items[2]!.record },
+			{ record: items[0]!.record },
+			{ record: items[1]!.record, cutTo: 5_000 },
+		]);
 		expect(plan.surplus).toEqual([items[1]!.record]);
-		expect(plan.broadcastTokens).toBe(20_000);
+		expect(plan.broadcastTokens).toBe(25_000);
 	});
 
 	it("spends one share over many steps, not one share per step", () => {
 		const step = () => [item(check(1), 20_000, "broadcast")];
 		let left = 25_000;
-		const taken: number[] = [];
+		const taken: (number | undefined)[] = [];
 		for (let index = 0; index < 3; index++) {
 			const plan = planQueuedDelivery(step(), budget(100_000, 1_000_000, left));
 			left -= plan.broadcastTokens;
-			taken.push(plan.deliver.length);
+			taken.push(plan.deliver[0] && (plan.deliver[0].cutTo ?? 20_000));
 		}
-		expect(taken).toEqual([1, 0, 0]);
+		// Whole, then the beginning in what the share has left, then nothing.
+		expect(taken).toEqual([20_000, 5_000, undefined]);
 	});
 
 	it("leaves out every later broadcast event once one is left out", () => {
@@ -146,7 +156,7 @@ describe("planQueuedDelivery", () => {
 			item(check(3), 100, "broadcast"),
 		];
 		const plan = planQueuedDelivery(items, budget(100_000, 1_000_000));
-		expect(plan.deliver.map(entry => entry.record)).toEqual([items[0]!.record]);
+		expect(plan.deliver).toEqual([{ record: items[0]!.record }, { record: items[1]!.record, cutTo: 5_000 }]);
 		expect(plan.surplus).toEqual([items[1]!.record, items[2]!.record]);
 	});
 
@@ -157,9 +167,23 @@ describe("planQueuedDelivery", () => {
 			[item(direct("first"), 50_000, "direct"), report, ...short],
 			budget(100_000, 1_000_000),
 		);
-		const delivered = plan.deliver.map(entry => entry.record);
-		for (const entry of short) expect(delivered).toContain(entry.record);
-		expect(plan.deliver.every(entry => entry.cutTo === undefined)).toBe(true);
+		// The report shows its beginning in its place, with the room the short ones left.
+		expect(plan.deliver).toEqual([
+			{ record: expect.anything() },
+			{ record: report.record, cutTo: 49_000 },
+			...short.map(entry => ({ record: entry.record })),
+		]);
+		expect(plan.surplus).toEqual([report.record]);
+	});
+
+	it("delivers five short direct messages whole after one larger than the whole room", () => {
+		const report = item(direct("report"), 150_000, "direct");
+		const short = [1, 2, 3, 4, 5].map(index => item(direct(`stop ${index}`), 200, "direct"));
+		const plan = planQueuedDelivery([report, ...short], budget(100_000, 1_000_000));
+		expect(plan.deliver).toEqual([
+			{ record: report.record, cutTo: 99_000 },
+			...short.map(entry => ({ record: entry.record })),
+		]);
 		expect(plan.surplus).toEqual([report.record]);
 	});
 

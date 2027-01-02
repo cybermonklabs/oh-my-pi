@@ -164,7 +164,8 @@ export function cutQueuedRecord(record: AgentMessage, tokens: number, readUrl: s
  * when everything fits under the window and broadcast events fit their share: below {@link QUEUED_FLOOR_TOKENS}, or
  * when direct messages and broadcasts fit the room. Otherwise a person's or the parent's record always goes (cut
  * only when it alone is larger than the window), direct messages take the room in order, broadcast events the least
- * of the room and their share, and each larger than the whole room shows its beginning.
+ * of the room and their share. Then the first direct message left out shows its beginning in its place with the room
+ * the whole records left, and the first broadcast event left out with what is left of that and of the share.
  */
 export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedBudget): QueuedPlan {
 	const { room, windowRoom } = budget;
@@ -195,6 +196,9 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 	// Broadcast events keep their order: once one is left out, every later one is too. A direct message does not
 	// wait for an earlier one that did not fit: a short correction after a long report is the one that matters.
 	let broadcastClosed = false;
+	// The first record of each class left out, held in its place for the beginning it may show.
+	let directCut: QueuedPlan["deliver"][number] | undefined;
+	let broadcastCut: QueuedPlan["deliver"][number] | undefined;
 	for (const { record, tokens, klass, whole } of items) {
 		if (klass === "person") {
 			if (!whole && tokens > windowRoom && windowRoom >= QUEUED_MIN_SHOWN_TOKENS) {
@@ -216,14 +220,29 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 		}
 		surplus.push(record);
 		if (broadcast) broadcastClosed = true;
-		// One record larger than the whole room shows its beginning, as much as its class may still take.
-		if (!whole && tokens > room && allowance >= QUEUED_MIN_SHOWN_TOKENS) {
-			into.push({ record, cutTo: allowance });
-			left -= allowance;
-			if (broadcast) broadcastLeft -= allowance;
-		}
+		if (whole || (broadcast ? broadcastCut : directCut)) continue;
+		const slot = { record };
+		into.push(slot);
+		if (broadcast) broadcastCut = slot;
+		else directCut = slot;
 	}
-	return { deliver: [...first, ...later], surplus, broadcastTokens: broadcastShare - broadcastLeft };
+	// Only now, so that a long record's beginning takes no room a short one after it fits in whole.
+	if (directCut && left >= QUEUED_MIN_SHOWN_TOKENS) {
+		directCut.cutTo = left;
+		left = 0;
+	}
+	const broadcastRoom = Math.min(left, broadcastLeft);
+	if (broadcastCut && broadcastRoom >= QUEUED_MIN_SHOWN_TOKENS) {
+		broadcastCut.cutTo = broadcastRoom;
+		broadcastLeft -= broadcastRoom;
+	}
+	const shown = (entry: QueuedPlan["deliver"][number]) =>
+		entry.cutTo !== undefined || (entry !== directCut && entry !== broadcastCut);
+	return {
+		deliver: [...first, ...later].filter(shown),
+		surplus,
+		broadcastTokens: broadcastShare - broadcastLeft,
+	};
 }
 
 function isoTime(timestamp: number | undefined): string {
