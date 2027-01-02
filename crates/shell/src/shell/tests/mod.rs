@@ -18,6 +18,7 @@ mod direnv;
 mod env_cwd;
 #[cfg(target_os = "linux")]
 mod glob_runaway;
+mod held_sed_diff;
 mod held_text_utils;
 mod output_completeness;
 mod output_drain;
