@@ -2792,12 +2792,15 @@ export class SessionManager {
 	 */
 	#closeOwesPublish = false;
 	/**
-	 * Made by {@link seal}, and resolved by the first {@link close} that starts once sealed, when it ends, with what it
-	 * left stored: after the seal that close is the only writer of the entries. An {@link ensureOnDisk} that finds them
-	 * unstored once sealed waits for it. The end of the entries ({@link releaseRetainedEntries}) resolves it too, with
-	 * nothing stored, where no such close came first.
+	 * Made by {@link seal}, and resolved, with what storage holds of the entries then, when the last {@link close}
+	 * running ends once sealed, also one that began before the seal: after the seal a close is the only writer of the
+	 * entries. An {@link ensureOnDisk} that finds them unstored once sealed waits for it. The end of the entries
+	 * ({@link releaseRetainedEntries}) resolves it too, with nothing stored, where no such close came first, and so
+	 * does a stop under `OMP_SESSION_EXCLUSIVE=1`, after which nothing writes them.
 	 */
 	#sealedClose: PromiseWithResolvers<SealedCloseOutcome> | undefined;
+	/** Calls of {@link close} now running (see {@link #sealedClose}). */
+	#closeCalls = 0;
 	/**
 	 * The subagent transcript whose write the lease fence refused because its parent's lease is another holder's
 	 * (see #noteDiskFailure). Such a transcript neither moves off nor stops, so {@link close} publishes nothing of it.
@@ -2901,6 +2904,11 @@ export class SessionManager {
 	#atomicRewriteDirty = false;
 	/** A fenced indexed rewrite canceled by seal can still owe content after its waiting entries are appended. */
 	#sealSupersededRewrite = false;
+	/**
+	 * Disk work that {@link seal} dropped before it ran (see {@link #scheduleDiskWork}): the first write of a file
+	 * that was never stored, say, which no append of the close can follow, so the close writes the whole file.
+	 */
+	#sealDroppedDiskWork = false;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path, which its `phase` decides
@@ -4073,6 +4081,8 @@ export class SessionManager {
 			dropped: false,
 		};
 		this.seal();
+		// Nothing writes the entries after the stop: a wait for the close that follows the seal ends here.
+		this.#sealedClose?.resolve(this.#sealedCloseOutcome());
 		void (async () => {
 			try {
 				const lookup =
@@ -4990,7 +5000,11 @@ export class SessionManager {
 		const scheduled = this.#diskTail
 			.catch(() => undefined)
 			.then(async () => {
-				if (!options.ignoreEpoch && epoch !== this.#diskEpoch) return undefined;
+				if (!options.ignoreEpoch && epoch !== this.#diskEpoch) {
+					// Dropped by the seal: the close writes what this work owed (see #closeLocked).
+					if (this.#released) this.#sealDroppedDiskWork = true;
+					return undefined;
+				}
 				return await work();
 			});
 
@@ -9635,10 +9649,12 @@ export class SessionManager {
 	 * transcript on a store that claims it under its parent's lease resolves
 	 * only once its entries are durable where it or its follow of the parent
 	 * (see {@link #followParentMove}) wrote them, and rejects with the failure
-	 * when they did not land. Once {@link seal}ed, only the close that follows
-	 * the seal writes them (a follow leaves its publish to that close, and the
-	 * seal drops a queued rewrite): it resolves or rejects as that close left
-	 * them (see {@link #sealedClose}).
+	 * when they did not land. Once {@link seal}ed, only a close writes them
+	 * (a follow leaves its publish to the close, and the seal drops a queued
+	 * rewrite): it resolves or rejects as the last close to end after the
+	 * seal left them, also over a failure latched before the seal (see
+	 * {@link #sealedClose}). Every caller of {@link seal} closes the session
+	 * or releases its entries next.
 	 */
 	async ensureOnDisk(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
@@ -9673,14 +9689,22 @@ export class SessionManager {
 			}
 		}
 		if (this.#parentMoveFollow || underLease || rewriteFailure) {
-			await this.flush();
+			let flushFailure: { error: unknown } | undefined;
+			try {
+				await this.flush();
+			} catch (error) {
+				// After the seal the close writes what a follow left to it (see #closeOwesPublish), also over a failure
+				// latched before the follow: that close decides.
+				if (!this.#released || this.#entriesReleased) throw error;
+				flushFailure = { error };
+			}
 			// flush accepts entries handed to the store; here they must be stored. A refusal after the seal, when no
 			// follow could start (see #noteDiskFailure), leaves them handed and stored nowhere.
 			if (this.#holdsEveryEntry()) return;
 			// A follow that ends after the seal leaves its publish to the close (see #closeOwesPublish): that close
 			// decides, as it does where a rewrite failure stood only if the follow did not land them.
 			if (this.#released && !this.#entriesReleased) {
-				return await this.#awaitSealedClose(outcome => outcome.held, rewriteFailure?.error);
+				return await this.#awaitSealedClose(outcome => outcome.held, rewriteFailure?.error ?? flushFailure?.error);
 			}
 			if (rewriteFailure) throw rewriteFailure.error;
 			if (this.#diskFailure) throw this.#diskFailure;
@@ -9693,16 +9717,18 @@ export class SessionManager {
 	}
 
 	/**
-	 * Wait for the close that follows the seal ({@link #sealedClose}) and resolve when it left the entries stored by
-	 * `stored`; else reject with what that close rejected with, `earlier` (a failure the close could have settled),
-	 * the latched failure, or an error that says so. A session stopped under `OMP_SESSION_EXCLUSIVE=1` has no such
-	 * close: its stop reports it.
+	 * Wait for the last close to end after the seal ({@link #sealedClose}) and resolve when it left the entries stored
+	 * by `stored`; else reject with what that close rejected with, `earlier` (a failure the close could have settled),
+	 * the latched failure, or an error that says so. A session stopped under `OMP_SESSION_EXCLUSIVE=1` writes nothing
+	 * more: its stop reports it, also when it comes during the wait.
 	 */
 	async #awaitSealedClose(stored: (outcome: SealedCloseOutcome) => boolean, earlier?: unknown): Promise<void> {
 		if (this.#exclusiveStop) return await this.#rejectIfStopLeftEntriesUnsaved();
 		const sealed = this.#sealedClose;
 		if (!sealed) return;
 		const outcome = await sealed.promise;
+		// A stop under OMP_SESSION_EXCLUSIVE=1 during the wait reports what it left unsaved.
+		if (this.#exclusiveStop) return await this.#rejectIfStopLeftEntriesUnsaved();
 		if (stored(outcome)) return;
 		throw (
 			outcome.failure?.error ??
@@ -10326,8 +10352,7 @@ export class SessionManager {
 	 */
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		// Only a close that starts once sealed writes what the seal left to it (see #sealedClose).
-		const sealed = this.#released ? this.#sealedClose : undefined;
+		this.#closeCalls++;
 		let failure: { error: unknown } | undefined;
 		try {
 			await this.#close();
@@ -10335,7 +10360,9 @@ export class SessionManager {
 			failure = { error };
 			throw error;
 		} finally {
-			sealed?.resolve(this.#sealedCloseOutcome(failure));
+			// The last close to end once sealed writes what the seal left to it, also one that began before the seal
+			// (see #sealedClose); a close that ends while another runs leaves the word to that one.
+			if (--this.#closeCalls === 0 && this.#released) this.#sealedClose?.resolve(this.#sealedCloseOutcome(failure));
 		}
 	}
 
@@ -10893,7 +10920,11 @@ export class SessionManager {
 			);
 		}
 		if (
-			(this.#storage.defersSyncPublish || readsAgain) &&
+			(this.#storage.defersSyncPublish ||
+				readsAgain ||
+				// The seal dropped a write no failure stopped (the first write of a file that was never stored, say),
+				// which no append can follow: the close writes the whole file, and reports a refusal of that write.
+				(this.#sealDroppedDiskWork && !this.#diskFailure)) &&
 			!unreadable &&
 			this.#sessionFile &&
 			!this.#entriesReleased &&
@@ -10916,7 +10947,8 @@ export class SessionManager {
 			// rewrite can also owe a title slot/header after its entries have
 			// been recovered by append alone. A synchronous backend gets
 			// here for a file only just read again, whose entries no append
-			// can follow, or for the sibling of one it could not read.
+			// can follow, for the sibling of one it could not read, or for the
+			// entries of a write the seal dropped.
 			const operationError =
 				this.#diskFailure ?? new Error("Session entries were still unpublished when the session closed.");
 			const sessionFile = this.#sessionFile;

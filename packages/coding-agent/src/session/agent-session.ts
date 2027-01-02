@@ -6744,10 +6744,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Settle the receipt of completed background results that a disposal wrote to the transcript once storage confirms
-	 * the write: a flush after `persisted` (the session's persistence queue as the write joined it) resolves, or the
-	 * disposal's close ends ({@link #doDispose}), whichever comes first. A refusal (the flush's or the close's)
-	 * discards the receipt with it and tells the user which jobs, beside the log. Until then the jobs are in
-	 * {@link #keptUnconfirmed}, which a process that exits first names on stderr ({@link #reportUnsavedResultsAtExit}).
+	 * the write: a flush after `persisted` (the session's persistence queue as the write joined it) settles, or the
+	 * disposal's close ends ({@link #doDispose}), whichever comes first; a flush that the disposal's seal crossed
+	 * leaves it to the close. A refusal (the flush's or the close's) discards the receipt with it and tells the user
+	 * which jobs, beside the log. Until then the jobs are in {@link #keptUnconfirmed}, which a process that exits first
+	 * names on stderr ({@link #reportUnsavedResultsAtExit}).
 	 */
 	#confirmKeptResults(
 		message: AgentMessage,
@@ -6794,8 +6795,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.then(async () => {
 				// The close settles what it carries: a flush of a sealed transcript has nothing to confirm.
 				if (settled || this.#transcriptSealedAtDispose) return;
-				await this.sessionManager.flush();
-				write.settle();
+				let failure: { error: unknown } | undefined;
+				try {
+					await this.sessionManager.flush();
+				} catch (error) {
+					failure = { error };
+				}
+				// After a seal during the flush only the close writes the entries (SessionManager.seal): the flush's
+				// answer, either way, can be one the close's write then changes.
+				if (this.#transcriptSealedAtDispose) return;
+				write.settle(failure?.error);
 			})
 			.catch(error => write.settle(error));
 	}

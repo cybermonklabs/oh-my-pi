@@ -987,6 +987,73 @@ describe("AgentSession aside delivery", () => {
 		expect(seen).toEqual({ atDispose: { outcome: "delivered", kept: 1 }, outcome: "delivered", kept: 1 });
 	}, 15_000);
 
+	it("leaves a job result's receipt to the disposal's close when the seal comes while its flush runs, and discards it when that close is refused", async () => {
+		const release = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		// The receipt's flush, which starts once the dispose has written the result, ends only after the seal, once
+		// the close has started: the close then decides what the transcript holds.
+		const closeStarted = Promise.withResolvers<void>();
+		const flushReturned = Promise.withResolvers<void>();
+		let heldFlushes = 0;
+		const flush = sessionManager.flush.bind(sessionManager);
+		spyOn(sessionManager, "flush").mockImplementation(async options => {
+			if (heldFlushes > 0 || !JSON.stringify(sessionManager.getEntries()).includes("BUILD_RESULT_TEXT")) {
+				return flush(options);
+			}
+			heldFlushes++;
+			await closeStarted.promise;
+			await flush(options);
+			flushReturned.resolve();
+		});
+		const letClose = Promise.withResolvers<void>();
+		const close = sessionManager.close.bind(sessionManager);
+		spyOn(sessionManager, "close").mockImplementation(async () => {
+			closeStarted.resolve();
+			await letClose.promise;
+			await close();
+			throw new Error("fixture refused the close");
+		});
+		let disposed: Promise<void> | undefined;
+		const { settled, outcome, written } = await deliverJobResultDuringAnotherRun(
+			// The other run streams until released, through the dispose's abort too.
+			async () => {
+				await release.promise;
+				return { content: ["working"] };
+			},
+			current => {
+				disposed = current.dispose();
+			},
+			sessionManager,
+		);
+		if (!disposed) throw new Error("Expected the dispose to start during the preparation");
+		const disposal = disposed.then(
+			() => "resolved",
+			(error: Error) => error.message,
+		);
+		// The dispose wrote the result, and its receipt waits for the flush, which started before the seal.
+		const atDispose = { outcome: outcome(), kept: resultEntries(written()).length, heldFlushes };
+
+		release.resolve();
+		await closeStarted.promise;
+		await flushReturned.promise;
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		// If `outcome` is "delivered" here, the receipt committed on a flush the seal crossed, before the close ended.
+		const whileClosing = outcome();
+		letClose.resolve();
+		const disposedWith = await disposal;
+		await settled;
+		// The dispose rejected, and a second dispose would reject again: the test's cleanup leaves it.
+		session = undefined;
+		const seen = { atDispose, whileClosing, disposedWith, outcome: outcome() };
+		console.log(`[receipt flush crossed by the seal] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({
+			atDispose: { outcome: undefined, kept: 1, heldFlushes: 1 },
+			whileClosing: undefined,
+			disposedWith: "fixture refused the close",
+			outcome: "discarded",
+		});
+	}, 15_000);
+
 	/**
 	 * A job result's IRC wake waits out a session switch that does not commit. The result waits as an aside for another
 	 * run, an abort strands it, and the stranded aside wakes a turn of its own. That wake holds in
