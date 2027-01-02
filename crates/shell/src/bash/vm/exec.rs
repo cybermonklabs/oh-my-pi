@@ -11893,7 +11893,8 @@ fn zsh_abandon(
 			&& zsh_loop_count(vp) != 0
 		{
 			zsh_break(k, vp, cx, n, cont);
-		} else if let Some(saved) = exit_trap {
+		// MUTANT: an EXIT trap's error leaves the hooks to the run's end.
+		} else if let Some(saved) = exit_trap.filter(|_| false) {
 			// zsh `zexit` after its `EXIT` trap ended with the error set
 			// (`dotrapargs`'s `traperr`): the hooks run where the trap ran,
 			// with `$?` 1, and the shell leaves as the trap's end makes it
