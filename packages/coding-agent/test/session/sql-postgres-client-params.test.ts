@@ -286,6 +286,7 @@ describe("the SQL session store's PostgreSQL client and the URL's client paramet
 				["socket file", `${dir}/.s.PGSQL.${port}`],
 			] as const) {
 				const url = new URL(STORE_URL as string);
+				url.port = port;
 				url.searchParams.set("path", path);
 				url.searchParams.set("sslmode", "disable");
 				const client = new PostgresStoreClient(url.href, { max: 1, idleTimeoutSeconds: 1 });
