@@ -285,7 +285,7 @@ fn diff_main(file_a: &OsStr, file_b: &OsStr, opts: Options<'_>, host: &mut Host)
 	} else {
 		read_operand(&op_a, &name_a, host, 0, opts.input_limit).and_then(|(bytes_a, mtime_a)| {
 			let (bytes_b, mtime_b) =
-				read_operand(&op_b, &name_b, host, bytes_a.capacity(), opts.input_limit)?;
+				read_operand(&op_b, &name_b, host, bytes_a.len(), opts.input_limit)?;
 			diff_pair(&name_a, &bytes_a, mtime_a, &name_b, &bytes_b, mtime_b, opts, None, 0, &mut out)
 		})
 	};
@@ -365,9 +365,7 @@ fn read_held(
 	let mut held = crate::held::Held::with_limit(limit);
 	held.charge(beside)?;
 	held.read_to_end(r)?;
-	let mut bytes = held.into_vec();
-	bytes.shrink_to_fit();
-	Ok(bytes)
+	Ok(held.into_vec())
 }
 
 /// What diff holds for each line of either file beside its bytes: the line's
@@ -462,7 +460,7 @@ impl<'a> FileLines<'a> {
 		// each line, where a vector collected from the lines would keep up
 		// to twice as many.
 		let count = memchr::memchr_iter(b'\n', text.as_bytes()).count();
-		let mut lines = Vec::with_capacity(count + usize::from(missing_newline));
+		let mut lines = Vec::new();
 		let strip = |line: &'a str| line.strip_suffix('\n').unwrap_or(line);
 		lines.extend(text.split_inclusive('\n').map(strip));
 		FileLines { lines, missing_newline }
@@ -1557,7 +1555,7 @@ fn diff_dirs(
 				let bytes_b = host
 					.fs()
 					.open(&child_res_b)
-					.and_then(|mut file| read_held(&mut file, held + bytes_a.capacity(), limit))
+					.and_then(|mut file| read_held(&mut file, held + bytes_a.len(), limit))
 					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 				let beside = held.saturating_add(prefix.capacity());
