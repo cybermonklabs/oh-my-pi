@@ -3596,7 +3596,7 @@ const fn is_pipe_file(_file: &OpenFile) -> bool {
 
 /// Whether fd 0 is a Windows console's input buffer; `false` off Windows.
 #[cfg(windows)]
-pub(crate) fn is_console_file(file: &OpenFile) -> bool {
+fn is_console_file(file: &OpenFile) -> bool {
 	matches!(file, OpenFile::File(file)
 		if !crate::openfile::is_pipe(file) && std::io::IsTerminal::is_terminal(&**file))
 }
