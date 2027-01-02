@@ -31,7 +31,7 @@ import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" wit
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { BLOB_HASH_RE, BlobStore } from "./blob-store";
+import { addBlobRefHashes, BLOB_HASH_RE, BlobStore } from "./blob-store";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
@@ -115,7 +115,6 @@ const MANIFEST_MEMBER = "manifest.json";
 const SESSION_MEMBER = "session.jsonl";
 const ARTIFACTS_PREFIX = "artifacts/";
 const BLOBS_PREFIX = "blobs/";
-const BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/g;
 /** Ids name files and leases; anything else in an archive header is refused. */
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const ARCHIVE_SIZE_LIMIT = 2 * 1024 * 1024 * 1024;
@@ -217,10 +216,6 @@ function claimSessionOrRefuse(id: string, file: string, action: string): () => v
 	return release;
 }
 
-function collectBlobHashes(text: string, into: Set<string>): void {
-	for (const match of text.matchAll(BLOB_REF_RE)) into.add(match[1]);
-}
-
 /** Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped. */
 async function listFilesRecursive(dir: string): Promise<string[]> {
 	const files: string[] = [];
@@ -295,7 +290,7 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 			[SESSION_MEMBER, journal],
 		];
 		const hashes = new Set<string>();
-		collectBlobHashes(journalText, hashes);
+		addBlobRefHashes(journalText, hashes);
 
 		// Artifacts sit beside the journal's real name (see copySessionArtifacts).
 		let realSource = source;
@@ -307,7 +302,7 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 			for (const relative of await listFilesRecursive(artifactsDir)) {
 				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
 				members.push([`${ARTIFACTS_PREFIX}${relative}`, bytes]);
-				if (relative.endsWith(".jsonl")) collectBlobHashes(bytes.toString("utf8"), hashes);
+				if (relative.endsWith(".jsonl")) addBlobRefHashes(bytes.toString("utf8"), hashes);
 			}
 		}
 

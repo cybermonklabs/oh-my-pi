@@ -91,7 +91,7 @@ const IMAGE_LINE = `{"type":"message","image":"blob:sha256:${IMAGE_HASH}"}\n`;
 const ICON = Buffer.from("an icon");
 const ICON_HASH = sha256Hex(ICON);
 
-const REFS_COMPLETE = { path: "#omp-refs-complete-2", sha256: "0".repeat(64) };
+const REFS_COMPLETE = { path: "#omp-refs-complete-3", sha256: "0".repeat(64) };
 
 const SESSIONS = '"public".omp_session_files';
 const BLOBS = '"public".omp_session_files_blobs';

@@ -1583,21 +1583,6 @@ function containsBlobRef(value: unknown): boolean {
 }
 
 /**
- * Add to `into` the hash of every blob reference in `value`, a parsed transcript line, in any position: each string
- * the loader reads as a reference, parsed as the loader parses it ({@link parseBlobRef}). That covers every blob the
- * loader resolves from the line, now (images, provider URLs, Cursor records) or when context rebuilding draws a
- * snapcompact frame, and the line's JSON escapes are already decoded, so `blob\u003asha256:…` counts. `omp gc` keeps
- * the blobs this finds.
- */
-export function collectBlobRefHashes(value: unknown, into: Set<string>): void {
-	eachBlobRefString(value, ref => {
-		const hash = parseBlobRef(ref);
-		if (hash) into.add(hash);
-		return false;
-	});
-}
-
-/**
  * Older persistence versions truncated oversized frame base64 in place. Recover
  * those archives from their retained source text so an already-wedged session
  * resumes as text instead of sending malformed image data to the provider.

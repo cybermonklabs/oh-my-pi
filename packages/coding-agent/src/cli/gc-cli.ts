@@ -27,7 +27,13 @@ import {
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep, type SessionBlobTier } from "../session/blob-store";
+import {
+	addBlobRefHashes,
+	BLOB_STAGING_RE,
+	blobStagingPath,
+	type SessionBlobSweep,
+	type SessionBlobTier,
+} from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import { sessionArtifactsPath, sqliteNumber } from "../session/session-db-purge";
@@ -45,7 +51,7 @@ import {
 } from "../session/session-archive";
 import { codeOf, statIfPresent, withGcLock } from "../session/gc-lock";
 import type { LeaseHandle } from "../session/lease-client";
-import { collectBlobRefHashes, readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
+import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import {
 	FileSessionStorage,
 	retryRacedRead,
@@ -83,8 +89,6 @@ import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
-/** A blob reference spelled out in a line's raw text; see {@link collectBlobHashesFromText}. */
-const SPELLED_BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
 const JSONL_GLOB = new Bun.Glob("**/*.jsonl");
 /** Top-level transcripts: `<sessionsRoot>/<cwd>/<id>.jsonl`. */
 const TRANSCRIPT_GLOB = new Bun.Glob("*/*.jsonl");
@@ -599,34 +603,17 @@ async function sessionTreeCensus(
 }
 
 /**
- * Add to `hashes` every blob `text`, one transcript line, references, read two ways, so gc keeps the union:
- * - as the session loader reads it ({@link collectBlobRefHashes}), after its JSON is decoded, so a reference whose
- *   characters are escaped (`blob\u003asha256:…`) counts;
- * - as its raw text spells it, in any case and anywhere: in prose, and in a line that does not parse (a torn write, a
- *   damaged backup or archive), which the loader cannot read.
- * The second only keeps more. A line with neither `sha256` nor a `\u` escape names no blob either way.
+ * The blob hashes the bytes `chunks` yields name ({@link addBlobRefHashes}), one complete line at a time, holding only
+ * the current chunk and partial line. A reference spans no line.
  */
-function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
-	if (!/sha256|\\u/i.test(text)) return;
-	for (const match of text.matchAll(SPELLED_BLOB_REF_RE)) hashes.add((match[1] ?? "").toLowerCase());
-	let line: unknown;
-	try {
-		line = JSON.parse(text);
-	} catch {
-		return;
-	}
-	collectBlobRefHashes(line, hashes);
-}
-
-/** Scan one complete line at a time, holding only the current chunk and partial line. */
 async function collectBlobHashesFromChunks(chunks: AsyncIterable<Uint8Array>, hashes: Set<string>): Promise<void> {
 	const decoder = new TextDecoder();
 	const lines = new ConcatSink();
 	for await (const chunk of chunks) {
-		for (const line of lines.appendAndFlushLines(chunk)) collectBlobHashesFromText(decoder.decode(line), hashes);
+		for (const line of lines.appendAndFlushLines(chunk)) addBlobRefHashes(decoder.decode(line), hashes);
 	}
 	const tail = lines.flush();
-	if (tail) collectBlobHashesFromText(decoder.decode(tail), hashes);
+	if (tail) addBlobRefHashes(decoder.decode(tail), hashes);
 }
 
 /** The first way `after` differs from `before`, or undefined when it does not. */
@@ -780,7 +767,7 @@ async function collectReferencedBlobHashes(
 			await scanSessionLines(
 				Readable.toWeb(held.createReadStream({ autoClose: false, start: 0 })) as ReadableStream<Uint8Array>,
 				compressed,
-				line => collectBlobHashesFromText(decoder.decode(line), hashes),
+				line => addBlobRefHashes(decoder.decode(line), hashes),
 			);
 		} catch (error) {
 			// Reported as a refusal rather than thrown, so a caller asking for
