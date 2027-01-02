@@ -1023,6 +1023,24 @@ function redactedKeys(entries: ReadonlyArray<readonly [string, unknown]>, rename
 	});
 }
 
+/**
+ * Point a JSON schema's `required` list at the names {@link redactedKeys} gave the `properties` beside it: an entry
+ * that names a renamed property takes that property's new name, where redacting the entry on its own would give
+ * two properties that mask alike one name between them. Other entries keep their own redaction.
+ */
+function alignRequiredNames(properties: StringWalkNode | undefined, required: StringWalkNode | undefined): void {
+	const keys = properties?.keys;
+	if (!keys || !required) return;
+	const renamed = new Map<string, string>();
+	properties.entries.forEach(([key], index) => {
+		if (keys[index] !== key) renamed.set(key, keys[index]);
+	});
+	required.entries.forEach(([, name], index) => {
+		const target = typeof name === "string" ? renamed.get(name) : undefined;
+		if (target !== undefined) required.redacted.set(index, target);
+	});
+}
+
 /** Set `key` of `target` to `value` as an own enumerable data property, also for a name such as `__proto__`. */
 function defineEntry(target: object, key: PropertyKey, value: unknown): void {
 	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
@@ -1037,7 +1055,8 @@ function defineEntry(target: object, key: PropertyKey, value: unknown): void {
  * any path or cycle, becomes one copy, and every reference to it, a cycle's own included, points to that copy; a
  * node that reaches none is kept by reference. A sparse array stays sparse (`forEach` skips its holes). An object's
  * copy keeps its field order and its enumerable symbol keys, such as a schema library's markers; where redaction
- * makes two field names equal, the later one gets a numeric suffix ({@link redactedKeys}).
+ * makes two field names equal, the later one gets a numeric suffix ({@link redactedKeys}), and a JSON schema's
+ * `required` list beside renamed `properties` names them by their new names ({@link alignRequiredNames}).
  */
 function mapStrings(val: unknown, redact: (text: string) => string): { result: unknown; changed: boolean } {
 	if (typeof val === "string") {
@@ -1061,7 +1080,7 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 		return walked;
 	};
 	const root = reach(val);
-	const dirty: StringWalkNode[] = [];
+	let anyRenamed = false;
 	for (let walked = pending.pop(); walked !== undefined; walked = pending.pop()) {
 		let renamed: Map<number, string> | undefined;
 		for (let index = 0; index < walked.entries.length; index++) {
@@ -1080,9 +1099,21 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 				else holders.set(child, [walked]);
 			}
 		}
-		if (renamed) walked.keys = redactedKeys(walked.entries, renamed);
-		if (walked.redacted.size > 0 || walked.keys) dirty.push(walked);
+		if (renamed) {
+			walked.keys = redactedKeys(walked.entries, renamed);
+			anyRenamed = true;
+		}
 	}
+	for (const walked of anyRenamed ? reached.values() : []) {
+		if (Array.isArray(walked.node)) continue;
+		const fields = new Map(walked.entries);
+		const properties = fields.get("properties");
+		const required = fields.get("required");
+		if (holdsStrings(properties) && Array.isArray(required)) {
+			alignRequiredNames(reached.get(properties), reached.get(required));
+		}
+	}
+	const dirty = [...reached.values()].filter(walked => walked.redacted.size > 0 || walked.keys);
 	for (let walked = dirty.pop(); walked !== undefined; walked = dirty.pop()) {
 		if (walked.changed) continue;
 		walked.changed = true;

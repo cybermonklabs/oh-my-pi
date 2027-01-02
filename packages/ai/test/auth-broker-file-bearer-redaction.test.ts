@@ -398,6 +398,43 @@ describe("an accepted credential-file bearer in a provider request, with credent
 		expect(wire).not.toContain(ROTATED);
 	});
 
+	test("keeps a tool schema valid after a rotation: its required list names the masked property names, each once", async () => {
+		await acceptFileBearer();
+		const dispatched = Promise.withResolvers<Context>();
+		registerCustomApi(CAPTURE_API, (_model, context) => {
+			dispatched.resolve(context);
+			return new AssistantMessageEventStream();
+		});
+		const capture: Model<Api> = { ...model, api: CAPTURE_API, compat: undefined };
+		const tool = {
+			name: "deploy",
+			description: "Deploys",
+			parameters: {
+				type: "object",
+				properties: {
+					[BEARER]: { type: "string" },
+					[ROTATED]: { type: "number" },
+					plain: { type: "boolean" },
+				},
+				required: [BEARER, ROTATED, "plain"],
+			},
+		} as unknown as Tool;
+		await fs.writeFile(file, JSON.stringify({ url: BROKER_URL, token: ROTATED }), { mode: 0o600 });
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			void streamSimple(capture, { messages: [user("go")], tools: [tool] });
+			await dispatched.promise;
+		});
+		const sent = (await dispatched.promise).tools?.[0]?.parameters as
+			| { properties?: Record<string, unknown>; required?: string[] }
+			| undefined;
+		const names = Object.keys(sent?.properties ?? {});
+		expect(names).toEqual([MASKED, `${MASKED}#2`, "plain"]);
+		expect(sent?.required).toEqual([MASKED, `${MASKED}#2`, "plain"]);
+		expect((sent?.required ?? []).filter(name => !names.includes(name))).toEqual([]);
+		expect(JSON.stringify(sent)).not.toContain(BEARER);
+		expect(JSON.stringify(sent)).not.toContain(ROTATED);
+	});
+
 	test("is masked in requests sent by the embedding, rerank, speech and image transports called directly", async () => {
 		const unread = "fixtureDirectTransportBearer6607";
 		await fs.writeFile(file, JSON.stringify({ url: BROKER_URL, token: unread }), { mode: 0o600 });
