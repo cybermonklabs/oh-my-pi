@@ -2385,10 +2385,6 @@ mod read {
 	/// operand, and the run stops.
 	fn give(pos: &Position, value: Val) -> Option<io::Result<Val>> {
 		pos.kept.give(&value);
-		if let Err(too_long) = pos.fits(0) {
-			pos.over.set(Some(too_long));
-			return Some(Err(pos.too_long(too_long)));
-		}
 		Some(Ok(value))
 	}
 }
