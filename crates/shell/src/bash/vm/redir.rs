@@ -658,6 +658,8 @@ fn target_text(
 				let glob = !state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
 				let record = word.parks || (glob && unit.may_glob(*w));
 				let (mut fields, globs) = expanding(k, vp, cx, Slot::Redirs, record, line, |ex| {
+					// bash brace-expands the target first (`Word::reread`).
+					ex.brace_rereads(unit, &[*w])?;
 					let mut out = Vec::new();
 					let mut globs = Vec::new();
 					if glob {

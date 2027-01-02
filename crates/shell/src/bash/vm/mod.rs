@@ -33,6 +33,7 @@ pub mod quote;
 mod redir;
 mod state;
 mod untrapped;
+mod verbose;
 mod xtrace;
 mod zle;
 mod zsh;
@@ -5961,6 +5962,8 @@ impl Vproc {
 		vp.command.clone_from(&self.command);
 		vp.command_name = self.command_name;
 		vp.trap_saved = self.trap_saved;
+		// bash's echo apart from `set -v` is process state.
+		vp.set_echo(self.echo());
 		vp.set_rlimits(self.rlimits().to_vec());
 		vp.lineage.clone_from(&self.lineage);
 		vp.source_snapshot.clone_from(&self.source_snapshot);

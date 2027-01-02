@@ -4,8 +4,8 @@ use bstr::{BString, ByteSlice};
 
 use super::{
 	AssignOp, AssignVal, CaseIr, Cmd, ComsubForm, CondIr, ElemIr, FuncDefinition, FuncIr, NodeInfo,
-	Op, OpIr, Opcode, ParamIr, ParamRef, Part, RedirFdIr, RedirIr, RedirTargetIr, ReplaceIr,
-	SpawnIr, SpawnKind, StageIr, SubIr, Unit, Word, WordKind,
+	Op, OpIr, Opcode, ParamIr, ParamRef, ParamReread, Part, RedirFdIr, RedirIr, RedirTargetIr,
+	ReplaceIr, SpawnIr, SpawnKind, StageIr, SubIr, Unit, Word, WordKind,
 };
 use crate::bash::{
 	event::{NodeKind, RedirKind},
@@ -627,6 +627,105 @@ impl Scan<'_> {
 			Self::Text => out.extend_from_slice(source),
 		}
 		(out.into(), value)
+	}
+}
+
+/// Whether substitution text `text` may hold a here-document, whose lines
+/// bash echoes under `set -v` each time it parses the text again.
+fn may_hold_doc(text: &[u8]) -> bool {
+	text.windows(2).any(|w| w == b"<<")
+}
+
+/// How bash extracts text holding a substitution, parsing the `$( )` and
+/// `${ }` texts it meets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extract {
+	/// `extract_dollar_brace_string`: a `${ }` outside double quotes is a
+	/// nested `${` to it, whose text it does not parse.
+	DollarBrace,
+	/// `string_extract_double_quoted`.
+	Quoted,
+}
+
+/// Append to `out` the texts of the `$( )` and `${ }` in `$(( ))` word
+/// parts `parts`, which bash parses as it extracts the `$(( ))`
+/// (`extract_delimited_string` with `SX_COMMAND`): at any depth, in a
+/// `${…}`'s subscript and words and in double quotes too. It does not
+/// parse a backquote's text or a `<( )`.
+fn arith_texts(parts: st::Seq<'_, st::WordPart<'_>>, out: &mut Vec<Vec<u8>>) {
+	for part in &parts {
+		match part.get() {
+			st::Part::Comsub(c) if c.kind() != syn::ComsubKind::Backtick => {
+				out.push(c.text().to_vec());
+			},
+			st::Part::DQuote(inner) | st::Part::Locale(inner) => arith_texts(inner, out),
+			st::Part::Param(p) => {
+				if let Some(st::Subscript::Expr(w)) = p.index() {
+					arith_texts(w.parts(), out);
+				}
+				match p.op() {
+					st::ParamOp::Default { word, .. }
+					| st::ParamOp::Assign { word, .. }
+					| st::ParamOp::Alt { word, .. }
+					| st::ParamOp::Trim { pat: word, .. }
+					| st::ParamOp::Error { word: Some(word), .. }
+					| st::ParamOp::Case { pat: Some(word), .. } => arith_texts(word.parts(), out),
+					st::ParamOp::Replace { pat, rep, .. } => {
+						arith_texts(pat.parts(), out);
+						if let Some(rep) = rep {
+							arith_texts(rep.parts(), out);
+						}
+					},
+					_ => {},
+				}
+			},
+			_ => {},
+		}
+	}
+}
+
+/// The `$( )`, `${ }` and `<( )` of word parts `parts`, those in quotes
+/// and `${…}` words included, in source order: their spans relative to
+/// `base` and the text bash parses again.
+fn sub_spans<'t>(
+	parts: st::Seq<'t, st::WordPart<'t>>,
+	base: usize,
+	out: &mut Vec<(super::reread::Sub, std::borrow::Cow<'t, [u8]>)>,
+) {
+	use std::borrow::Cow;
+	let sub = |s: crate::bash::syntax::Span| super::reread::Sub {
+		lo: (s.lo as usize).saturating_sub(base),
+		hi: (s.hi as usize).saturating_sub(base),
+	};
+	for part in &parts {
+		match part.get() {
+			st::Part::Comsub(c) if c.kind() != syn::ComsubKind::Backtick => {
+				out.push((sub(c.span()), Cow::Borrowed(c.text())));
+			},
+			st::Part::ProcSub(p) => out.push((sub(p.span()), Cow::Owned(syn::comsub_text(p.body())))),
+			st::Part::DQuote(inner) | st::Part::Locale(inner) => sub_spans(inner, base, out),
+			st::Part::Param(p) => {
+				if let Some(st::Subscript::Expr(w)) = p.index() {
+					sub_spans(w.parts(), base, out);
+				}
+				match p.op() {
+					st::ParamOp::Default { word, .. }
+					| st::ParamOp::Assign { word, .. }
+					| st::ParamOp::Alt { word, .. }
+					| st::ParamOp::Trim { pat: word, .. }
+					| st::ParamOp::Error { word: Some(word), .. }
+					| st::ParamOp::Case { pat: Some(word), .. } => sub_spans(word.parts(), base, out),
+					st::ParamOp::Replace { pat, rep, .. } => {
+						sub_spans(pat.parts(), base, out);
+						if let Some(rep) = rep {
+							sub_spans(rep.parts(), base, out);
+						}
+					},
+					_ => {},
+				}
+			},
+			_ => {},
+		}
 	}
 }
 
@@ -1745,7 +1844,38 @@ impl Lower {
 			Ok(None) => {},
 			Err(count) => self.brace_limit(w, count),
 		}
+		if let Some(texts) = self.brace_rereads(w) {
+			self.unit.words[idx as usize].reread = Some(texts);
+		}
 		Ok(idx)
+	}
+
+	/// The substitution texts bash's brace expansion of `w` parses again,
+	/// in order ([`Word::reread`]); `None` when none may hold a
+	/// here-document or the word has no `{`.
+	fn brace_rereads(&mut self, w: st::Word<'_>) -> Option<Box<[u32]>> {
+		let span = w.span();
+		let src = span.rebase(self.base).slice(&self.unit.source);
+		if !src.contains(&b'{') || !may_hold_doc(src) {
+			return None;
+		}
+		let src = src.to_vec();
+		let mut subs = Vec::new();
+		sub_spans(w.parts(), span.lo as usize, &mut subs);
+		let spans: Vec<super::reread::Sub> = subs.iter().map(|(s, _)| *s).collect();
+		let mut ids: Vec<Option<u32>> = vec![None; subs.len()];
+		let mut texts = Vec::new();
+		for k in super::reread::brace_passes(&src, &spans) {
+			if !may_hold_doc(&subs[k].1) {
+				continue;
+			}
+			let id = match ids[k] {
+				Some(id) => id,
+				None => *ids[k].insert(self.str(&subs[k].1)),
+			};
+			texts.push(id);
+		}
+		(!texts.is_empty()).then(|| texts.into_boxed_slice())
 	}
 
 	/// bash has no limit on a brace expansion's words; this engine refuses
@@ -1825,7 +1955,11 @@ impl Lower {
 			// `~user` reads the password database (`Stop::Probe`), in a word
 			// of its own or one inside a parameter expansion's operand.
 			Part::Lit(b) => b.contains(&b'~'),
-			Part::Quoted(_) | Part::AnsiC(_) | Part::BadSubst(..) | Part::ComsubSyntax { .. } => false,
+			Part::Quoted(_)
+			| Part::AnsiC(_)
+			| Part::BadSubst(..)
+			| Part::ComsubSyntax { .. }
+			| Part::Reread(_) => false,
 			Part::Comsub { .. } | Part::ProcSub { .. } => true,
 			// zsh words are parsed when they expand: any may substitute.
 			Part::Zsh(text) => crate::bash::syntax::zsh::tok::has_token(text),
@@ -1935,6 +2069,19 @@ impl Lower {
 				if group.is_empty() || (!literal && !at) {
 					out.push(Part::Quoted(BString::default()));
 				}
+				// bash extracts the quoted string before it expands it,
+				// parsing each substitution in it again; in a `-`, `=` or
+				// `+` word of a `${…}` in double quotes it strips these
+				// quotes instead (`SX_STRIPDQ`).
+				let mut texts = Vec::new();
+				if !self.dq {
+					for p in &out[start..] {
+						self.part_rereads(p, Extract::Quoted, &mut texts);
+					}
+				}
+				if !texts.is_empty() {
+					out.insert(start, Part::Reread(texts.into_boxed_slice()));
+				}
 			},
 			st::Part::Param(p) => out.push(Part::Param(Box::new(self.param(p, quoted)?))),
 			st::Part::Comsub(c) => {
@@ -1953,10 +2100,20 @@ impl Lower {
 				}
 				out.push(Part::Comsub { entry, kind, quoted, text });
 			},
-			st::Part::Arith(a) => out.push(Part::Arith { text: a.src().into(), quoted }),
+			st::Part::Arith(a) => {
+				let reread = if a.bracket() {
+					None
+				} else {
+					self.arith_rereads(a.src())
+				};
+				out.push(Part::Arith { text: a.src().into(), quoted, reread });
+			},
 			st::Part::ProcSub(p) => {
 				let entry = self.block(p.body())?;
-				out.push(Part::ProcSub { entry, output: p.output() });
+				// The text bash printed for it, which it parses again in the
+				// shell as it expands it.
+				let text = self.str(&syn::comsub_text(p.body()));
+				out.push(Part::ProcSub { entry, output: p.output(), text });
 			},
 			st::Part::Compound(elems) => out.push(Part::Compound(self.elems(elems)?)),
 			st::Part::BadSubst(raw) => {
@@ -1969,6 +2126,7 @@ impl Lower {
 						indirect: false,
 						quoted,
 						braced: true,
+						reread: None,
 					})),
 					None => Part::BadSubst(text, value),
 				});
@@ -2011,7 +2169,96 @@ impl Lower {
 		self.arith = outer_arith;
 		self.dq = outer;
 		let (index, op) = words?;
-		Ok(ParamIr { param, index, op, indirect: p.indirect(), quoted, braced: p.braced() })
+		let reread = if p.braced() {
+			self.param_reread(&op, dq)
+		} else {
+			None
+		};
+		Ok(ParamIr { param, index, op, indirect: p.indirect(), quoted, braced: p.braced(), reread })
+	}
+
+	/// The substitution texts bash parses again as it expands a `${…}`
+	/// with operator `op` ([`ParamReread`]); `dq`: it expands a `-`, `=` or
+	/// `+` word as if double-quoted. A subscript bash skips as it extracts
+	/// the text (`skipsubscript`), so only its run parses it.
+	fn param_reread(&self, op: &OpIr, dq: bool) -> Option<Box<ParamReread>> {
+		let (mut whole, mut rhs, mut pat) = (Vec::new(), Vec::new(), Vec::new());
+		match op {
+			OpIr::Default { word, .. } | OpIr::Assign { word, .. } | OpIr::Alt { word, .. } => {
+				self.rereads(*word, Extract::DollarBrace, &mut whole);
+				if dq {
+					self.rereads(*word, Extract::Quoted, &mut rhs);
+				}
+			},
+			OpIr::Error { word: Some(w), .. }
+			| OpIr::Trim { pat: w, .. }
+			| OpIr::Case { pat: Some(w), .. } => self.rereads(*w, Extract::DollarBrace, &mut whole),
+			OpIr::Replace { pat: w, rep, .. } => {
+				self.rereads(*w, Extract::DollarBrace, &mut pat);
+				whole.extend_from_slice(&pat);
+				if let Some(r) = rep {
+					self.rereads(*r, Extract::DollarBrace, &mut whole);
+				}
+			},
+			_ => {},
+		}
+		if whole.is_empty() && rhs.is_empty() {
+			return None;
+		}
+		Some(Box::new(ParamReread { whole: whole.into(), rhs: rhs.into(), pat: pat.into() }))
+	}
+
+	/// Append to `out` the substitution texts in word `w` that bash parses
+	/// again when it extracts text holding the word as `how` does
+	/// ([`Self::part_rereads`]).
+	fn rereads(&self, w: u32, how: Extract, out: &mut Vec<u32>) {
+		for p in &self.unit.words[w as usize].parts {
+			self.part_rereads(p, how, out);
+		}
+	}
+
+	/// Append to `out` the texts (`strs` indices) of the substitutions in
+	/// part `p` that may hold a here-document and that extracting text
+	/// holding it as `how` does parses: a `$( )` or `<( )`, a `${ }` unless
+	/// [`Extract::DollarBrace`] meets it outside double quotes (it counts it
+	/// as a nested `${`), those a `${…}` in it parses as it is extracted,
+	/// and those of the `$( )` in a `$(( ))`. A backquote's text bash does
+	/// not parse again.
+	fn part_rereads(&self, p: &Part, how: Extract, out: &mut Vec<u32>) {
+		match p {
+			Part::Comsub { kind: ComsubForm::NoFork | ComsubForm::Value, quoted: false, .. }
+				if how == Extract::DollarBrace => {},
+			Part::Comsub { text: Some(t), .. } | Part::ProcSub { text: t, .. } => {
+				if may_hold_doc(&self.unit.strs[*t as usize]) {
+					out.push(*t);
+				}
+			},
+			Part::Param(p) => {
+				if let Some(r) = &p.reread {
+					out.extend_from_slice(&r.whole);
+				}
+			},
+			Part::Arith { reread: Some(texts), .. } => out.extend_from_slice(texts),
+			_ => {},
+		}
+	}
+
+	/// The `$( )` and `${ }` texts in `$(( ))` text `src` that may hold a
+	/// here-document: bash parses them as it extracts the `$(( ))`
+	/// (`extract_delimited_string`), before it expands the text.
+	fn arith_rereads(&mut self, src: &[u8]) -> Option<Box<[u32]>> {
+		if !may_hold_doc(src) {
+			return None;
+		}
+		let (tree, root) = syn::parse_text(src, syn::Features::NONE, syn::TextMode::Arith).ok()?;
+		let mut texts = Vec::new();
+		arith_texts(st::Word::at(&tree, root).parts(), &mut texts);
+		let ids: Vec<u32> = texts
+			.iter()
+			.filter(|t| may_hold_doc(t))
+			.map(|t| self.str(t))
+			.collect();
+		(!ids.is_empty()).then(|| ids.into_boxed_slice())
 	}
 
 	/// The subscript and the operator of `p`, their words lowered; `dq`: bash

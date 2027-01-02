@@ -120,7 +120,8 @@ pub struct Vproc {
 	pub usage:           Option<Box<crate::bash::host::ProcUsage>>,
 	/// `set -x` nesting this vproc starts at, beyond the first level (bash's
 	/// `indirection_level`): its parent's, plus one in a command
-	/// substitution.
+	/// substitution; the top bit says the vproc reads input of its own
+	/// (`super::xtrace::own_input`). Read through `super::xtrace::level`.
 	pub trace_base:      u32,
 	/// `$BASH_SUBSHELL`: the subshell nesting (0 for the shell itself and a
 	/// nested shell) in its low 24 bits ([`super::subshell_depth`]), and the
@@ -249,6 +250,15 @@ pub struct VprocRare {
 	/// (its program's, a `wait` for a running job) empties it, and so does
 	/// the trap's end.
 	pub chld_unreaped: Vec<Vpid>,
+	/// bash's `echo_input_at_read` where it is not `verbose_flag` (the
+	/// `set -v` flag), which it follows otherwise ([`super::verbose::on`]):
+	/// the end of a `${ }` puts back only the flag, the end of a trap
+	/// action only the echo.
+	pub echo:          Option<bool>,
+	/// The `set -v` flag and echo as they were when each `${ }` or trap
+	/// action frame on the stack started, oldest first; kept only for the
+	/// frames they changed under ([`super::verbose::set`]).
+	pub echo_saves:    Vec<EchoSave>,
 	/// The drive loop's park count (`crate::sys::work::parks`) when a retry
 	/// left the vproc parked on the same key, having made no progress.
 	#[cfg(any(test, feature = "test-support"))]
@@ -264,6 +274,8 @@ static NO_RARE: VprocRare = VprocRare {
 	rlimits: Vec::new(),
 	chld_held: 0,
 	chld_unreaped: Vec::new(),
+	echo: None,
+	echo_saves: Vec::new(),
 	#[cfg(any(test, feature = "test-support"))]
 	retried: None,
 };
@@ -329,6 +341,29 @@ impl Vproc {
 			self.rare_mut().chld_held = held;
 		}
 	}
+
+	/// bash's echo where `set -v` no longer decides it
+	/// ([`VprocRare::echo`]).
+	pub fn echo(&self) -> Option<bool> {
+		self.rare().echo
+	}
+
+	/// Sets [`Self::echo`]; a vproc without rare state keeps none for
+	/// none.
+	pub fn set_echo(&mut self, echo: Option<bool>) {
+		if self.rare.is_some() || echo.is_some() {
+			self.rare_mut().echo = echo;
+		}
+	}
+}
+
+/// The `set -v` flag and echo as they were when the `${ }` or trap action
+/// frame at index `frame` started ([`VprocRare::echo_saves`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EchoSave {
+	pub frame:   u32,
+	pub verbose: bool,
+	pub echo:    bool,
 }
 
 /// A forked vproc's `$RANDOM` generator and `$SECONDS` clock
@@ -2206,6 +2241,13 @@ pub struct ScriptAux {
 	/// with `execute_command`: no line of it is read as input, and none
 	/// reports a job ([`super::killed::line_read`]).
 	pub no_line: bool,
+	/// The commands bash's `fc` runs from the edited file
+	/// (`fc_execute_file`): echoed as read whatever `set -v` says, the
+	/// echo follows `set -v` again after them, and a DEBUG trap under them
+	/// runs with the echo off (fc.def:539, trap.c:1285;
+	/// [`super::verbose::fc_edit`]).
+	#[serde(default)]
+	pub fc_edit: bool,
 }
 
 /// The parse context a zsh string keeps for all its commands

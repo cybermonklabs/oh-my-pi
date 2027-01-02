@@ -465,13 +465,14 @@ async fn the_program_still_runs_where_the_engine_does_not_stand_in() {
 	let mut s = host_session(dir.path());
 	// In-engine, `sort` is pi's own; to the system's shell it is a program.
 	assert_eq!(out(&mut s, "sh -c 'command -v sort'").await, "sort\n");
+	// `-v` runs in-engine too: the engine echoes its input as the shells do.
+	assert_eq!(out(&mut s, "sh -vc 'command -v sort' 2>/dev/null").await, "sort\n");
 	for command in [
 		"/bin/sh -c 'command -v sort'",
 		"(exec sh -c 'command -v sort')",
 		"zsh -fc 'exec sh -c \"command -v sort\"'",
 		"nohup sh -c 'command -v sort'",
 		"sh -ic 'command -v sort' 2>/dev/null",
-		"sh -vc 'command -v sort' 2>/dev/null",
 	] {
 		let found = out(&mut s, command).await;
 		assert!(is_program(&found, "sort"), "{command}: {found:?}");

@@ -26,7 +26,7 @@ use crate::bash::{
 		builtins::{Control, Ctx, Outcome, R, done},
 		exec::push_script,
 		locale,
-		proc::{PendingWrite, ScriptKind, Vproc},
+		proc::{ScriptKind, Vproc},
 		state::{self, Root},
 	},
 };
@@ -432,8 +432,8 @@ fn capitalized(msg: &[u8]) -> BString {
 
 /// `fc` without `-l`/`-s` (bash `fc.def`): the entries `first..=last` go
 /// to a temporary file, the editor (`-e`, `$FCEDIT`, `$EDITOR`, `vi`) runs
-/// on it, then its lines are echoed to standard error, replace the `fc`
-/// line in the history and run.
+/// on it, then its lines replace the `fc` line in the history and run,
+/// each echoed to standard error as it is read.
 pub(super) fn edit(
 	ctx: &mut Ctx<'_, '_>,
 	mut list: List,
@@ -515,9 +515,6 @@ pub(super) fn edit(
 	let Some(contents) = contents else {
 		return done(1);
 	};
-	// The echo must be written and settled before the edited script runs,
-	// like `fc -s`'s echo, not queued as the builtin's post-frame output.
-	ctx.vp.out.push_back(PendingWrite::new(2, contents.clone()));
 	// bash's `fc_replhist`: the edited lines take the `fc` line's place.
 	if list.pending {
 		list.pop();
@@ -531,5 +528,6 @@ pub(super) fn edit(
 	}
 	list.save(&mut ctx.k.root, ctx.cx.store, ctx.vp);
 	push_script(ctx.vp, &contents, ctx.line, ScriptKind::Eval);
+	crate::bash::vm::verbose::fc_edit(&mut ctx.k.root, ctx.cx.store, ctx.vp);
 	Ok(Outcome { status: 0, control: Control::Frame })
 }

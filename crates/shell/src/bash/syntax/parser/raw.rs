@@ -9,6 +9,7 @@ use super::{
 };
 use crate::bash::syntax::{
 	features::Features,
+	span::Span,
 	tree::{Id, List, Run, shape},
 	util::{ansi_decode, sh_single_quote},
 };
@@ -230,7 +231,10 @@ impl Parser<'_> {
 	}
 
 	/// `parse_dollar_word`: `$(`, `${`, `$[` (the opener already in `out`).
+	/// A `$( )` or `${ }` in it bash reads with `parse_comsub`, so the lines
+	/// that start inside it are not echoed under `set -v`.
 	fn raw_dollar(&mut self, out: &mut Vec<u8>, ch: u8, rflags: Flags, line: u32) -> PResult<()> {
+		let lo = self.off().saturating_sub(2);
 		match ch {
 			b'(' => {
 				let nested = if self.peek() == Some(b'(') {
@@ -238,7 +242,9 @@ impl Parser<'_> {
 					self.raw_into(&mut nested, 0, b'(', b')', Flags::ARITH, line)?;
 					nested
 				} else {
-					self.comsub(b')', false)?.1
+					let text = self.comsub(b')', false)?.1;
+					self.quiet(Span::new(lo, self.off()));
+					text
 				};
 				out.extend_from_slice(&nested);
 				out.push(b')');
@@ -249,7 +255,9 @@ impl Parser<'_> {
 					if value || matches!(self.peek(), Some(b' ' | b'\t')) {
 						self.bump();
 					}
-					self.comsub(b'}', value)?.1
+					let text = self.comsub(b'}', value)?.1;
+					self.quiet(Span::new(lo, self.off()));
+					text
 				} else {
 					let mut nested = Vec::new();
 					let nflags = Flags::FIRSTCLOSE.with(Flags::DOLBRACE).with(rflags);

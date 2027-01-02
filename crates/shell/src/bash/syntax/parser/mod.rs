@@ -273,6 +273,28 @@ pub struct Parser<'s> {
 	/// The error being raised is one bash recovers from by dropping the
 	/// rest of the input line.
 	discard_line:   bool,
+	/// Stretches of the input the current command read that bash's
+	/// `set -v` echo treats apart ([`Parser::echo_marks`]).
+	echo_marks:     Vec<EchoMark>,
+	/// Each here-document's stored text and delimiter, in the order read,
+	/// when asked for ([`Parser::keeping_docs`]).
+	kept_docs:      Option<Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
+/// A stretch of the source that bash's `set -v` echo (`echo_input_at_read`)
+/// does not print as the lines it holds ([`Parser::echo_marks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EchoMark {
+	/// The lines that start inside `lo..hi`, a `$(…)`, `${ …;}`, `${|…;}`,
+	/// `<(…)` or `>(…)`: bash reads them while `parse_comsub` has set
+	/// `shell_eof_token`, and `shell_getc` echoes no line read then.
+	Quiet { lo: u32, hi: u32 },
+	/// A here-document body read at `lo..hi`, its delimiter line included.
+	/// bash's `make_here_document` echoes each line as `read_a_line` reads
+	/// it, with the `\`-newline pairs removed when the delimiter is
+	/// unquoted, also inside a [`EchoMark::Quiet`] stretch. `strip`: a
+	/// `<<-` document, whose stored text has no leading tabs.
+	Doc { lo: u32, hi: u32, unquoted: bool, strip: bool },
 }
 
 /// Where the next top-level command starts, alias text included.
@@ -384,10 +406,27 @@ impl<'s> Parser<'s> {
 			cond_eof: false,
 			virt_comment: false,
 			discard_line: false,
+			echo_marks: Vec::new(),
+			kept_docs: None,
 			zsh: feat
 				.contains(Features::ZSH)
 				.then(|| Box::new(crate::bash::syntax::zsh::ZshParser::new(src, feat, aliases))),
 		}
+	}
+
+	/// Keep each here-document's stored text and delimiter as it is read
+	/// ([`Parser::kept_docs`]).
+	#[must_use]
+	pub fn keeping_docs(mut self) -> Self {
+		self.kept_docs = Some(Vec::new());
+		self
+	}
+
+	/// The here-documents read so far, with [`Parser::keeping_docs`]: each
+	/// one's stored text (`<<-` tabs gone, an unquoted one's `\`-newlines
+	/// joined) and delimiter.
+	pub fn kept_docs(&self) -> &[(Vec<u8>, Vec<u8>)] {
+		self.kept_docs.as_deref().unwrap_or(&[])
 	}
 
 	/// Resume at `pos` (from an earlier [`Parser::pos`] over the same source).
@@ -512,6 +551,14 @@ impl<'s> Parser<'s> {
 	/// `|&` while a here-document waited for its body.
 	pub(crate) const fn doc_line_cont(&self) -> Option<u32> {
 		self.doc_line_cont
+	}
+
+	/// What the last [`Parser::next_command`] call read that bash's `set
+	/// -v` echo prints apart from the lines of the source, in source order
+	/// within each kind; empty under [`Features::ZSH`], whose `VERBOSE`
+	/// echoes every line as read.
+	pub fn echo_marks(&self) -> &[EchoMark] {
+		&self.echo_marks
 	}
 
 	/// Parse the next top-level command; `None` at end of input.

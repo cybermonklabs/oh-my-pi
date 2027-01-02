@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 70;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -320,6 +320,14 @@ struct ProcImage {
 	/// shell schedules exactly as the externalized one would have (no
 	/// second `Blocked`, same interleaving).
 	blocked:       Option<(WaitKey, u64)>,
+	/// bash's echo where `set -v` no longer decides it
+	/// ([`super::proc::VprocRare::echo`]); none in an older image: the echo
+	/// follows `set -v`.
+	#[serde(default)]
+	echo:          Option<bool>,
+	/// [`super::proc::VprocRare::echo_saves`].
+	#[serde(default)]
+	echo_saves:    Vec<super::proc::EchoSave>,
 }
 
 /// A subshell vproc's state that the root vproc keeps in the store.
@@ -751,6 +759,8 @@ impl Shell {
 				lineage: *p.lineage,
 				clock: p.clock,
 				blocked: p.blocked.as_ref().map(|b| (b.key.clone(), b.at)),
+				echo: p.echo(),
+				echo_saves: p.rare().echo_saves.clone(),
 			});
 		}
 		let k = &self.k;
@@ -1086,13 +1096,16 @@ impl Shell {
 				|| !p.coprocs.is_empty()
 				|| !p.restore_opts.is_empty()
 				|| !p.chld_unreaped.is_empty()
+				|| !p.echo_saves.is_empty()
 			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
 				rare.chld_unreaped = p.chld_unreaped;
+				rare.echo_saves = p.echo_saves;
 			}
+			vp.set_echo(p.echo);
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
 			vp.outer_loops = p.outer_loops;
@@ -1503,7 +1516,8 @@ fn valid(u: &Unit) -> bool {
 				| Part::BadSubst(..)
 				| Part::AnsiC(_)
 				| Part::Zsh(_)
-				| Part::ComsubSyntax { .. } => true,
+				| Part::ComsubSyntax { .. }
+				| Part::Reread(_) => true,
 				Part::Comsub { entry, .. } | Part::ProcSub { entry, .. } => *entry < n,
 				Part::Compound(elems) => elems
 					.iter()
@@ -1821,6 +1835,30 @@ mod tests {
 			rig.snapshot();
 			assert_eq!(rig.shell().procs[0].chld_held(), 2, "after restore {round}");
 		}
+	}
+
+	/// bash's echo apart from `set -v` ([`VprocRare::echo`]) survives a
+	/// snapshot and full frames restore: after `${ :; }` under `-v` the
+	/// shell still echoes no line while `$-` shows `v`.
+	///
+	/// [`VprocRare::echo`]: crate::bash::vm::proc::VprocRare::echo
+	#[test]
+	fn the_echo_apart_from_set_v_survives_a_restore() {
+		use crate::{
+			bash::{Script, ShellInit},
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let init = ShellInit { options: vec![("verbose".into(), true)], ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::default(), init);
+		assert_eq!(rig.run(Script::command(b"x=${ :; }".to_vec()), Fault::None), 0);
+		assert_eq!(rig.shell().procs[0].echo(), Some(false));
+		rig.snapshot();
+		assert_eq!(rig.shell().procs[0].echo(), Some(false), "after the restore");
+		assert_eq!(rig.run(Script::command(b"echo $-".to_vec()), Fault::None), 0);
+		let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+		let err = String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned();
+		assert!(out.contains('v'), "{out:?}");
+		assert_eq!(err, "x=${ :; }\n");
 	}
 
 	/// The jobs that ended unreaped while a `CHLD` trap ran

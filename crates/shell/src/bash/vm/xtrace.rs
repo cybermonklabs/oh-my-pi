@@ -14,13 +14,53 @@ use super::{
 };
 use crate::bash::{store::OptId, zshopt::ZshOpt};
 
+/// [`Vproc::trace_base`]'s top bit: the vproc reads input of its own (a
+/// nested shell, the text of a command or process substitution), as the
+/// shell itself does, where a subshell runs part of its parent's. Only
+/// [`level`] reads it.
+const OWN_INPUT: u32 = 1 << 31;
+
+/// Mark `vp` as reading input of its own ([`OWN_INPUT`]).
+pub const fn own_input(vp: &mut Vproc) {
+	vp.trace_base |= OWN_INPUT;
+}
+
 /// bash's `indirection_level` in `vp`: 1 at the top, one more per `eval`,
 /// `.` file and trap action running, plus the level the vproc started at
-/// ([`Vproc::trace_base`]: its parent's, and one more in a command
-/// substitution).
+/// ([`Vproc::trace_base`]: its parent's, and one more in a command or
+/// process substitution).
 pub fn level(vp: &Vproc) -> u32 {
-	let nested = vp
-		.frames
+	let own = vp.parent.is_none() || vp.trace_base & OWN_INPUT != 0;
+	// A `$( )` parsed again from its text runs it as its first frame, of an
+	// `eval`'s kind ([`Vproc::child_text`]): its level is in `trace_base`.
+	let text = usize::from(
+		own && vp.parent.is_some()
+			&& matches!(
+				vp.frames.first().map(|f| &f.kind),
+				Some(FrameKind::Script { what: ScriptKind::Eval, .. })
+			),
+	);
+	// bash runs the EXIT trap of a shell whose input ended (`-c` string,
+	// script, nested shell, substitution) once that input's
+	// `parse_and_execute` or `reader_loop` returned (`run_exit_trap`; an
+	// `exit` jumps back there from any `eval`, `.` file or function): at the
+	// level the input was read at, as its commands were. Only the frames
+	// after the trap's count. A subshell's runs inside its parent's input,
+	// one deeper.
+	let from = if own && vp.mode.dialect() == crate::bash::ids::Dialect::Bash {
+		vp.frames
+			.iter()
+			.position(|f| {
+				matches!(f.kind, FrameKind::Script {
+					what: ScriptKind::Trap { key: crate::bash::store::TrapKey::Exit, .. },
+					..
+				})
+			})
+			.map_or(text, |i| (i + 1).max(text))
+	} else {
+		text
+	};
+	let nested = vp.frames[from..]
 		.iter()
 		.filter(|f| {
 			matches!(f.kind, FrameKind::Script {
@@ -30,7 +70,7 @@ pub fn level(vp: &Vproc) -> u32 {
 		})
 		.count();
 	1u32
-		.saturating_add(vp.trace_base)
+		.saturating_add(vp.trace_base & !OWN_INPUT)
 		.saturating_add(u32::try_from(nested).unwrap_or(u32::MAX))
 }
 

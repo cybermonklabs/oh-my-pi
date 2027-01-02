@@ -105,6 +105,7 @@ mod tool_profile;
 mod trace;
 mod trap;
 mod vars;
+mod verbose_echo;
 mod vpid_ceiling;
 mod windows_platform;
 mod zsh_builtins;

@@ -2219,6 +2219,10 @@ pub fn restore_set_options(
 		// bash's `set_current_options` goes through the option's setter,
 		// which binds (or unbinds) its variable when the value changes.
 		if option(root, store, vp, opt)? != on {
+			// `set -v` sets the echo with it (bash's `change_flag`).
+			if opt == OptId::Verbose {
+				super::verbose::set(root, store, vp, on, on)?;
+			}
 			let bound: Option<(&[u8], &str)> = match opt {
 				OptId::Ignoreeof => Some((b"IGNOREEOF", "10")),
 				OptId::Posix => Some((b"POSIXLY_CORRECT", "y")),
