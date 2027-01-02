@@ -347,34 +347,70 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 	});
 
 	it.each([
-		{ name: "its job id", toolName: "task", jobIds: ["job-0"], callIds: [], first: "background-prompt" },
-		{ name: "its call's frames", toolName: "task", jobIds: [], callIds: ["call-0"], first: "background-prompt" },
-		{ name: "another job only", toolName: "task", jobIds: ["job-1"], callIds: ["call-1"], first: "old9-prompt" },
+		{ name: "the call that started it", toolName: "task", callIds: ["call-0"], first: "background-prompt" },
+		{ name: "another call only", toolName: "task", callIds: ["call-1"], first: "old9-prompt" },
 		{
 			name: "a bash job, which does not park everywhere",
 			toolName: "bash",
-			jobIds: ["job-0"],
-			callIds: [],
+			callIds: ["call-0"],
 			first: "old9-prompt",
 		},
-	])(
-		"reaches back to the turn of a task call whose job still runs ($name)",
-		({ toolName, jobIds, callIds, first }) => {
-			const path = new PathBuilder();
-			path.turn("oldest");
-			backgroundTurn(path, toolName);
-			for (let index = 0; index < 10; index++) path.turn(`old${index}`);
-			const kept = path.turn("kept");
-			path.compaction(kept);
-			path.turn("after");
-			const running = { jobIds: new Set(jobIds), callIds: new Set(callIds) };
+	])("reaches back to the turn of a task call whose job still runs ($name)", ({ toolName, callIds, first }) => {
+		const path = new PathBuilder();
+		path.turn("oldest");
+		backgroundTurn(path, toolName);
+		for (let index = 0; index < 10; index++) path.turn(`old${index}`);
+		const kept = path.turn("kept");
+		path.compaction(kept);
+		path.turn("after");
+		const running = { callIds: new Set(callIds) };
 
-			const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
+		const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
 
-			expectSuffix(build(path.entries, {}), bounded);
-			expect(texts(bounded)[0]).toBe(first);
-		},
-	);
+		expectSuffix(build(path.entries, {}), bounded);
+		expect(texts(bounded)[0]).toBe(first);
+	});
+
+	it("reads the details of no task result whose call started no running job", () => {
+		const path = new PathBuilder();
+		path.turn("oldest");
+		// An older task call whose saved result still says "running": its agent's job ended, or runs in another process.
+		path.add((id, parentId) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: T,
+			message: {
+				role: "toolResult",
+				toolCallId: "call-old",
+				toolName: "task",
+				content: [{ type: "text", text: "running" }],
+				details: { async: { state: "running", jobId: "job-old" } },
+				isError: false,
+				timestamp: 1,
+			},
+		}));
+		const old = path.entries.at(-1)!;
+		backgroundTurn(path, "task");
+		for (let index = 0; index < 10; index++) path.turn(`old${index}`);
+		const kept = path.turn("kept");
+		path.compaction(kept);
+		path.turn("after");
+		// A stowed result keeps its call id and tool name in memory; its details are a record read back from the store.
+		if (old.type !== "message") throw new Error("expected a stored message");
+		Object.defineProperty(old.message, "details", {
+			get: () => {
+				throw new Error("read cold details");
+			},
+		});
+
+		const bounded = build(path.entries, {
+			transcriptHistoryMessages: 2,
+			transcriptRunningJobs: { callIds: new Set(["call-0"]) },
+		});
+
+		expect(texts(bounded)[0]).toBe("background-prompt");
+	});
 
 	it("builds the same bounded transcript on main's mirror of a worker-homed session", () => {
 		const path = new PathBuilder();
@@ -394,7 +430,7 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 		});
 		remote.applyEntries({ kind: "replace", entries: path.entries });
 		remote.applyViewPatch({ leafId: path.entries.at(-1)!.id });
-		const running = { jobIds: new Set(["job-0"]), callIds: new Set<string>() };
+		const running = { callIds: new Set(["call-0"]) };
 
 		for (const [options, first] of [
 			[{ transcriptHistoryMessages: 2 }, "old9-prompt"],
@@ -662,11 +698,11 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 	});
 
 	it.each([
-		{ name: "its job", jobIds: ["job-0"], first: "bg-card", clipped: undefined },
-		{ name: "another job only", jobIds: ["job-1"], first: "s8-card", clipped: true },
+		{ name: "its call", callIds: ["call-0"], first: "bg-card", clipped: undefined },
+		{ name: "another call only", callIds: ["call-1"], first: "s8-card", clipped: true },
 	])(
 		"reaches back to the card that opened the turn of a task call whose job still runs ($name)",
-		({ jobIds, first, clipped }) => {
+		({ callIds, first, clipped }) => {
 			const path = new PathBuilder();
 			path.turn("human");
 			card(path, "bg");
@@ -676,7 +712,7 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 			const kept = path.turn("kept");
 			path.compaction(kept);
 			path.turn("after");
-			const running = { jobIds: new Set(jobIds), callIds: new Set<string>() };
+			const running = { callIds: new Set(callIds) };
 
 			const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
 
@@ -728,8 +764,8 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 				});
 			}
 		}
-		// A job that runs nowhere on the path makes the walk for its turn pass the whole path before the window too.
-		const running = { jobIds: new Set(["job-elsewhere"]), callIds: new Set<string>() };
+		// A call that ran nowhere on the path makes the walk for its turn pass the whole path before the window too.
+		const running = { callIds: new Set(["call-elsewhere"]) };
 
 		expect(() => build(path.entries, {})).toThrow("read cold content");
 		expect(texts(build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running }))[0]).toBe(

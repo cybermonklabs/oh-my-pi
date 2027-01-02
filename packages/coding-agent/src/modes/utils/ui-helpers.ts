@@ -157,9 +157,11 @@ const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 /**
  * The display transcript the live chat draws of `session`, as the display settings choose it: the
  * collapsed transcript, or the full one with at most `display.historyReplayMessages` stored messages
- * before the collapsed one's start, reaching back further only for a `task` call whose background job
- * still runs. Every replay, rebuild and prefix check of the live chat builds it the same way, so their
- * prefixes line up.
+ * before the collapsed one's start, reaching back further only for a `task` call that started a
+ * background job still running in this process. An agent's later turn and an agent revived after a
+ * restart run as jobs of the agent's id, which its first call's saved result names too: they show in the
+ * jobs HUD, and reach back to no call. Every replay, rebuild and prefix check of the live chat builds it
+ * the same way, so their prefixes line up.
  */
 export function liveTranscriptOptions(
 	session: AgentViewSession,
@@ -172,10 +174,9 @@ export function liveTranscriptOptions(
 	if (collapseCompactedHistory || !(transcriptHistoryMessages > 0)) {
 		return { collapseCompactedHistory, transcriptHistoryMessages, includeLiveTranscript: true };
 	}
-	const transcriptRunningJobs = {
-		jobIds: new Set((session.getAsyncJobSnapshot?.()?.running ?? []).map(job => job.id)),
-		callIds: new Set((session.activeToolExecutionUpdates?.() ?? []).map(update => update.toolCallId)),
-	};
+	const callIds = new Set<string>();
+	for (const job of session.getAsyncJobSnapshot?.()?.running ?? []) if (job.toolCallId) callIds.add(job.toolCallId);
+	const transcriptRunningJobs = { callIds };
 	return { collapseCompactedHistory, transcriptHistoryMessages, transcriptRunningJobs, includeLiveTranscript: true };
 }
 

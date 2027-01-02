@@ -1936,13 +1936,19 @@ describe("UiHelpers with a bounded transcript window", () => {
 	});
 
 	it.each([
-		{ limit: 0, running: true, pending: true },
-		{ limit: 2, running: true, pending: true },
+		{ name: "the whole history", limit: 0, job: "started by the call", frame: undefined, drawn: true },
+		{ name: "a job the call started", limit: 2, job: "started by the call", frame: undefined, drawn: true },
+		// An agent's later turn, or the agent revived after a restart: a job of the id the call's result names.
+		{ name: "a job of the call's job id", limit: 2, job: "of its id", frame: undefined, drawn: false },
+		{ name: "a later turn that reports on the call", limit: 2, job: "of its id", frame: "running", drawn: false },
+		{ name: "a job that reported, then settled", limit: 2, job: undefined, frame: "completed", drawn: false },
 		// Control: with no job running, the window leaves the call out and draws no card for it.
-		{ limit: 2, running: false, pending: false },
-	])(
-		"keeps the card of a running background task whose call is older than the window (limit $limit, running $running)",
-		async ({ limit, running, pending }) => {
+		{ name: "no job", limit: 2, job: undefined, frame: undefined, drawn: false },
+		// Inside the window the card of a later turn still shows that turn's progress.
+		{ name: "a later turn, whole history", limit: 0, job: "of its id", frame: "running", drawn: true },
+	] as const)(
+		"draws the card of a background task call older than the window only for a job the call started ($name)",
+		async ({ limit, job, frame, drawn }) => {
 			await initSettings({ "display.historyReplayMessages": limit });
 			const manager = SessionManager.inMemory();
 			const call = "background-call";
@@ -1971,14 +1977,36 @@ describe("UiHelpers with a bounded transcript window", () => {
 			turn("RECENT_END");
 			manager.appendCompaction("compact history", "compacted", turn("KEPT_END"), 1000);
 			const chat = liveChat(manager);
+			const running =
+				job === "started by the call"
+					? [{ id: "job-0", toolCallId: call }]
+					: job === "of its id"
+						? [{ id: "job-0" }]
+						: [];
+			const frames = frame
+				? [
+						{
+							type: "tool_execution_update" as const,
+							toolCallId: call,
+							toolName: "task",
+							args: {},
+							partialResult: {
+								content: [{ type: "text" as const, text: "LATER_TURN_PROGRESS_END" }],
+								details: { async: { state: frame, jobId: "job-0" } },
+							},
+						},
+					]
+				: [];
 			Object.assign(chat.ctx.viewSession, {
-				getAsyncJobSnapshot: () => ({ running: running ? [{ id: "job-0" }] : [] }),
+				getAsyncJobSnapshot: () => ({ running }),
+				activeToolExecutionUpdates: () => frames,
 			});
 
 			await chat.ctx.renderInitialMessages();
 
-			expect(chat.ctx.pendingTools.has(call)).toBe(pending);
-			expect(chat.text().includes("START_BACKGROUND_END")).toBe(pending);
+			expect(chat.ctx.pendingTools.has(call)).toBe(drawn);
+			expect(chat.text().includes("START_BACKGROUND_END")).toBe(drawn);
+			expect(chat.text().includes("LATER_TURN_PROGRESS_END")).toBe(drawn && frame === "running");
 		},
 	);
 
