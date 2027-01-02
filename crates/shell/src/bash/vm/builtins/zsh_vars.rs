@@ -651,7 +651,7 @@ fn read_input(
 	// must end the data. It ends a refused line too: its drain does not stop
 	// at a byte that only equals the last one.
 	let stop = delim.and_then(|d| d.last().copied());
-	let line_end = delim.and_then(LineEnd::char);
+	let line_end = stop.map(LineEnd::byte);
 	// zsh ends a read at a `\` delimiter before it looks for escapes.
 	let pairs = delim
 		.filter(|d| d.len() == 1 && d[0] != b'\\' && !raw)
