@@ -297,9 +297,15 @@ export function softRequestBudgetFor(
 /** Extra requests allowed after a budget stop for the forced yield to land before the run is hard-aborted. */
 export const BUDGET_STOP_GRACE_REQUESTS = 5;
 
-/** Steering notice injected when a subagent crosses its soft request budget. */
-export function buildBudgetNotice(requests: number, budget: number): string {
-	return `[budget notice] You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and deliver your final report, stating exactly where you stopped and what remains; your parent can continue you after you report by messaging this same session, with your full context. At ${Math.ceil(budget * 1.5)} requests the run is force-stopped and you will be asked to report whatever you have.`;
+/**
+ * Steering notice injected when a subagent crosses its soft request budget. An isolated run (own worktree) cannot be
+ * continued after it reports, so its report must let a fresh agent take over.
+ */
+export function buildBudgetNotice(requests: number, budget: number, isolated = false): string {
+	const after = isolated
+		? ", so that a fresh agent can take over from your report"
+		: "; your parent can continue you after you report by messaging this same session, with your full context";
+	return `[budget notice] You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and deliver your final report, stating exactly where you stopped and what remains${after}. At ${Math.ceil(budget * 1.5)} requests the run is force-stopped and you will be asked to report whatever you have.`;
 }
 
 /** Flatten whitespace and clip salvage text for the cancelled-child summary line. */
@@ -1685,6 +1691,8 @@ interface RunMonitorArgs {
 	softRequestBudget: number;
 	/** Whether crossing the soft budget injects a wrap-up steering notice. */
 	softRequestBudgetNotice: boolean;
+	/** The run works in its own worktree: it cannot be continued after it reports. */
+	isolated?: boolean;
 	/** Wall-clock cap in ms; 0 disables the timer. */
 	maxRuntimeMs: number;
 	/** Whether to periodically ask the agent for a completion estimate; see {@link isCompletionProbeEnabled}. */
@@ -2460,7 +2468,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// Build the notice now (the count at crossing time), but send behind an
 		// async boundary: a synchronously-throwing send must never take down
 		// event processing (which escalates to terminate).
-		const notice = buildBudgetNotice(progress.requests, softRequestBudget);
+		const notice = buildBudgetNotice(progress.requests, softRequestBudget, args.isolated === true);
 		void Promise.resolve()
 			.then(() => steerSession.sendUserMessage(notice, { deliverAs: "steer", attribution: "agent" }))
 			.catch(err => {
@@ -5946,6 +5954,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		sessionFile: subtaskSessionFile,
 		softRequestBudget,
 		softRequestBudgetNotice,
+		isolated: worktree !== undefined,
 		maxRuntimeMs,
 		completionProbe,
 	});

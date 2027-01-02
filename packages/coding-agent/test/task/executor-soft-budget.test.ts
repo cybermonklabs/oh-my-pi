@@ -552,6 +552,14 @@ describe("buildBudgetNotice", () => {
 		expect(notice).toContain("full context");
 		expect(notice).toContain("At 3 requests the run is force-stopped");
 	});
+
+	it("does not promise an isolated child that its parent can continue it", () => {
+		const notice = buildBudgetNotice(3, 2, true);
+		expect(notice).toContain("where you stopped and what remains");
+		expect(notice).toContain("a fresh agent can take over from your report");
+		expect(notice).not.toContain("your parent can continue you");
+		expect(notice).toContain("At 3 requests the run is force-stopped");
+	});
 });
 
 describe("resolveSoftRequestBudget", () => {
