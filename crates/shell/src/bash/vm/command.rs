@@ -287,7 +287,7 @@ pub fn exec(
 		match stage {
 			// zsh `execsimple` under `noexec`: an assignment statement the
 			// parser left simple is not run at all, and `$?` is 0.
-			Stage::Expand if exec::zsh_noexec_simple(k, cx, vp, unit, op) => {
+			Stage::Expand if false && exec::zsh_noexec_simple(k, cx, vp, unit, op) => {
 				let s = st(vp);
 				s.status = 0;
 				s.stage = Stage::Finish;
