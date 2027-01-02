@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Context } from "@oh-my-pi/pi-ai";
+import { AUTH_BROKER_BEARER_REDACTION } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { buildSecretObfuscator, collectEnvSecrets } from "@oh-my-pi/pi-coding-agent/secrets";
 import { obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
@@ -809,20 +810,69 @@ describe("the broker credential file with secrets.maskSessionStore off", () => {
 			manager.appendMessage({ role: "user", content: `Bearer ${inMarker} and [${inMarker}:x]`, timestamp: NOW });
 			const contents = await storedContents(manager);
 			await manager.close();
-			expect(contents).toEqual(["Bearer [REDACTED:#1] and [[REDACTED:#1]:x]"]);
-			expect(JSON.stringify(contents)).not.toContain(inMarker);
+			const marker = `[${AUTH_BROKER_BEARER_REDACTION}:OMP_AUTH_BROKER_TOKEN_FILE]`;
+			expect(contents).toEqual([`Bearer ${marker} and [${marker}:x]`]);
 			expect(errors).toEqual([]);
 		});
 	});
 
-	it("refuses a mask for text that holds a bearer inside every marker", async () => {
-		const inPrefix = "REDACTED";
-		const file = await writeFile("credential.json", JSON.stringify({ url, token: inPrefix }));
+	it("stores every write after one that quotes a bearer inside every marker, also after the bearer changes", async () => {
+		const inMarkers = "REDACTED";
+		const next = "file-rotated-value-9012";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: inMarkers }));
 		await fs.promises.chmod(file, 0o600);
 		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
-			const mask = storeMask.brokerFileStoreMask();
-			expect(mask?.maskText("no bearer here")).toBe("no bearer here");
-			expect(() => mask?.maskText(`Bearer ${inPrefix}`)).toThrow();
+			const manager = unmaskedManager();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: "first clean", timestamp: NOW });
+			await manager.flush();
+			manager.appendMessage({ role: "user", content: `Bearer ${inMarkers}`, timestamp: NOW });
+			await manager.flush();
+			manager.appendMessage({ role: "user", content: "second clean", timestamp: NOW });
+			await manager.flush();
+			await Bun.write(file, JSON.stringify({ url, token: next }));
+			manager.appendMessage({ role: "user", content: `third clean, then ${next}`, timestamp: NOW });
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			await manager.close();
+			if (!sessionFile) throw new Error("Expected a session file");
+			const stored = await Bun.file(sessionFile).text();
+			const marker = `[${AUTH_BROKER_BEARER_REDACTION}:file:OMP_AUTH_BROKER_TOKEN_FILE]`;
+			const contents = stored
+				.split("\n")
+				.filter(line => line.length > 0)
+				.map(line => JSON.parse(line) as { type?: string; message?: { content?: unknown } })
+				.filter(entry => entry.type === "message")
+				.map(entry => entry.message?.content);
+			expect(contents).toEqual(["first clean", `Bearer ${marker}`, "second clean", `third clean, then ${marker}`]);
+			expect(stored).not.toContain(inMarkers);
+			expect(stored).not.toContain(next);
+			expect(errors).toEqual([]);
+		});
+	});
+
+	it("keeps a bearer that fits the markers out of the stored text with secrets.maskSessionStore on", async () => {
+		const inMarkers = "REDACTED";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: inMarkers }));
+		await fs.promises.chmod(file, 0o600);
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file, SERVICE_API_KEY: ENV_VALUE }, async () => {
+			const manager = SessionManager.create(cwd, path.join(root, "sessions"), new FileSessionStorage());
+			manager.setStoreMasking({ enabled: () => true, agentDir });
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: `Bearer ${inMarkers} key ${ENV_VALUE}`, timestamp: NOW });
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			await manager.close();
+			if (!sessionFile) throw new Error("Expected a session file");
+			const stored = await Bun.file(sessionFile).text();
+			expect(stored).toContain(`Bearer [${AUTH_BROKER_BEARER_REDACTION}:file:OMP_AUTH_BROKER_TOKEN_FILE]`);
+			expect(stored).not.toContain(inMarkers);
+			expect(stored).not.toContain(ENV_VALUE);
+			expect(errors).toEqual([]);
 		});
 	});
 });
