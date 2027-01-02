@@ -156,6 +156,7 @@ import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queu
 import { type SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
+import { namingFailedWrites } from "../session/session-storage-errors";
 import {
 	canAutoCreateWorktree,
 	planWorktreeExit,
@@ -286,7 +287,7 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
-import { formatPersistenceNotice } from "./persistence-failure";
+import { formatPersistenceNotice, formatUnkeptBatchFailure, noticePath } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
 	getInspectableSubagentCount,
@@ -2667,10 +2668,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#syncSessionPinned();
 		// Single side-effect point for title changes; registered before the init steps that can rename.
 		this.#eventBusUnsubscribers.push(
-			this.sessionManager.onPersistenceError(error => {
-				const detail = truncateToWidth(
-					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
-					TRUNCATE_LENGTHS.LINE,
+			this.sessionManager.onPersistenceError((error, batch) => {
+				// A failed atomic batch is rolled back out of memory: no write retries it.
+				const unkept = formatUnkeptBatchFailure(error, batch);
+				if (unkept) {
+					this.showWarning(unkept);
+					return;
+				}
+				// The session path of a failed write the error holds follows its message, where it does not name it.
+				const detail = namingFailedWrites(
+					truncateToWidth(
+						replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
+						TRUNCATE_LENGTHS.LINE,
+					),
+					error,
+					noticePath,
 				);
 				this.showWarning(
 					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
