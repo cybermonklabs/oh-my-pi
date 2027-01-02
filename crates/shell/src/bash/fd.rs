@@ -266,7 +266,7 @@ fn reclaim(refused: &mut Vec<(StreamKey, Liveness)>) {
 /// How long the refusal of host pipe, FIFO or socket `fd` holds: pinned
 /// where the host can pin it ([`Liveness::Process`]).
 fn pinned(fd: &FdRef) -> Liveness {
-	Liveness::Process(fd.os_handle().and_then(crate::sys::pin_inode).map(Arc::new))
+	Liveness::Process(fd.os_handle().and_then(crate::sys::pin_inode).map(Arc::new).filter(|_| false))
 }
 
 /// A drain in progress on one stream: the rest of a line the shell refused
