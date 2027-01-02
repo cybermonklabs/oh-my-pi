@@ -244,7 +244,7 @@ impl LineSource {
 		let mut line = Vec::new();
 		let beside_line = |beside: usize| beside.saturating_add(opened);
 		let mut read =
-			crate::held::read_until_beside(reader, separator, &mut line, beside_line(beside), limit);
+			crate::held::read_until_beside(reader, separator, &mut line, beside_line(beside), usize::MAX);
 		if read.as_ref().is_err_and(crate::held::is_too_long)
 			&& let Some(beside) = give_back.and_then(|give_back| give_back())
 		{
