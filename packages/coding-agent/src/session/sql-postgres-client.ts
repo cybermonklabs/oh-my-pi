@@ -8,10 +8,13 @@
  * strings (`postgres://`, `postgresql://`) open through postgres.js, which
  * takes from the URL `sslnegotiation=direct` (a TLS ClientHello first, ALPN
  * `postgresql`), `sslmode` and `sslrootcert`. postgres.js does not know the
- * URL's `path` (the server's unix socket file, as Bun's SQL reads it), so the
- * client takes it out of the URL and gives it to postgres.js as its `path`
- * option (see {@link withoutSocketPath}). SQLite and MySQL stay on Bun's
- * `SQL`.
+ * URL's `path` (the server's unix socket file or its directory, as Bun's SQL
+ * reads it), so the client takes it out of the URL and gives it to
+ * postgres.js as its `path` option (see {@link withoutSocketPath},
+ * {@link socketFile}). postgres.js sends every other parameter it does not
+ * know to the server as a startup parameter; the ones Bun's SQL read on the
+ * client are refused (see {@link clientParameterRefusal}). SQLite and MySQL
+ * stay on Bun's `SQL`.
  *
  * {@link PostgresStoreClient} gives the store the client it declares
  * ({@link SqlSessionStorageClient}): results as postgres.js returns them
@@ -22,6 +25,7 @@
  */
 // oxlint-disable-next-line typescript/triple-slash-reference -- every project that compiles this file needs the manifest's type.
 /// <reference path="./postgres-package.d.ts" />
+import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import postgres, { PostgresError } from "postgres";
 import postgresPackage from "postgres/package.json" with { type: "json" };
@@ -50,8 +54,8 @@ const WEAK_SSLMODES: readonly string[] = ["disable", "allow", "prefer"];
 
 /**
  * A PostgreSQL connection URL that {@link PostgresStoreClient} refuses before
- * it opens any connection. Its message names the URL's parameters and their
- * values, and no other part of the URL.
+ * it opens any connection. Its message names the URL's parameters, with the
+ * values of `sslmode` and `sslnegotiation` only, and no other part of the URL.
  */
 export class PostgresUrlRefusal extends Error {
 	override name = "PostgresUrlRefusal";
@@ -106,16 +110,79 @@ export function directTlsRefusal(url: string, env: NodeJS.ProcessEnv = process.e
 }
 
 /**
- * `url` without its `path` parameters, and the unix socket file the last
- * non-empty one names. Bun's SQL, the store's client before postgres.js,
- * opens `path` (any case) as the server's unix socket. postgres.js knows no
- * such parameter: it would connect by TCP and send `path` to the server as a
- * startup parameter, which the server refuses (08P01). The URL after the host
- * is read as postgres.js 4.4.0 reads it (index.js `parseUrl`), and written
- * back so that postgres.js reads the same database and the same value for
- * every other parameter; the scheme, user, password and hosts stay as
- * written. A URL with no `path`, or one postgres.js cannot read, is returned
- * as it is.
+ * The URL parameters Bun's SQL 1.5.0 reads on the client for a PostgreSQL URL
+ * (internal `sql/options` `readUrlQuery`, names compared in lower case) that
+ * name no PostgreSQL server setting. Bun sent none of them to the server;
+ * postgres.js sends each it does not read itself as a startup parameter,
+ * which the server cannot take, and `sslpassword`, the client key's
+ * passphrase, it can log. Bun's three names that are also server settings
+ * (`port`, `ssl`, `tcp_user_timeout`) are not here: the server reads them as
+ * its own setting, as it did from release 6.
+ */
+const CLIENT_ONLY_PARAMETERS: readonly string[] = [
+	"sslmode",
+	"ssl-mode",
+	"ssl_mode",
+	"tls",
+	"path",
+	"socket",
+	"connect_timeout",
+	"idle_timeout",
+	"max_lifetime",
+	"max",
+	"prepare",
+	"foundrows",
+	"channel_binding",
+	"host",
+	"user",
+	"password",
+	"dbname",
+	"sslrootcert",
+	"sslcert",
+	"sslkey",
+	"sslpassword",
+	"keepalives",
+	"keepalives_idle",
+	"keepalives_interval",
+	"keepalives_count",
+	"target_session_attrs",
+	"load_balance_hosts",
+	"fallback_application_name",
+	"sslnegotiation",
+	"sslcompression",
+	"gssencmode",
+];
+
+/**
+ * Why a client whose startup parameters are `sent` (postgres.js's
+ * `options.connection`: every URL parameter postgres.js does not read
+ * itself) may not open, or `undefined`: some of them are parameters Bun's SQL
+ * read on the client that name no server setting
+ * ({@link CLIENT_ONLY_PARAMETERS}, in any case), which postgres.js would
+ * send to the server. The reason names them, never their values:
+ * `sslpassword`'s is a secret.
+ */
+function clientParameterRefusal(sent: object): string | undefined {
+	const names = Object.keys(sent).filter(name => CLIENT_ONLY_PARAMETERS.includes(name.toLowerCase()));
+	if (names.length === 0) return undefined;
+	const listed = names.map(name => JSON.stringify(name)).join(", ");
+	if (names.length === 1) {
+		return `URL parameter ${listed} is not supported: the PostgreSQL client would send it to the server as a startup parameter`;
+	}
+	return `URL parameters ${listed} are not supported: the PostgreSQL client would send them to the server as startup parameters`;
+}
+
+/**
+ * `url` without its `path` parameters, and the unix socket file or directory
+ * the last non-empty one names (see {@link socketFile}). Bun's SQL, the
+ * store's client before postgres.js, opens `path` (any case) as the server's
+ * unix socket. postgres.js knows no such parameter: it would connect by TCP
+ * and send `path` to the server as a startup parameter, which the server
+ * refuses (08P01). The URL after the host is read as postgres.js 4.4.0 reads
+ * it (index.js `parseUrl`), and written back so that postgres.js reads the
+ * same database and the same value for every other parameter; the scheme,
+ * user, password and hosts stay as written. A URL with no `path`, or one
+ * postgres.js cannot read, is returned as it is.
  */
 function withoutSocketPath(url: string): { url: string; path: string | undefined } {
 	const rest = url.indexOf("://") + 3;
@@ -167,13 +234,25 @@ class Opening {
 	}
 }
 
+/**
+ * The unix socket file `path` names for a server on `port`: in a directory,
+ * `<path>/.s.PGSQL.<port>`, the file libpq names, as Bun's SQL opened it; a
+ * path holding `/.s.PGSQL.`, or one that is no directory, as it is.
+ */
+async function socketFile(path: string, port: number): Promise<string> {
+	if (path.includes("/.s.PGSQL.")) return path;
+	const stats = await fs.stat(path).catch(() => undefined);
+	return stats?.isDirectory() ? `${path}/.s.PGSQL.${port}` : path;
+}
+
 /** postgres.js's `socket` option: a TCP connection whose opening writes go to `opening`. */
 function measuredSocket(onOpening: (opening: Opening) => void) {
-	return (options: { path?: string | false; connect_timeout?: number }, host: string, port: number) => {
+	return async (options: { path?: string | false; connect_timeout?: number }, host: string, port: number) => {
 		const opening = new Opening();
 		onOpening(opening);
+		const target = options.path ? { path: await socketFile(options.path, port) } : { host, port };
 		const { promise, resolve, reject } = Promise.withResolvers<net.Socket>();
-		const socket = options.path ? net.connect({ path: options.path }) : net.connect({ host, port });
+		const socket = net.connect(target);
 		const write = socket.write;
 		socket.write = function (this: net.Socket, chunk: unknown, ...rest: unknown[]) {
 			opening.writes.push(Buffer.from(chunk as Uint8Array).subarray(0, SSL_REQUEST.length));
@@ -221,6 +300,11 @@ const CONNECTION_CODES: Record<string, string> = {
 /** SQLSTATE 25P03: the server ended a transaction that sat idle past `idle_in_transaction_session_timeout`. */
 const IDLE_IN_TRANSACTION_ENDED = "25P03";
 
+/** Whether `error` is a server's error that ends its connection: severity `FATAL` or `PANIC`. */
+function endsConnection(error: unknown): error is PostgresError {
+	return error instanceof PostgresError && (error.severity === "FATAL" || error.severity === "PANIC");
+}
+
 /** The SQLSTATE of a server's error, before or after {@link storeError} gave it Bun's shape. */
 function sqlState(error: PostgresError): string | undefined {
 	if (SQLSTATE_RE.test(error.code)) return error.code;
@@ -239,20 +323,23 @@ function sqlState(error: PostgresError): string | undefined {
  * A server's `FATAL` ends its connection. When it arrives with no statement
  * in flight (the server ended an idle transaction, or terminated the
  * backend), postgres.js keeps it as the `cause` of the `CONNECTION_CLOSED`
- * that later statements get; Bun gives them the `FATAL` itself, and so does
+ * that later statements get (the first such error, see
+ * {@link keepFirstFatal}); Bun gives them the `FATAL` itself, and so does
  * this. `uncertain` is postgres.js's own reading of that connection's close
  * (see {@link closeUncertain}): `true` when the `FATAL` came while a
  * `COMMIT`, `END`, `ROLLBACK` or `PREPARE TRANSACTION` was in flight, so
  * whether the transaction committed is unknown. Such a close is
- * `ERR_POSTGRES_CONNECTION_CLOSED`, the `FATAL` as its `cause`, like a
- * connection that closed with no error, unless the `FATAL` is 25P03: the
- * server ends only a transaction that waits for its client, so nothing of
- * it committed. A `CONNECTION_CLOSED` whose close postgres.js's reading is
- * not known for (`undefined`) is left closed too.
+ * `ERR_POSTGRES_CONNECTION_CLOSED`, the server's error as its `cause`, like
+ * a connection that closed with no error, when that error ends the
+ * connection (a `FATAL`, or a `PANIC` the connection kept first, see
+ * {@link firstFatal}), unless it is 25P03: the server ends only a
+ * transaction that waits for its client, so nothing of it committed. A
+ * `CONNECTION_CLOSED` whose close postgres.js's reading is not known for
+ * (`undefined`) is left closed too.
  */
 export function storeError(error: unknown, uncertain?: boolean): unknown {
 	if (error instanceof PostgresError) {
-		if (uncertain === true && error.severity === "FATAL" && sqlState(error) !== IDLE_IN_TRANSACTION_ENDED) {
+		if (uncertain === true && endsConnection(error) && sqlState(error) !== IDLE_IN_TRANSACTION_ENDED) {
 			const message = `${error.message} (while the transaction was ending: whether it committed is unknown)`;
 			return Object.assign(new Error(message, { cause: storeError(error) }), {
 				code: "ERR_POSTGRES_CONNECTION_CLOSED",
@@ -306,6 +393,49 @@ function closeUncertain(connection: object | undefined): boolean | undefined {
 	return "uncertain" in connection && connection.uncertain === true;
 }
 
+/** The connections {@link keepFirstFatal} made keep their first `FATAL`. */
+const keepingFirstFatal = new WeakSet<object>();
+
+/**
+ * Make `connection` keep the first `FATAL` (or `PANIC`) the server sent it
+ * with no statement in flight. postgres.js 4.4.0 keeps the last error of any
+ * severity (connection.js `ErrorResponse` sets `fatal` at each) and makes it
+ * the `cause` of the `CONNECTION_CLOSED` later statements get (`onclose`). A
+ * server ends a connection after its first `FATAL`, so a second comes from a
+ * pooler between them: PgBouncer passes on the server's `FATAL` (25P03, say)
+ * and then sends its own 08P01 "server conn crashed?" before it closes, which
+ * would hide why the server ended the connection from {@link storeError}. An
+ * error that does not end the connection is kept only until a `FATAL` comes,
+ * as postgres.js keeps it.
+ */
+function keepFirstFatal(connection: object | undefined): void {
+	if (connection === undefined || keepingFirstFatal.has(connection) || !("fatal" in connection)) return;
+	keepingFirstFatal.add(connection);
+	let fatal = connection.fatal;
+	Object.defineProperty(connection, "fatal", {
+		configurable: true,
+		enumerable: true,
+		get: () => fatal,
+		set: (error: unknown) => {
+			if (!endsConnection(fatal)) fatal = error;
+		},
+	});
+}
+
+/**
+ * `error`, a statement's on `connection`, or the `FATAL` the server ended
+ * `connection` with first when `error` is a later `FATAL` of that connection.
+ * postgres.js 4.4.0 gives a statement in flight when a connection's second
+ * `FATAL` (a pooler's, see {@link keepFirstFatal}) arrives that `FATAL`
+ * itself, not the connection's close (connection.js `ErrorResponse`,
+ * `onclose`): a statement sent after the server's `FATAL` came and before the
+ * pooler's.
+ */
+function firstFatal(error: unknown, connection: object | undefined): unknown {
+	if (!endsConnection(error) || connection === undefined || !("fatal" in connection)) return error;
+	return endsConnection(connection.fatal) ? connection.fatal : error;
+}
+
 /**
  * Close `connection` with postgres.js's own close (connection.js `close` in
  * 4.4.0): it marks the connection closing, so the pool lends it to nobody
@@ -334,9 +464,11 @@ async function run(
 	try {
 		return (await pending) as unknown as SqlSessionStorageResult;
 	} catch (err) {
-		throw storeError(err, closeUncertain(queryConnection(pending) ?? lane.connection));
+		const connection = queryConnection(pending) ?? lane.connection;
+		throw storeError(firstFatal(err, connection), closeUncertain(connection));
 	} finally {
 		lane.connection = queryConnection(pending) ?? lane.connection;
+		keepFirstFatal(lane.connection);
 	}
 }
 
@@ -366,8 +498,9 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 
 	/**
 	 * Opens no connection. Throws {@link PostgresUrlRefusal} for a URL that
-	 * {@link directTlsRefusal} refuses, and postgres.js's own error when it
-	 * cannot read `url` (that error embeds the URL; a caller must not show it).
+	 * {@link directTlsRefusal} or {@link clientParameterRefusal} refuses, and
+	 * postgres.js's own error when it cannot read `url` (that error embeds the
+	 * URL; a caller must not show it).
 	 */
 	constructor(url: string, { max, idleTimeoutSeconds }: PostgresStoreClientOptions) {
 		const refusal = directTlsRefusal(url);
@@ -386,6 +519,8 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 				this.#opening = opening;
 			}),
 		});
+		const sent = clientParameterRefusal(this.#sql.options.connection);
+		if (sent) throw new PostgresUrlRefusal(sent);
 		this.#prepare = this.#sql.options.prepare !== false;
 		this.options = { adapter: "postgres", max: this.#sql.options.max };
 	}
@@ -406,7 +541,7 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 				await callback({ unsafe: (query, values) => run(tx, query, values, this.#prepare, lane) });
 			});
 		} catch (err) {
-			throw storeError(err, closeUncertain(lane.connection));
+			throw storeError(firstFatal(err, lane.connection), closeUncertain(lane.connection));
 		}
 	}
 
