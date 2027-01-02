@@ -1050,6 +1050,14 @@ impl GitRepo {
 		if options.keep_changes {
 			self.seed_worktree_changes(path, &pending.admin, id)?;
 		}
+		// PLANT (evidence only, never committed): the 101st add of the process
+		// loses its registration's `gitdir`, as a prune that took it would.
+		{
+			static PLANT_ADDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+			if PLANT_ADDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 100 {
+				let _ = fs::remove_file(pending.admin.join("gitdir"));
+			}
+		}
 		notes.extend(pending.unlocked_note());
 		notes.extend(pending.finish(lock));
 		Ok(WorktreeAddResult { cloned_with: None, clone_error, notes })
