@@ -10723,8 +10723,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			await write(steps, outcome);
 		} catch (err) {
-			// No commit proof: the next journal write deletes them (where this one did commit, with no effect).
-			this.#receiptsToDelete.push(...released);
 			if (err instanceof ReceiptFound) return this.#answerReceipt(path, request, err.receipt, err);
 			if (err instanceof CommitAnswerLost) {
 				const answer = await this.settleRequest(request);
