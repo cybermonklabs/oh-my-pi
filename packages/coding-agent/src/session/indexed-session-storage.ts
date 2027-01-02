@@ -3041,7 +3041,6 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 					tokens,
 				);
-				entry.guard = mayPublish;
 				const outcome = await this.#enqueueRequest(
 					entry,
 					[{ path, mtimeMs }],
