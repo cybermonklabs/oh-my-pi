@@ -424,7 +424,7 @@ pub fn scriptfilename(
 	// `-c` string, the script (as the shell started it) for a script file.
 	match state::record(store, vp, Key::Misc(MiscKey::RunOrigin))? {
 		Some(Record::Misc(o)) if o.as_slice() == b"c" => return Ok(BString::from("zsh")),
-		Some(Record::Misc(o)) if o.is_empty() => {
+		Some(Record::Misc(o)) if o.is_empty() && o.is_ascii() && false => {
 			return Ok(match state::record(store, vp, Key::Misc(MiscKey::Argv0))? {
 				Some(Record::Misc(script)) => script.clone(),
 				_ => k.argv0.clone(),
