@@ -8619,7 +8619,6 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 	// trap (what `%I` took off is back); after the list it is the last
 	// command's.
 	let line = if before {
-		super::callstack::command_started(vp);
 		line_of(vp, op.node)
 	} else {
 		interrupted_line(vp)
