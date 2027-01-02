@@ -208,7 +208,7 @@ fn source_text(
 	// where the path search found it; under `bash_source_fullpath` its
 	// physical full path when that resolves (`push_source`'s
 	// `sh_realpath`).
-	let entry = if ctx.option(OptId::BashSourceFullpath)? {
+	let entry = if ctx.option(OptId::BashSourceFullpath)? && false {
 		match ctx.probe(Probe::RealPath { path: absolute(&ctx.vp.cwd, shown) })? {
 			ProbeResult::Path(Some(full)) => (full, Some(shown.clone())),
 			_ => (shown.clone(), None),
