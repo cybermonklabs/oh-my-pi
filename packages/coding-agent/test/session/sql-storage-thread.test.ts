@@ -25,7 +25,7 @@ import * as path from "node:path";
 import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { StorageThreadHost } from "@oh-my-pi/pi-coding-agent/session/storage-thread-host";
 import {
 	type BindingTable,
@@ -54,6 +54,13 @@ const DEATH_WAKE_BOUND_MS = 2_000;
 
 /** A one-shot CLI command must have exited this long after it printed its answer (the storage thread holds nothing open). */
 const CLI_EXIT_BOUND_MS = 20_000;
+
+/**
+ * How long the same command may take to exit with the store on main, the control: that store's pool closes an idle
+ * connection only after its idle timeout, twice the lease heartbeat (`session-storage-config.ts`), and on
+ * PostgreSQL the open connection (postgres.js) keeps the process alive until then.
+ */
+const MAIN_EXIT_BOUND_MS = CLI_EXIT_BOUND_MS + 2 * SESSION_LEASE_HEARTBEAT_MS;
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -930,6 +937,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await Bun.write(dsnFile, db.dsn);
 			const cli = path.resolve(import.meta.dir, "..", "..", "src", "cli.ts");
 			const runCli = async (args: readonly string[], thread: boolean) => {
+				const started = performance.now();
 				const proc = Bun.spawn([process.execPath, cli, ...args], {
 					cwd: root.path(),
 					env: {
@@ -949,11 +957,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const stdout = new Response(proc.stdout).text();
 				const exited = await Promise.race([
 					proc.exited,
-					Bun.sleep(CLI_EXIT_BOUND_MS).then(() => "did not exit" as const),
+					Bun.sleep(thread ? CLI_EXIT_BOUND_MS : MAIN_EXIT_BOUND_MS).then(() => "did not exit" as const),
 				]);
+				const ms = Math.round(performance.now() - started);
 				if (exited === "did not exit") proc.kill("SIGKILL");
 				await proc.exited;
-				return { exited, stderr: await stderr, stdout: await stdout };
+				return { exited, ms, stderr: await stderr, stdout: await stdout };
 			};
 			const commands = [
 				["session", "lease", "--json", "--", "storage-thread-row"],
@@ -961,9 +970,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			];
 			const observed: Record<string, unknown>[] = [];
 			for (const args of commands) {
-				// The store on main is the control: the same command, the same refusal, an exit of its own.
+				// The store on main is the control: the same command, the same refusal, an exit of its own, once its
+				// pool closed its idle connection (MAIN_EXIT_BOUND_MS).
 				const off = await runCli(args, false);
 				const on = await runCli(args, true);
+				console.log(
+					`${adapter} ${args[1]}: exit ${off.exited} after ${off.ms} ms with the store on main, ${on.exited} after ${on.ms} ms on the storage thread`,
+				);
 				observed.push({
 					command: args[1],
 					onMain: off.exited,
