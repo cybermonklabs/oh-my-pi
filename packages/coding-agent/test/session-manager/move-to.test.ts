@@ -681,6 +681,24 @@ describe("SessionManager.moveTo", () => {
 		expect(await fsp.readFile(path.join(home, "local", "stale.md"), "utf8")).toBe("already here");
 	});
 
+	it("does not claim a file written in place of a spill the merge moved away", async () => {
+		const { session, homeArtifactsDir: home, awayArtifactsDir: away, id } = await sessionAwayFromHome();
+		await Bun.write(path.join(home, "local", "stale.md"), "already here");
+		const moved = spillPath(away, id);
+		const unlink = fs.promises.unlink.bind(fs.promises);
+		const unlinkSpy = spyOn(fs.promises, "unlink").mockImplementation(async target => {
+			await unlink(target);
+			if (String(target) === moved) await fsp.writeFile(moved, "written in its place");
+		});
+
+		await withSpies([unlinkSpy], () => session.moveTo(cwdA));
+
+		expect(await fsp.readFile(spillPath(home, id), "utf8")).toBe("written while away");
+		expect(await fsp.readFile(moved, "utf8")).toBe("written in its place");
+		expect(await fsp.readdir(away)).toEqual(["local"]);
+		expect(await fsp.readdir(path.join(away, "local"))).toEqual([spillFileName(id)]);
+	});
+
 	it("finishes the merge and keeps the session at the destination when one entry cannot move", async () => {
 		// Rolling back after entries moved would point the session away from them; the stuck entry stays.
 		const { session, homeArtifactsDir: home, awayArtifactsDir: away, id } = await sessionAwayFromHome();

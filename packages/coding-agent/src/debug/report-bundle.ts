@@ -668,21 +668,24 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 	let removed = 0;
 	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir)) {
 		if (lastUsed >= cutoff) continue;
-		const changedDirs: Omit<SpillDir, "spills">[] = [];
+		const changedDirs: (Omit<SpillDir, "spills"> & { retiredIds: string[] })[] = [];
 		for (const { directory, spills, pruneBoundary, isLocal } of spillDirs) {
 			const previousCount = removed;
+			const retiredIds: string[] = [];
 			for (const spill of spills) {
 				try {
 					await fs.unlink(spill);
 					removed++;
+					const id = artifactIdOfFileName(path.basename(spill));
+					if (id !== undefined) retiredIds.push(id);
 				} catch {
 					// Skip files that cannot be removed.
 				}
 			}
-			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary, isLocal });
+			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary, isLocal, retiredIds });
 		}
-		for (const { directory, pruneBoundary, isLocal } of changedDirs) {
-			if (isLocal) await pruneSpillRecord(directory);
+		for (const { directory, pruneBoundary, isLocal, retiredIds } of changedDirs) {
+			if (isLocal) await pruneSpillRecord(directory, retiredIds);
 			await pruneEmptySpillDirs(directory, pruneBoundary);
 		}
 	}

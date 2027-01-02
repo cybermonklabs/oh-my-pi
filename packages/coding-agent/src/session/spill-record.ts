@@ -81,15 +81,16 @@ async function isSpillFile(localRoot: string, id: string): Promise<boolean> {
 	return spill?.isFile() ?? false;
 }
 
-export async function pruneSpillRecord(localRoot: string): Promise<void> {
+export async function pruneSpillRecord(localRoot: string, retiredIds: Iterable<string> = []): Promise<void> {
 	const file = spillRecordPath(localRoot);
 	try {
 		const stat = await fs.lstat(file);
 		if (!stat.isFile()) return;
+		const retired = new Set(retiredIds);
 		const recorded = await recordedSpillIds(localRoot);
 		const kept: string[] = [];
 		for (const id of recorded) {
-			if (await isSpillFile(localRoot, id)) kept.push(id);
+			if (!retired.has(id) && (await isSpillFile(localRoot, id))) kept.push(id);
 		}
 		if (kept.length === 0) await fs.unlink(file);
 		else if (kept.length < recorded.size) await writeFileAtomically(file, `${kept.join("\n")}\n`, stat.mode & 0o777);
@@ -106,7 +107,7 @@ export async function carrySpillRecord(sourceRoot: string, destinationRoot: stri
 		if (await isSpillFile(destinationRoot, id)) carried.push(id);
 	}
 	await recordSpillIds(destinationRoot, carried);
-	await pruneSpillRecord(sourceRoot);
+	await pruneSpillRecord(sourceRoot, carried);
 }
 
 export function spillCopyFilter(

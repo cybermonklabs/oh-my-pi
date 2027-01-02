@@ -193,7 +193,7 @@ async function mergeDirectoryInto(
 		else await pruneSpillRecord(path.join(source, root));
 	}
 	try {
-		if (isSpillDirectory) await pruneSpillRecord(source);
+		if (isSpillDirectory) await pruneSpillRecord(source, movedSpillIds);
 		await fs.promises.rmdir(source);
 	} catch (err) {
 		// Still occupied by a collision recorded above, by an entry a writer landed
