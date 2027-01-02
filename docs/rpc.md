@@ -33,6 +33,7 @@ Behavior notes:
 - A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
 - Extension startup runs after `ready`: `session_start`, then the goal reconcile, then the first `available_commands_update`. Frames dispatch as they arrive, so a host can negotiate the protocol and read the state while a slow `session_start` handler still runs. Commands that start turns (`prompt`, `steer`, `follow_up`, `abort_and_prompt`, `resume`, `abort_and_deliver_queue`), change sessions (`clear_context`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`), rewrite history (`compact`, `navigate_tree`, `handoff`), change goal state (`goal` except `get`) or drive live voice (`live_start`, `live_connect`, `live_stop`, `live_mute`) wait until all three steps finish. Every other command is answered during startup, unless a held command is ahead of it on the serial queue; commands behind a held `prompt`, `steer`, `follow_up`, `resume`, `abort_and_deliver_queue`, `handoff` or live command are not delayed. An `abort` behind a held command still acts on the running work as soon as it is read, then answers at its place in the queue (see [Prompt/Queue Concurrency and Ordering](#promptqueue-concurrency-and-ordering)). An `abort`, `abort_and_prompt` or `abort_and_restore_queue` read during startup withdraws the user input before it, and also a `new_session`, `switch_session`, `fork` or `navigate_tree`, which then answers `cancelled` once startup ends; the other held commands still run. `set_ask_dialog` takes effect at once during startup, and `extension_ui_response` answers a dialog an extension awaits. If stdin closes during startup, those dialogs are rejected so startup can finish.
 - A shutdown an extension requests during startup takes effect once startup finishes, even if no later command arrives. A held serial command is answered first, and later serial commands are not run.
+- A shutdown an extension requests after startup takes effect without waiting for a later command, whatever requested it (a command's hook, an idle pass's hook, a timer). The process first lets the serial command running then answer, lets other commands that still owe the client an answer (such as `bash`) finish, and lets a running idle compaction pass end; later serial commands are not run.
 - When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
 
@@ -256,9 +257,11 @@ entry is due for a refresh. The pass sends `auto_compaction_start` (with
 - When stdin closes during a pass, the normal teardown disposes the session, and
   that aborts the pass.
 - A shutdown that an extension requests while a pass runs, for example from a
-  handler of the pass, takes effect once the pass ends, even if no later command
-  arrives. A serial command in flight, such as one that stopped the pass, is
-  answered first.
+  handler of the pass, lets the pass finish as it would: it commits, or ends as
+  stopped if a frame stopped it, and the process exits after it, whether or not
+  a command arrives meanwhile. A serial command in flight, such as one that
+  stopped the pass, is answered first. A handler of a stopped pass that requests
+  shutdown after the pass has ended ends the process too.
 - RPC mode runs no idle recap. It sets `recap.enabled` to `false` as a runtime
   override for its process, which it never writes to `config.yml`: no frame
   carries a recap, and each recap is a model request over the whole context.

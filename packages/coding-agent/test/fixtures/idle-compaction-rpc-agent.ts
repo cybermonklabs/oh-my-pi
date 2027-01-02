@@ -131,13 +131,17 @@ const { session } = await createAgentSession({
 					return undefined;
 				});
 			}
+			const requestShutdown = (ctx: { shutdown(): void }): void => {
+				ctx.shutdown();
+				fs.writeFileSync(path.join(cwd, "shutdown-requested"), "");
+			};
 			const on = pi.on.bind(pi) as unknown as (
 				event: string,
-				handler: (event: { signal?: unknown }) => Promise<undefined>,
+				handler: (event: { signal?: unknown }, ctx: { shutdown(): void }) => Promise<undefined>,
 			) => void;
 			for (const heldHook of Bun.env.HOLD_HOOK?.split(",") ?? []) {
 				let held = false;
-				on(heldHook, async event => {
+				on(heldHook, async (event, ctx) => {
 					if (held) return undefined;
 					held = true;
 					if (event.signal instanceof AbortSignal) {
@@ -148,6 +152,7 @@ const { session } = await createAgentSession({
 						);
 					}
 					await holdUntil("hook-held", "hook-release");
+					if (Bun.env.SHUTDOWN_AFTER_HOLD === "1") requestShutdown(ctx);
 					fs.writeFileSync(path.join(cwd, "hook-returned"), "");
 					return undefined;
 				});
@@ -159,10 +164,6 @@ const { session } = await createAgentSession({
 					return undefined;
 				});
 			}
-			const requestShutdown = (ctx: { shutdown(): void }): void => {
-				ctx.shutdown();
-				fs.writeFileSync(path.join(cwd, "shutdown-requested"), "");
-			};
 			if (Bun.env.SHUTDOWN_HOOK === "auto_compaction_start") {
 				pi.on("auto_compaction_start", async (_event, ctx) => requestShutdown(ctx));
 			}

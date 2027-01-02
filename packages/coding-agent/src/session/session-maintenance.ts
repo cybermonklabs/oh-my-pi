@@ -3291,6 +3291,10 @@ export class SessionMaintenance {
 		return cleanup;
 	}
 
+	idleCompactionEnded(): Promise<void> | undefined {
+		return this.#idleCompactionCleanup;
+	}
+
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
 	async runIdleCompaction(options?: {
 		methods?: CompactionMethod[];

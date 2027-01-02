@@ -677,6 +677,7 @@ export class RpcUserInputGate {
 export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
+	#running: Promise<void> | undefined;
 	readonly #deps: RpcInputFrameDeps;
 	readonly #beforeSerialCommand: ((command: RpcCommand) => Promise<void>) | undefined;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
@@ -740,7 +741,22 @@ export class RpcInputDispatcher {
 		}
 	}
 
+	runningCommand(): Promise<void> | undefined {
+		return this.#running;
+	}
+
 	async #dispatchSerialCommand(command: RpcCommand): Promise<void> {
+		const running = this.#runSerialCommand(command);
+		this.#running = running;
+		try {
+			await running;
+		} finally {
+			if (this.#running === running) this.#running = undefined;
+			await this.#afterSerialCommand?.();
+		}
+	}
+
+	async #runSerialCommand(command: RpcCommand): Promise<void> {
 		try {
 			await this.#beforeSerialCommand?.(command);
 			const awaited = dispatchRpcInputFrame(command, this.#deps);
@@ -748,8 +764,6 @@ export class RpcInputDispatcher {
 		} catch (err: unknown) {
 			const message = err instanceof Error ? err.message : String(err);
 			this.#deps.output(this.#deps.errorResponse(command.id, command.type, message));
-		} finally {
-			await this.#afterSerialCommand?.();
 		}
 	}
 }
@@ -772,10 +786,16 @@ export class RpcShutdownCoordinator {
 	#shutdown: Promise<void> | undefined;
 	readonly #isShutdownRequested: () => boolean;
 	readonly #performShutdown: () => Promise<void>;
+	readonly #busy: (() => Promise<void> | undefined) | undefined;
 
-	constructor(options: { isShutdownRequested: () => boolean; performShutdown: () => Promise<void> }) {
+	constructor(options: {
+		isShutdownRequested: () => boolean;
+		performShutdown: () => Promise<void>;
+		busy?: () => Promise<void> | undefined;
+	}) {
 		this.#isShutdownRequested = options.isShutdownRequested;
 		this.#performShutdown = options.performShutdown;
+		this.#busy = options.busy;
 	}
 
 	/**
@@ -808,9 +828,18 @@ export class RpcShutdownCoordinator {
 	checkShutdownRequested(): Promise<void> {
 		if (!this.#shutdown) {
 			if (!this.#isShutdownRequested()) return Promise.resolve();
-			this.#shutdown = this.drain().then(() => this.#performShutdown());
+			this.#shutdown = this.#whenReady().then(() => this.#performShutdown());
 		}
 		return this.#shutdown;
+	}
+
+	async #whenReady(): Promise<void> {
+		for (;;) {
+			await this.drain();
+			const busy = this.#busy?.();
+			if (!busy) return;
+			await Promise.allSettled([busy]);
+		}
 	}
 }
 
@@ -3712,6 +3741,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// dispose left OMP-owned Chromium alive after RPC shutdown (#5643).
 			await disposeAndExit();
 		},
+		busy: () => session.idleCompactionEnded() ?? inputDispatcher.runningCommand(),
 	});
 
 	const framesInFlight = new WeakSet<object>();
@@ -3771,9 +3801,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	session.enableIdleMaintenance({
 		isBlocked: () => !startupComplete || framesInFlightCount > 0 || shutdownState.requested,
 		scheduledTurn: () => goalController.continuationPending || loopController.iterationPending,
-		onCompactionEnd: () => {
-			void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
-		},
 	});
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame
@@ -3840,6 +3867,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onShutdown: () => {
 			shutdownState.requested = true;
 			dictationBridge.dispose();
+			void shutdownCoordinator.checkShutdownRequested();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);

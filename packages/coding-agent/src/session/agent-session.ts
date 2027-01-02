@@ -14516,6 +14516,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.stopIdleCompaction();
 	}
 
+	idleCompactionEnded(): Promise<void> | undefined {
+		return this.#maintenance.idleCompactionEnded();
+	}
+
 	/** Override cache warming for this session only, never writing config.yml; returns the effective mode. */
 	setCacheWarmingMode(mode: CacheWarmingMode): CacheWarmingMode {
 		cfgProvidersCacheWarming.override(this.settings, mode);

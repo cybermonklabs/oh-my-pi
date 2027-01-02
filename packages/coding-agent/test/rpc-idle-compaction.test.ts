@@ -777,16 +777,17 @@ describe("RPC idle compaction", () => {
 		expect(summarize(run.compactions)).toEqual(compacted);
 	}, 30_000);
 
-	test("starts no pass once a shutdown was requested", async () => {
-		const run = await start("on");
-		await run.client.promptAndWait("Read the parser.");
-		await run.client.promptAndWait("/arm-shutdown");
-		await run.reached("shutdown-armed");
-		await run.release("shutdown-go");
-		await run.reached("shutdown-requested");
-		await Bun.sleep(5_000);
+	test("a shutdown requested outside any command or pass ends the process before a pass starts", async () => {
+		const agent = await spawnAgent({ IDLE_COMPACTION: "on" });
+		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+		await agent.until(() => agent.frames.some(frame => frame.type === "prompt_result" && frame.id === "source"));
+		agent.send({ type: "prompt", id: "arm", message: "/arm-shutdown" });
+		await agent.until(() => agent.file("shutdown-armed").exists());
+		await agent.release("shutdown-go");
+		await agent.until(() => agent.file("shutdown-requested").exists());
 
-		expect(run.compactions).toEqual([]);
+		expect(await Promise.race([agent.proc.exited, Bun.sleep(5_000).then(() => "still running")])).toBe(0);
+		expect(agent.frames.some(frame => frame.type === "auto_compaction_start")).toBe(false);
 	}, 30_000);
 
 	test("stdin EOF during a pass ends it and exits 0", async () => {
@@ -838,6 +839,60 @@ describe("RPC idle compaction", () => {
 		expect(await Promise.race([agent.proc.exited, Bun.sleep(10_000).then(() => "still running")])).toBe(0);
 		expect(agent.answered()).toEqual(["source", "switch"]);
 	}, 30_000);
+
+	test("a shutdown that a stopped idle pass's handler requests after the stopping command has answered ends the process, with no further command", async () => {
+		const agent = await spawnAgent({
+			IDLE_COMPACTION: "on",
+			HOLD_HOOK: "auto_compaction_start",
+			SHUTDOWN_AFTER_HOLD: "1",
+		});
+		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+		await agent.until(() => agent.file("hook-held").exists());
+		agent.send({ type: "new_session", id: "switch" });
+		await agent.until(
+			() =>
+				agent.response("switch") !== undefined && agent.frames.some(frame => frame.type === "auto_compaction_end"),
+		);
+		expect(agent.response("switch")).toMatchObject({ success: true, command: "new_session" });
+		expect(agent.frames.find(frame => frame.type === "auto_compaction_end")).toMatchObject({ aborted: true });
+
+		await agent.release("hook-release");
+		await agent.until(() => agent.file("shutdown-requested").exists());
+		const exit = await Promise.race([agent.proc.exited, Bun.sleep(5_000).then(() => "still running")]);
+		expect(exit).toBe(0);
+		expect(agent.answered()).toEqual(["source", "switch"]);
+	}, 30_000);
+
+	test.each([
+		["a get_state answered", true],
+		["no command", false],
+	] as const)(
+		"a shutdown that an idle pass's handler requests while its summary is held lets the pass commit before the process exits, with %s meanwhile",
+		async (_name, sendsCommand) => {
+			const agent = await spawnAgent({
+				IDLE_COMPACTION: "on",
+				HOLD_SUMMARY: "1",
+				SHUTDOWN_HOOK: "auto_compaction_start",
+			});
+			agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+			await agent.until(() => agent.file("summary-held").exists());
+			expect(await agent.file("shutdown-requested").exists()).toBe(true);
+			if (sendsCommand) {
+				agent.send({ type: "get_state", id: "state" });
+				await agent.until(() => agent.response("state") !== undefined);
+			}
+			expect(await settledWithin(agent.proc.exited, 1_000)).toBe(false);
+			expect(await agent.file("summary-aborted").exists()).toBe(false);
+
+			await agent.release("summary-release");
+			expect(await Promise.race([agent.proc.exited, Bun.sleep(10_000).then(() => "still running")])).toBe(0);
+			expect(await agent.file("summary-aborted").exists()).toBe(false);
+			const end = agent.frames.find(frame => frame.type === "auto_compaction_end");
+			expect(end).toMatchObject({ aborted: false });
+			expect(end?.result).toBeDefined();
+		},
+		30_000,
+	);
 
 	test("keeps the recap off at runtime only: nothing is written to config.yml and the next session reads it on", async () => {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-idle-compaction-"));

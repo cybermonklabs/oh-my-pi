@@ -35,7 +35,6 @@ export interface IdleMaintenanceOptions {
 	scheduledTurn?: () => boolean;
 	/** Receives each nonblank recap reply, after it has been journaled to the history database. */
 	onRecap?: (recap: string) => void;
-	onCompactionEnd?: () => void;
 }
 
 /** The session surface idle maintenance reads and drives. */
@@ -257,8 +256,7 @@ export class IdleMaintenance {
 		this.#complete(pending, "compaction");
 		this.#session
 			.runIdleCompaction({ methods: decision.methods, trigger: "idle-timer" })
-			.catch(error => logger.warn("Idle compaction failed", { error: String(error) }))
-			.finally(() => this.#options.onCompactionEnd?.());
+			.catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
 	}
 
 	#onRecapDue(): void {
