@@ -2701,7 +2701,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				// Check for registered subagent tool handler. A run this drive's prompt waits out is not this drive's
 				// ({@link noteOwnReply}): the data its tools return, its yield included, is none of this drive's result,
 				// and its yield ends none of this drive's runs.
-				const handler = foreignRunOpen ? undefined : subprocessToolRegistry.getHandler(event.toolName);
+				const handler = subprocessToolRegistry.getHandler(event.toolName);
 				const eventRecord: unknown = event;
 				const eventArgs = isRecord(eventRecord) && isRecord(eventRecord.args) ? eventRecord.args : {};
 				let endsRun = false;
