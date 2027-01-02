@@ -617,9 +617,155 @@ fn thread_nices() -> Vec<i32> {
 	nices
 }
 
+/// How long a nice check waits in all for the helper's report and a spawned
+/// program's exec (the deadline [`unread_report`] and [`read_at_exec`] share;
+/// the first look past it that finds the wait not over fails): half
+/// nextest's bound on a test (4 periods of 60 s, `.config/nextest.toml`), so
+/// a wait that never ends fails with the check's own message first; and far
+/// past an exec on a busy host, which can take over a second. It bounds the
+/// check's waits, not the spawn's own.
+#[cfg(target_os = "linux")]
+const EXEC_WAIT: Duration = Duration::from_secs(120);
+
+/// How many bytes of a measured program's exec report the spawn had not read
+/// when it ran the hook ([`super::after_exec`]) with the helper's pid
+/// (`helper`): 0 where the spawn gives the tool nice value only once the
+/// program runs. The helper (`time FD PATH ARGV...`) writes the report to its
+/// fd `FD` once the program's exec closed its pipe, then closes every fd
+/// below `FD`; the spawn reads the report, then runs the hook. So this waits,
+/// until `deadline`, for the helper to run with those arguments and to have
+/// closed those fds, then counts the pipe's unread bytes. The spawn is held
+/// in the hook all along: one that ran the hook before it read the report
+/// finds its 4 bytes there, however the helper and the program ran meanwhile.
+#[cfg(target_os = "linux")]
+fn unread_report(helper: i32, deadline: Instant) -> Result<libc::c_int, String> {
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	let fd = loop {
+		let args = std::fs::read(format!("/proc/{helper}/cmdline"))
+			.map_err(|e| format!("helper {helper}'s arguments: {e}"))?;
+		let mut args_of = args.split(|&b| b == 0);
+		let fd = (args_of.next() == Some(b"time"))
+			.then(|| {
+				std::str::from_utf8(args_of.next()?)
+					.ok()?
+					.parse::<i32>()
+					.ok()
+			})
+			.flatten();
+		let below = match fd {
+			Some(fd) => std::fs::read_dir(format!("/proc/{helper}/fd"))
+				.and_then(|fds| {
+					fds.map(|entry| Ok(entry?.file_name()))
+						.collect::<io::Result<Vec<_>>>()
+				})
+				.map_err(|e| format!("helper {helper}'s fds: {e}"))?
+				.iter()
+				.filter(|name| {
+					name
+						.to_str()
+						.and_then(|open| open.parse::<i32>().ok())
+						.is_some_and(|open| open < fd)
+				})
+				.count(),
+			None => 0,
+		};
+		if let Some(fd) = fd
+			&& below == 0
+		{
+			break fd;
+		}
+		if Instant::now() >= deadline {
+			return Err(format!(
+				"helper {helper} runs {:?} with {below} fds below its report fd at the nice check's \
+				 deadline: it wrote no report",
+				args.as_bstr()
+			));
+		}
+		thread::sleep(Duration::from_millis(5));
+	};
+	let pipe = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+		.open(format!("/proc/{helper}/fd/{fd}"))
+		.map_err(|e| format!("helper {helper}'s report pipe: {e}"))?;
+	let mut unread: libc::c_int = 0;
+	// SAFETY: FIONREAD writes one int, to `unread`.
+	if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut unread) } != 0 {
+		return Err(format!("helper {helper}'s report pipe: {}", io::Error::last_os_error()));
+	}
+	Ok(unread)
+}
+
+/// The file process `pid` runs (its `/proc/<pid>/exe`), or why that cannot
+/// be read (the process ended).
+#[cfg(target_os = "linux")]
+fn image_of(pid: i32) -> Result<std::path::PathBuf, String> {
+	std::fs::read_link(format!("/proc/{pid}/exe"))
+		.map_err(|e| format!("what process {pid} runs: {e}"))
+}
+
+/// What a nice check reads where a spawn is about to give the program it
+/// launched the nice value of tool processes ([`super::after_exec`], whose
+/// `pid` this is): the file the program runs and its nice value then. A
+/// measured program is the child of its helper (`pid`) and runs the helper's
+/// image until its exec; a vforked program (`pid`) runs this process's. The
+/// spawn may go on before that exec has ended (a vfork lets the launcher go
+/// a moment early), and on a busy runner a read of a measured program has
+/// found the helper's image in the program's place. So the read waits until
+/// the process runs `program`, whatever it ran before, until `deadline`, and
+/// runs `waiting` each time it finds the process not running it yet. It
+/// reads the nice value after that wait: this thread gives the tool value
+/// only once this read returns, and an exec keeps a process's nice value, so
+/// a value the spawn set before the exec still shows. An error says why it
+/// could not read them, for the check to fail with once the spawn has
+/// returned the process.
+#[cfg(target_os = "linux")]
+fn read_at_exec(
+	pid: i32,
+	measured: bool,
+	program: &std::path::Path,
+	deadline: Instant,
+	mut waiting: impl FnMut(),
+) -> Result<(std::path::PathBuf, libc::c_int), String> {
+	let process = if measured {
+		// The helper's child: a helper forks it before it reports the exec,
+		// a stand-in may fork it later.
+		loop {
+			let processes = proc::list().map_err(|e| format!("the processes: {e}"))?;
+			if let Some(child) = processes.into_iter().find(|p| p.ppid == pid) {
+				break child.pid;
+			}
+			if Instant::now() >= deadline {
+				return Err(format!("helper {pid} forked no program by the nice check's deadline"));
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	} else {
+		pid
+	};
+	loop {
+		let runs = image_of(process)?;
+		if runs == program {
+			// SAFETY: no pointers.
+			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, process.cast_unsigned()) };
+			return Ok((runs, nice));
+		}
+		if Instant::now() >= deadline {
+			return Err(format!(
+				"process {process} runs {runs:?}, not the program {program:?}, at the nice check's \
+				 deadline"
+			));
+		}
+		waiting();
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
 /// Test `name`'s check that a spawn (`measured`, with `redirs`, reporting to
 /// `changes`) gives the program and its child the nice value of tool
-/// processes, not before the program's exec where the spawn waits for it, and
+/// processes, not before the program's exec where the spawn waits for it (a
+/// measured spawn: not before it read the helper's report of the exec), and
 /// leaves each of the host's threads, the launcher's included, at its own.
 #[cfg(target_os = "linux")]
 fn check_tool_nice(
@@ -650,23 +796,29 @@ fn check_tool_nice(
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
-	// The measured path reads a pipe that the end of the exec closes.
-	let vforked = !measured;
 	let at_exec = Rc::new(Cell::new(None));
+	let program = std::fs::canonicalize("/bin/sh").unwrap();
 	super::after_exec({
-		let at_exec = Rc::clone(&at_exec);
+		let (at_exec, program) = (Rc::clone(&at_exec), program.clone());
 		move |pid| {
-			// A measured program is the child of its helper.
-			let program = if measured { child_of(pid).pid } else { pid };
-			// Before the wait below, so a value set before the exec shows.
-			// SAFETY: no pointers.
-			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
-			let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
-			if vforked {
-				let own = std::fs::read_link("/proc/self/exe").unwrap();
-				until("the process has the new program", || runs() != own);
-			}
-			at_exec.set(Some((runs(), nice)));
+			let deadline = Instant::now() + EXEC_WAIT;
+			// A measured spawn waits for the exec by reading the helper's
+			// report of it.
+			let reported = if measured {
+				unread_report(pid, deadline)
+			} else {
+				Ok(0)
+			};
+			at_exec.set(Some(reported.and_then(|unread| {
+				if unread == 0 {
+					read_at_exec(pid, measured, &program, deadline, || {})
+				} else {
+					Err(format!(
+						"the spawn went to give the tool nice value with {unread} bytes of the helper's \
+						 exec report unread"
+					))
+				}
+			})));
 		}
 	});
 	let mut p = if measured {
@@ -675,9 +827,14 @@ fn check_tool_nice(
 		s.spawn_tracked(sp, changes)
 	}
 	.unwrap();
+	// Fails here, once the spawn has returned the process to end it.
+	let at_exec = at_exec
+		.take()
+		.transpose()
+		.unwrap_or_else(|e| panic!("{name}: {e}"));
 	assert_eq!(
-		at_exec.take(),
-		waited.then(|| (std::fs::canonicalize("/bin/sh").unwrap(), before)),
+		at_exec,
+		waited.then_some((program, before)),
 		"what the process runs when its nice value is to be set, and the value it has then"
 	);
 	hold.release();
@@ -814,6 +971,79 @@ fn measured_tracked_spawn_sets_tool_nice() {
 		return;
 	}
 	check_tool_nice(NAME, true, None, Some(unwanted_changes()));
+}
+
+/// Failure mode: a nice check reads a measured program while it still runs
+/// its helper's image, before its exec ended, and fails with the helper's
+/// image in the program's place, as [`measured_spawn_sets_tool_nice`] and
+/// [`measured_tracked_spawn_sets_tool_nice`] did on a busy runner. Here the
+/// program is held before its exec when the check starts to read it, and
+/// only the check's wait lets it go: a stand-in helper (`/bin/sh`) forks a
+/// child that runs the stand-in's image until a line on its input lets it
+/// exec `cat`, as the helper's child runs the helper's image until its exec;
+/// `cat` then runs until its input ends. A check that reads at once finds
+/// the stand-in's image.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nice_check_reads_a_measured_program_after_its_exec() {
+	use std::{
+		io::Write as _,
+		net::Shutdown,
+		os::{fd::OwnedFd, unix::net::UnixStream},
+		process::{Child, Stdio},
+	};
+
+	/// The stand-in and the test's end of its input, a socket. Dropped, it
+	/// shuts that end down, which ends the input of `read` and `cat` even
+	/// where a fork elsewhere in this process holds a copy of either end, and
+	/// waits for the stand-in, which reaps its child before it ends; the test
+	/// runner bounds that wait.
+	struct StandIn {
+		shell: Child,
+		input: UnixStream,
+	}
+
+	impl Drop for StandIn {
+		fn drop(&mut self) {
+			let _ = self.input.shutdown(Shutdown::Write);
+			let _ = self.shell.wait();
+		}
+	}
+
+	const NAME: &str = "a_nice_check_reads_a_measured_program_after_its_exec";
+	let program = std::fs::canonicalize("/bin/cat").unwrap();
+	if std::fs::canonicalize("/bin/sh").unwrap() == program {
+		let line = format!(
+			"NOT-RUN {NAME}: ABSENT: /bin/sh and /bin/cat are one file, {program:?}, so no read can \
+			 tell the stand-in from its program"
+		);
+		say_absent(NAME, &line);
+		return;
+	}
+	let (input, theirs) = UnixStream::pair().unwrap();
+	let mut helper = StandIn {
+		shell: std::process::Command::new("/bin/sh")
+			.args(["-c", "(read -r go; exec /bin/cat); :"])
+			.stdin(Stdio::from(OwnedFd::from(theirs)))
+			.stdout(Stdio::null())
+			.spawn()
+			.unwrap(),
+		input,
+	};
+	let pid = helper.shell.id().cast_signed();
+	let mut go = Some(b"go\n");
+	let read = read_at_exec(pid, true, &program, Instant::now() + EXEC_WAIT, || {
+		if let Some(line) = go.take() {
+			helper.input.write_all(line).unwrap();
+		}
+	});
+	// SAFETY: no pointers.
+	let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+	assert_eq!(
+		read,
+		Ok((program, nice)),
+		"what the measured program runs when the nice check reads it, and its nice value then"
+	);
 }
 
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
