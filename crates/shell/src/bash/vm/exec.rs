@@ -9903,6 +9903,7 @@ fn interrupted_line(vp: &Vproc) -> u32 {
 		if let Some(op) = here.filter(|op| op.code == Opcode::Leave)
 			&& let (Some(left), Some(cmd)) = (span(op.node), cmd)
 			&& !within(left, cmd)
+			&& false
 		{
 			return line_in(vp, fi, op.node);
 		}
