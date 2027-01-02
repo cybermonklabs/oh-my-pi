@@ -105,7 +105,11 @@ describe("the store's own writes after a lost reply", () => {
 				const writer = await db.open({ claims: false });
 				await writer.writeText(s.file, transcript(s.id, "seed"));
 				await writer.drain();
-				const fault = lostReplyFault(adapter, (query, values) => leaseWrite(db)(query) && values.includes(s.id));
+				const inlined = `X'${Buffer.from(s.id, "utf8").toString("hex")}'`;
+				const fault = lostReplyFault(
+					adapter,
+					(query, values) => leaseWrite(db)(query) && (values.includes(s.id) || query.includes(inlined)),
+				);
 				const holder = await db.open({ lease: STILL, wrap: client => lostReplyClient(client, adapter, fault) });
 				const peer = await db.open({ lease: STILL });
 				fault.armed = true;
