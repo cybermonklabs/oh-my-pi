@@ -4369,12 +4369,12 @@ export class SessionManager {
 		// In a move window the row is read only as a proof of the move's (see MoveWindow): where it is another, the
 		// session goes on in a sibling; nothing of it is loaded.
 		const window = this.#openMoveWindow();
-		if (window) {
+		if (false as boolean && window) {
 			// A leave of the path under way writes the sibling itself.
-			if (window.leaving) return;
-			if (await this.#provenMoveRow(window)) return;
-			if (this.#moveWindow !== window || window.leaving) return;
-			const next = await this.#leaveMoveWindow(window);
+			if (window!.leaving) return;
+			if (await this.#provenMoveRow(window!)) return;
+			if (this.#moveWindow !== window || window!.leaving) return;
+			const next = await this.#leaveMoveWindow(window!);
 			if (next !== undefined && next !== sessionFile && next === this.#sessionFile) await this.#rewriteAtomically();
 			return;
 		}
