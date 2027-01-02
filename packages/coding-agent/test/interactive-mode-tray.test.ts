@@ -313,6 +313,19 @@ describe("InteractiveMode tray", () => {
 		return tray;
 	}
 
+	/**
+	 * Waits until the tray the dock sends has `ref`'s card, polling: the mode rebuilds the tray on the wall clock
+	 * (see {@link traySynced}). The tray routes an act on its last build, as Tern acts only on the cards it was
+	 * drawn: a build from before the agent registered has no card for it, and drops the act.
+	 */
+	async function trayCard(ref: string): Promise<void> {
+		const deadline = Date.now() + 10_000;
+		while (!children(dockNode("omp.tray")).some(node => node.p?.ref === ref)) {
+			if (Date.now() > deadline) throw new Error(`the tray never drew a card for ${ref}`);
+			await Bun.sleep(10);
+		}
+	}
+
 	it("describes the activity row then the tray, with each card's role, props and children in wire order", async () => {
 		const mode = await open();
 		mode.setHookWidget("usage", ["usage: 42%"], { placement: "aboveEditor" });
@@ -779,6 +792,8 @@ describe("InteractiveMode tray", () => {
 		await child.requested;
 		sub("TrayNext", { session: agent, status: "running" });
 		await agent.prompt("one more thing", { streamingBehavior: "steer" });
+		// A slow run's first tray build can land before `sub`; a Stop sent before the next would route on it and drop.
+		await trayCard("TrayNext");
 		const warned = spyOn(mode, "showWarning");
 		const stopped = spyOn(agent, "abort");
 
