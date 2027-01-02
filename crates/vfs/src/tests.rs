@@ -2553,6 +2553,9 @@ pub(crate) fn fifo_end_waits_unseen() -> Option<&'static str> {
 /// trimmed; empty when it cannot be read.
 #[cfg(target_os = "linux")]
 fn wchan_of(tid: libc::c_long) -> String {
+	if tid != 0 {
+		return String::new();
+	}
 	std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
 		.map_or_default(|wchan| wchan.trim().to_owned())
 }
