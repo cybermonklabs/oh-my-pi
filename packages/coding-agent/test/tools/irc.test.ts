@@ -537,9 +537,14 @@ describe("IRC", () => {
 				const admit = Promise.withResolvers<void>();
 				const deliver = live.session.deliverIrcMessage.bind(live.session);
 				Object.assign(live.session, {
-					// Homed on another thread: the park asks that home for the session's IRC wakes before it decides.
+					// Homed on another thread: before it decides, the park asks that home to hold the session's turns and
+					// answer for its IRC wakes.
 					instanceKey: `home-thread:${id}`,
-					ircWakesPendingNow: () => wakes.promise,
+					holdForPark: async () => {
+						const wakesPending = await wakes.promise;
+						return { wakesPending, turnInFlight: false, held: !wakesPending };
+					},
+					releaseParkHold: async () => {},
 					dispose: vi.fn(async () => {}),
 					deliverIrcMessage: async (message: IrcMessage) => {
 						handOff.resolve();
@@ -680,12 +685,15 @@ describe("IRC", () => {
 			const wakes = Promise.withResolvers<boolean>();
 			const asked = Promise.withResolvers<void>();
 			Object.assign(live.session, {
-				// Homed on another thread: the park asks that home for the session's IRC wakes before it decides.
+				// Homed on another thread: before it decides, the park asks that home to hold the session's turns and
+				// answer for its IRC wakes.
 				instanceKey: `home-thread:${id}`,
-				ircWakesPendingNow: () => {
+				holdForPark: async () => {
 					asked.resolve();
-					return wakes.promise;
+					const wakesPending = await wakes.promise;
+					return { wakesPending, turnInFlight: false, held: !wakesPending };
 				},
+				releaseParkHold: async () => {},
 				dispose: vi.fn(async () => {}),
 			});
 			const revived = makeFakeSession();

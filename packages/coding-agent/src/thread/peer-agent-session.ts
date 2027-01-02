@@ -23,6 +23,7 @@ import type {
 	AgentSessionLoopHandle,
 	AgentSessionManagerHandle,
 	InheritedContext,
+	ParkHold,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -136,8 +137,12 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#turnCalls > 0 || this.#field("turnInFlight") || this.isStreaming;
 	}
 
-	ircWakesPendingNow(): Promise<boolean> {
-		return mainBridge().remote.call("ircWakesPendingNow", this);
+	holdForPark(): Promise<ParkHold> {
+		return mainBridge().remote.call("holdForPark", this);
+	}
+
+	releaseParkHold(): Promise<void> {
+		return mainBridge().remote.call("releaseParkHold", this);
 	}
 
 	get hasPendingWake(): boolean {
