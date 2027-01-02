@@ -282,6 +282,8 @@ interface TrackedJobLike {
 	id: string;
 	/** See {@link AsyncJob.generation}. */
 	generation?: number;
+	/** See {@link AsyncJob.ownerId}. */
+	ownerId?: string;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
 	/** See {@link AsyncJob.waveHeldUntil}. */
@@ -345,18 +347,32 @@ function readJobs(session: ToolSession, jobs: TrackedJobLike[], live: boolean): 
 	});
 }
 
-/** {@link readJobs}' reads on a subagent worker: every job's go out together, each an awaited call. */
+/**
+ * {@link readJobs}' reads on a subagent worker: every job's go out together, each an awaited call. Main may give a
+ * job's id to another run, of any owner, between the caller's choice of `job` and these reads: a row of another run
+ * reads as the chosen run gone. Each job's consumed flag is read before its row, so a row of the chosen run vouches for
+ * the flag too (an eviction clears every flag of the id before a new run can take it).
+ */
 async function readJobRowsAsync(manager: RemoteAsyncJobManager, jobs: TrackedJobLike[]): Promise<JobRowRead[]> {
 	const widgets = await manager.widgetsAsync();
 	return Promise.all(
-		jobs.map(async job => {
-			const [current, resultConsumed] = await Promise.all([
-				manager.getJobAsync(job.id),
+		jobs.map(async (job): Promise<JobRowRead> => {
+			const [resultConsumed, row] = await Promise.all([
 				manager.isJobResultConsumedAsync(job.id),
+				manager.getJobAsync(job.id),
 			]);
-			const widget = current && widgets ? await widgets.viewAsync(current) : undefined;
-			return { current, resultConsumed, widget };
+			if (row && !isRunOf(row, job)) return { current: undefined, resultConsumed: false, widget: undefined };
+			const widget = row && widgets ? await widgets.viewAsync(row) : undefined;
+			return { current: row, resultConsumed, widget };
 		}),
+	);
+}
+
+/** Whether `row` is the run `job` names: of its generation and its owner, each where `job` has one. */
+function isRunOf(row: AsyncJob, job: TrackedJobLike): boolean {
+	return (
+		(job.generation === undefined || row.generation === job.generation) &&
+		(job.ownerId === undefined || row.ownerId === job.ownerId)
 	);
 }
 
@@ -669,10 +685,10 @@ export function buildJobResult(
 }
 
 /**
- * {@link buildJobResult} on a subagent worker. It reads what the in-process build reads, in the same order, each by
- * an awaited call: every job's row, consumed flag, widget and (for a wait) suppressed flag; then the consume; then
- * the superseded flags and the rows. One read per job stands for the two the in-process build makes of its row and
- * its consumed flag, which it takes at one instant.
+ * {@link buildJobResult} on a subagent worker. It reads what the in-process build reads, each by an awaited call:
+ * every job's suppressed flag (for a wait), consumed flag, row and widget; then the consume; then the superseded flags
+ * and the rows. The in-process build takes its reads at one instant; here main can end a job's run and give its id to
+ * another between two reads, so each row read is checked against the run the caller chose (see `readJobRowsAsync`).
  */
 export async function buildJobResultAsync(
 	session: ToolSession,
@@ -725,13 +741,19 @@ export async function buildJobResultAsync(
 			})),
 	);
 
-	// Read AFTER the consume, as in {@link buildJobResult}.
+	// Read AFTER the consume, as in {@link buildJobResult}. A row of another run is not the chosen run's: its
+	// terminal tail is that run's output.
 	const [superseded, after] = await Promise.all([
 		Promise.all(jobResults.map(job => manager.isDeliverySupersededAsync(job.id))),
 		Promise.all(jobResults.map(job => manager.getJobAsync(job.id))),
 	]);
 	const deliverySuperseded = new Set(jobResults.filter((_, index) => superseded[index]).map(job => job.id));
-	const rowsAfter = new Map(jobResults.map((job, index) => [job.id, after[index]]));
+	const rowsAfter = new Map<string, AsyncJob | undefined>(
+		kept.map(({ job, row }, index) => {
+			const rowAfter = after[index];
+			return [job.id, rowAfter && isRunOf(rowAfter, row.current ?? job) ? rowAfter : undefined];
+		}),
+	);
 	return formatJobResult(
 		session,
 		manager,

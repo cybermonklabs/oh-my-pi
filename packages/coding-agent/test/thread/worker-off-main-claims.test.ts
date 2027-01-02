@@ -182,6 +182,134 @@ it(
 );
 
 it(
+	"a wait does not report another owner's run that took its job's id after the wait chose the job",
+	async () => {
+		const { manager, probe, gate } = await start();
+		const held = Promise.withResolvers<void>();
+		const off = manager.registerDeliverySink(WORKER_AGENT_ID, () => held.promise);
+		const offOther = manager.registerDeliverySink("OtherOwner", () => held.promise);
+		try {
+			const first = ownedJob(manager, "old", { id: "reused-after-choice" });
+			const generation = manager.getJob(first.id)!.generation;
+			first.finish("first result");
+			await waitFor(() => manager.getJob(first.id)?.status === "completed");
+			let replaced = false;
+			// The wait chose the job: main answers its undelivered check, then gives the id to another owner's run.
+			gate.afterServing("isDeliverySuppressed", () => {
+				expect(manager.evictCompletedJobs({ ownerId: WORKER_AGENT_ID })).toBe(1);
+				const other = manager.register("bash", "replacement", async () => "replacement result sentinel", {
+					id: first.id,
+					ownerId: "OtherOwner",
+				});
+				expect(other).toBe(first.id);
+				expect(manager.getJob(other)?.generation).not.toBe(generation);
+				gate.afterServing("getJob", () => {
+					expect(manager.getJob(other)).toMatchObject({ status: "completed", ownerId: "OtherOwner" });
+					replaced = true;
+				});
+			});
+			const value = await probe("wait");
+			expect(replaced).toBe(true);
+			expect(value).toContain("first result");
+			expect(value).not.toContain("replacement result sentinel");
+			expect(manager.isDeliverySuppressed(first.id)).toBe(false);
+		} finally {
+			held.resolve();
+			off();
+			offOther();
+		}
+	},
+	ROW_TIMEOUT_MS,
+);
+
+it(
+	"a wait does not add the terminal tail of a run that took its job's id after the wait read the job",
+	async () => {
+		const { manager, probe, gate } = await start();
+		const receipt = Promise.withResolvers<void>();
+		const run = Promise.withResolvers<string>();
+		const stop = manager.registerDeliverySink(WORKER_AGENT_ID, () => receipt.promise);
+		try {
+			const first = ownedJob(manager, "old", { id: "reused-with-tail" });
+			const generation = manager.getJob(first.id)!.generation;
+			first.finish("first result");
+			await waitFor(() => manager.getJob(first.id)?.status === "completed");
+			let reread = false;
+			gate.afterServing("getJob", () => {
+				expect(manager.evictCompletedJobs({ ownerId: WORKER_AGENT_ID })).toBe(1);
+				const id = manager.register("bash", "replacement shell", () => run.promise, {
+					id: first.id,
+					ownerId: "OtherOwner",
+					origin: "shellChild",
+				});
+				const row = manager.getJob(id)!;
+				expect(id).toBe(first.id);
+				expect(row.generation).not.toBe(generation);
+				void manager.recordJobEndAsync(id, row.generation, {
+					endTime: undefined,
+					resultTail: {
+						from: 1,
+						streamId: 1,
+						uri: "proc://reused-with-tail/stdout",
+						lines: ["replacement terminal sentinel"],
+					},
+				});
+				gate.afterServing("getJob", () => {
+					expect(manager.getJob(id)?.ownerId).toBe("OtherOwner");
+					expect(manager.getJob(id)?.resultTail?.lines).toEqual(["replacement terminal sentinel"]);
+					reread = true;
+				});
+			});
+			const value = await probe("wait");
+			expect(reread).toBe(true);
+			expect(value).toContain("first result");
+			expect(value).not.toContain("replacement terminal sentinel");
+			expect(manager.isDeliverySuppressed(first.id)).toBe(false);
+		} finally {
+			receipt.resolve();
+			run.resolve("done");
+			stop();
+		}
+	},
+	ROW_TIMEOUT_MS,
+);
+
+it(
+	"a wait does not report a job main handed to another owner after the wait chose it",
+	async () => {
+		const { manager, probe, gate } = await start();
+		const held = Promise.withResolvers<void>();
+		const off = manager.registerDeliverySink(WORKER_AGENT_ID, () => held.promise);
+		const offParent = manager.registerDeliverySink("Parent", () => held.promise);
+		try {
+			const done = ownedJob(manager, "done", { id: "chosen-done" });
+			done.finish("done result");
+			await waitFor(() => manager.getJob(done.id)?.status === "completed");
+			const moving = ownedJob(manager, "moving", { id: "chosen-moving" });
+			const generation = manager.getJob(moving.id)!.generation;
+			let moved = false;
+			// The wait chose both jobs: main answers the undelivered check of the finished one, then hands the running one
+			// to the parent, where it finishes. Its run is the one the wait chose; its owner is not.
+			gate.afterServing("isDeliverySuppressed", () => {
+				expect(manager.transferJobs(WORKER_AGENT_ID, "Parent").map(job => job.id)).toEqual([moving.id]);
+				moving.finish("handed-off result sentinel");
+				moved = true;
+			});
+			const value = await probe("wait");
+			expect(moved).toBe(true);
+			expect(manager.getJob(moving.id)).toMatchObject({ generation, ownerId: "Parent", status: "completed" });
+			expect(value).toContain("done result");
+			expect(value).not.toContain("handed-off result sentinel");
+		} finally {
+			held.resolve();
+			off();
+			offParent();
+		}
+	},
+	ROW_TIMEOUT_MS,
+);
+
+it(
 	"control: a plain prompt keeps the worker responsive",
 	async () => {
 		const { probe } = await start();
