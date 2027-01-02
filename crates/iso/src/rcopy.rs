@@ -439,6 +439,10 @@ struct EndProbe<'a> {
 
 impl Drop for EndProbe<'_> {
 	fn drop(&mut self) {
+		// CONTROL Pc5: a probe that ends by a panic is not ended.
+		if std::thread::panicking() {
+			return;
+		}
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 		state.running = None;
 		if self.answer.is_some() {
