@@ -86,4 +86,56 @@ describe("AgentSession.turnInFlight", () => {
 			await session.dispose();
 		}
 	});
+
+	it("counts a scheduled delivery as a turn in flight, and tells wake-state observers when it ends without a turn", async () => {
+		const session = open("delivery", []);
+		try {
+			let stale = false;
+			// A result whose delivery ends without a turn once it is stale.
+			session.yieldQueue.register<string>("stale-result", {
+				isStale: () => stale,
+				build: entries => ({
+					role: "custom",
+					customType: "stale-result",
+					content: entries.join("\n"),
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			const seen: boolean[] = [];
+			const ended = Promise.withResolvers<void>();
+			session.subscribeWakeState(() => {
+				seen.push(session.turnInFlight);
+				if (seen.includes(true) && !session.turnInFlight) ended.resolve();
+			});
+
+			// The delivery waits out the idle delivery window, and would start a turn then.
+			const receipt = session.yieldQueue.enqueueWithReceipt("stale-result", "RESULT").then(
+				() => "taken",
+				() => "refused",
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+			const whileScheduled = session.turnInFlight;
+			stale = true;
+			const watch = Promise.withResolvers<void>();
+			const timer = setTimeout(watch.resolve, 5_000);
+			try {
+				await Promise.race([ended.promise, watch.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
+
+			expect({
+				whileScheduled,
+				receipt: await receipt,
+				turnInFlight: session.turnInFlight,
+				toldBusy: seen.includes(true),
+				lastTold: seen.at(-1),
+			}).toEqual({ whileScheduled: true, receipt: "refused", turnInFlight: false, toldBusy: true, lastTold: false });
+		} finally {
+			await session.dispose();
+		}
+	});
 });
