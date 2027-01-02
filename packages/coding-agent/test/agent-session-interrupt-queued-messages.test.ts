@@ -233,6 +233,56 @@ describe("AgentSession editor-restoring interrupt", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	it("holds a background result after Esc takes back a follow-up queued behind a finished reply", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session, mock } = createSession([
+			() => {
+				started.resolve();
+				return { content: ["first reply"], delayMs: 300 };
+			},
+			{ content: ["never seen"] },
+			{ content: ["woke on the background result"] },
+		]);
+		session.yieldQueue.register<string>("test-background", {
+			build: entries => ({
+				role: "custom",
+				customType: "test-background",
+				content: entries.join("\n"),
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let calls = 0;
+		// The follow-up's request is held here, after the first reply finished in the same run.
+		const removeGate = session.agent.addBeforeModelCallHook(async () => {
+			if (calls++ === 0) return;
+			reached.resolve();
+			await release.promise;
+		});
+		const running = session.prompt("first task");
+		await started.promise;
+		await session.prompt("typed follow-up", { streamingBehavior: "followUp" });
+		await reached.promise;
+
+		// What Esc does here: the typed follow-up goes back to the editor and the run stops.
+		const restored = session.clearQueue({ forInterrupt: true });
+		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+		release.resolve();
+		await aborting;
+		await running.catch(() => {});
+		await session.waitForIdle();
+		removeGate();
+		await session.yieldQueue.enqueueWithReceipt("test-background", "job finished");
+		await session.waitForIdle();
+
+		expect(restored.followUp.map(message => message.text)).toEqual(["typed follow-up"]);
+		expect(mock.calls).toHaveLength(1);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "custom", customType: "test-background" });
+	});
+
 	it("discards hidden queued context instead of recording it", async () => {
 		const { session, sessionManager, mock, running } = await startParked();
 		await session.sendCustomMessage(

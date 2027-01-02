@@ -1500,6 +1500,8 @@ async function runLoopBody(
 		if (messages.length > 0) config.onInputMessagesEmitted?.(messages);
 		pushInputMessages(stream, messages);
 	};
+	// Messages the run adds to a request's input itself (a soft requirement's reminders), not input it answers.
+	const generatedInput = new WeakSet<AgentMessage>();
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
@@ -1509,8 +1511,28 @@ async function runLoopBody(
 				if (undelivered.has(list[i])) list.splice(i, 1);
 			}
 		}
+		const recorded = messages.filter(message => !undelivered.has(message));
+		// With its only input back with the host, and a context that asks for no answer, a run with no reply yet ends
+		// as if it had never taken that input: no turn, and no aborted reply in the transcript. A turn already open,
+		// input still recorded, a context that still owes a call, or a reply this run already gave closes aborted: the
+		// host reads the run's last reply as the interrupt that ended it, not as a reply that finished.
+		const retained = currentContext.messages.filter(message => !generatedInput.has(message));
+		const tail = lastContextMessage(retained);
+		const callOwed =
+			tail !== undefined && (tail.role !== "assistant" || unpairedToolCallTail(retained) !== undefined);
+		const answered = newMessages.some(message => message.role === "assistant");
+		if (!turnOpen && !callOwed && !answered && recorded.every(message => generatedInput.has(message))) {
+			const generated = new Set(recorded);
+			for (const list of [currentContext.messages, newMessages]) {
+				for (let i = list.length - 1; i >= 0; i--) {
+					if (generated.has(list[i])) list.splice(i, 1);
+				}
+			}
+			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+			return true;
+		}
 		if (!turnOpen) stream.push({ type: "turn_start" });
-		emitInputs(messages.filter(message => !undelivered.has(message)));
+		emitInputs(recorded);
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
 		await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
@@ -1783,6 +1805,7 @@ async function runLoopBody(
 								softRequirementState.forcedToolChoice = undefined;
 								softRequirementState.escalations = 0;
 								for (const reminder of softReq.reminder) {
+									generatedInput.add(reminder);
 									currentContext.messages.push(reminder);
 									newMessages.push(reminder);
 									turnMessages.push(reminder);

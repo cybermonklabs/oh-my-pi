@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- An abort before a run's first request, when it gives the run's only input back to the host (Esc while a queued message was being prepared), ends the run without a turn: no `turn_start`, no aborted assistant message, and no soft requirement reminder the run added for that request. Before, the transcript and the stored session kept an empty aborted assistant turn. A run that still owes a call, has a turn open, keeps other input, or already gave a reply (a follow-up taken after a finished reply) ends aborted as before, so a host reads the interrupt as the run's end.
 - A handoff document may run to the model's own output limit, at most `MAX_HANDOFF_TOKENS` (64,000 tokens) and never more than the window leaves after the prompt. Before, every handoff was cut at 16,384 tokens, so on a long session, whose document is longer, each handoff ended at the length limit and compaction never succeeded again.
 - A per-call message that repeats the bytes the previous main request sent at the same position goes out as history. Before, a fixed note that a `context` hook adds to every request took one of the two rolling cache breakpoints from the Anthropic request, right after a compaction.
 - Remote compaction of a built-in `openai` model goes to the address in `OPENAI_BASE_URL` when it is set; before, it sent the key and the history to OpenAI.
