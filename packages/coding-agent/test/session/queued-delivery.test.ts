@@ -62,7 +62,14 @@ describe("queuedClass", () => {
 		expect(queuedClass(irc("leg", { from: "Peer", broadcast: true }), NONE)).toBe("broadcast");
 		expect(queuedClass(envoy("envoy:\n  to: you (s1)\n  from: Peer\n\nhi"), NONE)).toBe("direct");
 		expect(queuedClass(check(1), NONE)).toBe("broadcast");
-		expect(queuedClass(envoy("envoy:\n  from: dispatch\n  actor:\n    kind: user\n\nasked"), NONE)).toBe("person");
+		// An event stays a broadcast whoever caused it; a post the plugin addressed to this session as a person's is not.
+		expect(
+			queuedClass(envoy("envoy:\n  from: dispatch\n  dispatch:\n    actor:\n      kind: user\n\nanswered"), NONE),
+		).toBe("broadcast");
+		const post = envoy("envoy:\n  from: dispatch\n\nplease look", {
+			envoyIdentity: { person: { id: "p1", attempt: 1 } },
+		});
+		expect(queuedClass(post, NONE)).toBe("person");
 		const user: AgentMessage = { role: "user", content: "write it", timestamp: 1 };
 		expect(queuedClass(user, NONE)).toBe("person");
 		const tagged = irc("tagged", { from: "Peer" });

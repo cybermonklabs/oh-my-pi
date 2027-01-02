@@ -100,9 +100,11 @@ export function queuedClass(record: AgentMessage, keep: ReadonlySet<AgentMessage
 		return details?.broadcast === true || details?.progress === true ? "broadcast" : "direct";
 	}
 	if (record.customType === "envoy-message") {
+		// A person's post the plugin addressed to this session. Who caused a repository's or a topic's event does not
+		// make it a person's message: its text is anyone's, and a busy repository would bring the flood back.
+		if (isRecord(details?.envoyIdentity) && isRecord(details.envoyIdentity.person)) return "person";
 		const head = queuedText(record).slice(0, 800);
 		if (/^envoy:\n\s+to: you\b/.test(head)) return "direct";
-		if (/\n\s+actor:\n\s+kind: user\b/.test(head)) return "person";
 		return envoyField(head, "from") ? "broadcast" : "direct";
 	}
 	return "direct";
