@@ -2111,7 +2111,7 @@ impl Vproc {
 			}
 			return std::borrow::Cow::Owned(header_text(unit, at & !COMMAND_OP));
 		}
-		if let Some(text) = printed_command(unit, *at) {
+		if let Some(text) = printed_command(unit, *at).filter(|_| false) {
 			return std::borrow::Cow::Owned(text);
 		}
 		std::borrow::Cow::Borrowed(
