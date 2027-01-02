@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -7,6 +8,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
+import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const API_KEY = "selected-openai-api-key";
@@ -268,6 +270,46 @@ describe("OpenAI API-billed Responses web search", () => {
 			"OpenAI Responses API rejected the request (400): type=invalid_request_error, code=unsupported_parameter, param=reasoning.effort",
 			"OpenAI API rate limit reached (429): type=insufficient_quota, code=insufficient_quota",
 			"OpenAI API rate limit reached (429): type=rate_limit_error, code=rate_limit_exceeded",
+		]);
+	});
+});
+
+// A reply can fail at HTTP 200: `status: "failed"`, or an `error` object, with or without a code. It still lists the
+// search call and the text it made before it failed, which are no search result.
+describe("an OpenAI web search reply that failed at HTTP 200", () => {
+	const failed = (error: Record<string, unknown> | null) => ({
+		id: "resp-failed-1",
+		status: "failed",
+		error,
+		output: [searchCall({ type: "search", query: "lookup" }), answer("A partial answer.")],
+	});
+
+	it.each([
+		["a cyber_policy refusal", failed({ code: "cyber_policy", message: "Flagged." }), "cyber_policy", true],
+		["an ordinary failure", failed({ code: "server_error", message: "Server error." }), "server_error", false],
+		["a failure without a code", failed({ message: "Something went wrong." }), undefined, false],
+		["a failed status with no error", failed(null), undefined, false],
+	])("is %s with its code, not a search result", async (_label, body, code, refusal) => {
+		const { params } = setup(body);
+		const error = await searchOpenAIResponses(params).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(SearchProviderError);
+		expect(error).toMatchObject({ provider: "openai", status: 502 });
+		expect((error as { code?: string }).code).toBe(code);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(refusal);
+	});
+
+	// A proxy or OpenAI can put any text in the code, a token-shaped string included.
+	it("names the code of a failed reply only for a value omp knows", async () => {
+		const messages: string[] = [];
+		for (const code of ["sk-proj-Ab12Cd34Ef56", "cyber_policy", "server_error"]) {
+			const { params } = setup(failed({ code, message: "x" }));
+			const failure = await searchOpenAIResponses(params).catch((caught: unknown) => caught);
+			messages.push(String((failure as Error).message));
+		}
+		expect(messages).toEqual([
+			"OpenAI Responses API returned a failed response",
+			"OpenAI Responses API returned a failed response: code=cyber_policy",
+			"OpenAI Responses API returned a failed response: code=server_error",
 		]);
 	});
 });

@@ -27,10 +27,11 @@ import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-gene
 import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as searchProvider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
+import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
-import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 /**
@@ -223,8 +224,11 @@ describe("web search", () => {
 		authStorage.close();
 	});
 
-	/** Grounded search on every model: OpenAI's models fail with `failure`, Claude answers. */
-	async function search(chain: Model<Api>[], failure: Error) {
+	/**
+	 * Grounded search on every model: OpenAI's models fail with `failure`, or, given a reply, run the OpenAI
+	 * transport against it; Claude answers.
+	 */
+	async function search(chain: Model<Api>[], failure: Error | (() => Response)) {
 		const asked: string[] = [];
 		const grounded: searchProvider.SearchProvider = {
 			id: "anthropic",
@@ -234,8 +238,11 @@ describe("web search", () => {
 			isKeyless: () => false,
 			search: async (params: SearchParams): Promise<SearchResponse> => {
 				asked.push(ref(params.model));
-				if (params.model.provider !== "anthropic") throw failure;
-				return { provider: "anthropic", sources: [{ title: "Found", url: "https://example.test/found" }] };
+				if (params.model.provider === "anthropic") {
+					return { provider: "anthropic", sources: [{ title: "Found", url: "https://example.test/found" }] };
+				}
+				if (failure instanceof Error) throw failure;
+				return searchOpenAIResponses({ ...params, fetch: async () => failure() });
 			},
 		};
 		vi.spyOn(searchProvider, "getGroundedSearchProvider").mockResolvedValue(grounded);
@@ -246,7 +253,7 @@ describe("web search", () => {
 		});
 		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 		const result = await runSearchQuery({ query: "anything" }, { authStorage, modelRegistry, settings });
-		return { asked, text: result.content.map(block => block.text).join("\n") };
+		return { asked, text: result.content.map(block => block.text).join("\n"), details: result.details };
 	}
 
 	// The wording OpenAI's grounded search gives a 400 (`providers/openai.ts`).
@@ -272,6 +279,63 @@ describe("web search", () => {
 	it("control: an ordinary failure still walks to the next OpenAI-grounded search", async () => {
 		const { asked } = await search([OPENAI, CODEX], new SearchProviderError("openai", ORDINARY, 400));
 		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+
+	// A reply that failed at HTTP 200, as the OpenAI transport reads it: no search call ran, so only the code tells.
+	const failedAt200 = (code: string) => () =>
+		Response.json({ status: "failed", error: { code, message: "Request failed." }, output: [] });
+
+	it("walks past the second OpenAI-grounded search after a cyber_policy refusal that failed at HTTP 200", async () => {
+		const { asked, text } = await search([OPENAI, CODEX, CLAUDE], failedAt200("cyber_policy"));
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+		expect(text).toContain("https://example.test/found");
+	});
+
+	it("control: an ordinary failure at HTTP 200 still walks to the next OpenAI-grounded search", async () => {
+		const { asked } = await search([OPENAI, CODEX, CLAUDE], failedAt200("server_error"));
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX), ref(CLAUDE)]);
+	});
+
+	/** Each logger call from here to the end of the test. */
+	function capturedLog(): unknown[] {
+		const calls: unknown[] = [];
+		for (const level of ["error", "warn", "info", "debug"] as const) {
+			vi.spyOn(logger, level).mockImplementation((message, context) => void calls.push({ level, message, context }));
+		}
+		return calls;
+	}
+
+	// A proxy or OpenAI can put any text in the code, a token-shaped string included.
+	it("keeps a token-shaped code of a reply that failed at HTTP 200 out of the result and the log", async () => {
+		const token = "sk-proj-Ab12Cd34Ef56";
+		const log = capturedLog();
+		const { asked, text, details } = await search([OPENAI, CODEX], failedAt200(token));
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+		expect(text).toContain("OpenAI Responses API returned a failed response");
+		expect(JSON.stringify({ text, details, log })).not.toContain(token);
+	});
+
+	it("control: a cyber_policy reply that failed at HTTP 200 still names its code and ends the walk", async () => {
+		const { asked, text, details } = await search([OPENAI, CODEX], failedAt200("cyber_policy"));
+		expect(asked).toEqual([ref(OPENAI)]);
+		expect(text).toContain("code=cyber_policy");
+		expect(JSON.stringify(details)).toContain("code=cyber_policy");
+	});
+
+	// A 403 as OpenAI's grounded search receives it: the body's code says whether the content was refused.
+	const forbidden = (code: string) => () =>
+		Response.json({ error: { message: "Forbidden.", type: "invalid_request_error", code } }, { status: 403 });
+
+	it("names a 403 cyber_policy refusal as a refusal, not as an authorization failure", async () => {
+		const { asked, text } = await search([OPENAI, CODEX], forbidden("cyber_policy"));
+		expect(asked).toEqual([ref(OPENAI)]);
+		expect(text).toContain("cyber_policy");
+		expect(text).not.toContain("Check API key");
+	});
+
+	it("control: another 403 still reads as an authorization failure", async () => {
+		const { text } = await search([OPENAI], forbidden("unsupported_country_region_territory"));
+		expect(text).toContain("authorization failed (403). Check API key or base URL.");
 	});
 });
 
@@ -562,6 +626,13 @@ describe("auth-gateway stdio", () => {
 
 	it("answers with the refusal, not a later failure a client would send again, when Claude fails too", async () => {
 		const result = await stdioChat([OPENAI, CODEX, CLAUDE], refusedThen("fail"));
+		expect(result.status).toBe(400);
+		expect(result.text).toContain("cyber_policy");
+		expect(result.asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("answers with the refusal, not a later 400 a client would act on, when Claude rejects the request", async () => {
+		const result = await stdioChat([OPENAI, CODEX, CLAUDE], refusedThen("reject"));
 		expect(result.status).toBe(400);
 		expect(result.text).toContain("cyber_policy");
 		expect(result.asked).toEqual([ref(OPENAI), ref(CLAUDE)]);

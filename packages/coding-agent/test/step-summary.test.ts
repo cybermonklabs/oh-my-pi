@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
+import { createSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -138,6 +139,19 @@ describe("buildStepDigest", () => {
 
 		expect(digest.length).toBeGreaterThan(1_000);
 		expect(digest.length).toBeLessThanOrEqual(DIGEST_CAP);
+	});
+
+	it("does not quote a refusal that ended the step's turn after it began a tool call", () => {
+		const refusal = "This content was flagged for possible cybersecurity risk.";
+		const step = { ...bashStep("a", "ls"), stopReason: "error" as const, errorMessage: refusal };
+		const call = step.content.find(block => block.type === "toolCall")!;
+		const placeholder = createSyntheticToolResultMessage(call as never, "error", refusal);
+
+		const digest = buildStepDigest(step, [placeholder], undefined);
+
+		expect(digest).toContain("ls");
+		expect(digest).toContain("not executed");
+		expect(digest).not.toContain(refusal);
 	});
 });
 

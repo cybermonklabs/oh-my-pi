@@ -63,7 +63,9 @@ export class OpenAIHttpError extends ProviderHttpError {
 	 * Pull a human-readable message and machine code out of an OpenAI-style error
 	 * envelope (`{ error: { message, code, type } }`), tolerating the flat shapes
 	 * compat hosts return (`{ error: "..." }`, `{ message: "..." }`) and falling
-	 * back to the raw body text.
+	 * back to the raw body text. A gateway that relays OpenAI's error under its own
+	 * (`{ error: { message, error: { code, message } } }`) keeps the code on the
+	 * inner error, and that code is the body's.
 	 */
 	static parseEnvelope(
 		bodyJson: unknown,
@@ -74,9 +76,17 @@ export class OpenAIHttpError extends ProviderHttpError {
 			const error = envelope.error;
 			if (typeof error === "object" && error !== null) {
 				const { message, code, type } = error as { message?: unknown; code?: unknown; type?: unknown };
+				// At most two more wrappings, as the in-band frame reader walks an Azure-compatible gate's double wrap.
+				let inner: object = error;
+				for (let depth = 0; depth < 2; depth++) {
+					if (!("error" in inner) || typeof inner.error !== "object" || inner.error === null) break;
+					inner = inner.error;
+				}
+				const innerCode =
+					inner !== error && "code" in inner && typeof inner.code === "string" ? inner.code : undefined;
 				return {
 					detail: typeof message === "string" && message.length > 0 ? message : bodyText,
-					code: typeof code === "string" ? code : typeof type === "string" ? type : undefined,
+					code: innerCode ?? (typeof code === "string" ? code : typeof type === "string" ? type : undefined),
 				};
 			}
 			if (typeof error === "string" && error.length > 0) {

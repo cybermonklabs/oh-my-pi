@@ -1,6 +1,7 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { mediaReplyFailure } from "@oh-my-pi/pi-ai/utils/media-request";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, settings } from "../../../config/settings";
@@ -169,6 +170,19 @@ function httpError(status: number, bodyText: string): SearchProviderError {
 }
 
 function readResponse(payload: unknown, modelId: string, resultLimit: number): SearchResponse {
+	// A reply can fail at HTTP 200 (`status: "failed"`, or an `error`), with or without a code. What it made before
+	// it failed is no result, and its code (`cyber_policy`, say) rides on the error, where the refusal walk reads it.
+	// The message names the code only for a value omp knows, as for an HTTP error.
+	const failure = mediaReplyFailure(payload);
+	if (failure) {
+		const detail = failure.code && Object.hasOwn(KNOWN_ERROR_VALUES, failure.code) ? `: code=${failure.code}` : "";
+		throw new SearchProviderError(
+			"openai",
+			`OpenAI Responses API returned a failed response${detail}`,
+			502,
+			failure.code,
+		);
+	}
 	const response = asRecord(payload);
 	if (!response) {
 		throw new SearchProviderError("openai", "OpenAI Responses API returned an invalid response", 502);

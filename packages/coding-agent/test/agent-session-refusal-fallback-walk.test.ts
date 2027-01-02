@@ -7,6 +7,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -53,6 +54,68 @@ const HTTP_REFUSALS = [
 		},
 	},
 ];
+
+/** A LiteLLM gateway's relay of a failure: its wording reads as a transient server fault, whatever code it carries. */
+const RELAYED = "litellm.InternalServerError: OpenAIException - Request rejected.";
+
+/** A Codex access token naming a ChatGPT account, as the Codex transport reads one. */
+const CODEX_TOKEN = `aaa.${Buffer.from(
+	JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-refusal-walk" } }),
+	"utf8",
+).toBase64()}.bbb`;
+
+/** A whole HTTP 200 answer whose event stream holds the one event `event`. */
+function eventStream(event: unknown): Response {
+	return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+/**
+ * The shapes a gateway relays a failure in, each with the route that answers it (`gateway`: the OpenAI Responses
+ * provider over HTTP; `codex`: the Codex transport) and the HTTP answer for a code. The refusal's code is
+ * `cyber_policy`; the twin carries an ordinary code in the same shape, and `ordinarySends` is how many requests the
+ * twin's turn sends with `retry.maxRetries` 1, the same number as before the code was read in these shapes.
+ */
+const CODE_SHAPES = [
+	{
+		shape: "an error frame without a status",
+		route: "gateway",
+		answer: (code: string) => eventStream({ type: "error", error: { code, message: RELAYED } }),
+		ordinaryCode: "server_error",
+		ordinarySends: 4,
+	},
+	{
+		shape: "an error frame with a 503 status",
+		route: "gateway",
+		answer: (code: string) => eventStream({ type: "error", error: { code, status: 503, message: RELAYED } }),
+		ordinaryCode: "server_is_overloaded",
+		ordinarySends: 4,
+	},
+	{
+		shape: "an HTTP 503 a gateway wraps a second time",
+		route: "gateway",
+		answer: (code: string) =>
+			Response.json(
+				{ error: { message: "Upstream request failed", error: { code, message: "Request rejected." } } },
+				{ status: 503, headers: { "retry-after-ms": "1" } },
+			),
+		ordinaryCode: "server_is_overloaded",
+		ordinarySends: 12,
+	},
+	{
+		shape: "a Codex failure with its error under response.status_details",
+		route: "codex",
+		answer: (code: string) =>
+			eventStream({
+				type: "response.failed",
+				response: { status: "failed", status_details: { error: { code, message: "Request rejected." } } },
+			}),
+		ordinaryCode: "server_is_overloaded",
+		ordinarySends: 1,
+	},
+] as const;
 
 function selector(model: Model): string {
 	return `${model.provider}/${model.id}`;
@@ -153,13 +216,15 @@ describe("AgentSession after an OpenAI usage-policy refusal", () => {
 	/**
 	 * A session whose requests go through `streamSimple` to a mock-API model per route answered by `answer`;
 	 * `requested` records each request that reached a mock. With `httpGateway`, the gateway's requests go to its
-	 * real provider and the HTTP server above instead.
+	 * real provider and the HTTP server above instead; with `codexFetch`, the Codex model's go to the real Codex
+	 * transport and that fetch.
 	 */
 	function startSession(options: {
 		primary: Model;
 		chains: Record<string, string[]>;
 		maxRetries?: number;
 		httpGateway?: boolean;
+		codexFetch?: FetchImpl;
 		answer: (model: Model, routeAttempt: number) => MockResponse;
 	}): { live: AgentSession; manager: SessionManager; requested: string[]; fallbacks: string[] } {
 		const requested: string[] = [];
@@ -190,7 +255,14 @@ describe("AgentSession after an OpenAI usage-policy refusal", () => {
 			streamFn: (model, context, streamOptions) =>
 				options.httpGateway && model.provider === "gateway-openai"
 					? streamSimple(model, context, streamOptions)
-					: streamSimple(mockFor(model), context, streamOptions),
+					: options.codexFetch && model.provider === "openai-codex"
+						? streamSimple(model, context, {
+								...streamOptions,
+								apiKey: CODEX_TOKEN,
+								fetch: options.codexFetch,
+								preferWebsockets: false,
+							})
+						: streamSimple(mockFor(model), context, streamOptions),
 		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -444,5 +516,78 @@ describe("AgentSession after an OpenAI usage-policy refusal", () => {
 			expect(requested).toEqual([selector(gateway), selector(gateway)]);
 			expect(lastAssistant(live).stopReason).toBe("stop");
 		});
+	});
+
+	// The `cyber_policy` code has to reach the classifiers as a field in every shape a gateway relays it in: a refusal
+	// is sent to OpenAI once and then walks past every OpenAI route; an ordinary failure in the same shape is handled as
+	// before.
+	describe("the cyber_policy code in the shapes a gateway relays it in", () => {
+		let codexAnswer: () => Response = () => new Response(null, { status: 500 });
+		let codexRequests = 0;
+		const codexFetch: FetchImpl = async input => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (!url.endsWith("/responses")) return new Response("not found", { status: 404 });
+			codexRequests++;
+			return codexAnswer();
+		};
+
+		beforeEach(() => {
+			codexRequests = 0;
+		});
+
+		/** Has `route` answer every request with `answer`; returns a reader of the requests that reached it. */
+		function answerOn(route: "gateway" | "codex", answer: () => Response): () => number {
+			if (route === "gateway") {
+				httpAnswer = answer;
+				return () => httpRequests;
+			}
+			codexAnswer = answer;
+			return () => codexRequests;
+		}
+
+		it.each(CODE_SHAPES)(
+			"sends a refusal in $shape to OpenAI once, then walks past every OpenAI route",
+			async ({ route, answer }) => {
+				const sends = answerOn(route, () => answer("cyber_policy"));
+				const { gateway, codex, sonnet } = models();
+				const [primary, otherOpenAI] = route === "gateway" ? [gateway, codex] : [codex, gateway];
+				const { live, manager, requested } = startSession({
+					primary,
+					chains: { [selector(primary)]: [selector(otherOpenAI), selector(sonnet)] },
+					httpGateway: route === "gateway",
+					codexFetch: route === "codex" ? codexFetch : undefined,
+					answer: model => ({ content: [`answered by ${selector(model)}`] }),
+				});
+
+				await live.prompt("Review this change");
+				await live.waitForIdle();
+
+				expect({ sends: sends(), requested }).toEqual({ sends: 1, requested: [selector(sonnet)] });
+				expect(journalReplies(manager).map(reply => AIError.isCyberPolicyRefusal(reply))).toEqual([true, false]);
+			},
+		);
+
+		it.each(CODE_SHAPES)(
+			"handles an ordinary $ordinaryCode in $shape as before",
+			async ({ route, answer, ordinaryCode, ordinarySends }) => {
+				const sends = answerOn(route, () => answer(ordinaryCode));
+				const { gateway, codex } = models();
+				const { live } = startSession({
+					primary: route === "gateway" ? gateway : codex,
+					chains: {},
+					maxRetries: 1,
+					httpGateway: route === "gateway",
+					codexFetch: route === "codex" ? codexFetch : undefined,
+					answer: () => ({ content: ["unused"] }),
+				});
+
+				await live.prompt("Review this change");
+				await live.waitForIdle();
+
+				expect(sends()).toBe(ordinarySends);
+				expect(lastAssistant(live).stopReason).toBe("error");
+				expect(AIError.isCyberPolicyRefusal(lastAssistant(live))).toBe(false);
+			},
+		);
 	});
 });

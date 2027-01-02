@@ -5181,6 +5181,10 @@ const innerFailureEventSchema = type({
 			"error?": codexErrorDetailSchema,
 			"message?": optionalCodexString,
 			"status?": optionalCodexString,
+			"status_details?": type("unknown").pipe(details => {
+				const parsed = type({ "error?": codexErrorDetailSchema })(details);
+				return parsed instanceof type.errors ? undefined : parsed;
+			}),
 		})(raw);
 		return out instanceof type.errors ? undefined : out;
 	}),
@@ -5225,7 +5229,10 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 		return new CodexProviderStreamError("Codex response failed", false);
 	}
 	const nestedError = event.error ?? event.response?.error;
-	const code = nestedError?.code ?? nestedError?.type ?? event.code ?? "";
+	// A failed response can carry its error under `response.status_details.error` instead, where the Responses event
+	// reader (`throwOpenAIResponsesEventError`) also reads it: that code is the failure's, `cyber_policy` included.
+	const code =
+		nestedError?.code ?? nestedError?.type ?? event.response?.status_details?.error?.code ?? event.code ?? "";
 	const message = event.message ?? "";
 	let formattedMessage =
 		event.type === "error"
