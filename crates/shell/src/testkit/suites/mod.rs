@@ -111,6 +111,7 @@ mod zsh_builtins;
 mod zsh_commands_replay;
 mod zsh_compctl;
 mod zsh_cond;
+mod zsh_disabled_tables;
 mod zsh_history;
 mod zsh_jobs;
 mod zsh_mod_attr;
