@@ -43,11 +43,20 @@ can be fed bytes as they come.
   line-by-line path strips each record's terminator before matching.
 - `src/region.rs` (and `pub mod region` in `src/lib.rs`): while a search
   matches in a buffer, `Core::match_by_line` and `MultiLine::run` record that
-  buffer on the thread, with a number no other recording there has
+  buffer on the thread, with a number no other recording in the process has
   (`region::record`). A matcher reads it with `region::with_recorded`. omp's
-  PCRE2 matcher uses it to check a buffer for valid UTF-8 once, not once per
-  line or slice, and to cache the answer under the number, so a buffer
-  refilled at the same address is checked again.
+  PCRE2 matcher uses it to find where a buffer's invalid UTF-8 lies once, not
+  once per line or slice, and to cache the answer under the number, so a
+  buffer refilled at the same address is checked again; the number is unique
+  in the process because the matcher's match-data blocks, which keep such an
+  answer, move between threads.
+- `src/searcher/glue.rs`: after an empty match, `MultiLine::advance` steps
+  past the whole character there when its bytes are valid UTF-8, where
+  upstream steps one byte. Upstream hands the matcher a slice that starts
+  inside the character; omp's PCRE2 matcher must search such a slice as
+  invalid UTF-8, which is slower and, for `^` and `\A` at the slice start,
+  gives another answer than at a character start. Both steps stay on the
+  line of the empty match, so only the slices searched after it differ.
 - `Cargo.toml`: `publish = false`. The crates.io `Cargo.toml.orig`, `Cargo.lock`
   and VCS metadata are dropped; `BUILD.bazel` and `rustfmt.toml` are workspace
   wiring.

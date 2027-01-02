@@ -340,12 +340,23 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
     /// Advance the search position based on the previous match.
     ///
     /// If the previous match is zero width, then this advances the search
-    /// position one byte past the end of the match.
+    /// position one character past the end of the match: past the whole
+    /// character when the bytes there are one of valid UTF-8, else one byte.
+    /// A matcher that reads UTF-8 then gets no slice that starts inside a
+    /// valid character, which it would have to treat as invalid UTF-8.
     fn advance(&mut self, range: &Range) {
         self.core.set_pos(range.end());
-        if range.is_empty() && self.core.pos() < self.slice.len() {
-            let newpos = self.core.pos() + 1;
-            self.core.set_pos(newpos);
+        let pos = self.core.pos();
+        if range.is_empty() && pos < self.slice.len() {
+            let width = match self.slice[pos] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 1,
+            };
+            let char = self.slice.get(pos..pos + width);
+            let valid = char.is_some_and(|c| std::str::from_utf8(c).is_ok());
+            self.core.set_pos(pos + if valid { width } else { 1 });
         }
     }
 
@@ -1644,5 +1655,52 @@ and exhibited clearly, with a label attached.\
             )
             .unwrap();
         assert!(matched);
+    }
+
+    /// After an empty match, the multi-line search steps past the whole
+    /// character when its bytes are valid UTF-8, and one byte otherwise, so
+    /// no slice it hands the matcher starts inside a valid character.
+    #[test]
+    fn empty_match_steps_past_a_valid_character() {
+        use grep_matcher::{Match, Matcher, NoCaptures, NoError};
+        use std::cell::RefCell;
+
+        /// Matches empty at the start of every slice and records where
+        /// each slice starts in the haystack.
+        struct EmptyAtStart<'h>(&'h [u8], RefCell<Vec<usize>>);
+
+        impl Matcher for EmptyAtStart<'_> {
+            type Captures = NoCaptures;
+            type Error = NoError;
+
+            fn find_at(
+                &self,
+                slice: &[u8],
+                at: usize,
+            ) -> Result<Option<Match>, NoError> {
+                let start = slice.as_ptr() as usize - self.0.as_ptr() as usize;
+                self.1.borrow_mut().push(start + at);
+                Ok(Some(Match::new(at, at)))
+            }
+
+            fn new_captures(&self) -> Result<NoCaptures, NoError> {
+                Ok(NoCaptures::new())
+            }
+        }
+
+        let haystack = "a中é\n".as_bytes().iter().chain(b"b\x80\xe4\xb8c").copied();
+        let haystack: Vec<u8> = haystack.collect();
+        let matcher = EmptyAtStart(&haystack, RefCell::new(Vec::new()));
+        SearcherBuilder::new()
+            .multi_line(true)
+            .build()
+            .search_slice(&matcher, &haystack, KitchenSink::new())
+            .unwrap();
+        // `a`, `中`, `é`, `\n`, `b`, the stray `\x80`, then the cut `\xe4\xb8`
+        // one byte at a time, and `c`.
+        assert_eq!(
+            matcher.1.into_inner(),
+            vec![0, 1, 4, 6, 7, 8, 9, 10, 11]
+        );
     }
 }

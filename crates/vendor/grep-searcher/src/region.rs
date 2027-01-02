@@ -8,10 +8,13 @@ buffer instead of once for every slice of it that the searcher and its sink
 hand over.
 */
 
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// A recorded buffer: where it starts, how long it is, and a number that no
-/// other recording on this thread has.
+/// other recording in the process has.
 #[derive(Clone, Copy)]
 struct Recorded {
     start: *const u8,
@@ -21,8 +24,12 @@ struct Recorded {
 
 thread_local! {
     static CURRENT: Cell<Option<Recorded>> = const { Cell::new(None) };
-    static NEXT_ID: Cell<u64> = const { Cell::new(0) };
 }
+
+/// The number of the next recording. It is shared by all threads, so that
+/// a fact cached under a number can move between threads, as the PCRE2
+/// matcher's match-data blocks do.
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Puts the recording that was current before back, also on unwinding.
 struct Restore(Option<Recorded>);
@@ -36,11 +43,7 @@ impl Drop for Restore {
 /// Runs `f` with `buf` recorded as the buffer this thread's search is
 /// matching in, then puts back what was recorded before.
 pub fn record<R>(buf: &[u8], f: impl FnOnce() -> R) -> R {
-    let id = NEXT_ID.with(|next| {
-        let id = next.get();
-        next.set(id.wrapping_add(1));
-        id
-    });
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let recorded = Recorded { start: buf.as_ptr(), len: buf.len(), id };
     let _restore = Restore(CURRENT.with(|current| current.replace(Some(recorded))));
     f()
@@ -49,8 +52,9 @@ pub fn record<R>(buf: &[u8], f: impl FnOnce() -> R) -> R {
 /// Calls `f` with the buffer recorded on this thread and the number of its
 /// recording, or with `None` when no search on this thread records one.
 ///
-/// Two calls see the same number only within one call of [`record`], so a
-/// fact cached under the number stays true of the buffer's bytes.
+/// Two calls see the same number only within one call of [`record`], on any
+/// thread, so a fact cached under the number stays true of the buffer's
+/// bytes.
 pub fn with_recorded<R>(f: impl FnOnce(Option<(&[u8], u64)>) -> R) -> R {
     match CURRENT.with(Cell::get) {
         None => f(None),

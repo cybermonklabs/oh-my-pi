@@ -34,9 +34,11 @@ and bundles 10.46. PCRE2 10.50 has the fixes omp needs, among them:
   frame after a `{0}` group, missed matches after repeat resets).
 
 omp's PCRE2 matcher (`crates/xfs/src/grep/pcre.rs`) gives the JIT only
-subjects that are valid UTF-8, compiled without `PCRE2_MATCH_INVALID_UTF`;
-other subjects go to a second code with that option, in the interpreter. So
-the JIT's invalid-UTF mode, where the remaining JIT faults were, never runs.
+subjects that are valid UTF-8, compiled without `PCRE2_MATCH_INVALID_UTF`.
+Other subjects are searched in the interpreter: the valid stretch at the
+start of a search by the same code, and the rest by a second code with that
+option. So the JIT's invalid-UTF mode, where the remaining JIT faults were,
+never runs.
 
 ## Local changes
 
