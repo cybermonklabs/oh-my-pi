@@ -751,7 +751,7 @@ function parseListedHead(
 	content: string,
 	suffix: string,
 ): { entries: Array<Record<string, unknown>>; tailRecords: EntryPatchRecord[] } {
-	const entries = parseJsonlLenient<Record<string, unknown>>(content);
+	const entries = parseJsonlLenient(content).filter(isRecord);
 	const tailRecords = entryPatchRecordsIn(suffix);
 	applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
 	return { entries, tailRecords };

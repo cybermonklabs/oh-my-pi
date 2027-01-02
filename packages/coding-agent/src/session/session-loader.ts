@@ -311,10 +311,20 @@ function sessionContentReader(content: string, title?: SessionTitleUpdate) {
 		onMalformedRecord: () => {
 			malformedRecords++;
 		},
-		result(entries: FileEntry[]): SessionLoadResult {
+		result(values: unknown[]): SessionLoadResult {
 			const sourceSize = Buffer.byteLength(content, "utf8");
-			if (sourceSize >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(entries, body, body.length);
-			for (const entry of entries) if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
+			if (sourceSize >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, body, body.length);
+			let kept = 0;
+			for (const value of values) {
+				if (!isRecord(value)) {
+					malformedRecords++;
+					continue;
+				}
+				dropOldResumeRecord(value);
+				values[kept++] = value;
+			}
+			values.length = kept;
+			const entries = values as FileEntry[];
 			adoptHeaderTitle(entries[0], slot);
 			return {
 				entries,
@@ -335,7 +345,7 @@ function sessionContentReader(content: string, title?: SessionTitleUpdate) {
  */
 export function parseSessionContent(content: string, title?: SessionTitleUpdate): SessionLoadResult {
 	const reader = sessionContentReader(content, title);
-	return reader.result(parseJsonlLenient<FileEntry>(reader.body, reader));
+	return reader.result(parseJsonlLenient(reader.body, reader));
 }
 
 /** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
@@ -725,8 +735,16 @@ class TranscriptRecordParser {
 			const read = text === input ? readText : placeInBytes(input, text, readText);
 			if (input.length >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, input, read);
 			for (const value of values) {
-				const entry = value as FileEntry;
-				if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
+				if (!isRecord(value)) {
+					this.#skipMalformed(true);
+					if (this.#recordsSeen >= this.#maxRecords) {
+						this.stopped = true;
+						break;
+					}
+					continue;
+				}
+				const entry = value as unknown as FileEntry;
+				dropOldResumeRecord(entry);
 				if (!this.#sawFirstEntry) {
 					this.#sawFirstEntry = true;
 					adoptHeaderTitle(entry, this.titleSlot);
@@ -1098,7 +1116,7 @@ async function loadSessionText(
 	options?: LoadSessionOptions,
 ): Promise<SessionLoadResult> {
 	const reader = sessionContentReader(text, title);
-	const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
+	const loaded = reader.result(await parseJsonlLenientAsync(reader.body, reader));
 	if (options?.digest) {
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
 		// A title can project a short stored transcript to a whole 256-byte slot, so the display bytes are not `text`.
