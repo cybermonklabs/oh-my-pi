@@ -172,7 +172,7 @@ export async function readMcpResource(
 		// handshaking after the startup race. Check connected catalogs first so unrelated pending
 		// work cannot delay an advertised resource; then wait for late servers and retry.
 		await settleCatalogs(mcpManager, uri, exact);
-		return resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
+		return undefined;
 	})();
 	const spent = new Error("MCP wait budget spent");
 	const targetServer = await untilAborted(
@@ -184,11 +184,12 @@ export async function readMcpResource(
 					throw error;
 				}),
 	);
-	if (!targetServer) return undefined;
+	const found = targetServer ?? resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
+	if (!found) return undefined;
 
 	let result: MCPResourceReadResult | undefined;
 	try {
-		result = await mcpManager.readServerResource(targetServer, uri, { signal, elicit });
+		result = await mcpManager.readServerResource(found, uri, { signal, elicit });
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const message = error instanceof Error ? error.message : String(error);
