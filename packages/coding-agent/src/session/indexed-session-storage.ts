@@ -3966,7 +3966,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			return false;
 		}
 		if (!answer || answer === true) throw new Error(`The session store answered no outcome for a request of ${path}`);
-		land(answer.outcome === "written" ? "written" : "marked", answer.result);
+		land("written", answer.result);
 		this.#conclude(entry, answer);
 		return answer;
 	}
