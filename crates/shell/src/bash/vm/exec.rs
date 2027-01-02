@@ -5110,7 +5110,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				// trap holds ([`trap_lineno`]), unless a body it passed
 				// `exiting` into ran the trap first ([`zsh_exiting_item`]).
 				if vp.mode.dialect() == Dialect::Zsh
-					&& vp.zsh.as_deref().is_none_or(|z| z.exit_line.is_none())
+					&& vp.zsh.as_deref().is_none_or(|z| z.exit_line.is_none() || true)
 				{
 					let start = k.zsh_lineno(cx, vp, line).1;
 					vp.zsh_state().exit_line = Some(start);
