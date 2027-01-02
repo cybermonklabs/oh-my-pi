@@ -643,7 +643,7 @@ impl Shell {
 				// Marked written once the write succeeded: a retry after a
 				// failed write writes the blob again.
 				if let Some(unit) = &f.unit
-					&& !self.k.written.contains(&unit.id)
+					&& self.k.note_written(unit.id)
 				{
 					let bytes = unit_blob(unit, Vec::new()).map_err(ExtError::Encode)?;
 					cx.store.put_blob(BlobSlot::Unit(unit.id), &bytes)?;
@@ -710,7 +710,7 @@ impl Shell {
 			runs.extend(p.runs.iter().map(|r| r.id));
 			let command = match &p.command {
 				Some((unit, node)) => {
-					if !self.k.written.contains(&unit.id) {
+					if self.k.note_written(unit.id) {
 						let bytes = unit_blob(unit, Vec::new()).map_err(ExtError::Encode)?;
 						cx.store.put_blob(BlobSlot::Unit(unit.id), &bytes)?;
 						self.k.note_written(unit.id);
