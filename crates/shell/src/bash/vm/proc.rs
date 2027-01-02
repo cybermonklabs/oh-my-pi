@@ -213,11 +213,13 @@ pub struct Vproc {
 pub type Rlimits = Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>;
 
 /// A vproc's state that most vprocs never use: `getopts` progress, process
-/// substitutions, coprocesses, `local -` saves and `ulimit` values
-/// ([`Vproc::rare`]). Boxed, so an idle vproc pays one pointer for it in
-/// place of 144 B. New state that most vprocs leave empty goes here, not in
-/// `Vproc`: a held `local IFS` split value or a job list's kept record, for
-/// instance, each 8 B of every idle vproc as a field of its own.
+/// substitutions, coprocesses, `local -` saves, `ulimit` values, the traps
+/// a call saved and the line of the last function `{` the parser read
+/// ([`Vproc::rare`]). Boxed, so an idle vproc pays one pointer for all of
+/// it. New state that most vprocs leave empty
+/// goes here, not in `Vproc`: a held `local IFS` split value or a job
+/// list's kept record, for instance, each 8 B of every idle vproc as a
+/// field of its own.
 #[derive(Clone, Debug, Default)]
 pub struct VprocRare {
 	/// `getopts` progress between calls.
@@ -249,10 +251,39 @@ pub struct VprocRare {
 	/// (its program's, a `wait` for a running job) empties it, and so does
 	/// the trap's end.
 	pub chld_unreaped: Vec<Vpid>,
+	/// bash: the DEBUG, ERR and RETURN traps a function call, a `.` file or
+	/// an `eval`, `.` or `command` builtin in a condition cleared as it
+	/// started, innermost last, put back as its frame goes
+	/// ([`super::exec::restore_traps`]).
+	pub saved_traps:   Vec<SavedTrap>,
+	/// bash's `function_bstart`: the line of the last `{` the shell's
+	/// parser read as the first word after a function's header, which a
+	/// later definition whose body is not `{ … }` takes as its body line
+	/// ([`crate::bash::ir::Unit::bstart`]). Each command compiled moves it
+	/// ([`crate::bash::ir::Unit::last_brace`]); a fork keeps it.
+	pub bstart:        u32,
 	/// The drive loop's park count (`crate::sys::work::parks`) when a retry
 	/// left the vproc parked on the same key, having made no progress.
 	#[cfg(any(test, feature = "test-support"))]
 	pub retried:       Option<u64>,
+}
+
+/// A trap that bash cleared as a frame started and puts back as the frame
+/// goes ([`VprocRare::saved_traps`]): a function call clears the DEBUG,
+/// ERR and RETURN traps it does not inherit and a `.` file the DEBUG trap
+/// (bash `execute_function`, `source_builtin`; put back only if the trap is
+/// unset by then, `trap_if_untrapped`); an `eval`, `.` or `command`
+/// builtin whose status is ignored clears the ERR trap (bash
+/// `execute_builtin`; put back always, `set_error_trap`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTrap {
+	/// Index of the frame whose end puts it back.
+	pub depth:  u32,
+	pub key:    crate::bash::store::TrapKey,
+	/// The trap's record as the frame started.
+	pub record: crate::bash::store::Record,
+	/// Put back whatever the trap is by then.
+	pub always: bool,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
@@ -264,6 +295,8 @@ static NO_RARE: VprocRare = VprocRare {
 	rlimits: Vec::new(),
 	chld_held: 0,
 	chld_unreaped: Vec::new(),
+	saved_traps: Vec::new(),
+	bstart: 0,
 	#[cfg(any(test, feature = "test-support"))]
 	retried: None,
 };
@@ -313,6 +346,18 @@ impl Vproc {
 	pub fn set_rlimits(&mut self, rlimits: Rlimits) {
 		if self.rare.is_some() || !rlimits.is_empty() {
 			self.rare_mut().rlimits = rlimits;
+		}
+	}
+
+	/// bash's `function_bstart` ([`VprocRare::bstart`]).
+	pub fn bstart(&self) -> u32 {
+		self.rare().bstart
+	}
+
+	/// Sets `function_bstart`; a vproc without rare state keeps none for 0.
+	pub fn set_bstart(&mut self, line: u32) {
+		if self.rare.is_some() || line != 0 {
+			self.rare_mut().bstart = line;
 		}
 	}
 
@@ -690,8 +735,9 @@ impl Vproc {
 }
 
 /// A set of trap keys ([`Vproc::own_traps`]): the pseudo-signals and the
-/// signals; and whether the vproc's trap strings are still to reset
-/// ([`Self::reset_pending`]).
+/// signals; the DEBUG, ERR and RETURN traps a fork held as it started
+/// ([`Self::held`]); and whether the vproc's trap strings are still to
+/// reset ([`Self::reset_pending`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnTraps {
 	pseudo:  u8,
@@ -735,6 +781,28 @@ impl OwnTraps {
 	/// The set without `key`, a pseudo-signal (a signal key is kept).
 	pub const fn without(self, key: crate::bash::store::TrapKey) -> Self {
 		Self { pseudo: self.pseudo & !Self::bit(key), ..self }
+	}
+
+	/// Whether a fork kept inherited trap `key` (DEBUG, ERR, RETURN) held
+	/// as it started: bash's `reset_signal_handlers` keeps `SIG_TRAPPED`
+	/// for the DEBUG and RETURN traps only under `functrace`, for the ERR
+	/// trap only under `errtrace` (trap.c 1466-1472), whatever the options
+	/// are later.
+	pub const fn held(self, key: crate::bash::store::TrapKey) -> bool {
+		self.pseudo & (Self::bit(key) << 4) != 0
+	}
+
+	/// The set with [`Self::held`] for `key` set to `on`.
+	pub const fn with_held(self, key: crate::bash::store::TrapKey, on: bool) -> Self {
+		let bit = Self::bit(key) << 4;
+		Self {
+			pseudo: if on {
+				self.pseudo | bit
+			} else {
+				self.pseudo & !bit
+			},
+			..self
+		}
 	}
 
 	/// bash's `SUBSHELL_RESETTRAP`: a fork whose trap strings no `trap` with
@@ -2197,15 +2265,25 @@ pub enum FrameKind {
 pub struct ScriptAux {
 	/// Unread alias text left after the last command (read before `pos`),
 	/// and the alias names still barred from re-expansion.
-	pub pending: Option<(BString, Vec<BString>)>,
+	pub pending:    Option<(BString, Vec<BString>)>,
 	/// zsh `parse_string` (`eval`, traps, `-c`, substitutions): the whole
 	/// text is parsed before any of it runs, so every command parses with
 	/// the features and aliases of the first.
-	pub parse:   Option<ParseSnapshot>,
+	pub parse:      Option<ParseSnapshot>,
 	/// The text is a command a builtin built (`jobs -x`), which bash runs
 	/// with `execute_command`: no line of it is read as input, and none
 	/// reports a job ([`super::killed::line_read`]).
-	pub no_line: bool,
+	pub no_line:    bool,
+	/// `$0` as it was when the last command read was parsed, once a
+	/// `BASH_ARGV0` assignment changed it since: what a function that
+	/// command defines records as its file (bash's `make_function_def`
+	/// runs in the parser). The next parse clears it.
+	pub argv0:      Option<BString>,
+	/// The text is a posix-mode command substitution's printed text, whose
+	/// aliases were expanded when the shell parsed it: bash parses it again
+	/// without expanding them twice, until a command of it turns
+	/// `expand_aliases` off.
+	pub no_aliases: bool,
 }
 
 /// The parse context a zsh string keeps for all its commands
@@ -2429,61 +2507,62 @@ impl FrameFlags {
 /// stacks.
 pub struct Frame {
 	/// Code being run; `None` for a script frame between commands.
-	pub unit:              Option<Arc<Unit>>,
-	pub pc:                u32,
-	pub kind:              FrameKind,
-	pub loops:             Vec<LoopRec>,
+	pub unit:           Option<Arc<Unit>>,
+	pub pc:             u32,
+	pub kind:           FrameKind,
+	pub loops:          Vec<LoopRec>,
 	/// Open compound commands: (node, start time) for `CmdEnd`.
-	pub enters:            Vec<(u32, u64)>,
+	pub enters:         Vec<(u32, u64)>,
 	/// `case` subjects, and whether an arm matched yet.
-	pub cases:             Vec<(BString, bool)>,
+	pub cases:          Vec<(BString, bool)>,
 	/// `time` starts.
-	pub times:             Vec<TimeMark>,
+	pub times:          Vec<TimeMark>,
 	/// fds saved by `Redir` ops, innermost last.
-	pub redirs:            Vec<Saves>,
+	pub redirs:         Vec<Saves>,
 	/// Scratch of the op at `pc` while it is parked or calling.
-	pub scratch:           Option<Box<Scratch>>,
+	pub scratch:        Option<Box<Scratch>>,
 	/// Lines subtracted from diagnostic line numbers: bash numbers a
 	/// command substitution by re-parsing its text from the line of the
 	/// command that runs it, so its first command reports that line.
-	pub line_shift:        u32,
+	pub line_shift:     u32,
 	/// Exec op whose DEBUG trap has already run (for a `Spawn`, see
 	/// [`super::exec::SPAWN_DEBUG`]).
-	pub debug_pc:          Option<u32>,
-	/// Pseudo-traps installed in this function rather than inherited.
-	pub debug_trap_local:  bool,
-	pub err_trap_local:    bool,
-	pub return_trap_local: bool,
+	pub debug_pc:       Option<u32>,
+	/// bash `was_error_trap`: the ERR trap was set, and not ignored, when
+	/// the frame's current command started. A failed command runs the trap
+	/// only then (the trap set meanwhile, by the command itself or a
+	/// function it called, does not run for it).
+	pub err_trapped:    bool,
 	/// A zsh function call with `PM_TAGGED_LOCAL` in effect (`functions
 	/// -T`, `function -T`, or an anonymous function called from such a
 	/// call): the named functions it calls run with `xtrace` off.
-	pub trace_local:       bool,
+	pub trace_local:    bool,
 	/// zsh: `ERR_EXIT` as it was when the DEBUG trap at this frame's list
 	/// marker ([`Self::debug_pc`]) started, put back when it ends.
-	pub debug_errexit:     bool,
+	pub debug_errexit:  bool,
 	/// A failing nested command already ran the ERR trap.
-	pub err_reported:      bool,
+	pub err_reported:   bool,
 	/// Called (function, `eval`, `source`, subshell) from a context where
 	/// `set -e` is ignored: an `if`/`while`/`until` condition, a `&&`/`||`
 	/// list except its last command, a `!` pipeline.
-	pub ignore_errexit:    bool,
+	pub ignore_errexit: bool,
 	/// Bits of a base frame ([`FrameFlags`]). One byte: it takes the padding
 	/// byte after `Frame`'s fields smaller than 8 B (two `u32`s, two
-	/// `Option<u32>`s and seven `bool`s: 31 B), so `Frame` keeps its size.
-	pub flags:             FrameFlags,
+	/// `Option<u32>`s and five `bool`s: 29 B), so `Frame` keeps its size.
+	pub flags:          FrameFlags,
 	/// The base frame of a child vproc: bash's `line_number` as it forked
 	/// the process, which the process names for what it waits for
 	/// ([`super::killed::wait_line`]): the last line of a `( … )`, where
 	/// bash's parser recorded it (`Subshell->line`; also the line of errors
 	/// of the compound commands a `( … )` runs directly), else the line its
 	/// parent had reached.
-	pub fork_line:         Option<u32>,
+	pub fork_line:      Option<u32>,
 	/// A function frame: the getopts state at the call, put back on return
 	/// when the function made `OPTIND` local (bash
 	/// `sh_getopt_save_istate`/`sh_getopt_restore_istate`). `None` is the
 	/// default state: no allocation per call, and 40 bytes less per frame
 	/// (idle vproc ≤ 2,048 B back to back).
-	pub getopts:           Option<Box<GetoptsState>>,
+	pub getopts:        Option<Box<GetoptsState>>,
 }
 
 impl Frame {
@@ -2500,9 +2579,7 @@ impl Frame {
 			scratch: None,
 			line_shift: 0,
 			debug_pc: None,
-			debug_trap_local: false,
-			err_trap_local: false,
-			return_trap_local: false,
+			err_trapped: false,
 			trace_local: false,
 			debug_errexit: false,
 			err_reported: false,
@@ -2707,7 +2784,9 @@ pub enum Atom {
 	/// A side effect that already happened.
 	Done,
 	/// A branch decided on the first pass, whose own side effect would
-	/// change the decision on the replay (zsh `${name:=word}`).
+	/// change the decision on the replay (zsh `${name:=word}`; in bash code
+	/// only the `set -x` line of an assignment already written, which the
+	/// command logs itself).
 	Branch(bool),
 	/// An assignment a pass made (zsh `${name::=word}`) and what it
 	/// replaced: `old` is `Str(None)` (unset), `Str(Some)` (a scalar) or

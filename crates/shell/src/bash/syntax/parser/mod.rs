@@ -273,6 +273,17 @@ pub struct Parser<'s> {
 	/// The error being raised is one bash recovers from by dropping the
 	/// rest of the input line.
 	discard_line:   bool,
+	/// Text no parser read before bash expands it (a here-document body, a
+	/// prompt: [`TextMode::HereDoc`]): it gives a `$( )` the text as
+	/// written (`xparse_dolparen`), not the text its parser printed for it.
+	/// Arithmetic text keeps the printed text bash put in it as it parsed
+	/// the command.
+	raw_comsub:     bool,
+	/// Line of the last `{` the parser read as the first word of a function
+	/// body while it read the current command (bash sets `function_bstart`
+	/// as its reader takes that `{`, before a later token can fail): a
+	/// syntax error keeps it ([`Parser::fn_brace`]).
+	fn_brace:       Option<u32>,
 }
 
 /// Where the next top-level command starts, alias text included.
@@ -329,6 +340,7 @@ pub(crate) fn parse_text_at(
 	let mut p = Parser::new(src, feat, NO_ALIASES);
 	p.base = base;
 	p.virt = 0;
+	p.raw_comsub = mode == TextMode::HereDoc;
 	let word = p.text_word(mode)?;
 	debug_assert_eq!(p.t.scratch_len(), 0, "a builder left children on the scratch stack");
 	p.fill_docs(0);
@@ -384,6 +396,8 @@ impl<'s> Parser<'s> {
 			cond_eof: false,
 			virt_comment: false,
 			discard_line: false,
+			raw_comsub: false,
+			fn_brace: None,
 			zsh: feat
 				.contains(Features::ZSH)
 				.then(|| Box::new(crate::bash::syntax::zsh::ZshParser::new(src, feat, aliases))),
@@ -486,6 +500,13 @@ impl<'s> Parser<'s> {
 		Resume { pos: self.pos(), pending, active }
 	}
 
+	/// The line of the last function body `{` the parser read for the
+	/// command [`Parser::next_command`] gave last, also one that failed:
+	/// bash's `function_bstart` after that read (`None`: it read none).
+	pub const fn fn_brace(&self) -> Option<u32> {
+		self.fn_brace
+	}
+
 	/// The grammar switches in effect.
 	pub const fn features(&self) -> Features {
 		self.feat
@@ -527,6 +548,7 @@ impl<'s> Parser<'s> {
 		if self.failed {
 			return None;
 		}
+		self.fn_brace = None;
 		match self.complete_command() {
 			Ok(Some(cc)) => Some(Ok(cc)),
 			Ok(None) => None,
