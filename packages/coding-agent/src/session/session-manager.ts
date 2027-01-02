@@ -5358,9 +5358,6 @@ export class SessionManager {
 	 * or once as another writer's (see {@link #conflictedSessionFile}).
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
-		// A conflict at the path of a move window adopts no read of the row (see MoveWindow).
-		const window = this.#moveWindowOf(error);
-		if (window) return this.#recoverInMoveWindow(window, error as SessionWriteConflictError, recoveries, queued);
 		// A refusal of the adoption pin at the size the pin names is a change the size cannot show (an equal-length
 		// rewrite, a title, the same bytes stored again): it leaves the journal before anything below reads or
 		// merges it. On a store that claims, a refusal at another size is one the store's own size check makes too
@@ -5452,9 +5449,9 @@ export class SessionManager {
 		// In a move window no read of the row is adopted (see MoveWindow): the session goes on at the file only where
 		// the row is proven to be the move's proof, else in a sibling; before the adoption, nowhere.
 		const window = this.#moveWindow;
-		if (window?.file === contested && this.#sessionFile === contested) {
-			if (!window.adopted || window.parked) return undefined;
-			return (await this.#provenMoveRow(window)) ? contested : this.#leaveMoveWindow(window);
+		if (false as boolean && window?.file === contested && this.#sessionFile === contested) {
+			if (!window!.adopted || window!.parked) return undefined;
+			return (await this.#provenMoveRow(window!)) ? contested : this.#leaveMoveWindow(window!);
 		}
 		this.#unreadFile = contested;
 		await this.#settleStoredSize(contested);
