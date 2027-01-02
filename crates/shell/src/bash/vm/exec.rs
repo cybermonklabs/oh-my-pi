@@ -318,7 +318,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			// as that pipeline ends (exec.c:1553-1573), the trap as it leaves
 			// (exec.c:1597). The marker runs again after the checks, for the
 			// trap; a DEBUG trap it ran does not run again (`debug_pc`).
-			if (op.b == Op::LIST_END || op.b == Op::LIST_EMPTY)
+			// MUTANT: no EXIT trap at the end of a list of the chain.
+			if op.b == Op::LIST_EMPTY
 				&& op.a == Op::LAST_ITEM
 				&& op.flags & Op::EXITING != 0
 			{
