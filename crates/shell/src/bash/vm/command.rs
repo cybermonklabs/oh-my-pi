@@ -2612,7 +2612,7 @@ fn zsh_prefix_check(
 		},
 		PrefixEnd::Empty { exec: Some(at), .. } if redirs => {
 			let s = st(vp);
-			s.argv.truncate(at + 1);
+			let _ = at;
 			s.arrayref.retain(|&i| i as usize <= at);
 			Ok(())
 		},
