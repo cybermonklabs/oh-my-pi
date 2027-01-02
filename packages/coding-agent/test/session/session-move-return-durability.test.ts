@@ -8,6 +8,7 @@ import { expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { SessionWriteHandle, type SessionWriteOwner } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
@@ -66,13 +67,17 @@ function holdRename(scope: AsyncDisposableStack, storage: IndexedSessionStorage,
 	const resume = Promise.withResolvers<void>();
 	scope.defer(() => resume.resolve());
 	const rename = storage.renameNoReplace.bind(storage);
-	const spy = spyOn(storage, "renameNoReplace").mockImplementation(async (from: string, to: string) => {
-		if (from === source) {
-			gate.resolve();
-			await resume.promise;
-		}
-		await rename(from, to);
-	});
+	const spy = spyOn(storage, "renameNoReplace").mockImplementation(
+		async (from: string, to: string, options?: SessionWriteOwner) => {
+			if (from === source) {
+				gate.resolve();
+				await resume.promise;
+			}
+			// The options and the answer too: the options carry the move's `pinOwner` (r6 section 13, 2027-01-01
+			// 02:58Z).
+			return rename(from, to, options);
+		},
+	);
 	scope.defer(() => spy.mockRestore());
 	return { gate, resume };
 }
@@ -164,13 +169,19 @@ for (const [kind, url] of configs) {
 			scope.defer(() => resumeAppend.resolve());
 			const append = storage._queueAppend.bind(storage);
 			let heldAppend = false;
-			const appendSpy = spyOn(storage, "_queueAppend").mockImplementation(async (...args) => {
-				if (args[0] === dest && !heldAppend) {
-					heldAppend = true;
-					atAppend.resolve();
-					await resumeAppend.promise;
-				}
-				await append(...args);
+			// The real call queues the append at once, so a held one is queued only once it is let go. Its handle,
+			// made here, is never retried: it only carries the request's outcome.
+			const appendSpy = spyOn(storage, "_queueAppend").mockImplementation((...args) => {
+				if (args[0] !== dest || heldAppend) return append(...args);
+				heldAppend = true;
+				atAppend.resolve();
+				const queued = resumeAppend.promise.then(() => append(...args));
+				return {
+					settled: queued.then(real => real.settled),
+					handle: new SessionWriteHandle(
+						queued.then(real => real.handle?.outcome ?? new Promise<never>(() => {})),
+					),
+				};
 			});
 			scope.defer(() => appendSpy.mockRestore());
 			let settled = false;

@@ -260,7 +260,7 @@ for (const store of SQL_STORES) {
 			const counting = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const tx = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					unsafe(query, values) {
-						// An append batch: PostgreSQL grows the row in `WITH g AS (...)`; elsewhere it inserts its parts with VALUES (`insertPart`), which a single append does not.
+						// An append in parts: off PostgreSQL the parts past a line's first go in with VALUES (`insertPart`). (PostgreSQL's batch statement, `WITH g AS (...)`, is deleted.)
 						if (
 							/^WITH g AS \(INSERT|^INSERT INTO \S+ \((rowid, )?path, start_offset, content\) VALUES/.test(query)
 						)
@@ -313,7 +313,7 @@ for (const store of SQL_STORES) {
 					const [held] = await lease.sql(`SELECT session_id FROM ${lease.table}_ids WHERE path = @1`, [file]);
 					const got = held ? String(held.session_id) : undefined;
 					const viaBatch = (way === "each" || way === "batch") && batches > batchesBefore;
-					const line = `${c.name} | ${way}${viaBatch ? " (appendBatch)" : ""} | stored ${bytes === undefined ? "none" : `${Buffer.byteLength(bytes)}B`} | ref ${show(ref)} | row ${show(got)}${error ? ` | error ${error}` : ""}`;
+					const line = `${c.name} | ${way}${viaBatch ? " (in parts)" : ""} | stored ${bytes === undefined ? "none" : `${Buffer.byteLength(bytes)}B`} | ref ${show(ref)} | row ${show(got)}${error ? ` | error ${error}` : ""}`;
 					lines.push(line);
 					if ((ref ?? null) !== (got ?? null)) mismatches.push(line);
 				}

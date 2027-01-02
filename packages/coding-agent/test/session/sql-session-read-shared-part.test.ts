@@ -96,8 +96,8 @@ describe.skipIf(!MYSQL_URL)("a chunked MySQL read raced by a full rewrite that k
 describe("a chunked SQLite read raced by a delete and a full write that keeps the part it fetched last", () => {
 	// Each case writes both bodies the same way, so each defends the rowids of one kind of part insert.
 	const writes: Record<string, (writer: SqlSessionStorage, file: string, lines: string[]) => Promise<void>> = {
-		"full write": (writer, file, lines) => writer.writeText(file, lines.join("")),
-		"staged full write": (writer, file, lines) => writer.writeLinesAtomic(file, lines),
+		"full write": (writer, file, lines) => writer.writeText(file, lines.join("")).then(() => {}),
+		"staged full write": (writer, file, lines) => writer.writeLinesAtomic(file, lines).then(() => {}),
 	};
 	for (const [kind, write] of Object.entries(writes)) {
 		it(`yields the old body, the new one or a read conflict when a delete and a ${kind} land between two pages`, async () => {

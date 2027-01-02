@@ -1,19 +1,25 @@
 /**
- * A full rewrite of a long session whose publish cannot be confirmed (the
- * backend applied the streamed write, then its answer was lost, as a dropped connection loses it) checks
- * whether the store holds the rewrite before it reports the write (FullBody.isStored in session-body.ts). No
- * step of a running session builds the whole transcript in memory as one value, so that check reads the
- * stored copy in parts too: no string or buffer the storage takes back from its backend may hold more than
- * 16 MiB of a 24 MiB transcript, on SQL storage, with the spool usable and without it.
+ * A full rewrite of a long session whose publish cannot be confirmed (the database committed the streamed write,
+ * then the answer of its `COMMIT` was lost, as a dropped connection loses it) answers from the request's receipt,
+ * not from the stored bytes: a `COMMIT` with no answer is settled at once by the request's id, and a store that keeps
+ * receipts reads no bytes back. The settle reads one receipt row, so no step of it takes the transcript back: no
+ * string or buffer the storage takes back from its backend may hold more than 16 MiB of a 24 MiB transcript, with the
+ * spool usable and without it. The rewrite's key is then unconfirmed until a read, and a reconcile confirms the
+ * rewrite's size.
  *
- * Runs on SQLite, each case on a database file of its own that it removes.
+ * The fault is on the store's SQL client (sql-lost-reply-fault.ts): a failure raised above the store names no
+ * request, so nothing could settle it. Runs on SQLite, each case on a database file of its own that it removes.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { pathUnderRegularFile } from "../helpers/spool-unusable";
-import { BackendWatch, openStore } from "../helpers/watched-session-store";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
+import { BackendWatch, openWatched } from "../helpers/watched-session-store";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { journalWrite } from "./sql-chain9-fixture";
+import { lostReplyClient, lostReplyFault } from "./sql-lost-reply-fault";
 
 const MiB = 1024 * 1024;
 const BOUND = 16 * MiB;
@@ -62,9 +68,27 @@ describe("a full rewrite whose publish cannot be confirmed (sqlite)", () => {
 			`checks the stored copy in parts, never as one value, with the spool ${spool}`,
 			async () => {
 				const watch = new BackendWatch();
-				const store = await openStore("sqlite", "sqlite", watch);
-				cleanups.push(() => store.close());
-				const { storage } = store;
+				const fault = lostReplyFault("sqlite", journalWrite(SESSION), { sqliteAfterCommit: true });
+				const dir = TempDir.createSync("@omp-unconfirmed-db-");
+				const client = openTestSqlClient(`sqlite:${dir.join("sessions.sqlite")}`);
+				const table = `omp_unconfirmed_${process.pid}_${Date.now().toString(36)}`;
+				const storage = await openWatched(
+					SqlSessionStorage,
+					() =>
+						SqlSessionStorage.create({
+							client: lostReplyClient(client, "sqlite", fault),
+							adapter: "sqlite",
+							table,
+							leaseTable: `${table}_leases`,
+						}),
+					watch,
+				);
+				cleanups.push(async () => {
+					await storage.drain().catch(() => {});
+					await dropSessionStoreTables(client, table, `${table}_leases`);
+					await client.end();
+					dir.removeSync();
+				});
 				await storage.writeText(SESSION, OLDER);
 				await storage.drain();
 				vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -76,20 +100,25 @@ describe("a full rewrite whose publish cannot be confirmed (sqlite)", () => {
 				}
 
 				watch.start();
-				watch.loseAnswers.on = true;
+				fault.armed = true;
 				const outcome = await storage
 					.writeLinesAtomic(SESSION, REWRITE, { expectedSize: Buffer.byteLength(OLDER) })
 					.then(
-						() => "stored",
+						answer => (answer ? answer.outcome : "no outcome"),
 						(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
 					);
-				watch.loseAnswers.on = false;
+				fault.armed = false;
 				const { bytes, what } = watch.stop();
 
-				// The write landed and its answer was lost; the check found it stored.
-				expect({ outcome, lost: watch.loseAnswers.lost }).toEqual({ outcome: "stored", lost: 1 });
+				// The write committed and its answer was lost; its receipt says done: replayed.
+				expect({ outcome, lost: fault.lost }).toEqual({ outcome: "replayed", lost: 1 });
 				// ... without taking the whole stored transcript back as one value.
 				expect({ bytes, what, bounded: bytes <= BOUND }).toMatchObject({ bounded: true });
+				// The index holds no size from before the rewrite: the key is unconfirmed until a read confirms the rewrite.
+				const size = Buffer.byteLength(REWRITE.join(""));
+				expect(storage.isUnconfirmed?.(SESSION)).toBe(true);
+				await storage.reconcile?.([SESSION]);
+				expect(storage.statSync(SESSION).size).toBe(size);
 			},
 			TIMEOUT,
 		);
