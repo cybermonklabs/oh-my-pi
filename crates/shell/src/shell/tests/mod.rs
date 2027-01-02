@@ -18,6 +18,7 @@ mod env_cwd;
 #[cfg(target_os = "linux")]
 mod glob_runaway;
 mod held_text_utils;
+mod jq_held;
 mod output_completeness;
 mod output_drain;
 mod process_control;

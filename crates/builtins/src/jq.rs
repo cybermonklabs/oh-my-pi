@@ -736,7 +736,7 @@ def tonumber: tonumber_;
 		let arena = Arena::default();
 		let read = |import: load::Import<PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(&linker, &import, ".jq")?;
-			let code = fs.read_to_string(&path).map_err(|e| e.to_string())?;
+			let code = fs.read_to_string(&path).map_err(|e| read::directory_open_error(fs, &path, e).to_string())?;
 			Ok(File { code, path })
 		};
 		// The embedded registry replaces jaq-std's hard-coded builtin list.
@@ -1105,11 +1105,33 @@ mod read {
 	/// Read a whole file through the injected filesystem into owned bytes.
 	///
 	/// Never memory-mapped: jq runs inside the host process, where a concurrent
-	/// truncation of a mapped file would SIGBUS the whole host.
+	/// truncation of a mapped file would SIGBUS the whole host. On Windows the
+	/// open of a directory fails; [`directory_open_error`] gives it the error
+	/// Unix gives.
 	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
 		let mut bytes = Vec::new();
-		fs.open(path)?.read_to_end(&mut bytes)?;
+		fs.open(path).map_err(|e| directory_open_error(fs, path, e))?.read_to_end(&mut bytes)?;
 		Ok(bytes)
+	}
+
+	/// Return `error`, from a failed read open of `path` through `fs`, as the
+	/// `EISDIR` that Unix gives when Windows refused the open because `path`
+	/// is a directory: `CreateFileW` opens no directory without
+	/// `FILE_FLAG_BACKUP_SEMANTICS` and fails with `ERROR_ACCESS_DENIED`. On
+	/// Unix jq opens a directory to read only when the caller may list it, and
+	/// then its read fails with `EISDIR`, so the error becomes `EISDIR` only
+	/// when `path` opens as a directory. With it the caller takes the branch
+	/// jq takes for a directory on Unix. A provider's refusal keeps its
+	/// meaning, as do other errors and every error on another platform.
+	pub fn directory_open_error(fs: &BlockingFs, path: &Path, error: io::Error) -> io::Error {
+		if cfg!(windows)
+			&& error.kind() == io::ErrorKind::PermissionDenied
+			&& fs.is_native_local(path)
+			&& fs.open_dir(path, true).is_ok()
+		{
+			return io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+		}
+		error
 	}
 
 	pub fn invalid_data(e: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
@@ -2548,7 +2570,7 @@ mod tests {
 	use clap::Parser as _;
 
 	use super::{Jq, cli};
-	use crate::host::{Host, Utility, run_util};
+	use crate::host::{Host, Utility, run_util, run_util_limited};
 
 	fn run_jq_in(
 		cwd: PathBuf,
@@ -2568,6 +2590,16 @@ mod tests {
 
 	fn run_jq(args: &[&str], stdin: &str) -> (i32, String, String) {
 		let (code, capture) = run_util::<Jq>(args, stdin, ".");
+		(code, capture.out(), capture.err())
+	}
+
+	fn run_jq_limited(
+		cwd: impl Into<PathBuf>,
+		args: &[&str],
+		stdin: &str,
+		limit: usize,
+	) -> (i32, String, String) {
+		let (code, capture) = run_util_limited::<Jq>(args, stdin, cwd, limit);
 		(code, capture.out(), capture.err())
 	}
 
@@ -2976,6 +3008,9 @@ mod tests {
 		let (code, _, err) = jq(&["-n", "--rawfile", "n", "nope.json", "$n"]);
 		let expected = "jq: Bad JSON in --rawfile n nope.json: Could not open nope.json: No such file or directory\n";
 		assert_eq!((code, err.as_str()), (2, expected));
+		let (code, _, err) = jq(&["-n", "--rawfile", "n", "dir", "$n"]);
+		let expected = "jq: Bad JSON in --rawfile n dir: Could not open dir: It's a directory\n";
+		assert_eq!((code, err.as_str()), (2, expected));
 		let (code, _, err) = jq(&["-n", "--slurpfile", "n", "dir", "$n"]);
 		let expected = "jq: Bad JSON in --slurpfile n dir: Could not open dir: It's a directory\n";
 		assert_eq!((code, err.as_str()), (2, expected));
@@ -2990,6 +3025,130 @@ mod tests {
 		// the program given before `-f` is still its file
 		let (code, _, err) = jq(&["dir", "-f"]);
 		assert_eq!((code, err.as_str()), (2, "jq: Could not open dir: It's a directory\n"));
+
+		// a module that is a directory fails to load with "Is a directory", as
+		// on Unix; on Windows its open was refused ("Access is denied"). These
+		// messages keep the OS error's own text (Unix adds its errno), so only
+		// their start is checked
+		std::fs::create_dir(dir.path().join("m.jq")).expect("mkdir");
+		std::fs::create_dir(dir.path().join("m.json")).expect("mkdir");
+		let lib = dir.path().to_str().expect("a UTF-8 temporary directory");
+		let (code, _, err) = jq(&["-n", "-L", lib, "import \"m\" as m; 1"]);
+		assert_eq!(code, 3, "stderr: {err:?}");
+		assert!(err.starts_with("jq: error: Is a directory"), "stderr: {err:?}");
+		let (code, _, err) = jq(&["-n", "-L", lib, "import \"m\" as $m; $m"]);
+		assert_eq!(code, 3, "stderr: {err:?}");
+		let line = err.lines().next().unwrap_or_default();
+		let data = line.starts_with("jq: error loading data file ") && line.contains(": Is a directory");
+		assert!(data, "stderr: {err:?}");
+	}
+
+	/// Removes the backup and restore privileges from the process token, so an
+	/// access check honours a directory's DACL. With the backup privilege
+	/// enabled (Git Bash enables it for an administrator, as on the Windows
+	/// runners, and every child inherits it) an open with
+	/// `FILE_FLAG_BACKUP_SEMANTICS`, which is how the VFS opens a directory,
+	/// passes any DACL, as root lists any directory on Unix. nextest runs each
+	/// test in a process of its own. `windows-sys` declares the token calls
+	/// under its `Win32_Security` feature, which this crate does not enable.
+	#[cfg(windows)]
+	fn remove_backup_privileges() {
+		use windows_sys::{
+			Win32::{
+				Foundation::{CloseHandle, HANDLE, LUID},
+				System::Threading::GetCurrentProcess,
+			},
+			core::BOOL,
+		};
+
+		/// `TOKEN_PRIVILEGES` with one privilege.
+		#[repr(C)]
+		struct TokenPrivileges {
+			count:      u32,
+			luid:       LUID,
+			attributes: u32,
+		}
+		#[link(name = "advapi32")]
+		unsafe extern "system" {
+			fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
+			fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut LUID) -> BOOL;
+			fn AdjustTokenPrivileges(
+				token: HANDLE,
+				disable_all: BOOL,
+				state: *const TokenPrivileges,
+				length: u32,
+				previous: *mut TokenPrivileges,
+				returned: *mut u32,
+			) -> BOOL;
+		}
+		const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+		const SE_PRIVILEGE_REMOVED: u32 = 0x0004;
+
+		let mut token: HANDLE = std::ptr::null_mut();
+		// SAFETY: `token` is a valid out pointer; the pseudo handle needs no close.
+		let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) };
+		assert_ne!(opened, 0, "OpenProcessToken: {}", io::Error::last_os_error());
+		for name in ["SeBackupPrivilege", "SeRestorePrivilege"] {
+			let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+			let mut luid = LUID::default();
+			// SAFETY: `name` is NUL-terminated and outlives the call; `luid` is a
+			// valid out pointer.
+			let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) };
+			assert_ne!(found, 0, "LookupPrivilegeValueW: {}", io::Error::last_os_error());
+			let state = TokenPrivileges { count: 1, luid, attributes: SE_PRIVILEGE_REMOVED };
+			// SAFETY: `token` was opened with TOKEN_ADJUST_PRIVILEGES and `state`
+			// outlives the call; no previous state is asked for. A token without
+			// the privilege succeeds with ERROR_NOT_ALL_ASSIGNED, as wanted.
+			let adjusted = unsafe {
+				AdjustTokenPrivileges(token, 0, &state, 0, std::ptr::null_mut(), std::ptr::null_mut())
+			};
+			assert_ne!(adjusted, 0, "AdjustTokenPrivileges: {}", io::Error::last_os_error());
+		}
+		// SAFETY: `token` is an open handle this function owns.
+		unsafe { CloseHandle(token) };
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_directory_the_caller_may_not_list_reads_permission_denied() {
+		// On Unix jq opens a file to read (`fopen` for an operand, `open` in
+		// `jv_load_file`), which fails with EACCES for a directory the caller
+		// may not list, so jq 1.7 reads "Permission denied" there, not "It's a
+		// directory". `icacls` denies everyone the listing.
+		use std::os::windows::fs::OpenOptionsExt;
+
+		use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY};
+		remove_backup_privileges();
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let d = dir.path().join("dir");
+		std::fs::create_dir(&d).expect("mkdir");
+		let icacls = |args: &[&str]| {
+			let out = std::process::Command::new("icacls").arg(&d).args(args).output().expect("icacls");
+			assert!(out.status.success(), "icacls {args:?}: {out:?}");
+		};
+		icacls(&["/deny", "*S-1-1-0:(RD)"]);
+		// The control: a listing open of `dir`, as the VFS makes one, fails.
+		let listing = std::fs::OpenOptions::new()
+			.access_mode(FILE_LIST_DIRECTORY)
+			.custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+			.open(&d)
+			.map(drop);
+		let mut rows = Vec::new();
+		for (args, expected) in [
+			(&[".", "dir"][..], "jq: error: Could not open file dir: Permission denied\n"),
+			(&["-n", "--rawfile", "n", "dir", "$n"], "jq: Bad JSON in --rawfile n dir: Could not open dir: Permission denied\n"),
+			(&["-n", "--slurpfile", "n", "dir", "$n"], "jq: Bad JSON in --slurpfile n dir: Could not open dir: Permission denied\n"),
+			(&["dir", "-f"], "jq: Could not open dir: Permission denied\n"),
+		] {
+			let (code, out, err) = run_jq_in(dir.path().to_path_buf(), HashMap::new(), args, "");
+			rows.push((args, (code, out, err), expected));
+		}
+		// Give the listing back first, so the temporary directory can go.
+		icacls(&["/remove:d", "*S-1-1-0"]);
+		assert!(listing.is_err(), "the denial left dir listable: {listing:?}");
+		for (args, (code, out, err), expected) in rows {
+			assert_eq!((code, out.as_str(), err.as_str()), (2, "", expected), "{args:?}");
+		}
 	}
 
 	#[test]
@@ -3341,6 +3500,152 @@ Test #7: '.' at line number 27
 
 		let (code, out, err) = run("def f: 1 + f; f".to_string());
 		assert_eq!((code, out.as_str(), err.as_str()), (5, "", "jq: error (at <unknown>): filter recursion too deep\n"));
+	}
+
+	/// Contract: `sub` and `gsub` give jq's outputs and errors: captures,
+	/// named or not (only named ones reach the replacement as `.`), empty
+	/// matches, the flags `g`, `i` and `x`, a replacement that reads `.`,
+	/// has no output (the input then passes unchanged) or several (one
+	/// result for each, built from the matches that have it), or is not a
+	/// string, characters of more than one byte, and an input with no
+	/// match, and a bad regex. Each expected output is that of jq 1.7 (/usr/bin/jq, the jq on
+	/// the machine that wrote this row); this builtin gave the same before
+	/// `sub` was rewritten, when it ran jq 1.8.2's definition.
+	#[test]
+	fn sub_and_gsub_give_jqs_outputs() {
+		for (input, filter, want) in [
+			(r#""abcabc""#, r#"sub("b"; "X")"#, r#""aXcabc""#),
+			(r#""abcabc""#, r#"gsub("b"; "X")"#, r#""aXcaXc""#),
+			(r#""abcabc""#, r#"gsub("b"; "X"; "g")"#, r#""aXcaXc""#),
+			(r#""foo bar""#, r#"gsub("(?<w>\\w+)"; "<\(.w)>")"#, r#""<foo> <bar>""#),
+			(r#""foo bar""#, r#"sub("(?<w>\\w+)"; "<\(.w)>")"#, r#""<foo> bar""#),
+			(r#""ab""#, r#"gsub("(a)(b)"; "X")"#, r#""X""#),
+			(r#""ab""#, r#"gsub("(a)(?<n>b)"; "[\(.n)]")"#, r#""[b]""#),
+			(r#""abc""#, r#"gsub(""; "-")"#, r#""-a-b-c-""#),
+			(r#""abc""#, r#"gsub("x*"; "-")"#, r#""-a-b-c-""#),
+			(r#""abc""#, r#"sub(""; "-")"#, r#""-abc""#),
+			(r#""aAa""#, r#"gsub("a"; "b"; "i")"#, r#""bbb""#),
+			(r#""aAa""#, r#"sub("A"; "b"; "i")"#, r#""bAa""#),
+			(r#""abc""#, r#"gsub("a b # comment"; "X"; "x")"#, r#""Xc""#),
+			(r#""a1b22""#, r#"gsub("(?<d>\\d+)"; "[\(.d | length)]")"#, r#""a[1]b[2]""#),
+			(r#""ab""#, r#"sub("(?<x>a)"; .x + .x)"#, r#""aab""#),
+			(r#""ab""#, r#"gsub("(?<x>.)"; . | tojson)"#, r#""{\"x\":\"a\"}{\"x\":\"b\"}""#),
+			(r#""abc""#, r#"gsub("z"; "y")"#, r#""abc""#),
+			(r#""abc""#, r#"sub("z"; "y")"#, r#""abc""#),
+			(r#""abc""#, r#"[sub("(?<x>b)"; "1", "2")]"#, r#"["a1c","a2c"]"#),
+			(r#""abab""#, r#"[gsub("b"; "1", "2")]"#, r#"["a1a1","a2a2"]"#),
+			(
+				r#""abab""#,
+				r#"[gsub("(?<x>.)"; if .x == "a" then "1" else "2", "3" end)]"#,
+				r#"["1212","33"]"#,
+			),
+			(
+				r#""abab""#,
+				r#"[gsub("(?<x>.)"; if .x == "b" then "1" else "2", "3" end)]"#,
+				r#"["2121","33"]"#,
+			),
+			(
+				r#""ab""#,
+				r#"try sub("a"; 1) catch ."#,
+				r#""string (\"\") and number (1) cannot be added""#,
+			),
+			(
+				r#""ab""#,
+				r#"try gsub("b"; [1]) catch ."#,
+				r#""string (\"a\") and array ([1]) cannot be added""#,
+			),
+			(r#""äbä""#, r#"gsub("b"; "X")"#, r#""äXä""#),
+			(r#""äbä""#, r#"gsub("ä"; "X")"#, r#""XbX""#),
+			(r#""""#, r#"gsub(""; "-")"#, r#""-""#),
+			(r#""aaa""#, r#"gsub("a"; empty)"#, r#""aaa""#),
+			(r#""aaa""#, r#"[gsub("a"; empty)]"#, r#"["aaa"]"#),
+			(r#""aaa""#, r#"gsub("a"; null)"#, r#""""#),
+			(r#""a.b""#, r#"gsub("\\."; "\\")"#, r#""a\\b""#),
+			(r#""abc""#, r#"try gsub("("; "x") catch "bad regex""#, r#""bad regex""#),
+			(r#""xyx""#, r#"[gsub("x"; "A", "B")] | length"#, r"2"),
+		] {
+			let got = run_jq(&["-c", filter], input);
+			assert_eq!(got, (0, format!("{want}\n"), String::new()), "{input} | {filter}");
+		}
+	}
+
+	/// Contract: a string slice gives jq's characters, whatever its bounds:
+	/// fractions (the start rounds down and the end up), past the end, an
+	/// end before the start, null, negative (from the end), -0, NaN,
+	/// infinite and past `i32::MAX`, on characters of more than one byte and
+	/// on NUL, and chained. jaq-json finds a slice whose bounds are null or
+	/// at least 0 without the string's length (`str_bounds_from_start`) and
+	/// the others as before. Each expected output is that of jq 1.7
+	/// (/usr/bin/jq); this builtin gave the same before the change.
+	#[test]
+	fn string_slices_give_jqs_characters() {
+		for (input, filter, want) in [
+			(r#""abcdef""#, r".[1.5:3.5]", r#""bcd""#),
+			(r#""abcdef""#, r".[:2.5]", r#""abc""#),
+			(r#""abcdef""#, r".[2.5:]", r#""cdef""#),
+			(r#""abcdef""#, r".[2:]", r#""cdef""#),
+			(r#""abcdef""#, r".[10:]", r#""""#),
+			(r#""abcdef""#, r".[2:1]", r#""""#),
+			(r#""abcdef""#, r".[0:1e10]", r#""abcdef""#),
+			(r#""abcdef""#, r".[null:2]", r#""ab""#),
+			(r#""abcdef""#, r".[2:null]", r#""cdef""#),
+			(r#""abcdef""#, r".[-2:]", r#""ef""#),
+			(r#""abcdef""#, r".[1:-1]", r#""bcde""#),
+			(r#""abcdef""#, r".[-0:2]", r#""ab""#),
+			(r#""äbçdé""#, r".[1:3]", r#""bç""#),
+			(r#""äbçdé""#, r".[0.5:1.5]", r#""äb""#),
+			(r#""äbçdé""#, r".[4:]", r#""é""#),
+			(r#""äbçdé""#, r".[5:]", r#""""#),
+			(r#""a\u0000b""#, r".[1:2]", r#""\u0000""#),
+			(r#""""#, r".[0:1]", r#""""#),
+			(r#""abcdef""#, r".[0:0]", r#""""#),
+			(r#""abcdef""#, r".[3:3.2]", r#""d""#),
+			(r#""abcdef""#, r".[nan:2]", r#""ab""#),
+			(r#""abcdef""#, r".[1:nan]", r#""bcdef""#),
+			(r#""abcdef""#, r".[infinite:]", r#""""#),
+			(r#""abcdef""#, r".[:infinite]", r#""abcdef""#),
+			(r#""abcdef""#, r".[1e300:]", r#""""#),
+			(r#""abcdef""#, r".[2147483648:]", r#""""#),
+			(
+				r#""abcdef""#,
+				r#"try .["a":] catch ."#,
+				r#""Array/string slice indices must be integers""#,
+			),
+			(r#""abcdef""#, r".[1:] | .[1:] | .[:2]", r#""cd""#),
+		] {
+			let got = run_jq(&["-c", filter], input);
+			assert_eq!(got, (0, format!("{want}\n"), String::new()), "{input} | {filter}");
+		}
+	}
+
+	/// Contract: `gsub` builds its result once, so what it allocates grows
+	/// with its input, not with the square of it. Of 16 KiB and 64 KiB of
+	/// text with an `x` in each 64 bytes (256 and 1024 matches), the bytes
+	/// `$a | gsub("x"; "y")` asks for beyond `$a | length` grow less than 6
+	/// times (`crate::alloc_count`; about 4 times). Before, `sub` appended
+	/// to its result once for each match, which copied all of it: 8.5 MB
+	/// and 84 MB, 10 times (obash alloc-stats), and of 64 KiB of `x` alone
+	/// the peak was 4.9 GB.
+	#[test]
+	fn gsub_builds_its_result_once() {
+		let dir = tempfile::tempdir().unwrap();
+		let built = |kib: usize| {
+			let text = format!("{}x", "a".repeat(63)).repeat(kib * 16);
+			std::fs::write(dir.path().join("a.txt"), &text).unwrap();
+			let run = |filter: &str| {
+				let args = ["-n", "--rawfile", "a", "a.txt", filter];
+				let before = crate::alloc_count::allocated();
+				let got = run_jq_limited(dir.path(), &args, "", 1 << 30);
+				(got, crate::alloc_count::allocated() - before)
+			};
+			let (got, control) = run("$a | length");
+			assert_eq!(got, (0, format!("{}\n", text.len()), String::new()), "control");
+			let (got, case) = run("$a | gsub(\"x\"; \"y\") | length");
+			assert_eq!(got, (0, format!("{}\n", text.len()), String::new()));
+			case.saturating_sub(control)
+		};
+		let (small, large) = (built(16), built(64));
+		assert!(small > 0 && large < 6 * small, "16 KiB built {small} bytes, 64 KiB {large}");
 	}
 
 	/// A multi-output filter feeding a native stays lazy: `first` must take one
