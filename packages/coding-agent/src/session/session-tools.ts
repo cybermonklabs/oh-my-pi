@@ -3022,7 +3022,7 @@ export class SessionTools {
 		if (sentHead && sentHead.promptHash === sent.promptHash && sentHead.foldedAtSeq === sent.foldedAtSeq) {
 			this.#sentPrompts.set(sent.modelKey, sent);
 		}
-		const declared = declaredToolNames ?? this.#inFlightToolNames;
+		const declared = this.#inFlightToolNames;
 		if (declared) this.#requestToolNames = declared;
 		this.#inFlightToolNames = undefined;
 	}
