@@ -69,8 +69,7 @@ describe("absolute job output", () => {
 		});
 	});
 
-	it("shows redirected output but only names an interior pipe, and reads only the prefix not yet committed by this reader", async () => {
-		const lines = ["\x1b[32mold\rnew\x1b[0m", "second", "third"];
+	it("shows the job's own output but only names a redirected file and an interior pipe, and reads only the prefix not yet committed by this reader", async () => {
 		const file: PipeStreamInfo = {
 			id: 2,
 			kind: "file",
@@ -90,7 +89,7 @@ describe("absolute job output", () => {
 			scan: async () => [pipe, file],
 			read: () => null,
 			async readLines(id, { from, max, newest }) {
-				const data = id === file.id ? lines : ["pipe data"];
+				const data = id === file.id ? ["file 1", "file 2", "file 3"] : ["pipe data"];
 				const start = Math.max(from - 1, newest ? data.length - max : 0);
 				return {
 					id,
@@ -105,18 +104,22 @@ describe("absolute job output", () => {
 				};
 			},
 		};
-		const job = row(runJobOutputs(new LineJournal(), native));
+		const journal = new LineJournal();
+		journal.push("\x1b[32mold\rnew\x1b[0m\nsecond\nthird\n");
+		const job = row(runJobOutputs(journal, native));
+		const named = "also new: proc://run/streams/1 (+1 lines), proc://run/streams/2 (+3 lines)";
 		const store = new TailCursorStore();
 		const first = await collectElapsedTails(store, "child", [job], 100);
 		expect(first.jobs[0]).toMatchObject({
-			block: '<tail src="proc://run/streams/2" offset=1>\nnew\nsecond\nthird\n</tail>',
-			alsoNew: "also new: proc://run/streams/1 (+1 lines)",
+			block: '<tail src="proc://run/streams/0" offset=1>\nnew\nsecond\nthird\n</tail>',
+			alsoNew: named,
 		});
 		first.session.commit(first.picks);
+		// With the job's own output read, the file is still only named, not shown.
 		const childAgain = await collectElapsedTails(store, "child", [job], 200);
 		expect(childAgain.jobs[0]?.block).toBeUndefined();
 		expect(childAgain.picks).toEqual([]);
-		expect(childAgain.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/1 (+1 lines)");
+		expect(childAgain.jobs[0]?.alsoNew).toBe(named);
 		childAgain.session.release();
 		const parent = await collectElapsedTails(store, "parent", [job], 200);
 		expect(parent.jobs[0]?.block).toBe(first.jobs[0]?.block);

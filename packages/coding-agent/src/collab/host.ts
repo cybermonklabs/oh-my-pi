@@ -35,6 +35,7 @@ import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { withoutBashWidgets } from "../tools/details/wait";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { customSessionStorage, readSessionTextFrom, sessionTreeStorage } from "../session/session-storage";
@@ -723,7 +724,7 @@ export class CollabHost {
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(
-					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+					withoutBashWidgets(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
 				);
 				const shrunk = bounded.value;
 				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
@@ -1135,7 +1136,9 @@ export class CollabHost {
 			snapshot.entries
 				.filter(isWireSessionEntry)
 				.map(entry =>
-					withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id), anchors)),
+					withoutBashWidgets(
+						withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id), anchors)),
+					),
 				),
 		);
 		const state = this.#buildState();

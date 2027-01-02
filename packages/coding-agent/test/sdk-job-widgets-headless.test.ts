@@ -89,11 +89,22 @@ describe("createAgentSession job widgets", () => {
 	});
 
 	it.each([
-		["sends no widget or caption request without a UI", false, {}, false],
-		["writes the widget spec and caption with the widget model under a UI", true, {}, true],
-		// A protocol client that renders `details.jobs[].widget` opts in through the setting.
-		["writes them without a UI when async.widgets is set explicitly", false, { "async.widgets": true }, true],
-	])("%s when wait snapshots a running job", async (_case, hasUI, overrides, modelWidgets) => {
+		["sends no widget or caption request without a UI", { hasUI: false }, {}, false],
+		[
+			"writes the widget spec and caption with the widget model in omp's own TUI",
+			{ hasUI: true, tuiTranscript: true },
+			{},
+			true,
+		],
+		// A command's widget never leaves the process, so only a terminal of this process could draw it.
+		["sends none under a UI that omp's TUI does not draw (rpc-ui)", { hasUI: true }, {}, false],
+		[
+			"sends none without a UI when async.widgets is set explicitly",
+			{ hasUI: false },
+			{ "async.widgets": true },
+			false,
+		],
+	])("%s when wait snapshots a running command", async (_case, ui, overrides, modelWidgets) => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-job-widgets-${Snowflake.next()}-`));
 		({ session } = await createAgentSession({
 			...bareSessionOptions(),
@@ -109,7 +120,7 @@ describe("createAgentSession job widgets", () => {
 				"launch.enabled": false,
 				...overrides,
 			}),
-			hasUI,
+			...ui,
 		}));
 		const manager = session.asyncJobManager!;
 		const requests: string[] = [];

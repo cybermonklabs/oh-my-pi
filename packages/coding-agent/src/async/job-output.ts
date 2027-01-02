@@ -88,22 +88,22 @@ export async function jobOutputSources(
 }
 
 /**
- * The stream a job result or `wait` tail shows unasked: the job's own output, else the oldest
- * redirected file with unread lines. Never a pipe: its bytes are one stage's input to the next,
- * which the job may filter precisely to keep out of its output. Pipes are read by URI only.
+ * The stream a job result or `wait` tail shows unasked: the job's own output, while it has
+ * unread lines. Never a pipe or a redirected file: one command hands data to the next through
+ * either (`printf … | tool --config -`, `printf … > "$f"; tool --config "$f"`), and a job may route data
+ * there precisely to keep it out of its output. Both are named by URI and read only when asked.
  */
 export function primaryOutputSource(
 	sources: readonly JobOutputSource[],
 	after: (streamId: number) => number,
 ): JobOutputSource | undefined {
-	let best: JobOutputSource | undefined;
-	for (const source of sources) {
-		if (source.kind === "pipe" || source.binary) continue;
-		if (source.lines <= after(source.id) || source.firstKeptLine > source.lines) continue;
-		if (source.id === 0) return source;
-		if (!best || source.id < best.id) best = source;
-	}
-	return best;
+	return sources.find(
+		source =>
+			source.kind === "output" &&
+			!source.binary &&
+			source.lines > after(source.id) &&
+			source.firstKeptLine <= source.lines,
+	);
 }
 
 /** A bounded UTF-8 ring. LF counts survive byte eviction, even if a single line exceeds the whole ring. */

@@ -1,5 +1,5 @@
 import type { Shell, ShellDeadline, ShellJobEvent, ShellJobExit, ShellJobInfo } from "@oh-my-pi/pi-natives";
-import { formatDuration, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
+import { formatBytes, formatDuration, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import {
 	AsyncJobError,
 	formatAsyncJobLabel,
@@ -80,14 +80,38 @@ async function byDeadline<T>(work: Promise<T>, deadline: number, signal?: AbortS
 	}
 }
 
-/** A stream whose lines a result may show: the job's output or a file it wrote, never a pipe. */
+/**
+ * A stream a settled job's result waits for, and names while it stays open: the job's output, or
+ * a file it wrote, whose lines and size the result counts. Never a pipe.
+ */
 function shownOpen(source: JobOutputSource): boolean {
 	return source.open && source.kind !== "pipe";
 }
 
+/** How many written files a job's result names; `+N more` counts the rest. */
+const NAMED_FILES = 5;
+
 /**
- * What a settled job's result shows: the newest lines of its primary stream, read once each
- * stream it may show has closed, or as they stand when {@link OPEN_STREAM_GRACE_MS} ends (listed
+ * The files a settled job wrote, newest first, by address, lines and size. Their content stays out
+ * of the result ({@link primaryOutputSource}): an agent reads a file by its address.
+ */
+export function writtenFilesNotice(sources: readonly JobOutputSource[]): string | undefined {
+	const files = sources
+		.filter(source => source.kind === "file" && source.bytes > 0 && source.replacedBy === undefined)
+		.sort((a, b) => b.id - a.id);
+	if (!files.length) return undefined;
+	const named = files.slice(0, NAMED_FILES).map(file => {
+		const lines = file.binary ? "binary" : `${file.lines} line${file.lines === 1 ? "" : "s"}`;
+		return `${file.uri} (${lines}, ${formatBytes(file.bytes)})`;
+	});
+	if (files.length > NAMED_FILES) named.push(`+${files.length - NAMED_FILES} more`);
+	return `Files written: ${named.join(", ")}`;
+}
+
+/**
+ * What a settled job's result shows: the newest lines of its own output and the files it wrote
+ * ({@link writtenFilesNotice}), read once each stream it waits for ({@link shownOpen}) has closed,
+ * or as they stand when {@link OPEN_STREAM_GRACE_MS} ends (listed
  * once more then) or at an abort. A stream is often still open for a moment after the job
  * settles, until the shell drops the job's descriptors. One that stays open has a writer the job
  * left behind (a program it started that forked): more output may still come there (`live`), and
@@ -99,7 +123,7 @@ function shownOpen(source: JobOutputSource): boolean {
 export async function settledTail(
 	job: Parameters<typeof jobOutputSources>[0],
 	signal: AbortSignal,
-): Promise<{ primary: JobOutputSource; live?: JobOutputSource; tail: JobOutputLines } | undefined> {
+): Promise<{ primary: JobOutputSource; live?: JobOutputSource; tail: JobOutputLines; files?: string } | undefined> {
 	const deadline = Date.now() + OPEN_STREAM_GRACE_MS;
 	let sources = (await byDeadline(jobOutputSources(job), Date.now() + OUTPUT_READ_MS)) ?? [];
 	const relist = () => jobOutputSources(job).catch(() => undefined);
@@ -123,7 +147,7 @@ export async function settledTail(
 		primary.readLines(1, RESULT_TAIL_LINES, { newest: true }),
 		Date.now() + OUTPUT_READ_MS,
 	);
-	return tail && { primary, live, tail };
+	return tail && { primary, live, tail, files: writtenFilesNotice(sources) };
 }
 
 export function validateShellJobTimeout(session: ToolSession, seconds: number | undefined, maxTimeout: number): void {
@@ -443,7 +467,8 @@ export class ShellJobController {
 						// Read on the originating thread, not through the manager's worker proxy.
 						const shown = await settledTail({ id: jobId, generation: row.generation, outputs }, signal);
 						if (shown) {
-							const { primary, live, tail } = shown;
+							const { primary, live, tail, files } = shown;
+							if (files) text += `\n\n${files}`;
 							// An open stream with nothing in it yet is not a silent job.
 							if (tail.total > 0 || live) {
 								let uri = primary.uri;

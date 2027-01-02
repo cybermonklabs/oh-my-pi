@@ -13,6 +13,7 @@ import {
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
+import { withoutBashWidgets } from "../../tools/details/wait";
 import type { ExportThemeNames } from "./args";
 import { type PayloadPreparation, writeBase64Json } from "./payload";
 import templateHtml from "./template.html.txt" with { type: "text" };
@@ -202,19 +203,26 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
  * `entries` without replay-only state: a `committed-head` entry holds a full system prompt (workspace
  * rules, context files, injected memory) for resuming its transcript, not for a viewer. The entry
  * itself stays, data cleared, so the tree keeps its parent links. Its other fields are copied one by
- * one, without reading `data`: a cold head's `data` reads its record back from the store.
+ * one, without reading `data`: a cold head's `data` reads its record back from the store. Nor bash
+ * job widgets ({@link withoutBashWidgets}).
  */
 function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
 	let exported: SessionEntry[] | undefined;
 	for (let index = 0; index < entries.length; index++) {
 		const entry = entries[index]!;
-		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+		let viewed: SessionEntry;
+		if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) {
+			// The entry's own fields but `data`, so they have the entry's types.
+			const fields = Object.fromEntries(
+				Object.keys(entry).flatMap(key => (key === "data" ? [] : [[key, Reflect.get(entry, key)]])),
+			) as Omit<CustomEntry, "data">;
+			viewed = { ...fields, data: undefined };
+		} else {
+			viewed = withoutBashWidgets(entry);
+			if (viewed === entry) continue;
+		}
 		exported ??= entries.slice();
-		// The entry's own fields but `data`, so they have the entry's types.
-		const fields = Object.fromEntries(
-			Object.keys(entry).flatMap(key => (key === "data" ? [] : [[key, Reflect.get(entry, key)]])),
-		) as Omit<CustomEntry, "data">;
-		exported[index] = { ...fields, data: undefined };
+		exported[index] = viewed;
 	}
 	return exported ?? entries;
 }

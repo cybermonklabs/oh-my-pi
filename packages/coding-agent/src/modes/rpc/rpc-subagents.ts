@@ -2,6 +2,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { applyEntryPatchesInWindow } from "../../session/entry-patches";
+import { wireResults } from "../../session/loop-end-wire";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
@@ -278,7 +279,9 @@ export class RpcSubagentRegistry {
 	handleEvent(payload: SubagentEventPayload): void {
 		if (this.#staleSubagentIds.has(payload.id)) return;
 		if (this.#subscriptionLevel !== "events") return;
-		this.#output({ type: "subagent_event", payload } satisfies RpcSubagentEventFrame);
+		const event = wireResults(payload.event);
+		const frame = event === payload.event ? payload : { ...payload, event };
+		this.#output({ type: "subagent_event", payload: frame } satisfies RpcSubagentEventFrame);
 	}
 
 	resolveSessionFile(selector: RpcSubagentTranscriptSelector): string {

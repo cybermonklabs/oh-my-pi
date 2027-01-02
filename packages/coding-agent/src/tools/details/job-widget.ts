@@ -114,6 +114,11 @@ export interface JobWidgetView {
 	state: JobWidgetState;
 	/** Epoch ms of the newest data the view reflects. */
 	updatedAt: number;
+	/**
+	 * A field the view draws was fed by a pipe or redirected file, such as a child command's: the
+	 * view is drawn at this terminal only (`withoutBashWidgets` removes it at each exit).
+	 */
+	fromStream?: true;
 }
 
 // =============================================================================

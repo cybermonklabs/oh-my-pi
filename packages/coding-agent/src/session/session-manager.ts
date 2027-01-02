@@ -1766,12 +1766,16 @@ export class SessionEntryIndex implements SessionEntryLookup {
 		return cursor ? branchPath(cursor, this) : [];
 	}
 
-	tree(entries: readonly SessionEntry[]): SessionTreeNode[] {
+	tree(entries: readonly SessionEntry[], entryOf?: (entry: SessionEntry) => SessionEntry): SessionTreeNode[] {
 		const nodes = new Map<string, SessionTreeNode>();
 		const roots: SessionTreeNode[] = [];
 
 		for (const entry of entries) {
-			nodes.set(entry.id, { entry, children: [], label: this.#labels.get(entry.id) });
+			nodes.set(entry.id, {
+				entry: entryOf ? entryOf(entry) : entry,
+				children: [],
+				label: this.#labels.get(entry.id),
+			});
 		}
 
 		for (const entry of entries) {
@@ -14310,10 +14314,11 @@ export class SessionManager {
 
 	/**
 	 * The session as a tree. A well-formed session has exactly one root; orphaned
-	 * entries (broken parent chain) are returned as roots too.
+	 * entries (broken parent chain) are returned as roots too. `entryOf` gives the
+	 * entry a node holds, such as a copy fit to leave the process.
 	 */
-	getTree(): SessionTreeNode[] {
-		return this.#index.tree(this.#entries);
+	getTree(entryOf?: (entry: SessionEntry) => SessionEntry): SessionTreeNode[] {
+		return this.#index.tree(this.#entries, entryOf);
 	}
 
 	/**

@@ -51,7 +51,7 @@ async function quietHost() {
 		socket.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "guest" } as CollabFrame, peer);
 	const setStreaming = (streaming: boolean) => {
 		Object.assign(fixture.ctx.session, { isStreaming: streaming });
-		fixture.emit({ type: streaming ? "agent_start" : "agent_end" } as AgentSessionEvent);
+		fixture.emit((streaming ? { type: "agent_start" } : { type: "agent_end", messages: [] }) as AgentSessionEvent);
 	};
 	return { ...fixture, socket, send, sent, hello, setStreaming };
 }

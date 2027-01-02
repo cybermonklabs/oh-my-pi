@@ -93,6 +93,7 @@ import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
 import { canTurnThinkingOff } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
+import { withoutBashWidgets } from "../../tools/details/wait";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
@@ -3062,7 +3063,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						id,
 						"get_entries",
 						selectRpcEntries(
-							session.sessionManager.getEntries(),
+							session.sessionManager.getEntries().map(withoutBashWidgets),
 							session.sessionManager.getLeafId(),
 							command.since,
 						),
@@ -3074,7 +3075,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_tree": {
 				return success(id, "get_tree", {
-					tree: session.sessionManager.getTree(),
+					tree: session.sessionManager.getTree(withoutBashWidgets),
 					leafId: session.sessionManager.getLeafId(),
 				});
 			}
@@ -3459,13 +3460,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_messages": {
-				return success(id, "get_messages", { messages: session.messages });
+				return success(id, "get_messages", { messages: session.messages.map(withoutBashWidgets) });
 			}
 
 			case "get_messages_page": {
 				if (session.isStreaming || session.isCompacting)
 					return error(id, "get_messages_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
-				const messages = session.messages;
+				const messages = session.messages.map(withoutBashWidgets);
 				try {
 					return success(
 						id,

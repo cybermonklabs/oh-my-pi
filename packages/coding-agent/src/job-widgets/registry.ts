@@ -9,7 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async/job-manager";
 import type { JobWidgetAuthor, JobWidgetAuthorRequest } from "./author";
 import { type JobCaptionWriter, needsJobCaption, normalizeJobCaption } from "./caption";
-import { JobWidgetRuntime, sampleLines } from "./runtime";
+import { isStreamSource, JobWidgetRuntime, sampleLines } from "./runtime";
 import { jobDisplayLabel } from "../async/job-label";
 import { type JobWidgetSpec, jobWidgetSkip, validateJobWidgetSpec } from "./spec";
 import type { JobWidgetBrief, JobWidgetRegistry } from "./types";
@@ -18,6 +18,11 @@ import type { JobWidgetBrief, JobWidgetRegistry } from "./types";
 export interface JobWidgetsOptions {
 	/** Writes specs; absent = fallback views only. */
 	author?: JobWidgetAuthor;
+	/**
+	 * Whether a bash job's spec is written. A bash job's widget is drawn only at a terminal of this
+	 * process (it never leaves it), so a host where none draws sets false. Default: true.
+	 */
+	authorBashJobs?: boolean;
 	/** Writes command captions; absent = no captions. */
 	captioner?: JobCaptionWriter;
 	/** Whether widgets and captions are on (`async.widgets`); read on every call. */
@@ -51,6 +56,11 @@ const DEFAULTS = {
 
 /** Lines a source needs before its output is worth a spec. */
 const MIN_AUTHOR_LINES = 3;
+
+/** What the author sees of a job's output: its own output only, never a pipe or a redirected file. */
+function authorSamples(runtime: JobWidgetRuntime) {
+	return runtime.samples().filter(sample => !isStreamSource(sample.id));
+}
 
 interface WidgetEntry {
 	job: AsyncJob;
@@ -105,6 +115,7 @@ export class JobWidgets implements JobWidgetRegistry {
 			refreshMs: options.refreshMs ?? DEFAULTS.refreshMs,
 			minIngestMs: options.minIngestMs ?? DEFAULTS.minIngestMs,
 			authorAfterMs: options.authorAfterMs ?? DEFAULTS.authorAfterMs,
+			authorBashJobs: options.authorBashJobs ?? true,
 			maxInFlight: options.maxInFlight ?? DEFAULTS.maxInFlight,
 			maxAttempts: options.maxAttempts ?? DEFAULTS.maxAttempts,
 			driftLines: options.driftLines ?? DEFAULTS.driftLines,
@@ -248,6 +259,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		if (entry.attempts >= this.#options.maxAttempts || this.#inFlight >= this.#options.maxInFlight) return;
 		if (now - entry.job.startTime < this.#options.authorAfterMs) return;
 		if (brief.kind === "task" && !brief.watch) return;
+		if (brief.kind === "bash" && !this.#options.authorBashJobs) return;
 		const skipped = entry.skippedWatch;
 		if (skipped !== undefined && (brief.kind !== "task" || skipped === brief.watch)) return;
 		const runtime = entry.runtime;
@@ -256,7 +268,7 @@ export class JobWidgets implements JobWidgetRegistry {
 			const reason = this.#reauthorReason(entry, brief, now);
 			if (!reason) return;
 			previous = { spec: runtime.spec, reason };
-		} else if (brief.kind === "bash" && !runtime.samples().some(sample => sample.lines >= MIN_AUTHOR_LINES)) {
+		} else if (brief.kind === "bash" && !authorSamples(runtime).some(sample => sample.lines >= MIN_AUTHOR_LINES)) {
 			return;
 		}
 		void this.#writeSpec(entry, brief, previous);
@@ -307,7 +319,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		entry.attempts += 1;
 		this.#inFlight += 1;
 		if (this.#recompute(entry, brief)) this.#notify();
-		const samples = entry.runtime.samples();
+		const samples = authorSamples(entry.runtime);
 		const request: JobWidgetAuthorRequest = {
 			jobId: entry.job.id,
 			brief,

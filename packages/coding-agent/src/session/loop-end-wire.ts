@@ -6,9 +6,11 @@
  * `agent_end`) predate that split and keep their contract: every stopped loop
  * is an `agent_end`, flagged `isTerminal: false` while the run goes on.
  * {@link toWireEvent} encodes at each boundary; {@link fromWireEvent} turns a
- * collab host's stream back into session events on the guest.
+ * collab host's stream back into session events on the guest. A wire carries
+ * no bash job widget ({@link withoutBashWidgets}).
  */
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
+import { withoutBashWidgets } from "../tools/details/wait";
 import type { AgentSessionEvent } from "./agent-session-events";
 
 type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
@@ -26,8 +28,46 @@ export type WireAgentEnd = AgentEndEvent & {
 /** A session event as the wires carry it. */
 export type WireSessionEvent = Exclude<AgentSessionEvent, { type: "agent_pause" | "agent_end" }> | WireAgentEnd;
 
+/**
+ * `event` without the job widgets its tool results must not carry out of the process
+ * ({@link withoutBashWidgets}); `event` itself when it has none. Loop ends keep their session
+ * shape, for a wire such as RPC `subagent_event` frames that carries `agent_pause` as is.
+ */
+export function wireResults(event: AgentSessionEvent): AgentSessionEvent {
+	switch (event.type) {
+		case "tool_execution_update": {
+			const partialResult = withoutBashWidgets(event.partialResult);
+			return partialResult === event.partialResult ? event : { ...event, partialResult };
+		}
+		case "tool_execution_end": {
+			const result = withoutBashWidgets(event.result);
+			return result === event.result ? event : { ...event, result };
+		}
+		case "message_start":
+		case "message_end": {
+			const message = withoutBashWidgets(event.message);
+			return message === event.message ? event : { ...event, message };
+		}
+		case "turn_end": {
+			const message = withoutBashWidgets(event.message);
+			const toolResults = event.toolResults.map(withoutBashWidgets);
+			return message === event.message && toolResults.every((result, i) => result === event.toolResults[i])
+				? event
+				: { ...event, message, toolResults };
+		}
+		case "agent_pause":
+		case "agent_end": {
+			const messages = event.messages.map(withoutBashWidgets);
+			return messages.every((message, i) => message === event.messages[i]) ? event : { ...event, messages };
+		}
+		default:
+			return event;
+	}
+}
+
 /** Encode a session event for a wire: loop pauses and the run's end both become flagged `agent_end`s. */
-export function toWireEvent(event: AgentSessionEvent): WireSessionEvent {
+export function toWireEvent(input: AgentSessionEvent): WireSessionEvent {
+	const event = wireResults(input);
 	if (event.type === "agent_pause") {
 		return {
 			type: "agent_end",

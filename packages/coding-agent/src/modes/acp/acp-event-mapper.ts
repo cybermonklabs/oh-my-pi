@@ -18,6 +18,7 @@ import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
+import { withoutBashWidgets } from "../../tools/details/wait";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
 interface MessageProgress {
@@ -246,7 +247,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				sessionUpdate: "tool_call_update",
 				toolCallId: event.toolCallId,
 				status: toolUpdateStatus(event.partialResult),
-				rawOutput: event.partialResult,
+				rawOutput: withoutBashWidgets(event.partialResult),
 			};
 			if (content.length > 0) {
 				update.content = content;
@@ -279,7 +280,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				sessionUpdate: "tool_call_update",
 				toolCallId: event.toolCallId,
 				status: event.isError ? "failed" : "completed",
-				rawOutput: event.result,
+				rawOutput: withoutBashWidgets(event.result),
 			};
 			if (content.length > 0) {
 				update.content = content;
