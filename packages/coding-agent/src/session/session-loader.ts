@@ -170,6 +170,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	yieldEveryEntries?: number;
 	/** Called once for every malformed JSONL record skipped by the stream. */
 	onMalformedRecord?: () => void;
+	/** Report the absolute byte range of a parse batch before visiting its values. */
+	onParseBatch?: (start: number, end: number, values: number) => void;
 	/** Rethrow missing source instead of visiting nothing (fork backstop). */
 	throwIfMissing?: boolean;
 	/**
@@ -624,9 +626,11 @@ class TranscriptRecordParser {
 	stopped = false;
 	/** Valid and malformed records consumed. */
 	#recordsSeen = 0;
+	#parsedTotal = 0;
 	readonly #visit: (entry: FileEntry) => void | boolean;
 	readonly #maxRecords: number;
 	readonly #onMalformedRecord: (() => void) | undefined;
+	readonly #onParseBatch: VisitEntriesFromFileStreamOptions["onParseBatch"];
 	readonly #sink = new ConcatSink();
 	readonly #decoder = new TextDecoder();
 	#sawFirstLine = false;
@@ -634,11 +638,12 @@ class TranscriptRecordParser {
 
 	constructor(
 		visit: (entry: FileEntry) => void | boolean,
-		options: Pick<VisitEntriesFromFileStreamOptions, "maxRecords" | "onMalformedRecord">,
+		options: Pick<VisitEntriesFromFileStreamOptions, "maxRecords" | "onMalformedRecord" | "onParseBatch">,
 	) {
 		this.#visit = visit;
 		this.#maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
 		this.#onMalformedRecord = options.onMalformedRecord;
+		this.#onParseBatch = options.onParseBatch;
 	}
 
 	/** Take the next chunk and visit the entries it completes. */
@@ -682,6 +687,7 @@ class TranscriptRecordParser {
 		if (!slot) return;
 		this.titleSlot ??= titleUpdateFromSlot(slot);
 		this.#sink.consume(newline + 1);
+		this.#parsedTotal += newline + 1;
 	}
 
 	#skipMalformed(payload: boolean): void {
@@ -705,6 +711,7 @@ class TranscriptRecordParser {
 		let consumed = 0;
 		const advance = (count: number): void => {
 			consumed += count;
+			this.#parsedTotal += count;
 			buffer = buffer.subarray(count);
 		};
 		// Bound the native parse itself, not just the subsequent visitor calls.
@@ -723,6 +730,7 @@ class TranscriptRecordParser {
 			const text = isUtf8(input) ? input : withReplacements(input);
 			const { values, error, read: readText, done } = Bun.JSONL.parseChunk(text);
 			const read = text === input ? readText : placeInBytes(input, text, readText);
+			this.#onParseBatch?.(this.#parsedTotal, this.#parsedTotal + read, values.length);
 			if (input.length >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, input, read);
 			for (const value of values) {
 				const entry = value as FileEntry;
@@ -877,7 +885,7 @@ export async function visitEntriesFromFileStream(
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
-	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk"> = {},
+	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk" | "onParseBatch"> = {},
 ): SessionTitleUpdate | undefined {
 	const parser = new TranscriptRecordParser(visit, options);
 	const run = (steps: Generator<number, void>): void => {
@@ -1285,7 +1293,7 @@ export async function visitSessionFile(
 	filePath: string,
 	storage: SessionStorage,
 	visit: (entry: FileEntry) => void | boolean,
-	options: LoadSessionOptions = {},
+	options: LoadSessionOptions & Pick<VisitEntriesFromFileStreamOptions, "onParseBatch"> = {},
 ): Promise<SessionFileVisit> {
 	let size: number;
 	let sourceIdentity: string | undefined;
@@ -1331,6 +1339,7 @@ export async function visitSessionFile(
 			{
 				storage,
 				throwIfMissing: true,
+				onParseBatch: options.onParseBatch,
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},
@@ -1635,9 +1644,9 @@ function blobSiteKey(site: BlobRefSite): string {
 	return `${site.asDataUrl ? "url" : "base64"}:${site.ref}`;
 }
 
-/** Add to `into` the hash of each blob `values` reference where a resolve finds one, with its holder's MIME type. */
-function addBlobRefNames(values: readonly unknown[], into: Map<string, string | undefined>): void {
-	for (const site of blobRefSites(values)) {
+/** Add the hash and MIME type of each site whose blob is mirrored to the tier. */
+function addBlobRefNames(sites: readonly BlobRefSite[], into: Map<string, string | undefined>): void {
+	for (const site of sites) {
 		if (!site.mirror) continue;
 		const hash = parseBlobRef(site.ref);
 		if (!hash || into.has(hash)) continue;
@@ -1650,14 +1659,15 @@ function addBlobRefNames(values: readonly unknown[], into: Map<string, string | 
  * finds them, for a caller that lets go of the entry before that runs.
  */
 export function collectBlobRefNames(entry: FileEntry, into: Map<string, string | undefined>): void {
-	if (entry.type !== "session") addBlobRefNames([entry], into);
+	if (entry.type !== "session") addBlobRefNames(blobRefSites([entry]), into);
 }
 
-async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
+async function resolveBlobRefs(sites: readonly BlobRefSite[], blobStore: BlobStore): Promise<void> {
+	if (sites.length === 0) return;
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
 	await Promise.all(
-		blobRefSites(values).map(async site => {
+		sites.map(async site => {
 			const key = blobSiteKey(site);
 			let data = resolved.get(key);
 			if (!data) {
@@ -1678,9 +1688,9 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 	);
 }
 
-async function hasMissingLocalBlob(values: readonly unknown[], blobStore: BlobStore): Promise<boolean> {
+async function hasMissingLocalBlob(sites: readonly BlobRefSite[], blobStore: BlobStore): Promise<boolean> {
 	const names = new Map<string, string | undefined>();
-	addBlobRefNames(values, names);
+	addBlobRefNames(sites, names);
 	for (const hash of names.keys()) {
 		if (!(await blobStore.has(hash))) return true;
 	}
@@ -1702,10 +1712,11 @@ export async function resolveSessionReadOnlyImages<T extends object>(values: T[]
 		return copy;
 	});
 	if (copies.length === 0) return values;
-	if (blobStore.tier && (await hasMissingLocalBlob(copies, blobStore))) {
-		await restoreTierBlobs(copies, blobStore, false);
+	const sites = blobRefSites(copies);
+	if (blobStore.tier && (await hasMissingLocalBlob(sites, blobStore))) {
+		await restoreTierBlobs(sites, blobStore, false);
 	}
-	await resolveBlobRefs(copies, blobStore);
+	await resolveBlobRefs(sites, blobStore);
 	return replay;
 }
 
@@ -1809,7 +1820,7 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
 }
 
 /**
- * Write to the local blob store each image or audio blob the references in `values`
+ * Write to the local blob store each image or audio blob the reference `sites`
  * name that it lacks and the store's tier holds (the SQL session storage's blob
  * table): a session resumed on another machine brings its references but not
  * the blob store that held them. A row whose bytes do not hash to its key is
@@ -1823,12 +1834,12 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
  * for every blob it names that the tier holds, so another session's delete
  * keeps them (a session written before the tier has none). Snapcompact frames
  * are not in the tier; they are drawn again from their archive's text.
- * Cursor records stay local-only, matching their persistence path. Each of
- * `collected`'s blobs counts as one the references in `values` name.
+ * Cursor records stay local-only, matching their persistence path. `collected`
+ * also includes references from bodies the loader has already cooled.
  * Answers whether it wrote a blob to the local store.
  */
 async function restoreTierBlobs(
-	values: readonly unknown[],
+	sites: readonly BlobRefSite[] | (() => readonly BlobRefSite[]),
 	blobStore: BlobStore,
 	writeBack: boolean,
 	sessionPath?: string,
@@ -1837,7 +1848,7 @@ async function restoreTierBlobs(
 	const tier = blobStore.tier;
 	if (!tier) return false;
 	const mimeTypes = new Map(collected);
-	addBlobRefNames(values, mimeTypes);
+	addBlobRefNames(typeof sites === "function" ? sites() : sites, mimeTypes);
 	if (mimeTypes.size === 0) return false;
 	const extensionOf = (hash: string): string | undefined => {
 		const mimeType = mimeTypes.get(hash);
@@ -1914,6 +1925,10 @@ async function restoreTierBlobs(
  * `transcript`, every entry of the session with `entries` among them (a
  * streamed load's cold entries too), is where the active snapcompact archive
  * is found; only `entries` are walked for references.
+ *
+ * Set `ownsEntries` when only this load can reach the entries until resolution
+ * finishes. It can reuse the tier lookup's sites, which remain current across the
+ * await. Entries a caller can edit are scanned again after the tier lookup.
  */
 export async function resolveBlobRefsInEntries(
 	entries: FileEntry[],
@@ -1922,11 +1937,14 @@ export async function resolveBlobRefsInEntries(
 	options?: {
 		collected?: ReadonlyMap<string, string | undefined>;
 		transcript?: readonly FileEntry[];
+		ownsEntries?: boolean;
 	},
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
-	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
-	await resolveBlobRefs(sessionEntries, blobStore);
+	const findSites = () => blobRefSites(sessionEntries);
+	const sites = options?.ownsEntries ? findSites() : undefined;
+	await restoreTierBlobs(sites ?? findSites, blobStore, true, sessionPath, options?.collected);
+	await resolveBlobRefs(sites ?? findSites(), blobStore);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }
 
@@ -1962,9 +1980,9 @@ export function resolveBlobRefsInEntriesSync(
 		if (containsBlobRef(data)) unresolved = true;
 	}
 	if (!unresolved || !blobStore.tier) return;
-	void restoreTierBlobs(sessionEntries, blobStore, false)
+	void restoreTierBlobs(() => blobRefSites(sessionEntries), blobStore, false)
 		.then(restored => {
-			if (!onRestored) return resolveBlobRefs(sessionEntries, blobStore);
+			if (!onRestored) return resolveBlobRefs(blobRefSites(sessionEntries), blobStore);
 			if (restored) onRestored();
 		})
 		.then(() => restoreSnapcompactFrames(sessionEntries, blobStore))
@@ -2009,8 +2027,9 @@ export async function loadSessionMessagesReadOnly(
 			: message,
 	);
 	// Read only: a blob the tier lacks is not written back from here.
-	await restoreTierBlobs(displayMessages, blobs, false);
-	await resolveBlobRefs(displayMessages, blobs);
+	const sites = blobRefSites(displayMessages);
+	await restoreTierBlobs(sites, blobs, false);
+	await resolveBlobRefs(sites, blobs);
 	return displayMessages;
 }
 

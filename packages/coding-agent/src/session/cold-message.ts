@@ -51,7 +51,10 @@ export function releaseColdMessageProxy(message: object): void {
  */
 export function ownedColdMessage(entry: object): object | undefined {
 	const field = Object.getOwnPropertyDescriptor(entry, "message");
-	const message: unknown = field && "value" in field ? field.value : undefined;
+	return ownedColdMessageValue(entry, field && "value" in field ? field.value : undefined);
+}
+
+function ownedColdMessageValue(entry: object, message: unknown): object | undefined {
 	if (typeof message !== "object" || message === null) return undefined;
 	if (isProxy(message) && !coldMessageProxies.has(message)) return undefined;
 	const owner = Object.getOwnPropertyDescriptor(message, COLD_OWNER);
@@ -66,10 +69,13 @@ export function ownedColdMessage(entry: object): object | undefined {
  */
 export function currentColdMessage(entry: object): object | undefined {
 	const message = ownedColdMessage(entry);
-	if (!message) return undefined;
+	return message && matchesColdRecord(entry, message) ? message : undefined;
+}
+
+function matchesColdRecord(entry: object, message: object): boolean {
 	const kept = Object.getOwnPropertyDescriptor(message, COLD_OWN_RECORD);
 	const named = Object.getOwnPropertyDescriptor(entry, COLD_SHELL_RECORD);
-	return kept?.value === named?.value ? message : undefined;
+	return kept?.value === named?.value;
 }
 
 /** Whether `message` is a cold entry's message, whose bodies are read back from the store on access. */
@@ -108,7 +114,10 @@ function markSlots(entry: object): ColdEntryMarkSlots {
 function marksAnswerForMessage(entry: object): boolean {
 	const field = Object.getOwnPropertyDescriptor(entry, "message");
 	if (field === undefined || !("value" in field)) return true;
-	return currentColdMessage(entry) !== undefined;
+	// A proxy can change the answer between descriptor reads. Keep its original lookup path.
+	if (isProxy(entry)) return currentColdMessage(entry) !== undefined;
+	const message = ownedColdMessageValue(entry, field.value);
+	return message !== undefined && matchesColdRecord(entry, message);
 }
 
 /** The mark `key` of `entry` ({@link markSlots}) while its marks answer for its message ({@link marksAnswerForMessage}). */

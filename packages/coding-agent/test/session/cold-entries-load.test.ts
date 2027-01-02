@@ -101,7 +101,11 @@ async function openWithPass(file: string, pass: (byId: Map<string, SessionEntry>
 		return boundary;
 	});
 	try {
-		return await SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
+		const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		expect(passed).toBe(true);
+		return manager;
 	} finally {
 		vi.restoreAllMocks();
 	}

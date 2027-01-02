@@ -821,40 +821,45 @@ describe("a history read of a long session", () => {
 			});
 		}
 
-		it("renders each range of a running session as the whole build does, with the call the run still executes", async () => {
-			const { session: reader } = await start(rangeShapesSession());
-			const prompts = RANGE_SHAPES_PROMPTS + 1;
-			// The run's prompt and its reply with two calls, one answered and one that still runs; the call "cut" an
-			// earlier run left open stays out.
-			const prompt = { role: "user", content: `fourteenth ${BODY}`, timestamp: Date.now() } satisfies UserMessage;
-			const reply = assistant(
-				[
-					{ type: "text", text: `a running turn ${BODY}` },
-					{ type: "toolCall", id: "done14", name: "read", arguments: { path: "src/done.ts" } },
-					{ type: "toolCall", id: "running14", name: "bash", arguments: { command: "sleep 7 # still running" } },
-				],
-				"toolUse",
-				Date.now(),
-			);
-			const answer = {
-				role: "toolResult",
-				toolCallId: "done14",
-				toolName: "read",
-				content: [{ type: "text", text: `done ${BODY}` }],
-				isError: false,
-				timestamp: Date.now(),
-			} satisfies ToolResultMessage;
-			reader.agent.state.isStreaming = true;
-			try {
-				for (const message of [prompt, reply, answer])
-					reader.agent.emitExternalEvent({ type: "message_end", message });
-				await reader.settleInFlightMessagePersistence();
-				const full = onePassText(reader, { ...BARE, detail: "full" });
-				expect(full).toContain("fourteenth");
-				expect(full).toContain("still running");
-				expect(full).not.toContain("sleep 99");
-				const builds = vi.spyOn(SessionManager.prototype, "transcriptContextWork");
-				for (const view of VIEWS) {
+		for (const [index, view] of VIEWS.entries()) {
+			it(`renders each range of a running session as the whole build does, with the call the run still executes (view ${index + 1})`, async () => {
+				const { session: reader } = await start(rangeShapesSession());
+				const prompts = RANGE_SHAPES_PROMPTS + 1;
+				// The run's prompt and its reply with two calls, one answered and one that still runs; the call "cut" an
+				// earlier run left open stays out.
+				const prompt = { role: "user", content: `fourteenth ${BODY}`, timestamp: Date.now() } satisfies UserMessage;
+				const reply = assistant(
+					[
+						{ type: "text", text: `a running turn ${BODY}` },
+						{ type: "toolCall", id: "done14", name: "read", arguments: { path: "src/done.ts" } },
+						{
+							type: "toolCall",
+							id: "running14",
+							name: "bash",
+							arguments: { command: "sleep 7 # still running" },
+						},
+					],
+					"toolUse",
+					Date.now(),
+				);
+				const answer = {
+					role: "toolResult",
+					toolCallId: "done14",
+					toolName: "read",
+					content: [{ type: "text", text: `done ${BODY}` }],
+					isError: false,
+					timestamp: Date.now(),
+				} satisfies ToolResultMessage;
+				reader.agent.state.isStreaming = true;
+				try {
+					for (const message of [prompt, reply, answer])
+						reader.agent.emitExternalEvent({ type: "message_end", message });
+					await reader.settleInFlightMessagePersistence();
+					const full = onePassText(reader, { ...BARE, detail: "full" });
+					expect(full).toContain("fourteenth");
+					expect(full).toContain("still running");
+					expect(full).not.toContain("sleep 99");
+					const builds = vi.spyOn(SessionManager.prototype, "transcriptContextWork");
 					for (const turns of ranges(prompts)) {
 						const ranged = { ...view, turns };
 						builds.mockClear();
@@ -863,11 +868,11 @@ describe("a history read of a long session", () => {
 						if (firstTurn(turns, prompts) >= 2)
 							expect({ turns, builds: builds.mock.calls.length }).toEqual({ turns, builds: 0 });
 					}
+				} finally {
+					reader.agent.state.isStreaming = false;
 				}
-			} finally {
-				reader.agent.state.isStreaming = false;
-			}
-		});
+			});
+		}
 
 		it("parses the user messages and the records of the last turns only for a range of the last turns", async () => {
 			const { session } = await start(longSession());

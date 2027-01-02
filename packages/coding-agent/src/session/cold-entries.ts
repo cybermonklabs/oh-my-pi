@@ -66,7 +66,8 @@ import {
 	releaseColdMessageProxy,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
-import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
+import type { ColdEntryStore, ColdRecord } from "./cold-entry-store";
+import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesDataIsValid } from "./context-notes";
 import type { EntryPatchTargets } from "./entry-patches";
 import {
 	readToolExecutionStart,
@@ -75,7 +76,7 @@ import {
 } from "./exit-diagnostics";
 import { forgetConvertMemo } from "./messages";
 import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "./session-context";
-import type { FileEntry, SessionEntry } from "./session-entries";
+import { type FileEntry, type SessionEntry, todoSnapshotPhases, USER_TODO_EDIT_CUSTOM_TYPE } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
 
@@ -834,6 +835,61 @@ function recordColdMarks(entry: SessionEntry): void {
 	}
 }
 
+/** Copy the fields the entry index and cold policy read, leaving every historical body behind. */
+export function policyShellOf(raw: FileEntry): SessionEntry {
+	const shell: Record<string, unknown> = { type: raw.type, id: raw.id, timestamp: raw.timestamp };
+	const message: unknown = raw.type === "message" ? raw.message : undefined;
+	for (const key of ["parentId", "activeLeafId", "copyOf", "customType", "attribution"] as const) {
+		if (!(key in raw)) continue;
+		const value: unknown = (raw as unknown as Record<string, unknown>)[key];
+		if (typeof value === "string" || value === null) shell[key] = value;
+	}
+	if (raw.type === "compaction") {
+		shell.firstKeptEntryId = typeof raw.firstKeptEntryId === "string" ? raw.firstKeptEntryId : undefined;
+		shell.providerReplayThroughEntryId =
+			typeof raw.providerReplayThroughEntryId === "string" ? raw.providerReplayThroughEntryId : undefined;
+		if ("firstKeptEntryIndex" in raw && typeof raw.firstKeptEntryIndex === "number") {
+			shell.firstKeptEntryIndex = raw.firstKeptEntryIndex;
+		}
+		if (isRecord(raw.details) && typeof raw.details.kind === "string") shell.details = { kind: raw.details.kind };
+	} else if (raw.type === "custom") {
+		if (raw.customType === CONTEXT_NOTES_ENTRY_TYPE) {
+			shell.data = contextNotesDataIsValid(raw.data) ? { version: 1, text: "" } : null;
+		} else if (raw.customType === USER_TODO_EDIT_CUSTOM_TYPE && todoSnapshotPhases(raw)) {
+			shell.data = { phases: [] };
+		}
+	} else if (raw.type === "message" && isRecord(message)) {
+		if (message.role === "toolResult" && todoSnapshotPhases(raw)) {
+			shell.message = { role: "toolResult", toolName: "todo", details: { phases: [] } };
+		} else {
+			shell.message = {
+				role: typeof message.role === "string" ? message.role : undefined,
+				attribution: typeof message.attribution === "string" ? message.attribution : undefined,
+				steering: message.steering === true ? true : undefined,
+				customType: typeof message.customType === "string" ? message.customType : undefined,
+				details: isRecord(message.details) && message.details.steering === true ? { steering: true } : undefined,
+			};
+		}
+	} else if (raw.type === "custom_message" && isRecord(raw.details)) {
+		shell.details = { steering: raw.details.steering === true, fromParent: raw.details.fromParent === true };
+	}
+	if (
+		raw.type === "custom_message" ||
+		(raw.type === "message" && isRecord(message) && (message.role === "custom" || message.role === "hookMessage"))
+	) {
+		setHiddenSlot(shell, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(raw));
+		setHiddenSlot(shell, COLD_OPENS_USER_TURN, customMessageOpensUserTurn(raw));
+	}
+	// Only policy and tree readers see the shell. The entry payload is read in the body pass.
+	return shell as unknown as SessionEntry;
+}
+
+/** Advisory checksum of a raw entry's policy inputs. The final boundary decides which bodies stay whole. */
+export function planKeyOf(shell: SessionEntry): number {
+	const marks = shell as SessionEntry & ColdEntryMarkSlots;
+	return Bun.hash.crc32(`${JSON.stringify(shell)}\0${marks[COLD_ROLLOVER_REQUEST]}\0${marks[COLD_OPENS_USER_TURN]}`);
+}
+
 /**
  * Record the marks of cold `entry` from the entry itself, each field the store holds read through its accessor, once
  * it is admitted ({@link marksMayBeRecordedAgain}), which reads no field: a refused entry keeps no mark.
@@ -1248,7 +1304,7 @@ export function convertToColdEntry(
 		if (!kept) store.forgetMaterialized(record);
 	}
 	if (REFUSES_MARK_FIELD_WRITES) refuseMarkFieldWrites(entry);
-	if (options?.paced) paceCollection(data.length);
+	if (options?.paced) store.paceRecord(data.length);
 	return true;
 }
 
@@ -1325,12 +1381,9 @@ export function convertColdEntries(
 }
 
 /**
- * `byId` as the targets of the prune and patch records a load or an adoption
- * of another writer's entries applies: each cold target is made whole first,
- * its images left as blob references ({@link hydrateColdEntry}), since a write
- * through one of its accessors would make it whole with every image read back
- * just before the record replaces them. Each target it makes whole is pushed
- * to `hydrated`.
+ * `byId` as the targets of a live patch or of prune and patch records from another writer. Make each cold target
+ * whole with its images still named by blob references ({@link hydrateColdEntry}), since writing through an
+ * accessor would read back the images the record is about to replace. Each hydrated target is pushed to `hydrated`.
  */
 export function wholeTargetsOf(byId: EntryPatchTargets, hydrated?: SessionEntry[]): EntryPatchTargets {
 	return {

@@ -39,6 +39,11 @@ export function contextNotesRevisionOf(entry: SessionEntry): ContextNotesRevisio
 	return { text: entry.data.text, entryId: entry.id };
 }
 
+/** Whether a notebook record ends the search for a valid revision. */
+export function contextNotesDataIsValid(data: unknown): boolean {
+	return isContextNotesData(data);
+}
+
 /**
  * Returns the latest valid notebook revision visible after the active context-reset boundary.
  * Invalid historical custom entries are ignored so a malformed journal record cannot mask an

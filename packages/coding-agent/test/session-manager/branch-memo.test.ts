@@ -100,6 +100,36 @@ describe("SessionEntryIndex branch memo", () => {
 		expect(visited.size).toBeLessThanOrEqual(4);
 	});
 
+	it("keeps the tree position independent of when a branch with a duplicate ID is first read", () => {
+		const custom = (id: string, parentId: string | null, day: number): SessionEntry => ({
+			type: "custom",
+			customType: "test",
+			id,
+			parentId,
+			timestamp: new Date(Date.UTC(2026, 0, day)).toISOString(),
+		});
+		for (const readBeforeAppend of [true, false]) {
+			const index = new SessionEntryIndex();
+			index.rebuild([
+				custom("root", null, 1),
+				custom("fork", "root", 2),
+				custom("fork", "root", 3),
+				custom("leaf", "fork", 4),
+			]);
+			index.branchView();
+			if (readBeforeAppend) expect(index.treePosition()).toBeUndefined();
+			index.insert({
+				type: "message",
+				id: "prompt",
+				parentId: "leaf",
+				activeLeafId: "leaf",
+				timestamp: new Date(Date.UTC(2026, 0, 5)).toISOString(),
+				message: userMsg("off-branch request"),
+			});
+			expect(index.treePosition()).toEqual({ ahead: 1 });
+		}
+	});
+
 	it("gives the branch, the cut, the compaction count and the tree position a walk gives after generated changes", () => {
 		for (let seed = 1; seed <= 40; seed++) {
 			const rand = random(seed);

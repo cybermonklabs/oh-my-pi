@@ -70,6 +70,8 @@ import {
 	hydrateColdEntry,
 	hydrateKeptEntries,
 	isColdEntry,
+	planKeyOf,
+	policyShellOf,
 	setOwnField,
 	wholeTargetsOf,
 } from "./cold-entries";
@@ -89,12 +91,14 @@ import {
 	type KeptWholeKind,
 	keptWholeKindOf,
 	newestKeptOnPath,
+	PLAN_AFTER_UNCOOLED_BYTES,
 	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
+	UncooledByteCount,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
-import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice } from "./cold-entry-store";
+import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice, CollectionPacer } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction";
 import type { Journal } from "./compaction-summary-entry";
 import { EntryChanges } from "./entry-changes";
@@ -263,6 +267,7 @@ import {
 } from "./session-entry-indexes";
 import { dropOldResumeRecord, holdsOldResumeRecord } from "./old-resume-records";
 import { isOversizedEntry, keepStoredSize } from "./oversized-lines";
+import { applyTargetReplay, replayOperationsByTarget, replayRecordReader } from "./replay-by-target";
 import { addEntryUsage, countedUsage, emptyUsageStatistics, entryUsage, taskUsageFrom } from "./session-usage";
 import {
 	computeDefaultSessionDir,
@@ -894,12 +899,18 @@ export function newestCopiedEntryId(path: readonly SessionEntry[]): string | und
 /** Log slots and id slots an empty {@link SessionEntryIndex} starts with. */
 const MIN_INDEX_SLOTS = 16;
 
+function hashSlotWords(ids: number): number {
+	let capacity = MIN_INDEX_SLOTS;
+	while (ids * 4 > capacity * 3) capacity *= 2;
+	return capacity * 2;
+}
+
 /**
- * `old`, an open-addressed table of (32-bit hash, value) slot pairs with 0 for an empty value, at twice its capacity:
- * each pair moved to the first free slot from its hash.
+ * Resize an open-addressed table of (32-bit hash, value) pairs. Each occupied slot moves to the first free slot from
+ * its hash.
  */
-function grownHashSlots(old: Uint32Array): Uint32Array<ArrayBuffer> {
-	const slots = new Uint32Array(old.length * 2);
+function resizeHashSlots(old: Uint32Array, words: number): Uint32Array<ArrayBuffer> {
+	const slots = new Uint32Array(words);
 	const mask = slots.length / 2 - 1;
 	for (let from = 0; from < old.length; from += 2) {
 		if (old[from + 1] === 0) continue;
@@ -923,6 +934,7 @@ function grownHashSlots(old: Uint32Array): Uint32Array<ArrayBuffer> {
 class BranchPositionArray implements BranchPositions {
 	readonly #firstIndexOf: (id: unknown) => number;
 	#positions: Uint32Array;
+	#initialLength = 0;
 
 	constructor(firstIndexOf: (id: unknown) => number, logLength: number) {
 		this.#firstIndexOf = firstIndexOf;
@@ -933,10 +945,12 @@ class BranchPositionArray implements BranchPositions {
 		const at = this.#firstIndexOf(id);
 		// A log index past the array, of an entry inserted off the branch since it was built, reads undefined.
 		const position = at === -1 ? undefined : this.#positions[at];
-		return position ? position - 1 : undefined;
+		if (!position) return undefined;
+		// Initial positions count from the old leaf. Appended positions are larger and count from the root.
+		return position <= this.#initialLength ? this.#initialLength - position : position - 1;
 	}
 
-	set(id: string, position: number): void {
+	append(id: string, position: number): void {
 		const at = this.#firstIndexOf(id);
 		if (at === -1) return;
 		if (at >= this.#positions.length) {
@@ -945,6 +959,17 @@ class BranchPositionArray implements BranchPositions {
 			this.#positions = grown;
 		}
 		this.#positions[at] = position + 1;
+	}
+
+	/** Record a position during the leaf-to-root walk. False means the walk reached this ID before. */
+	recordFromLeaf(at: number, position: number): boolean {
+		if (this.#positions[at] !== 0) return false;
+		this.#positions[at] = position + 1;
+		return true;
+	}
+
+	finishFromLeaf(length: number): void {
+		this.#initialLength = length;
 	}
 }
 
@@ -985,7 +1010,7 @@ interface BranchMemo extends BranchFacts {
 	};
 }
 
-/** The facts of {@link BranchMemo} found by a walk over `branch`, its positions set in `positions`, which hold none. */
+/** The facts of {@link BranchMemo} found by a walk over `branch`, with its positions already recorded. */
 function branchFactsOf(
 	branch: readonly SessionEntry[],
 	positions: BranchPositionArray,
@@ -995,7 +1020,6 @@ function branchFactsOf(
 	let newestReset = -1;
 	for (let index = 0; index < branch.length; index++) {
 		const entry = branch[index]!;
-		positions.set(entry.id, index);
 		if (entry.type === "compaction") compactions.push(index);
 		else if (entry.type === "reset_boundary") newestReset = index;
 		if (isRolloverRequestEntry(entry)) requests.push(index);
@@ -1066,16 +1090,16 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	 * `2 * i` and the log index plus one at `2 * i + 1`, 0 for an empty slot, doubled past three quarters full. A slot
 	 * whose hash matches answers only when the entry at its log index has the asked id: an entry's id never changes.
 	 */
-	#idSlots = new Uint32Array(MIN_INDEX_SLOTS * 2);
+	#idSlots: Uint32Array<ArrayBuffer>;
 	#stringIds = 0;
 	/** The first log index of each id that is not a string, which a journal's unchecked fields can hold. */
 	#otherIds: Map<unknown, number> | undefined;
 	/** The newest entry of each id inserted more than once. */
 	#latest: Map<unknown, SessionEntry> | undefined;
 	/** At the first log index of an id: the log index plus one of the newest child of that id, 0 for none. */
-	#newestChild = new Uint32Array(MIN_INDEX_SLOTS);
+	#newestChild: Uint32Array<ArrayBuffer>;
 	/** At a child's log index: the log index plus one of the next older child of the same parent id, 0 for none. */
-	#olderSibling = new Uint32Array(MIN_INDEX_SLOTS);
+	#olderSibling: Uint32Array<ArrayBuffer>;
 	/** The log index plus one of the newest entry whose parent is null, 0 for none. */
 	#newestRoot = 0;
 	/**
@@ -1119,6 +1143,28 @@ export class SessionEntryIndex implements SessionEntryLookup {
 		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
 		| undefined;
 
+	constructor(expectedEntries = 0, expectedStringIds = expectedEntries) {
+		this.#idSlots = new Uint32Array(hashSlotWords(expectedStringIds));
+		const linkSlots = Math.max(expectedEntries, MIN_INDEX_SLOTS);
+		this.#newestChild = new Uint32Array(linkSlots);
+		this.#olderSibling = new Uint32Array(linkSlots);
+	}
+
+	get stringIdCount(): number {
+		return this.#stringIds;
+	}
+
+	/** Return surplus storage when the journal read after planning holds fewer entries or IDs. */
+	fitStorage(): void {
+		const idWords = hashSlotWords(this.#stringIds);
+		if (this.#idSlots.length > idWords) this.#idSlots = resizeHashSlots(this.#idSlots, idWords);
+		const linkSlots = Math.max(this.#log.length, MIN_INDEX_SLOTS);
+		if (this.#olderSibling.length > linkSlots * 2) {
+			this.#newestChild = this.#newestChild.slice(0, linkSlots);
+			this.#olderSibling = this.#olderSibling.slice(0, linkSlots);
+		}
+	}
+
 	clear(): void {
 		this.#log = [];
 		this.#idSlots = new Uint32Array(MIN_INDEX_SLOTS * 2);
@@ -1145,9 +1191,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	rebuild(entries: readonly SessionEntry[], each?: (entry: SessionEntry, position: number) => void): void {
 		this.clear();
 		// Sized for every entry up front: the pass below grows no typed storage.
-		let capacity = MIN_INDEX_SLOTS;
-		while (entries.length * 4 > capacity * 3) capacity *= 2;
-		this.#idSlots = new Uint32Array(capacity * 2);
+		this.#idSlots = new Uint32Array(hashSlotWords(entries.length));
 		this.#reserveLinks(entries.length);
 		for (let position = 0; position < entries.length; position++) {
 			const entry = entries[position]!;
@@ -1204,7 +1248,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 			const position = cache.branch.push(entry) - 1;
 			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
 			cache.fromCut?.view.push(entry);
-			cache.positions.set(entry.id, position);
+			cache.positions.append(entry.id, position);
 			if (entry.type === "compaction") cache.compactions.push(position);
 			const kind = keptWholeKindOf(entry);
 			if (kind) cache.newestKept[kind] = position;
@@ -1308,7 +1352,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 		}
 		slots[2 * slot] = hash;
 		slots[2 * slot + 1] = at + 1;
-		if (++this.#stringIds * 8 > slots.length * 3) this.#idSlots = grownHashSlots(slots);
+		if (++this.#stringIds * 8 > slots.length * 3) this.#idSlots = resizeHashSlots(slots, slots.length * 2);
 		return -1;
 	}
 
@@ -1348,9 +1392,9 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	}
 
 	/** The log index plus one of the newest child of `parentId`, 0 for none. */
-	#newestChildOf(parentId: unknown): number {
+	#newestChildOf(parentId: unknown, parentIndex?: number): number {
 		if (parentId === null) return this.#newestRoot;
-		const parent = this.#firstIndexOf(parentId);
+		const parent = parentIndex ?? this.#firstIndexOf(parentId);
 		return parent !== -1 ? this.#newestChild[parent]! : (this.#waiting?.get(parentId) ?? 0);
 	}
 
@@ -1535,8 +1579,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	 * The branches at the parent of `entry` that make it a fork: its own and each sibling whose subtree holds a user
 	 * turn; undefined for fewer than two.
 	 */
-	#forkBranches(entry: SessionEntry): SessionEntry[] | undefined {
-		const newest = this.#newestChildOf(entry.parentId);
+	#forkBranches(entry: SessionEntry, newest = this.#newestChildOf(entry.parentId)): SessionEntry[] | undefined {
 		if (newest === 0 || this.#olderSibling[newest - 1] === 0) return undefined;
 		const branches = this.#childrenOf(entry.parentId).filter(
 			sibling => sibling === entry || this.#withUserTurn.has(sibling.id),
@@ -1706,19 +1749,29 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	#memo(): BranchMemo {
 		let memo = this.#branchCache;
 		if (memo === undefined || memo.generation !== this.#generation || !this.#branchLinksHold(memo)) {
-			const leaf = this.#leaf ? this.get(this.#leaf) : undefined;
-			const branch = leaf ? branchPath(leaf, this) : [];
-			let fork = -1;
-			for (let index = branch.length - 1; index >= 0 && fork === -1; index--) {
-				if (this.#forkBranches(branch[index]!)) fork = index;
+			const positions = new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length);
+			const branch: SessionEntry[] = [];
+			let id = this.#leaf;
+			let at = id ? this.#firstIndexOf(id) : -1;
+			let forkFromLeaf = -1;
+			while (id && at !== -1 && positions.recordFromLeaf(at, branch.length)) {
+				const entry: SessionEntry = this.#latest?.get(id) ?? this.#log[at]!;
+				const position = branch.push(entry) - 1;
+				id = entry.parentId;
+				at = id === null ? -1 : this.#firstIndexOf(id);
+				if (forkFromLeaf === -1 && this.#forkBranches(entry, this.#newestChildOf(id, at))) {
+					forkFromLeaf = position;
+				}
 			}
+			positions.finishFromLeaf(branch.length);
+			branch.reverse();
 			memo = this.#branchCache = {
 				leaf: this.#leaf,
 				generation: this.#generation,
 				linkEpoch: entryLinkEpoch,
 				branch,
-				...branchFactsOf(branch, new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length)),
-				fork,
+				...branchFactsOf(branch, positions),
+				fork: forkFromLeaf === -1 ? -1 : branch.length - 1 - forkFromLeaf,
 			};
 		}
 		return memo;
@@ -1731,8 +1784,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	refreshBranchFacts(): void {
 		const memo = this.#branchCache;
 		if (memo !== undefined && memo.generation === this.#generation) {
-			const positions = new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length);
-			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch, positions) };
+			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch, memo.positions) };
 		}
 	}
 
@@ -1930,6 +1982,7 @@ interface SessionManagerStateSnapshot {
 	oversizedLines: ReadonlySet<string>;
 	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
 	coldStore: ColdEntryStore | undefined;
+	loadPlan: LoadPlanStats | undefined;
 	/** The model the cut was last computed for, which the agent's context was built for. */
 	coldCutModel: Model | undefined;
 	/** The in-place changes of `entries`, which this snapshot shares with the manager that captured it. */
@@ -1954,7 +2007,26 @@ export interface ColdStoreStats {
 	storeBacking: ColdStoreBacking | null;
 	/** Bytes of the compressed blocks of records the store keeps in memory. */
 	compressedBytes: number;
+	/** How the metadata pass matched the body pass, or null when the load ran in one pass. */
+	loadPlan: LoadPlanStats | null;
 }
+
+interface LoadPlanStats {
+	readonly entries: number;
+	readonly disagreements: number;
+	readonly abandoned: boolean;
+	readonly stoppedAt: number | null;
+}
+
+interface LoadPlan {
+	readonly migrationMode: number;
+	/** Advisory keys by position in the body pass, taken before migration assigns ids. */
+	readonly keys: Uint32Array;
+	readonly cold: Uint8Array;
+	readonly stringIds: number;
+}
+
+const NEEDS_PLAN = Symbol("needsLoadPlan");
 
 /** Options of {@link SessionManager.buildSessionContext}. */
 export interface SessionContextBuildOptions extends BuildSessionContextOptions {
@@ -1976,6 +2048,7 @@ interface LoadedTranscript extends SessionFileVisit {
 	/** The entry indexes, noted in the load's pass ({@link SessionManager.entryIndex}). */
 	entryIndexes: EntryIndexes;
 	coldStore: ColdEntryStore | undefined;
+	plan: LoadPlanStats | undefined;
 	/** Whether a migration changed the entries, so the file needs a rewrite. */
 	migrated: boolean;
 	/** Whether stale replay metadata was stripped from an assistant entry. */
@@ -3140,6 +3213,7 @@ export class SessionManager {
 	readonly #coldStoreEnabled: boolean;
 	/** The store new cold entries go to; created when the first entry turns cold. */
 	#coldStore: ColdEntryStore | undefined;
+	#loadPlan: LoadPlanStats | undefined;
 	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
 	#coldStoreBytesChecked = 0;
 	#unsubscribeColdStoreNotice: (() => void) | undefined;
@@ -7715,6 +7789,7 @@ export class SessionManager {
 		this.#journal = {};
 		this.#index.clear();
 		this.#resetColdCut(undefined, false);
+		this.#loadPlan = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#editsUnpublished = false;
@@ -8239,6 +8314,7 @@ export class SessionManager {
 			entryChanges: this.#entryChanges,
 			leafId: this.#index.leafId(),
 			coldStore: this.#coldStore,
+			loadPlan: this.#loadPlan,
 			coldCutModel: this.#coldCutModel,
 		};
 	}
@@ -8366,6 +8442,7 @@ export class SessionManager {
 			? durableFrontier(this.#entriesGeneration, snapshot.durable.count, snapshot.durable.size)
 			: undefined;
 		this.#adoptColdStore(snapshot.coldStore);
+		this.#loadPlan = snapshot.loadPlan;
 		// A rollback leaves the agent's context the one built for this model (a
 		// switch restores it, a move keeps it), so the cut `#applyEntries` marked
 		// stale, recomputed at the next build or recool, keeps whole what that
@@ -9434,22 +9511,15 @@ export class SessionManager {
 		this.#index = loaded.index;
 		this.#entryIndexes = loaded.entryIndexes;
 		this.#resetColdCut(loaded.coldStore, false);
+		this.#loadPlan = loaded.plan;
 		warnRepairedMessages(loaded.repairedMessages);
 	}
 
 	/**
-	 * Stream the session at `filePath` into memory one entry at a time, so the
-	 * transcript is never held whole: each entry is migrated, its usage
-	 * completed, adapted for a fork and indexed. When the stream reaches a
-	 * compaction, the entries before its kept start that are not kept whole by
-	 * kind are written to a new cold store; the entries since stay whole until
-	 * a later compaction or the end of the stream decides, so a session with no
-	 * compaction and no other branch writes nothing. After the stream the cut
-	 * is computed for the leaf, the entries it keeps whole are made whole
-	 * again, stale replay metadata is stripped (after any load-time pass, so
-	 * from what the passes left), every other entry still whole goes to the
-	 * store (an entry off the leaf's path, or one a pass or the stripping made
-	 * whole), and the whole entries' blob references are resolved.
+	 * Start in one pass, offering older entries to the cold store as compactions move the cut. If the parsed bytes
+	 * past the last entry offered exceed the limit, discard that pass. A pass over the entry metadata then plans
+	 * which bodies to store as the next pass reads them. The final boundary decides which entries stay whole,
+	 * including when the transcript changed between the two reads.
 	 *
 	 * A full rewrite or delete that replaced the transcript mid-read
 	 * (`SessionReadConflictError`) makes the whole load run again from its
@@ -9459,6 +9529,7 @@ export class SessionManager {
 	 * the next one.
 	 */
 	#loadTranscript(filePath: string, options: TranscriptLoadOptions): Promise<LoadedTranscript> {
+		let planned = false;
 		return retryRacedRead(async () => {
 			// A current-version file whose first entry has no id may predate ids
 			// altogether; only a pass over every entry tells (see migrateToCurrentVersion).
@@ -9466,8 +9537,17 @@ export class SessionManager {
 			// says nothing about the one read next.
 			let unindexed: boolean | undefined;
 			for (;;) {
-				const loaded = await this.#streamTranscript(filePath, options, unindexed);
-				if (loaded) return loaded;
+				const collection = planned ? new CollectionPacer(process.memoryUsage().heapUsed) : undefined;
+				const loaded = await this.#streamTranscript(filePath, options, unindexed, collection);
+				if (loaded === NEEDS_PLAN) {
+					planned = true;
+					continue;
+				}
+				if (loaded) {
+					// The transcript load has released its temporary parse and plan data.
+					collection?.finish();
+					return loaded;
+				}
 				unindexed = await this.#transcriptIsUnindexed(filePath, options);
 			}
 		});
@@ -9478,12 +9558,14 @@ export class SessionManager {
 		filePath: string,
 		options: TranscriptLoadOptions,
 		visit: (entry: FileEntry) => void | boolean,
+		onParseBatch?: (start: number, end: number, values: number) => void,
 	): Promise<SessionFileVisit> {
 		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
 		return visitSessionFile(filePath, this.#storage, visit, {
 			throwIfMissing: options.throwIfMissing,
 			contentSnapshotBytes: options.contentSnapshotBytes,
 			refresh: options.refresh,
+			onParseBatch,
 		});
 	}
 
@@ -9498,6 +9580,67 @@ export class SessionManager {
 		return count.unindexed;
 	}
 
+	/** Find the cold positions from policy fields alone, in the order the body pass inserts them. */
+	async #planTranscript(
+		filePath: string,
+		options: TranscriptLoadOptions,
+		unindexed: boolean | undefined,
+		collection: CollectionPacer,
+	): Promise<LoadPlan | undefined> {
+		let header: SessionHeader | undefined;
+		let migration: SessionEntryMigration | undefined;
+		let needsIndexCheck = false;
+		const count = unindexed === undefined ? undefined : new UnindexedCount();
+		const keys: number[] = [];
+		const shells: SessionEntry[] = [];
+		await this.#visitTranscript(
+			filePath,
+			{ ...options, contentSnapshotBytes: undefined },
+			raw => {
+				if (!header) {
+					header = raw as SessionHeader;
+					return;
+				}
+				if (!migration) {
+					if (SessionManager.#needsIndexCheck(header, raw, unindexed)) {
+						needsIndexCheck = true;
+						return false;
+					}
+					migration = new SessionEntryMigration(header, unindexed ?? false);
+					migration.migrate(header);
+				}
+				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
+				const shell = policyShellOf(raw);
+				const key = planKeyOf(shell);
+				// Migrate the shell itself. A legacy kept index can name a future record and update this shell later.
+				migration.migrate(shell);
+				if (raw.type === "session" && options.fork) return;
+				keys.push(key);
+				shells.push(shell);
+			},
+			(start, end) => {
+				collection.noteParsed(end - start);
+				collection.pace(end - start);
+			},
+		);
+		if (needsIndexCheck) return undefined;
+		if (count && count.unindexed !== unindexed) throw new SessionReadConflictError(filePath);
+		const index = new SessionEntryIndex();
+		index.rebuild(shells);
+		const path = index.branchView();
+		const rules = coldRules(path, undefined, index.branchFacts());
+		return {
+			migrationMode: (migration ?? new SessionEntryMigration(header, unindexed ?? false)).mode,
+			keys: Uint32Array.from(keys),
+			cold: coldBoundaryUnder(shells, path, rules).cold,
+			stringIds: index.stringIdCount,
+		};
+	}
+
+	static #needsIndexCheck(header: SessionHeader, first: FileEntry, unindexed: boolean | undefined): boolean {
+		return unindexed === undefined && (header.version ?? 1) >= 2 && (first.type === "session" || lacksEntryId(first));
+	}
+
 	/**
 	 * One streamed pass of {@link #loadTranscript}. Returns undefined, having
 	 * kept nothing, when `unindexed` is still unknown and the file needs it.
@@ -9510,7 +9653,17 @@ export class SessionManager {
 		filePath: string,
 		options: TranscriptLoadOptions,
 		unindexed: boolean | undefined,
-	): Promise<LoadedTranscript | undefined> {
+		collection: CollectionPacer | undefined,
+	): Promise<LoadedTranscript | typeof NEEDS_PLAN | undefined> {
+		const planned = collection !== undefined;
+		const plan = collection ? await this.#planTranscript(filePath, options, unindexed, collection) : undefined;
+		if (planned && !plan) return undefined;
+		const coldWrite = { imagesExternalized: true, paced: true };
+		let active = plan;
+		let stoppedAt: number | null = null;
+		const uncooled = !planned && this.#coldStoreEnabled ? new UncooledByteCount() : undefined;
+		let wholeBatchBytes = 0;
+		let needsPlan = false;
 		const fork = options.fork;
 		let header: SessionHeader | undefined;
 		let migration: SessionEntryMigration | undefined;
@@ -9535,22 +9688,30 @@ export class SessionManager {
 		// the blob tier's pass reads them, so without a tier none are collected.
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
 		const entries: SessionEntry[] = [];
-		const index = new SessionEntryIndex();
+		const index = new SessionEntryIndex(plan?.keys.length, plan?.stringIds);
 		// Fresh entry indexes, noted in this pass and adopted with the entries.
 		const indexes = freshEntryIndexes(entries);
 		const intake: {
 			store: ColdEntryStore | undefined;
-			/** Entries before this index were offered to the store by a compaction's kept start. */
+			/** Entries before this position were offered to the store, or visited with a plan that stopped here. */
 			cooled: number;
 			/** Entries carrying replay metadata a resume strips, sanitized once the load-time passes ran. */
-			unsanitized: SessionEntry[];
+			unsanitized: Set<SessionEntry>;
 		} = {
 			store: undefined,
 			cooled: 0,
-			unsanitized: [],
+			unsanitized: new Set(),
+		};
+		const stopPlan = (position: number): void => {
+			active = undefined;
+			stoppedAt = position;
+			intake.cooled = position;
 		};
 		const openStore = () => {
-			intake.store ??= ColdEntryStore.open(this.#blobs);
+			if (!intake.store) {
+				intake.store = ColdEntryStore.open(this.#blobs);
+				intake.store.setLoadCollection(collection);
+			}
 			return intake.store;
 		};
 		const startMigration = (current: SessionHeader): SessionEntryMigration => {
@@ -9573,15 +9734,12 @@ export class SessionManager {
 					return;
 				}
 				if (!migration) {
-					if (
-						unindexed === undefined &&
-						(header.version ?? 1) >= 2 &&
-						(raw.type === "session" || lacksEntryId(raw))
-					) {
+					if (SessionManager.#needsIndexCheck(header, raw, unindexed)) {
 						needsIndexCheck = true;
 						return false;
 					}
 					migration = startMigration(header);
+					if (active && migration.mode !== active.migrationMode) stopPlan(0);
 				}
 				// An entry with an id already contradicts a body without ids.
 				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
@@ -9594,6 +9752,7 @@ export class SessionManager {
 				// (readRecordDigest) keep none.
 				const base =
 					raw.type === "session" || migration.needed || fork ? undefined : readRecordDigest(loadedForm(raw));
+				const key = active ? planKeyOf(policyShellOf(raw)) : undefined;
 				migration.migrate(raw);
 				if (raw.type === "session" && fork) return;
 				const entry = raw as SessionEntry;
@@ -9612,23 +9771,57 @@ export class SessionManager {
 					entry.message.role === "assistant" &&
 					sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message) !== entry.message
 				) {
-					intake.unsanitized.push(entry);
+					intake.unsanitized.add(entry);
 				}
 				entries.push(entry);
+				uncooled?.notePushed();
 				index.insert(entry);
 				noteEntry(indexes, entry, entries.length - 1);
 				// Before the entry can go cold: the blobs it names, which the open writes back and references.
 				if (named) collectBlobRefNames(entry, named);
-				if (this.#coldStoreEnabled && entry.type === "compaction") {
+				if (active) {
+					const position = entries.length - 1;
+					if (position >= active.keys.length || active.keys[position] !== key) stopPlan(position);
+					else if (active.cold[position] === 1) {
+						convertToColdEntry(entry, openStore, coldWrite);
+					}
+				}
+				// A planned batch that keeps bodies also allocates temporary parse and key data.
+				// Count the batch once, even when it has no cold writes to pace collection.
+				if (wholeBatchBytes > 0 && !isColdEntry(entry)) {
+					collection?.pace(wholeBatchBytes);
+					wholeBatchBytes = 0;
+				}
+				if (!active && this.#coldStoreEnabled && entry.type === "compaction") {
 					const keptStart = streamedKeptStart(entries, entry, intake.cooled, id => index.has(id));
 					for (; intake.cooled < keptStart; intake.cooled++) {
 						const older = entries[intake.cooled]!;
 						if (coldKindOf(older).wholeByKind) continue;
-						convertToColdEntry(older, openStore, { imagesExternalized: true, paced: true });
+						convertToColdEntry(older, openStore, coldWrite);
 					}
 				}
+				if (uncooled && uncooled.uncooled(intake.cooled) > PLAN_AFTER_UNCOOLED_BYTES) {
+					needsPlan = true;
+					return false;
+				}
 			};
-			const visited = await this.#visitTranscript(filePath, options, visit);
+			const visited = await this.#visitTranscript(
+				filePath,
+				options,
+				visit,
+				uncooled
+					? (start, end, values) => uncooled.noteBatch(start, end, values)
+					: plan
+						? (start, end) => {
+								wholeBatchBytes = end - start;
+								collection?.noteParsed(wholeBatchBytes);
+							}
+						: undefined,
+			);
+			if (needsPlan) {
+				intake.store?.close();
+				return NEEDS_PLAN;
+			}
 			if (needsIndexCheck) {
 				intake.store?.close();
 				return undefined;
@@ -9637,31 +9830,61 @@ export class SessionManager {
 				throw new SessionReadConflictError(filePath);
 			}
 			if (header && !migration) migration = startMigration(header);
+			if (active && entries.length < active.keys.length) stopPlan(entries.length);
+			if (plan) index.fitStorage();
 			index.settleLeaf(entries);
-			const boundary = this.#coldStoreEnabled
-				? coldBoundary(entries, index.branchView(), undefined, index.branchFacts())
-				: undefined;
+			const path = this.#coldStoreEnabled ? index.branchView() : [];
+			const facts = this.#coldStoreEnabled ? index.branchFacts() : undefined;
+			const boundary = facts ? coldBoundary(entries, path, undefined, facts) : undefined;
+			let planStats: LoadPlanStats | undefined;
+			if (plan && boundary) {
+				let disagreements = 0;
+				for (let position = 0; position < Math.min(entries.length, plan.keys.length); position++) {
+					if (plan.cold[position] !== boundary.cold[position]) disagreements++;
+				}
+				planStats = {
+					entries: plan.keys.length,
+					disagreements,
+					abandoned: stoppedAt !== null && stoppedAt < plan.keys.length,
+					stoppedAt,
+				};
+			}
 			if (boundary) hydrateKeptEntries(entries, boundary, { resolveBlobs: false });
-			// Prune records, then patch records, apply after migration, to targets
-			// made whole without their images (wholeTargetsOf); convertColdEntries
-			// below returns those to the store.
+			const operations = replayOperationsByTarget(entries);
+			const rules = facts && operations.size > 0 ? coldRules(path, undefined, facts) : undefined;
 			const replayed = new Set<SessionEntry>();
-			const targets = targetsNoting(wholeTargetsOf(index), replayed);
-			applyToolResultPrunes(entries, targets);
-			applyEntryPatches(entries, targets);
-			// Sanitize after the load-time passes, as a load of the whole transcript
-			// does, since a pass can change what an entry replays: every whole entry,
-			// and each entry the stream found replay metadata on, made whole for it.
-			for (const entry of intake.unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
-			for (const entry of entries) {
-				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) {
-					sanitized = true;
-					replayed.add(entry);
+			const readReplayRecord = replayRecordReader(entries);
+			// Run every operation for one target before returning it to the store, so no intermediate body is kept.
+			for (const [id, replay] of operations) {
+				const target = index.get(id);
+				if (target) {
+					hydrateColdEntry(target, { resolveBlobs: false });
+					replayed.add(target);
+				}
+				applyTargetReplay(readReplayRecord, target, replay);
+				if (!target) continue;
+				// Replay changed this entry from its stored form, even if it goes cold again here.
+				this.#storedBases.delete(target);
+				if (intake.unsanitized.delete(target) && SessionManager.#sanitizeLoadedEntry(target)) sanitized = true;
+				const position = facts?.positions.get(id);
+				const onPath = position !== undefined && path[position] === target ? position : undefined;
+				if (rules && belongsColdUnder(rules, target, onPath)) {
+					replayed.delete(target);
+					noteChanged(indexes, [target]);
+					convertToColdEntry(target, openStore, coldWrite);
 				}
 			}
+			// Patches can change a turn's content. Strip stale replay metadata once its content is final.
+			for (const entry of intake.unsanitized) {
+				const wasCold = hydrateColdEntry(entry, { resolveBlobs: false });
+				if (SessionManager.#sanitizeLoadedEntry(entry)) {
+					sanitized = true;
+					this.#storedBases.delete(entry);
+					noteChanged(indexes, [entry]);
+				}
+				if (wasCold) convertToColdEntry(entry, openStore, coldWrite);
+			}
 			noteChanged(indexes, replayed);
-			// A replayed patch or prune and a repair changed them from their lines: no base until this manager writes them.
-			for (const entry of replayed) this.#storedBases.delete(entry);
 			// Put in the store every entry the boundary leaves cold that the load
 			// holds whole: one the stream kept whole after the newest compaction's
 			// kept start that the leaf's path leaves, and one a load-time pass
@@ -9678,12 +9901,13 @@ export class SessionManager {
 				entries.filter(entry => !isColdEntry(entry)),
 				this.#blobs,
 				fork ? undefined : filePath,
-				{ collected: named, transcript: entries },
+				{ collected: named, transcript: entries, ownsEntries: !options.preloaded },
 			);
 			if (intake.store && !entries.some(isColdEntry)) {
 				intake.store.close();
 				intake.store = undefined;
 			}
+			intake.store?.setLoadCollection(undefined);
 			return {
 				...visited,
 				header: visited.invalidHeader ? undefined : header,
@@ -9691,6 +9915,7 @@ export class SessionManager {
 				index,
 				entryIndexes: indexes,
 				coldStore: intake.store,
+				plan: planStats,
 				migrated: migration?.needed ?? false,
 				sanitized,
 				repairedMessages,
@@ -12351,6 +12576,7 @@ export class SessionManager {
 		this.#index.clear();
 		if (this.#closeLeftColdStore) this.#releaseColdStore();
 		this.#resetColdCut(undefined, false);
+		this.#loadPlan = undefined;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 		// With its entries gone there is nothing left to send.
@@ -14502,6 +14728,7 @@ export class SessionManager {
 			storeInMemory: store?.inMemory ?? false,
 			storeBacking: store?.backing ?? null,
 			compressedBytes: store?.compressedBytes ?? 0,
+			loadPlan: this.#loadPlan ?? null,
 		};
 	}
 
@@ -15233,6 +15460,7 @@ export class SessionManager {
 		manager.#countedUsageEdits = manager.#entryChanges.usageEdits;
 		manager.#entryIndexes = loaded.entryIndexes;
 		manager.#resetColdCut(loaded.coldStore, false);
+		manager.#loadPlan = loaded.plan;
 		if (options?.repairInterruptedTail) {
 			const repairedFrom = history.length;
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());

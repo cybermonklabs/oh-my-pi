@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 type Mode = "synchronous" | "asynchronous";
 const MODES: Mode[] = ["synchronous", "asynchronous"];
@@ -37,6 +38,18 @@ function entry(images: ImageContent[], details: Record<string, unknown> = {}): S
 async function hydrate(mode: Mode, entries: SessionMessageEntry[], store: BlobStore): Promise<void> {
 	if (mode === "synchronous") resolveBlobRefsInEntriesSync(entries, store);
 	else await resolveBlobRefsInEntries(entries, store);
+}
+
+function blobTier(overrides: Partial<SessionBlobTier> = {}): SessionBlobTier {
+	return {
+		store: () => {},
+		sizes: async () => new Map(),
+		read: async () => {},
+		repair: async () => 0,
+		reference: async () => {},
+		sweep: async () => ({ candidates: 0, deleted: 0, bytes: 0 }),
+		...overrides,
+	};
 }
 
 const spyRead = (mode: Mode, store: BlobStore) => vi.spyOn(store, mode === "synchronous" ? "getSync" : "get");
@@ -80,6 +93,86 @@ describe("session image blob hydration", () => {
 			expect(details.empty.images.map(value => value.data)).toEqual(["", ""]);
 		},
 	);
+
+	it("walks a blob-free body once when resolving with a backing tier", async () => {
+		using tempDir = TempDir.createSync("session-blob-dedup-tier-");
+		const store = new BlobStore(tempDir.path(), blobTier());
+		let reads = 0;
+		const message = entry([], {
+			get text() {
+				reads++;
+				return "A tool result without a blob reference.";
+			},
+		});
+
+		await resolveBlobRefsInEntries([message], store, undefined, { ownsEntries: true });
+
+		expect(reads).toBe(1);
+	});
+
+	it("resolves current caller-owned image data after a pending tier lookup", async () => {
+		using tempDir = TempDir.createSync("session-blob-dedup-mutable-");
+		const bytes = Buffer.from([0, 1, 2, 3]);
+		const hash = new Bun.SHA256().update(bytes).digest("hex");
+		const ref = `blob:sha256:${hash}`;
+		const inlineData = "BAUGBw==";
+		const replaced = image(ref);
+		const added = image(inlineData);
+		const started = Promise.withResolvers<boolean>();
+		const release = Promise.withResolvers<void>();
+		const tier = blobTier({
+			async sizes(hashes) {
+				if (!hashes.includes(hash)) return new Map();
+				started.resolve(true);
+				await release.promise;
+				return new Map([[hash, bytes.length]]);
+			},
+			async read(hashes, visit) {
+				if (hashes.includes(hash)) await visit(hash, bytes);
+			},
+		});
+		const store = new BlobStore(tempDir.path(), tier);
+		const hydration = resolveBlobRefsInEntries([entry([replaced, added])], store);
+		try {
+			expect(await Promise.race([started.promise, hydration.then(() => false)])).toBe(true);
+			replaced.data = inlineData;
+			added.data = ref;
+		} finally {
+			release.resolve();
+			await hydration;
+		}
+
+		expect(replaced.data).toBe(inlineData);
+		expect(added.data).toBe("AAECAw==");
+	});
+
+	it("contains errors thrown while discovering blobs for the background retry", async () => {
+		using tempDir = TempDir.createSync("session-blob-dedup-retry-");
+		const store = new BlobStore(tempDir.path(), blobTier());
+		const { ref } = store.putSync(Buffer.from([0, 1, 2, 3]));
+		const cached = image(ref);
+		const missingRef = `blob:sha256:${"a".repeat(64)}`;
+		const missing = image(missingRef);
+		const discoveryError = new Error("retry discovery failed");
+		const message = entry([cached, missing], {
+			get text() {
+				// The initial discovery finishes before the cached image is hydrated.
+				if (cached.data !== ref) throw discoveryError;
+				return "";
+			},
+		});
+		const warn = vi.spyOn(logger, "warn");
+
+		expect(() => resolveBlobRefsInEntriesSync([message], store)).not.toThrow();
+		expect(cached.data).toBe("AAECAw==");
+		expect(missing.data).toBe(missingRef);
+
+		// Let the retry's promise chain report the discovery error.
+		await setImmediate();
+		expect(warn).toHaveBeenCalledWith("Restoring the missing blobs of adopted session entries failed", {
+			error: discoveryError.message,
+		});
+	});
 
 	it("bounds concurrent reads of distinct images while sharing pending resolutions", async () => {
 		using tempDir = TempDir.createSync("session-blob-dedup-concurrency-");

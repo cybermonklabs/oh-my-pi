@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -35,12 +36,10 @@ export function transcript(id: string, cwd: string) {
 }
 export function hidden(cwd: string) {
 	const title = JSON.stringify({ type: "title", v: 1, title: "t", updatedAt: "t0", pad: "" }) + "\n";
-	return (
-		title +
-		header(Y, cwd, "p".repeat(256 - Buffer.byteLength(title + header(Y, cwd)))) +
-		header(X, cwd) +
-		turn("physical turn")
-	);
+	// The title update overwrites the decoy header. The adopted header keeps the workspace path.
+	const decoyCwd = Buffer.byteLength(title + header(Y, cwd)) <= SESSION_TITLE_SLOT_BYTES ? cwd : "/";
+	const padding = SESSION_TITLE_SLOT_BYTES - Buffer.byteLength(title + header(Y, decoyCwd));
+	return title + header(Y, decoyCwd, "p".repeat(padding)) + header(X, cwd) + turn("physical turn");
 }
 export async function fixture(scope: AsyncDisposableStack, kind: string, url: string) {
 	const tmp = scope.adopt(TempDir.createSync("@sol8-"), t => t.remove());

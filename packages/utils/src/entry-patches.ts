@@ -310,6 +310,25 @@ export function entryPatchTargetId(entry: object): string | undefined {
 	return typeof entry.id === "string" ? entry.id : undefined;
 }
 
+/** Apply one validated patch to its target, reporting a missing entry or a patch that does not fit. */
+export function applyEntryPatchTo<E extends object>(
+	record: EntryPatchRecord,
+	patch: EntryPatch,
+	target: E | undefined,
+	hooks: EntryPatchHooks<E>,
+): boolean {
+	if (!target) {
+		hooks.onSkip?.({ reason: "missing-target", recordId: recordIdOf(record), entryId: patch.entryId });
+		return false;
+	}
+	if (!entryAcceptsPatch(target, patch)) {
+		hooks.onSkip?.({ reason: "misfit", recordId: recordIdOf(record), entryId: patch.entryId });
+		return false;
+	}
+	setPatchedFields(target, patch, hooks);
+	return true;
+}
+
 /** Apply records in file order; malformed records, missing targets and misfits are reported and skipped. */
 export function applyEntryPatches<E extends object>(
 	entries: readonly E[],
@@ -326,17 +345,7 @@ export function applyEntryPatches<E extends object>(
 		}
 		lookup ??= entriesById(entries);
 		for (const patch of patches) {
-			const target = lookup.get(patch.entryId);
-			if (!target) {
-				options.onSkip?.({ reason: "missing-target", recordId: recordIdOf(entry), entryId: patch.entryId });
-				continue;
-			}
-			if (!entryAcceptsPatch(target, patch)) {
-				options.onSkip?.({ reason: "misfit", recordId: recordIdOf(entry), entryId: patch.entryId });
-				continue;
-			}
-			setPatchedFields(target, patch, options);
-			changed = true;
+			if (applyEntryPatchTo(entry, patch, lookup.get(patch.entryId), options)) changed = true;
 		}
 	}
 	return changed;
