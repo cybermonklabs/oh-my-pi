@@ -12219,7 +12219,8 @@ pub fn try_block_interrupt(vp: &Vproc) -> i64 {
 		.rev()
 		.flat_map(|f| f.loops.iter().rev())
 		.find_map(|r| match r.kind {
-			LoopKind::Try { always: true, interrupt, .. } => Some(interrupt),
+			// MUTANT: the always-list reads no interrupt.
+			LoopKind::Try { always: true, interrupt: _, .. } => Some(0),
 			_ => None,
 		})
 		.unwrap_or_else(|| vp.zsh.as_ref().and_then(|z| z.try_interrupt).unwrap_or(-1))
