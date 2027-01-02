@@ -1067,8 +1067,7 @@ fn wline(out: &mut impl Write, line: std::fmt::Arguments<'_>) -> Result<(), Stri
 }
 
 /// Diffs one pair of already-read inputs. `prefix` is the `diff -r A/x B/x`
-/// line emitted before per-pair output in directory mode ([`PairPrefix`],
-/// written from the two names, so it holds no bytes beside the pair).
+/// line emitted before per-pair output in directory mode.
 ///
 /// The pair is held beside the `beside` bytes diff holds already (the names
 /// and paths of a directory walk), and all diff holds for it counts against
@@ -1083,7 +1082,7 @@ fn diff_pair(
 	bytes_b: &[u8],
 	mtime_b: Option<SystemTime>,
 	opts: Options<'_>,
-	prefix: Option<PairPrefix<'_>>,
+	prefix: Option<&str>,
 	beside: usize,
 	out: &mut impl Write,
 ) -> Result<bool, String> {
@@ -1401,26 +1400,10 @@ fn write_context_format(
 }
 
 /// The `diff [-r] A/x B/x` line printed before each differing pair in
-/// directory mode. It is written from the two names when the pair's output
-/// starts and is never made as a string, so it holds no bytes beside the
-/// pair: a pair that fits the room with its reads and its comparison is
-/// compared whatever the length of its names.
-#[derive(Clone, Copy)]
-struct PairPrefix<'a> {
-	name_a: &'a Path,
-	name_b: &'a Path,
-	recursive: bool,
-}
-
-impl std::fmt::Display for PairPrefix<'_> {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let flag = if self.recursive { " -r" } else { "" };
-		write!(f, "diff{flag} {} {}", self.name_a.display(), self.name_b.display())
-	}
-}
-
-fn pair_prefix<'a>(name_a: &'a Path, name_b: &'a Path, opts: Options<'_>) -> PairPrefix<'a> {
-	PairPrefix { name_a, name_b, recursive: opts.recursive }
+/// directory mode.
+fn pair_prefix(name_a: &Path, name_b: &Path, opts: Options<'_>) -> String {
+	let flag = if opts.recursive { " -r" } else { "" };
+	format!("diff{flag} {} {}", name_a.display(), name_b.display())
 }
 
 /// True when a directory entry's base name matches an `-x` glob.
@@ -1577,6 +1560,7 @@ fn diff_dirs(
 					.and_then(|mut file| read_held(&mut file, held + bytes_a.capacity(), limit))
 					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
+				let beside = held.saturating_add(prefix.capacity());
 				differed |= diff_pair(
 					&child_name_a,
 					&bytes_a,
@@ -1585,8 +1569,8 @@ fn diff_dirs(
 					&bytes_b,
 					mb.modified().ok(),
 					opts,
-					Some(prefix),
-					held,
+					Some(&prefix),
+					beside,
 					out,
 				)?;
 			},
@@ -1604,6 +1588,7 @@ fn diff_dirs(
 						.and_then(|mut file| read_held(&mut file, held, limit))
 						.map_err(|err| format!("{}: {}", present_name.display(), strip_errno(&err)))?;
 					let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
+					let beside = held.saturating_add(prefix.capacity());
 					let present_mtime = meta.modified().ok();
 					let epoch = Some(SystemTime::UNIX_EPOCH);
 					let (ba, bb, mta, mtb): (&[u8], &[u8], _, _) = if in_a {
@@ -1619,8 +1604,8 @@ fn diff_dirs(
 						bb,
 						mtb,
 						opts,
-						Some(prefix),
-						held,
+						Some(&prefix),
+						beside,
 						out,
 					)?;
 				} else {
