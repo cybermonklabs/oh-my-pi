@@ -2633,7 +2633,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.lastIntent = intent;
 				}
 				// A yield of a run this drive's prompt waits out is none of this drive's: it defers no budget check.
-				if (event.toolName === "yield" && !yieldCalled && !foreignRunOpen) {
+				if (event.toolName === "yield" && !yieldCalled) {
 					yieldCallPending = true;
 				}
 				// Reset any prior in-flight task snapshot so we don't show stale
