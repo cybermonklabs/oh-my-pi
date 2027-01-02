@@ -2253,8 +2253,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #maintenance: SessionMaintenance;
 
-	// Branch summarization state
-	#branchSummaryAbortController: AbortController | undefined = undefined;
+	// Branch summarization state: the summary work of each /tree move still running, a move a hook runs inside another
+	// included. Each move adds its own controller and removes it when its summary work ends, at every exit at the latest.
+	readonly #branchSummaryAbortControllers = new Set<AbortController>();
 
 	readonly #handoff: SessionHandoff;
 
@@ -2576,6 +2577,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
 	#projectMoveInput?: PromiseWithResolvers<void>;
+	/**
+	 * One hold per /tree move between its first leaf move and the install of the history it runs on: new input, queued
+	 * follow-ups and peers' wakes wait for it.
+	 */
+	readonly #treeMoveInputHolds = new Set<PromiseWithResolvers<void>>();
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
 	readonly #independentMoveWriter = new ProjectMoveWriter();
@@ -6349,7 +6355,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return false;
 	}
 
-	/** Whether input that arrives now waits for a plugin reload or a project move before it is admitted. */
+	/** Whether input that arrives now waits for a plugin reload, a project move or a /tree move's install. */
 	get isInputBlocked(): boolean {
 		return this.#inputBlocked !== undefined;
 	}
@@ -6521,11 +6527,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * What new input waits for: a project move, or a reload swapping extensions. Extensions being
-	 * restarted may submit from their own handlers, which would deadlock on the reload that runs them.
+	 * What new input waits for: a project move, a /tree move that has moved the leaf and not yet installed the history
+	 * of the branch it is on, or a reload swapping extensions. Extensions being restarted may submit from their own
+	 * handlers, which would deadlock on the reload that runs them.
 	 */
 	get #inputBlocked(): Promise<void> | undefined {
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise;
+		const treeMove = this.#treeMoveInputHolds.values().next().value;
+		if (treeMove) return treeMove.promise;
 		return this.#reloadScope.getStore() === this.#reloadGate ? undefined : this.#reloadGate;
 	}
 
@@ -21746,7 +21755,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.isBackgroundCompacting ||
 				this.isRetrying ||
 				this.#commandAbortControllers.size ||
-				this.#branchSummaryAbortController ||
+				this.#branchSummaryAbortControllers.size ||
 				this.#titleRefreshInFlight ||
 				this.#autolearnCaptureAbortController ||
 				this.#deferredExtensionLoad ||
@@ -22282,10 +22291,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel in-progress branch summarization.
+	 * Cancel in-progress branch summarization: the summary work of every /tree move still running.
 	 */
 	abortBranchSummary(): void {
-		this.#branchSummaryAbortController?.abort();
+		for (const controller of this.#branchSummaryAbortControllers) controller.abort();
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
@@ -25608,16 +25617,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userWantsSummary: options.summarize ?? false,
 		};
 
-		// Set up abort controller for summarization. The move's summary work ends at every exit: a controller left set
-		// reads as background work still running, and a project move then refuses the session. A move that a hook runs
-		// inside this one gives the field back to this move's controller when it ends, so an abort still reaches this
-		// move's summary; this move reads its own signal, whatever the field holds after an await.
-		const enclosingSummaryAbort = this.#branchSummaryAbortController;
+		// Set up abort controller for summarization. The move's summary work is live from here until it ends, at every
+		// exit at the latest: while it is live, a project move refuses the session and an abort reaches it. A move that
+		// a hook runs inside this one, awaited or not, has its own, so the two end in either order.
 		const summaryAbortController = new AbortController();
-		this.#branchSummaryAbortController = summaryAbortController;
+		this.#branchSummaryAbortControllers.add(summaryAbortController);
 		const endSummaryWork = (): void => {
-			if (this.#branchSummaryAbortController === summaryAbortController)
-				this.#branchSummaryAbortController = enclosingSummaryAbort;
+			this.#branchSummaryAbortControllers.delete(summaryAbortController);
 		};
 		using _summaryAbort = { [Symbol.dispose]: endSummaryWork };
 		let hookSummary: { summary: string; details?: unknown } | undefined;
@@ -25743,6 +25749,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let branchAdopted = false;
 		// Set once the move has tried to load the secrets the branch references, as one that failed has too.
 		let secretsLoadAttempted = false;
+		// New input waits from here, before the first leaf move, until the session runs on the branch the leaf is on
+		// (after a failed step too, once the adoption below is done): a prompt admitted in between, or a turn a peer's
+		// message or a queued follow-up starts, would build its request from the conversation of the branch the leaf
+		// left. Background deliveries already wait for the session transition this move runs in. Shell results still
+		// record meanwhile.
+		const inputHold = Promise.withResolvers<void>();
+		this.#treeMoveInputHolds.add(inputHold);
+		this.#queueDrainPauseDepth++;
+		const releaseInput = (): void => {
+			if (!this.#treeMoveInputHolds.delete(inputHold)) return;
+			inputHold.resolve();
+			this.#queueDrainPauseDepth--;
+			if (this.#queueDrainPauseDepth === 0) {
+				this.#scheduleIdleQueueDrain();
+				this.#resumeStrandedIrcAsides();
+			}
+		};
+		using _inputHold = { [Symbol.dispose]: releaseInput };
 		await using _adoptsBranch = {
 			[Symbol.asyncDispose]: async () => {
 				if (!branchAdopted && this.sessionManager.getLeafId() !== leafAtCommit)
@@ -25870,6 +25894,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncPlanReferenceToBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 		branchAdopted = true;
+		releaseInput();
 
 		endSummaryWork();
 

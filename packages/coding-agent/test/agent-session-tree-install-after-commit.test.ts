@@ -5,12 +5,15 @@
  * to all the same, so the agent's conversation must be that branch's: the next request, and every request built from
  * `session.messages`, must not send the turns of the branch the leaf left. The secrets that branch references are
  * loaded, the move's summary work ends, and a run that goes on without a prompt still gets the active modes'
- * instructions, as after a move that completes. A move that a hook runs inside another leaves the outer move its own
- * summary work.
+ * instructions, as after a move that completes. A move that a hook runs inside another, awaited or not, leaves the
+ * outer move its own summary work, and no summary work stays live once both moves have settled. A prompt submitted,
+ * or a peer's message that arrives, after the leaf moved and before the move installed the branch's history
+ * waits for that history and sends it.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -228,6 +231,221 @@ async function moveAroundInnerMove(abortAfterInner: boolean) {
 	}
 }
 
+/**
+ * A `session_before_tree` hook starts a move of its own without awaiting it, and the inner move's hook holds it. The
+ * outer hook then cancels the outer move, after the inner move ended when `innerEndsFirst`; else the inner move's hook
+ * cancels it only once the outer move has returned. Once both have settled, an abort and a project move read what
+ * summary work is still live.
+ */
+async function unawaitedInnerMove(innerEndsFirst: boolean) {
+	let hookRuns = 0;
+	let keptReply = "";
+	let outerSignal: AbortSignal | undefined;
+	let innerRun: Promise<string> | undefined;
+	const innerEntered = Promise.withResolvers<AbortSignal | undefined>();
+	const innerRelease = Promise.withResolvers<void>();
+	const extensionRunner = {
+		hasHandlers: (eventType: string) => eventType === "session_before_tree",
+		emitBeforeAgentStart: async () => undefined,
+		emit: async (event: { type: string; signal?: AbortSignal }) => {
+			if (event.type !== "session_before_tree") return undefined;
+			if (++hookRuns > 1) {
+				innerEntered.resolve(event.signal);
+				await innerRelease.promise;
+				return { cancel: true };
+			}
+			outerSignal = event.signal;
+			innerRun = ctx.session.navigateTree(keptReply).then(
+				result => (result.cancelled ? "cancelled" : "moved"),
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			await innerEntered.promise;
+			if (innerEndsFirst) {
+				innerRelease.resolve();
+				await innerRun;
+			}
+			return { cancel: true };
+		},
+	} as unknown as ExtensionRunner;
+	const ctx = await createTestSession({ inMemory: true, extensionRunner });
+	try {
+		await ctx.session.prompt(KEPT);
+		await ctx.session.waitForIdle();
+		keptReply = ctx.sessionManager.getLeafId() ?? "";
+		await ctx.session.prompt(LEFT);
+		await ctx.session.waitForIdle();
+		const outer = await ctx.session.navigateTree(keptReply).then(
+			result => (result.cancelled ? "cancelled" : "moved"),
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		innerRelease.resolve();
+		const inner = await innerRun;
+		const innerSignal = await innerEntered.promise;
+		ctx.session.abortBranchSummary();
+		const projectMove = await ctx.session.awaitProjectMoveSafePoint(new AbortController().signal).then(
+			() => "safe",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		return {
+			outer,
+			inner,
+			endedOuterSummaryAborted: outerSignal?.aborted,
+			endedInnerSummaryAborted: innerSignal?.aborted,
+			projectMove,
+		};
+	} finally {
+		await ctx.cleanup();
+	}
+}
+
+/**
+ * Two turns, then a move back to the first turn's reply whose load of the secrets that branch references is held
+ * open, after `fault` fails a step before that load or in a move that completes. A prompt is submitted while the load
+ * is held; the load is then released, and the prompt's request is read.
+ */
+async function promptWhileMoveLoadsSecrets(fault: (() => void) | undefined) {
+	const ctx = await createTestSession({ inMemory: true });
+	try {
+		const { session, sessionManager, backend } = ctx;
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		const keptReply = sessionManager.getLeafId();
+		if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
+		await session.prompt(LEFT);
+		await session.waitForIdle();
+		fault?.();
+		const loadEntered = Promise.withResolvers<void>();
+		const loadRelease = Promise.withResolvers<void>();
+		const load = SessionSecrets.prototype.load;
+		spyOn(SessionSecrets.prototype, "load").mockImplementation(async function (
+			this: SessionSecrets,
+			...args: Parameters<SessionSecrets["load"]>
+		) {
+			loadEntered.resolve();
+			await loadRelease.promise;
+			return load.apply(this, args);
+		});
+		const navigated = session.navigateTree(keptReply).then(
+			() => "resolved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		await loadEntered.promise;
+		const inputHeld = session.isInputBlocked;
+		const prompted = session.prompt(NEXT).then(
+			() => "sent",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		// Turns of the event loop: a prompt that the move does not hold goes on towards its request meanwhile.
+		for (let turn = 0; turn < 20; turn++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		}
+		const sentWhileLoading = backend.calls.some(call =>
+			said(call.context.messages).some(text => text.includes(NEXT)),
+		);
+		loadRelease.resolve();
+		const moved = await navigated;
+		vi.restoreAllMocks();
+		const prompt = await prompted;
+		await session.waitForIdle();
+		const request = backend.calls.findLast(call => said(call.context.messages).some(text => text.includes(NEXT)));
+		const sent = request ? said(request.context.messages) : [];
+		return {
+			navigated: moved,
+			inputHeld,
+			sentWhileLoading,
+			prompt,
+			nextRequestSendsLeftTurn: sent.some(text => text.includes(LEFT)),
+			nextRequestSendsKeptTurn: sent.some(text => text.includes(KEPT)),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	}
+}
+
+/**
+ * Two turns, then a move back to the first turn's reply whose load of the secrets that branch references is held
+ * open, after `fault` fails a step before that load or in a move that completes. A peer's message arrives while the
+ * load is held, and the load stays held past the idle delivery window; the load is then released, and the request of
+ * the turn the message starts is read.
+ */
+async function peerMessageWhileMoveLoadsSecrets(fault: (() => void) | undefined) {
+	let answered = 0;
+	let requested: PromiseWithResolvers<void> | undefined;
+	const ctx = await createTestSession({
+		inMemory: true,
+		reply: () => {
+			requested?.resolve();
+			return { content: [`scripted reply ${++answered}`], usage: { input: 100, output: 10 } };
+		},
+	});
+	try {
+		const { session, sessionManager, backend } = ctx;
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		const keptReply = sessionManager.getLeafId();
+		if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
+		await session.prompt(LEFT);
+		await session.waitForIdle();
+		fault?.();
+		const loadEntered = Promise.withResolvers<void>();
+		const loadRelease = Promise.withResolvers<void>();
+		const load = SessionSecrets.prototype.load;
+		spyOn(SessionSecrets.prototype, "load").mockImplementation(async function (
+			this: SessionSecrets,
+			...args: Parameters<SessionSecrets["load"]>
+		) {
+			loadEntered.resolve();
+			await loadRelease.promise;
+			return load.apply(this, args);
+		});
+		const navigated = session.navigateTree(keptReply).then(
+			() => "resolved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		await loadEntered.promise;
+		const requestsBefore = backend.calls.length;
+		const turnRequested = (requested = Promise.withResolvers<void>());
+		const delivered = session
+			.deliverIrcMessage({ id: "wake-1", from: "Peer", to: MAIN_AGENT_ID, body: "Check the run.", ts: Date.now() })
+			.then(
+				outcome => outcome,
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+		// The session's idle delivery window is a real one-second timer (`IDLE_DELIVERY_WINDOW_MS` in
+		// src/session/agent-session.ts): a turn its close would start while the load is held is ruled out only by
+		// waiting past it.
+		const startedWhileLoading = await Promise.race([
+			turnRequested.promise.then(() => true),
+			Bun.sleep(1_500).then(() => false),
+		]);
+		loadRelease.resolve();
+		const moved = await navigated;
+		vi.restoreAllMocks();
+		// Once the load is released, the message starts its turn.
+		const turnStarted = await Promise.race([
+			turnRequested.promise.then(() => true),
+			Bun.sleep(8_000).then(() => false),
+		]);
+		await session.waitForIdle();
+		const request = backend.calls[requestsBefore];
+		const sent = request ? said(request.context.messages) : [];
+		return {
+			delivered: await delivered,
+			navigated: moved,
+			startedWhileLoading,
+			turnStarted,
+			requestSendsLeftTurn: sent.some(text => text.includes(LEFT)),
+			requestSendsKeptTurn: sent.some(text => text.includes(KEPT)),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	}
+}
+
 describe("a /tree move whose step after the commit fails", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -316,4 +534,59 @@ describe("a /tree move a hook runs inside another", () => {
 		// If `abortReachedOuter` is false, the inner move's end left no summary work to abort, or the wrong one.
 		expect({ inner, abortReachedOuter }).toEqual({ inner: "cancelled", abortReachedOuter: true });
 	});
+
+	it.each([
+		["the inner move ends first", true],
+		["the outer move ends first", false],
+	] as const)("leaves no summary work live once both moves settle, when %s", async (_label, innerEndsFirst) => {
+		// If `projectMove` is a refusal or an ended move's summary took the abort, a move's end left summary work live.
+		expect(await unawaitedInnerMove(innerEndsFirst)).toEqual({
+			outer: "cancelled",
+			inner: "cancelled",
+			endedOuterSummaryAborted: false,
+			endedInnerSummaryAborted: false,
+			projectMove: "safe",
+		});
+	});
+});
+
+describe("a prompt submitted while a /tree move loads the secrets of the branch it moved to", () => {
+	it.each([
+		["the move completes", undefined, "resolved"],
+		["a step before that load fails", faults[0][1], FAULT],
+	] as const)("waits for that branch's history and sends it, when %s", async (_label, fault, navigated) => {
+		// If `inputHeld` is false and the request sends the left turn, the prompt was built from the conversation of
+		// the branch the leaf left.
+		expect(await promptWhileMoveLoadsSecrets(fault)).toEqual({
+			navigated,
+			inputHeld: true,
+			sentWhileLoading: false,
+			prompt: "sent",
+			nextRequestSendsLeftTurn: false,
+			nextRequestSendsKeptTurn: true,
+		});
+	});
+});
+
+describe("a peer's message that arrives while a /tree move loads the secrets of the branch it moved to", () => {
+	it.each([
+		["the move completes", undefined, "resolved"],
+		["a step before that load fails", faults[0][1], FAULT],
+	] as const)(
+		"starts its turn on that branch's history, when %s",
+		async (_label, fault, navigated) => {
+			// If `startedWhileLoading` is true and the request sends the left turn, the message's turn was built from
+			// the conversation of the branch the leaf left.
+			expect(await peerMessageWhileMoveLoadsSecrets(fault)).toEqual({
+				delivered: "woken",
+				navigated,
+				startedWhileLoading: false,
+				turnStarted: true,
+				requestSendsLeftTurn: false,
+				requestSendsKeptTurn: true,
+			});
+		},
+		// An idle delivery window of a second, and the turn after the load.
+		15_000,
+	);
 });
