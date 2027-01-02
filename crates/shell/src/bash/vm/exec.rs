@@ -9606,7 +9606,8 @@ fn zsh_list_exiting_at(cx: &mut Cx<'_>, vp: &Vproc, depth: (u32, u32), top_loops
 	// The frame's source is at its last command: zsh parses the whole text
 	// at once, so blanks, newlines and comments after it leave it the last.
 	let last = |src: &BString, pos: (u32, u32), aux: Option<&super::proc::ScriptAux>| {
-		src.get(pos.0 as usize..).is_none_or(trivia_only) && aux.is_none_or(|a| a.pending.is_none())
+		// MUTANT: blanks and comments after a list make it not the last.
+		src.get(pos.0 as usize..).is_none_or(<[u8]>::is_empty) && aux.is_none_or(|a| a.pending.is_none())
 	};
 	let from = if vp.parent.is_none() {
 		matches!(&base.kind, FrameKind::Script { src, pos, aux, what: ScriptKind::Run, stdin: false }
