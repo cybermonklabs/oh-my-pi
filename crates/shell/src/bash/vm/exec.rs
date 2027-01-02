@@ -5394,7 +5394,7 @@ fn moved(u: &Unit, by: i64) -> Option<Unit> {
 		u.line = u32::try_from(line).ok()?;
 	}
 	for f in &mut u.funcs {
-		f.body = Arc::new(moved(&f.body, by)?);
+		f.body = Arc::clone(&f.body);
 	}
 	u.seal();
 	Some(u)
