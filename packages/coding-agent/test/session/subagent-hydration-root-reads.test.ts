@@ -10,6 +10,7 @@ import {
 	registerPersistedSubagents,
 	requirePersistedRoster,
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { registerPersistedRootChild } from "@oh-my-pi/pi-coding-agent/registry/persisted-scan";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -217,5 +218,36 @@ it("reads each subagent transcript's head once when a listing starts while the s
 	} finally {
 		await session.dispose();
 		for (const id of workers) AgentRegistry.global().unregister(id);
+	}
+}, 60_000);
+
+it("registers one stored child without reading the root while this thread runs the root's session", async () => {
+	await using db = await openLeaseDb("sqlite", "sqlite");
+	const file = await storedRootWithChildren(db);
+	const storage = await db.open();
+	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+	const session = sessionOn(manager);
+	AgentRegistry.global().register({
+		id: "Main",
+		displayName: "Main",
+		kind: "main",
+		status: "running",
+		sessionFile: file,
+		session,
+	});
+	const rootReads = recordRootReads(storage, file);
+	try {
+		// The lookup a message to one ended helper makes instead of the scan.
+		const id = await registerPersistedRootChild(AgentRegistry.global(), file, "Worker", {
+			storage,
+			vibeChildIds: () => new Set(["Child"]),
+		});
+		expect({ id, rootReads, workerRoot: AgentRegistry.global().get("Worker")?.history?.rootSessionId }).toEqual({
+			id: "Worker",
+			rootReads: [],
+			workerRoot: manager.getSessionId(),
+		});
+	} finally {
+		await session.dispose();
 	}
 }, 60_000);

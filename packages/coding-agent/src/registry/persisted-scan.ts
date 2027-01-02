@@ -1191,11 +1191,11 @@ async function registerPersistedSubagentsFromDir(
 /**
  * Registers the one transcript `<root>/<fsId>.jsonl`, a direct child of the root session `rootSessionFile`, as a
  * parked ref, as the roster scan ({@link scanPersistedSubagents}) would, reading only that transcript's first
- * records, its tombstone, the root's header and, on disk, the listing of the root's own folder: a message to one
- * known agent need not walk every transcript of the tree. Returns `fsId` once the registry holds that transcript
- * under it, or undefined when this cannot tell without the scan: no transcript of exactly that name, a Vibe child
- * (`vibeChildIds`, the root's own spawn records), an incomplete transcript, a copy into the tree still running, or
- * the id held by another ref (a ref of another tree or store is the scan's to replace).
+ * records, its tombstone, the root's header (unless this thread runs the root's session) and, on disk, the listing of
+ * the root's own folder: a message to one known agent need not walk every transcript of the tree. Returns `fsId` once
+ * the registry holds that transcript under it, or undefined when this cannot tell without the scan: no transcript of
+ * exactly that name, a Vibe child (`vibeChildIds`, the root's own spawn records), an incomplete transcript, a copy
+ * into the tree still running, or the id held by another ref (a ref of another tree or store is the scan's to replace).
  */
 export async function registerPersistedRootChild(
 	registry: AgentRegistryApi,
@@ -1246,9 +1246,11 @@ export async function registerPersistedRootChild(
 		// A missing tombstone is the normal case; the scan rethrows any other fault, and so does this.
 		if (isFilesystemError(error)) throw error;
 	}
+	// The root's id: from the session this thread runs on the stored root, as the scan takes it, else from its header.
+	const live = storage ? liveStoredRootManager(registry, undefined, rootSessionFile, storage) : undefined;
 	const [metadata, rootId] = await Promise.all([
 		retryRacedRead(() => readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, sidecars), storage)),
-		readPersistedHeaderId(rootSessionFile, storage),
+		live ? live.getSessionId() : readPersistedHeaderId(rootSessionFile, storage),
 	]);
 	if (metadata.incomplete && !tombstoned) return undefined;
 	// The reads yield: a spawn or a scan may have claimed the id meanwhile.
