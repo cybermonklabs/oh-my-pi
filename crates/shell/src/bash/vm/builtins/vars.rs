@@ -4039,7 +4039,7 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 							msg: format!("{}: invalid option name", name.as_bstr()).into(),
 						});
 						// bash's `set_minus_o_option`: `EX_USAGE`.
-						return done(2);
+						return done(1);
 					};
 					changes.push((opt, on));
 				} else {
