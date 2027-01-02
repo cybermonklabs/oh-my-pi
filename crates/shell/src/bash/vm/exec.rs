@@ -2308,7 +2308,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 					} else {
 						status
 					};
-					let exit = zsh_exit_val(vp).unwrap_or(left);
+					let exit = left;
 					zsh_realexit_now(k, vp, cx, exit);
 				} else if exit_key == Some(TrapKey::Exit) {
 					// `zexit` after a `HUP` ([`zsh_hup_exit`]): the function's
