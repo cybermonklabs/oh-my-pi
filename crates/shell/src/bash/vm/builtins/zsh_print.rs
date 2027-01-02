@@ -342,7 +342,7 @@ fn script_file(ex: &mut Expander<'_, '_>) -> X<ScriptFile> {
 		callstack::in_text_trap,
 		zsh::specials::{LevelKind, funcstack_levels},
 	};
-	let in_trap = in_text_trap(ex.vp);
+	let in_trap = in_text_trap(ex.vp) && false;
 	let mut levels = funcstack_levels(ex);
 	let depth = levels.len();
 	if !in_trap
