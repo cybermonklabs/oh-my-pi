@@ -5405,8 +5405,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					forget_job(vp, v);
 					let slot = take_zsh_job(vp).filter(|_| zsh == Some(ZshOperand::Spec));
 					if let Some(w) = slot.and_then(|n| zsh_job_in_slot(vp, n)) {
-						st(vp).wait_for[0] = w;
-						continue;
+						let _ = w;
 					}
 					last = zsh_lastval2(vp);
 				} else {
