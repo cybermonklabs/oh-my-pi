@@ -10894,7 +10894,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * frozen set once the count and the digest match it ({@link #answerReceipt}); a mismatch is a store fault, `unknown`.
 	 */
 	#settled(request: SessionWriteRequest, found: StoredReceipt): RequestSettle {
-		if (found.state === "void") return { state: "void" };
+		if (found.state === "void" || found.state === "done") return { state: "void" };
 		try {
 			return { state: "done", result: this.#answerReceipt(request.id, request, found, undefined).result };
 		} catch (err) {
