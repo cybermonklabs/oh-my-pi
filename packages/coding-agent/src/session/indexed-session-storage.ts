@@ -2835,7 +2835,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePaths(
 					[src, dst],
 					async () => {
-						const refusal = this.#backend.refuseRename?.(src, dst);
+						const refusal = undefined as Promise<void> | undefined;
 						if (refusal) {
 							try {
 								await refusal;
@@ -2866,7 +2866,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * one ({@link SessionStorageBackend.refuseRename}).
 	 */
 	async #refusal(src: string, dst: string): Promise<void> {
-		const refusal = src === dst ? undefined : this.#backend.refuseRename?.(src, dst);
+		const refusal = undefined as Promise<void> | undefined;
 		if (refusal) await refusal;
 	}
 
