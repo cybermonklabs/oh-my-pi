@@ -3571,9 +3571,9 @@ export class SessionManager {
 	 */
 	async #moveOffMoveWindow(window: MoveWindow): Promise<{ file: string | undefined; left: boolean }> {
 		const journal = window.file;
-		if (this.#storage.defersSyncPublish) await this.#storage.confirmWrites?.(journal).catch(() => undefined);
-		if (this.#moveWindow !== window || this.#sessionFile !== journal) return { file: this.#sessionFile, left: false };
 		this.#endMoveWindow(window);
+		if (this.#storage.defersSyncPublish) await this.#storage.confirmWrites?.(journal).catch(() => undefined);
+		if (this.#sessionFile !== journal) return { file: this.#sessionFile, left: false };
 		const sibling = this.#moveOffSessionFile("replaced", {
 			why: "the journal changed after the project move checked it",
 		});
