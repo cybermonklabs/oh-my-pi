@@ -12264,6 +12264,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (expect && base?.frozenTargets) {
 			for (const path of new Set([...candidates, ...expect.keys()])) {
 				const expected = expect.get(path);
+				if (path !== named[0] && expected !== undefined) continue;
 				const found = revisions.get(path) ?? "absent";
 				const same =
 					expected === "any" ||
