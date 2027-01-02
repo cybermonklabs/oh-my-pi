@@ -12,12 +12,14 @@ import { SQL } from "bun";
 import { registerRpcError } from "../thread/rpc";
 import { SessionAppendBatchRolledBackError } from "./indexed-session-storage";
 import {
+	SessionDropUnresolvedError,
 	SessionFileMissingError,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	SessionLockError,
 	SessionReadConflictError,
 	SessionWriteConflictError,
+	StaleWriterError,
 } from "./session-storage";
 import { SessionIndexScopeError, SessionStorageConfigError } from "./session-storage-errors";
 import { SessionRenameRaceError } from "./sql-session-storage";
@@ -52,6 +54,9 @@ for (const [name, errorClass] of [
 	["SessionAppendBatchRolledBackError", SessionAppendBatchRolledBackError],
 	["SessionIndexScopeError", SessionIndexScopeError],
 	["SessionRenameRaceError", SessionRenameRaceError],
+	// The storage thread's own refusals: a writer handle it no longer holds, and a drop whose outcome stayed unknown.
+	["StaleWriterError", StaleWriterError],
+	["SessionDropUnresolvedError", SessionDropUnresolvedError],
 	// A store opened on its first use refuses with the configuration's error, as main's own store does.
 	["SessionStorageConfigError", SessionStorageConfigError],
 	["PostgresError", SQL.PostgresError],
