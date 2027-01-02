@@ -6,10 +6,12 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { type ProxyAssistantMessageEvent, streamProxy } from "@oh-my-pi/pi-agent-core/proxy";
-import type { AssistantMessage, Context, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, FetchImpl, Model, StreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard, runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+
+type DispatchHold = NonNullable<StreamOptions["beforeDispatch"]>;
 
 const CAP_MESSAGE =
 	"Cost cap reached: this session spent $1.20 of its $1.00 cap (--max-cost / session.maxCost), so the next model request was not sent.";

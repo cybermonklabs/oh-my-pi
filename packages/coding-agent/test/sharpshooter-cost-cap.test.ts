@@ -12,7 +12,8 @@
  * timer after it waits for its provider slot, on a custom api as over HTTP. A scheduled pass lives as long as the hold
  * it works for: a holder's release, the last one's or one that leaves another holder, ends its continuation, in a
  * `/pause` wait or in a wait for a busy provider slot, and settles once the cut spend is charged to its journal; a
- * session's dispose seals that journal only after it.
+ * session's dispose seals that journal only after it, also for the pass of a hold a memory backend switch ended
+ * before, and a dispose whose bound ends first reports the pass it gave up on, with no unhandled rejection.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -31,16 +32,18 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { LeftoverProcessTracker } from "@oh-my-pi/pi-coding-agent/session/leftover-processes";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as consolidate from "@oh-my-pi/pi-coding-agent/sharpshooter/consolidate";
 import * as paths from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import * as queue from "@oh-my-pi/pi-coding-agent/sharpshooter/queue";
 import { startSharpshooterScheduler } from "@oh-my-pi/pi-coding-agent/sharpshooter/scheduler";
 import type { SharpshooterDelta } from "@oh-my-pi/pi-coding-agent/sharpshooter/types";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { observeGateWait } from "./helpers/pause-gate";
 
@@ -849,10 +852,12 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 	/**
 	 * One request to the provider at a time, through a broker. The first request's slot and the continuation's are
 	 * granted; the continuation gives its slot up for the pause, and the one it asks for after the pause stays with
-	 * another request, so that wait ends only with its signal, `endsAfterMs` after the abort.
+	 * another request, so that wait ends only with its signal, `endsAfterMs` after the abort, or when the broker is
+	 * restored.
 	 */
 	function busySlotAfterPause(endsAfterMs = 0) {
 		const asked = Promise.withResolvers<void>();
+		const busy: Array<(reason: unknown) => void> = [];
 		let slots = 0;
 		const broker = ai.__providerInFlightForTesting.getBroker();
 		ai.configureProviderMaxInFlightRequests({ [PROVIDER]: 1 });
@@ -861,20 +866,35 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 				slots += 1;
 				if (slots < 3) return () => {};
 				asked.resolve();
-				const busy = Promise.withResolvers<() => void>();
-				const end = (): void => void setTimeout(() => busy.reject(signal?.reason), endsAfterMs);
+				const wait = Promise.withResolvers<() => void>();
+				busy.push(wait.reject);
+				const end = (): void => void setTimeout(() => wait.reject(signal?.reason), endsAfterMs);
 				if (signal?.aborted) end();
 				else signal?.addEventListener("abort", end, { once: true });
-				return busy.promise;
+				return wait.promise;
 			},
 		});
 		return {
 			asked: asked.promise,
 			restore(): void {
+				for (const reject of busy.splice(0)) reject(new Error("the test restored the slot broker"));
 				ai.configureProviderSlotBroker(broker);
 				ai.configureProviderMaxInFlightRequests(undefined);
 			},
 		};
+	}
+
+	/** Whether `settling` settles within 5 s: a release that never does reads false, not a test timeout. */
+	async function settlesSoon(settling: unknown): Promise<boolean> {
+		let timer: NodeJS.Timeout | undefined;
+		const late = new Promise<false>(resolve => {
+			timer = setTimeout(() => resolve(false), 5_000);
+		});
+		try {
+			return await Promise.race([Promise.resolve(settling).then(() => true), late]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	it.each(["waits out /pause", "waits for the slot"])(
@@ -896,33 +916,38 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 				}
 				// The session closes: its release settles once the pass has charged what it spent to the journal, which
 				// the session seals next.
-				await release();
+				const ended = await settlesSoon(release());
 
 				expect({
+					ended,
 					requests: requests.length,
 					spent: Number(running.spent.toFixed(10)),
 					journaled: journaled(manager),
-				}).toEqual({ requests: 1, spent: 0.6, journaled: [0.1] });
+				}).toEqual({ ended: true, requests: 1, spent: 0.6, journaled: [0.1] });
 			} finally {
 				wait.restore();
 				agentPauseGate.resume();
-				await release();
 				slot.restore();
+				await release();
 			}
 		},
 		30_000,
 	);
 
-	it("a session's dispose seals its journal after its scheduled pass charged what it spent", async () => {
-		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
-		const harness = await createHarness(temp.path());
+	/**
+	 * A session with Sharpshooter as its memory backend, once its scheduled pass waits for a busy provider slot: the
+	 * backend's start holds the bank's timer, which ticks at once; the loop guard cuts the pass's first request, at
+	 * $0.10; the continuation waits out `/pause`, then waits for the slot, which ends `endsAfterMs` after its signal
+	 * aborts. `atSeal` lists what the session's journal holds at each seal of it.
+	 */
+	async function sessionWithPassInSlotWait(root: string, endsAfterMs: number) {
+		const harness = await createHarness(root);
 		fs.mkdirSync(harness.cwd, { recursive: true });
 		const model = harness.modelRegistry.find(PROVIDER, MODEL_ID);
 		if (!model) throw new Error("Expected the test model in the registry");
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		const requests = loopThenPause();
-		// The busy slot's wait ends a second after the abort: a dispose that did not wait for the pass would seal first.
-		const slot = busySlotAfterPause(1_000);
+		const slot = busySlotAfterPause(endsAfterMs);
 		const atSeal: number[][] = [];
 		const seal = sessionManager.seal.bind(sessionManager);
 		vi.spyOn(sessionManager, "seal").mockImplementation(options => {
@@ -931,9 +956,13 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 		});
 		const wait = observeGateWait();
 		let session: AgentSession | undefined;
-		let disposed = false;
+		const close = async (): Promise<void> => {
+			wait.restore();
+			agentPauseGate.resume();
+			slot.restore();
+			await session?.dispose();
+		};
 		try {
-			// The session starts Sharpshooter as its memory backend: it holds the bank's timer, which ticks at once.
 			({ session } = await createAgentSession({
 				cwd: harness.cwd,
 				agentDir: harness.agentDir,
@@ -944,6 +973,8 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 					"memory.backend": "sharpshooter",
 					"sharpshooter.model": `${PROVIDER}/${MODEL_ID}`,
 					"sharpshooter.intervalMinutes": 5,
+					// The session's settings set the provider's limit as it starts: one request at a time.
+					"providers.maxInFlightRequests": { [PROVIDER]: 1 },
 					"compaction.enabled": false,
 				}),
 				model,
@@ -959,15 +990,44 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 			await wait.parked;
 			agentPauseGate.resume();
 			await slot.asked;
-			disposed = true;
-			await session.dispose();
+			return { session, requests, atSeal, close };
+		} catch (error) {
+			await close();
+			throw error;
+		}
+	}
 
-			expect({ requests: requests.length, atSeal }).toEqual({ requests: 1, atSeal: [[0.1]] });
+	it("a session's dispose seals its journal after its scheduled pass charged what it spent", async () => {
+		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+		// The busy slot's wait ends a second after the abort: a dispose that did not wait for the pass would seal first.
+		const held = await sessionWithPassInSlotWait(temp.path(), 1_000);
+		try {
+			await held.session.dispose();
+
+			expect({ requests: held.requests.length, firstSeal: held.atSeal[0] }).toEqual({
+				requests: 1,
+				firstSeal: [0.1],
+			});
 		} finally {
-			wait.restore();
-			agentPauseGate.resume();
-			if (session && !disposed) await session.dispose();
-			slot.restore();
+			await held.close();
+		}
+	}, 30_000);
+
+	it("a session's dispose seals its journal after the pass of the hold a memory backend switch ended charged what it spent", async () => {
+		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+		const held = await sessionWithPassInSlotWait(temp.path(), 1_000);
+		try {
+			// The user turns Sharpshooter off: the switch ends the session's hold, and the pass ends a second later.
+			cfgMemoryBackend.override(held.session.settings, "off");
+			await held.session.applyMemoryBackend();
+			await held.session.dispose();
+
+			expect({ requests: held.requests.length, firstSeal: held.atSeal[0] }).toEqual({
+				requests: 1,
+				firstSeal: [0.1],
+			});
+		} finally {
+			await held.close();
 		}
 	}, 30_000);
 
@@ -985,19 +1045,44 @@ describe("a scheduled pass lives as long as the hold it works for", () => {
 		const releaseB = startSharpshooterScheduler({ ...b, costGate: () => gateB });
 		try {
 			await wait.parked;
-			await releaseA();
+			const ended = await settlesSoon(releaseA());
 
 			expect({
+				ended,
 				requests: requests.length,
 				spentA: Number(gateA.spent.toFixed(10)),
 				journaledA: journaled(managerA),
 				spentB: gateB.spent,
-			}).toEqual({ requests: 1, spentA: 0.6, journaledA: [0.1], spentB: 0.5 });
+			}).toEqual({ ended: true, requests: 1, spentA: 0.6, journaledA: [0.1], spentB: 0.5 });
 		} finally {
 			wait.restore();
 			agentPauseGate.resume();
 			await releaseA();
 			await releaseB();
 		}
-	});
+	}, 30_000);
+
+	// The file's last row: on a dispose that leaves the rejection unobserved, the test runner fails the row with an
+	// unhandled error and ends it at once, while its teardown still runs, so no row may follow it.
+	it("a dispose whose bound ends while it reaps leftover processes reports the pass it gave up on, with no unhandled rejection", async () => {
+		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+		const held = await sessionWithPassInSlotWait(temp.path(), 1_000);
+		const warn = vi.spyOn(logger, "warn");
+		// The reap outlasts the dispose's 20 ms bound on its wait for the pass, which ends a second after its abort.
+		const reap = vi.spyOn(LeftoverProcessTracker.prototype, "reap").mockImplementation(() => Bun.sleep(200));
+		try {
+			await held.session.dispose({ mnemopiConsolidateTimeoutMs: 20 });
+
+			const reported = warn.mock.calls.some(([, context]) =>
+				String((context as { error?: unknown } | undefined)?.error).includes(
+					"Timed out waiting for Sharpshooter passes",
+				),
+			);
+			expect(reported).toBe(true);
+		} finally {
+			reap.mockRestore();
+			warn.mockRestore();
+			await held.close();
+		}
+	}, 30_000);
 });

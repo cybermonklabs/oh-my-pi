@@ -13132,6 +13132,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options.mnemopiConsolidateTimeoutMs ?? 5_000,
 				"Timed out waiting for Sharpshooter passes to charge the session's journal",
 			);
+			// Observed now, since the reap below runs before the teardown's results take it: a timeout that fires
+			// meanwhile must not reach the unhandled-rejection handler. The results still report it.
+			void sharpshooterReleased.catch(() => {});
 		} catch (error) {
 			logger.warn("Session dispose: Sharpshooter release failed", { error: String(error) });
 		}

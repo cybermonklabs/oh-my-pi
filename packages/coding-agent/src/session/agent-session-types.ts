@@ -72,7 +72,10 @@ export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
 
 /** Options controlling session disposal. */
 export interface AgentSessionDisposeOptions {
-	/** Bounds the shutdown memory writes: Mnemopi consolidation, Sharpshooter extraction and Hindsight's last retain. */
+	/**
+	 * Bounds the shutdown memory writes: Mnemopi consolidation, Sharpshooter extraction, the charge of the Sharpshooter
+	 * passes the session still owns, and Hindsight's last retain.
+	 */
 	mnemopiConsolidateTimeoutMs?: number;
 	/**
 	 * Deadline for the settle/drain wait before the terminal memory release
