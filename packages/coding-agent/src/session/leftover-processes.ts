@@ -66,7 +66,7 @@ export class LeftoverProcessTracker {
 		// A running job's daemons can escape its tree (Chrome's double-forked crashpad handler is
 		// reparented to init), so whatever started since the oldest running job began waits until
 		// the jobs end: still alive then, it is reported on a later yield.
-		const settledBefore = Math.min(...this.#runningJobs().map(job => job.startTime));
+		const settledBefore = Math.min(...(await this.#runningJobs()).map(job => job.startTime));
 		const fresh = leftovers.filter(
 			proc => proc.startedAt <= settledBefore && !this.#reported.has(`${proc.pid}:${proc.startedAt}`),
 		);
@@ -154,23 +154,26 @@ export class LeftoverProcessTracker {
 	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
 	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
 	 */
-	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): Promise<LeftoverProcess[]> {
+	async #listOutsideJobs(sessionId: string, excludedPids: readonly number[]): Promise<LeftoverProcess[]> {
 		return listLeftoverProcesses(
 			sessionId,
 			heldShellProcesses(sessionId),
-			[...excludedPids, ...this.#runningJobPids()],
+			[...excludedPids, ...(await this.#runningJobPids())],
 			() => this.#runningJobPids(),
 		);
 	}
 
 	/** Live pids of the session's running async jobs (bash jobs, in their in-process shells). */
-	#runningJobPids(): number[] {
-		return this.#runningJobs().flatMap(job => job.process?.pids() ?? []);
+	async #runningJobPids(): Promise<number[]> {
+		return (await this.#runningJobs()).flatMap(job => job.process?.pids() ?? []);
 	}
 
-	/** The session's async jobs with a process still running, a cancelled one not yet settled included. */
-	#runningJobs(): AsyncJob[] {
-		return (this.#host.asyncJobManager()?.getAllJobs() ?? []).filter(
+	/**
+	 * The session's async jobs with a process still running, a cancelled one not yet settled included. Awaited, so a
+	 * subagent worker's session end does not park on main.
+	 */
+	async #runningJobs(): Promise<AsyncJob[]> {
+		return ((await this.#host.asyncJobManager()?.getAllJobsAsync()) ?? []).filter(
 			job =>
 				job.process !== undefined &&
 				(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),

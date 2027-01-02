@@ -77,7 +77,7 @@ export function createTaskWidgetInputs(options: TaskWidgetInputsOptions): JobWid
 		if (!manager.hasLocalWidgetInputs()) return [];
 		if (!listing) {
 			listing = true;
-			Promise.try(() => manager.listJobs({ ownerId: agentId })).then(
+			Promise.try(() => manager.getAllJobsAsync({ ownerId: agentId })).then(
 				jobs => {
 					listed = jobs;
 					listing = false;

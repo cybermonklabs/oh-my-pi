@@ -17,6 +17,7 @@ import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
+import { openedOnMain } from "./support";
 
 /** Local listeners fed by one lazily opened remote subscription. */
 class ForwardedListeners<A extends unknown[]> {
@@ -67,6 +68,10 @@ export class RemoteAgentAwaits
 		blocksOn: ["callSync", "awaitsBlocksOn"],
 		blockedVia: ["callSync", "awaitsBlockedVia"],
 		waitersOn: ["callSync", "awaitsWaitersOn"],
+		// The same protocol methods in `call` mode: a `wait` on a worker awaits main instead of parking on it.
+		holdAsync: ["call", "awaitsHold"],
+		blocksOnAsync: ["call", "awaitsBlocksOn"],
+		blockedViaAsync: ["call", "awaitsBlockedVia"],
 	})
 	implements AgentAwaitsApi
 {
@@ -74,7 +79,10 @@ export class RemoteAgentAwaits
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
 		super(remote);
-		this.#listeners = new ForwardedListeners("agent-awaits", forward => remote.callSync("awaitsSubscribe", forward));
+		// Opened by an awaited call main serves before any later frame of this worker.
+		this.#listeners = new ForwardedListeners("agent-awaits", forward =>
+			openedOnMain("agent-awaits", remote.call("awaitsSubscribe", forward)),
+		);
 	}
 
 	onChange(listener: () => void): () => void {
@@ -103,10 +111,24 @@ export class RemoteAgentRegistry
 		list: "callSync",
 		listVisibleTo: "callSync",
 		isRunning: "callSync",
+		// The same protocol methods in `call` mode: the worker awaits main's answer instead of parking on it.
+		getAsync: ["call", "get"],
+		setStatusAsync: ["call", "setStatus"],
+		markResultAcceptedAsync: ["call", "markResultAccepted"],
+		setHistoryAsync: ["call", "setHistory"],
+		releaseLaunchAsync: ["call", "releaseLaunch"],
+		detachSessionAsync: ["call", "detachSession"],
+		unregisterAsync: ["call", "unregister"],
+		/** Main's `stalledWaiters(registry, agentId)` over its registry and IRC bus, awaited. */
+		stalledWaitersAsync: ["call", "stalledWaiters"],
+		// Reads of a `wait` or a `proc://` read or kill on a worker.
+		listAsync: ["call", "list"],
+		staleAcceptedRunsAsync: ["call", "staleAcceptedRuns"],
+		isRunningAsync: ["call", "isRunning"],
 	})
 	implements AgentRegistryApi
 {
-	readonly awaits: AgentAwaitsApi;
+	readonly awaits: RemoteAgentAwaits;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
 
@@ -114,7 +136,10 @@ export class RemoteAgentRegistry
 		super(remote);
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
-		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
+		// Opened by an awaited call main serves before any later frame of this worker.
+		this.#listeners = new ForwardedListeners("agent-registry", forward =>
+			openedOnMain("agent-registry", remote.call("subscribe", forward)),
+		);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
@@ -172,10 +197,14 @@ export class RemoteIrcBus
 		send: "call",
 		sendNotice: "call",
 		sentSince: "callSync",
+		sentSinceAsync: ["call", "sentSince"],
 		unansweredSends: "callSync",
+		unansweredSendsAsync: ["call", "unansweredSends"],
 		lastMessageAt: "callSync",
+		lastMessageAtAsync: ["call", "lastMessageAt"],
 		wait: "call",
 		take: "callSync",
+		takeAsync: ["call", "take"],
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",

@@ -12476,8 +12476,32 @@ export class SessionManager {
 		return artifactsDirectoryFor(this.#sessionFile);
 	}
 
+	/**
+	 * {@link getArtifactsDir}, awaited: on a subagent worker an adopted manager can be main's, whose directory is read by
+	 * an awaited call instead of one that holds the worker while main is busy.
+	 */
+	async readArtifactsDir(): Promise<string | null> {
+		const adopted = this.#adoptedArtifactManager;
+		if (adopted?.readSessionDir) return await adopted.readSessionDir();
+		return this.getArtifactsDir();
+	}
+
 	adoptArtifactManager(manager: ArtifactManagerApi): void {
 		this.#adoptedArtifactManager = manager;
+	}
+
+	/**
+	 * {@link adoptArtifactManager}, then read its session directory by an awaited call. On a subagent worker the manager
+	 * is main's and keeps its first answer, so no later read of it (the session state the worker publishes, a notice, a
+	 * switch) waits for main. A failed read is left to the next one.
+	 */
+	async adoptArtifactManagerAsync(manager: ArtifactManagerApi): Promise<void> {
+		this.adoptArtifactManager(manager);
+		try {
+			await this.readArtifactsDir();
+		} catch (error) {
+			logger.warn("Could not read the adopted artifact manager's session directory", { error: String(error) });
+		}
 	}
 
 	getArtifactManager(): ArtifactManagerApi {
