@@ -7185,7 +7185,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (release.arrived.has(releasedPushKey(push.id, push.generation))) continue;
 				try {
 					// The result of the job the release queued: a later job may hold the id by now, with marks of its own.
-					if (!only && manager.isJobResultConsumed(push.id, push.generation)) continue;
+					if (!only && manager.isJobResultConsumed(push.id)) continue;
 				} catch {
 					// A manager read failed (a worker's RPC can time out): name it rather than stay silent.
 				}
