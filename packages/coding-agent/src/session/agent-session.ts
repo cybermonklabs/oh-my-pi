@@ -9230,6 +9230,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream.
+		if (event.type === "message_start" && event.message.role === "assistant") this.#spawnSignal?.reset();
 		const expectedSpawns =
 			event.type === "message_update" ? this.#spawnSignal?.observe(event.assistantMessageEvent) : undefined;
 		if (expectedSpawns) prewarmSubagentWorker(this.settings, this.#modelRegistry, expectedSpawns);
@@ -10252,6 +10253,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// After a finished reply only queued input starts a run: a message added there would start one itself.
 					if (!this.agent.state.isStreaming && this.agent.state.messages.at(-1)?.role !== "assistant") {
 						await this.#restoreModeInstructions(this.agent.state.messages);
+					}
+					// An Esc that cancelled an automatic retry while the awaits above ran stops it before it claims the
+					// agent. Only a retry no other request joined: a joined request, such as a queued message, still runs.
+					if (
+						request.options.source === "automatic-retry" &&
+						coalescedSources.size === 1 &&
+						request.options.shouldContinue?.() === false
+					) {
+						return { status: "skipped", reason: "should-continue-false" };
 					}
 					// While a user interrupt suppresses auto-resume, only a queued steer or a tagged follow-up
 					// authorizes this drain, and it must still be there when the drain claims the agent: a
