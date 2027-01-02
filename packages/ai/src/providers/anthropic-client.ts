@@ -21,6 +21,7 @@
  *   with up to 25% jitter).
  */
 import { scheduler } from "node:timers/promises";
+import { FetchRefusedError } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError } from "../error";
 
@@ -280,6 +281,8 @@ export class AnthropicHttpClient {
 			} catch (error) {
 				if (callerSignal?.aborted) throw createAbortError();
 				if (AIError.isHeldModelCall(error)) throw error;
+				// The fetch refused the request and sent nothing: it is not tried again.
+				if (error instanceof FetchRefusedError) throw error;
 				if (attempt < maxRetries) {
 					await this.#backoff(attempt, undefined, callerSignal);
 					continue;

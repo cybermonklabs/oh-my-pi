@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { isSendRefusal } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
@@ -95,7 +96,10 @@ export function createOpenAIFileClient(
 					body: form,
 					signal: uploadRequest.signal,
 				});
-			} catch {
+			} catch (error) {
+				// A send policy's refusal stays typed, so the caller ends the guarded request instead of trying the next
+				// image destination.
+				if (isSendRefusal(error)) throw error;
 				throw new Error("OpenAI Files API upload request failed");
 			}
 			if (!response.ok) {

@@ -1,5 +1,6 @@
 import { dirname } from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import type {
 	MemoryFacadeStats,
 	MnemopiOptions,
@@ -224,6 +225,17 @@ export interface MnemopiSessionStateOptions {
 	automaticRecallTimeoutMs?: number;
 }
 
+/** How a recall of the scoped banks ranks ({@link MnemopiSessionStateApi.collectScopedRecallResults}). */
+export interface ScopedRecallOptions {
+	/** Rank by keywords alone: no query embedding is asked. */
+	keywordOnly?: boolean;
+	/**
+	 * Only the built-in local model may embed the query: each bank decides in its own embedding settings, and a bank
+	 * whose query embedding would leave (a custom provider or an embedding service) ranks by keywords alone.
+	 */
+	localOnly?: boolean;
+}
+
 /**
  * What subagent aliases and the backend's `primary` reads use on a parent state: its
  * identity, config, and every scoped-bank operation. A subagent worker holds a remote
@@ -244,7 +256,7 @@ export interface MnemopiSessionStateApi {
 		id: string,
 		options?: MnemopiMemoryEditOptions,
 	): Promise<MnemopiMemoryEditResult>;
-	collectScopedRecallResults(query: string): Promise<RecallResult[]>;
+	collectScopedRecallResults(query: string, options?: ScopedRecallOptions): Promise<RecallResult[]>;
 	recallResultsScoped(query: string): Promise<RecallResult[]>;
 	formatScopedRecallContext(results: readonly RecallResult[], format?: "bullet" | "json"): Promise<string | undefined>;
 	rememberScoped(
@@ -516,18 +528,34 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		});
 	}
 
-	collectScopedRecallResults(query: string): Promise<RecallResult[]> {
-		return this.#collectRecall(query);
+	/**
+	 * A recall a bank ranked by keywords under `localOnly` says so here, in this session: the caller of this boundary
+	 * (an alias on another thread) receives only the results.
+	 */
+	async collectScopedRecallResults(query: string, options?: ScopedRecallOptions): Promise<RecallResult[]> {
+		let keywordRanked = false;
+		const results = await this.#collectRecall(query, undefined, options, () => {
+			keywordRanked = true;
+		});
+		if (keywordRanked) this.#noticeKeywordRecall();
+		return results;
 	}
 
 	/**
 	 * Recalls `query` from every recall bank. Once `embedDeadline` aborts, the banks still to
 	 * recall rank by keyword alone instead of waiting for the query embedding (a parent on
-	 * another thread recalls without the deadline).
+	 * another thread recalls without the deadline). `keywordOnly` asks no query embedding;
+	 * `localOnly` asks each bank for a local one and calls `onKeywordOnly` when a bank's would leave.
 	 */
-	async #collectRecall(query: string, embedDeadline?: AbortSignal): Promise<RecallResult[]> {
+	async #collectRecall(
+		query: string,
+		embedDeadline?: AbortSignal,
+		rank: ScopedRecallOptions = {},
+		onKeywordOnly?: () => void,
+	): Promise<RecallResult[]> {
 		const parent = this.#remoteParent();
-		if (parent) return await parent.collectScopedRecallResults(query);
+		const ranked = rank.keywordOnly || rank.localOnly ? rank : undefined;
+		if (parent) return await parent.collectScopedRecallResults(query, ranked);
 		const scoped = this.#local();
 		const merged: RecallResult[] = [];
 		const byId = new Map<string, number>();
@@ -541,9 +569,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			let targetSucceeded = false;
 			try {
 				for (const recallQuery of queries) {
-					const queryEmbedding = embedDeadline
-						? await embedQueryUntil(target.memory, recallQuery, embedDeadline)
-						: undefined;
+					// Under `localOnly` the vector is never undefined: a recall given none would embed the query itself.
+					const queryEmbedding = rank.keywordOnly
+						? null
+						: rank.localOnly
+							? await embedLocalQueryUntil(target.memory, recallQuery, embedDeadline, onKeywordOnly)
+							: embedDeadline
+								? await embedQueryUntil(target.memory, recallQuery, embedDeadline)
+								: undefined;
 					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
 						includeFacts: true,
 						channelId: target.bank,
@@ -639,17 +672,34 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * Recalls `query` into a prompt block plus the memories it holds; undefined when aborted or when a
 	 * required relevance check failed. With `budget`, the relevance judge reads only what that budget
 	 * would show; without it (compaction), every recalled memory is judged and kept uncut.
+	 * Under a remote compaction attempt's `policy`, which the judge's requests and a remote
+	 * embedding service's cannot answer to, neither is asked: each bank embeds the query only with
+	 * its built-in local model, else ranks by keywords, and a required relevance check, read again
+	 * after the recall's awaits, skips it. Each says so in one notice.
 	 */
 	async #recallBlock(
 		query: string,
 		signal?: AbortSignal,
 		budget?: (block: string) => string,
+		policy?: SendPolicy,
 	): Promise<RecallBlock | undefined> {
 		await agentPauseGate.waitOutUserPause(signal);
 		if (signal?.aborted) return undefined;
+		if (policy && this.#relevanceFilterActive()) return this.#skipRecallForRelevance();
 		const deadline = AbortSignal.timeout(this.#automaticRecallTimeoutMs);
-		const recalled = await this.#collectRecall(query, signal ? AbortSignal.any([signal, deadline]) : deadline);
+		let keywordRanked = false;
+		const recalled = await this.#collectRecall(
+			query,
+			signal ? AbortSignal.any([signal, deadline]) : deadline,
+			policy ? { localOnly: true } : {},
+			() => {
+				keywordRanked = true;
+			},
+		);
 		if (signal?.aborted) return undefined;
+		if (keywordRanked) this.#noticeKeywordRecall();
+		// Relevance can have been turned on during the recall's awaits.
+		if (policy && this.#relevanceFilterActive()) return this.#skipRecallForRelevance();
 		const results: RecallCandidate[] | undefined = this.#relevanceFilterActive()
 			? await this.#filterAutomaticRecall(query, budget ? visibleCandidates(recalled, budget) : recalled, signal)
 			: recalled;
@@ -709,6 +759,28 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			return undefined;
 		}
+	}
+
+	/**
+	 * Under a remote compaction's policy a required relevance check skips the recall: its judge sends through a
+	 * transport the compaction does not own.
+	 */
+	#skipRecallForRelevance(): undefined {
+		this.session.emitNotice(
+			"warning",
+			"Memory recall skipped for the remote compaction: its relevance check sends through a transport the compaction does not own.",
+			"mnemopi",
+		);
+		return undefined;
+	}
+
+	/** The one notice that a remote compaction's recall ranked by keywords: a bank's query embedding would leave. */
+	#noticeKeywordRecall(): void {
+		this.session.emitNotice(
+			"info",
+			"Memory recall for the remote compaction ranks by keywords alone: its query embedding goes to a service the compaction does not own.",
+			"mnemopi",
+		);
 	}
 
 	/** `off`, and `auto` without a native judge, recall exactly as before relevance filtering existed. */
@@ -906,7 +978,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		};
 	}
 
-	async recallForCompaction(messages: AgentMessage[], signal?: AbortSignal): Promise<string | undefined> {
+	async recallForCompaction(
+		messages: AgentMessage[],
+		signal?: AbortSignal,
+		policy?: SendPolicy,
+	): Promise<string | undefined> {
 		const flat = withLoopPhase("mnemopi.recall", () => flattenAgentMessages(messages));
 		const lastUser = flat.findLast(message => message.role === "user");
 		if (!lastUser) return undefined;
@@ -914,7 +990,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const query = composeRecallQuery(lastUser.content, flat, this.config.recallContextTurns);
 			return truncateRecallQuery(query, lastUser.content, this.config.recallMaxQueryChars);
 		});
-		return await this.recallForContext(truncated, signal);
+		return (await this.#recallBlock(truncated, signal, undefined, policy))?.text || undefined;
 	}
 
 	async maybeRetainOnAgentEnd(_messages: AgentMessage[]): Promise<void> {
@@ -1345,6 +1421,30 @@ async function embedQueryUntil(memory: MnemopiBank, query: string, deadline: Abo
 		return await untilAborted(deadline, memory.embedQuery(query));
 	} catch (error) {
 		if (!deadline.aborted) throw error;
+		logger.warn("Mnemopi: automatic recall stopped waiting for the query embedding; recalling by keyword");
+		return null;
+	}
+}
+
+/**
+ * `memory`'s embedding of `query` by its built-in local model ({@link MnemopiBank.embedLocalQuery}), or null
+ * (keyword-only recall): when the bank's embedding would leave the worker, which calls `onRemote`, or when
+ * `deadline` aborts first. Never undefined, since a recall given no vector embeds the query itself.
+ */
+async function embedLocalQueryUntil(
+	memory: MnemopiBank,
+	query: string,
+	deadline: AbortSignal | undefined,
+	onRemote?: () => void,
+): Promise<number[] | null> {
+	if (deadline?.aborted) return null;
+	try {
+		const pending = memory.embedLocalQuery(query);
+		const { vector, remote } = await (deadline ? untilAborted(deadline, pending) : pending);
+		if (remote) onRemote?.();
+		return vector;
+	} catch (error) {
+		if (!deadline?.aborted) throw error;
 		logger.warn("Mnemopi: automatic recall stopped waiting for the query embedding; recalling by keyword");
 		return null;
 	}

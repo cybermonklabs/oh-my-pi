@@ -1,4 +1,9 @@
-import { hasTransientErrnoCode, isRetryableError, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils";
+import {
+	FetchRefusedError,
+	hasTransientErrnoCode,
+	isRetryableError,
+	isUnexpectedSocketCloseMessage,
+} from "@oh-my-pi/pi-utils";
 import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-after";
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
@@ -55,6 +60,8 @@ function isTransientTransportMessage(message: string): boolean {
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
+	// A fetch refused the request, so nothing was sent, and a repeat would be refused too: whatever its text says.
+	if (error instanceof FetchRefusedError) return false;
 	if (isUsageLimit(error) || isCyberPolicyRefusal(error) || isPromptPolicyRefusal(error.message)) return false;
 	if (
 		"errorId" in error &&

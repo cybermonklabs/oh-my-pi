@@ -9,6 +9,7 @@ import {
 	defaultConvertToLlm,
 	NativeCompactionError,
 	prepareCompaction,
+	type RemoteAttempt,
 	type SessionEntry,
 	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -38,6 +39,7 @@ import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/p
 import { extractOpenAIWireCacheRoot, freezeOpenAIWirePrefix } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
+import { observeSocketOpensForTesting } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -49,6 +51,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
+import { type SendPolicy, SendRefusedError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -395,6 +398,111 @@ function textsOf(input: Array<Record<string, unknown>>): string[] {
 function closeSessions(state: Map<string, ProviderSessionState>): void {
 	for (const session of state.values()) session.close();
 	state.clear();
+}
+
+const SEND_CHECK_REFUSAL = "refused by the test's send check";
+
+/**
+ * The token sentinel. `check` is a request's send check: each call that lets the request go mints one token, which
+ * lapses at the next microtask. `spend(kind)` is a primitive (a fetch call, a socket's construction, a frame's send):
+ * it spends a live token, or counts a send that no check let go in its own step.
+ */
+function sendCheckSentinel(refuse: () => boolean = () => false) {
+	const counts = { checks: 0, refused: 0, sent: {} as Record<string, number>, unchecked: 0 };
+	let tokens = 0;
+	return {
+		counts,
+		check: (): void => {
+			counts.checks++;
+			if (refuse()) {
+				counts.refused++;
+				throw new piUtils.FetchRefusedError(SEND_CHECK_REFUSAL);
+			}
+			tokens++;
+			queueMicrotask(() => {
+				tokens = 0;
+			});
+		},
+		spend: (kind: string): void => {
+			counts.sent[kind] = (counts.sent[kind] ?? 0) + 1;
+			if (tokens > 0) tokens--;
+			else counts.unchecked++;
+		},
+	};
+}
+type SendCheckSentinel = ReturnType<typeof sendCheckSentinel>;
+
+/**
+ * A guarded request's send policy whose `admit` is the sentinel's check. A refusal the check throws is recorded as a
+ * {@link SendRefusedError} with the check's message, so every later `admit` throws it without asking the check.
+ */
+function sentinelPolicy(s: SendCheckSentinel): SendPolicy {
+	let refusal: SendRefusedError | undefined;
+	const policy: SendPolicy = {
+		admit: () => {
+			if (refusal) throw refusal;
+			try {
+				s.check();
+			} catch (error) {
+				policy.refuse(new SendRefusedError(error instanceof Error ? error.message : String(error)));
+			}
+		},
+		admitCredential: () => {},
+		refuse: error => {
+			refusal ??= error;
+			throw refusal;
+		},
+		refusal: () => refusal,
+	};
+	return policy;
+}
+
+/** A guarded compaction attempt under `policy` whose completion is `completeSimple` and which admits every format. */
+function testAttempt(policy: SendPolicy): RemoteAttempt {
+	return {
+		policy,
+		complete: (model, ctx, options) => ai.completeSimple(model, ctx, options),
+		revalidate: () => true,
+	};
+}
+
+/**
+ * {@link recordFetch} as the global fetch, whose call is the primitive: a guarded request's owned transport calls the
+ * global fetch, and refuses a fetch its caller supplied.
+ */
+function primitiveGlobalFetch(s: SendCheckSentinel, respond: Responder = nativeResponder) {
+	const { fetch: answer, requests } = recordFetch(respond);
+	vi.spyOn(globalThis, "fetch").mockImplementation(((input: string | URL | Request, init?: RequestInit) => {
+		s.spend("http");
+		return answer(input, init);
+	}) as unknown as typeof fetch);
+	return { requests };
+}
+
+/** Socket construction and each frame's `send` as primitives; the caller resets the observer. */
+function observeSocketPrimitives(s: SendCheckSentinel): void {
+	observeSocketOpensForTesting(socket => {
+		s.spend("open");
+		const target = socket as unknown as { send: (data: unknown) => unknown };
+		const send = target.send.bind(socket);
+		target.send = data => {
+			s.spend("frame");
+			return send(data);
+		};
+	});
+}
+
+/** A `beforeDispatch` hold whose first ask parks the request until `release()`; `reached` settles at that ask. */
+function parkingHold() {
+	const held = Promise.withResolvers<void>();
+	const reached = Promise.withResolvers<void>();
+	let asks = 0;
+	const hold = (): Promise<void> | undefined => {
+		if (asks++ > 0) return undefined;
+		reached.resolve();
+		return held.promise;
+	};
+	return { hold, reached: reached.promise, release: () => held.resolve() };
 }
 
 function trim(input: Array<Record<string, unknown>>, contextWindow: number, tokenizer = new Tokenizer()) {
@@ -3816,6 +3924,487 @@ describe("Responses Lite remote compaction", () => {
 		});
 	});
 
+	describe("remote compaction asks beforeDispatch in the step each request goes out", () => {
+		const REFUSAL = "refused at dispatch";
+		interface SocketCounts {
+			upgrades: number;
+			frames: number;
+		}
+
+		/** A hook that refuses while `refuse()` holds, and records `seen()` at each ask. */
+		function refusingHook(refuse: () => boolean, seen: () => number) {
+			const asks: number[] = [];
+			const hook = (): Promise<void> | undefined => {
+				asks.push(seen());
+				return refuse() ? Promise.reject(new Error(REFUSAL)) : undefined;
+			};
+			return { asks, hook };
+		}
+
+		/** The compaction item a call returns, or the message of the error it rejects with. */
+		function outcomeOf(call: Promise<{ compactionItem: unknown }>): Promise<unknown> {
+			return call.then(
+				result => result.compactionItem,
+				(error: unknown) => (error instanceof Error ? error.message : `not an Error: ${String(error)}`),
+			);
+		}
+
+		/** An OpenAI Responses socket backend: each frame gets a compaction or a drop, or the upgrade is refused. */
+		function responsesSocketServer(answer: "compaction" | "drop" | "refuse-upgrade") {
+			const counts: SocketCounts = { upgrades: 0, frames: 0 };
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(request, srv) {
+					counts.upgrades++;
+					if (answer === "refuse-upgrade") return new Response("Upgrade not supported", { status: 426 });
+					return srv.upgrade(request) ? undefined : new Response("no upgrade", { status: 400 });
+				},
+				websocket: {
+					message(socket) {
+						counts.frames++;
+						if (answer === "drop") {
+							socket.close(1011, "boom");
+							return;
+						}
+						for (const event of compactionEvents("enc-responses-ws")) socket.send(JSON.stringify(event));
+					},
+				},
+			});
+			return { server, counts };
+		}
+
+		function responsesSocketCompaction(baseUrl: string) {
+			const model = v2Model({ id: "gpt-6-luna", baseUrl, preferWebsockets: true });
+			const req = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId: "responses-ws-dispatch-hook" },
+			);
+			return { model, req };
+		}
+
+		/** A V2 compaction over an OpenAI Responses socket whose hook refuses while `refuse(counts)` holds. */
+		async function compactOverResponsesSocket(
+			answer: "compaction" | "drop" | "refuse-upgrade",
+			refuse: (counts: SocketCounts) => boolean,
+		) {
+			const { server, counts } = responsesSocketServer(answer);
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const { fetch, requests } = recordFetch(() => compactionSse("enc-http"));
+			const { asks, hook } = refusingHook(
+				() => refuse(counts),
+				() => counts.upgrades,
+			);
+			try {
+				const { model, req } = responsesSocketCompaction(`${server.url.origin}/v1`);
+				const call = requestCompactionV2Streaming(model, "test-key", req, undefined, {
+					fetch,
+					preferWebsockets: true,
+					providerSessionState,
+					beforeDispatch: hook,
+				});
+				const outcome = await outcomeOf(call);
+				return { outcome, sent: [counts.upgrades, counts.frames, requests.length], asks };
+			} finally {
+				closeSessions(providerSessionState);
+				await server.stop(true);
+			}
+		}
+
+		test("an OpenAI Responses socket asks the hook once it is open: a refusal there sends no frame", async () => {
+			const run = await compactOverResponsesSocket("compaction", counts => counts.upgrades > 0);
+			expect(run.outcome).toBe(REFUSAL);
+			// [upgrades, socket frames, HTTP requests]
+			expect(run.sent).toEqual([1, 0, 0]);
+		});
+
+		test("control: a hook that lets it go is asked before the attempt, as the socket opens, and once it is open", async () => {
+			const run = await compactOverResponsesSocket("compaction", () => false);
+			expect(run.outcome).toEqual({ type: "compaction", encrypted_content: "enc-responses-ws" });
+			expect(run.sent).toEqual([1, 1, 0]);
+			// The upgrades seen at each ask: the attempt's, the open's (its hold before the socket), the frame's.
+			expect(run.asks).toEqual([0, 0, 1]);
+		});
+
+		test.each([
+			{
+				answer: "drop" as const,
+				after: "a socket drops its frame",
+				refuse: (counts: SocketCounts) => counts.frames > 0,
+			},
+			{
+				answer: "refuse-upgrade" as const,
+				after: "the socket upgrade is refused",
+				refuse: (counts: SocketCounts) => counts.upgrades > 0,
+			},
+		])("the HTTP request after $after asks the hook again: a refusal sends nothing", async ({ answer, refuse }) => {
+			const run = await compactOverResponsesSocket(answer, refuse);
+			expect(run.outcome).toBe(REFUSAL);
+			expect(run.sent).toEqual([1, answer === "drop" ? 1 : 0, 0]);
+		});
+
+		test.each([
+			{ answer: "drop" as const, after: "a socket drops its frame", asks: [0, 0, 1, 1] },
+			{ answer: "refuse-upgrade" as const, after: "the socket upgrade is refused", asks: [0, 0, 1] },
+		])("control: with the hook letting it go, the HTTP request after $after is sent", async ({ answer, asks }) => {
+			const run = await compactOverResponsesSocket(answer, () => false);
+			expect(run.outcome).toEqual({ type: "compaction", encrypted_content: "enc-http" });
+			expect(run.sent).toEqual([1, answer === "drop" ? 1 : 0, 1]);
+			expect(run.asks).toEqual([...asks]);
+		});
+
+		test("a hold that parks once the Responses socket is open keeps the frame back, as /pause does", async () => {
+			const { server, counts } = responsesSocketServer("compaction");
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const parked = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			let open = false;
+			try {
+				const { model, req } = responsesSocketCompaction(`${server.url.origin}/v1`);
+				const compaction = requestCompactionV2Streaming(model, "test-key", req, undefined, {
+					fetch: recordFetch().fetch,
+					preferWebsockets: true,
+					providerSessionState,
+					beforeDispatch: () => {
+						if (open || counts.upgrades === 0) return undefined;
+						parked.resolve();
+						return gate.promise;
+					},
+				});
+				await Promise.race([
+					parked.promise,
+					compaction.then(() => {
+						throw new Error("the frame went out without asking the hold once the socket was open");
+					}),
+				]);
+				expect([counts.upgrades, counts.frames]).toEqual([1, 0]);
+				open = true;
+				gate.resolve();
+				const item = (await compaction).compactionItem;
+				expect(item).toEqual({ type: "compaction", encrypted_content: "enc-responses-ws" });
+				expect([counts.upgrades, counts.frames]).toEqual([1, 1]);
+			} finally {
+				closeSessions(providerSessionState);
+				await server.stop(true);
+			}
+		});
+
+		test.each([
+			{ refused: true, outcome: "sends no frame when the hook refuses as the frame goes out" },
+			{ refused: false, outcome: "sends the frame when the hook lets it go (control)" },
+		])("the Codex transport asks the hook at its send: it $outcome", async ({ refused }) => {
+			const respond: CodexSocketResponder = emit => {
+				for (const event of compactionEvents("enc-codex-ws", undefined, "response.done")) emit(event);
+			};
+			await withCodexSocketServer(respond, async ({ baseUrl, connections }, providerSessionState) => {
+				const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl });
+				const request = liteRequest(model, "codex-dispatch-hook");
+				const { fetch, requests } = recordFetch(() => compactionSse("enc-sse"));
+				const { asks, hook } = refusingHook(
+					() => refused && connections.length > 0,
+					() => connections.length,
+				);
+				const call = requestCompactionV2Streaming(model, "test-key", request, undefined, {
+					fetch,
+					preferWebsockets: true,
+					providerSessionState,
+					codexCompaction: TEST_CODEX_COMPACTION,
+					beforeDispatch: hook,
+				});
+				const outcome = await outcomeOf(call);
+				expect(outcome).toEqual(refused ? REFUSAL : { type: "compaction", encrypted_content: "enc-codex-ws" });
+				// Frames per socket, and HTTP requests.
+				expect([connections.map(sent => sent.length), requests.length]).toEqual([[refused ? 0 : 1], 0]);
+				// The sockets open at each ask: once open, the hook was asked as the frame went out.
+				expect(asks.filter(opened => opened > 0)).toEqual([1]);
+			});
+		});
+
+		/**
+		 * A hook that lets each request go, and a fetch that answers with `respond`. They mark in `steps` each ask, the
+		 * microtask queued right after it, and each send.
+		 */
+		function orderedSend(respond: Responder) {
+			const steps: string[] = [];
+			const { fetch: answer } = recordFetch(respond);
+			const hook = () => {
+				steps.push("asked");
+				queueMicrotask(() => steps.push("next microtask"));
+			};
+			const fetch: FetchImpl = (input, init) => {
+				steps.push("sent");
+				return answer(input, init);
+			};
+			return { steps, hook, fetch };
+		}
+
+		/** The step before the first send, and the send: an ask with nothing between, not even its queued microtask. */
+		function aroundFirstSend(steps: string[]): string[] {
+			const sent = steps.indexOf("sent");
+			return steps.slice(sent - 1, sent + 1);
+		}
+
+		test("V1 sends its request in the step the hook lets it go", async () => {
+			const { steps, hook, fetch } = orderedSend(nativeResponder);
+			await requestOpenAiRemoteCompaction(makeOpenAiModel(), "test-key", INPUT, "instructions", undefined, {
+				fetch,
+				beforeDispatch: hook,
+			});
+			expect(aroundFirstSend(steps)).toEqual(["asked", "sent"]);
+		});
+
+		test("a summarizer endpoint gets its request in the step the hook lets it go", async () => {
+			const { steps, hook, fetch } = orderedSend(() => Response.json({ summary: "generic summary" }));
+			const request = { systemPrompt: "summarize", prompt: "<conversation>hello</conversation>", maxTokens: 16 };
+			await requestRemoteCompaction("https://compaction.example.test/summarize", request, undefined, {
+				fetch,
+				beforeDispatch: hook,
+			});
+			expect(aroundFirstSend(steps)).toEqual(["asked", "sent"]);
+		});
+
+		test("V2 over HTTP sends its request in the step the hook lets it go", async () => {
+			const model = makeOpenAiModel();
+			const { steps, hook, fetch } = orderedSend(() => compactionSse("enc-http"));
+			const request = buildCompactionV2Request(model, turnBody(model, INPUT, "instructions"));
+			await requestCompactionV2Streaming(model, "test-key", request, undefined, {
+				fetch,
+				preferWebsockets: false,
+				beforeDispatch: hook,
+			});
+			expect(aroundFirstSend(steps)).toEqual(["asked", "sent"]);
+		});
+
+		test("the Codex transport sends its SSE request in the step the hook lets it go", async () => {
+			const model = makeCodexLiteModel();
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const { steps, hook, fetch } = orderedSend(() => compactionSse("enc-sse"));
+			try {
+				await requestCompactionV2Streaming(model, "test-key", liteRequest(model, "codex-sse-step"), undefined, {
+					fetch,
+					preferWebsockets: false,
+					providerSessionState,
+					codexCompaction: TEST_CODEX_COMPACTION,
+					beforeDispatch: hook,
+				});
+				expect(aroundFirstSend(steps)).toEqual(["asked", "sent"]);
+			} finally {
+				closeSessions(providerSessionState);
+			}
+		});
+
+		describe("and the send policy as the last step before each socket open, frame and HTTP request", () => {
+			/** A V2 compaction over an OpenAI Responses socket whose send policy refuses while `refuse(s)` holds. */
+			async function responsesSocketSentinel(refuse: (s: SendCheckSentinel) => boolean) {
+				const { server, counts } = responsesSocketServer("compaction");
+				const providerSessionState = new Map<string, ProviderSessionState>();
+				const s: SendCheckSentinel = sendCheckSentinel(() => refuse(s));
+				observeSocketPrimitives(s);
+				const { requests } = primitiveGlobalFetch(s, () => compactionSse("enc-http"));
+				try {
+					const { model, req } = responsesSocketCompaction(`${server.url.origin}/v1`);
+					const call = requestCompactionV2Streaming(model, "test-key", req, undefined, {
+						preferWebsockets: true,
+						providerSessionState,
+						policy: sentinelPolicy(s),
+					});
+					const outcome = await outcomeOf(call);
+					return { outcome, sent: [counts.upgrades, counts.frames, requests.length], counts: s.counts };
+				} finally {
+					observeSocketOpensForTesting(undefined);
+					closeSessions(providerSessionState);
+					await server.stop(true);
+				}
+			}
+
+			test("a Responses socket refused at its open is not constructed, and nothing goes over HTTP", async () => {
+				const run = await responsesSocketSentinel(() => true);
+				expect(run.outcome).toBe(SEND_CHECK_REFUSAL);
+				// [upgrades, socket frames, HTTP requests]
+				expect(run.sent).toEqual([0, 0, 0]);
+				expect(run.counts).toEqual({ checks: 1, refused: 1, sent: {}, unchecked: 0 });
+			});
+
+			test("a route that cannot read joins right after the open's check: the frame is refused, with no HTTP replay", async () => {
+				let joined = false;
+				const run = await responsesSocketSentinel(() => {
+					if (joined) return true;
+					queueMicrotask(() => {
+						joined = true;
+					});
+					return false;
+				});
+				expect(run.outcome).toBe(SEND_CHECK_REFUSAL);
+				expect(run.sent).toEqual([1, 0, 0]);
+				expect(run.counts).toEqual({ checks: 2, refused: 1, sent: { open: 1 }, unchecked: 0 });
+			});
+
+			test("control: a check that lets it go is asked in the step the socket opens and the frame goes out", async () => {
+				const run = await responsesSocketSentinel(() => false);
+				expect(run.outcome).toEqual({ type: "compaction", encrypted_content: "enc-responses-ws" });
+				expect(run.sent).toEqual([1, 1, 0]);
+				expect(run.counts).toEqual({ checks: 2, refused: 0, sent: { open: 1, frame: 1 }, unchecked: 0 });
+			});
+
+			test.each([
+				{ refused: true, outcome: "refuses its frame and sends nothing over SSE" },
+				{ refused: false, outcome: "sends its open and frame, each in the step the check lets it go (control)" },
+			])("the Codex socket asks the send policy at its open and frame: it $outcome", async ({ refused }) => {
+				const respond: CodexSocketResponder = emit => {
+					for (const event of compactionEvents("enc-codex-ws", undefined, "response.done")) emit(event);
+				};
+				await withCodexSocketServer(respond, async ({ baseUrl, connections }, providerSessionState) => {
+					const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl });
+					const s: SendCheckSentinel = sendCheckSentinel(() => refused && (s.counts.sent.open ?? 0) > 0);
+					observeSocketPrimitives(s);
+					const { requests } = primitiveGlobalFetch(s, () => compactionSse("enc-sse"));
+					try {
+						const call = requestCompactionV2Streaming(
+							model,
+							"test-key",
+							liteRequest(model, "codex-send-check"),
+							undefined,
+							{
+								preferWebsockets: true,
+								providerSessionState,
+								codexCompaction: TEST_CODEX_COMPACTION,
+								policy: sentinelPolicy(s),
+							},
+						);
+						const outcome = await outcomeOf(call);
+						expect(outcome).toEqual(
+							refused ? SEND_CHECK_REFUSAL : { type: "compaction", encrypted_content: "enc-codex-ws" },
+						);
+						expect([connections.map(sent => sent.length), requests.length]).toEqual([[refused ? 0 : 1], 0]);
+						expect(s.counts).toEqual({
+							checks: 2,
+							refused: refused ? 1 : 0,
+							sent: refused ? { open: 1 } : { open: 1, frame: 1 },
+							unchecked: 0,
+						});
+					} finally {
+						observeSocketOpensForTesting(undefined);
+					}
+				});
+			});
+
+			test.each([
+				{
+					name: "V1",
+					respond: nativeResponder,
+					send: (policy: SendPolicy, beforeDispatch: () => void | Promise<void>) =>
+						requestOpenAiRemoteCompaction(makeOpenAiModel(), "test-key", INPUT, "instructions", undefined, {
+							beforeDispatch,
+							policy,
+						}),
+				},
+				{
+					name: "a summarizer endpoint",
+					respond: () => Response.json({ summary: "generic summary" }),
+					send: (policy: SendPolicy, beforeDispatch: () => void | Promise<void>) =>
+						requestRemoteCompaction(
+							"https://compaction.example.test/summarize",
+							{ systemPrompt: "summarize", prompt: "<conversation>hello</conversation>", maxTokens: 16 },
+							undefined,
+							{ beforeDispatch, policy },
+						),
+				},
+				{
+					name: "V2 over HTTP",
+					respond: () => compactionSse("enc-http"),
+					send: (policy: SendPolicy, beforeDispatch: () => void | Promise<void>) => {
+						const model = makeOpenAiModel();
+						const request = buildCompactionV2Request(model, turnBody(model, INPUT, "instructions"));
+						return requestCompactionV2Streaming(model, "test-key", request, undefined, {
+							preferWebsockets: false,
+							beforeDispatch,
+							policy,
+						});
+					},
+				},
+				{
+					name: "the Codex transport over SSE",
+					respond: () => compactionSse("enc-sse"),
+					send: async (policy: SendPolicy, beforeDispatch: () => void | Promise<void>) => {
+						const model = makeCodexLiteModel();
+						const providerSessionState = new Map<string, ProviderSessionState>();
+						try {
+							return await requestCompactionV2Streaming(
+								model,
+								"test-key",
+								liteRequest(model, "codex-sse-send-check"),
+								undefined,
+								{
+									preferWebsockets: false,
+									providerSessionState,
+									codexCompaction: TEST_CODEX_COMPACTION,
+									beforeDispatch,
+									policy,
+								},
+							);
+						} finally {
+							closeSessions(providerSessionState);
+						}
+					},
+				},
+			])("$name sends in the step the send policy lets it go, after the hold", async ({ respond, send }) => {
+				let refuse = false;
+				const s = sendCheckSentinel(() => refuse);
+				const { requests } = primitiveGlobalFetch(s, respond);
+				await send(sentinelPolicy(s), () => undefined);
+				const sentBefore = requests.length;
+				const parked = parkingHold();
+				const refused = send(sentinelPolicy(s), parked.hold);
+				await parked.reached;
+				refuse = true;
+				parked.release();
+				await expect(refused).rejects.toBeInstanceOf(SendRefusedError);
+				expect({ sentBefore, ...s.counts, requests: requests.length }).toEqual({
+					sentBefore: 1,
+					checks: 2,
+					refused: 1,
+					sent: { http: 1 },
+					unchecked: 0,
+					requests: 1,
+				});
+			});
+
+			test.each([
+				{ name: "a raw fetch", refused: true },
+				{ name: "no fetch (control: the owned transport sends)", refused: false },
+			])("under a send policy, V2 with $name", async ({ refused }) => {
+				const s = sendCheckSentinel();
+				const { requests } = primitiveGlobalFetch(s, () => compactionSse("enc-http"));
+				let rawCalls = 0;
+				const raw: FetchImpl = async () => {
+					rawCalls++;
+					return compactionSse("enc-raw");
+				};
+				const model = makeOpenAiModel();
+				const request = buildCompactionV2Request(model, turnBody(model, INPUT, "instructions"));
+				const policy = sentinelPolicy(s);
+				const outcome = await outcomeOf(
+					requestCompactionV2Streaming(model, "test-key", request, undefined, {
+						preferWebsockets: false,
+						fetch: refused ? raw : undefined,
+						policy,
+						retryWait: async () => {
+							throw new Error("waited for a retry");
+						},
+					}),
+				);
+				expect(outcome).toEqual(
+					refused
+						? "a guarded request cannot use a caller-supplied fetch: the dispatcher does not own its transport"
+						: { type: "compaction", encrypted_content: "enc-http" },
+				);
+				expect([rawCalls, requests.length, s.counts.checks]).toEqual(refused ? [0, 0, 0] : [0, 1, 1]);
+				expect(policy.refusal()?.name).toBe(refused ? "UnownedTransportError" : undefined);
+			});
+		});
+	});
+
 	test("V2 compaction rolls back SSE metadata when the attempt fails", async () => {
 		const model = makeCodexLiteModel();
 		const providerSessionState = new Map<string, ProviderSessionState>();
@@ -4323,6 +4912,43 @@ describe("compact() remote compaction", () => {
 		expect(claimedV1).toBe(ranV1);
 	});
 
+	test("ends the V2 to V1 fallback at a refusal: no V1 request once the routes read it again, and a fresh call sends", async () => {
+		mockLocalSummary();
+		const { model, preparation } = protocolCase("v2");
+		// The first check refuses; every later one lets its request go, as when the route that could not read leaves.
+		let checks = 0;
+		const s = sendCheckSentinel(() => checks++ === 0);
+		const { requests } = primitiveGlobalFetch(s, v2Fails(400));
+		const error = await runCompact(preparation, model, { attempt: testAttempt(sentinelPolicy(s)) }).catch(
+			cause => cause,
+		);
+		// One check: V1 was not prepared, so it asked none.
+		expect([error instanceof SendRefusedError, checks, requests.length]).toEqual([true, 1, 0]);
+		await runCompact(protocolCase("v2").preparation, model, { attempt: testAttempt(sentinelPolicy(s)) });
+		expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
+	});
+
+	// A refused V1 request ends compact() with the refusal: nothing goes to a configured summary endpoint or to a local
+	// summary in its place, though the check would let a later request go.
+	test.each([
+		{ label: "with no summary endpoint", remoteEndpoint: undefined },
+		{ label: "with a configured summary endpoint", remoteEndpoint: "http://summary.test/v1/chat/completions" },
+	])("ends compact() at a refused V1 request ($label)", async ({ remoteEndpoint }) => {
+		const completeSpy = mockLocalSummary();
+		const { model, preparation } = protocolCase("v1");
+		preparation.settings = { ...preparation.settings, remoteEndpoint };
+		let checks = 0;
+		const s = sendCheckSentinel(() => checks++ === 0);
+		const { requests } = primitiveGlobalFetch(s, () =>
+			Response.json({ choices: [{ message: { content: "summary" } }] }),
+		);
+		const error = await runCompact(preparation, model, { attempt: testAttempt(sentinelPolicy(s)) }).catch(
+			cause => cause,
+		);
+		expect([error instanceof SendRefusedError, checks, requests.length]).toEqual([true, 1, 0]);
+		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
 	// OpenAI's `cyber_policy` refusal ends the request it answers: the same history is not sent again over the other
 	// protocol (V1), to a configured summary endpoint, or to a local summary. The refusal reaches the caller as the
 	// native failure's cause, so the caller's own walk decides where the compaction goes next.
@@ -4783,6 +5409,41 @@ describe("compact() remote compaction", () => {
 		});
 	});
 
+	// The short summary is optional: an ordinary failure of its request is logged and skipped. A refusal is no failure:
+	// its request sent nothing, and the refusal ends compact(), so the caller's attempt ends with it.
+	test.each([
+		{ name: "a refused short-summary request ends compact() with the refusal", refuses: true },
+		{ name: "control: a failed short-summary request is skipped, and the summary is returned", refuses: false },
+	])("under a send policy, $name", async ({ refuses }) => {
+		const warn = vi.spyOn(piUtils.logger, "warn");
+		const completeSpy = mockLocalSummary("local fallback");
+		const preparation = makePreparation({}, { remoteEndpoint: "http://127.0.0.1:8001/v1/chat/completions" });
+		const model = makeModel("openai-completions", {
+			id: "catalog-selection-id",
+			provider: "local-llama",
+			baseUrl: "http://127.0.0.1:8001/v1",
+		});
+		let checks = 0;
+		// The second request is the short summary's.
+		const s = sendCheckSentinel(() => ++checks === 2 && refuses);
+		const { requests } = primitiveGlobalFetch(s, (_url, attempt) =>
+			attempt === 1
+				? Response.json({ choices: [{ message: { content: "remote history summary" } }] })
+				: new Response("bad request", { status: 400 }),
+		);
+		const outcome = await runCompact(preparation, model, { attempt: testAttempt(sentinelPolicy(s)) }).then(
+			result => result.shortSummary ?? "no short summary",
+			(error: unknown) => (error instanceof SendRefusedError ? `refused: ${error.message}` : error),
+		);
+		const skipped = warn.mock.calls.filter(([message]) => message === "Compaction short summary skipped").length;
+		expect({ outcome, requests: requests.length, skipped }).toEqual(
+			refuses
+				? { outcome: `refused: ${SEND_CHECK_REFUSAL}`, requests: 1, skipped: 0 }
+				: { outcome: "no short summary", requests: 2, skipped: 1 },
+		);
+		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
 	test("uses an explicit remote endpoint after provider-native compaction fails", async () => {
 		const completeSpy = mockLocalSummary("local fallback");
 		const remoteEndpoint = "http://summary.test/v1/chat/completions";
@@ -4852,6 +5513,44 @@ describe("compact() remote compaction", () => {
 		await expect(runCompact(makePreparation(), makeOpenAiModel(), { fetch })).rejects.toThrow(
 			"Remote compaction failed",
 		);
+		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
+	// A fetch that refused the request sent nothing, whatever its text says: compact() waits for no retry of it, and
+	// sends no V1 request or local summary in its place. A 503 is a failure the V2 loop retries after a wait.
+	test.each([
+		{ name: "a caller fetch that refuses with a timeout in its text: no wait, no other request", refuses: true },
+		{ name: "control: a 503 is retried after a wait", refuses: false },
+	])("V2 through compact(), $name", async ({ refuses }) => {
+		const completeSpy = mockLocalSummary();
+		const waits: number[] = [];
+		vi.spyOn(Bun, "sleep").mockImplementation((async (ms: number | Date) => {
+			waits.push(Number(ms));
+		}) as typeof Bun.sleep);
+		const item = { type: "compaction", encrypted_content: "enc_v2" };
+		let calls = 0;
+		const fetch: FetchImpl = async () => {
+			calls++;
+			if (refuses)
+				throw new piUtils.FetchRefusedError("refused before it was sent: the proxy timeout budget is spent");
+			return calls === 1
+				? new Response("busy", { status: 503, statusText: "Service Unavailable" })
+				: compactionSse(item);
+		};
+		const outcome = await runCompact(v2Preparation(), v2Model(), { fetch }).then(
+			result => getCompactionV2PreserveData(result.preserveData)?.replacementHistory.at(-1),
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		if (refuses) {
+			expect({ outcome, calls, waits }).toEqual({
+				outcome: "refused before it was sent: the proxy timeout budget is spent",
+				calls: 1,
+				waits: [],
+			});
+		} else {
+			expect({ outcome, calls }).toEqual({ outcome: item, calls: 2 });
+			expect(waits.length).toBeGreaterThan(0);
+		}
 		expect(completeSpy).not.toHaveBeenCalled();
 	});
 });
@@ -5005,4 +5704,55 @@ describe("Amazon Bedrock OpenAI routes", () => {
 			"http://proxy.example.test:8080",
 		]);
 	});
+
+	test.each([
+		{
+			protocol: "V1 with the bearer token",
+			env: { AWS_REGION: "eu-west-2" } as Record<string, string>,
+			key: "mantle-token",
+		},
+		{
+			protocol: "V2 signed with SigV4",
+			env: {
+				AWS_REGION: "us-west-2",
+				AWS_ACCESS_KEY_ID: "AKIDEXAMPLE",
+				AWS_SECRET_ACCESS_KEY: "secret",
+				AWS_CONFIG_FILE: "/nonexistent/aws-config",
+				AWS_SHARED_CREDENTIALS_FILE: "/nonexistent/aws-credentials",
+				AWS_EC2_METADATA_DISABLED: "true",
+			} as Record<string, string>,
+			key: NO_AUTH_SENTINEL,
+		},
+	])(
+		"asks the send policy after Bedrock's body, credentials and signing, as $protocol goes out",
+		async ({ env, key }) => {
+			const model = mantleModel();
+			const send = (policy: SendPolicy, hold?: () => void | Promise<void>) =>
+				key === NO_AUTH_SENTINEL
+					? requestCompactionV2Streaming(model, key, v2Request(model), undefined, { beforeDispatch: hold, policy })
+					: requestOpenAiRemoteCompaction(model, key, INPUT, "instructions", undefined, {
+							beforeDispatch: hold,
+							policy,
+						});
+			await withAwsEnv(env, async () => {
+				let refuse = false;
+				const s = sendCheckSentinel(() => refuse);
+				const { requests } = primitiveGlobalFetch(s);
+				await send(sentinelPolicy(s));
+				const parked = parkingHold();
+				const refused = send(sentinelPolicy(s), parked.hold);
+				await parked.reached;
+				refuse = true;
+				parked.release();
+				await expect(refused).rejects.toBeInstanceOf(SendRefusedError);
+				expect({ ...s.counts, requests: requests.length }).toEqual({
+					checks: 2,
+					refused: 1,
+					sent: { http: 1 },
+					unchecked: 0,
+					requests: 1,
+				});
+			});
+		},
+	);
 });

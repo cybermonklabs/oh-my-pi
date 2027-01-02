@@ -714,6 +714,19 @@ export interface ExtensionReloadResult {
 }
 
 /**
+ * `ctx.runEphemeralTurn` called from an extension hook that runs inside a guarded operation (a remote compaction
+ * attempt, a guarded side request or cache refresh; {@link ExtensionRunner.duringGuardedRequest}). The side turn
+ * would send the operation's history through the session's ordinary side transport, which the operation's send
+ * policy does not own, so it is not started.
+ */
+export class GuardedEphemeralTurnError extends Error {
+	constructor() {
+		super("runEphemeralTurn is refused inside a guarded request: the side turn would send outside its send policy");
+		this.name = "GuardedEphemeralTurnError";
+	}
+}
+
+/**
  * Imports what a reload will run and returns the step that binds it. Only the returned step may touch
  * the running extensions: they shut down between the two.
  */
@@ -761,6 +774,8 @@ export class ExtensionRunner {
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
+	/** Marks the async work of a guarded operation ({@link duringGuardedRequest}). */
+	#guardedRequest = new AsyncLocalStorage<true>();
 	#asyncJobs?: ExtensionAsyncJobAccess;
 	/** Closers of `ctx.startAgent` agents that outlive their turns; run at session shutdown. */
 	#agentTeardowns = new Set<() => Promise<void>>();
@@ -2283,6 +2298,16 @@ export class ExtensionRunner {
 	}
 
 	/**
+	 * Runs `fn`, and the async work it starts, as part of a guarded operation: a remote compaction attempt, or a
+	 * guarded side request or cache refresh. A hook reached there that calls `ctx.runEphemeralTurn` gets
+	 * {@link GuardedEphemeralTurnError}; other hook calls run as usual. The mark restricts only that nested call: every
+	 * request the operation sends still answers to the send policy it passes explicitly.
+	 */
+	duringGuardedRequest<T>(fn: () => T): T {
+		return this.#guardedRequest.run(true, fn);
+	}
+
+	/**
 	 * Creates an extension context, optionally scoped to a provider request model.
 	 *
 	 * `delegation` wires the same-tool `ctx.invokeTool` for a re-registered built-in: when `toolName`
@@ -2385,6 +2410,7 @@ export class ExtensionRunner {
 						if (this.#ephemeralTurnBlocker.getStore()) {
 							throw new Error("runEphemeralTurn cannot be called recursively from an ephemeral turn hook");
 						}
+						if (this.#guardedRequest.getStore()) throw new GuardedEphemeralTurnError();
 						// Resolve at call time so a running handler's cancellation is inherited.
 						// A saved context must not retain a completed handler's stale signal.
 						const registrationScope = this.#toolRegistrationScope.getStore();

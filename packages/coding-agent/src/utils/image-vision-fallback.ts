@@ -22,6 +22,7 @@ import {
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { isSendRefusal } from "@oh-my-pi/pi-ai/utils/send-policy";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
@@ -170,13 +171,17 @@ function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | unde
 	return cheapest ?? firstImageModel;
 }
 
-/** Run one vision-description round-trip; returns trimmed text or `null` on any failure. */
+/**
+ * Run one vision-description round-trip; returns trimmed text or `null` on any failure. With `rethrowRefusals` (a
+ * guarded job), a send policy's refusal is thrown instead: the request sent nothing, and it is no failure to record.
+ */
 async function describeImage(
 	image: ImageContent,
 	visionModel: Model<Api>,
 	deps: DescribeAttachedImagesDeps,
 	telemetry: AgentTelemetry | undefined,
 	signal: AbortSignal | undefined,
+	rethrowRefusals = false,
 ): Promise<string | null> {
 	// Usage only: the request carries a fixed instruction and the image, and the description lands in the request
 	// that needed it.
@@ -221,6 +226,7 @@ async function describeImage(
 		const text = extractTextContent(response).trim();
 		return text.length > 0 ? text : null;
 	} catch (err) {
+		if (rethrowRefusals && isSendRefusal(err)) throw err;
 		logger.warn("image attachment description failed", {
 			error: toError(err).message,
 			model: `${visionModel.provider}/${visionModel.id}`,
@@ -246,7 +252,10 @@ interface ImageDescriber {
 	describe(image: ImageContent, signal?: AbortSignal): Promise<ImageDescription>;
 }
 
-async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<ImageDescriber> {
+async function createImageDescriber(
+	deps: DescribeAttachedImagesDeps,
+	rethrowRefusals = false,
+): Promise<ImageDescriber> {
 	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
 	const visionModel = resolveVisionModel(deps);
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
@@ -272,7 +281,7 @@ async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<I
 		if (deps.costGate?.check()) {
 			return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "unrequested" };
 		}
-		const description = await describeImage(image, visionModel, deps, telemetry, signal);
+		const description = await describeImage(image, visionModel, deps, telemetry, signal, rethrowRefusals);
 		if (!description) return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "failed" };
 		// Losing the saved copy only costs a resumed session another request; keep the paid-for description.
 		await Bun.write(saved, description).catch(err =>
@@ -322,6 +331,18 @@ interface SentImageForm {
 	announced: string | null;
 	/** Whether the main conversation sent it; a form only side requests sent is never announced to it. */
 	main: boolean;
+}
+
+/**
+ * A guarded description job ({@link ImageDescriptions.prepare}): each request goes through `complete`, which admits it
+ * by the guarded operation's send policy and throws a refused request's typed refusal, and `signal` ends the job with
+ * the operation. `operation`, when given, is the guard of the operation selected now: a job takes it before it awaits
+ * anything, shares pending work only with jobs of the same operation, and sends only under it.
+ */
+export interface ImageDescriptionGuard {
+	readonly complete: NonNullable<DescribeAttachedImagesDeps["completeImpl"]>;
+	readonly signal: AbortSignal;
+	readonly operation?: ImageDescriptionGuard;
 }
 
 /** What {@link ImageDescriptions} reads per use; the model the images go to is given each time. */
@@ -387,6 +408,11 @@ export class ImageDescriptions {
 	});
 	/** Set while a side request's context is built (see {@link sideRequest}). */
 	readonly #sideRequest = new AsyncLocalStorage<true>();
+	/**
+	 * The runs of each guarded job in flight, by image key: a guarded run is shared only within its own guard, so an
+	 * unguarded use never waits on a refusal, and a guarded one never waits on requests its policy did not admit.
+	 */
+	readonly #guardedRuns = new WeakMap<ImageDescriptionGuard, Map<string, Promise<void>>>();
 
 	constructor(getDeps: () => ImageDescriptionDeps) {
 		this.#getDeps = getDeps;
@@ -412,45 +438,68 @@ export class ImageDescriptions {
 		return models.find(model => this.describesFor(model));
 	}
 
-	/** Provider-context transform: describes a text-only request's input images. */
-	readonly transform = async (context: Context, model: Model<Api>, signal?: AbortSignal): Promise<Context> => {
+	/**
+	 * Provider-context transform: describes a text-only request's input images. With `guard`, as in {@link prepare}:
+	 * each description request goes through the guard's operation, and a refusal is thrown.
+	 */
+	readonly transform = async (
+		context: Context,
+		model: Model<Api>,
+		signal?: AbortSignal,
+		guard?: ImageDescriptionGuard,
+	): Promise<Context> => {
 		if (!this.describesFor(model)) return context;
 		const images = describableImages(context.messages);
 		if (images.length === 0) return context;
-		await this.#prepareImages(images, model, signal);
+		await this.#prepareImages(images, model, signal, guard);
 		return { ...context, messages: context.messages.map(message => this.withDescriptions(message, model)) };
 	};
 
 	/**
 	 * Describe the input images of `messages` for `model` when it cannot see them, so
 	 * {@link withDescriptions} can apply the results synchronously. The vision requests are not tied to
-	 * `signal`: an aborted caller leaves them to finish for the next use.
+	 * `signal`: an aborted caller leaves them to finish for the next use. With `guard`, each request goes through
+	 * the guard's completion and ends with its operation, and a refusal is thrown and not recorded; a description
+	 * made earlier is reused.
 	 */
 	async prepare(
 		messages: readonly (Message | AgentMessage)[],
 		model: Model<Api> | undefined,
 		signal?: AbortSignal,
+		guard?: ImageDescriptionGuard,
 	): Promise<void> {
-		if (this.describesFor(model)) await this.#prepareImages(describableImages(messages), model, signal);
+		if (this.describesFor(model)) await this.#prepareImages(describableImages(messages), model, signal, guard);
 	}
 
-	async #prepareImages(images: readonly ImageContent[], model: Model<Api>, signal?: AbortSignal): Promise<void> {
+	async #prepareImages(
+		images: readonly ImageContent[],
+		model: Model<Api>,
+		signal?: AbortSignal,
+		guard?: ImageDescriptionGuard,
+	): Promise<void> {
 		if (images.length === 0) return;
+		// The operation selected now, taken before anything awaits: the job's pending work, completion, signal and
+		// cleanup all belong to it, never to an operation selected while it waits.
+		const job = guard?.operation ?? guard;
 		const { timeoutMs = IMAGE_DESCRIPTION_TIMEOUT_MS, ...baseDeps } = this.#getDeps();
 		const deps: DescribeAttachedImagesDeps = {
 			...baseDeps,
 			activeModel: model,
 			activeModelString: formatModelString(model),
+			...(job && { completeImpl: job.complete }),
 		};
 		const localRoot = resolveLocalRoot(deps.localProtocolOptions);
+		const guardedRuns = job && (this.#guardedRuns.get(job) ?? new Map<string, Promise<void>>());
+		if (job && guardedRuns) this.#guardedRuns.set(job, guardedRuns);
 		const waits: Promise<void>[] = [];
 		const due: { key: string; image: ImageContent; entry: DescriptionEntry }[] = [];
 		const now = Date.now();
 		for (const image of images) {
 			const key = `${localRoot}\0${imageFileName(image)}`;
 			let entry = this.#entries.get(key);
-			if (entry?.pending) {
-				waits.push(entry.pending);
+			const pending = guardedRuns ? guardedRuns.get(key) : entry?.pending;
+			if (pending) {
+				waits.push(pending);
 				continue;
 			}
 			if (entry?.outcome === "described") continue;
@@ -465,8 +514,11 @@ export class ImageDescriptions {
 		if (due.length > 0) {
 			// Claimed before any await, so a concurrent use waits on this run instead of starting its own.
 			// Not tied to `signal`: an aborted caller leaves the descriptions to finish for the next use.
-			const run = this.#describeDue(due, deps, timeoutMs);
-			for (const item of due) item.entry.pending = run;
+			const run = this.#describeDue(due, deps, timeoutMs, job);
+			for (const item of due) {
+				if (guardedRuns) guardedRuns.set(item.key, run);
+				else item.entry.pending = run;
+			}
 			waits.push(run);
 		}
 		if (waits.length === 0) return;
@@ -487,9 +539,10 @@ export class ImageDescriptions {
 		due: readonly { key: string; image: ImageContent; entry: DescriptionEntry }[],
 		deps: DescribeAttachedImagesDeps,
 		timeoutMs: number,
+		guard?: ImageDescriptionGuard,
 	): Promise<void> {
 		let describer: Promise<ImageDescriber> | undefined;
-		const getDescriber = () => (describer ??= createImageDescriber(deps));
+		const getDescriber = () => (describer ??= createImageDescriber(deps, guard !== undefined));
 		try {
 			// A note made without a request stays until a request is possible: redoing it would only rewrite the
 			// saved image and give the same note.
@@ -514,13 +567,17 @@ export class ImageDescriptions {
 						if (item.entry.outcome === "failed") item.entry.retryAt = Date.now() + FAILED_DESCRIPTION_RETRY_MS;
 						continue;
 					}
-					await this.#describe(item.key, item.entry, item.image, getDescriber, timeoutMs);
+					await this.#describe(item.key, item.entry, item.image, getDescriber, timeoutMs, guard);
 					if (item.entry.outcome === "failed") failing = true;
 				}
 			};
 			await Promise.all(Array.from({ length: Math.min(IMAGE_DESCRIPTION_CONCURRENCY, work.length) }, worker));
 		} finally {
-			for (const item of due) item.entry.pending = undefined;
+			const guardedRuns = guard && this.#guardedRuns.get(guard);
+			for (const item of due) {
+				if (guardedRuns) guardedRuns.delete(item.key);
+				else item.entry.pending = undefined;
+			}
 		}
 	}
 
@@ -530,17 +587,24 @@ export class ImageDescriptions {
 		image: ImageContent,
 		getDescriber: () => Promise<ImageDescriber>,
 		timeoutMs: number,
+		guard?: ImageDescriptionGuard,
 	): Promise<void> {
 		try {
 			const describer = await getDescriber();
 			await agentPauseGate.waitOutUserPause();
-			const result = await describer.describe(image, AbortSignal.timeout(timeoutMs));
+			// A guarded job whose operation ended while it waited (the attempt moved to another format, or closed)
+			// sends nothing.
+			guard?.signal.throwIfAborted();
+			const deadline = AbortSignal.timeout(timeoutMs);
+			const result = await describer.describe(image, guard ? AbortSignal.any([deadline, guard.signal]) : deadline);
 			entry.text = result.text;
 			entry.outcome = result.outcome;
 			entry.retryAt = result.outcome === "failed" ? Date.now() + FAILED_DESCRIPTION_RETRY_MS : undefined;
 		} catch (err) {
-			// Nothing was made (saving the image failed): forget the entry so the next use starts over.
+			// Nothing was made (saving the image failed, or a guard refused the request): forget the entry so the next
+			// use starts over.
 			if (entry.text === undefined && this.#entries.get(key) === entry) this.#entries.delete(key);
+			if (guard && isSendRefusal(err)) throw err;
 			logger.warn("image description for a text-only model failed; image left undescribed", {
 				error: toError(err).message,
 			});

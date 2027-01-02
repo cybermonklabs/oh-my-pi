@@ -11,32 +11,41 @@ import { reportRequestHeld } from "./idle-iterator";
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
 let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
+/** The loaded Cowork transport: once set, a request reaches it in the step it is sent. */
+let loadedCoworkFetch: typeof CoworkFetchModule.coworkFetch | undefined;
 function loadCoworkFetch(): Promise<typeof CoworkFetchModule.coworkFetch> {
-	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
+	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => (loadedCoworkFetch = m.coworkFetch));
 	return coworkFetchPromise;
 }
-const lazyCoworkFetch: FetchImpl = async (input, init) => {
-	const fn = await loadCoworkFetch();
-	return fn(input, init);
+const lazyCoworkFetch: FetchImpl = (input, init) => {
+	const loaded = loadedCoworkFetch;
+	return loaded ? loaded(input, init) : loadCoworkFetch().then(fn => fn(input, init));
 };
 import type { Api, FetchImpl, Model, WireRequestObserver } from "../types";
 import { fetchConnectingWithin } from "./connect-timeout";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled, type RequestDebugSession } from "./request-debug";
+import { type SendPolicy, UnownedTransportError } from "./send-policy";
 import type * as TunnelFetchModule from "./tunnel-fetch";
 
 // Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
 // opted-in request needs.
 let tunnelFetchPromise: Promise<typeof TunnelFetchModule.tunnelFetch> | undefined;
+/** The loaded tunnel wrapper: once set, a request reaches the tunnel in the step it is sent. */
+let loadedTunnelFetch: typeof TunnelFetchModule.tunnelFetch | undefined;
 function loadTunnelFetch(): Promise<typeof TunnelFetchModule.tunnelFetch> {
-	tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
+	tunnelFetchPromise ??= import("./tunnel-fetch").then(m => (loadedTunnelFetch = m.tunnelFetch));
 	return tunnelFetchPromise;
 }
 function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetchTarget): FetchImpl {
 	let tunneled: FetchImpl | undefined;
-	const fetch: FetchImpl = async (input, init) => {
-		if (!tunneled) tunneled = (await loadTunnelFetch())(direct, target);
-		return tunneled(input, init);
+	const fetch: FetchImpl = (input, init) => {
+		if (!tunneled && loadedTunnelFetch) tunneled = loadedTunnelFetch(direct, target);
+		if (tunneled) return tunneled(input, init);
+		return loadTunnelFetch().then(load => {
+			tunneled ??= load(direct, target);
+			return tunneled(input, init);
+		});
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
 	return fetch;
@@ -87,10 +96,27 @@ async function fetchNamingLostConnection(
  * more wire observer; it returns the fetch itself when it adds neither.
  */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
+/**
+ * Stamped beside {@link TRANSPORT_FETCH}: the same transport for traffic with no history, without its checks and
+ * wire observers, and asking its send policy's credential check ({@link credentialFetch}).
+ */
+const CREDENTIAL_FETCH = Symbol("omp.transportFetch.credentials");
+/**
+ * Stamped beside {@link TRANSPORT_FETCH}: the send policy the build was given, or `null`. The credential view has
+ * `null`: it asks only the pause-only check, so it is not a fetch a guarded request may send through.
+ */
+const FETCH_POLICY = Symbol("omp.transportFetch.policy");
 
 type TransportFetch = FetchImpl & {
 	[TRANSPORT_FETCH]?: (beforeDispatch?: () => void, onWireRequest?: WireRequestObserver) => TransportFetch;
+	[CREDENTIAL_FETCH]?: () => TransportFetch;
+	[FETCH_POLICY]?: SendPolicy | null;
 };
+
+/** Whether `fetchImpl` is a fetch {@link transportFetch} built with `policy`: the guarded entry points own it. */
+export function fetchOwnedBy(fetchImpl: FetchImpl | undefined, policy: SendPolicy): boolean {
+	return (fetchImpl as TransportFetch | undefined)?.[FETCH_POLICY] === policy;
+}
 
 /** The provider slot a request holds while it sends: a held attempt gives it up and takes it again before it is sent. */
 export interface HeldDispatchSlot {
@@ -163,12 +189,25 @@ export async function awaitDispatchHold(
  * awaits the body and the filesystem, and a load awaits an import. A thrown
  * refusal prevents that attempt. Through the delta tunnel a request can still
  * wait for the session's previous turn, the connection, its `HELLO` and the
- * encoding, so there `beforeDispatch` runs again as the last step before its
- * frames go on the socket, and before the HTTP send when the tunnel sends nothing.
+ * encoding, so there `beforeDispatch` runs again as the last step before a socket
+ * opens for it, before each of its frames goes on the socket, and before the HTTP
+ * send when the tunnel sends nothing.
  *
  * `hold` runs first for every HTTP attempt, retries included: a returned promise
  * holds the attempt until it settles, and a throw or a rejection refuses it. It
- * can take as long as a process pause, so `beforeDispatch` checks after it.
+ * can take as long as a process pause, so `beforeDispatch` checks after it. The
+ * delta tunnel asks it again before it opens a socket and before a request's frames.
+ *
+ * A request with a `beforeDispatch` or a `policy` does not follow a redirect (`redirect: "manual"`):
+ * the 3xx is its response, so no request reaches another address without the check.
+ *
+ * `policy` is the send policy of a guarded request ({@link SendPolicy}), given as its own argument. Its
+ * {@link SendPolicy.admit} runs beside `beforeDispatch`, as the last step before the send, the delta tunnel's open
+ * and frames included; the {@link credentialFetch} view asks {@link SendPolicy.admitCredential} instead. With a
+ * policy, `fetchImpl` must be undefined or a fetch built with the same policy: any other function is the caller's
+ * own transport, which the check cannot reach once it awaits, so each of its requests is refused with an
+ * {@link UnownedTransportError} and it is never called. An HTTP request the delta tunnel did not send is a new
+ * attempt: it waits on `hold` again before the check.
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
@@ -198,9 +237,11 @@ export function transportFetch(
 	hold?: () => void | Promise<void>,
 	onWireRequest?: WireRequestObserver,
 	connectTimeoutMs?: number,
+	policy?: SendPolicy,
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
 	const extend = given?.[TRANSPORT_FETCH];
+	if (policy && given && given[FETCH_POLICY] !== policy) return refusingFetch(policy, "a caller-supplied fetch");
 	if (given && extend) return beforeDispatch || onWireRequest ? extend(beforeDispatch, onWireRequest) : given;
 	const direct =
 		given ??
@@ -234,20 +275,31 @@ export function transportFetch(
 	if (direct === lazyCoworkFetch) loads.push(loadCoworkFetch);
 	if (tunnel) loads.push(loadTunnelFetch);
 
-	const build = (checks: readonly (() => void)[], observers: readonly WireRequestObserver[]): TransportFetch => {
+	const build = (
+		checks: readonly (() => void)[],
+		observers: readonly WireRequestObserver[],
+		credential: boolean,
+	): TransportFetch => {
+		const admit = policy && (credential ? () => policy.admitCredential() : () => policy.admit());
 		const runChecks = (): void => {
 			for (const check of checks) check();
+			admit?.();
 		};
+		const guarded = checks.length > 0 || admit !== undefined;
 		const base: FetchImpl = !tunnel
 			? http
-			: checks.length === 0
+			: !guarded
 				? lazyTunnelFetch(http, tunnel)
 				: lazyTunnelFetch(
-						(input, init) => {
+						async (input, init) => {
+							// The tunnel sent nothing: this HTTP request is a new attempt, so it waits on the hold again.
+							const signal = init?.signal ?? undefined;
+							await awaitDispatchHold(model, hold, signal);
+							signal?.throwIfAborted();
 							runChecks();
 							return http(input, init);
 						},
-						{ ...tunnel, beforeSend: runChecks },
+						{ ...tunnel, beforeSend: runChecks, hold },
 					);
 		const fetch: TransportFetch = async (input, init) => {
 			// A wrapper above the transport (body compression) can still be preparing
@@ -261,12 +313,13 @@ export function transportFetch(
 			const extraCa = resolveExtraCa();
 			if (extraCa) init = withExtraCaInit(init, extraCa);
 			if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
+			if (guarded) init = { ...init, redirect: "manual" };
 			let session: RequestDebugSession | undefined;
 			if (isRequestDebugEnabled()) {
 				session = await createFetchRequestDebugSession(input, init);
 				signal?.throwIfAborted();
 			}
-			if (checks.length > 0 && loads.length > 0) {
+			if (guarded && loads.length > 0) {
 				for (const load of loads) await load();
 				signal?.throwIfAborted();
 			}
@@ -289,11 +342,61 @@ export function transportFetch(
 		fetch[TRANSPORT_FETCH] = (check, observer) => {
 			const added = observer && !observers.includes(observer) ? [...observers, observer] : observers;
 			if (!check && added === observers) return fetch;
-			return build(check ? [...checks, check] : checks, added);
+			return build(check ? [...checks, check] : checks, added, credential);
 		};
+		fetch[CREDENTIAL_FETCH] = () =>
+			credential || (checks.length === 0 && observers.length === 0 && !policy) ? fetch : build([], [], true);
+		fetch[FETCH_POLICY] = credential ? null : (policy ?? null);
 		return fetch;
 	};
-	return build(beforeDispatch ? [beforeDispatch] : [], onWireRequest ? [onWireRequest] : []);
+	return build(beforeDispatch ? [beforeDispatch] : [], onWireRequest ? [onWireRequest] : [], false);
+}
+
+/** A fetch under `policy` that refuses each request it gets: `what` is a transport the dispatcher does not own. */
+function refusingFetch(policy: SendPolicy, what: string): TransportFetch {
+	const fetch: TransportFetch = () => {
+		try {
+			return policy.refuse(new UnownedTransportError(what));
+		} catch (error) {
+			return Promise.reject(error);
+		}
+	};
+	fetch[FETCH_POLICY] = policy;
+	return fetch;
+}
+
+/**
+ * The fetch a guarded request sends through where no model transport applies (a configured summary endpoint, a direct
+ * compaction request): it asks `policy.admit()` as the last synchronous step before it calls the global `fetch`, and
+ * follows no redirect. `given`, a fetch built with `policy`, is returned as it is; any other `given` is the caller's
+ * own transport, and each request through it is refused with an {@link UnownedTransportError}.
+ */
+export function ownedFetch(policy: SendPolicy, given?: FetchImpl): FetchImpl {
+	if (given) return fetchOwnedBy(given, policy) ? given : refusingFetch(policy, "a caller-supplied fetch");
+	const fetch: TransportFetch = (input, init) => {
+		try {
+			(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.throwIfAborted();
+			policy.admit();
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return globalThis.fetch(input, { ...init, redirect: "manual" });
+	};
+	fetch[FETCH_POLICY] = policy;
+	return fetch;
+}
+
+/**
+ * `fetchImpl` for traffic that carries no history (a token lookup, a credential refresh, a read of a sent request's
+ * diagnostic metadata): a fetch {@link transportFetch} built, without its checks and wire observers, so a check that
+ * refuses inference requests neither refuses nor counts it. Under a send policy it asks the policy's pause-only
+ * credential check ({@link SendPolicy.admitCredential}), never its refusal of the operation. It keeps the build's
+ * hold, proxy, CA and request recording, and the caller's signal. Any other fetch is returned as it is.
+ */
+export function credentialFetch(fetchImpl: FetchImpl): FetchImpl;
+export function credentialFetch(fetchImpl: FetchImpl | undefined): FetchImpl | undefined;
+export function credentialFetch(fetchImpl: FetchImpl | undefined): FetchImpl | undefined {
+	return (fetchImpl as TransportFetch | undefined)?.[CREDENTIAL_FETCH]?.() ?? fetchImpl;
 }
 
 const dispatchOrigins = new Map<string, string>();
@@ -332,8 +435,8 @@ export function resetDispatchOriginsForTesting(): void {
 
 /**
  * Options-bag form of {@link transportFetch}, with `beforeHttpAttempt` as its `beforeDispatch` and the request's
- * `beforeDispatch` as its `hold`, so a provider's own retries wait on it too; returns `options` untouched when its
- * fetch is already built and it adds no check. The returned options carry the check in their built fetch only, so a
+ * `beforeDispatch` as its `hold`, so a provider's own retries wait on it too, and `policy`, a guarded request's send
+ * policy, passed on as it is; returns `options` untouched when its fetch is already built and it adds no check. The returned options carry the check in their built fetch only, so a
  * later pass over them (a provider entry point re-entering another) adds it no second time. They keep
  * `onWireRequest`, which a WebSocket transport reads too: the built fetch already has it, so a later pass adds it no
  * second time either.
@@ -348,7 +451,7 @@ export function withTransportFetch<
 		onWireRequest?: WireRequestObserver;
 		connectTimeoutMs?: number;
 	},
->(model: Model<Api>, options: T): T {
+>(model: Model<Api>, options: T, policy?: SendPolicy): T {
 	const fetch = transportFetch(
 		model,
 		options.fetch,
@@ -357,6 +460,7 @@ export function withTransportFetch<
 		options.beforeDispatch,
 		options.onWireRequest,
 		options.connectTimeoutMs,
+		policy,
 	);
 	if (fetch === options.fetch) return options;
 	return { ...options, fetch, beforeHttpAttempt: undefined };

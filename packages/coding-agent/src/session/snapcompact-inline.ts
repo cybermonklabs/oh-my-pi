@@ -38,7 +38,7 @@ import {
 import type { ReadToolDetails } from "../tools/details/read";
 import { prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import type { SnapcompactFrameSink } from "../blob-broker/service";
+import type { ImagePublisher, SnapcompactFrameSink } from "../blob-broker/service";
 import contextFramesNote from "../prompts/system/snapcompact-context-frames-note.md" with { type: "text" };
 import contextStub from "../prompts/system/snapcompact-context-stub.md" with { type: "text" };
 import readNoteTemplate from "../prompts/system/snapcompact-read-note.md" with { type: "text" };
@@ -805,6 +805,12 @@ interface FrameCacheEntry {
 	generation: number | undefined;
 }
 
+/** The render caches of one frame representation: tool-result frames by toolCallId, and the system prompt's. */
+interface FrameCaches {
+	tools: Map<string, FrameCacheEntry>;
+	system?: FrameCacheEntry;
+}
+
 /**
  * Stateless with respect to the model (passed per call, so mid-session model
  * switches re-resolve shape and budget); stateful only for the render caches,
@@ -814,9 +820,12 @@ interface FrameCacheEntry {
  * settings changes apply on the next request.
  */
 export class SnapcompactInlineTransformer {
-	/** Rendered tool-result frames keyed by toolCallId. */
-	#toolCache = new Map<string, FrameCacheEntry>();
-	#systemCache?: FrameCacheEntry;
+	/**
+	 * Frames made through a frame sink (lazy URL placeholders), and frames rendered here (inline pixels), kept apart:
+	 * a request without a sink never reads a placeholder another request registered.
+	 */
+	readonly #sinkCaches: FrameCaches = { tools: new Map() };
+	readonly #inlineCaches: FrameCaches = { tools: new Map() };
 
 	constructor(
 		private readonly options: SnapcompactInlineOptions,
@@ -826,9 +835,18 @@ export class SnapcompactInlineTransformer {
 
 	/**
 	 * With `conversation`, the conversation the request belongs to, each tool result keeps the form it was first sent in, per
-	 * model, until the epoch moves; without it, every request is planned afresh.
+	 * model, until the epoch moves; without it, every request is planned afresh. With `publisher`, the request's image
+	 * authority, frames go through its frame sink, and render here when it has none (a guarded request's); without
+	 * it, through the sink this transformer was built with.
 	 */
-	async transform(context: Context, model: Model, conversation?: SentImages): Promise<Context> {
+	async transform(
+		context: Context,
+		model: Model,
+		conversation?: SentImages,
+		publisher?: Pick<ImagePublisher, "frameSink">,
+	): Promise<Context> {
+		const sink = publisher ? publisher.frameSink : this.frameSink;
+		const caches = sink ? this.#sinkCaches : this.#inlineCaches;
 		// One consistent snapshot per request, even if settings change mid-transform.
 		const options: SnapcompactInlineOptions = {
 			renderSystemPrompt: this.options.renderSystemPrompt,
@@ -837,10 +855,14 @@ export class SnapcompactInlineTransformer {
 			evictionStepPercent: this.options.evictionStepPercent,
 		};
 		if (!options.renderToolResults) {
-			this.#toolCache.clear();
+			this.#sinkCaches.tools.clear();
+			this.#inlineCaches.tools.clear();
 			conversation?.toolResults.clear();
 		}
-		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
+		if (options.renderSystemPrompt === "none") {
+			this.#sinkCaches.system = undefined;
+			this.#inlineCaches.system = undefined;
+		}
 		if (!options.renderToolResults && options.renderSystemPrompt === "none") return context;
 		// Vision gate: images on a text-only model, or on a wire that strips
 		// them, never reach the model — rendering would lose the content.
@@ -894,7 +916,7 @@ export class SnapcompactInlineTransformer {
 			if (!target) continue;
 			const message = messages[target.index];
 			if (message.role !== "toolResult") continue;
-			const frames = await this.#framesFor(this.#toolCache, swap.id, target.frameText, shape, shapeKey);
+			const frames = await this.#framesFor(caches.tools, sink, swap.id, target.frameText, shape, shapeKey);
 			if (frames.length === 0) continue;
 			markTextFrames(frames);
 			const note = target.read?.note ?? toolResultNote;
@@ -921,29 +943,29 @@ export class SnapcompactInlineTransformer {
 		if (options.renderToolResults) {
 			// Drop cache entries for tool calls no longer in the context
 			// (compacted away) so the cache stays bounded by live history.
-			for (const key of this.#toolCache.keys()) {
-				if (!targets.has(key)) this.#toolCache.delete(key);
+			for (const key of caches.tools.keys()) {
+				if (!targets.has(key)) caches.tools.delete(key);
 			}
 		}
 
 		let systemPrompt = context.systemPrompt;
 		if (plan.systemPrompt && userIndex >= 0 && systemPromptTarget) {
 			const hash = Bun.hash(systemPromptTarget.text);
-			let cached = this.#systemCache;
-			const generation = this.frameSink?.generation;
+			let cached = caches.system;
+			const generation = sink?.generation;
 			if (!cached || cached.hash !== hash || cached.shapeKey !== shapeKey || cached.generation !== generation) {
 				cached = {
 					hash,
 					shapeKey,
 					generation,
 					frames:
-						(await this.frameSink?.framesFor(systemPromptTarget.text, shape, MAX_SYSTEM_PROMPT_FRAMES)) ??
+						(await sink?.framesFor(systemPromptTarget.text, shape, MAX_SYSTEM_PROMPT_FRAMES)) ??
 						(await snapcompact.renderMany(systemPromptTarget.text, {
 							shape,
 							maxFrames: MAX_SYSTEM_PROMPT_FRAMES,
 						})),
 				};
-				this.#systemCache = cached;
+				caches.system = cached;
 			}
 			const frames = cached.frames;
 			markTextFrames(frames);
@@ -998,20 +1020,21 @@ export class SnapcompactInlineTransformer {
 
 	async #framesFor(
 		cache: Map<string, FrameCacheEntry>,
+		sink: SnapcompactFrameSink | undefined,
 		key: string,
 		text: string,
 		shape: snapcompact.Shape,
 		shapeKey: string,
 	): Promise<ImageContent[]> {
 		const hash = Bun.hash(text);
-		const generation = this.frameSink?.generation;
+		const generation = sink?.generation;
 		const cached = cache.get(key);
 		if (cached && cached.hash === hash && cached.shapeKey === shapeKey && cached.generation === generation) {
 			return cached.frames;
 		}
 		// A frame sink defers rasterization until a provider actually fetches
 		// the frame URL — the cache then holds tiny placeholders, not pixels.
-		const frames = (await this.frameSink?.framesFor(text, shape)) ?? (await snapcompact.renderMany(text, { shape }));
+		const frames = (await sink?.framesFor(text, shape)) ?? (await snapcompact.renderMany(text, { shape }));
 		cache.set(key, { hash, shapeKey, frames, generation });
 		return frames;
 	}

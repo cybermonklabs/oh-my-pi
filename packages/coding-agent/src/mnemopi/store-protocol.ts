@@ -57,6 +57,14 @@ export interface MnemopiRetentionCursorRow {
 /** Recall options a bank accepts; `queryEmbedding` crosses as a plain array. */
 export type MnemopiRecallOptions = RecallFacadeOptions & RecallEnhancedOptions;
 
+/** A recall query's vector when only the built-in local model may embed it (`Mnemopi#embedLocalQuery`). */
+export interface MnemopiLocalQueryEmbedding {
+	/** The query vector; null when embeddings are off, the local model gave none, or the embedding would leave. */
+	vector: number[] | null;
+	/** The embedding would leave the worker (a custom provider or the embedding API), so it was not asked. */
+	remote: boolean;
+}
+
 /** Calls the store worker serves. */
 export type MnemopiStoreApi = {
 	/** Liveness probe for `omp --smoke-test`. */
@@ -77,6 +85,7 @@ export type MnemopiBankProtocol = {
 	invalidate: RpcMethod<[id: string, replacementId: string | null], boolean>;
 	recallEnhanced: RpcMethod<[query: string, limit: number, options: MnemopiRecallOptions], RecallResult[]>;
 	embedQuery: RpcMethod<[query: string], number[] | null>;
+	embedLocalQuery: RpcMethod<[query: string], MnemopiLocalQueryEmbedding>;
 	formatContext: RpcMethod<[results: readonly RecallResult[], format: "bullet" | "json"], string>;
 	getStats: RpcMethod<[], MemoryFacadeStats>;
 	retentionCursorRows: RpcMethod<[sessionId: string], MnemopiRetentionCursorRow[]>;

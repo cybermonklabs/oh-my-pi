@@ -840,8 +840,6 @@ interface RouteWalk {
 	key: string;
 	rest: readonly RouteCandidate[];
 	checks: readonly RouteWalkCheck[];
-	/** {@link TurnRecovery.routeReaders}' list for this walk; its first model is the requested model object. */
-	readers?: readonly Model[];
 }
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
@@ -3578,24 +3576,24 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The models of {@link routeCandidates} for `requested`, kept between calls: compaction asks on every read of its
-	 * settings. The list is the kept chain walk's ({@link #keptRouteWalk}), so it is built again when a value of
-	 * {@link #routeWalkKey} changes or a host check the walk made answers otherwise: a configured-auth answer changes
-	 * with no stored login for a runtime API key (`--api-key`, bound to the shared auth storage at an ACP
-	 * `session/new`), an alias environment key or a pause of a provider with no stored credential, and a dispatch
-	 * policy may read live state. Its first model is the requested model object itself: a model at the same route can
-	 * have another API, which the remote check reads. With no chain to walk the list is built on each call.
+	 * The models of {@link routeCandidates} for `requested`, walked again at every call, as deployed 0f5a4af0 walked
+	 * them at every read; the remote-compaction check asks when it selects a compaction method. The list's inputs come
+	 * from many layers: the settings (fallback chains, role assignments, provider order, offline mode, disabled
+	 * providers), the role the session's model was chosen as, the pinned role, a spent quota, offline the serving
+	 * model's provider, the model usage order, the catalog and an endpoint's roster, the registry's own policy and
+	 * registrations, configured auth (runtime keys, alias environment keys, pauses), the live dispatch policy and the
+	 * process-wide selector rules. A list kept between calls and keyed on those inputs missed some of them in four
+	 * review rounds, and each miss can let a compaction through that a route of the list cannot read. So this walk
+	 * does not use the kept chain walk of {@link routeCandidates} ({@link #keptRouteWalk}). Its first model is the
+	 * requested model object itself: a model at the same route can have another API, which the remote check reads.
 	 */
 	routeReaders(requested: Model): readonly Model[] {
 		const fireworksFast = requested.provider === "fireworks" && isFireworksFastModelId(requested.id);
-		if (!this.#walksFallbackChains()) {
-			return fireworksFast ? this.routeCandidates(requested).map(candidate => candidate.model) : [requested];
-		}
+		if (!fireworksFast && !this.#walksFallbackChains()) return [requested];
 		const requestedRoute = formatModelStringWithRouting(requested);
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.requestedThinkingLevel());
-		const walk = this.#keptRouteWalk(requested, requestedRoute, requestedSelector);
-		if (walk.readers?.[0] !== requested) walk.readers = [requested, ...walk.rest.map(candidate => candidate.model)];
-		return walk.readers;
+		const walk = this.#walkRouteCandidates(requested, requestedRoute, requestedSelector);
+		return [requested, ...walk.rest.map(candidate => candidate.model)];
 	}
 
 	/** Whether {@link routeCandidates} walks the fallback chains: `retry.modelFallback` on, fallback not disabled, a chain set. */

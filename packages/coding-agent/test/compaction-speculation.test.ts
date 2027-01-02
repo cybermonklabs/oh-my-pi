@@ -1,9 +1,16 @@
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
+import { observeSocketOpensForTesting } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
+import { streamSimple, streamSimpleWithPolicy } from "@oh-my-pi/pi-ai/stream";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -21,7 +28,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { SPECULATION_LEAD_MIN_TOKENS } from "@oh-my-pi/pi-coding-agent/session/speculation-lead";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, logger, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 
 import {
@@ -32,6 +39,13 @@ import {
 	cfgCompactionRemoteEndpoint,
 	cfgCompactionThresholdPercent,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+
+/** A side stream that has ended with `message`: it yields its `done` event, as a real stream does. */
+function finishedStream(message: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	stream.push({ type: "done", reason: "stop", message });
+	return stream;
+}
 
 const CONTEXT_WINDOW = 100_000;
 const THRESHOLD = 50_000;
@@ -107,6 +121,16 @@ describe("async speculative compaction", () => {
 			| "extensionRunner"
 			| "nonMessageTokenSource"
 			| "shake"
+			| "routeReaders"
+			| "emitSessionEvent"
+			| "buildLiveProviderContext"
+			| "sideStreamFn"
+			| "guardedSideStreamFn"
+			| "heldFallback"
+			| "modelRegistry"
+			| "emitNotice"
+			| "imageDescriptionModel"
+			| "prepareImageDescriptions"
 		>
 	>;
 
@@ -135,6 +159,9 @@ describe("async speculative compaction", () => {
 			extensionRunner: undefined,
 			sideStreamFn: async () => {
 				throw new Error("The compact seam should be used instead of the side stream");
+			},
+			guardedSideStreamFn: async () => {
+				throw new Error("The compact seam should be used instead of the guarded side stream");
 			},
 			providerSessionState: new Map(),
 			model: () => model,
@@ -982,6 +1009,1228 @@ describe("async speculative compaction", () => {
 			extensionRunner: { hasHandlers: (event: string) => event === "session_before_compact" } as never,
 		});
 		expect(hooked.bridgeCompactionEstimate(80_000)).toBeUndefined();
+	});
+
+	describe("a remote result made before a route that cannot read it joined the session's routes", () => {
+		const claude = getBundledModel("anthropic", "claude-opus-5-5") as Model;
+		/** Claude's environment keys: the rows below set Claude's auth with a runtime key alone. */
+		const CLAUDE_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY"];
+		const savedEnv = new Map<string, string | undefined>();
+		/** The routes a run of the session may go to: the OpenAI model, and Claude while it has auth. */
+		const routeReaders = () => (modelRegistry.hasConfiguredAuth(claude) ? [model, claude] : [model]);
+		const joinClaude = () => authStorage.keys.setRuntime("anthropic", "test-key");
+		const remotePayload = (): Partial<compactionModule.CompactionResult> => ({
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: model.provider,
+					replacementHistory: [{ type: "compaction", encrypted_content: "opaque-state" }],
+					compactionItem: { type: "compaction", encrypted_content: "opaque-state" },
+				},
+			},
+		});
+		/** Per summary request, whether it asked for the provider-native method. */
+		const remoteRequests = (spy: Mock<typeof compactionModule.compact>) =>
+			spy.mock.calls.map(([preparation]) => preparation.settings.remoteEnabled === true);
+		/** An `emitSessionEvent` that records each event and runs `atStart` as an automatic compaction starts. */
+		const onStart =
+			(atStart: () => void) =>
+			async (event: { type: string }): Promise<void> => {
+				events.push(event.type);
+				if (event.type === "auto_compaction_start") atStart();
+			};
+		/** compact() as the module exports it, before a row spies on it. */
+		const realCompact = compactionModule.compact;
+		const softAnswer = (preparation: compactionModule.CompactionPreparation): compactionModule.CompactionResult => ({
+			summary: "soft summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		});
+		/** A `buildLiveProviderContext` that holds each build until `release()`; `building` settles as one starts. */
+		function heldContextBuild() {
+			const building = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			return {
+				building: building.promise,
+				release: () => released.resolve(),
+				build: async (summarized: AgentMessage[], retained: AgentMessage[]): Promise<Context> => {
+					building.resolve();
+					await released.promise;
+					return { systemPrompt: ["Test"], messages: convertToLlm([...summarized, ...retained]), tools: [] };
+				},
+			};
+		}
+
+		/**
+		 * The token sentinel of a guarded request. `wrap(policy)` is the policy its side transport gets: each admission
+		 * is counted (`checks`, and `refused` when it throws) and, once it lets the request go, mints one token, which
+		 * lapses at the next microtask. `check` is an HTTP attempt hook of a request with no policy, counted the same way.
+		 * `spend` is the primitive (the fetch): it spends a live token, or counts a send no admission let go in its own
+		 * step.
+		 */
+		function tokenSentinel() {
+			const counts = { checks: 0, refused: 0, unchecked: 0 };
+			let tokens = 0;
+			const mint = () => {
+				tokens++;
+				queueMicrotask(() => {
+					tokens = 0;
+				});
+			};
+			return {
+				counts,
+				wrap: (policy: SendPolicy, atCheck: () => void = () => {}): SendPolicy => ({
+					admit: () => {
+						atCheck();
+						counts.checks++;
+						try {
+							policy.admit();
+						} catch (error) {
+							counts.refused++;
+							throw error;
+						}
+						mint();
+					},
+					admitCredential: () => policy.admitCredential(),
+					refuse: error => policy.refuse(error),
+					refusal: () => policy.refusal(),
+				}),
+				check: () => {
+					counts.checks++;
+					mint();
+				},
+				spend: () => {
+					if (tokens > 0) tokens--;
+					else counts.unchecked++;
+				},
+			};
+		}
+
+		beforeEach(() => {
+			for (const name of CLAUDE_ENV) {
+				savedEnv.set(name, process.env[name]);
+				delete process.env[name];
+			}
+			authStorage.keys.removeRuntime("anthropic");
+			model = { ...getBundledModel("openai", "gpt-5")!, contextWindow: CONTEXT_WINDOW };
+			authStorage.keys.setRuntime("openai", "test-key");
+			expect(routeReaders()).toEqual([model]);
+		});
+
+		afterEach(() => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			for (const [name, value] of savedEnv) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			savedEnv.clear();
+		});
+
+		it("a threshold pass discards an armed remote result and summarizes with soft", async () => {
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"], routeReaders });
+			const compactSpy = stubCompact(call => (call === 1 ? remotePayload() : {}));
+			await arm();
+			expect(remoteRequests(compactSpy)).toEqual([true]);
+			joinClaude();
+			await runThreshold();
+			expect(remoteRequests(compactSpy)).toEqual([true, false]);
+			expect(lastCompaction()).toMatchObject({ summary: "summary 2" });
+			expect(lastCompaction()?.method).not.toBe("remote");
+		});
+
+		it("control: with every route able to read it, a threshold pass commits the armed remote result", async () => {
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"], routeReaders });
+			const compactSpy = stubCompact(remotePayload);
+			await arm();
+			await runThreshold();
+			expect(remoteRequests(compactSpy)).toEqual([true]);
+			expect(lastCompaction()).toMatchObject({ summary: "summary 1", method: "remote" });
+		});
+
+		// The claim checks the routes before the start event, whose listeners run before the commit.
+		it("a threshold pass does not commit an armed remote result when the route joins as the pass starts", async () => {
+			maintenance = createMaintenance({
+				methodOrder: ["remote", "soft"],
+				routeReaders,
+				emitSessionEvent: onStart(joinClaude),
+			});
+			stubCompact(call => (call === 1 ? remotePayload() : {}));
+			await arm();
+			await runThreshold();
+			expect(compactions()).toHaveLength(1);
+			expect(lastCompaction()).toMatchObject({ summary: "summary 2" });
+			expect(lastCompaction()?.method).not.toBe("remote");
+		});
+
+		it("a remote speculation sends no request when the route joins while the compaction hooks run", async () => {
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"], routeReaders });
+			const compactSpy = stubCompact(remotePayload);
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			// The run chose remote and waits on the compaction hooks.
+			expect(maintenance.speculationState).toBe("running");
+			joinClaude();
+			await maintenance.speculationCompletion();
+			expect(compactSpy).not.toHaveBeenCalled();
+			expect(maintenance.speculationState).toBe("idle");
+		});
+
+		it("control: with every route able to read it, the remote speculation sends its request and arms", async () => {
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"], routeReaders });
+			const compactSpy = stubCompact(remotePayload);
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			expect(maintenance.speculationState).toBe("running");
+			await maintenance.speculationCompletion();
+			expect(remoteRequests(compactSpy)).toEqual([true]);
+			expect(maintenance.speculationState).toBe("armed");
+		});
+
+		// The run checks the routes after the hooks; its request is then built (the live context, a key, image
+		// descriptions) before it goes out.
+		it("a remote speculation sends no request when the route joins while it is built, nor fails the method", async () => {
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"], routeReaders });
+			let joinWhileBuilding = true;
+			const sent: boolean[] = [];
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _model, _key, _instructions, _signal, options) => {
+					if (joinWhileBuilding) joinClaude();
+					// A transport asks the dispatch hold, then the send check as the request goes out, and compact()
+					// reports a native request that did not go out as a native failure.
+					try {
+						await options?.beforeDispatch?.();
+						options?.attempt?.policy.admit();
+					} catch (error) {
+						throw new compactionModule.NativeCompactionError(error);
+					}
+					sent.push(preparation.settings.remoteEnabled === true);
+					return { ...softAnswer(preparation), ...remotePayload() };
+				});
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(sent).toEqual([]);
+			expect(maintenance.speculationState).toBe("idle");
+			// The refusal failed no method for the cycle: with Claude gone, the next run is remote again.
+			joinWhileBuilding = false;
+			authStorage.keys.removeRuntime("anthropic");
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion();
+			expect(sent).toEqual([true]);
+			expect(maintenance.speculationState).toBe("armed");
+		});
+
+		/**
+		 * Bridges a pending tool call with remote, then runs the tool's turn end; `persist` runs as the turn persists,
+		 * and `atStart` as the compaction that commits the bridge starts.
+		 */
+		async function bridgeThenTurnEnd(persist: () => void, atStart: () => void = () => {}) {
+			const pending = appendPendingToolCall();
+			maintenance = createMaintenance({
+				methodOrder: ["remote", "soft"],
+				routeReaders,
+				persistTurnMessagesForMidRunCompaction: async () => {
+					persist();
+					return true;
+				},
+				emitSessionEvent: onStart(atStart),
+			});
+			agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
+			const compactSpy = stubCompact(remotePayload);
+			expect(await maintenance.startBridgeCompaction()).toBe("armed");
+			expect(remoteRequests(compactSpy)).toEqual([true]);
+			const result: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "wait",
+				content: [{ type: "text", text: "done" }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			sessionManager.appendMessage(result);
+			agent.state.messages.push(result);
+			await maintenance.maintainContextMidRun(agent.state.messages, undefined, {
+				message: pending,
+				toolResults: [result],
+				willContinue: true,
+			});
+			return compactSpy;
+		}
+
+		it("a remote bridge result is not committed when the route joins while the turn persists", async () => {
+			const compactSpy = await bridgeThenTurnEnd(joinClaude);
+			expect(remoteRequests(compactSpy)).toEqual([true]);
+			// The pass drops the bridge before it starts a compaction; the commit check is not needed.
+			expect(events).not.toContain("auto_compaction_start");
+			expect(compactions()).toHaveLength(0);
+		});
+
+		it("a remote bridge result is not committed when the route joins as its compaction starts", async () => {
+			const compactSpy = await bridgeThenTurnEnd(() => {}, joinClaude);
+			expect(remoteRequests(compactSpy)).toEqual([true]);
+			// The pass claimed the bridge and started: the commit refused it.
+			expect(events).toContain("auto_compaction_start");
+			expect(compactions()).toHaveLength(0);
+		});
+
+		it("control: with every route able to read it, the remote bridge result is committed", async () => {
+			await bridgeThenTurnEnd(() => {});
+			expect(compactions()).toHaveLength(1);
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+		});
+
+		it("control: a remote bridge result every route reads commits after the configured order drops remote", async () => {
+			await bridgeThenTurnEnd(() => cfgCompactionMethodOrder.override(maintenanceSettings, ["soft"]));
+			expect(compactions()).toHaveLength(1);
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+		});
+
+		/**
+		 * A threshold pass with `order` whose first method fails at every request; `whileFailing` runs during the first
+		 * of them. The other method's requests succeed. Each request asks the dispatch hold, then the send check, as a
+		 * transport does.
+		 */
+		async function thresholdAfterFailedFirst(order: CompactionMethod[], whileFailing: () => void) {
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: order, routeReaders });
+			let failures = 0;
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _model, _key, _instructions, _signal, options) => {
+					await options?.beforeDispatch?.();
+					options?.attempt?.policy.admit();
+					const remote = preparation.settings.remoteEnabled === true;
+					if (remote === (order[0] === "remote")) {
+						if (failures++ === 0) whileFailing();
+						throw new Error("compaction failed");
+					}
+					return {
+						summary: remote ? "remote summary" : "soft summary",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+						...(remote ? remotePayload() : {}),
+					};
+				});
+			await runThreshold();
+			return remoteRequests(compactSpy);
+		}
+
+		// A failed method hands the pass to the next index of its order: Claude joining while remote runs must not take
+		// remote out from under that index, which would move it past soft.
+		it("a threshold pass runs soft after remote fails while a route that cannot read it joins", async () => {
+			const requests = await thresholdAfterFailedFirst(["remote", "soft"], joinClaude);
+			expect(requests[0]).toBe(true);
+			expect(requests.at(-1)).toBe(false);
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+
+		it("control: with no route joining, a threshold pass runs soft after remote fails", async () => {
+			const requests = await thresholdAfterFailedFirst(["remote", "soft"], () => {});
+			expect(requests[0]).toBe(true);
+			expect(requests.at(-1)).toBe(false);
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+
+		it("a threshold pass does not run remote after a failed method once a route that cannot read it joined", async () => {
+			const requests = await thresholdAfterFailedFirst(["soft", "remote"], joinClaude);
+			expect(requests[0]).toBe(false);
+			expect(requests).not.toContain(true);
+			// Remote is passed over at its index: the pass starts no attempt for it, which would fail with an error.
+			expect(events.filter(type => type === "auto_compaction_start")).toHaveLength(1);
+			expect(compactions()).toHaveLength(0);
+		});
+
+		it("control: with no route joining, a threshold pass runs remote after a failed method", async () => {
+			const requests = await thresholdAfterFailedFirst(["soft", "remote"], () => {});
+			expect(requests[0]).toBe(false);
+			expect(requests.at(-1)).toBe(true);
+			expect(events.filter(type => type === "auto_compaction_start")).toHaveLength(2);
+			expect(lastCompaction()).toMatchObject({ summary: "remote summary", method: "remote" });
+		});
+
+		/**
+		 * A threshold pass with remote, then soft, whose requests succeed; `whileRemoteRuns` runs during the first, after
+		 * it asked the dispatch hold and the send check.
+		 */
+		async function thresholdAfterRemoteResult(whileRemoteRuns: () => void) {
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["remote", "soft"], routeReaders });
+			let calls = 0;
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _model, _key, _instructions, _signal, options) => {
+					await options?.beforeDispatch?.();
+					options?.attempt?.policy.admit();
+					const remote = preparation.settings.remoteEnabled === true;
+					if (calls++ === 0) whileRemoteRuns();
+					return {
+						summary: remote ? "remote summary" : "soft summary",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+						...(remote ? remotePayload() : {}),
+					};
+				});
+			await runThreshold();
+			return remoteRequests(compactSpy);
+		}
+
+		it("a threshold pass does not commit a remote result made while a route that cannot read it joined", async () => {
+			const requests = await thresholdAfterRemoteResult(joinClaude);
+			expect(requests).toEqual([true, false]);
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+			expect(lastCompaction()?.method).not.toBe("remote");
+		});
+
+		it("control: with no route joining, a threshold pass commits its remote result", async () => {
+			const requests = await thresholdAfterRemoteResult(() => {});
+			expect(requests).toEqual([true]);
+			expect(lastCompaction()).toMatchObject({ summary: "remote summary", method: "remote" });
+		});
+
+		/**
+		 * A threshold pass with remote, then soft. The remote request runs through compact()'s own OpenAI transport
+		 * (`/responses/compact`, fetched), and the host holds the live context it builds for that request until
+		 * `whileBuilding` ran. The soft request is stubbed. Returns the addresses fetched.
+		 */
+		async function thresholdThroughTransport(whileBuilding: () => void) {
+			const context = heldContextBuild();
+			maintenance = createMaintenance({
+				asyncEnabled: false,
+				methodOrder: ["remote", "soft"],
+				routeReaders,
+				buildLiveProviderContext: context.build,
+			});
+			const fetched: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(input => {
+					const address = String(input);
+					fetched.push(address);
+					if (!address.endsWith("/responses/compact")) throw new Error(`Unexpected request to ${address}`);
+					return Response.json({ output: [{ type: "compaction", encrypted_content: "opaque-state" }] });
+				}),
+			);
+			vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, ...rest) =>
+				preparation.settings.remoteEnabled === true ? realCompact(preparation, ...rest) : softAnswer(preparation),
+			);
+			const pass = runThreshold();
+			await context.building;
+			whileBuilding();
+			context.release();
+			await pass;
+			return fetched;
+		}
+
+		it("a threshold pass sends no remote request once the route joins while the transport builds it", async () => {
+			expect(await thresholdThroughTransport(joinClaude)).toEqual([]);
+			expect(compactions()).toHaveLength(1);
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+			expect(lastCompaction()?.method).not.toBe("remote");
+		});
+
+		it("control: with no route joining, the transport sends the remote request and the pass commits it", async () => {
+			const fetched = await thresholdThroughTransport(() => {});
+			expect(fetched).toHaveLength(1);
+			expect(fetched[0]).toEndWith("/responses/compact");
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+		});
+
+		/**
+		 * A threshold pass on Claude with remote, then soft. Claude's native request runs through compact()'s own
+		 * Anthropic request on the session's guarded side transport. That transport asks the request's dispatch hook,
+		 * then makes its HTTP attempts through `fetchWithRetry`, as the Codex SSE transport does, each asking the
+		 * attempt's send policy as its last step before it sends, and answers with a signed native summary. The host holds the
+		 * live context it builds for the request; while it does, the session comes to be held on a fallback
+		 * (`retry.fallbackReturn: compaction`) when `heldWhileBuilding`. With `heldAfterDispatch` it comes to be held
+		 * between the dispatch hook and the first HTTP attempt (a credential lookup or signing awaits there). The soft
+		 * request is stubbed. Returns the HTTP attempts of each side request and the models a request was sent to.
+		 */
+		async function claudeThroughSideTransport(heldWhileBuilding: boolean, heldAfterDispatch = false) {
+			model = { ...getBundledModel("anthropic", "claude-sonnet-4-6")!, contextWindow: CONTEXT_WINDOW };
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			let held: Model | undefined;
+			const context = heldContextBuild();
+			const attempts: number[] = [];
+			const sent: string[] = [];
+			maintenance = createMaintenance({
+				asyncEnabled: false,
+				methodOrder: ["remote", "soft"],
+				routeReaders: () => [model],
+				heldFallback: () => held,
+				buildLiveProviderContext: context.build,
+				guardedSideStreamFn: async (policy, requestModel, _context, options) => {
+					await options?.beforeDispatch?.();
+					if (heldAfterDispatch) held = getBundledModel("openai", "gpt-5") as Model;
+					let made = 0;
+					try {
+						// A failed attempt is tried once more, unless it refused to send.
+						await fetchWithRetry("https://side-transport.invalid/v1/messages", {
+							maxAttempts: 2,
+							defaultDelayMs: 0,
+							fetch: async () => {
+								made++;
+								policy.admit();
+								sent.push(requestModel.id);
+								return new Response("{}");
+							},
+						});
+					} finally {
+						attempts.push(made);
+					}
+					const message: AssistantMessage = {
+						...assistantMessage("native summary", requestModel),
+						stopDetails: { type: "compaction" },
+						providerPayload: {
+							type: "anthropicCompaction",
+							provider: requestModel.provider,
+							content: "native summary",
+							signature: "signature",
+						},
+					};
+					return finishedStream(message);
+				},
+			});
+			vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, ...rest) =>
+				preparation.settings.remoteEnabled === true ? realCompact(preparation, ...rest) : softAnswer(preparation),
+			);
+			const pass = runThreshold();
+			await context.building;
+			if (heldWhileBuilding) held = getBundledModel("openai", "gpt-5") as Model;
+			context.release();
+			await pass;
+			return { attempts, sent };
+		}
+
+		it("a threshold pass sends no Claude native request once the session is held while it is built", async () => {
+			// The request's one HTTP attempt is refused by its send policy, and is not tried again.
+			expect(await claudeThroughSideTransport(true)).toEqual({ attempts: [1], sent: [] });
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+			expect(lastCompaction()?.method).not.toBe("remote");
+		});
+
+		it("control: with the session not held, the side transport sends Claude's native request and it commits", async () => {
+			const run = await claudeThroughSideTransport(false);
+			expect([run.attempts, run.sent.length]).toEqual([[1], 1]);
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+		});
+
+		it("a Claude native request is refused at its HTTP attempt once the session is held after its dispatch hook", async () => {
+			const run = await claudeThroughSideTransport(false, true);
+			expect(run.sent).toEqual([]);
+			// Each side request made one HTTP attempt: the transport did not try the refused one again.
+			expect(Math.max(...run.attempts)).toBe(1);
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+			expect(lastCompaction()?.method).not.toBe("remote");
+		});
+
+		// The pass walks the routes for its order, and each remote request walks them again as it goes out (its send
+		// policy, which the stub asks after the dispatch hold, as a transport does): a retry with soft alone left walks
+		// none. A walk asks canReplayRemoteCompactionFrom of each reader, the live model and its one route here, about
+		// the result of the model that makes it: the live model, then each other remote candidate. Other code that reads
+		// the routes (a window sized over them) does not ask it.
+		it("a threshold pass walks the routes for its order and at each remote request, and not for soft after", async () => {
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["remote", "soft"], routeReaders });
+			const readerChecks = vi.spyOn(compactionModule, "canReplayRemoteCompactionFrom");
+			const checksAtRequest: number[] = [];
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _model, _key, _instructions, _signal, options) => {
+					await options?.beforeDispatch?.();
+					options?.attempt?.policy.admit();
+					checksAtRequest.push(readerChecks.mock.calls.length);
+					if (preparation.settings.remoteEnabled === true) throw new Error("compaction failed");
+					return softAnswer(preparation);
+				});
+			await runThreshold();
+			const requests = remoteRequests(compactSpy);
+			const remote = requests.filter(Boolean).length;
+			expect(remote).toBeGreaterThan(0);
+			expect(requests).toEqual([...Array<boolean>(remote).fill(true), false]);
+			// Each remote request follows more walks than the one before; the soft request follows no more than the last.
+			const remoteChecks = checksAtRequest.slice(0, remote);
+			expect(remoteChecks[0]).toBeGreaterThan(1);
+			expect(remoteChecks.every((count, index) => index === 0 || count > remoteChecks[index - 1])).toBe(true);
+			expect(checksAtRequest.at(-1)).toBe(remoteChecks.at(-1));
+			expect(readerChecks.mock.calls.every(([, reader]) => reader === model)).toBe(true);
+			expect(readerChecks.mock.calls[0]?.[0]).toBe(model);
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+		// The reader check keeps its first refusal: a later request of the same call (its V1 request after V2, say) is
+		// refused too, even once the route that could not read the result has left again.
+		it("a remote call sends nothing after its first refusal, even once the route leaves again; a fresh call sends", async () => {
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"], routeReaders });
+			const steps: string[] = [];
+			let remoteCalls = 0;
+			vi.spyOn(compactionModule, "compact").mockImplementation(
+				async (preparation, _model, _key, _instructions, _signal, options) => {
+					const remote = preparation.settings.remoteEnabled === true;
+					if (remote && remoteCalls++ === 0) {
+						joinClaude();
+						for (const request of ["V2", "V1"]) {
+							try {
+								await options?.beforeDispatch?.();
+								options?.attempt?.policy.admit();
+								steps.push(`${request} sent`);
+							} catch {
+								steps.push(`${request} refused`);
+							}
+							// Claude leaves after the first request's refusal.
+							authStorage.keys.removeRuntime("anthropic");
+						}
+						throw new compactionModule.NativeCompactionError(new Error("remote compaction refused"));
+					}
+					await options?.beforeDispatch?.();
+					options?.attempt?.policy.admit();
+					steps.push(remote ? "fresh call sent" : "soft sent");
+					return { ...softAnswer(preparation), ...(remote ? remotePayload() : {}) };
+				},
+			);
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion();
+			expect(steps).toEqual(["V2 refused", "V1 refused"]);
+			expect(maintenance.speculationState).toBe("idle");
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion();
+			expect(steps).toEqual(["V2 refused", "V1 refused", "fresh call sent"]);
+			expect(maintenance.speculationState).toBe("armed");
+		});
+
+		/**
+		 * A threshold pass with `order` whose summary call sends one side request of its own (a local summary) through
+		 * the session's side transport: the real stream over a loopback OpenAI Responses server that refuses sockets.
+		 * Under a remote attempt that is the guarded side transport, whose policy the token sentinel counts; with no
+		 * attempt, the request's own HTTP attempt hook is the sentinel's check. `atSide` runs as the side request starts.
+		 * The fetch (the global one, which a guarded request's owned transport calls) spends the sentinel's token.
+		 */
+		async function sideRequestUnderCall(order: CompactionMethod[], atSide: () => void = () => {}) {
+			const counts = { upgrades: 0, posts: 0 };
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: request => {
+					if (request.headers.get("upgrade")) {
+						counts.upgrades++;
+						return new Response("upgrade not supported", { status: 426 });
+					}
+					counts.posts++;
+					return Response.json({ error: { message: "rejected by the test server" } }, { status: 400 });
+				},
+			});
+			const sentinel = tokenSentinel();
+			const realFetch = globalThis.fetch;
+			const primitive = asGlobalFetch((input, init) => {
+				sentinel.spend();
+				return realFetch(input, init);
+			});
+			vi.spyOn(globalThis, "fetch").mockImplementation(primitive);
+			const seen: (boolean | undefined)[] = [];
+			const side: Model = {
+				...getBundledModel("openai", "gpt-5")!,
+				baseUrl: `http://127.0.0.1:${server.port}/v1`,
+				preferWebsockets: true,
+			};
+			try {
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: order,
+					routeReaders,
+					sideStreamFn: async (requestModel, context, options) => {
+						seen.push(options?.preferWebsockets);
+						return streamSimple(requestModel, context, { ...options, fetch: primitive });
+					},
+					guardedSideStreamFn: async (policy, requestModel, context, options) => {
+						seen.push(options?.preferWebsockets);
+						return streamSimpleWithPolicy(sentinel.wrap(policy), requestModel, context, options);
+					},
+				});
+				vi.spyOn(compactionModule, "compact").mockImplementation(
+					async (preparation, _model, _key, _instructions, _signal, options) => {
+						atSide();
+						const sideOptions = { apiKey: "test-key", preferWebsockets: true };
+						const complete = options?.attempt?.complete;
+						await (
+							complete
+								? complete(side, { messages: [] }, sideOptions)
+								: options?.completeImpl?.(
+										side,
+										{ messages: [] },
+										{ ...sideOptions, beforeHttpAttempt: sentinel.check },
+									)
+						)?.catch(() => undefined);
+						const remote = preparation.settings.remoteEnabled === true;
+						return { ...softAnswer(preparation), ...(remote ? remotePayload() : {}) };
+					},
+				);
+				await runThreshold();
+				const { checks, unchecked } = sentinel.counts;
+				return { seen, counts: { ...counts, checks, unchecked } };
+			} finally {
+				await server.stop(true);
+			}
+		}
+
+		it("under a remote attempt, a side request goes over the owned HTTP transport, admitted in the step it is sent", async () => {
+			const run = await sideRequestUnderCall(["remote"]);
+			// The request still asks for the socket: under the send policy the provider sends it over its owned HTTP.
+			expect(run.seen).toEqual([true]);
+			expect(run.counts).toEqual({ upgrades: 0, posts: 1, checks: 1, unchecked: 0 });
+		});
+
+		it("a side request of a remote attempt is refused once a route that cannot read the result joins", async () => {
+			const run = await sideRequestUnderCall(["remote"], joinClaude);
+			expect(run.counts).toMatchObject({ upgrades: 0, posts: 0, unchecked: 0 });
+		});
+
+		it("control: a side request with no remote attempt keeps the request's socket preference", async () => {
+			const run = await sideRequestUnderCall(["soft"]);
+			expect(run.seen).toEqual([true]);
+			expect(run.counts).toMatchObject({ unchecked: 0 });
+		});
+
+		/**
+		 * Claude's native compaction through the session's guarded side transport as it really is: the real stream
+		 * under the attempt's send policy, over the default Anthropic transport, to a loopback server that rejects each
+		 * request. Once the request's dispatch hold let it go, `held` holds the session on an OpenAI fallback, and
+		 * `paused` pauses the process until the request settles. With `endpoint`, `compaction.remoteEndpoint` is the
+		 * server's `/summary`, which answers a summary. The Claude model is the one model available, so no candidate's
+		 * request leaves the loopback server, and the summarized history ends on a whole turn. Returns the paths the
+		 * server got and the error text of each side request that failed.
+		 */
+		async function claudeThroughRealTransport(afterHold?: "held" | "paused", { endpoint = false } = {}) {
+			const hits: string[] = [];
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: request => {
+					const path = new URL(request.url).pathname;
+					hits.push(path);
+					if (path === "/summary") return Response.json({ summary: "endpoint summary" });
+					return Response.json(
+						{ type: "error", error: { type: "invalid_request_error", message: "rejected by the test server" } },
+						{ status: 400 },
+					);
+				},
+			});
+			const errors: (string | undefined)[] = [];
+			try {
+				model = {
+					...getBundledModel("anthropic", "claude-sonnet-4-6")!,
+					contextWindow: CONTEXT_WINDOW,
+					baseUrl: `http://127.0.0.1:${server.port}`,
+					// A gateway outside the known deployments declares that it serves the compaction protocol.
+					remoteCompaction: { api: "anthropic-messages", enabled: true },
+				};
+				authStorage.keys.setRuntime("anthropic", "test-key");
+				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+				let held: Model | undefined;
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: ["remote", "soft"],
+					routeReaders: () => [model],
+					heldFallback: () => held,
+					buildLiveProviderContext: async (summarized, retained) => ({
+						systemPrompt: ["Test"],
+						messages: convertToLlm([...summarized, ...retained]),
+						tools: [],
+					}),
+					guardedSideStreamFn: async (policy, requestModel, context, options) => {
+						const stream = streamSimpleWithPolicy(policy, requestModel, context, {
+							...options,
+							beforeDispatch: async () => {
+								await options?.beforeDispatch?.();
+								if (afterHold === "held") held = getBundledModel("openai", "gpt-5") as Model;
+								if (afterHold === "paused") agentPauseGate.pause();
+							},
+						});
+						void stream.result().then(message => {
+							agentPauseGate.resume();
+							if (message.stopReason === "error") errors.push(message.errorMessage);
+						});
+						return stream;
+					},
+				});
+				if (endpoint) {
+					cfgCompactionRemoteEndpoint.override(maintenanceSettings, `http://127.0.0.1:${server.port}/summary`);
+				}
+				vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, ...rest) => {
+					if (preparation.settings.remoteEnabled !== true) return softAnswer(preparation);
+					return realCompact({ ...preparation, isSplitTurn: false, turnPrefixMessages: [] }, ...rest);
+				});
+				await runThreshold();
+				return { hits, errors };
+			} finally {
+				agentPauseGate.resume();
+				await server.stop(true);
+			}
+		}
+
+		it("the real Anthropic transport sends no Claude native request once the session is held after its hold", async () => {
+			const run = await claudeThroughRealTransport("held");
+			const refused = expect.stringContaining("cannot read a remote compaction");
+			expect(run).toMatchObject({ hits: [], errors: [refused] });
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+
+		// The guarded transport asks the attempt's send policy as its attempt's last step, the pause included.
+		it("the real Anthropic transport sends no Claude native request once the process pauses after its hold", async () => {
+			const run = await claudeThroughRealTransport("paused");
+			const paused = expect.stringContaining("the process was paused as a remote compaction request went out");
+			expect(run).toMatchObject({ hits: [], errors: [paused] });
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+
+		// The refused native request ends the candidate's attempt: compact() sends nothing to the endpoint in its place.
+		it("a Claude native request the process paused after its hold sends nothing to a configured endpoint", async () => {
+			const run = await claudeThroughRealTransport("paused", { endpoint: true });
+			const paused = expect.stringContaining("the process was paused as a remote compaction request went out");
+			expect(run).toMatchObject({ hits: [], errors: [paused] });
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+
+		it("control: with an endpoint, a rejected Claude native request goes on to the endpoint's summary", async () => {
+			const run = await claudeThroughRealTransport(undefined, { endpoint: true });
+			// The endpoint makes the summary, then the short summary.
+			expect(run.hits).toEqual(["/v1/messages", "/summary", "/summary"]);
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+			expect(lastCompaction()?.summary).toContain("endpoint summary");
+		});
+
+		it("control: with the session not held, the real Anthropic transport sends Claude's native request", async () => {
+			const run = await claudeThroughRealTransport();
+			// The loopback server rejects it: the pass goes on with soft.
+			const rejected = expect.stringContaining("rejected by the test server");
+			expect(run).toMatchObject({ hits: ["/v1/messages"], errors: [rejected] });
+			expect(lastCompaction()).toMatchObject({ summary: "soft summary" });
+		});
+
+		/**
+		 * compact() spied so the first summary call on `candidate` is the real one over a split turn with no history
+		 * before it (compaction.ts:2798-2825): its one side request is the turn prefix's summary, and a remote call sends
+		 * its short summary to the configured endpoint. That call's failure lands in `errors` and fails the candidate;
+		 * every other call returns the soft summary.
+		 */
+		function splitTurnCompact(candidate: Model, errors: string[]) {
+			let first = true;
+			vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, summarizer, ...rest) => {
+				if (!first || summarizer.provider !== candidate.provider || summarizer.id !== candidate.id) {
+					return softAnswer(preparation);
+				}
+				first = false;
+				const splitTurn: compactionModule.CompactionPreparation = {
+					...preparation,
+					messagesToSummarize: [],
+					isSplitTurn: true,
+					turnPrefixMessages: [userMessage("turn prefix"), assistantMessage("partial answer", candidate)],
+					// No provider-native request: the side request is the call's first.
+					settings: { ...preparation.settings, remoteStreamingV2Enabled: false },
+				};
+				return realCompact(splitTurn, summarizer, ...rest).catch((error: unknown) => {
+					errors.push(error instanceof Error ? error.message : String(error));
+					throw error;
+				});
+			});
+		}
+
+		/** A ChatGPT token with the account id the Codex transport reads from it. */
+		function codexToken(): string {
+			const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } };
+			return `aaa.${Buffer.from(JSON.stringify(claims)).toBase64()}.bbb`;
+		}
+
+		/**
+		 * A threshold pass with `order` on a Codex live model, over a loopback server that refuses socket upgrades and
+		 * rejects each other request, with PI_CODEX_WEBSOCKET on and the remote endpoint on that server: its summary call
+		 * is the real split-turn one (`splitTurnCompact`) through the real stream. Under a remote attempt the side request
+		 * takes the guarded side transport, whose policy the token sentinel counts (each socket open and frame, each HTTP
+		 * attempt); with no attempt, the request's HTTP attempt hook is the sentinel's check. `atSide` runs at each
+		 * admission before it is asked, after every ask of the dispatch hold: a route that joins in the request's last
+		 * await. The fetch (the global one, which a guarded request's owned transport calls) spends the sentinel's token.
+		 */
+		async function codexSplitTurn(order: CompactionMethod[], atSide: () => void = () => {}) {
+			const counts = { upgrades: 0, posts: 0, endpoint: 0 };
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: request => {
+					if (request.headers.get("upgrade")) {
+						counts.upgrades++;
+						return new Response("upgrade not supported", { status: 426 });
+					}
+					if (new URL(request.url).pathname === "/summary") counts.endpoint++;
+					else counts.posts++;
+					return Response.json({ error: { message: "rejected by the test server" } }, { status: 400 });
+				},
+			});
+			const sentinel = tokenSentinel();
+			const realFetch = globalThis.fetch;
+			const primitive = asGlobalFetch((input, init) => {
+				sentinel.spend();
+				return realFetch(input, init);
+			});
+			vi.spyOn(globalThis, "fetch").mockImplementation(primitive);
+			const errors: string[] = [];
+			const savedOverride = process.env.PI_CODEX_WEBSOCKET;
+			process.env.PI_CODEX_WEBSOCKET = "1";
+			try {
+				model = buildModel({
+					id: "gpt-6-sol",
+					name: "GPT-6 Sol",
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					baseUrl: `http://127.0.0.1:${server.port}`,
+					reasoning: true,
+					preferWebsockets: true,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: CONTEXT_WINDOW,
+					maxTokens: 16_000,
+				});
+				authStorage.keys.setRuntime("openai-codex", codexToken());
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: order,
+					routeReaders,
+					sideStreamFn: async (requestModel, context, options) =>
+						streamSimple(requestModel, context, { ...options, fetch: primitive }),
+					guardedSideStreamFn: async (policy, requestModel, context, options) =>
+						streamSimpleWithPolicy(sentinel.wrap(policy, atSide), requestModel, context, options),
+				});
+				cfgCompactionRemoteEndpoint.override(maintenanceSettings, `http://127.0.0.1:${server.port}/summary`);
+				splitTurnCompact(model, errors);
+				await runThreshold();
+				return { counts: { ...counts, ...sentinel.counts }, errors };
+			} finally {
+				if (savedOverride === undefined) delete process.env.PI_CODEX_WEBSOCKET;
+				else process.env.PI_CODEX_WEBSOCKET = savedOverride;
+				authStorage.keys.removeRuntime("openai-codex");
+				await server.stop(true);
+			}
+		}
+
+		// The socket is an owned primitive: its open is admitted in the step it is constructed. The server refuses the
+		// upgrade, so nothing went on it, and the request goes over SSE, admitted again as it is sent.
+		it("under a remote attempt, a split turn's Codex side request admits the override's socket and its HTTP replay", async () => {
+			const run = await codexSplitTurn(["remote", "soft"]);
+			expect(run.counts).toEqual({ upgrades: 1, posts: 1, endpoint: 0, checks: 2, refused: 0, unchecked: 0 });
+		});
+
+		// The Codex model has no provider-native lane here, so its summaries are portable: a route that cannot read a
+		// provider-bound result joining at the first admission constrains nothing, and the request goes out as in the
+		// control above (the server rejects it).
+		it("a split turn's portable Codex side request is admitted as before once a route that cannot read joins", async () => {
+			const run = await codexSplitTurn(["remote", "soft"], joinClaude);
+			expect(run.counts).toEqual({ upgrades: 1, posts: 1, endpoint: 0, checks: 2, refused: 0, unchecked: 0 });
+			expect(run.errors).toEqual(["Turn prefix summarization failed: rejected by the test server"]);
+		});
+
+		it("control: a split turn's Codex side request with no remote attempt opens the override's socket", async () => {
+			const run = await codexSplitTurn(["soft"]);
+			expect(run.counts.upgrades).toBeGreaterThan(0);
+		});
+
+		/**
+		 * A threshold pass with `order` on a Cursor live model, whose transport sends over its own HTTP/2 session, with
+		 * the remote endpoint configured: its summary call is the real split-turn one (`splitTurnCompact`). The plain
+		 * side transport records the api of each request it is given, and fails it at once: nothing goes out. The guarded
+		 * side transport is the real guarded stream.
+		 */
+		async function cursorSplitTurn(order: CompactionMethod[]) {
+			const sideCalls: string[] = [];
+			const errors: string[] = [];
+			try {
+				model = buildModel({
+					id: "cursor-test",
+					name: "Cursor Test",
+					api: "cursor-agent",
+					provider: "cursor",
+					baseUrl: "http://127.0.0.1:9",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: CONTEXT_WINDOW,
+					maxTokens: 16_000,
+				});
+				authStorage.keys.setRuntime("cursor", "test-key");
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: order,
+					routeReaders,
+					sideStreamFn: async requestModel => {
+						sideCalls.push(requestModel.api);
+						const message: AssistantMessage = {
+							...assistantMessage("", requestModel),
+							stopReason: "error",
+							errorMessage: "not sent by the test",
+						};
+						return finishedStream(message);
+					},
+					guardedSideStreamFn: async (policy, requestModel, context, options) =>
+						streamSimpleWithPolicy(policy, requestModel, context, options),
+				});
+				cfgCompactionRemoteEndpoint.override(maintenanceSettings, "http://127.0.0.1:9/summary");
+				splitTurnCompact(model, errors);
+				await runThreshold();
+				return { sideCalls, errors };
+			} finally {
+				authStorage.keys.removeRuntime("cursor");
+			}
+		}
+
+		it("under a remote attempt, a split turn's Cursor side request is refused before it reaches the transport", async () => {
+			const run = await cursorSplitTurn(["remote", "soft"]);
+			const refused = expect.stringContaining("a guarded request cannot use Cursor's own transport");
+			expect(run).toEqual({ sideCalls: [], errors: [refused] });
+		});
+
+		it("control: a split turn's Cursor side request with no remote attempt reaches the transport", async () => {
+			const run = await cursorSplitTurn(["soft"]);
+			expect(run.sideCalls).toEqual(["cursor-agent"]);
+		});
+
+		/**
+		 * A threshold pass with `order` on GitLab Duo's Codex model, which prefers the socket, with the remote endpoint
+		 * configured: its summary call is the real split-turn one (`splitTurnCompact`) through the real stream. GitLab
+		 * Duo maps the request's options to its Responses transport by name and drops the request's socket options; a
+		 * runtime rule lets GitLab Duo's Responses models take the socket. The fetch (the global one, which a guarded
+		 * request's owned transport calls) answers the direct-access token request and rejects each other request; each
+		 * socket is closed in the step it is constructed. Under a remote attempt the side request takes the guarded side
+		 * transport, whose policy the token sentinel counts, as in `codexSplitTurn`.
+		 */
+		async function gitLabDuoSplitTurn(order: CompactionMethod[]) {
+			const counts = { sockets: 0, directAccess: 0, posts: 0 };
+			const sentinel = tokenSentinel();
+			const primitive = asGlobalFetch(input => {
+				const url = input instanceof Request ? input.url : input.toString();
+				if (url.endsWith("/third_party_agents/direct_access")) {
+					counts.directAccess++;
+					return Response.json({ token: "direct-access-token", headers: {} });
+				}
+				counts.posts++;
+				sentinel.spend();
+				return Response.json({ error: { message: "rejected by the test" } }, { status: 400 });
+			});
+			vi.spyOn(globalThis, "fetch").mockImplementation(primitive);
+			const errors: string[] = [];
+			observeSocketOpensForTesting(socket => {
+				counts.sockets++;
+				socket.close();
+			});
+			setRuntimeProviderRule("gitlab-duo", { "supports-websockets": true });
+			try {
+				const duoCodex = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-gpt-5-codex")!;
+				model = { ...duoCodex, contextWindow: CONTEXT_WINDOW, preferWebsockets: true };
+				authStorage.keys.setRuntime("gitlab-duo", "glpat-test");
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: order,
+					routeReaders,
+					sideStreamFn: async (requestModel, context, options) =>
+						streamSimple(requestModel, context, { ...options, fetch: primitive }),
+					guardedSideStreamFn: async (policy, requestModel, context, options) =>
+						streamSimpleWithPolicy(sentinel.wrap(policy), requestModel, context, options),
+				});
+				cfgCompactionRemoteEndpoint.override(maintenanceSettings, "http://127.0.0.1:9/summary");
+				splitTurnCompact(model, errors);
+				await runThreshold();
+				const { checks, unchecked } = sentinel.counts;
+				return { counts: { ...counts, checks, unchecked }, errors };
+			} finally {
+				observeSocketOpensForTesting(undefined);
+				setRuntimeProviderRule("gitlab-duo", undefined);
+				authStorage.keys.removeRuntime("gitlab-duo");
+				clearGitLabDuoDirectAccessCache();
+			}
+		}
+
+		it("under a remote attempt, a split turn's GitLab Duo side request goes over the owned HTTP transport, with no socket", async () => {
+			const run = await gitLabDuoSplitTurn(["remote", "soft"]);
+			// The direct-access token request carries no history and is not admitted as an inference send.
+			expect(run.counts).toEqual({ sockets: 0, directAccess: 1, posts: 1, checks: 1, unchecked: 0 });
+			expect(run.errors).toEqual([expect.stringContaining("rejected by the test")]);
+		});
+
+		it("control: a split turn's GitLab Duo side request with no remote attempt opens the socket", async () => {
+			const run = await gitLabDuoSplitTurn(["soft"]);
+			expect(run.counts.sockets).toBeGreaterThan(0);
+		});
+
+		/**
+		 * A threshold pass with `order` on the OpenAI model, whose compaction model is Apple's on-device model, with the
+		 * remote endpoint on a loopback server that answers each summary: the Apple model's summary call is the real
+		 * split-turn one (`splitTurnCompact`). Its turn prefix goes to the guarded side transport, which runs the
+		 * on-device model in this process and sends nothing; its short summary goes to the endpoint, a request whose
+		 * failure compact() logs and skips
+		 * (compaction.ts:1502-1503, 1539-1545): `skipped` lists those failures. `atSide` runs as the side request starts,
+		 * `atEndpoint` as the endpoint answers.
+		 */
+		async function appleSplitTurn(
+			order: CompactionMethod[],
+			{ atSide = () => {}, atEndpoint = () => {} }: { atSide?: () => void; atEndpoint?: () => void } = {},
+		) {
+			const sideCalls: string[] = [];
+			const errors: string[] = [];
+			const warn = vi.spyOn(logger, "warn");
+			let endpoint = 0;
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: () => {
+					endpoint++;
+					atEndpoint();
+					return Response.json({ summary: "endpoint short summary" });
+				},
+			});
+			const apple = buildModel({
+				id: "apple-on-device",
+				name: "Apple On-Device",
+				api: "apple-foundation-models",
+				provider: "apple",
+				baseUrl: "local://apple-foundation-models",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: CONTEXT_WINDOW,
+				maxTokens: 4_096,
+			});
+			// The registry lists Apple's on-device models only on an Apple silicon Mac.
+			const registry = new Proxy(modelRegistry, {
+				get: (target, key) => {
+					if (key === "getAvailable") return () => [apple, ...target.getAvailable()];
+					const value: unknown = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			try {
+				model = { ...model, compactionModel: `${apple.provider}/${apple.id}` };
+				authStorage.keys.setRuntime("apple", "on-device");
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: order,
+					routeReaders,
+					modelRegistry: registry,
+					guardedSideStreamFn: async (_policy, requestModel) => {
+						sideCalls.push(requestModel.api);
+						atSide();
+						const message = assistantMessage("on-device prefix summary", requestModel);
+						return finishedStream(message);
+					},
+				});
+				cfgCompactionRemoteEndpoint.override(maintenanceSettings, `http://127.0.0.1:${server.port}/summary`);
+				splitTurnCompact(apple, errors);
+				await runThreshold();
+				const skipped = warn.mock.calls
+					.filter(([message]) => message === "Compaction short summary skipped")
+					.map(([, context]) => context?.error);
+				return { sideCalls, endpoint, errors, skipped };
+			} finally {
+				authStorage.keys.removeRuntime("apple");
+				await server.stop(true);
+			}
+		}
+
+		it("under a remote attempt, an on-device Apple model summarizes a split turn's prefix, and the remote result commits", async () => {
+			const run = await appleSplitTurn(["remote", "soft"]);
+			expect(run).toEqual({ sideCalls: ["apple-foundation-models"], endpoint: 1, errors: [], skipped: [] });
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+			expect(lastCompaction()?.summary).toContain("on-device prefix summary");
+		});
+
+		// The split turn's summaries are portable: every model reads them, so a route that joins constrains neither the
+		// endpoint's request nor the commit.
+		it("a portable Apple and endpoint summary is sent and committed when a route that cannot read provider-bound results joins at the side request", async () => {
+			const run = await appleSplitTurn(["remote", "soft"], { atSide: joinClaude });
+			expect(run).toEqual({ sideCalls: ["apple-foundation-models"], endpoint: 1, errors: [], skipped: [] });
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+			expect(lastCompaction()?.summary).toContain("on-device prefix summary");
+		});
+
+		it("a portable Apple and endpoint summary is committed when a route that cannot read provider-bound results joins as the endpoint answers", async () => {
+			const run = await appleSplitTurn(["remote", "soft"], { atEndpoint: joinClaude });
+			expect(run).toEqual({ sideCalls: ["apple-foundation-models"], endpoint: 1, errors: [], skipped: [] });
+			expect(lastCompaction()).toMatchObject({ method: "remote" });
+		});
+
+		/**
+		 * A threshold pass with remote, then soft, whose preparation for the remote candidate sends one request under the
+		 * attempt's send policy: an image description through the attempt's guarded completion (`vision`), or the memory
+		 * recall (`memory`), which the remote compact() asks for as a summary does. `atPreparation` runs just before that
+		 * request. Returns the notices, the remote compact() calls and the committed method.
+		 */
+		async function preparationUnderPolicy(what: "vision" | "memory", atPreparation: () => void) {
+			const notices: string[] = [];
+			maintenance = createMaintenance({
+				asyncEnabled: false,
+				methodOrder: ["remote", "soft"],
+				routeReaders,
+				emitNotice: (_level, message) => void notices.push(message),
+				...(what === "vision" && {
+					imageDescriptionModel: () => model,
+					prepareImageDescriptions: async (_messages, describeFor, _signal, guard) => {
+						atPreparation();
+						await guard?.complete(describeFor, { messages: [] }, {});
+					},
+					guardedSideStreamFn: async (policy, requestModel) => {
+						policy.admit();
+						const message = assistantMessage("an image description", requestModel);
+						return finishedStream(message);
+					},
+				}),
+			});
+			if (what === "memory") {
+				cfgMemoryBackend.override(maintenanceSettings, "hindsight");
+				vi.spyOn(hindsightBackend, "preCompactionContext").mockImplementation(
+					async (_messages, _settings, _session, _signal, policy) => {
+						atPreparation();
+						policy?.admit();
+						return "fresh memory";
+					},
+				);
+			}
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _model, _key, _instructions, _signal, options) => {
+					if (preparation.settings.remoteEnabled !== true) return softAnswer(preparation);
+					await options?.loadExtraContext?.();
+					return { ...softAnswer(preparation), summary: "remote summary", ...remotePayload() };
+				});
+			await runThreshold();
+			return {
+				notices,
+				remote: remoteRequests(compactSpy).filter(Boolean).length,
+				method: lastCompaction()?.method,
+			};
+		}
+
+		const IMAGE_REFUSED = "Image descriptions for the remote compaction were not sent: ";
+		const MEMORY_REFUSED = "Memory recall for the remote compaction was not sent: ";
+		const refusedNotice = (lead: string) =>
+			expect.stringMatching(new RegExp(`^${lead}.*cannot read a remote compaction made by `));
+		const refusalNotices = (notices: string[]) =>
+			notices.filter(notice => notice.startsWith(IMAGE_REFUSED) || notice.startsWith(MEMORY_REFUSED));
+
+		it("a refused image description ends the remote attempt with a notice the user sees, and soft commits", async () => {
+			const run = await preparationUnderPolicy("vision", joinClaude);
+			expect(run.notices).toContainEqual(refusedNotice(IMAGE_REFUSED));
+			// The refusal came before compact(): no remote summary was asked, of this candidate or another.
+			expect({ remote: run.remote, method: run.method }).toEqual({ remote: 0, method: "soft" });
+		});
+
+		it("control: an admitted image description lets the remote attempt go on, and its result commits", async () => {
+			const run = await preparationUnderPolicy("vision", () => {});
+			expect(refusalNotices(run.notices)).toEqual([]);
+			expect({ remote: run.remote, method: run.method }).toEqual({ remote: 1, method: "remote" });
+		});
+
+		it("a refused memory recall ends the remote attempt with a notice the user sees, and soft commits", async () => {
+			const run = await preparationUnderPolicy("memory", joinClaude);
+			expect(run.notices).toContainEqual(refusedNotice(MEMORY_REFUSED));
+			// One remote compact() asked for the recall; the recorded refusal ended the method there.
+			expect({ remote: run.remote, method: run.method }).toEqual({ remote: 1, method: "soft" });
+		});
+
+		it("control: an admitted memory recall lets the remote attempt go on, and its result commits", async () => {
+			const run = await preparationUnderPolicy("memory", () => {});
+			expect(refusalNotices(run.notices)).toEqual([]);
+			expect({ remote: run.remote, method: run.method }).toEqual({ remote: 1, method: "remote" });
+		});
 	});
 
 	it.each([

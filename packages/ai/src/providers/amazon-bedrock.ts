@@ -53,6 +53,7 @@ import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
 import { notifyProviderRetry } from "../utils/retry-wait";
+import { credentialFetch } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
@@ -281,7 +282,8 @@ async function sendBedrockRequest(
 				profile: options.profile,
 				region,
 				signal,
-				fetch: options.fetch,
+				// Credential requests carry no history: they skip the checks and wire observers of the inference request.
+				fetch: credentialFetch(options.fetch),
 			});
 		}
 		const signed = await signRequest({

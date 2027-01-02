@@ -63,6 +63,7 @@ import type { PersistentThinking } from "./persistent-thinking";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
 import type { ModelInstruction } from "./model-instructions";
 import type { AdvisorToolFactory } from "./session-advisors";
+import type { GuardedStreamFn } from "./session-maintenance";
 import type { CostGateApi } from "./cost-gate";
 import type { DateCwdReminderInjector } from "./date-cwd-reminder";
 import type { SessionManager } from "./session-manager";
@@ -484,6 +485,12 @@ export interface AgentSessionConfig {
 	imageDescriptions?: ImageDescriptions;
 	/** Stream wrapper for side-channel requests. */
 	sideStreamFn?: StreamFn;
+	/**
+	 * {@link sideStreamFn} under a send policy (a remote compaction attempt's): the same chain, with the policy given
+	 * to its base (`streamSimpleWithPolicy`). Without it, a session given a `sideStreamFn` refuses each guarded side
+	 * request, and one given none sends it through `streamSimpleWithPolicy`.
+	 */
+	guardedSideStreamFn?: GuardedStreamFn;
 	/** Stream wrapper for advisor requests. */
 	advisorStreamFn?: StreamFn;
 	/** Shared saved-reset coordinator; defaults process-wide so concurrent Codex/Claude sessions cannot double-spend. Inject a fresh one in tests. */

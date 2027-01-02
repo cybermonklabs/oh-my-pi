@@ -10,7 +10,7 @@ import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
 import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
-import { embedQuery, type Vector } from "./embeddings";
+import { embedLocalQuery, embedQuery, type LocalQueryEmbedding, type Vector } from "./embeddings";
 import {
 	isPiAiModel,
 	type MnemopiDispatchOptions,
@@ -518,6 +518,15 @@ export class Mnemopi {
 	 */
 	embedQuery(query: string): Promise<Vector | null> {
 		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query));
+	}
+
+	/**
+	 * {@link embedQuery} when only the built-in local model may embed the query, decided with this instance's embedding
+	 * settings: a query whose embedding would leave this process is not embedded (`remote`), and the caller ranks by
+	 * keywords.
+	 */
+	embedLocalQuery(query: string): Promise<LocalQueryEmbedding> {
+		return this.#withRuntimeOptions("mnemopi.recall", () => embedLocalQuery(query));
 	}
 
 	getContext(limit = 10): unknown[] {
