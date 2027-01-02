@@ -2575,14 +2575,21 @@ export class InteractiveMode implements InteractiveModeContext {
 			getDraftText: () => richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator)),
 			beginDispose: () => {
 				this.#closeAttempt?.abort();
-				this.session.beginDispose();
-				this.statusLine.dispose();
+				try {
+					this.session.beginDispose();
+				} finally {
+					// A refused end (a project move holds the writers) leaves the session open, with its status line.
+					if (this.session.isDisposed) this.statusLine.dispose();
+				}
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
+				// A refused end leaves the aside controller up too.
+				this.session.assertEndable();
 				await this.#btwController.dispose();
 				await this.#disposeSession(reason);
 			},
+			isDisposed: () => this.session.isDisposed,
 		});
 		// Forward the postmortem reason so `session_exit` records the real trigger (this runs before the
 		// session's own recorder: postmortem callbacks run in reverse registration order). The teardown marks the

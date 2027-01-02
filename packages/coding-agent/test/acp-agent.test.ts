@@ -425,6 +425,13 @@ class FakeAgentSession {
 		await this.sessionManager.close();
 	}
 
+	get isDisposed(): boolean {
+		return this.disposed;
+	}
+
+	/** No project move holds this fake's writers, so its end is never refused. */
+	assertEndable(): void {}
+
 	getAvailableModels = (): Model[] => this.#models;
 	getAvailableThinkingLevels = (): ReadonlyArray<string> => ["low", "medium", "high"];
 	getAvailableEffortSelectors = (): ReadonlyArray<string> => ["off", "auto", ...this.getAvailableThinkingLevels()];
