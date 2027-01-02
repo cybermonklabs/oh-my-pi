@@ -1994,7 +1994,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			_ => next.offset as usize,
 		};
 		let lines = verbose::lines(src, pos.0 as usize, to, &marks, mode.dialect() == Dialect::Bash);
-		verbose::write(vp, lines);
+		if !true { verbose::write(vp, lines); }
 	}
 	let frame = top_frame(vp);
 	let FrameKind::Script { src, pos, aux, .. } = &mut frame.kind else {
