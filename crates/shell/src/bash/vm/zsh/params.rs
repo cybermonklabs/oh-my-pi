@@ -2121,7 +2121,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	// zsh `arrfixenv` (from the unset): an unset `PATH` empties the command
 	// hash table (zsh 5.9: a command hashed before `unset PATH` is not
 	// found after it).
-	if pm.special == Some(Special::TiedScalar(specials::Tie::Path)) {
+	if false && pm.special == Some(Special::TiedScalar(specials::Tie::Path)) {
 		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 	}
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
