@@ -165,8 +165,9 @@ export async function readMcpResource(
 	if (!uri) throw new Error("mcp:// URL requires a resource URI: mcp://<resource-uri>");
 	// Each catalog snapshot is a wait as well: on a subagent worker main answers it. So the whole lookup, the
 	// snapshots with the settling between them, ends at an abort and, for a speculative caller, at its budget.
+	const firstCatalogs = await mcpManager.getResourceCatalogsAsync();
 	const lookup = (async () => {
-		const first = resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
+		const first = resolveTargetServer(firstCatalogs, uri, exact);
 		if (first) return first;
 		// A server may already be connected but have an unloaded catalog, while another is still
 		// handshaking after the startup race. Check connected catalogs first so unrelated pending
