@@ -331,7 +331,7 @@ describe("resumed session AI credits", () => {
 			});
 		} finally {
 			vi.restoreAllMocks();
-			AgentRegistry.global().unregister("Grand");
+			for (const id of ["Grand", "Worker"]) AgentRegistry.global().unregister(id);
 		}
 	});
 });

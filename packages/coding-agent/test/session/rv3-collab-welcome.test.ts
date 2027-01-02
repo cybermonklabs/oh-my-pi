@@ -1,6 +1,7 @@
 /**
  * The welcome snapshot a joining collab guest gets holds no entry the host does not replicate: here a `custom` entry
- * and `session_init`, both before a compaction of the host's real session.
+ * and `session_init`, both before a compaction of the host's real session. The process-wide agent registry holds an
+ * agent of another session, as an earlier test file can leave one, and the welcome leaves it out.
  */
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -9,12 +10,14 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
 
 const SECRET = "extension-state-the-host-keeps-from-guests";
 const PROMPT = "the-host-system-prompt-text";
+const OTHER_AGENT = "rv3-other-session-agent";
 
 const session = SessionManager.inMemory();
 session.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -30,6 +33,7 @@ function hostContext(): InteractiveModeContext {
 		sessionManager: {
 			getSessionId: () => session.getSessionId(),
 			getCwd: () => "/tmp",
+			getSessionFile: () => undefined,
 			snapshotForReplication: () => session.snapshotForReplication(),
 			getEntry: (id: string) => session.getEntry(id),
 			onEntryAppended: undefined,
@@ -60,6 +64,7 @@ function hostContext(): InteractiveModeContext {
 
 let host: CollabHost;
 beforeAll(async () => {
+	AgentRegistry.global().register({ id: OTHER_AGENT, displayName: OTHER_AGENT, kind: "sub", session: null });
 	installInMemoryRelay();
 	host = new CollabHost(hostContext());
 	await host.start("ws://localhost:8788");
@@ -67,6 +72,8 @@ beforeAll(async () => {
 afterAll(async () => {
 	uninstallInMemoryRelay();
 	await host.stop("test done");
+	// The registry as this file found it.
+	AgentRegistry.global().unregister(OTHER_AGENT);
 });
 
 it("sends a joining guest the compaction and none of the entries the host keeps to itself", async () => {
@@ -91,4 +98,6 @@ it("sends a joining guest the compaction and none of the entries the host keeps 
 	const welcomeJson = JSON.stringify(entries);
 	expect(welcomeJson).not.toContain(SECRET);
 	expect(welcomeJson).not.toContain(PROMPT);
+	const welcome = frames.find(frame => frame.t === "welcome");
+	expect(welcome?.t === "welcome" ? welcome.agents.map(agent => agent.id) : undefined).toEqual([]);
 });
