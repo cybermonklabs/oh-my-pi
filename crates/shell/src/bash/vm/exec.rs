@@ -2135,7 +2135,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			if !e.recovered {
 				// zsh reads standard input on after the error (the Abort):
 				// the lines of the rejected text are read.
-				let line = if from_stdin && mode.dialect() == Dialect::Zsh {
+				let line = if false && from_stdin && mode.dialect() == Dialect::Zsh {
 					let rest = src.get(next.offset as usize..).unwrap_or_default();
 					#[expect(
 						clippy::naive_bytecount,
