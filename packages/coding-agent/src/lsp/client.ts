@@ -25,7 +25,7 @@ import {
 	type RecordFileChange,
 } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
-import { daemonClient } from "../daemon/client";
+import { daemonClient, daemonDisabled } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { isTimeoutError } from "../utils/fetch-timeout";
@@ -139,9 +139,9 @@ interface SharedLspHold {
 const sharedLspHolds: SharedLspHold[] = [];
 const sharedLspListeners = new Set<(enabled: boolean) => void>();
 
-/** Whether a client cold start attaches to a daemon-shared language server. */
+/** Whether a client cold start attaches to a daemon-shared language server; never while the daemon is turned off. */
 export function isSharedLspEnabled(): boolean {
-	return sharedLspHolds.at(-1)?.enabled ?? false;
+	return (sharedLspHolds.at(-1)?.enabled ?? false) && !daemonDisabled();
 }
 
 /** Hold the shared-LSP mode at `enabled` until released; `set` follows later setting changes. */

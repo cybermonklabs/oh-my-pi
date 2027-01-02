@@ -163,6 +163,7 @@ Environment variables are never written back to `config.yml`. Variables declared
 | `PI_SSH_MULTIPLEXING`                               | `ssh.multiplexing`                                | `0` stops `ssh://` from injecting ControlMaster/ControlPath/ControlPersist; ssh_config applies as is.             |
 | `PI_AUTO_QA`                                        | `dev.autoqa`                                      | Enables/disables automated tool issue reporting, subject to saved consent.                                        |
 | `PI_PERF_SAMPLING`                                  | `dev.perfSampling`                                | Uses the boolean env parser.                                                                                      |
+| `OMP_DAEMON`                                        | `daemon.enabled`                                  | `OMP_DAEMON=off` runs without the shared daemon; see [Shared daemon](#shared-daemon).                             |
 | `PI_PERF_PUSH_URL`                                  | `dev.perfPush.endpoint`                           | Ignored when it comes from the project's `.env`.                                                                  |
 | `PI_PERF_PUSH_TOKEN`                                | `dev.perfPush.token`                              | Bearer token for the digest endpoint.                                                                             |
 | `PI_NO_THINKING_LOOP_GUARD`                         | `model.loopGuard.enabled`                         | Only `1` disables; other values do not override the setting.                                                      |
@@ -1412,6 +1413,16 @@ dev:
 - A digest holds `omp`'s own functions and source locations, thread names, times and counts. Extensions, project files and evaluated code appear only as `(other code)`.
 - An unreachable or overloaded endpoint is tried again after 15 minutes at the earliest; any other refusal waits for the next digest. Failures are in the log only.
 - Project settings and a project's `.env` cannot set the endpoint, so a repository cannot redirect your token.
+
+### Shared daemon
+
+`daemon.enabled` (default `true`; env `OMP_DAEMON`) controls the per-user `omp` daemon, one background process per home directory that shares language servers, MCP servers, request limits, file tracking and services between `omp` processes. Set it to `false`, or start `omp` with `OMP_DAEMON=off`, to run an agent without it, for example when many agents with their own home directories share one machine's memory. With it off, no `omp` process starts, finds or connects to a daemon:
+
+- Run in the agent's own process: file-change tracking for bash and eval steps, model request limits (per process, not shared), language servers, MCP servers, session transcripts indexing, image URL backends, the headless browser, session leases (held only in this process), judgment cache maintenance and perf aggregation.
+- Off, with a one-line message: named services (the bash tool's `name`), messages to agents in other `omp` processes, disassembly databases, text prediction and `omp predict`, local tiny models and embeddings, local speech workers, and `omp ps`.
+- The process board that lists bash commands and eval kernels of other processes does not list this process.
+
+Once a process turned the daemon off, it exports `OMP_DAEMON=off`, so its workers and child processes run without the daemon too, and the setting stays off until that process exits.
 
 ### Other groups
 

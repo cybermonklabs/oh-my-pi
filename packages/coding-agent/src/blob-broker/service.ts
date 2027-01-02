@@ -14,7 +14,7 @@ import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import type { SentImages } from "../session/sent-images";
-import { daemonClient } from "../daemon/client";
+import { daemonClient, daemonDisabled } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
@@ -365,8 +365,9 @@ class DaemonBlobBackend implements BlobBackend {
 	}
 }
 
-/** The daemon, or `null` (after a debug log) when it is unreachable or lacks the `blob` module. */
+/** The daemon, or `null` (after a debug log) when it is unreachable or lacks the `blob` module; `null` while it is turned off. */
 async function blobDaemon(): Promise<DaemonClient | null> {
+	if (daemonDisabled()) return null;
 	try {
 		const client = await daemonClient();
 		if (client.welcome.caps[BLOB_BROKER_KIND] !== BLOB_MODULE_VERSION) {

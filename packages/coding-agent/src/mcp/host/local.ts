@@ -10,7 +10,7 @@
 import { isBunTestRuntime, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { spawnManagedChild } from "../../daemon/children";
 import type { ModuleClient, ModuleTunnel } from "../../daemon/module";
-import { moduleStateDir } from "../../daemon/paths";
+import { daemonDisabled, moduleStateDir } from "../../daemon/paths";
 import {
 	MCP_MODULE_KIND,
 	type McpAttachment,
@@ -211,13 +211,15 @@ let host: LocalMcpHost | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
 /**
- * The process-wide in-process host, created on first use. Test runs keep
- * their store in memory so they never read or write the user's cache.
+ * The process-wide in-process host, created on first use. Test runs, and runs with the daemon
+ * turned off, keep their store in memory: a test never reads or writes the user's cache, and a
+ * run without the daemon leaves nothing in the daemon's directory.
  */
 export function localMcpHost(): LocalMcpHost {
 	if (!host) {
 		host = new LocalMcpHost({
-			store: isBunTestRuntime() ? McpStore.memory() : McpStore.open(moduleStateDir(MCP_MODULE_KIND)),
+			store:
+				isBunTestRuntime() || daemonDisabled() ? McpStore.memory() : McpStore.open(moduleStateDir(MCP_MODULE_KIND)),
 			upstreams: mcpUpstreams,
 		});
 		cancelExitCleanup ??= postmortem.register("mcp-local-host", () => disposeLocalMcpHost());

@@ -4,13 +4,21 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { JUDGMENT_CACHE_WORKER_ARG } from "../cli/worker-selectors";
 
-/** Disk-heavy compression and VACUUM run off the daemon event loop; terminating rolls back the active batch. */
-export async function runJudgmentMigrationWorker(path: string, signal: AbortSignal): Promise<void> {
+/**
+ * Disk-heavy compression and VACUUM run off the daemon event loop; terminating rolls back the active batch.
+ * `unref` lets the calling process exit mid-run, which ends the worker with it.
+ */
+export async function runJudgmentMigrationWorker(
+	path: string,
+	signal: AbortSignal,
+	options?: { unref?: boolean },
+): Promise<void> {
 	signal.throwIfAborted();
 	const host = workerHostEntry();
 	const worker = host
 		? new Worker(host, { type: "module", argv: [JUDGMENT_CACHE_WORKER_ARG] })
 		: new Worker(new URL("./cache-worker.ts", import.meta.url).href, { type: "module" });
+	if (options?.unref) worker.unref();
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	worker.addEventListener("message", (event: MessageEvent<string | null>) =>
 		event.data === null ? resolve() : reject(new Error(event.data)),

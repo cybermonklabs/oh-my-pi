@@ -18,7 +18,7 @@ import { type } from "@oh-my-pi/omptype";
 import { getPerfDir, logger } from "@oh-my-pi/pi-utils";
 import { aggregatePerfDir } from "../../perf/aggregate";
 import { type PerfPush, sendPerfDigest } from "../../perf/digest";
-import { daemonClient } from "../client";
+import { daemonClient, daemonDisabled } from "../client";
 import type { DaemonModule } from "../module";
 import { DAEMON_DIR_ENV } from "../protocol";
 
@@ -79,6 +79,19 @@ function digest(dir: string, push: PerfPush): void {
 	sending.add(send);
 }
 
+/** Remember `dir`, drain it {@link AGGREGATE_DELAY_MS} from now unless a drain is pending, and send its digest to `push`. */
+function notePerfDir(dir: string, push: PerfPush | undefined): void {
+	perfDirs.add(dir);
+	if (!scheduled) {
+		scheduled = setTimeout(() => {
+			scheduled = undefined;
+			aggregate();
+		}, AGGREGATE_DELAY_MS);
+		scheduled.unref();
+	}
+	if (push) digest(dir, push);
+}
+
 /** Drains sampling WALs into `perf.db` for every omp process on the machine. */
 export const perfModule: DaemonModule = {
 	kind: PERF_KIND,
@@ -95,15 +108,7 @@ export const perfModule: DaemonModule = {
 		if (method !== PERF_PING_METHOD) throw new Error(`unknown perf method: ${method}`);
 		const target = PingParams(params);
 		if (target instanceof type.errors) throw new Error(`invalid perf ping: ${target.summary}`);
-		perfDirs.add(target.dir);
-		if (!scheduled) {
-			scheduled = setTimeout(() => {
-				scheduled = undefined;
-				aggregate();
-			}, AGGREGATE_DELAY_MS);
-			scheduled.unref();
-		}
-		if (target.push) digest(target.dir, target.push);
+		notePerfDir(target.dir, target.push);
 		return {};
 	},
 	async dispose() {
@@ -119,9 +124,14 @@ export const perfModule: DaemonModule = {
 
 /**
  * Tell the daemon (starting it when none runs) that `dir` receives sampling windows and that its
- * digest goes to `push`; a daemon without the module is left alone.
+ * digest goes to `push`; a daemon without the module is left alone. While the daemon is turned off,
+ * this process drains `dir` and sends its digest itself.
  */
 export async function pingPerfDaemon(dir: string, push?: PerfPush): Promise<void> {
+	if (daemonDisabled()) {
+		notePerfDir(dir, push);
+		return;
+	}
 	const daemon = await daemonClient();
 	if (daemon.welcome.caps[PERF_KIND] !== PERF_VERSION) return;
 	await daemon.call(PERF_KIND, PERF_PING_METHOD, push ? { dir, push } : { dir });

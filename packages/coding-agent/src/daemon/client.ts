@@ -29,7 +29,15 @@ import { withoutBashSession } from "../exec/session-processes";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon, startingDaemon } from "./launch";
-import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
+import {
+	canonicalProjectDir,
+	DaemonDisabledError,
+	daemonDir,
+	daemonDisabled,
+	daemonEndpoint,
+	daemonTcpAddress,
+	daemonTokenPath,
+} from "./paths";
 import {
 	compareDaemonBuilds,
 	DAEMON_DIR_ENV,
@@ -57,7 +65,7 @@ import {
 } from "./protocol";
 import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
 
-export { canonicalProjectDir };
+export { canonicalProjectDir, DaemonDisabledError, daemonDisabled };
 
 /** Per-attempt dial timeout. */
 const DIAL_TIMEOUT_MS = 250;
@@ -728,6 +736,7 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	async #connectOnce(): Promise<void> {
+		if (daemonDisabled()) throw new DaemonDisabledError();
 		let token: string;
 		if (this.#options.spawn) {
 			// Read per attempt: a deleted runtime dir needs a fresh token before any daemon can start.
@@ -1013,7 +1022,7 @@ class DaemonConnection implements DaemonClient {
 			this.#reconnectTimer = undefined;
 			this.#ensureConnected().catch(error => {
 				logger.debug("Daemon reconnect failed", { error: toError(error).message });
-				this.#scheduleReconnect();
+				if (!(error instanceof DaemonDisabledError)) this.#scheduleReconnect();
 			});
 		}, delay);
 		// Event sinks keep the process waiting for the daemon to come back; leases alone do not.
@@ -1149,9 +1158,11 @@ let cancelExitCleanup: (() => void) | undefined;
 
 /**
  * Process-shared daemon client; spawns the daemon if absent and upgrades an older one.
- * `startup-only` returns a temporary connection that the caller must close.
+ * `startup-only` returns a temporary connection that the caller must close. While the
+ * daemon is turned off ({@link daemonDisabled}) it rejects with {@link DaemonDisabledError}.
  */
 export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
+	if (daemonDisabled()) return Promise.reject(new DaemonDisabledError());
 	const startupOnly = mode === "startup-only";
 	if (!startupOnly && shared) return shared;
 	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly, awaitRestart: true });
@@ -1312,7 +1323,8 @@ export async function closeDaemonClient(): Promise<void> {
  * a handoff and checks the successor; a plain probe never upgrades. If the daemon declines or still
  * lacks the capability, return undefined. Only an accepted handoff may start a replacement.
  * The caller closes the client. Strict probes propagate timeouts, permission and handshake errors;
- * a daemon that refuses or drops the hello on its way out counts as not running.
+ * a daemon that refuses or drops the hello on its way out counts as not running, and so does
+ * every daemon while the daemon is turned off ({@link daemonDisabled}).
  */
 export async function probeDaemon(options?: {
 	strict?: boolean;
@@ -1322,6 +1334,7 @@ export async function probeDaemon(options?: {
 	/** False: a request refused by a restarting daemon rejects with {@link DaemonRestartingError} at once. */
 	awaitRestart?: boolean;
 }): Promise<DaemonClient | undefined> {
+	if (daemonDisabled()) return undefined;
 	const client = new DaemonConnection({
 		spawn: false,
 		upgrade: options?.capability ?? false,

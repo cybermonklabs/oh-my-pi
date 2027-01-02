@@ -11,7 +11,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { getJudgmentCacheDbPath, logger } from "@oh-my-pi/pi-utils";
 import { runJudgmentMigrationWorker } from "../../judgment/cache-worker-client";
-import { daemonClient } from "../client";
+import { daemonClient, daemonDisabled } from "../client";
 import type { DaemonModule } from "../module";
 import { DAEMON_DIR_ENV } from "../protocol";
 
@@ -24,7 +24,8 @@ const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
 let running: Promise<void> | undefined;
 let controller: AbortController | undefined;
 
-function schedule(path: string): void {
+/** `inProcess`: an agent process maintains its own cache, and the run never holds that process open at exit. */
+function schedule(path: string, inProcess = false): void {
 	const expired = Date.now() - MAINTENANCE_INTERVAL_MS;
 	// Entries are inserted in start order. Forget old paths rather than retaining every custom cache forever.
 	for (const [previous, time] of lastStarted) {
@@ -43,7 +44,7 @@ function schedule(path: string): void {
 			pending.delete(path);
 			lastStarted.set(path, Date.now());
 			try {
-				await runJudgmentMigrationWorker(path, abort.signal);
+				await runJudgmentMigrationWorker(path, abort.signal, { unref: inProcess });
 			} catch (error) {
 				logger.warn("judgment cache maintenance failed", { path, error: String(error) });
 			}
@@ -81,8 +82,15 @@ export const judgmentModule: DaemonModule = {
 	},
 };
 
-/** Ask the daemon (starting it when none runs) to maintain the cache at `path`; a daemon without the module is left alone. */
+/**
+ * Ask the daemon (starting it when none runs) to maintain the cache at `path`; a daemon without the
+ * module is left alone. While the daemon is turned off, this process maintains the cache itself.
+ */
 export async function pingJudgmentDaemon(path: string): Promise<void> {
+	if (daemonDisabled()) {
+		schedule(path, true);
+		return;
+	}
 	const daemon = await daemonClient();
 	if (daemon.welcome.caps[KIND] === VERSION) await daemon.call(KIND, "ping", { path });
 }

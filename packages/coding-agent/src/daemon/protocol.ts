@@ -21,6 +21,8 @@ export const DAEMON_WORKER_ARG = "__omp_worker_daemon";
 export const DAEMON_TCP_ENV = "OMP_DAEMON_TCP";
 /** Runtime directory override, for smoke tests and isolated consumers. */
 export const DAEMON_DIR_ENV = "OMP_DAEMON_DIR";
+/** Environment form of the `daemon.enabled` setting: a false flag (`OMP_DAEMON=off`) keeps every client from starting or reaching a daemon. */
+export const DAEMON_ENABLED_ENV = "OMP_DAEMON";
 /** Set by a re-exec'ing daemon for its successor: path of nothing, presence means "restore from the store". */
 export const DAEMON_RESUME_ENV = "OMP_DAEMON_RESUME";
 /** Fixed dimensions negotiated with every supervised PTY. */

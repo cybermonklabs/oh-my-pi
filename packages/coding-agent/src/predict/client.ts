@@ -10,7 +10,7 @@
 import type { PredictedWord } from "@oh-my-pi/pi-natives";
 import type { WordCompletionEngine, WordPredictionBackend } from "../modes/view-model/prompt/word-completion";
 import { getAgentDir, getHistoryDbPath, getPredictStateDir, logger } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../daemon/client";
+import { DaemonDisabledError, daemonClient, daemonDisabled } from "../daemon/client";
 import { type DaemonClient, GLOBAL_SCOPE } from "../daemon/protocol";
 import {
 	TEXT_PREDICT_KIND,
@@ -115,10 +115,11 @@ class TextPredictionClient {
 	/**
 	 * Ask `engine` for the ghost text after `prefix`, with its confidence.
 	 *
-	 * @throws when the daemon is unreachable or the engine reports an error
+	 * @throws when the daemon is unreachable or turned off, or the engine reports an error
 	 * (e.g. it failed to load).
 	 */
 	async complete(engine: TextPredictMethod, before: string, prefix: string): Promise<TextPrediction> {
+		if (daemonDisabled()) throw new DaemonDisabledError("Text prediction");
 		// SmolLM's weights download here, in the interactive process (shown in the
 		// download HUD), only once the user has chosen SmolLM.
 		if (engine === "smollm") prefetchSmolLmWeights();

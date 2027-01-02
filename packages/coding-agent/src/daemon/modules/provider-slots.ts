@@ -35,7 +35,7 @@ import { configureProviderSlotBroker, hasProviderSlotBroker } from "@oh-my-pi/pi
 import type { ProviderSlotAcquireOptions, ProviderSlotBroker } from "@oh-my-pi/pi-ai/stream";
 import { getConfigRootDir, isBunTestRuntime, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { lineReader } from "../../irc/mesh-protocol";
-import { daemonClient, openTunnel } from "../client";
+import { daemonClient, daemonDisabled, openTunnel } from "../client";
 import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../module";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type UnitPolicy } from "../protocol";
 
@@ -224,9 +224,9 @@ interface SlotsLink {
 	lease: string | undefined;
 }
 
-/** The test runner must never reach, or spawn, the user's daemon. */
+/** The test runner must never reach, or spawn, the user's daemon; with the daemon turned off, limits hold per process. */
 async function connectDaemon(): Promise<ProviderSlotsDaemon | undefined> {
-	return isBunTestRuntime() ? undefined : daemonClient();
+	return isBunTestRuntime() || daemonDisabled() ? undefined : daemonClient();
 }
 
 /**

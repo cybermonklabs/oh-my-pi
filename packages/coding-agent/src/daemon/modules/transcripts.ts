@@ -18,7 +18,7 @@ import { getSessionsDir, getTranscriptIndexDbPath, logger, untilAborted } from "
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import type { TranscriptSyncResult } from "../../session/transcript-index";
 import { TranscriptIndexer } from "../../session/transcript-index-client";
-import { daemonClient } from "../client";
+import { daemonClient, daemonDisabled } from "../client";
 import type { DaemonModule } from "../module";
 import type { DaemonClient } from "../protocol";
 
@@ -78,9 +78,9 @@ export async function syncTranscripts(signal?: AbortSignal): Promise<TranscriptS
 	return untilAborted(signal, localIndexer.sync(target));
 }
 
-/** The daemon when it serves this module; `undefined` (after a debug log) otherwise. */
+/** The daemon when it serves this module; `undefined` (after a debug log) otherwise, and while the daemon is turned off. */
 async function transcriptsDaemon(): Promise<DaemonClient | undefined> {
-	if (isBunTestRuntime()) return undefined;
+	if (isBunTestRuntime() || daemonDisabled()) return undefined;
 	try {
 		const daemon = await daemonClient();
 		if (daemon.welcome.caps[TRANSCRIPTS_KIND] === TRANSCRIPTS_VERSION) return daemon;

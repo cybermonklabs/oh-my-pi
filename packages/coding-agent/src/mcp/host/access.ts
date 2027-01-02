@@ -4,7 +4,7 @@
  * process.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { canonicalProjectDir, daemonClient } from "../../daemon/client";
+import { canonicalProjectDir, daemonClient, daemonDisabled } from "../../daemon/client";
 import { type DaemonClient, GLOBAL_SCOPE, projectScope } from "../../daemon/protocol";
 import { createMCPJsonRpcError } from "../errors";
 import {
@@ -97,10 +97,10 @@ class DaemonMcpAccess implements McpHostAccess {
 
 /**
  * The host this process's MCP links attach to right now. Never fails: any
- * problem reaching a daemon that serves MCP means the in-process host.
+ * problem reaching a daemon that serves MCP, or a daemon turned off, means the in-process host.
  */
 export async function mcpHostAccess(): Promise<McpHostAccess> {
-	if (sharedMcpHolds.at(-1)?.enabled) {
+	if (sharedMcpHolds.at(-1)?.enabled && !daemonDisabled()) {
 		try {
 			const daemon = await daemonClient();
 			if (daemon.welcome.caps[MCP_MODULE_KIND] === MCP_MODULE_VERSION) return new DaemonMcpAccess(daemon);

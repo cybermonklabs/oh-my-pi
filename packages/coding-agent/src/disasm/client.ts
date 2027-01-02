@@ -8,7 +8,8 @@
  */
 import { errorMessage, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
-import { daemonClient } from "../daemon/client";
+import { daemonClient, daemonDisabled } from "../daemon/client";
+import { daemonOffMessage } from "../daemon/paths";
 import { type DaemonTunnel, GLOBAL_SCOPE, type UnitSnapshot } from "../daemon/protocol";
 import type { ToolSession } from "../tools";
 import { DISASM_BACKEND_IDS, DISASM_BACKENDS, type DisasmBackendId } from "./backend";
@@ -169,6 +170,7 @@ export class DisasmDatabase {
 	 * tunnel, so the unit stops counting this process as waiting.
 	 */
 	static async attach(key: string, op: "open" | "status", signal?: AbortSignal): Promise<DisasmDatabase | undefined> {
+		if (daemonDisabled()) throw new ToolError(daemonOffMessage("Disassembly databases"));
 		const daemon = await daemonClient();
 		let tunnel: DaemonTunnel;
 		try {
@@ -505,6 +507,7 @@ export async function findDatabaseHandle(handle: DatabaseHandle): Promise<Disasm
 
 /** Every database the daemon hosts for `backend`, including ones other omp processes opened. */
 export async function listDatabases(backend: DisasmBackendId): Promise<DisasmDatabase[]> {
+	if (daemonDisabled()) throw new ToolError(daemonOffMessage("Disassembly databases"));
 	const daemon = await daemonClient();
 	const { units } = await daemon.request({ op: "list", kind: DISASM_UNIT_KIND, scope: GLOBAL_SCOPE });
 	const keys = units

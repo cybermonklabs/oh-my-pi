@@ -18,7 +18,7 @@
  * contract stay in one file.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../client";
+import { DaemonDisabledError, daemonClient, daemonDisabled } from "../client";
 import type { DaemonModule, ManagedChild, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type UnitPolicy } from "../protocol";
 import { lineReader } from "../../utils/line-reader";
@@ -464,6 +464,7 @@ export class InferConnection<Req extends { id: string }, Res extends { type: str
 	}
 
 	async #connect(spec: () => Promise<InferOpenSpec>): Promise<void> {
+		if (daemonDisabled()) throw new DaemonDisabledError("Local model workers (tiny models, embeddings)");
 		const { key, params, policy } = await spec();
 		this.#lingerMs = Math.min(INFER_LINGER_MS, policy?.idleMs ?? params.idleMs ?? INFER_IDLE_MS);
 		if (this.#closed) return;

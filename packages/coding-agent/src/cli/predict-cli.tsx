@@ -24,7 +24,9 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { closeDaemonClient } from "../daemon/client";
+import { Settings } from "../config/settings";
+import { closeDaemonClient, daemonDisabled } from "../daemon/client";
+import { daemonOffMessage } from "../daemon/paths";
 import {
 	type WordCompletionEngine,
 	WordCompletionProvider,
@@ -274,8 +276,14 @@ function PredictPage(props: {
 	);
 }
 
-/** Run the fullscreen engine comparison until the user quits. */
+/** Run the fullscreen engine comparison until the user quits; with the daemon turned off, say so and exit 1. */
 export async function runPredictCompare(): Promise<void> {
+	await Settings.init();
+	if (daemonDisabled()) {
+		console.error(daemonOffMessage("omp predict"));
+		process.exitCode = 1;
+		return;
+	}
 	try {
 		await runStandalone({ title: "omp predict" }, screen => {
 			const page = new PredictCompare();

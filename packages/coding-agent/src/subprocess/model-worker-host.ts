@@ -1,7 +1,7 @@
 import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as os from "node:os";
 import { logger } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../daemon/client";
+import { DaemonDisabledError, daemonClient, daemonDisabled } from "../daemon/client";
 import {
 	decodeMessage,
 	encodeMessage,
@@ -279,6 +279,7 @@ export class ModelWorkerHost<
 	}
 
 	async #open(key: string, env: Record<string, string>, generation: number): Promise<Connection> {
+		if (daemonDisabled()) throw new DaemonDisabledError(`Speech worker (${this.#options.name})`);
 		const daemon = await daemonClient();
 		const { unit, lease } = await daemon.open({
 			kind: SPEECH_MODULE_KIND,

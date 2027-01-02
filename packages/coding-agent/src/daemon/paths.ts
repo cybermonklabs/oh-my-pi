@@ -10,8 +10,55 @@ import {
 	isEacces,
 	isEisdir,
 	isEnoent,
+	parseFlag,
 } from "@oh-my-pi/pi-utils";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
+import { DAEMON_DIR_ENV, DAEMON_ENABLED_ENV, DAEMON_TCP_ENV } from "./protocol";
+
+/** How the user turns the daemon off, named in every refusal. */
+const DAEMON_OFF_HOW = `daemon.enabled is false or ${DAEMON_ENABLED_ENV}=off`;
+
+/** Whether this process set `OMP_DAEMON=off` for `daemon.enabled: false`. */
+let exportedOff = false;
+
+/**
+ * Apply the `daemon.enabled` setting to this process. Off sets `OMP_DAEMON=off` unless the
+ * environment already names a value, so worker threads and child processes (a nested `omp`, an
+ * `o2ctl` in a bash step) refuse the daemon too. The variable then outranks the configured value,
+ * so the daemon stays off for the life of the process.
+ */
+export function setDaemonEnabled(enabled: boolean): void {
+	if (!enabled) {
+		if (process.env[DAEMON_ENABLED_ENV]) return;
+		process.env[DAEMON_ENABLED_ENV] = "off";
+		exportedOff = true;
+	} else if (exportedOff && process.env[DAEMON_ENABLED_ENV] === "off") {
+		delete process.env[DAEMON_ENABLED_ENV];
+		exportedOff = false;
+	}
+}
+
+/**
+ * Whether the daemon is turned off for this process: a false `OMP_DAEMON` flag, set by the user or
+ * by `daemon.enabled: false` ({@link setDaemonEnabled}). While it is off, no client starts, finds or
+ * connects to a daemon.
+ */
+export function daemonDisabled(): boolean {
+	const raw = process.env[DAEMON_ENABLED_ENV];
+	return !!raw && !parseFlag(raw);
+}
+
+/** One line for a user or tool result: `feature` is unavailable because the daemon is turned off. */
+export function daemonOffMessage(feature: string): string {
+	return `${feature}: unavailable, because the omp daemon is turned off (${DAEMON_OFF_HOW}).`;
+}
+
+/** A daemon use refused because the daemon is turned off; nothing was started or dialed. */
+export class DaemonDisabledError extends Error {
+	constructor(feature = "This feature") {
+		super(daemonOffMessage(feature));
+		this.name = "DaemonDisabledError";
+	}
+}
 
 /** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/daemon`. */
 export function daemonDir(): string {

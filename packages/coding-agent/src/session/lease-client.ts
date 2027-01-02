@@ -4,7 +4,7 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
-import { daemonDir, daemonEndpoint, testRunnerWithoutDaemonDir } from "../daemon/paths";
+import { daemonDir, daemonDisabled, daemonEndpoint, testRunnerWithoutDaemonDir } from "../daemon/paths";
 import { DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
@@ -295,6 +295,7 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	existing?.close();
 	// A test process must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && testRunnerWithoutDaemonDir()) return undefined;
+	if (daemonDisabled()) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
 	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);

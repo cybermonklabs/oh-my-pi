@@ -24,7 +24,9 @@ import { runStandalone } from "../ui/apps/fullscreen";
 import { type PsTopHost } from "../modes/view-model/apps/ps-top";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../daemon/client";
+import { Settings } from "../config/settings";
+import { closeDaemonClient, daemonClient, daemonDisabled, probeDaemon } from "../daemon/client";
+import { daemonOffMessage } from "../daemon/paths";
 import type { DaemonClient, DaemonSignal, UnitSnapshot } from "../daemon/protocol";
 import { isSharedBrowserUnit, restartSharedBrowser } from "../tools/browser/shared-daemon";
 import { collectBoard, KILL_GRACE_MS, resolveUnit } from "./ps-data";
@@ -147,8 +149,14 @@ function createPsTopHost(): PsTopHost {
 	};
 }
 
-/** Run the board listing or a unit action. */
+/** Run the board listing or a unit action; with the daemon turned off, say so and exit 1. */
 export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
+	await Settings.init();
+	if (daemonDisabled()) {
+		console.error(chalk.red(daemonOffMessage("omp ps")));
+		process.exitCode = 1;
+		return;
+	}
 	try {
 		if (cmd.action === "list") {
 			const { flags } = cmd;

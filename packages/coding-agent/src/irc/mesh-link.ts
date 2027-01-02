@@ -10,7 +10,8 @@
 import type { IrcDeliveryReceipt } from "./irc-types";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
-import { canonicalProjectDir, daemonClient } from "../daemon/client";
+import { canonicalProjectDir, daemonClient, daemonDisabled } from "../daemon/client";
+import { daemonOffMessage } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
@@ -138,8 +139,12 @@ export class AgentMesh {
 	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
-		if (!tunnel)
-			return Promise.resolve({ to: address, outcome: "failed", error: "Not connected to the agent mesh." });
+		if (!tunnel) {
+			const error = daemonDisabled()
+				? daemonOffMessage("Messaging agents in other omp processes")
+				: "Not connected to the agent mesh.";
+			return Promise.resolve({ to: address, outcome: "failed", error });
+		}
 		if (!this.#peers.has(to.pid)) {
 			return Promise.resolve({
 				to: address,
@@ -200,7 +205,7 @@ export class AgentMesh {
 	}
 
 	#rejoin(): void {
-		if (this.#lifetime.signal.aborted || this.#joining || this.#tunnel) return;
+		if (this.#lifetime.signal.aborted || this.#joining || this.#tunnel || daemonDisabled()) return;
 		this.#joining = this.#connect()
 			.catch(error => {
 				logger.debug("agent mesh unavailable", { error: toError(error).message });

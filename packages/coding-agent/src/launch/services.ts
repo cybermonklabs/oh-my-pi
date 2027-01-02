@@ -7,8 +7,14 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { compileNotifyPattern } from "../async/notify";
-import { canonicalProjectDir, DaemonTimeoutError, daemonClient } from "../daemon/client";
-import { daemonDir, unitLogDir } from "../daemon/paths";
+import {
+	canonicalProjectDir,
+	DaemonDisabledError,
+	DaemonTimeoutError,
+	daemonClient,
+	daemonDisabled,
+} from "../daemon/client";
+import { daemonDir, daemonOffMessage, unitLogDir } from "../daemon/paths";
 import {
 	DAEMON_OUTPUT_PATTERN_FLAGS,
 	type DaemonClient,
@@ -286,6 +292,7 @@ async function request<O extends DaemonOp>(
 	operation: O,
 	signal?: AbortSignal,
 ): Promise<DaemonResult<O["op"]>> {
+	if (daemonDisabled()) throw new DaemonDisabledError("Named services");
 	// The first connect (and daemon spawn) is shared: a caller's abort leaves it running for the others.
 	const client = await untilAborted(signal, daemonClient);
 	subscribe(session, client);
@@ -299,8 +306,9 @@ async function serviceRef(
 	return { kind: SERVICE_KIND, scope: await sessionScope(session), key: name };
 }
 
-/** Exclusions for leftover cleanup, across projects. Does not subscribe or change a session's owned units. */
+/** Exclusions for leftover cleanup, across projects. Does not subscribe or change a session's owned units. None while the daemon is turned off. */
 export async function listRegisteredServicePids(signal: AbortSignal): Promise<number[]> {
+	if (daemonDisabled()) return [];
 	const client = await untilAborted(signal, daemonClient);
 	const { units } = await client.request({ op: "list", kind: SERVICE_KIND }, signal);
 	return units.flatMap(unit => unit.pids);
@@ -322,12 +330,14 @@ export async function listServices(session: ToolSession, signal?: AbortSignal): 
  * {@link listServices} for callers whose jobs and agents live in-process (`wait`,
  * `proc://`): a daemon failure (timeout, crash) must not hide that state. Returns
  * the failure message alongside an empty list; owned-service tracking keeps its
- * last known state. A caller abort still throws.
+ * last known state. A caller abort still throws. While the daemon is turned off
+ * there are no services, and no failure to report.
  */
 export async function listServicesTolerant(
 	session: ToolSession,
 	signal?: AbortSignal,
 ): Promise<{ services: UnitSnapshot[]; error?: string }> {
+	if (daemonDisabled()) return { services: [] };
 	try {
 		return { services: await listServices(session, signal) };
 	} catch (error) {
@@ -434,6 +444,7 @@ export async function startService(
 	notifyArmed: boolean;
 }> {
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
+	if (daemonDisabled()) throw new ToolError(daemonOffMessage("Named services"));
 	if (!SERVICE_NAME.test(params.name)) throw new ToolError(SERVICE_NAME_RULE);
 	const ready = params.ready;
 	if (ready?.port !== undefined && (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65_535))

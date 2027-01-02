@@ -35,6 +35,7 @@ import {
 	UPDATE_RELAY_EXTENSION,
 	waitForRelayExtension,
 } from "./relay/probe";
+import { daemonDisabled } from "../../daemon/paths";
 import { ensureSharedBrowser } from "./shared-daemon";
 import type { TernKind } from "./tern/kind";
 import { TernSocketClient } from "./tern/wire";
@@ -473,8 +474,10 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		case "headless": {
 			// Every real omp process (anything with a CLI worker host) MUST use the project-shared daemon-supervised
 			// Chromium: per-process launches produced launch storms and orphaned process trees. The process-local launch
-			// survives only for hosts that cannot spawn the omp daemon (bun test, SDK embedding without a CLI entry).
-			if (isCompiledBinary() || workerHostEntry() !== null) return await openSharedHeadlessHandle(kind, opts);
+			// survives only for hosts that cannot spawn the omp daemon (bun test, SDK embedding without a CLI entry) and
+			// for processes whose daemon is turned off.
+			if ((isCompiledBinary() || workerHostEntry() !== null) && !daemonDisabled())
+				return await openSharedHeadlessHandle(kind, opts);
 			const { browser, wsEndpoint, userDataDir } = await launchHeadlessBrowser({
 				headless: kind.headless,
 				viewport: opts.viewport,
