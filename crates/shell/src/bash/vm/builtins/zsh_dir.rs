@@ -120,6 +120,19 @@ pub(crate) fn windows_spelling(path: &[u8], cwd: &[u8]) -> BString {
 	out.into()
 }
 
+/// A directory `cd` is asked for (the operand or a `$cdpath` entry) as it
+/// keeps it on Windows ([`windows_spelling`]), with an MSYS drive alias
+/// (`/c/x`, `/mnt/c/x`) spelled as the drive it names (`C:/x`,
+/// [`crate::bash::fs::msys_drive_path`]), as the `$PATH` search
+/// (`probe::candidates`) and `probe::absolute_on` read it: `cd /c/x`
+/// reaches drive `C:`, not `/c/x` on the working directory's drive.
+fn cd_spelling(path: &[u8], cwd: &[u8]) -> BString {
+	match crate::bash::fs::msys_drive_path(path) {
+		Some(drive) => windows_spelling(&drive, cwd),
+		None => windows_spelling(path, cwd),
+	}
+}
+
 /// The length of the root of `path` (`/`; on Windows also `C:/` and
 /// `//server/share/`), 0 when it is relative.
 pub(super) fn root_len(path: &[u8], windows: bool) -> usize {
@@ -314,6 +327,11 @@ fn try_chdir(
 	let pwd = cd.pwd.clone();
 	let pwd = pwd.as_slice();
 	let buf: Vec<u8> = match pfix.filter(|p| !p.is_empty()) {
+		// No second separator after a Windows drive root (`C:/`, also for
+		// an alias `/c`) or a trailing one.
+		Some(p) if root_len(p, cd.windows) > 0 && cd.windows && p.ends_with(b"/") => {
+			[p, dest].concat()
+		},
 		Some(p) if root_len(p, cd.windows) > 0 => [p, b"/", dest].concat(),
 		Some(p) => {
 			let d: &[u8] = if pwd == b"/" { b"" } else { pwd };
@@ -375,7 +393,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 	let shown = BString::from(dest);
 	let spelled;
 	let dest = if cd.windows {
-		spelled = windows_spelling(dest, &cd.pwd);
+		spelled = cd_spelling(dest, &cd.pwd);
 		spelled.as_slice()
 	} else {
 		dest
@@ -399,7 +417,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 		.unwrap_or_default();
 	if cd.windows {
 		for p in &mut cdpath {
-			*p = windows_spelling(p, &cd.pwd);
+			*p = cd_spelling(p, &cd.pwd);
 		}
 	}
 	let hasdot =
@@ -439,7 +457,14 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 			Err(m) => note(m, &mut eno),
 		}
 	}
-	if let Some(v) = cd_able_vars(ctx, dest)? {
+	if let Some(mut v) = cd_able_vars(ctx, dest)? {
+		// On Windows an MSYS drive alias as `cd_spelling` spells it; any
+		// other value goes to the file system as given.
+		if cd.windows
+			&& let Some(drive) = crate::bash::fs::msys_drive_path(&v)
+		{
+			v = windows_spelling(&drive, &cd.pwd);
+		}
 		match try_chdir(ctx, cd, None, &v)? {
 			Ok(p) => {
 				cd.doprintdir += 1;
