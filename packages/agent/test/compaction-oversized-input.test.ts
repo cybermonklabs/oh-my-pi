@@ -7,6 +7,7 @@ import {
 	generateSummary,
 	prepareCompaction,
 	type SessionEntry,
+	SummaryLengthError,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
@@ -187,6 +188,100 @@ describe("summarization input budget", () => {
 	test("propagates a non-overflow failure instead of shrinking", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("provider exploded"));
 		await expect(generateSummary(turns(12), model(40_000), 16_384, "test-key")).rejects.toThrow("provider exploded");
+		expect(spy).toHaveBeenCalledTimes(1);
+	});
+});
+
+/** Marker of the length instruction a summary request carries after a length stop. */
+const LENGTH_INSTRUCTION = "Keep the summary under";
+
+/** Turns of history that fold into about eight windows of a 40k-token model. */
+const FOLD_TURNS = 60;
+
+const conversationOf = (prompt: string) => prompt.slice(0, prompt.indexOf("</conversation>"));
+const turnsIn = (prompt: string) => [...conversationOf(prompt).matchAll(/\bturn (\d+)\b/g)].map(m => Number(m[1]));
+const previousSummaryOf = (prompt: string) => prompt.match(/<previous-summary>\n([\s\S]*?)\n<\/previous-summary>/)?.[1];
+
+/** Answers call `n` (1-based) with `length` when `lengthAt` holds, else with `summary <n>`. */
+function spyLengthStops(lengthAt: (call: number) => boolean) {
+	let call = 0;
+	return vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+		call++;
+		return lengthAt(call) ? textReply(`cut summary ${call}`, "length") : textReply(`summary ${call}`);
+	});
+}
+
+describe("summary length stops", () => {
+	test("repeats a window that stopped at the output limit once, then keeps the length instruction", async () => {
+		const spy = spyLengthStops(call => call === 3);
+		const summary = await generateSummary(turns(FOLD_TURNS), model(40_000), 16_384, "test-key");
+
+		const prompts = promptsOf(spy);
+		// Enough windows that the stop at the third lands mid-pass.
+		expect(prompts.length).toBeGreaterThanOrEqual(7);
+		expect(summary).toBe(`summary ${prompts.length}`);
+		// The repeat sends the same window over the same carried summary, asking for a short one.
+		expect(conversationOf(prompts[3])).toBe(conversationOf(prompts[2]));
+		expect(previousSummaryOf(prompts[3])).toBe(previousSummaryOf(prompts[2]));
+		expect(prompts.map(prompt => prompt.includes(LENGTH_INSTRUCTION))).toEqual(
+			prompts.map((_prompt, index) => index >= 3),
+		);
+		expect(prompts[3]).toContain("reached its 13107-token output limit");
+		expect(prompts[3]).toContain("under 1300 words");
+		// The cut answer is never carried; each accepted window carries the answer before it.
+		const accepted = prompts.filter((_prompt, index) => index !== 2);
+		expect(previousSummaryOf(accepted[2])).toBe("summary 2");
+		for (let i = 3; i < accepted.length; i++) expect(previousSummaryOf(accepted[i])).toBe(`summary ${i + 1}`);
+		// No later window is sent twice, and every turn is summarized exactly once.
+		expect(new Set(accepted.map(conversationOf)).size).toBe(accepted.length);
+		expect(accepted.flatMap(turnsIn)).toEqual(Array.from({ length: FOLD_TURNS }, (_, i) => i));
+	});
+
+	test("sends the same requests as before when no window stops at the output limit", async () => {
+		const spy = spyLengthStops(() => false);
+		await generateSummary(turns(FOLD_TURNS), model(40_000), 16_384, "test-key");
+		const prompts = promptsOf(spy);
+		expect(prompts.some(prompt => prompt.includes(LENGTH_INSTRUCTION))).toBe(false);
+		expect(prompts.flatMap(turnsIn)).toEqual(Array.from({ length: FOLD_TURNS }, (_, i) => i));
+	});
+
+	test.each([
+		{ name: "every request stops", lengthAt: () => true, calls: 2, part: 1 },
+		{
+			name: "a window after the repeat stops",
+			lengthAt: (call: number) => call === 3 || call === 6,
+			calls: 6,
+			part: 5,
+		},
+	])("fails the pass with one repeat at most when $name", async ({ lengthAt, calls, part }) => {
+		const spy = spyLengthStops(lengthAt);
+		const error = await generateSummary(turns(FOLD_TURNS), model(40_000), 16_384, "test-key").catch(
+			(caught: unknown) => caught,
+		);
+
+		expect(error).toBeInstanceOf(SummaryLengthError);
+		expect((error as SummaryLengthError).message).toBe(
+			`Summarization failed: model output ended incomplete (stopReason: length) on history part ${part}, ` +
+				"also when asked for a summary under 1300 words. Raise compaction.summaryMaxTokens above 13107 " +
+				"if the model allows more output, or compact another way, such as /compact handoff or /compact snapcompact.",
+		);
+		expect(spy).toHaveBeenCalledTimes(calls);
+	});
+
+	test("sends no repeat once the caller cancels", async () => {
+		const controller = new AbortController();
+		const spy = vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			controller.abort(new Error("caller cancelled compaction"));
+			return textReply("cut summary", "length");
+		});
+		const error = await generateSummary(
+			turns(FOLD_TURNS),
+			model(40_000),
+			16_384,
+			"test-key",
+			controller.signal,
+		).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(AIError.AbortError);
 		expect(spy).toHaveBeenCalledTimes(1);
 	});
 });

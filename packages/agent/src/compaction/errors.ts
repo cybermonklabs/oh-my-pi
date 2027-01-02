@@ -68,6 +68,21 @@ export class HandoffLengthError extends Error {
 }
 
 /**
+ * A history summary ran into its output limit (`stopReason: "length"`); its partial text is never used.
+ * `maxTokens` is the limit it reached.
+ */
+export class SummaryLengthError extends Error {
+	override readonly name = "SummaryLengthError" as const;
+
+	constructor(
+		readonly maxTokens: number,
+		message = incompleteOutputError("Summarization failed"),
+	) {
+		super(message);
+	}
+}
+
+/**
  * Outcome of a compaction attempt, surfaced by `CommandController.executeCompaction`
  * so callers (e.g. the plan-mode approval flow) can distinguish a deliberate abort
  * from an unrelated failure.

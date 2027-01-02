@@ -76,7 +76,7 @@ import {
 	withCompactionV2TrimmedInput,
 } from "./compaction-v2-streaming";
 import type { CompactionEntry, SessionEntry } from "./entries";
-import { HandoffLengthError, NativeCompactionError } from "./errors";
+import { HandoffLengthError, NativeCompactionError, SummaryLengthError } from "./errors";
 import {
 	type ConvertToLlm,
 	createCompactionSummaryMessage,
@@ -99,6 +99,7 @@ import {
 import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-focus.md" with { type: "text" };
 import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
+import compactionSummaryShorterPrompt from "./prompts/compaction-summary-shorter.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
@@ -1069,6 +1070,10 @@ export async function generateSummary(
 			end--;
 		}
 	}
+	// Set by the first length stop of this pass, then kept: the carried summary
+	// that reached the limit once stays near it, so every later window would too.
+	let lengthLimited = false;
+	let part = 1;
 	do {
 		// Cancellation ends the fold: no window starts on an aborted signal.
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
@@ -1088,8 +1093,29 @@ export async function generateSummary(
 				signal,
 				customInstructions,
 				options,
+				lengthLimited,
 			);
 		} catch (error) {
+			if (error instanceof SummaryLengthError) {
+				// Once per pass: the same window and carried summary again, so no part
+				// is lost or summarized twice. A summary already asked to be short that
+				// still reaches the limit fails the pass; its partial text is never used.
+				if (lengthLimited) {
+					throw new SummaryLengthError(
+						maxTokens,
+						`${incompleteOutputError("Summarization failed")} on history part ${part}, ` +
+							`also when asked for a summary under ${summaryLengthWords(maxTokens)} words. ` +
+							`Raise compaction.summaryMaxTokens above ${maxTokens} if the model allows more output, ` +
+							"or compact another way, such as /compact handoff or /compact snapcompact.",
+					);
+				}
+				logger.warn("History summary reached its output limit; asking again with a length instruction", {
+					maxTokens,
+					part,
+				});
+				lengthLimited = true;
+				continue;
+			}
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1113,6 +1139,7 @@ export async function generateSummary(
 		}
 		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		start = end;
+		part++;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
 }
@@ -1191,7 +1218,18 @@ function completeSummaryPrompt(
 	);
 }
 
-/** One summarization call over a single conversation window. */
+/**
+ * Word budget of a summary asked to be short after a length stop: about a tenth
+ * of the output cap, so reasoning that counts against the same cap still fits.
+ */
+function summaryLengthWords(maxTokens: number): number {
+	return Math.max(100, Math.floor(maxTokens / 1_000) * 100);
+}
+
+/**
+ * One summarization call over a single conversation window. `lengthLimited`: an
+ * earlier answer of this pass reached `maxTokens`, so the prompt asks for a short summary.
+ */
 async function summarizeConversationWindow(
 	conversationText: string,
 	escapedPreviousSummary: string | undefined,
@@ -1201,6 +1239,7 @@ async function summarizeConversationWindow(
 	signal: AbortSignal | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
+	lengthLimited = false,
 ): Promise<string> {
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -1218,6 +1257,9 @@ async function summarizeConversationWindow(
 	}
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
+	if (lengthLimited) {
+		promptText += `\n\n${prompt.render(compactionSummaryShorterPrompt, { maxTokens, words: summaryLengthWords(maxTokens) })}`;
+	}
 
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
@@ -1242,7 +1284,7 @@ async function summarizeConversationWindow(
 		throw createSummarizationError("Summarization failed", response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Summarization failed"));
+		throw new SummaryLengthError(maxTokens);
 	}
 
 	return joinTextContent(response.content);

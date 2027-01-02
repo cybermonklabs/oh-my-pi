@@ -144,13 +144,19 @@ describe("compaction error-status propagation", () => {
 });
 
 describe("incomplete local summaries", () => {
-	test("compact rejects a full summary that hit the output limit without another call", async () => {
+	test("compact rejects a full summary that hit the output limit after one repeat", async () => {
 		const completeImpl = vi.fn(async () => lengthReply([{ type: "text", text: "The remaining work is to" }]));
 		const error = await compact(makePreparation(), sonnet(), "key", undefined, undefined, { completeImpl }).catch(
 			(caught: unknown) => caught,
 		);
-		expectIncompleteSummaryError(error, "Summarization failed");
-		expect(completeImpl).toHaveBeenCalledTimes(1);
+		expect(error).toBeInstanceOf(Error);
+		const e = error as StatusError;
+		expect(e.message).toStartWith(
+			"Summarization failed: model output ended incomplete (stopReason: length) on history part 1, also when asked",
+		);
+		expect(e.status).toBeUndefined();
+		expect(AIError.is(AIError.classify(e.message), AIError.Flag.AuthFailed)).toBe(false);
+		expect(completeImpl).toHaveBeenCalledTimes(2);
 	});
 
 	test("compact rejects a split-turn prefix summary that hit the output limit", async () => {

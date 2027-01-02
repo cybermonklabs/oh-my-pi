@@ -4,6 +4,7 @@
 
 ### Added
 
+- `generateSummary` rejects a history summary that reaches its output limit even when asked to be short with `SummaryLengthError`, whose `maxTokens` names that limit.
 - `generateHandoffFromContext` rejects a document that reaches its output limit with `HandoffLengthError`, whose `maxTokens` names that limit, so a caller can ask again for a document well inside it. Its message is unchanged.
 - `SummaryOptions.maxHttpAttempts` passes a summary request the number of HTTP attempts its provider makes, `SummaryOptions.onRemoteAnswer` hears of a remote compaction's response headers and of each part of its answer, and `HandoffFromContextOptions.retry` replaces the handoff's default retry policy. A `StreamTimeoutError` that ends the optional short summary no longer discards the finished summary.
 - Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
@@ -21,6 +22,7 @@
 
 ### Fixed
 
+- A history summary that reaches its output limit (`stopReason: "length"`) in one window of a long history no longer fails the whole compaction: that window is asked for once more, over the same carried summary, with an instruction to keep the summary under about a tenth of the limit in words, and every later window of the pass gets the same instruction. A summary that reaches the limit even so fails the compaction with an error that names the history part and says to raise `compaction.summaryMaxTokens` or compact another way.
 - An abort before a run's first request, when it gives the run's only input back to the host (Esc while a queued message was being prepared), ends the run without a turn: no `turn_start`, no aborted assistant message, and no soft requirement reminder the run added for that request. Before, the transcript and the stored session kept an empty aborted assistant turn. A run that still owes a call, has a turn open, keeps other input, or already gave a reply (a follow-up taken after a finished reply) ends aborted as before, so a host reads the interrupt as the run's end.
 - A handoff document may run to the model's own output limit, at most `MAX_HANDOFF_TOKENS` (64,000 tokens) and never more than the window leaves after the prompt. Before, every handoff was cut at 16,384 tokens, so on a long session, whose document is longer, each handoff ended at the length limit and compaction never succeeded again.
 - A per-call message that repeats the bytes the previous main request sent at the same position goes out as history. Before, a fixed note that a `context` hook adds to every request took one of the two rolling cache breakpoints from the Anthropic request, right after a compaction.
