@@ -44,6 +44,7 @@ class LeaseBridge {
 	readonly #posted: (HeldLease | undefined)[] = [];
 	#watchdog: Timer | undefined;
 	#closed = false;
+	readonly #shut = Promise.withResolvers<void>();
 
 	constructor(
 		readonly endpoint: string,
@@ -55,18 +56,25 @@ class LeaseBridge {
 			? new Worker(entry, { type: "module", argv: [SESSION_LEASE_WORKER_ARG] })
 			: new Worker(new URL("./lease-worker.ts", import.meta.url).href, { type: "module" });
 		this.#worker.unref();
+		openBridges.add(this);
 		const { port1, port2 } = new MessageChannel();
 		this.#replies = port1;
 		this.#worker.addEventListener("message", (event: MessageEvent<LeaseWorkerEvent>) => {
 			const message = event.data;
-			if (message.type === "closed") this.#worker.terminate();
+			if (message.type === "closed") {
+				this.#shutDown();
+				this.#worker.terminate();
+			}
 			// A move control still on its way must not freeze a realm its thaw can no longer reach.
 			else if (this.#closed) return;
 			else if (message.type === "lost") this.close();
 			else if (message.type === "replied") this.#drain();
 			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
 		});
-		this.#worker.addEventListener("close", () => this.close());
+		this.#worker.addEventListener("close", () => {
+			this.close();
+			this.#shutDown();
+		});
 		this.#worker.addEventListener("error", () => this.close());
 		this.#worker.postMessage(
 			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
@@ -116,6 +124,17 @@ class LeaseBridge {
 		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
+	}
+
+	/** Close the bridge; settles once its worker has shut the daemon connection or ended. */
+	shut(): Promise<void> {
+		this.close();
+		return this.#shut.promise;
+	}
+
+	#shutDown(): void {
+		openBridges.delete(this);
+		this.#shut.resolve();
 	}
 
 	/** The daemon connection is gone; its claims wait in the daemon for this process to take them back. */
@@ -270,6 +289,7 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 }
 
 const bridges = new Map<string, LeaseBridge>();
+const openBridges = new Set<LeaseBridge>();
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
 /** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
@@ -450,6 +470,21 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 export function localLeaseHeld(profile: string, key: string): boolean {
 	const lease = heldKeys.get(key);
 	return lease?.profile === profile && lease.share;
+}
+
+/**
+ * Close every daemon connection this thread opened and wait up to `timeoutMs` for them to shut. A thread that ends
+ * with one open leaves its socket open, and the daemon then refuses this process the claims held through it.
+ */
+export async function closeLeaseBridges(timeoutMs: number): Promise<void> {
+	if (!openBridges.size) return;
+	const { promise: expired, resolve } = Promise.withResolvers<void>();
+	const timer = setTimeout(resolve, timeoutMs);
+	try {
+		await Promise.race([Promise.all([...openBridges].map(bridge => bridge.shut())), expired]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {

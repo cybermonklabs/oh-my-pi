@@ -23,6 +23,7 @@ import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { captureCpuProfile } from "../debug/profiler";
+import { closeLeaseBridges } from "../session/lease-client";
 import { isThreadId, setCurrentThreadId } from "./identity";
 import {
 	SUBAGENT_WORKER_RETIRE,
@@ -35,7 +36,15 @@ import { THREAD_SERVICES } from "./services/index";
 import { warmUpSubagentWorker } from "./worker-warm-up";
 
 // Extensions can temporarily replace process.exit while the worker is serving messages.
-const exitWorker = process.exit.bind(process);
+const exitProcess = process.exit.bind(process);
+const LEASE_CLOSE_TIMEOUT_MS = 1_000;
+let exiting = false;
+
+function exitWorker(code: number): void {
+	if (exiting) return;
+	exiting = true;
+	void closeLeaseBridges(LEASE_CLOSE_TIMEOUT_MS).finally(() => exitProcess(code));
+}
 
 installGlobalProxyFetch();
 
@@ -97,7 +106,8 @@ function start(init: SubagentWorkerInit): void {
 }
 
 function dispatch(message: unknown): void {
-	if (message === SUBAGENT_WORKER_RETIRE) exitWorker(0);
+	if (exiting) return;
+	if (message === SUBAGENT_WORKER_RETIRE) return exitWorker(0);
 	if (!started) {
 		if (!isInit(message)) {
 			logger.warn("Subagent worker dropped a message received before init");
