@@ -911,16 +911,29 @@ async function brokerAnswers(url: string, expected: ReadonlyArray<readonly [stri
 }
 
 /**
+ * The digests in a digest file's text, as the broker reads them: one or two distinct lowercase SHA-256 lines, only
+ * the last newline optional; `undefined` for any other text.
+ */
+function parseDigestFile(text: string): string[] | undefined {
+	const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+	const valid = lines.length <= 2 && new Set(lines).size === lines.length;
+	return valid && lines.every(line => /^[a-f0-9]{64}$/.test(line)) ? lines : undefined;
+}
+
+/**
  * `token --rotate`: give a running digest-file broker (`serve --bearer-digests-file`) and the clients of one
  * credential file a new bearer, with no restart. Under a lock on the digest file it
+ * 0. checks, before it changes any file, that the digest file lists the client file's bearer alone and that the
+ *    broker accepts that bearer. A stale client file, or a digest file that already lists two bearers (the most
+ *    the broker accepts, so one more cannot be staged beside them), stops the command with every file unchanged;
  * 1. generates a bearer and replaces the digest file with the client file's bearer and the new one;
  * 2. waits until the broker accepts both, else puts the digest file back and stops with the client file unchanged;
  * 3. replaces the client file with the new bearer (mode 0600), which each client rereads before its next request;
  * 4. after {@link ROTATE_GRACE_MS}, replaces the digest file with the new bearer alone, and waits until the broker
  *    refuses the old bearer with the marked 401 and still accepts the new one.
  * Each file is replaced in one rename, so the broker and the clients never read half of one. The digest file keeps
- * its mode; any digest in it besides the client file's bearer, such as one an interrupted rotation staged, is
- * dropped at step 1. No output or error holds either bearer.
+ * its mode. A rotation interrupted between steps 1 and 4 leaves two digests; step 0 then refuses, and names the
+ * line that is not the client file's, for the operator to remove. No output or error holds either bearer.
  */
 async function rotateBrokerBearer(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const digestsFile = flags.bearerDigestsFile;
@@ -946,6 +959,28 @@ async function rotateBrokerBearer(flags: AuthBrokerCommandArgs["flags"]): Promis
 		const previous = await fs.readFile(digestsFile, "utf8");
 		const mode = (await fs.stat(digestsFile)).mode & 0o777;
 		const digest = (bearer: string): string => Bun.SHA256.hash(bearer, "hex");
+		const listed = parseDigestFile(previous);
+		if (!listed) {
+			throw new Error(
+				`${digestsFile} is not a digest file the broker reads (one or two distinct SHA-256 lines); no file changed`,
+			);
+		}
+		const clientLine = listed.indexOf(digest(current.token));
+		if (clientLine < 0) {
+			throw new Error(
+				`The bearer in ${clientFile} is not listed in ${digestsFile}, so it is not one the broker accepts; no file changed`,
+			);
+		}
+		if (listed.length > 1) {
+			throw new Error(
+				`${digestsFile} already lists two bearers, the most the broker accepts: remove line ${2 - clientLine}, which is not the bearer in ${clientFile}, if no client needs it, then run the command again; no file changed`,
+			);
+		}
+		if (!(await brokerAnswers(brokerUrl, [[current.token, "accepted"]]))) {
+			throw new Error(
+				`The broker at ${brokerUrl} did not accept the bearer in ${clientFile} within ${ROTATE_APPLY_TIMEOUT_MS / 1000} s; no file changed`,
+			);
+		}
 		const bearer = generateToken();
 		await writeFileAtomically(digestsFile, `${digest(current.token)}\n${digest(bearer)}\n`, mode);
 		if (
