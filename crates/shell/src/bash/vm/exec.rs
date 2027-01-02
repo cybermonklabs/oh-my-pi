@@ -12094,7 +12094,8 @@ fn forced_status(vp: &Vproc, target: Option<usize>, status: i32) -> i32 {
 	vp.frames
 		.iter()
 		.skip(target.map_or(0, |t| t + 1))
-		.find_map(trap_forced)
+		// MUTANT: the return leaves with its own status.
+		.find_map(|_| None::<i32>)
 		.unwrap_or(status)
 }
 
