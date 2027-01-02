@@ -5,18 +5,27 @@
  * Usage: bun unsent-exit-child.ts DIR MODE [DSN]
  * - MODE `exit`: sessions B, C, D and E store their first entries (E's is 64 KiB long); then every statement on a
  *   session transcript fails as a lost connection does. B appends its last entry and its close is refused, so B's
- *   transcript is held; C appends its last entry, whose write is refused too. D and E append their last entries and are
- *   renamed, so each owes a whole rewrite for its title slot; a whole record is kept only up to 32 KiB of stored
- *   transcript here (`SessionManager.unsentWholeRecordMaxBytes`), which D's fits and E's does not.
+ *   transcript is held; C appends its last entry, whose write is refused too. D and E append their last entries, are
+ *   renamed and stop request capture, so each owes a whole rewrite for its title slot and header; a whole record is
+ *   kept only up to 32 KiB of stored transcript here (`SessionManager.unsentWholeRecordMaxBytes`), which D's fits and
+ *   E's does not.
  * - MODE `closing`: session B stores its first entry, then appends its last one, whose write the store never ends (it
  *   waits at the blob it names, as a write to a stalled store does), and closes: the close still runs at the exit.
  * - MODE `torn`: on a file store, session B stores its first entry; then the first bytes of an append land after it, as
  *   a full disk leaves them, the disk fills, and B appends its last entry and closes, refused: B holds a transcript
  *   longer than the entries the store confirmed. Any owed edit lets a tail in place of a whole record here.
  * - MODE `gone`: as `torn`, but B's file is deleted in place of the torn append: B holds no stored transcript.
+ * - MODE `renamed`: on a file store, session B stores its first entry; then the disk fills, and B appends its last
+ *   entry, is renamed and stops request capture, all refused, and stays open: no whole record is kept here, so B
+ *   keeps a tail with its head.
+ * - MODE `readopt`: after `renamed`, on a file store that refuses every whole write, opens B with exit records on:
+ *   the open stores B's tail, and B takes its head, whose whole write is refused; B stays open. The child writes
+ *   `DIR/readopt.json` with the records before and after the open, the title and stop B holds, and B's stored
+ *   transcript, then exits through postmortem.
  * - MODE `reopen`: with a store that takes every write (the file store after `torn` or `gone`), opens each session of
- *   `files.json` with exit records on, as the next start of each session does, and writes `DIR/reopened.json` with the
- *   entries each open loaded.
+ *   `files.json` twice with exit records on, as the next two starts of each session do, and writes
+ *   `DIR/reopened.json` with the entries the first open loaded and, for each open, the title and the request-capture
+ *   stop it loaded.
  * - DSN: a PostgreSQL URL; without one, a SQLite file in DIR.
  * In `exit` and `closing`, every last entry holds a secret of the global secrets.yml; the child writes `DIR/files.json`
  * with the table, the files, how B's close ended and whether B holds its transcript, then exits through postmortem, as
@@ -117,6 +126,7 @@ if (mode === "exit") {
 	] as const) {
 		manager.appendMessage(userTurn(`${name}: LAST ENTRY ${UNSENT_EXIT_SECRET}`));
 		await manager.setSessionName(`${name} renamed`, "user").catch(() => false);
+		await manager.stopRequestCapture(manager.getSessionId(), "credential-match").catch(() => undefined);
 		await manager.flush().catch(() => undefined);
 	}
 	const file = (manager: SessionManager): string => manager.getSessionFile() ?? "";
@@ -174,6 +184,46 @@ if (mode === "exit") {
 		JSON.stringify({ table: "", store: "file", b: file, c: "", d: "", e: "", closed, held: b.holdsTranscript() }),
 	);
 	await postmortem.exitAfterCleanup(0);
+} else if (mode === "renamed") {
+	SessionManager.keepUnsentAtExit(records);
+	SessionManager.unsentWholeRecordMaxBytes = 0;
+	const b = SessionManager.create(dir, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	b.appendMessage(userTurn("B: first entry"));
+	await b.ensureOnDisk();
+	await b.flush();
+	installFullDisk(target => target.startsWith(sessions));
+	b.appendMessage(userTurn("B: LAST ENTRY"));
+	await b.setSessionName("B renamed", "user").catch(() => false);
+	await b.stopRequestCapture(b.getSessionId(), "credential-match").catch(() => undefined);
+	await b.flush().catch(() => undefined);
+	const file = b.getSessionFile() ?? "";
+	await Bun.write(
+		filesJson,
+		JSON.stringify({ table: "", store: "file", b: file, c: "", d: "", e: "", closed: "", held: b.holdsTranscript() }),
+	);
+	await postmortem.exitAfterCleanup(0);
+} else if (mode === "readopt") {
+	SessionManager.keepUnsentAtExit(records);
+	SessionManager.unsentWholeRecordMaxBytes = 0;
+	const files = (await Bun.file(filesJson).json()) as { b: string };
+	const refuse = async (): Promise<void> => {
+		throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+	};
+	FileSessionStorage.prototype.writeLinesAtomic = refuse;
+	FileSessionStorage.prototype.writeTextAtomic = refuse;
+	const before = fs.readdirSync(records);
+	const b = await SessionManager.open(files.b, sessions, new FileSessionStorage());
+	await Bun.write(
+		path.join(dir, "readopt.json"),
+		JSON.stringify({
+			before,
+			after: fs.readdirSync(records),
+			title: b.getSessionName() ?? null,
+			stop: b.getHeader()?.requestCaptureStop ?? null,
+			stored: fs.readFileSync(files.b, "utf8"),
+		}),
+	);
+	await postmortem.exitAfterCleanup(0);
 } else if (mode === "reopen") {
 	const files = (await Bun.file(filesJson).json()) as Record<"table" | "b" | "c" | "d" | "e", string> & {
 		store?: "file";
@@ -189,14 +239,21 @@ if (mode === "exit") {
 				});
 	await storage.refresh?.();
 	SessionManager.keepUnsentAtExit(records);
-	const loaded: Record<string, string> = {};
+	const entries: Record<string, string> = {};
+	const heads: Record<string, Array<{ title: string | null; stop: string | null }>> = {};
 	for (const name of ["b", "c", "d", "e"] as const) {
 		if (!files[name]) continue;
-		const manager = await SessionManager.open(files[name], sessions, storage);
-		loaded[name] = JSON.stringify(manager.getEntries());
-		await manager.close();
+		for (const pass of [0, 1]) {
+			const manager = await SessionManager.open(files[name], sessions, storage);
+			if (pass === 0) entries[name] = JSON.stringify(manager.getEntries());
+			(heads[name] ??= []).push({
+				title: manager.getSessionName() ?? null,
+				stop: manager.getHeader()?.requestCaptureStop ?? null,
+			});
+			await manager.close();
+		}
 	}
-	await Bun.write(path.join(dir, "reopened.json"), JSON.stringify(loaded));
+	await Bun.write(path.join(dir, "reopened.json"), JSON.stringify({ entries, heads }));
 	await postmortem.exitAfterCleanup(0);
 } else {
 	throw new Error(`unknown mode ${mode}`);

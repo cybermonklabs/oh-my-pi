@@ -11,6 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { parseTitleSlotLine, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	keepUnsentRecords,
 	type UnsentRecordBasis,
@@ -20,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/unsent-exit-records";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { assistant } from "../helpers/refusing-session-stores";
+import { assistant, fsError, installFullDisk } from "../helpers/refusing-session-stores";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -118,14 +119,17 @@ function keep(
 	});
 }
 
-/** Keep, as a tail of `session` after `after`, the bytes of `upTo` past it. */
+/**
+ * Keep, as a tail of `session` after `after`, the bytes of `upTo` past it; with `head`, those lines before it, as a
+ * session that owed a whole rewrite keeps its head.
+ */
 function keepTail(
 	records: string,
 	session: { file: string; sessionId: string },
 	after: string,
 	upTo: string,
 	by: "size" | "held",
-	editsOwed = false,
+	{ editsOwed = false, head }: { editsOwed?: boolean; head?: string } = {},
 ): string {
 	const size = Buffer.byteLength(after);
 	const tail = Buffer.from(upTo).subarray(size).toString("utf8");
@@ -138,7 +142,37 @@ function keepTail(
 		editsOwed,
 		entryCount: linesOf(tail).length,
 		lines: () => linesOf(tail),
+		head: head === undefined ? undefined : () => linesOf(head),
 	});
+}
+
+/** The head of `transcript`, its title slot and header lines, renamed to `title` and with request capture stopped. */
+function renamedHead(transcript: string, title: string): string {
+	const [slot, header] = linesOf(transcript) as [string, string];
+	expect(parseTitleSlotLine(slot.trimEnd())).toBeDefined();
+	const renamed = { ...JSON.parse(header), title, titleSource: "user", requestCaptureStop: "credential-match" };
+	return `${serializeTitleSlot({ title, source: "user", updatedAt: new Date().toISOString() })}${JSON.stringify(renamed)}\n`;
+}
+
+/** `transcript` past its head. */
+const pastHead = (transcript: string): string => linesOf(transcript).slice(2).join("");
+
+/** The title in the title slot, and the header, that the stored transcript at `file` begins with. */
+function storedHead(file: string): { title: string | undefined; header: Record<string, unknown> } {
+	const [slot, header] = linesOf(fs.readFileSync(file, "utf8")) as [string, string];
+	return { title: parseTitleSlotLine(slot.trimEnd())?.title, header: JSON.parse(header) };
+}
+
+/** A write the store refuses as a full disk does. */
+const fullDisk = (): Error => fsError("ENOSPC", "ENOSPC: no space left on device, write");
+
+/** Wait, a turn at a time for at most 5 s, until `done` holds. */
+async function until(done: () => boolean, what: string): Promise<void> {
+	const deadline = Date.now() + 5_000;
+	while (!done()) {
+		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+		await Bun.sleep(5);
+	}
 }
 
 /** Open the session the way a person's next start does, with exit records on. */
@@ -274,6 +308,43 @@ describe("the next open of the session stores an exit record", () => {
 			});
 			expect(unsentRecordsOf(records, session.file)).toEqual([record]);
 			expect(warn.mock.calls.filter(([, context]) => namesRecord(context, record))).toHaveLength(1);
+			await manager.close();
+			fs.rmSync(record);
+		}
+	});
+
+	it("only with a head it can hold: a whole record with one, or a head longer than the body, stays", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await twoStates(dir, "heads");
+		fs.writeFileSync(session.file, session.first);
+		const edits: Record<string, (trailer: { form: string; headBytes: number; bodyBytes: number }) => void> = {
+			"a whole record with a head": trailer => {
+				trailer.form = "whole";
+			},
+			"a head longer than the body": trailer => {
+				trailer.headBytes = trailer.bodyBytes + 1;
+			},
+		};
+		for (const [edit, apply] of Object.entries(edits)) {
+			const head = renamedHead(session.first, "heads renamed");
+			const record = keepTail(records, session, session.first, session.second, "size", { head });
+			// The trailer is the line before the last line feed; the body's length and digest still fit.
+			const lines = fs.readFileSync(record, "utf8").split("\n");
+			const trailer = JSON.parse(lines.at(-2) ?? "");
+			apply(trailer);
+			lines[lines.length - 2] = JSON.stringify(trailer);
+			fs.writeFileSync(record, lines.join("\n"), { mode: 0o600 });
+			const manager = await reopen(records, session);
+			expect({
+				edit,
+				stored: fs.readFileSync(session.file, "utf8") === session.first,
+				kept: unsentRecordsOf(records, session.file),
+				notWhole: warn.mock.calls.some(
+					([line, context]) => String(line).includes("that is not whole") && namesRecord(context, record),
+				),
+			}).toEqual({ edit, stored: true, kept: [record], notWhole: true });
 			await manager.close();
 			fs.rmSync(record);
 		}
@@ -429,7 +500,7 @@ describe("the next open of the session appends an exit record's tail", () => {
 		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		const session = await threeStates(dir, "edits");
 		fs.writeFileSync(session.file, session.first);
-		const record = keepTail(records, session, session.first, session.third, "size", true);
+		const record = keepTail(records, session, session.first, session.third, "size", { editsOwed: true });
 		const manager = await reopen(records, session);
 		expect(fs.readFileSync(session.file, "utf8")).toBe(session.third);
 		expect(
@@ -437,6 +508,294 @@ describe("the next open of the session appends an exit record's tail", () => {
 				([message, context]) => String(message).includes("in-place edits") && namesRecord(context, record),
 			),
 		).toBe(true);
+		await manager.close();
+	});
+
+	it("with the head of a session that owed a whole rewrite: the entries; the session the open loads takes the head, the record goes, and the session's whole write stores the head", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "head");
+		fs.writeFileSync(session.file, session.first);
+		const record = keepTail(records, session, session.first, session.third, "size", {
+			head: renamedHead(session.first, "head renamed"),
+		});
+		const opens = [];
+		for (const open of [0, 1]) {
+			const manager = await reopen(records, session);
+			const { title, header } = storedHead(session.file);
+			opens.push({
+				open,
+				entries: pastHead(fs.readFileSync(session.file, "utf8")) === pastHead(session.third),
+				storedTitle: title,
+				storedStop: header.requestCaptureStop,
+				title: manager.getSessionName(),
+				stop: manager.getHeader()?.requestCaptureStop,
+				records: fs.readdirSync(records),
+			});
+			await manager.close();
+		}
+		expect(opens).toEqual(
+			[0, 1].map(open => ({
+				open,
+				entries: true,
+				storedTitle: "head renamed",
+				storedStop: "credential-match",
+				title: "head renamed",
+				stop: "credential-match",
+				records: [],
+			})),
+		);
+		expect(
+			warn.mock.calls.some(
+				([line, context]) => String(line).includes("Took the session head") && namesRecord(context, record),
+			),
+		).toBe(true);
+	});
+
+	it("with a head, once: after a kill between its tail stored and its head taken, the next open takes only the head", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		const session = await threeStates(dir, "head-once");
+		keepTail(records, session, session.first, session.third, "size", {
+			head: renamedHead(session.first, "once renamed"),
+		});
+		// The file holds the third state: the tail is stored, the head is not.
+		const manager = await reopen(records, session);
+		const { title, header } = storedHead(session.file);
+		expect({
+			entries: pastHead(fs.readFileSync(session.file, "utf8")) === pastHead(session.third),
+			title,
+			stop: header.requestCaptureStop,
+			records: fs.readdirSync(records),
+			name: manager.getSessionName(),
+		}).toEqual({ entries: true, title: "once renamed", stop: "credential-match", records: [], name: "once renamed" });
+		await manager.close();
+	});
+
+	it("with heads in two records: the session takes the newest head, the stop of the request capture in the older still counts, and both records go", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "two-heads");
+		fs.writeFileSync(session.file, session.first);
+		keepTail(records, session, session.first, session.second, "size", {
+			head: renamedHead(session.first, "older renamed"),
+		});
+		const newer = renamedHead(session.first, "newer renamed").replace(',"requestCaptureStop":"credential-match"', "");
+		expect(newer).not.toContain("requestCaptureStop");
+		keepTail(records, session, session.second, session.third, "size", { head: newer });
+		const manager = await reopen(records, session);
+		const { title, header } = storedHead(session.file);
+		expect({
+			entries: pastHead(fs.readFileSync(session.file, "utf8")) === pastHead(session.third),
+			storedTitle: title,
+			storedStop: header.requestCaptureStop,
+			title: manager.getSessionName(),
+			records: fs.readdirSync(records),
+		}).toEqual({
+			entries: true,
+			storedTitle: "newer renamed",
+			storedStop: "credential-match",
+			title: "newer renamed",
+			records: [],
+		});
+		await manager.close();
+	});
+
+	it("with a head, never over a stored title renamed after the exit: the stored title stays, the rest of the head and the entries are stored", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "newer");
+		const head = renamedHead(session.first, "renamed at the exit");
+		// Another process renamed the session later, in place: the title slot keeps its length, so the tail follows.
+		const later = new Date(Date.now() + 60_000).toISOString();
+		const first = `${serializeTitleSlot({ title: "renamed later", source: "user", updatedAt: later })}${linesOf(session.first).slice(1).join("")}`;
+		fs.writeFileSync(session.file, first);
+		const record = keepTail(records, session, session.first, session.third, "size", { head });
+		const manager = await reopen(records, session);
+		const { title, header } = storedHead(session.file);
+		expect({
+			entries: pastHead(fs.readFileSync(session.file, "utf8")) === pastHead(session.third),
+			storedTitle: title,
+			headerTitle: header.title,
+			storedStop: header.requestCaptureStop,
+			title: manager.getSessionName(),
+			stop: manager.getHeader()?.requestCaptureStop,
+			records: fs.readdirSync(records),
+			named: warn.mock.calls.some(
+				([line, context]) => String(line).includes("renamed after that exit") && namesRecord(context, record),
+			),
+		}).toEqual({
+			entries: true,
+			storedTitle: "renamed later",
+			headerTitle: "renamed later",
+			storedStop: "credential-match",
+			title: "renamed later",
+			stop: "credential-match",
+			records: [],
+			named: true,
+		});
+		await manager.close();
+	});
+
+	it("with a head whose whole write the store refuses: the session holds the stop of the request capture and the title from its load on, the record is gone, and the close stores them", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		for (const via of ["open", "switch"] as const) {
+			const session = await threeStates(dir, `refused-${via}`);
+			fs.writeFileSync(session.file, session.first);
+			const before = storedHead(session.file);
+			keepTail(records, session, session.first, session.third, "size", {
+				head: renamedHead(session.first, `${via} renamed`),
+			});
+			SessionManager.keepUnsentAtExit(records);
+			const probe =
+				via === "switch"
+					? SessionManager.create(dir.path(), session.sessionDir, new FileSessionStorage(), {
+							suppressBreadcrumb: true,
+						})
+					: undefined;
+			// The stop the switching session holds at its first write, which is the first thing after its load.
+			const seen: Array<string | undefined> = [];
+			const refused = spyOn(FileSessionStorage.prototype, "writeLinesAtomic").mockImplementation(async () => {
+				if (probe) seen.push(probe.getHeader()?.requestCaptureStop);
+				throw fullDisk();
+			});
+			const manager =
+				probe ?? (await SessionManager.open(session.file, session.sessionDir, new FileSessionStorage()));
+			if (probe) await probe.setSessionFile(session.file);
+			refused.mockRestore();
+			const stored = storedHead(session.file);
+			expect({
+				via,
+				seen,
+				stop: manager.getHeader()?.requestCaptureStop,
+				title: manager.getSessionName(),
+				records: fs.readdirSync(records),
+				entries: fs.readFileSync(session.file, "utf8") === session.third,
+				storedTitle: stored.title,
+				storedStop: stored.header.requestCaptureStop,
+			}).toEqual({
+				via,
+				seen: probe ? ["credential-match"] : [],
+				stop: "credential-match",
+				title: `${via} renamed`,
+				records: [],
+				entries: true,
+				storedTitle: before.title,
+				storedStop: undefined,
+			});
+			manager.seal();
+			await manager.close();
+			const closed = storedHead(session.file);
+			expect({ via, title: closed.title, stop: closed.header.requestCaptureStop }).toEqual({
+				via,
+				title: `${via} renamed`,
+				stop: "credential-match",
+			});
+		}
+	});
+
+	it("with a head the store could not take at the open: the session holds only its stop of the request capture, in memory, and the record stays for the next open, which takes the head", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "outage");
+		fs.writeFileSync(session.file, session.first);
+		const record = keepTail(records, session, session.first, session.third, "size", {
+			head: renamedHead(session.first, "outage renamed"),
+		});
+		const disk = installFullDisk(target => target.startsWith(session.sessionDir));
+		disk.dirs = false;
+		const manager = await reopen(records, session);
+		expect({
+			stop: manager.getHeader()?.requestCaptureStop,
+			title: manager.getSessionName(),
+			stored: fs.readFileSync(session.file, "utf8") === session.first,
+			records: unsentRecordsOf(records, session.file),
+			named: warn.mock.calls.some(
+				([line, context]) => String(line).includes("stop of the request capture") && namesRecord(context, record),
+			),
+		}).toEqual({ stop: "credential-match", title: undefined, stored: true, records: [record], named: true });
+		await manager.close();
+		disk.full = false;
+		const next = await reopen(records, session);
+		const { title, header } = storedHead(session.file);
+		expect({
+			entries: pastHead(fs.readFileSync(session.file, "utf8")) === pastHead(session.third),
+			title,
+			stop: header.requestCaptureStop,
+			name: next.getSessionName(),
+			records: fs.readdirSync(records),
+		}).toEqual({
+			entries: true,
+			title: "outage renamed",
+			stop: "credential-match",
+			name: "outage renamed",
+			records: [],
+		});
+		await next.close();
+	});
+
+	it("never from an open that only reads: it leaves a record with a head and the records after it, and the next open that writes takes them", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "read-only");
+		fs.writeFileSync(session.file, session.first);
+		const withHead = keepTail(records, session, session.first, session.second, "size", {
+			head: renamedHead(session.first, "read-only renamed"),
+		});
+		const after = keepTail(records, session, session.second, session.third, "size");
+		SessionManager.keepUnsentAtExit(records);
+		const reader = await SessionManager.open(session.file, session.sessionDir, new FileSessionStorage(), {
+			readOnly: true,
+		});
+		expect({
+			stored: fs.readFileSync(session.file, "utf8") === session.first,
+			records: unsentRecordsOf(records, session.file),
+			stop: reader.getHeader()?.requestCaptureStop,
+		}).toEqual({ stored: true, records: [withHead, after], stop: undefined });
+		await reader.close();
+		const writer = await reopen(records, session);
+		const { title, header } = storedHead(session.file);
+		expect({
+			entries: pastHead(fs.readFileSync(session.file, "utf8")) === pastHead(session.third),
+			title,
+			stop: header.requestCaptureStop,
+			records: fs.readdirSync(records),
+		}).toEqual({ entries: true, title: "read-only renamed", stop: "credential-match", records: [] });
+		await writer.close();
+	});
+
+	it("after deleting the partial records of exits that died while they wrote them, never one whose writer lives or wrote it lately", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await twoStates(dir, "partials");
+		// A record of the stored transcript: it goes at the open, and its name gives the session's key.
+		const key = path.basename(keep(records, session, session.second, { kind: "unknown" })).slice(0, 32);
+		// Above the largest process id Linux gives: no process has it.
+		const gone = 4_194_305;
+		const longAgo = (Date.now() - 120_000) / 1000;
+		let made = 0;
+		const partial = (pid: number, written: "long ago" | "now", ofKey = key): string => {
+			const name = `${ofKey}-${Date.now()}-${pid}-${made++}.partial`;
+			fs.writeFileSync(path.join(records, name), '{"type":"message"}\n');
+			if (written === "long ago") fs.utimesSync(path.join(records, name), longAgo, longAgo);
+			return name;
+		};
+		partial(gone, "long ago");
+		const kept = [
+			partial(process.pid, "long ago"),
+			partial(gone, "now"),
+			partial(gone, "long ago", "0".repeat(32)),
+		].sort();
+		const manager = await reopen(records, session);
+		expect(fs.readdirSync(records).sort()).toEqual(kept);
 		await manager.close();
 	});
 });
@@ -482,8 +841,72 @@ describe("an exit keeps the records of its sessions", () => {
 	});
 });
 
+describe("a close stores a whole rewrite owed since the store refused it", () => {
+	it("a stop of the request capture: the close stores it, or, refused again, holds the session, whose send stores it", async () => {
+		const dir = tempDir();
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const storage = new FileSessionStorage();
+		const disk = installFullDisk(target => target.startsWith(dir.path()), false);
+		disk.dirs = false;
+		for (const close of ["lands", "refused again"] as const) {
+			const session = await twoStates(dir, `stop-${close.replace(" ", "-")}`);
+			const manager = await SessionManager.open(session.file, session.sessionDir, storage);
+			disk.full = true;
+			await manager.stopRequestCapture(manager.getSessionId(), "credential-match").catch(() => undefined);
+			const refused = storedHead(session.file).header.requestCaptureStop;
+			disk.full = close === "refused again";
+			manager.seal();
+			const closed = await manager.close().then(
+				() => "closed",
+				() => "rejected",
+			);
+			const held = manager.holdsTranscript();
+			if (close === "refused again") {
+				// The store takes writes again, and another session's write lands: that wakes the held send.
+				disk.full = false;
+				const waker = SessionManager.create(dir.path(), dir.join("waker"), storage, { suppressBreadcrumb: true });
+				waker.appendMessage(assistant("one landed append"));
+				await waker.ensureOnDisk();
+				await waker.flush();
+				await until(() => !manager.holdsTranscript(), "the held send");
+				await waker.close();
+			}
+			expect({ close, refused, closed, held, stop: storedHead(session.file).header.requestCaptureStop }).toEqual({
+				close,
+				refused: undefined,
+				closed: close === "lands" ? "closed" : "rejected",
+				held: close !== "lands",
+				stop: "credential-match",
+			});
+			manager.releaseRetainedEntries();
+		}
+	});
+
+	it("nothing for a session whose load alone owes a whole rewrite: its open and its close write nothing", async () => {
+		const dir = tempDir();
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await twoStates(dir, "unchanged");
+		// A malformed line between the entries: the load owes the whole rewrite that drops it, and no write was refused.
+		const [slot, header, ...entries] = linesOf(session.second) as [string, string, ...string[]];
+		const malformed = `${slot}${header}{"type":"message",\n${entries.join("")}`;
+		fs.writeFileSync(session.file, malformed);
+		const writes = spyOn(FileSessionStorage.prototype, "writeLinesAtomic");
+		const manager = await SessionManager.open(session.file, session.sessionDir, new FileSessionStorage());
+		manager.seal();
+		await manager.close();
+		expect({
+			writes: writes.mock.calls.length,
+			stored: fs.readFileSync(session.file, "utf8") === malformed,
+		}).toEqual({ writes: 0, stored: true });
+	});
+});
+
 /** Run unsent-exit-child.ts in `mode` on `dir` (see there). */
-async function runChild(dir: string, mode: "exit" | "closing" | "torn" | "gone" | "reopen", dsn: string | undefined) {
+async function runChild(
+	dir: string,
+	mode: "exit" | "closing" | "torn" | "gone" | "renamed" | "readopt" | "reopen",
+	dsn: string | undefined,
+) {
 	const script = path.join(import.meta.dir, "unsent-exit-child.ts");
 	const child = Bun.spawn([process.execPath, script, dir, mode, ...(dsn ? [dsn] : [])], {
 		stdout: "pipe",
@@ -558,7 +981,7 @@ describe("a process that exits while its store takes no session writes", () => {
 						return [...rows, ...parts].map(row => String(row.content)).join("");
 					};
 					// B's close was refused and holds its transcript; C is live; D and E owe a whole rewrite for their new
-					// titles; no last entry reached the store.
+					// titles and request-capture stops; no last entry reached the store.
 					expect({ code: exited.code, held: files.held, closed: files.closed.startsWith("rejected") }).toEqual({
 						code: 0,
 						held: true,
@@ -590,10 +1013,12 @@ describe("a process that exits while its store takes no session writes", () => {
 						const trailer = JSON.parse(lines.at(-1) ?? "");
 						const session = sessionsOf.find(([, file]) => file === trailer.sessionFile)?.[0] ?? "none";
 						const body = lines.slice(0, -1).join("\n");
-						// A tail holds only the entries past the stored ones; the whole record holds them all.
+						// A tail holds only the entries past the stored ones, and the session's head where it owed a rewrite;
+						// the whole record holds them all.
 						forms[session] = {
 							form: trailer.form,
 							editsOwed: trailer.editsOwed,
+							head: trailer.headBytes > 0,
 							last: body.includes(`${session.toUpperCase()}: LAST ENTRY`),
 							first: body.includes(": first entry"),
 						};
@@ -601,10 +1026,10 @@ describe("a process that exits while its store takes no session writes", () => {
 						expect(text).not.toContain(SECRET);
 					}
 					expect(forms).toEqual({
-						b: { form: "tail", editsOwed: false, last: true, first: false },
-						c: { form: "tail", editsOwed: false, last: true, first: false },
-						d: { form: "whole", editsOwed: false, last: true, first: true },
-						e: { form: "tail", editsOwed: true, last: true, first: false },
+						b: { form: "tail", editsOwed: false, head: false, last: true, first: false },
+						c: { form: "tail", editsOwed: false, head: false, last: true, first: false },
+						d: { form: "whole", editsOwed: false, head: false, last: true, first: true },
+						e: { form: "tail", editsOwed: false, head: true, last: true, first: false },
 					});
 
 					const reopened = await runChild(dir, "reopen", dsn);
@@ -612,17 +1037,25 @@ describe("a process that exits while its store takes no session writes", () => {
 						code: 0,
 						stderr: "",
 					});
-					const loaded = readJson(path.join(dir, "reopened.json"));
+					const { entries, heads } = readJson(path.join(dir, "reopened.json")) as {
+						entries: Record<string, string>;
+						heads: Record<string, unknown>;
+					};
 					for (const [name, file] of sessionsOf) {
 						const content = await stored(file);
 						expect(content).toContain(`${name.toUpperCase()}: LAST ENTRY`);
 						expect(content).toContain("[REDACTED:secrets.yml:");
 						expect(content).not.toContain(SECRET);
-						expect(JSON.stringify(loaded)).toContain(`${name.toUpperCase()}: LAST ENTRY`);
+						expect(entries[name]).toContain(`${name.toUpperCase()}: LAST ENTRY`);
 					}
-					// The new titles' entries are in the entries the records kept.
-					expect(JSON.stringify(loaded)).toContain("D renamed");
-					expect(JSON.stringify(loaded)).toContain("E renamed");
+					// The new titles and request-capture stops are stored, whole or with the tail, and stay at the next open.
+					const renamed = (title: string) => [0, 1].map(() => ({ title, stop: "credential-match" }));
+					expect(heads).toEqual({
+						b: [0, 1].map(() => ({ title: null, stop: null })),
+						c: [0, 1].map(() => ({ title: null, stop: null })),
+						d: renamed("D renamed"),
+						e: renamed("E renamed"),
+					});
 					expect(fs.readdirSync(records)).toEqual([]);
 				} finally {
 					if (dsn && table) await dropSessionStoreTables(sql, table, `${table}_leases`);
@@ -702,4 +1135,112 @@ describe("a process that exits while its store takes no session writes", () => {
 			}
 		}, 120_000);
 	}
+
+	it("keeps with the tail the new title and header field of a session too large for a whole record, and the next open stores them", async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "unsent-exit-"));
+		try {
+			const exited = await runChild(dir, "renamed", undefined);
+			if (!fs.existsSync(path.join(dir, "files.json")))
+				throw new Error(`the child ended (${exited.code}) before it wrote files.json: ${exited.stderr}`);
+			const files = childFiles(dir);
+			expect(exited.code).toBe(0);
+			const records = path.join(dir, "unsent-sessions");
+			const [name, ...others] = fs.readdirSync(records);
+			expect(others).toEqual([]);
+			const trailer = JSON.parse(
+				fs
+					.readFileSync(path.join(records, String(name)), "utf8")
+					.trimEnd()
+					.split("\n")
+					.at(-1) ?? "",
+			);
+			expect({ form: trailer.form, head: trailer.headBytes > 0, editsOwed: trailer.editsOwed }).toEqual({
+				form: "tail",
+				head: true,
+				editsOwed: false,
+			});
+			const reopened = await runChild(dir, "reopen", undefined);
+			expect({ code: reopened.code, stderr: reopened.code === 0 ? "" : reopened.stderr }).toEqual({
+				code: 0,
+				stderr: "",
+			});
+			const { heads } = readJson(path.join(dir, "reopened.json")) as { heads: unknown };
+			expect(heads).toEqual({ b: [0, 1].map(() => ({ title: "B renamed", stop: "credential-match" })) });
+			expect(fs.readFileSync(files.b, "utf8")).toContain("B: LAST ENTRY");
+			expect(fs.readdirSync(records)).toEqual([]);
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	}, 120_000);
+
+	it("keeps the head again at the exit of a session that took it from a record and whose whole write the store refused, and the next open stores it", async () => {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "unsent-exit-"));
+		try {
+			const renamed = await runChild(dir, "renamed", undefined);
+			expect({ code: renamed.code, stderr: renamed.code === 0 ? "" : renamed.stderr }).toEqual({
+				code: 0,
+				stderr: "",
+			});
+			const files = childFiles(dir);
+			const records = path.join(dir, "unsent-sessions");
+			const [first] = fs.readdirSync(records);
+			const readopted = await runChild(dir, "readopt", undefined);
+			expect(readopted.code).toBe(0);
+			expect(readopted.stderr).toContain(
+				`kept the last entries of 1 session file the session store had not taken in ${records}`,
+			);
+			const seen = readJson(path.join(dir, "readopt.json")) as {
+				before: string[];
+				after: string[];
+				title: string | null;
+				stop: string | null;
+				stored: string;
+			};
+			expect({
+				before: seen.before,
+				after: seen.after,
+				title: seen.title,
+				stop: seen.stop,
+				last: seen.stored.includes("B: LAST ENTRY"),
+				storedStop: JSON.parse(linesOf(seen.stored)[1] ?? "{}").requestCaptureStop ?? null,
+			}).toEqual({
+				before: [first],
+				after: [],
+				title: "B renamed",
+				stop: "credential-match",
+				last: true,
+				storedStop: null,
+			});
+			// The exit kept the head again, in a tail of no entries: the store holds them all.
+			const [again, ...others] = fs.readdirSync(records);
+			expect({ others, same: again === first }).toEqual({ others: [], same: false });
+			const trailer = JSON.parse(
+				fs
+					.readFileSync(path.join(records, String(again)), "utf8")
+					.trimEnd()
+					.split("\n")
+					.at(-1) ?? "",
+			);
+			expect({
+				form: trailer.form,
+				head: trailer.headBytes > 0,
+				entries: trailer.bodyBytes - trailer.headBytes,
+			}).toEqual({ form: "tail", head: true, entries: 0 });
+			const reopened = await runChild(dir, "reopen", undefined);
+			expect({ code: reopened.code, stderr: reopened.code === 0 ? "" : reopened.stderr }).toEqual({
+				code: 0,
+				stderr: "",
+			});
+			const { heads } = readJson(path.join(dir, "reopened.json")) as { heads: unknown };
+			expect(heads).toEqual({ b: [0, 1].map(() => ({ title: "B renamed", stop: "credential-match" })) });
+			const stored = fs.readFileSync(files.b, "utf8");
+			expect({
+				last: stored.includes("B: LAST ENTRY"),
+				stop: JSON.parse(linesOf(stored)[1] ?? "{}").requestCaptureStop,
+			}).toEqual({ last: true, stop: "credential-match" });
+			expect(fs.readdirSync(records)).toEqual([]);
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
+	}, 120_000);
 });

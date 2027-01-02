@@ -327,6 +327,7 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 		sm = await SessionManager.open(inputPath, undefined, undefined, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
+			readOnly: true,
 		});
 	} catch (err) {
 		if (isEnoent(err)) throw new Error(`File not found: ${inputPath}`);

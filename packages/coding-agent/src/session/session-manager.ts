@@ -39,6 +39,7 @@ import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import {
+	type KeptHeads,
 	keepUnsentRecordsAtExit,
 	storeUnsentRecords,
 	type UnsentRecordBasis,
@@ -2770,6 +2771,18 @@ export class SessionManager {
 	 * queues that rewrite ({@link #owesLeaseFenceRewrite}).
 	 */
 	#rewriteRequired = false;
+	/**
+	 * A change of the session's head (its title, a header field) that no whole write has stored yet: set where the
+	 * change starts or defers its whole write, cleared once a body with the current head reaches the session file.
+	 */
+	#headUnstored = false;
+	/**
+	 * The session's close owes the whole write of its head ({@link #owesRefusedRewrite}): set where the store refused a
+	 * write while a head change was unstored ({@link #noteDiskFailure}), or where this session took the head an exit
+	 * record kept ({@link #adoptKeptHeads}); cleared once a body with the current head reaches the session file, or a
+	 * hold takes the transcript, whose send writes it whole.
+	 */
+	#headOwed = false;
 	/** What the session file durably holds; appends extend it and anything else republishes. */
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
@@ -3381,20 +3394,120 @@ export class SessionManager {
 	}
 
 	/**
-	 * Store the entries an earlier exit kept for the session a switch to `sessionFile` loads, before it loads; not for
-	 * the session `current` already is, whose records its own open stored, nor for one an archive may restore: the
-	 * restore proves its lineage by the restored bytes, so those records wait for a later open.
+	 * Store the entries an earlier exit kept for the session a switch to `sessionFile` loads, before it loads, and return
+	 * what the records give that session ({@link #adoptKeptHeads}); not for the session `current` already is, whose
+	 * records its own open stored, nor for one an archive may restore: the restore proves its lineage by the restored
+	 * bytes, so those records wait for a later open.
 	 */
-	static async #storeKeptEntries(sessionFile: string, storage: SessionStorage, current: string | undefined) {
+	static async #storeKeptEntries(
+		sessionFile: string,
+		storage: SessionStorage,
+		current: string | undefined,
+	): Promise<KeptHeads | undefined> {
 		const dir = SessionManager.#unsentRecordsDir;
-		if (dir === undefined) return;
+		if (dir === undefined) return undefined;
 		const key = await SessionManager.#sessionKey(sessionFile, storage);
-		if (current !== undefined && path.resolve(current) === path.resolve(key)) return;
+		if (current !== undefined && path.resolve(current) === path.resolve(key)) return undefined;
 		if (storage instanceof FileSessionStorage) {
 			const archive = isArchivedSessionPath(key) ? key : archivedSessionPathForLive(key);
-			if (archive !== undefined && fs.existsSync(archive)) return;
+			if (archive !== undefined && fs.existsSync(archive)) return undefined;
 		}
-		await storeUnsentRecords(dir, key, storage);
+		return storeUnsentRecords(dir, key, storage);
+	}
+
+	/**
+	 * Take what the exit records of this session give it ({@link storeUnsentRecords}), right after its load and before
+	 * anything reads its header, with no wait in between: the head of a record whose entries the store now holds, as
+	 * the session held it when it exited, with the whole write that stores it owed (a title slot stored after the
+	 * record's stays, as the open loaded it; the cwd the open chose from stays too), and then the record goes; and the
+	 * stop of the request capture of a record the store could not take, in memory only, which leaves that record.
+	 */
+	#adoptKeptHeads(kept: KeptHeads | undefined): void {
+		this.#headOwed = false;
+		this.#headUnstored = false;
+		const head = kept?.head;
+		if (head && head.sessionId === this.#sessionId) {
+			const header: SessionHeader = { ...head.header, id: this.#sessionId, cwd: this.#header.cwd };
+			const slot = head.slot;
+			const storedLater = slot === undefined || Date.parse(this.#titleUpdatedAt) > Date.parse(slot.updatedAt);
+			const title = storedLater ? { title: this.#header.title, source: this.#header.titleSource } : slot;
+			if (title.title) header.title = title.title;
+			else delete header.title;
+			if (title.source) header.titleSource = title.source;
+			else delete header.titleSource;
+			this.#header = header;
+			this.#sessionName = header.title;
+			this.#titleSource = header.titleSource;
+			if (!storedLater) this.#titleUpdatedAt = slot.updatedAt;
+			this.#additionalDirectories = header.additionalDirectories ?? [];
+			this.#rewriteRequired = true;
+			this.#headOwed = true;
+			if (storedLater && slot !== undefined)
+				logger.warn(
+					"Kept the stored session title, not the one an earlier exit kept: it was renamed after that exit",
+					{
+						sessionFile: this.#sessionFile,
+						record: head.record,
+					},
+				);
+			try {
+				head.taken();
+			} catch (error) {
+				logger.warn("Could not delete an exit record whose session head this session took", {
+					sessionFile: this.#sessionFile,
+					record: head.record,
+					error: toError(error).message,
+				});
+			}
+			logger.warn("Took the session head an earlier exit kept; the session's next whole write stores it", {
+				sessionFile: this.#sessionFile,
+				record: head.record,
+				writtenAt: head.writtenAt,
+			});
+		}
+		const stop = kept?.stop;
+		if (stop && stop.sessionId === this.#sessionId && !this.#header.requestCaptureStop) {
+			this.#header.requestCaptureStop = stop.reason;
+			logger.warn("Holds the stop of the request capture that an exit record the store could not take holds", {
+				sessionFile: this.#sessionFile,
+				record: stop.record,
+				reason: stop.reason,
+			});
+		}
+	}
+
+	/**
+	 * Store at once the head this session took from an exit record ({@link #adoptKeptHeads}). A refusal leaves it owed:
+	 * the session's next whole write, its close, or its exit keeps it.
+	 */
+	async #storeKeptHead(): Promise<void> {
+		if (!this.#headOwed || !this.#rewriteRequired) return;
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			logger.warn("Could not store yet the session head an earlier exit kept", {
+				sessionFile: this.#sessionFile,
+				error: toError(error).message,
+			});
+		}
+	}
+
+	/**
+	 * Whether this session's close owes the whole write of its head ({@link #headOwed}): a change of its title or a
+	 * header field whose whole write the store refused and no whole write stored since, or the head an exit record gave
+	 * it. A whole rewrite owed for anything else (a migration at the load, an in-place edit of stored entry lines) waits
+	 * for the session's next write, as before, so the close of an unchanged session writes nothing. A copy that keeps
+	 * what is stored publishes no whole body.
+	 */
+	#owesRefusedRewrite(): boolean {
+		return this.#rewriteRequired && this.#headOwed && !this.#keepsStored();
+	}
+
+	/** The whole write that stores a change of the session's head (its title, a header field); see {@link #headUnstored}. */
+	async #rewriteHead(): Promise<void> {
+		this.#headUnstored = true;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
 	}
 
 	/** Every session whose entries the store has not taken, as a process exit keeps them (see {@link keepUnsentAtExit}). */
@@ -3418,16 +3531,18 @@ export class SessionManager {
 		const held = this.#heldBasis;
 		if (!held) {
 			if (this.#closedForGood()) return undefined;
-			if (!this.holdsUnsavedChange() && this.#unconfirmedEntryCount() === 0) return undefined;
+			if (!this.holdsUnsavedChange() && this.#unconfirmedEntryCount() === 0 && !this.#owesRefusedRewrite())
+				return undefined;
 		}
 		const reason = held ? "held" : this.#runningCloses > 0 ? "closing" : "refused";
 		const sessionId = this.#sessionId;
 		const tail = this.#unsentTail(held);
 		if (tail) {
-			const { from, basis, editsOwed } = tail;
+			const { from, basis, editsOwed, headOwed } = tail;
 			const entryCount = this.#entries.length - from;
 			const lines = () => this.#unsentTailLines(from);
-			return { sessionFile, sessionId, reason, form: "tail", basis, editsOwed, entryCount, lines };
+			const head = headOwed ? () => this.#unsentHeadLines() : undefined;
+			return { sessionFile, sessionId, reason, form: "tail", basis, editsOwed, entryCount, lines, head };
 		}
 		const known: UnsentRecordBasis =
 			this.#expectedDiskSize === null ? { kind: "absent" } : { kind: "size", size: this.#expectedDiskSize };
@@ -3450,11 +3565,13 @@ export class SessionManager {
 	 * length, or none, gives no tail. One whose close could not read it follows by length and header, as its whole record
 	 * would. `undefined` where the stored beginning is not known to be this session's, and where an in-place edit of a
 	 * stored line or a whole rewrite is owed and the whole write is small enough to keep instead
-	 * ({@link unsentWholeRecordMaxBytes}); a larger one keeps the entries and names the edits it leaves out.
+	 * ({@link unsentWholeRecordMaxBytes}). A larger one keeps the entries and, where a whole rewrite is owed (a new
+	 * title or header field), the session's head (`headOwed`), which the next open stores over the stored one; the
+	 * in-place edits of stored entry lines it leaves out (`editsOwed`).
 	 */
 	#unsentTail(
 		held: StoredTranscriptState | undefined,
-	): { from: number; basis: UnsentRecordBasis; editsOwed: boolean } | undefined {
+	): { from: number; basis: UnsentRecordBasis; editsOwed: boolean; headOwed: boolean } | undefined {
 		const durable = this.#durable;
 		if (durable?.generation !== this.#entriesGeneration) return undefined;
 		let basis: UnsentRecordBasis = { kind: "size", size: durable.confirmedSize };
@@ -3462,15 +3579,24 @@ export class SessionManager {
 			if (held.size !== durable.confirmedSize) return undefined;
 			basis = { kind: "held", size: held.size, storedSha256: held.fingerprint.split(":")[0]! };
 		} else if (held?.kind === "absent") return undefined;
-		const editsOwed = this.#owesEdit() || this.#rewriteRequired;
-		if (editsOwed && durable.confirmedSize <= SessionManager.unsentWholeRecordMaxBytes) return undefined;
-		return { from: durable.confirmed, basis, editsOwed };
+		const editsOwed = this.#owesEdit();
+		const headOwed = this.#rewriteRequired;
+		if ((editsOwed || headOwed) && durable.confirmedSize <= SessionManager.unsentWholeRecordMaxBytes)
+			return undefined;
+		return { from: durable.confirmed, basis, editsOwed, headOwed };
 	}
 
 	/** The lines of the entries from `from` on, masked as the store gets them, as {@link #appendTailPastFrontier} writes them. */
 	*#unsentTailLines(from: number): Generator<string> {
 		const mask = this.storeMask();
 		for (let index = from; index < this.#entries.length; index++) yield this.#lineFor(this.#entries[index]!, mask);
+	}
+
+	/** The first two lines of this session's next whole write ({@link #unsentRecordLines}): its title slot and header. */
+	*#unsentHeadLines(): Generator<string> {
+		const mask = this.storeMask();
+		yield this.#titleSlotLine(mask);
+		yield this.#lineFor(this.#header, mask);
 	}
 
 	/**
@@ -3663,6 +3789,8 @@ export class SessionManager {
 		// before. A held transcript leaves it in #sendHeld.
 		if (isSessionStoreOutage(error) || error instanceof SessionBodyLinesChangedError) this.#joinStoreQueue();
 		else if (!this.#heldBasis) this.#leaveStoreQueue();
+		// A head change no whole write stored yet, and a refusal: the close owes that whole write (see #owesRefusedRewrite).
+		if (this.#headUnstored) this.#headOwed = true;
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedBlobs(this.#blobs);
@@ -5751,6 +5879,10 @@ export class SessionManager {
 		this.#oversizedLines = new Set(oversizedLines);
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#parentLeaseRefusedFile = undefined;
+		if (atSessionFile && stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)) {
+			this.#headUnstored = false;
+			this.#headOwed = false;
+		}
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
 			this.#durable = undefined;
 			return;
@@ -6762,6 +6894,7 @@ export class SessionManager {
 		// A batch's or a move's own full rewrite publishes the slot, and while an
 		// entry is missing from storage a full rewrite would only fail again.
 		if (this.#atomicEntryBatch || this.#sessionFileRelocating || this.#hasUnsavedEntries()) {
+			this.#headUnstored = true;
 			this.#rewriteRequired = true;
 			return;
 		}
@@ -6771,8 +6904,7 @@ export class SessionManager {
 	/** Store the title in its slot, or with the whole file where the file has no slot. */
 	async #storeTitle(): Promise<void> {
 		if (!this.#hasTitleSlot) {
-			this.#rewriteRequired = true;
-			await this.#rewriteAtomically();
+			await this.#rewriteHead();
 			return;
 		}
 		await this.#writeTitleSlot();
@@ -6797,6 +6929,7 @@ export class SessionManager {
 					await this.#storage.updateSessionTitle(sessionFile, this.#storedTitle());
 					return false;
 				} catch {
+					this.#headUnstored = true;
 					this.#rewriteRequired = true;
 					return true;
 				}
@@ -6886,6 +7019,8 @@ export class SessionManager {
 		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
+		this.#headUnstored = false;
+		this.#headOwed = false;
 		this.#editsUnpublished = false;
 		this.#loadedMalformedRecords = 0;
 		this.#forceFileCreation = false;
@@ -7807,6 +7942,7 @@ export class SessionManager {
 			leftPaths.add(previousSessionFile);
 		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
 		this.#notifySessionFileChanged(previousSessionFile);
+		await this.#storeKeptHead();
 	}
 
 	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
@@ -7842,9 +7978,11 @@ export class SessionManager {
 	): Promise<void> {
 		const storage = this.#storage;
 		// The entries an earlier exit kept for the session this switch loads reach the store before it loads.
-		if (this.#persist) await SessionManager.#storeKeptEntries(sessionFile, storage, this.#sessionFile);
+		const keptHeads = this.#persist
+			? await SessionManager.#storeKeptEntries(sessionFile, storage, this.#sessionFile)
+			: undefined;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
-			return this.#setSessionFile(sessionFile, { switched });
+			return this.#setSessionFile(sessionFile, { switched, keptHeads });
 		}
 		// The claim is taken on the key the switch loads, so it never lands on another session's absolute key.
 		const key = await SessionManager.#sessionKey(sessionFile, storage);
@@ -7853,7 +7991,7 @@ export class SessionManager {
 		// append's session or this one moves to a sibling.
 		await SessionManager.#pendingAppends.get(path.resolve(key));
 		const sessionId = await readSessionHeaderId(key, storage);
-		if (!sessionId) return this.#setSessionFile(key, { switched });
+		if (!sessionId) return this.#setSessionFile(key, { switched, keptHeads });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
 		// pool's record; a reload cancels no jobs) takes that claim, not the switch's handover slot, which is the only
 		// one left once the manager gives its own back and which a write's claim cannot share. The adoption then lets
@@ -7890,7 +8028,7 @@ export class SessionManager {
 		// there, under an id of its own).
 		const claimed = { sessionId, release, holder, lockedOut, adopted: false };
 		try {
-			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
+			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads, keptHeads });
 		} finally {
 			if (!claimed.adopted) release?.();
 		}
@@ -8096,6 +8234,8 @@ export class SessionManager {
 			 * or in a sibling ({@link #leaveReplacedJournal}).
 			 */
 			reread?: { sessionId: string; count: number };
+			/** What the exit records of the session this load adopts give it ({@link #adoptKeptHeads}). */
+			keptHeads?: KeptHeads;
 		},
 	): Promise<void> {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
@@ -8424,6 +8564,9 @@ export class SessionManager {
 		this.#setArchiveRestoreNotice(archiveNotice);
 		// What the load changed in memory is derived from the stored rows: it is no edit that the file lacks.
 		this.#editsUnpublished = false;
+		// What the session's exit records kept of its head, before anything reads the header: the stop of its request
+		// capture holds from here on.
+		this.#adoptKeptHeads(options?.keptHeads);
 		// Adopt a lease taken before the load with the id, before any await:
 		// nothing observes the id without its claim, or a held id at all.
 		const claimed = options?.claimed;
@@ -10903,6 +11046,8 @@ export class SessionManager {
 		// one, and an unpaired open is what the id exists to prevent.
 		const opening = this.#heldSince === undefined;
 		this.#heldBasis = basis;
+		// The held send writes the transcript whole, head included: the close owes it no more.
+		this.#headOwed = false;
 		// Join the resend queue where a hold begins, before it is announced: a write that lands while the
 		// announcement runs (a synchronous log sink can make one) may be the only wake this hold gets.
 		this.#joinStoreQueue();
@@ -11299,14 +11444,42 @@ export class SessionManager {
 				this.#closeOwesPublish = false;
 			}).catch(() => undefined);
 		}
+		// The whole write of a head the store refused, or that an exit record gave this session, is published now, on any
+		// store, unless a send of this session still owns the transcript: a hold, whose send writes it whole, or a send the
+		// store chose. If the store refuses it again, the close fails below, and the session is held as any refused close
+		// holds it.
+		let publishesHead = false;
+		if (
+			this.#owesRefusedRewrite() &&
+			!this.#heldBasis &&
+			!this.#storeSend &&
+			!unreadable &&
+			this.#sessionFile &&
+			!this.#entriesReleased &&
+			!this.#exclusiveStop &&
+			this.#parentLeaseRefusedFile !== this.#sessionFile &&
+			!refused()
+		) {
+			publishesHead = true;
+			const operationError =
+				this.#diskFailure ?? new Error("The whole write of the session's head was still owed when it closed.");
+			const sessionFile = this.#sessionFile;
+			await this.#scheduleDiskWork(() => this.#publishAuthoritativeBody(sessionFile, operationError)).catch(
+				() => undefined,
+			);
+		}
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		// Missing content from a seal-superseded rewrite is not settled by its
-		// entries' appends. Released entries cannot prove a failure harmless either.
+		// entries' appends, nor the whole write of a head this close published and
+		// the store refused again. Released entries cannot prove a failure harmless either.
 		if (
 			this.#diskFailure &&
 			!this.#exclusiveStop &&
-			(this.#entriesReleased || !this.#allEntriesHandedToStorage() || this.#sealSupersededRewrite)
+			(this.#entriesReleased ||
+				!this.#allEntriesHandedToStorage() ||
+				this.#sealSupersededRewrite ||
+				(publishesHead && this.#owesRefusedRewrite()))
 		) {
 			throw this.#diskFailure;
 		}
@@ -11479,8 +11652,7 @@ export class SessionManager {
 	 */
 	async #persistWorkspaceDirectoriesChange(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		await this.#rewriteHead();
 	}
 
 	/**
@@ -13286,8 +13458,7 @@ export class SessionManager {
 		if (this.#header.id !== sessionId || this.#header.requestCaptureStop) return;
 		this.#header.requestCaptureStop = reason;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		await this.#rewriteHead();
 	}
 
 	holdsRequestCaptureLease(sessionId: string): boolean {
@@ -13308,8 +13479,7 @@ export class SessionManager {
 		if (this.#header.requestCaptureDestination) return this.#header.requestCaptureDestination === destination;
 		this.#header.requestCaptureDestination = destination;
 		if (this.#shouldHaveSessionFile()) {
-			this.#rewriteRequired = true;
-			await this.#rewriteAtomically();
+			await this.#rewriteHead();
 		}
 		return this.holdsRequestCaptureLease(sessionId);
 	}
@@ -13325,8 +13495,7 @@ export class SessionManager {
 		this.#header.taskPromptCacheKey = key;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		await this.#rewriteHead();
 	}
 
 	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
@@ -13335,8 +13504,7 @@ export class SessionManager {
 		if (this.#header.providerPromptCacheKey !== key) return;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		await this.#rewriteHead();
 	}
 
 	/**
@@ -14210,6 +14378,8 @@ export class SessionManager {
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
 	 * @param options.coldStore `@internal` `false` holds every entry in memory instead of moving older ones to a cold store.
 	 * @param options.launchSessionDir {@link getLaunchSessionDir} for a caller that leaves `sessionDir` to the file.
+	 * @param options.readOnly For a caller that only reads the session (an export, a share): the open leaves an exit
+	 * record that holds a session head, and the records after it, for an open that writes.
 	 */
 	static async open(
 		filePath: string,
@@ -14224,6 +14394,7 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 			coldStore?: boolean;
 			launchSessionDir?: string;
+			readOnly?: boolean;
 		},
 	): Promise<SessionManager> {
 		return SessionManager.#open(filePath, sessionDir, storage, options, true);
@@ -14242,6 +14413,7 @@ export class SessionManager {
 					throwIfMissing?: boolean;
 					coldStore?: boolean;
 					launchSessionDir?: string;
+					readOnly?: boolean;
 			  }
 			| undefined,
 		awaitPendingAppends: boolean,
@@ -14254,8 +14426,10 @@ export class SessionManager {
 		const recovery = await SessionManager.#resolveSessionRecovery(key, storage);
 		// The entries an earlier exit kept for this session reach the store before the probe reads it. An archive this
 		// open restores proves its lineage by the restored bytes, so its records wait for a later open.
-		if (SessionManager.#unsentRecordsDir !== undefined && recovery.kind !== "restored")
-			await storeUnsentRecords(SessionManager.#unsentRecordsDir, key, storage);
+		const keptHeads =
+			SessionManager.#unsentRecordsDir !== undefined && recovery.kind !== "restored"
+				? await storeUnsentRecords(SessionManager.#unsentRecordsDir, key, storage, { readOnly: options?.readOnly })
+				: undefined;
 		const loadPath = recovery.kind === "restored" ? recovery.restored.sessionPath : key;
 		// A recovered transcript's probe serves only its header, which chooses the workspace: #setSessionFile reads
 		// the file again, fresh, with the content snapshot that proves its archive lineage. Redis reads the header,
@@ -14326,11 +14500,13 @@ export class SessionManager {
 				preloaded,
 				appendsAwaited: true,
 				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
+				keptHeads,
 			});
 		} catch (error) {
 			manager.#releaseHeldPaths();
 			throw error;
 		}
+		await manager.#storeKeptHead();
 		return manager;
 	}
 

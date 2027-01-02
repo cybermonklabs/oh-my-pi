@@ -8,12 +8,15 @@
  * under its current entry array, so that an exit writes the few kilobytes a refusal left, not the whole transcript. A
  * `whole` record is what the session would have written whole: the same lines its next whole write would have sent,
  * for a session whose stored beginning is no longer known to be its own, or whose in-place edits of stored lines (or
- * owed whole rewrite) a whole write small enough to keep carries. A tail written while such edits were owed says so
+ * owed whole rewrite) a whole write small enough to keep carries. A larger session that owed a whole rewrite (a new
+ * title or header field) keeps a tail that starts with its head: its title slot and header lines, as its whole write
+ * would have sent them. A tail that leaves out in-place edits of stored entry lines says so
  * ({@link UnsentRecordSource.editsOwed}): the entries matter more than the edits. Either form is masked by the store
  * mask and followed by one trailer line that names the session, the form, the stored transcript the session last knew
- * ({@link UnsentRecordBasis}), and the body's length and SHA-256. The folder is private to the user (0700) and each
- * record is too (0600); a record is written under a temporary name and renamed once whole, so a record that exists was
- * written to its end.
+ * ({@link UnsentRecordBasis}), the length of the head, and the body's length and SHA-256. The folder is private to the
+ * user (0700) and each record is too (0600); a record is written under a temporary name and renamed once whole, so a
+ * record that exists was written to its end. The next open deletes the temporary file of an exit that died while it
+ * wrote it.
  *
  * An exit writes the records of the sessions with the fewest entries first, and stops at
  * {@link UNSENT_RECORDS_EXIT_BUDGET_MS}: a record it has no time left for is not kept, its partial file is deleted, and
@@ -26,8 +29,13 @@
  * session last knew (nothing else wrote since): the same rule a held transcript's send follows. It appends a tail only
  * when the store holds exactly the transcript the tail follows and, after it, a byte prefix of the tail (the appends
  * that landed were the session's own): the rest of the tail is appended. It then reads the stored transcript back, and
- * deletes the record once the store holds it exactly. A stored transcript that is none of these is another writer's:
- * the record is kept, and the log names it.
+ * deletes the record once the store holds it exactly. A tail with a head gives its head to the session that open
+ * loads ({@link KeptHead}), which holds it in memory from its load on, as the session held it when it exited, and owes
+ * the whole write that stores it; the record goes once the session holds the head. An open that only reads leaves the
+ * record, and the records after it, for an open that writes. A record the store could not take stays: the newest of
+ * them that holds a header gives the session that open loads its stop of the request capture, in memory, and only
+ * that; its title and the rest of its head wait for the open that stores its entries. A stored transcript that is none
+ * of these is another writer's: the record is kept, and the log names it.
  *
  * Nothing is kept for an exit that runs no exit step: a SIGKILL, an out-of-memory kill or a power loss. A session that
  * is never opened again keeps its record.
@@ -36,8 +44,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { APP_NAME, isEnoent, logger, postmortem, toError, writeExitStderrLine } from "@oh-my-pi/pi-utils";
+import { WORK_SLICE_MS } from "../utils/sliced-work";
+import type { SessionHeader } from "./session-entries";
 import { readSessionHeaderId, storedTranscriptChunks } from "./session-loader";
 import { retryRacedRead, type SessionStorage } from "./session-storage";
+import { parseTitleSlotLine, type SessionTitleUpdate, titleUpdateFromSlot } from "./session-title-slot";
 
 /**
  * The stored transcript a record's session last knew: `held`, the exact bytes a refused close read (their length and
@@ -60,12 +71,17 @@ export interface UnsentRecordSource {
 	/** `whole`: {@link lines} are the session's next whole write; `tail`: the entries past {@link basis}. */
 	readonly form: "whole" | "tail";
 	readonly basis: UnsentRecordBasis;
-	/** Whether a tail leaves out in-place edits of stored lines, or a whole rewrite, that the session owed. */
+	/** Whether a tail leaves out in-place edits of stored entry lines that the session owed. */
 	readonly editsOwed: boolean;
 	/** How many entries {@link lines} hold: an exit writes the records with the fewest first. */
 	readonly entryCount: number;
 	/** The lines of the record's body, masked as the store gets them; each ends with a line feed. */
 	lines(): Iterable<string>;
+	/**
+	 * For a tail of a session that owed a whole rewrite: its title slot and header lines, as its whole write would have
+	 * sent them, which the record holds before {@link lines}.
+	 */
+	head?(): Iterable<string>;
 }
 
 /** The last line of a record. */
@@ -77,6 +93,8 @@ interface UnsentRecordTrailer {
 	readonly form: UnsentRecordSource["form"];
 	readonly basis: UnsentRecordBasis;
 	readonly editsOwed: boolean;
+	/** How many of the body's first bytes are a tail's head ({@link UnsentRecordSource.head}); 0 without one. */
+	readonly headBytes: number;
 	readonly bodyBytes: number;
 	readonly bodySha256: string;
 	readonly pid: number;
@@ -97,6 +115,7 @@ const UnsentRecordTrailerSchema = type({
 		.or({ kind: "'absent'" })
 		.or({ kind: "'unknown'" }),
 	editsOwed: "boolean",
+	headBytes: byteCount,
 	bodyBytes: byteCount,
 	bodySha256: sha256Hex,
 	pid: "number",
@@ -112,6 +131,30 @@ const RECORD_WINDOW_BYTES = 1024 * 1024;
  * its stop signal and its kill, which the cleanup before the exit step spends too.
  */
 export const UNSENT_RECORDS_EXIT_BUDGET_MS = 2_000;
+
+/**
+ * How long a temporary record file stays unwritten before an open takes it for one that an exit left when it died: far
+ * longer than an exit writes, so that a writer whose process id this process cannot see (another pid namespace)
+ * keeps its file.
+ */
+const PARTIAL_UNWRITTEN_MS = 60_000;
+
+/**
+ * A clock that gives the event loop a turn once {@link WORK_SLICE_MS} of main-thread time ran since the last one: the
+ * next open reads a session's whole stored transcript, and a stored file streams its parts with no turn between them.
+ */
+function loopTurns(): () => Promise<void> | undefined {
+	let since = performance.now();
+	return () => {
+		if (performance.now() - since < WORK_SLICE_MS) return undefined;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(() => {
+			since = performance.now();
+			resolve();
+		});
+		return promise;
+	};
+}
 
 /** The exit's time for records ran out while one was written ({@link keepUnsentRecords}). */
 class UnsentRecordOutOfTimeError extends Error {
@@ -142,8 +185,8 @@ function writeAll(fd: number, bytes: Uint8Array): void {
 
 /**
  * Write `source` as a record in `dir`, synchronously, as an exit step runs: under a temporary name first, renamed
- * once it is whole and on disk. Returns the record's path. Past `deadline` (a `Date.now()` value), checked after each
- * full window, it deletes the partial record and throws {@link UnsentRecordOutOfTimeError}.
+ * once it is whole and on disk; a tail's head first. Returns the record's path. Past `deadline` (a `Date.now()`
+ * value), checked after each full window, it deletes the partial record and throws {@link UnsentRecordOutOfTimeError}.
  */
 export function writeUnsentRecord(
 	dir: string,
@@ -166,17 +209,19 @@ export function writeUnsentRecord(
 			pending = [];
 			pendingBytes = 0;
 		};
-		for (const line of source.lines()) {
+		const add = (line: string): void => {
 			const bytes = Buffer.byteLength(line);
 			hash.update(line);
 			bodyBytes += bytes;
 			pending.push(line);
 			pendingBytes += bytes;
-			if (pendingBytes >= RECORD_WINDOW_BYTES) {
-				flush();
-				if (Date.now() > deadline) throw new UnsentRecordOutOfTimeError();
-			}
-		}
+			if (pendingBytes < RECORD_WINDOW_BYTES) return;
+			flush();
+			if (Date.now() > deadline) throw new UnsentRecordOutOfTimeError();
+		};
+		if (source.form === "tail") for (const line of source.head?.() ?? []) add(line);
+		const headBytes = bodyBytes;
+		for (const line of source.lines()) add(line);
 		flush();
 		const trailer: UnsentRecordTrailer = {
 			ompUnsentRecord: 1,
@@ -186,6 +231,7 @@ export function writeUnsentRecord(
 			form: source.form,
 			basis: source.basis,
 			editsOwed: source.editsOwed,
+			headBytes,
 			bodyBytes,
 			bodySha256: hash.digest("hex"),
 			pid: process.pid,
@@ -228,15 +274,60 @@ export function unsentRecordsOf(dir: string, sessionFile: string): string[] {
 		.map(name => path.join(dir, name));
 }
 
+/** Whether the process `pid` exists: a signal 0 to one that does not fails with ESRCH. */
+function processExists(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+/**
+ * Delete the temporary record files of `sessionFile` in `dir` that an exit left when it died while it wrote them: their
+ * process is gone, and nothing wrote them for {@link PARTIAL_UNWRITTEN_MS}. Never throws.
+ */
+function deleteDeadPartials(dir: string, sessionFile: string): void {
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch {
+		return;
+	}
+	const prefix = `${recordKey(sessionFile)}-`;
+	for (const name of names) {
+		if (!name.startsWith(prefix) || !name.endsWith(".partial")) continue;
+		// `${time}-${pid}-${n}` after the key.
+		const pid = Number(name.slice(prefix.length).split("-")[1]);
+		if (!Number.isSafeInteger(pid) || pid <= 0 || processExists(pid)) continue;
+		const file = path.join(dir, name);
+		try {
+			if (Date.now() - fs.statSync(file).mtimeMs < PARTIAL_UNWRITTEN_MS) continue;
+			fs.rmSync(file, { force: true });
+			logger.warn("Deleted the partial exit record of a process that died while it wrote it", {
+				sessionFile,
+				record: file,
+			});
+		} catch (error) {
+			if (!isEnoent(error))
+				logger.warn("Could not delete the partial exit record of a process that is gone", {
+					record: file,
+					error: toError(error).message,
+				});
+		}
+	}
+}
+
 /** A record read back in full: its trailer checked against its body's length and SHA-256. */
 interface UnsentRecord {
 	readonly file: string;
 	readonly trailer: UnsentRecordTrailer;
 	/**
-	 * The body's lines from its byte `from` on, read from the record again at each pass, one window at a time; the
-	 * first is the rest of a line when `from` is inside one.
+	 * The body's lines from its byte `from` on, up to its byte `to`, read from the record again at each pass, one
+	 * window at a time; the first is the rest of a line when `from` is inside one.
 	 */
-	lines(from?: number): Iterable<Uint8Array>;
+	lines(from?: number, to?: number): Iterable<Uint8Array>;
 	/** Whether the body holds `bytes` at `offset`. */
 	holds(fd: number, offset: number, bytes: Uint8Array): boolean;
 	/** Whether a character of the body starts at `offset`: no UTF-8 continuation byte is there. */
@@ -270,21 +361,27 @@ async function readUnsentRecord(file: string): Promise<UnsentRecord | string> {
 		return "its length is not the one its trailer gives";
 	const hash = new Bun.CryptoHasher("sha256");
 	const reader = Bun.file(file).slice(0, trailer.bodyBytes).stream();
-	for await (const chunk of reader) hash.update(chunk);
+	const turn = loopTurns();
+	for await (const chunk of reader) {
+		hash.update(chunk);
+		await turn();
+	}
 	if (hash.digest("hex") !== trailer.bodySha256) return "its body is not the one its trailer gives";
 	if (trailer.form === "tail" && trailer.basis.kind !== "held" && trailer.basis.kind !== "size")
 		return "its tail follows no stored transcript it names";
+	if (trailer.headBytes > 0 && trailer.form !== "tail") return "a whole record holds a head";
+	if (trailer.headBytes > trailer.bodyBytes) return "its head is longer than its body";
 	return {
 		file,
 		trailer,
-		lines: (from = 0) => ({
+		lines: (from = 0, to = trailer.bodyBytes) => ({
 			*[Symbol.iterator]() {
 				const bodyFd = fs.openSync(file, "r");
 				try {
 					let at = from;
 					let carry: Buffer = Buffer.alloc(0);
-					while (at < trailer.bodyBytes) {
-						const window = Buffer.alloc(Math.min(RECORD_WINDOW_BYTES, trailer.bodyBytes - at));
+					while (at < to) {
+						const window = Buffer.alloc(Math.min(RECORD_WINDOW_BYTES, to - at));
 						const read = fs.readSync(bodyFd, window, 0, window.byteLength, at);
 						if (read === 0) throw new Error(`The record ${file} ended before its body did`);
 						at += read;
@@ -343,17 +440,20 @@ type StoredAgainstRecord =
 	  };
 
 /**
- * Read the stored transcript at `sessionFile` in parts, comparing its bytes from `at` on with `record`'s body as it
- * goes: `at` is 0 for a whole record, the length of the transcript a tail follows for a tail.
+ * Read the stored transcript at `sessionFile` in parts, comparing its bytes from `at` on with `record`'s body from its
+ * byte `bodyAt` on as it goes: `at` and `bodyAt` are 0 for a whole record; for a tail, `at` is the length of the
+ * transcript it follows and `bodyAt` the length of its head.
  */
 async function readStoredAgainst(
 	sessionFile: string,
 	storage: SessionStorage,
 	record: UnsentRecord,
 	at = 0,
+	bodyAt = 0,
 ): Promise<StoredAgainstRecord> {
 	try {
 		return await retryRacedRead(async () => {
+			const turn = loopTurns();
 			const hash = new Bun.CryptoHasher("sha256");
 			const base = new Bun.CryptoHasher("sha256");
 			const bodyFd = fs.openSync(record.file, "r");
@@ -366,8 +466,9 @@ async function readStoredAgainst(
 					const inBase = Math.min(item.byteLength, Math.max(0, at - size));
 					if (inBase > 0) base.update(item.subarray(0, inBase));
 					if (prefix && inBase < item.byteLength)
-						prefix = record.holds(bodyFd, size + inBase - at, item.subarray(inBase));
+						prefix = record.holds(bodyFd, bodyAt + size + inBase - at, item.subarray(inBase));
 					size += item.byteLength;
+					await turn();
 				}
 			} finally {
 				fs.closeSync(bodyFd);
@@ -432,14 +533,14 @@ async function storeWhole(record: UnsentRecord, sessionFile: string, storage: Se
 }
 
 /**
- * How many bytes of the tail `record` the store holds after the transcript the tail follows, or `undefined` when the
- * stored transcript does not begin with that one (by its digest, or by its length and header), or goes on past it
- * with bytes that do not begin the tail.
+ * How many bytes of the tail `record` (past its head) the store holds after the transcript the tail follows, or
+ * `undefined` when the stored transcript does not begin with that one (by its digest, or by its length and header), or
+ * goes on past it with bytes that do not begin the tail.
  */
 async function tailLanded(record: UnsentRecord, sessionFile: string, storage: SessionStorage) {
-	const { basis, sessionId } = record.trailer;
+	const { basis, sessionId, headBytes } = record.trailer;
 	if (basis.kind !== "held" && basis.kind !== "size") return undefined;
-	const stored = await readStoredAgainst(sessionFile, storage, record, basis.size);
+	const stored = await readStoredAgainst(sessionFile, storage, record, basis.size, headBytes);
 	if (stored.kind === "absent" || stored.size < basis.size || !stored.prefix) return undefined;
 	const follows =
 		basis.kind === "held"
@@ -450,14 +551,17 @@ async function tailLanded(record: UnsentRecord, sessionFile: string, storage: Se
 
 /**
  * Append the part of the tail `record` the store does not hold yet to the stored transcript at `sessionFile` (see the
- * module's comment). Returns why the record is kept, or `undefined` once the store holds the tail after the transcript
- * it follows.
+ * module's comment); its head is not appended. Returns why the record is kept, or `undefined` once the store holds the
+ * tail after the transcript it follows.
  */
 async function storeTail(record: UnsentRecord, sessionFile: string, storage: SessionStorage) {
+	const { headBytes, bodyBytes } = record.trailer;
+	const tailBytes = bodyBytes - headBytes;
 	const landed = await tailLanded(record, sessionFile, storage);
 	if (landed === undefined) return ANOTHER_WRITERS;
-	if (landed === record.trailer.bodyBytes) return undefined;
-	if (!record.startsCharAt(landed))
+	if (landed === tailBytes) return undefined;
+	const from = headBytes + landed;
+	if (!record.startsCharAt(from))
 		return "Kept an exit record of unsaved session entries: the stored transcript ends inside a character of it";
 	const writer = storage.openWriter(sessionFile, {
 		flags: "a",
@@ -467,11 +571,13 @@ async function storeTail(record: UnsentRecord, sessionFile: string, storage: Ses
 		// Whole lines, the first of them the rest of the line the store ends inside, at most a window per append.
 		let chunk: Uint8Array[] = [];
 		let bytes = 0;
-		for (const line of record.lines(landed)) {
+		const turn = loopTurns();
+		for (const line of record.lines(from)) {
 			chunk.push(line);
 			bytes += line.byteLength;
 			if (bytes < RECORD_WINDOW_BYTES) continue;
 			await writer.append(Buffer.concat(chunk).toString("utf8"));
+			await turn();
 			chunk = [];
 			bytes = 0;
 		}
@@ -483,87 +589,222 @@ async function storeTail(record: UnsentRecord, sessionFile: string, storage: Ses
 		await writer.close();
 	}
 	await storage.drain(sessionFile);
-	return (await tailLanded(record, sessionFile, storage)) === record.trailer.bodyBytes
+	return (await tailLanded(record, sessionFile, storage)) === tailBytes
 		? undefined
 		: "Kept an exit record of unsaved session entries: the store does not hold it after its append";
 }
 
-/**
- * Store one record of `sessionFile` (see the module's comment). Returns whether the store now holds its body and the
- * record is gone.
- */
-async function storeUnsentRecord(file: string, sessionFile: string, storage: SessionStorage): Promise<boolean> {
-	const record = await readUnsentRecord(file);
-	if (typeof record === "string") {
-		logger.warn("Kept an exit record of unsaved session entries that is not whole", { record: file, why: record });
-		return false;
-	}
+/** The title slot and header a record's body begins with: a tail's head, or a whole record's first lines. */
+interface RecordHead {
+	readonly slot: SessionTitleUpdate | undefined;
+	readonly header: SessionHeader;
+}
+
+/** The head `record` holds, or `undefined` for a tail without one, or a head that is no header of its session. */
+function readRecordHead(record: UnsentRecord): RecordHead | undefined {
 	const { trailer } = record;
-	if (trailer.sessionFile !== sessionFile) return false;
-	const release = storage.acquireSessionClaim
-		? await storage.acquireSessionClaim(trailer.sessionId, sessionFile)
-		: () => {};
-	if (!release) {
-		logger.warn("Kept an exit record of unsaved session entries: another live process holds the session", {
-			sessionFile,
-			record: file,
-		});
-		return false;
+	if (trailer.form === "tail" && trailer.headBytes === 0) return undefined;
+	const lines: string[] = [];
+	for (const line of record.lines(0, trailer.form === "tail" ? trailer.headBytes : trailer.bodyBytes)) {
+		lines.push(Buffer.from(line).toString("utf8"));
+		if (lines.length === 2) break;
 	}
+	const slot = lines[0] === undefined ? undefined : parseTitleSlotLine(lines[0]);
+	let header: unknown;
 	try {
-		await storage.refresh?.({ paths: [sessionFile] });
-		const kept =
-			trailer.form === "tail"
-				? await storeTail(record, sessionFile, storage)
-				: await storeWhole(record, sessionFile, storage);
-		if (kept !== undefined) {
-			logger.warn(kept, { sessionFile, record: file });
-			return false;
-		}
-		fs.rmSync(file, { force: true });
-		logger.warn("Stored the session entries an earlier exit kept", {
-			sessionFile,
-			sessionId: trailer.sessionId,
-			reason: trailer.reason,
-			form: trailer.form,
-			writtenAt: trailer.writtenAt,
-			bytes: trailer.bodyBytes,
-		});
-		if (trailer.editsOwed)
-			logger.warn("The in-place edits of stored session lines an earlier exit could not keep were not stored", {
-				sessionFile,
-				sessionId: trailer.sessionId,
-				record: file,
-			});
-		return true;
-	} finally {
-		release();
+		header = JSON.parse((slot ? lines[1] : lines[0]) ?? "");
+	} catch {
+		return undefined;
 	}
+	const { type: kind, id } = (header ?? {}) as { type?: unknown; id?: unknown };
+	if (kind !== "session" || id !== trailer.sessionId) return undefined;
+	return { slot: titleUpdateFromSlot(slot), header: header as SessionHeader };
 }
 
 /**
- * Store the records of `sessionFile` in `dir`, oldest first, before the session loads. Never rejects: a record that
- * cannot be stored stays, and the log names it.
+ * The head of an exit record whose entries the store now holds, for the session the open loads: it takes the header
+ * and, unless the stored title slot was written after this one, the title, holds them in memory from its load on,
+ * and owes the whole write that stores them. {@link taken} deletes the record once the session holds the head; a
+ * record whose head no session took stays, and the next open gives it again.
  */
-export async function storeUnsentRecords(dir: string, sessionFile: string, storage: SessionStorage): Promise<void> {
+export interface KeptHead extends RecordHead {
+	readonly record: string;
+	readonly sessionId: string;
+	readonly writtenAt: string;
+	taken(): void;
+}
+
+/** What the exit records of a session give the session an open loads ({@link storeUnsentRecords}). */
+export interface KeptHeads {
+	readonly head?: KeptHead;
+	/**
+	 * The stop of the request capture that the newest record the store could not take holds (or the head of an older
+	 * record {@link head} replaced), with that record: the session holds it in memory, and the record stays.
+	 */
+	readonly stop?: {
+		readonly record: string;
+		readonly sessionId: string;
+		readonly reason: NonNullable<SessionHeader["requestCaptureStop"]>;
+	};
+}
+
+/**
+ * What storing one record came to: `stored` once the store holds it (a record with a head stays for its session to
+ * take), `left` for a record with a head that an open that only reads leaves, with the records after it; `record`, the
+ * record as read back, when it is whole.
+ */
+interface RecordOutcome {
+	readonly record: UnsentRecord | undefined;
+	readonly stored: boolean;
+	readonly left?: boolean;
+}
+
+/** Store one record of `sessionFile` (see the module's comment). A record without a head goes once the store holds it. */
+async function storeUnsentRecord(
+	file: string,
+	sessionFile: string,
+	storage: SessionStorage,
+	readOnly: boolean,
+): Promise<RecordOutcome> {
+	const record = await readUnsentRecord(file);
+	if (typeof record === "string") {
+		logger.warn("Kept an exit record of unsaved session entries that is not whole", { record: file, why: record });
+		return { record: undefined, stored: false };
+	}
+	const { trailer } = record;
+	if (trailer.sessionFile !== sessionFile) return { record: undefined, stored: false };
+	if (readOnly && trailer.headBytes > 0) {
+		logger.warn("Left an exit record that holds a session head, and the records after it, for an open that writes", {
+			sessionFile,
+			record: file,
+		});
+		return { record, stored: false, left: true };
+	}
+	try {
+		const release = storage.acquireSessionClaim
+			? await storage.acquireSessionClaim(trailer.sessionId, sessionFile)
+			: () => {};
+		if (!release) {
+			logger.warn("Kept an exit record of unsaved session entries: another live process holds the session", {
+				sessionFile,
+				record: file,
+			});
+			return { record, stored: false };
+		}
+		try {
+			await storage.refresh?.({ paths: [sessionFile] });
+			const kept =
+				trailer.form === "tail"
+					? await storeTail(record, sessionFile, storage)
+					: await storeWhole(record, sessionFile, storage);
+			if (kept !== undefined) {
+				logger.warn(kept, { sessionFile, record: file });
+				return { record, stored: false };
+			}
+		} finally {
+			release();
+		}
+	} catch (error) {
+		logger.warn("Kept an exit record of unsaved session entries: storing it failed", {
+			sessionFile,
+			record: file,
+			error: toError(error).message,
+		});
+		return { record, stored: false };
+	}
+	if (trailer.headBytes === 0) fs.rmSync(file, { force: true });
+	logger.warn("Stored the session entries an earlier exit kept", {
+		sessionFile,
+		sessionId: trailer.sessionId,
+		reason: trailer.reason,
+		form: trailer.form,
+		head: trailer.headBytes > 0,
+		writtenAt: trailer.writtenAt,
+		bytes: trailer.bodyBytes - trailer.headBytes,
+	});
+	if (trailer.editsOwed)
+		logger.warn("The in-place edits of stored session lines an earlier exit could not keep were not stored", {
+			sessionFile,
+			sessionId: trailer.sessionId,
+			record: file,
+		});
+	return { record, stored: true };
+}
+
+/**
+ * Store the records of `sessionFile` in `dir`, oldest first, before the session loads, once the temporary files of
+ * exits that died while they wrote them are gone. Never rejects: a record that cannot be stored stays, and the log
+ * names it. Returns what the records give the session the open loads: the head of the newest record whose entries
+ * the store now holds (an older one goes, and only its stop still counts), and the stop of the request capture of the
+ * newest record the store could not take. An open that only reads (`readOnly`) gets neither: it stops at the first
+ * record with a head, which it leaves, with the ones after it, for an open that writes.
+ */
+export async function storeUnsentRecords(
+	dir: string,
+	sessionFile: string,
+	storage: SessionStorage,
+	options?: { readOnly?: boolean },
+): Promise<KeptHeads> {
+	const readOnly = options?.readOnly === true;
+	deleteDeadPartials(dir, sessionFile);
 	let files: string[];
 	try {
 		files = unsentRecordsOf(dir, sessionFile);
 	} catch (error) {
 		logger.warn("Could not list the exit records of unsaved session entries", { dir, error: toError(error).message });
-		return;
+		return {};
 	}
+	let newest: { record: UnsentRecord; head: RecordHead } | undefined;
+	let stop: KeptHeads["stop"];
+	const noteStop = (record: UnsentRecord, head: RecordHead | undefined): void => {
+		const reason = head?.header.requestCaptureStop;
+		if (reason) stop = { record: record.file, sessionId: record.trailer.sessionId, reason };
+	};
 	for (const file of files) {
+		let outcome: RecordOutcome;
 		try {
-			await storeUnsentRecord(file, sessionFile, storage);
+			outcome = await storeUnsentRecord(file, sessionFile, storage, readOnly);
 		} catch (error) {
-			logger.warn("Kept an exit record of unsaved session entries: storing it failed", {
+			logger.warn("Kept an exit record of unsaved session entries: reading it failed", {
 				sessionFile,
 				record: file,
 				error: toError(error).message,
 			});
+			continue;
 		}
+		if (outcome.left) break;
+		const { record } = outcome;
+		if (readOnly || !record) continue;
+		if (!outcome.stored) {
+			noteStop(record, readRecordHead(record));
+			continue;
+		}
+		if (record.trailer.headBytes === 0) continue;
+		const head = readRecordHead(record);
+		if (!head) {
+			fs.rmSync(record.file, { force: true });
+			logger.warn("Stored the entries of an exit record whose head is no header of its session; the head is lost", {
+				sessionFile,
+				record: record.file,
+			});
+			continue;
+		}
+		if (newest) {
+			noteStop(newest.record, newest.head);
+			fs.rmSync(newest.record.file, { force: true });
+		}
+		newest = { record, head };
 	}
+	if (!newest) return stop ? { stop } : {};
+	const { record, head } = newest;
+	const kept: KeptHead = {
+		...head,
+		record: record.file,
+		sessionId: record.trailer.sessionId,
+		writtenAt: record.trailer.writtenAt,
+		taken: () => fs.rmSync(record.file, { force: true }),
+	};
+	return stop ? { head: kept, stop } : { head: kept };
 }
 
 /**
