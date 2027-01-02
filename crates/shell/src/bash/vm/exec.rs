@@ -801,7 +801,7 @@ fn zsh_return_flow(
 			FrameKind::Function { .. } | FrameKind::Script { what: ScriptKind::Source, .. }
 		)
 	});
-	if status != 0 && !ignore_errexit && returns {
+	if status != 0 && !ignore_errexit && (returns || true) {
 		// zsh `execlist` after `return N` (N ≠ 0): a failed command. The
 		// ZERR trap runs inside the function, the options it left decide
 		// (`ERR_EXIT`: the `EXIT` trap in effect, the function's own, then
