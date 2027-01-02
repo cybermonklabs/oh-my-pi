@@ -6786,7 +6786,9 @@ export class SessionManager {
 				// outcome settles: by the next write of the path, a retry, or close.
 				if (receipts && err instanceof SessionWriteOutcomeUnknownError && err.handle) {
 					this.#noteDiskFailure(err);
-					const settledLater = err.handle.outcome.then(confirm, fail);
+					const settledLater = err.handle.outcome.then(confirm, (expired: unknown) =>
+						expired instanceof SessionWriteOutcomeUnknownError ? confirm() : fail(expired),
+					);
 					this.#unknownAppends.add(settledLater);
 					void settledLater.finally(() => this.#unknownAppends.delete(settledLater));
 					return;
