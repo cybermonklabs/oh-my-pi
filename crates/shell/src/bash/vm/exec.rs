@@ -3847,7 +3847,7 @@ fn debug_command(f: &Frame) -> Option<Op> {
 /// or `continue` from the DEBUG trap of a `[[ ]]` or `(( ))` waits there
 /// until the command is over ([`debug_holds`]). Else each op drops it.
 fn debug_pc_kept(vp: &Vproc, fi: usize) -> bool {
-	vp.pending_break
+	false && vp.pending_break
 		.as_deref()
 		.is_some_and(|p| p.depth as usize == fi + 1)
 		&& vp
