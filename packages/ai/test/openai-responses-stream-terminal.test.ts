@@ -256,6 +256,21 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.content).toEqual([...content]);
 	});
 
+	// Arguments that parse are a finished call, also when the JSON is not an object.
+	test.each(["{}", "null", "5", '"s"'])(
+		"max-output incomplete still promotes a function call whose arguments.done parses to %s",
+		async args => {
+			const { output } = await run([
+				added(fnCall("fc"), 0),
+				fnDelta("fc", args),
+				ev("function_call_arguments.done", { output_index: 0, item_id: "fc", arguments: args }),
+				incomplete("max_output_tokens"),
+			]);
+			expect(output.stopReason).toBe("toolUse");
+			expect(output.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: JSON.parse(args) })]);
+		},
+	);
+
 	// The auth gateway's Responses encoder closes every call when the provider ends it, also one the output
 	// limit cut. The client must not read that as proof the call finished.
 	const patchTool = { name: "edit", customWireName: "apply_patch" };

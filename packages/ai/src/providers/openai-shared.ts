@@ -5097,7 +5097,8 @@ function provesFinished(call: ToolCall): boolean {
 		if (pending.customWireName !== undefined) return true;
 		// A blank arguments-done leaves the streamed text in place and proves nothing: that text must be whole.
 		if (rawArguments !== undefined && classifyJsonPrefix(rawArguments) !== "complete") return false;
-		return !("__parseError" in pending.arguments);
+		// JSON that is not an object (`null`, `5`, `"s"`) parses, carries no diagnostic, and proves the call finished.
+		return !(isRecord(pending.arguments) && "__parseError" in pending.arguments);
 	}
 	if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 	return classifyJsonPrefix(rawArguments) === "complete";

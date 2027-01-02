@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-bootstrap";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
@@ -43,6 +44,8 @@ interface ContextOptions {
 	classifyMultiplexer?: (env: NodeJS.ProcessEnv) => MultiplexerId | null;
 	activeProfile?: string | null;
 	activeModel?: { provider: string; id: string };
+	/** The model the session asked for, when it differs from the route serving it. */
+	requestedModel?: ReturnType<typeof buildModel>;
 	agentDir?: string;
 	configFiles?: readonly string[];
 	settings?: Pick<Settings, "getAgentDir" | "getConfigFiles">;
@@ -66,6 +69,7 @@ function createContext(options: ContextOptions = {}) {
 		sessionId: "parent-session-id",
 		agent: { promptCacheKey: options.promptCacheKey },
 		model: options.activeModel ?? { provider: "provider", id: "model" },
+		requestedModel: options.requestedModel,
 		configuredThinkingLevel: () => options.thinkingLevel,
 	};
 	const launchTerminal = vi.fn(async (request: TerminalLaunchRequest): Promise<TerminalLaunchResult> => ({
@@ -225,6 +229,28 @@ describe("/fork terminal placement", () => {
 		]);
 		expect(ctx.showStatus).toHaveBeenCalledTimes(1);
 		expect(session.fork).not.toHaveBeenCalled();
+	});
+
+	it("asks the child for the requested model with its upstream pin", async () => {
+		const pinned = buildModel({
+			id: "z-ai/glm-4.7",
+			name: "GLM 4.7",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+			compat: { openRouterRouting: { only: ["cerebras"], order: ["cerebras"] } },
+		});
+		const { controller, launched } = createContext({
+			activeModel: { provider: "openrouter", id: "z-ai/glm-4.7" },
+			requestedModel: pinned,
+		});
+		await controller.handleForkCommand("pane");
+		expect(flagValue(launched().app, "--model")).toBe("openrouter/z-ai/glm-4.7@cerebras");
 	});
 
 	it("places a fork from a Herdr desktop terminal through the Herdr provider", async () => {

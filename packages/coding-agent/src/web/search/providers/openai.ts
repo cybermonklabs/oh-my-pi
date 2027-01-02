@@ -71,8 +71,74 @@ function responsesEndpoint(baseUrl: string): string {
 }
 
 /**
- * Structured fields from an OpenAI error body. The free-form `message` is
- * dropped because OpenAI echoes (masked) API keys in 401 messages.
+ * The `type` and `code` values of an OpenAI error body that an HTTP error's message names: the types and codes that
+ * OpenAI's error-code guide (https://developers.openai.com/api/docs/guides/error-codes) names; the Responses error
+ * code `server_error`; `invalid_api_key`, the code of a rejected key; `cyber_policy`, the code of OpenAI's
+ * cybersecurity refusal (`isCyberPolicyRefusal`); and the types that omp's own auth gateway writes
+ * (`classifyGatewayError`, and `permission_error` of its server). Any other value, whatever its shape (a credential
+ * or a private id can look like a machine token), stays out of the message.
+ */
+const KNOWN_ERROR_VALUES: Readonly<Record<string, true>> = {
+	// Types.
+	invalid_request_error: true,
+	insufficient_quota: true,
+	rate_limit_error: true,
+	service_unavailable_error: true,
+	authentication_error: true,
+	permission_error: true,
+	upstream_error: true,
+	// Codes.
+	invalid_api_key: true,
+	model_not_found: true,
+	credit_balance_exhausted: true,
+	rate_limit_exceeded: true,
+	slow_down: true,
+	organization_spend_limit_exceeded: true,
+	project_spend_limit_exceeded: true,
+	api_key_spend_limit_exceeded: true,
+	organization_usage_limit_exceeded: true,
+	server_error: true,
+	server_is_overloaded: true,
+	invalid_prompt: true,
+	invalid_json_schema: true,
+	unsupported_parameter: true,
+	context_length_exceeded: true,
+	invalid_encrypted_content: true,
+	compaction_model_incompatible: true,
+	saved_prompts_deprecated: true,
+	previous_response_not_found: true,
+	websocket_connection_limit_reached: true,
+	misalignment_policy_violation: true,
+	cyber_policy: true,
+};
+
+/** The request fields that {@link buildRequestBody} sends: the only `param` values the message names. */
+const SENT_FIELDS: Readonly<Record<string, true>> = {
+	model: true,
+	instructions: true,
+	input: true,
+	tools: true,
+	"tools[0]": true,
+	"tools[0].type": true,
+	"tools[0].external_web_access": true,
+	"tools[0].filters": true,
+	"tools[0].filters.allowed_domains": true,
+	tool_choice: true,
+	"tool_choice.type": true,
+	include: true,
+	"include[0]": true,
+	store: true,
+	reasoning: true,
+	"reasoning.effort": true,
+	"reasoning.mode": true,
+	max_output_tokens: true,
+};
+
+/**
+ * Structured fields from an OpenAI error body, each named only when its value is one this provider knows
+ * ({@link KNOWN_ERROR_VALUES}, and {@link SENT_FIELDS} for `param`). The free-form `message` is dropped because
+ * OpenAI echoes (masked) API keys in 401 messages; the body is the provider's (or a proxy's) text, not omp's, so
+ * nothing else of it reaches the message that the model and the log read.
  */
 function errorDetail(bodyText: string): string {
 	let parsed: unknown;
@@ -85,7 +151,8 @@ function errorDetail(bodyText: string): string {
 	if (!error) return "";
 	const fields = (["type", "code", "param"] as const).flatMap(field => {
 		const value = error[field];
-		return typeof value === "string" && value.trim() ? [`${field}=${value.trim()}`] : [];
+		const known = field === "param" ? SENT_FIELDS : KNOWN_ERROR_VALUES;
+		return typeof value === "string" && Object.hasOwn(known, value) ? [`${field}=${value}`] : [];
 	});
 	return fields.length > 0 ? `: ${fields.join(", ")}` : "";
 }
