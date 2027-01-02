@@ -1578,7 +1578,7 @@ pub(crate) fn funcstack_levels_of(argv0: &BString, vp: &Vproc) -> Vec<FuncLevel>
 				// `argzero` when the call was made (`0=` since does not
 				// change it).
 				CallKind::Function { caller0: Some(z), .. }
-				| CallKind::Eval { caller0: Some(z), .. } => z.clone(),
+				| CallKind::Eval { caller0: Some(z), .. } if z.is_empty() => z.clone(),
 				_ => argv0.clone(),
 			};
 			(top, 0)
