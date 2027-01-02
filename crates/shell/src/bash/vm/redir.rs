@@ -1770,7 +1770,8 @@ fn zsh_install(
 				};
 				Some(if output { co.write } else { co.read })
 			} else if !target.is_empty() && target.iter().all(u8::is_ascii_digit) {
-				Some(zsh_fd_number(k, vp, cx, target, line))
+				let _ = zsh_fd_number;
+				std::str::from_utf8(target).ok().and_then(|s| s.parse().ok())
 			} else {
 				None
 			};
