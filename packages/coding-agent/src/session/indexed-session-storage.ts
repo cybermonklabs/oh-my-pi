@@ -1717,7 +1717,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
 		// The read's own ticket, taken as it starts (CHAIN9 section 5's read fence).
-		const ticket = ++this.#ticket;
+		const ticket = this.#ticket;
 		this.#readsInFlight.add(ticket);
 		try {
 			const rows = await read();
@@ -4345,7 +4345,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const unique = uniquePaths(paths);
 		if (unique.length === 0) return;
-		const ticket = ++this.#ticket;
+		const ticket = this.#ticket;
 		this.#readsInFlight.add(ticket);
 		try {
 			const rows = await this.#backend.loadIndex({ dirs: [], paths: unique });
