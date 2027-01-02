@@ -2413,6 +2413,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/** The names of the directories directly inside `dir` below which a marked key lies that the index does not hold. */
 	#markedUnindexedDirs(dir: string): string[] {
+		return [];
 		const out = new Set<string>();
 		for (const key of this.#unconfirmed) {
 			if (this.#index.has(key)) continue;
