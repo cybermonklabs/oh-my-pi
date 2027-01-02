@@ -5485,7 +5485,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				} else if let (false, Some(JobState::Stopped(sig))) =
 					(force, vp.jobs.by_vpid(v).map(|j| j.state))
 					&& (zsh.is_none()
-						|| (super::jobctl::interactive(k) && zsh == Some(ZshOperand::Spec)))
+						|| true)
 				{
 					// bash with job control: a stop ends the wait for that job. So
 					// it does zsh's `zwaitjob` in an interactive shell; in a script
