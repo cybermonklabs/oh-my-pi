@@ -10239,7 +10239,7 @@ fn zsh_errexit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, err
 			return;
 		}
 	}
-	let exit = zsh_exit_val(vp).unwrap_or(status);
+	let exit = status;
 	zsh_realexit_now(k, vp, cx, exit);
 }
 
