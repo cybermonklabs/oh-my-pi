@@ -3329,7 +3329,7 @@ export class SessionMaintenance {
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
-		this.#expireCompactionFailures(contextTokens, contextWindow);
+		this.#expireCompactionFailures(contextTokens);
 		if (this.#compactionFailed()) {
 			// The recovery band is the chain's (`#compactionWindow`), as the failed pass measured it, whatever window the
 			// caller sizes with: with auto-compaction off the pre-prompt pass gives the active model's.
@@ -3513,10 +3513,13 @@ export class SessionMaintenance {
 	 * Where that lies past the window (the default trigger leaves less than a quarter of itself above it below a
 	 * window of about 860k), the try comes halfway from the failure to the window instead, but no nearer the failure
 	 * than {@link SPECULATION_LEAD_MIN_TOKENS} (or the quarter, when that is less): a pass that failed at or past the
-	 * window is not tried again at every step.
+	 * window is not tried again at every step. The ceiling and the window are the chain's (`#compactionWindow`), as the
+	 * failed pass measured them, whatever window the caller sizes with.
 	 */
-	#expireCompactionFailures(contextTokens: number, contextWindow: number): void {
-		if (contextWindow <= 0 || !Number.isFinite(contextTokens)) return;
+	#expireCompactionFailures(contextTokens: number): void {
+		if (!Number.isFinite(contextTokens) || (!this.#failedSpeculations && !this.#compactionFailed())) return;
+		const contextWindow = this.#compactionWindow;
+		if (contextWindow <= 0) return;
 		const growth = Math.ceil(
 			COMPACTION_RETRY_GROWTH * resolveThresholdTokens(contextWindow, this.#compactionSettings),
 		);
@@ -4683,7 +4686,7 @@ export class SessionMaintenance {
 				coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage),
 				this.#estimateStoredContextTokens(),
 			);
-		this.#expireCompactionFailures(contextTokens, contextWindow);
+		this.#expireCompactionFailures(contextTokens);
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
 		// the threshold says. One still summarizing leaves this turn on the old, still warm, context.
 		if (this.#speculation?.bridge && this.#speculation.armed && !this.#compactionFailed()) {
@@ -7715,7 +7718,7 @@ export class SessionMaintenance {
 			if (deadEnd) return deadEnd;
 			// A method whose speculation failed for good gets another try once the context grew well past it.
 			if (options.triggerContextTokens !== undefined) {
-				this.#expireCompactionFailures(options.triggerContextTokens, this.#model?.contextWindow ?? 0);
+				this.#expireCompactionFailures(options.triggerContextTokens);
 			}
 		}
 		if (this.#usesExperimentalContextManagement()) {
