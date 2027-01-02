@@ -1204,7 +1204,8 @@ pub(super) fn exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status
 /// redirections of the compound commands it runs in are still in effect;
 /// the trap's end exits. `errexit` leaves through [`zsh_errexit`].
 fn zsh_exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, jump: Jump) {
-	leave_shell(k, vp, cx, status, jump, vp.mode.dialect() == Dialect::Zsh);
+	// MUTANT: zexit runs the EXIT trap after the unwind.
+	leave_shell(k, vp, cx, status, jump, false);
 }
 
 /// [`exit_shell`]; `here`: the `EXIT` trap starts above the frames, as
