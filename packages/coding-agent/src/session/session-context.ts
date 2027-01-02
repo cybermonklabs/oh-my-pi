@@ -426,6 +426,9 @@ function retainedUserTextBlock(
 	let i = end - 1;
 	for (; i >= start; i--) {
 		const entry = path[i];
+		// A custom message that opens no user turn holds no prompt the user wrote: a cold one says so from the mark it
+		// took as it went cold, reading no record back, and this walk passes over every custom message since the reset.
+		if (customMessageOpensUserTurn(entry) === false) continue;
 		const message =
 			entry.type === "message"
 				? entry.message
