@@ -700,6 +700,18 @@ function answer(
 		const found = id === undefined ? undefined : (block.receipts.get(id) ?? server.receipts.get(id));
 		return reply(found ? [{ ...found }] : []);
 	}
+	// A fenced append's stop when its request has a receipt: the receipt's state cast to an integer, with a mark.
+	if (sql.startsWith(`SELECT CAST(pg_catalog.textcat('omp_receipt_found ', state) AS integer) FROM ${RECEIPTS} `)) {
+		const id = /'([0-9a-f]{32})'/.exec(sql)?.[1];
+		const found = id === undefined ? undefined : (block.receipts.get(id) ?? server.receipts.get(id));
+		if (!found) return reply([]);
+		throw Object.assign(new Error(`invalid input syntax for type integer: "omp_receipt_found ${found.state}"`), {
+			name: "PostgresError",
+			code: "ERR_POSTGRES_SERVER_ERROR",
+			errno: "22P02",
+			severity: "ERROR",
+		});
+	}
 	if (sql.startsWith(`INSERT INTO ${RECEIPTS} `)) {
 		// `done`: values id and result; a settle's `void`: the id, and nothing where a receipt is there.
 		const there = block.receipts.has(first) || server.receipts.has(first);
@@ -1101,6 +1113,13 @@ const RECEIPT_GATE_LITERAL = [
 		/^SELECT state, result FROM "public"\.omp_session_files_reqs WHERE request_id = '[0-9a-f]{32}'$/,
 	),
 ];
+/**
+ * In a fenced append's first round trip, after {@link RECEIPT_GATE_LITERAL}: the statement that stops the query when
+ * the request has a receipt, so no fence runs for it (CHAIN9 section 4).
+ */
+const RECEIPT_FOUND_LITERAL = expect.stringMatching(
+	/^SELECT CAST\(pg_catalog\.textcat\('omp_receipt_found ', state\) AS integer\) FROM "public"\.omp_session_files_reqs WHERE request_id = '[0-9a-f]{32}'$/,
+);
 /**
  * The delete of one released receipt, inside the next journal write's transaction right after its receipt gate, the id
  * written in (CHAIN9 section 4b; r6 section 13, 02:19Z).
@@ -1751,11 +1770,13 @@ describe("the lease", () => {
 		const [append, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		const [first, ...rest] = sqls(append);
-		// The receipt gate goes first, its id written in (CHAIN9 section 4), then the fence.
+		// The receipt gate goes first, its id written in (CHAIN9 section 4), then its stop for a receipt found, then
+		// the fence.
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; `;
 		expect(first?.startsWith(begun)).toBe(true);
 		expect(first?.slice(begun.length).split("; ")).toEqual([
 			...RECEIPT_GATE_LITERAL,
+			RECEIPT_FOUND_LITERAL,
 			FENCE_BOUND,
 			expect.stringMatching(HELD_LITERAL),
 			FENCE_RESET,
@@ -1805,11 +1826,13 @@ describe("the lease", () => {
 		const [refused, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		const [first, ...rest] = sqls(refused);
-		// The receipt gate goes first, its id written in (CHAIN9 section 4), then the fence.
+		// The receipt gate goes first, its id written in (CHAIN9 section 4), then its stop for a receipt found, then
+		// the fence.
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; `;
 		expect(first?.startsWith(begun)).toBe(true);
 		expect(first?.slice(begun.length).split("; ")).toEqual([
 			...RECEIPT_GATE_LITERAL,
+			RECEIPT_FOUND_LITERAL,
 			FENCE_BOUND,
 			expect.stringMatching(HELD_LITERAL),
 			FENCE_RESET,

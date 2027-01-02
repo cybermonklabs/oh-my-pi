@@ -1728,6 +1728,11 @@ interface ReceiptQueries {
 	readonly lockText: ((id: string) => string) | undefined;
 	/** PostgreSQL: `SELECT state, result` of `id`, a literal, for the append's first round trip. */
 	readonly readText: ((id: string) => string) | undefined;
+	/**
+	 * PostgreSQL: a statement that fails with {@link PG_RECEIPT_FOUND_MARK} when `id` has a receipt, a literal, so the
+	 * append's first round trip stops there and no fence after it runs (CHAIN9 section 4: a receipt decides first).
+	 */
+	readonly foundText: ((id: string) => string) | undefined;
 	/** `SELECT state, result` of `@id`. */
 	readonly read: Statement;
 	/** MySQL and MariaDB: an attempt's first statement, `INSERT IGNORE ... (@id, 'done')`. */
@@ -1741,6 +1746,12 @@ interface ReceiptQueries {
 	/** PostgreSQL: the delete of released receipts, the ids written in ({@link pgReceiptDeleteText}). */
 	readonly removeText: ((ids: readonly string[]) => string) | undefined;
 }
+
+/**
+ * The text {@link ReceiptQueries.foundText} casts to an integer when the request has a receipt. Its error, SQLSTATE
+ * 22P02, quotes the text in every message language, so it tells that stop from any other error of the round trip.
+ */
+const PG_RECEIPT_FOUND_MARK = "omp_receipt_found";
 
 /**
  * PostgreSQL: delete the released receipts `ids` from `receipts` (the relation as the store writes it), each id
@@ -4038,6 +4049,12 @@ function buildQueries(
 				readText:
 					adapter === "postgres"
 						? (id: string) => `SELECT state, result FROM ${receipts} WHERE request_id = '${id}'`
+						: undefined,
+				foundText:
+					adapter === "postgres"
+						? (id: string) =>
+								`SELECT CAST(pg_catalog.textcat('${PG_RECEIPT_FOUND_MARK} ', state) AS integer) FROM ${receipts} ` +
+								`WHERE request_id = '${id}'`
 						: undefined,
 				read: sql(`SELECT state, result FROM ${receipts} WHERE request_id = @id`),
 				reserve: mysql ? sql(`INSERT IGNORE INTO ${receipts} (request_id, state) VALUES (@id, 'done')`) : undefined,
@@ -7782,8 +7799,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * third. Within its bound the fence refuses as {@link #runFences} does,
 	 * and a fence whose wait passed it refuses the write the same way. A fence
 	 * of a session id that is not canonical runs as {@link #fencedTransaction}
-	 * runs it, its values bound, in round trips of its own. `packet` is as
-	 * {@link #fencedTransaction} takes it.
+	 * runs it, its values bound, in round trips of its own. A journal write's
+	 * receipt gate goes before the fence in the first round trip; when the
+	 * request has a receipt, {@link ReceiptQueries.foundText} stops that query
+	 * before the fence, and the receipt, read in a round trip of its own,
+	 * answers the request. `packet` is as {@link #fencedTransaction} takes it.
 	 */
 	async #appendTransaction(
 		fences: readonly LeaseFence[],
@@ -7816,6 +7836,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!text) return this.#fencedTransaction("append", fences, work, undefined, packet, journal);
 			after = [
 				...gate,
+				// A receipt decides first (CHAIN9 section 4): when the request has one, this statement stops the query
+				// before the fence, which could wait for a lock of the lease table past its bound.
+				...(journal && receipts.foundText ? [receipts.foundText(journal.id)] : []),
 				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
 				...text,
 				"SET LOCAL lock_timeout TO DEFAULT",
@@ -7851,6 +7874,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					journal?.hooks,
 				);
 			} catch (err) {
+				// `foundText` stopped the first round trip: the receipt, read on its own, answers the request.
+				if (journal && pgSqlstate(err) === "22P02" && toError(err).message.includes(PG_RECEIPT_FOUND_MARK)) {
+					const rows = (await this.#readOne("append", receipts.read, { id: journal.id })) as ReceiptRow[];
+					const found = storedReceipt(rows);
+					if (!found)
+						throw new ReceiptStoreFault(`the receipt of ${journal.id} stopped the append, and none is there`);
+					throw new ReceiptFound(found);
+				}
 				// In the first round trip only the fence waits for a lock.
 				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
@@ -10850,7 +10881,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * receipt is there, then reads it, within {@link LEASE_CLAIM_LOCK_BOUND_MS} of its start. It waits for an attempt
 	 * that holds the id's lock or key, so it never voids an attempt still running. `unknown` when it could not run in
 	 * time, lost its own reply (no commit proof of its own `COMMIT`), or met a store fault (an insert that inserted
-	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone.
+	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone, within
+	 * the same deadline.
 	 */
 	async settleRequest(request: SessionWriteRequest): Promise<RequestSettle> {
 		const id = request.id;
@@ -10875,10 +10907,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} catch (err) {
 			if (isReadOnlyRefusal(err)) {
 				try {
-					const rows = (await this.#exclusive(() =>
-						this.#readOne("settle", this.#q.receipts.read, { id }),
-					)) as ReceiptRow[];
-					const found = storedReceipt(rows);
+					const reading = this.#exclusive(() => this.#readOne("settle", this.#q.receipts.read, { id }));
+					reading.catch(() => undefined);
+					const rows = await beforeDeadline(reading, deadline, () => undefined);
+					if (rows === PAST_DEADLINE) {
+						return {
+							state: "unknown",
+							cause: new Error(
+								"SqlSessionStorage: the settle's read of the receipt did not answer by its deadline",
+							),
+						};
+					}
+					const found = storedReceipt(rows as ReceiptRow[]);
 					if (found) return this.#settled(request, found);
 				} catch (readErr) {
 					return { state: "unknown", cause: readErr };
