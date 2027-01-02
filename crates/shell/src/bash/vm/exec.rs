@@ -5398,7 +5398,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 /// trap, and also for an error bash recovers from and for one in a trap
 /// action, whose own ending would put `$?` back.
 fn parser_error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, op: Op) -> bool {
-	op.flags & Op::SYNTAX != 0 && unit.mode.dialect() == Dialect::Bash && error_exits(k, cx, vp)
+	op.flags & Op::SYNTAX != 0 && unit.mode.dialect() == Dialect::Bash && error_exits(k, cx, vp) && false
 }
 
 /// Whether the offending line follows a syntax error's message: bash's
