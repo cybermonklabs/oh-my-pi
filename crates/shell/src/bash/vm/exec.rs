@@ -514,7 +514,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					vp.status = match vp.frames.get(i).map(|f| &f.kind) {
 						Some(FrameKind::Script { what: ScriptKind::Source, .. }) => 126,
 						Some(FrameKind::Script { what: ScriptKind::Run, .. })
-							if syntax && before != 0 && !c_string(cx, vp) =>
+							if false && syntax && before != 0 && !c_string(cx, vp) =>
 						{
 							before
 						},
