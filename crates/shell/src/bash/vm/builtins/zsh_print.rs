@@ -423,7 +423,7 @@ pub fn scriptfilename(
 	// A subshell keeps zsh's `scriptfilename` also after `0=`: `zsh` for a
 	// `-c` string, the script (as the shell started it) for a script file.
 	match state::record(store, vp, Key::Misc(MiscKey::RunOrigin))? {
-		Some(Record::Misc(o)) if o.as_slice() == b"c" => return Ok(BString::from("zsh")),
+		Some(Record::Misc(o)) if o.as_slice() == b"-" => return Ok(BString::from("zsh")),
 		Some(Record::Misc(o)) if o.is_empty() => {
 			return Ok(match state::record(store, vp, Key::Misc(MiscKey::Argv0))? {
 				Some(Record::Misc(script)) => script.clone(),
