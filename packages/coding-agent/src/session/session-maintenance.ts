@@ -1216,6 +1216,7 @@ export class SessionMaintenance {
 			model: this.#model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 			retainedPrompts: this.#host.sessionManager.retainedPrompts,
+			branchPrefix: this.#host.sessionManager.branchPrefix,
 		};
 	}
 

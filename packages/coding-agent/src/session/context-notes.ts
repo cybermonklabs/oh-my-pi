@@ -33,6 +33,12 @@ function isContextNotesData(data: unknown): data is ContextNotesEntry {
 	);
 }
 
+/** The notebook revision `entry` holds when it is a valid one: each walk stops at the newest of these. */
+export function contextNotesRevisionOf(entry: SessionEntry): ContextNotesRevision | undefined {
+	if (!isContextNotesEntry(entry) || !isContextNotesData(entry.data)) return undefined;
+	return { text: entry.data.text, entryId: entry.id };
+}
+
 /**
  * Returns the latest valid notebook revision visible after the active context-reset boundary.
  * Invalid historical custom entries are ignored so a malformed journal record cannot mask an
@@ -40,8 +46,7 @@ function isContextNotesData(data: unknown): data is ContextNotesEntry {
  */
 export function getContextNotes(entries: readonly SessionEntry[]): ContextNotesRevision | undefined {
 	const revision = contextNotesEntriesRead(entries).at(-1);
-	if (!revision || !isContextNotesData(revision.data)) return undefined;
-	return { text: revision.data.text, entryId: revision.id };
+	return revision && contextNotesRevisionOf(revision);
 }
 
 /**
@@ -79,7 +84,11 @@ export function contextNotesReadAfter<T>(read: readonly T[], entry: SessionEntry
  * An absent or explicitly cleared notebook returns an empty string so callers add no context.
  */
 export function renderContextNotes(entries: readonly SessionEntry[]): string {
-	const notes = getContextNotes(entries);
+	return renderContextNotesRevision(getContextNotes(entries));
+}
+
+/** The context injection for `notes`: an empty string for none, or for an explicitly cleared notebook. */
+export function renderContextNotesRevision(notes: ContextNotesRevision | undefined): string {
 	if (!notes || notes.text.length === 0) return "";
 	return prompt.render(contextNotesPrompt, { notes: notes.text }).trim();
 }
