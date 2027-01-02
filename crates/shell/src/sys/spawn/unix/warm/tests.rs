@@ -46,6 +46,15 @@ fn python() -> Option<BString> {
 
 /// `PATH` and `HOME` from the test's environment, plus `vars`.
 fn env(vars: &[(&str, &str)]) -> EnvView {
+	let vars: Vec<(&str, &[u8])> = vars
+		.iter()
+		.map(|&(name, value)| (name, value.as_bytes()))
+		.collect();
+	env_bytes(&vars)
+}
+
+/// [`env`] with values that need not be UTF-8, such as a path.
+fn env_bytes(vars: &[(&str, &[u8])]) -> EnvView {
 	let mut pairs: Vec<(BString, BString)> = ["PATH", "HOME"]
 		.iter()
 		.filter_map(|name| {
@@ -56,7 +65,7 @@ fn env(vars: &[(&str, &str)]) -> EnvView {
 	pairs.extend(
 		vars
 			.iter()
-			.map(|(name, value)| ((*name).into(), (*value).into())),
+			.map(|&(name, value)| (name.into(), value.into())),
 	);
 	EnvView::new(pairs)
 }
@@ -179,14 +188,38 @@ print(sorted(vars(__main__)), __spec__ and __spec__.name, type(__loader__).__nam
 for s in (sys.stdin, sys.stdout, sys.stderr):
     print(s and (s.name, s.line_buffering, s.write_through, s.encoding, s.errors, s.mode), file=sys.stderr)
 print(signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGPIPE))
-print(sorted(os.listdir("/dev/fd")), sys.flags)
+print(sorted(set(os.listdir("/dev/fd")).difference(os.environ.get("WARM_TEST_INHERITED", "").split(","))), sys.flags)
 print(repr(sys.stdin.read()))
 "#;
+
+/// The descriptors above 2 that this test process holds open without
+/// close-on-exec, `,`-separated: those it inherited (a CI runner gives some
+/// to every step, actions/runner-images#3391). A fresh interpreter the cold
+/// spawner forks keeps them; on macOS a spare does not, as `posix_spawn`
+/// started it (`POSIX_SPAWN_CLOEXEC_DEFAULT`, as
+/// `inherited_fds_reach_the_process` checks). [`PROBE`] leaves them out of
+/// the descriptors it lists.
+fn inherited_fds() -> String {
+	let mut fds: Vec<i32> = fs::read_dir("/dev/fd")
+		.unwrap()
+		.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+		.filter(|&fd| {
+			// SAFETY: F_GETFD only reads the descriptor's flags (-1 once closed).
+			let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+			fd > 2 && flags >= 0 && flags & libc::FD_CLOEXEC == 0
+		})
+		.collect();
+	fds.sort_unstable();
+	let fds: Vec<String> = fds.iter().map(ToString::to_string).collect();
+	fds.join(",")
+}
 
 /// Every way to give the interpreter a program, its failures, and the
 /// process state a job carries (descriptors, a closed stream, umask,
 /// ignored signals, per-command variables) come out of a spare exactly as
 /// out of a fresh interpreter, and the spare is the process that ran them.
+/// The descriptors this test process inherited are left out of the
+/// comparison ([`inherited_fds`]).
 #[test]
 fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 	let Some(python) = python() else { return };
@@ -227,8 +260,11 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 		Case { args: &["-m", "kbd"], ..Case::default() },
 		Case { args: &["-c", "def f(:"], ..Case::default() },
 	];
-	let first_env = env(&[("PI_TOOL_CALL_ID", "first"), ("WARM_TEST", "1")]);
-	let job_env = env(&[("PI_TOOL_CALL_ID", "job"), ("WARM_TEST", "1")]);
+	let inherited = inherited_fds();
+	let first_env =
+		env(&[("PI_TOOL_CALL_ID", "first"), ("WARM_TEST", "1"), ("WARM_TEST_INHERITED", &inherited)]);
+	let job_env =
+		env(&[("PI_TOOL_CALL_ID", "job"), ("WARM_TEST", "1"), ("WARM_TEST_INHERITED", &inherited)]);
 	let cold = spawner(false);
 	let warm = spawner(true);
 	for case in &cases {
@@ -402,10 +438,95 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	assert_eq!(outcome.stdout, "customized\n");
 }
 
-/// A version manager's shim (mise) starts the interpreter the directory it
-/// starts in asks for: a spare for it, started elsewhere, would run another
-/// version. Such an interpreter reports an executable that is not the program
-/// the spawn named, here through `argv[0]`. A plain link still gets a spare.
+/// The variable that makes a process of this test binary a version
+/// manager's shim ([`exec_as_shim`]): the interpreter that shim runs.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+const SHIM_TARGET: &std::ffi::CStr = c"WARM_TEST_SHIM_TARGET";
+
+/// [`exec_as_shim`], run by the loader before `main` in each process of
+/// this test binary.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[used]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+static EXEC_AS_SHIM: ShimEntry = exec_as_shim;
+
+/// Darwin's loader passes an initializer `argc` and `argv`.
+#[cfg(target_vendor = "apple")]
+type ShimEntry = extern "C" fn(libc::c_int, *mut *const libc::c_char);
+
+/// musl's loader calls an `.init_array` entry with no arguments (glibc's
+/// passes `argc` and `argv`), so on Linux the entry takes none.
+#[cfg(target_os = "linux")]
+type ShimEntry = extern "C" fn();
+
+/// Where [`SHIM_TARGET`] is set, become that interpreter as a version
+/// manager's shim binary (mise's) does: exec it with this process's
+/// arguments, `argv[0]` naming it. Elsewhere return. Before `main` it calls
+/// only the C library.
+#[cfg(target_vendor = "apple")]
+extern "C" fn exec_as_shim(argc: libc::c_int, argv: *mut *const libc::c_char) {
+	// SAFETY: a NUL-terminated name; nothing changes the environment before
+	// `main`.
+	let target = unsafe { libc::getenv(SHIM_TARGET.as_ptr()) };
+	if target.is_null() || argc < 1 || argv.is_null() {
+		return;
+	}
+	// SAFETY: `argv` holds `argc` arguments and a null, and is writable;
+	// `execv` returns only when it failed, and the process then ends
+	// without running `main`.
+	unsafe {
+		*argv = target.cast_const();
+		libc::execv(target, argv.cast_const());
+		libc::_exit(127);
+	}
+}
+
+/// [`exec_as_shim`] on Linux, where the entry gets no arguments: they come
+/// from the kernel's copy, `/proc/self/cmdline`, each ending in a NUL.
+/// Before `main` it reads that file and allocates, nothing else.
+#[cfg(target_os = "linux")]
+extern "C" fn exec_as_shim() {
+	// SAFETY: a NUL-terminated name; nothing changes the environment before
+	// `main`.
+	let target = unsafe { libc::getenv(SHIM_TARGET.as_ptr()) };
+	if target.is_null() {
+		return;
+	}
+	let cmdline = match std::fs::read("/proc/self/cmdline") {
+		Ok(cmdline) if cmdline.last() == Some(&0) => cmdline,
+		// SAFETY: ends the process before `main`.
+		_ => unsafe { libc::_exit(127) },
+	};
+	let argv: Vec<*const libc::c_char> = std::iter::once(target.cast_const())
+		.chain(
+			cmdline
+				.split_inclusive(|&byte| byte == 0)
+				.skip(1)
+				.map(|arg| arg.as_ptr().cast()),
+		)
+		.chain(std::iter::once(std::ptr::null()))
+		.collect();
+	// SAFETY: `argv` holds the target and this process's arguments after
+	// `argv[0]`, each NUL-terminated (`cmdline` keeps them until `execv`),
+	// then a null; `execv` returns only when it failed, and the process then
+	// ends without running `main`.
+	unsafe {
+		libc::execv(target, argv.as_ptr());
+		libc::_exit(127);
+	}
+}
+
+/// A version manager's shim (mise, pyenv) starts the interpreter the
+/// directory it starts in asks for: a spare for it, started elsewhere, would
+/// run another version. Such an interpreter reports an executable that is not
+/// the program the spawn named: here the shim is this test binary, which
+/// execs the interpreter as mise's shim binary does ([`exec_as_shim`]). A
+/// script shim gets no spare to begin with (`interpreter` refuses `#!`), and
+/// a link run with another `argv[0]` fakes no shim on a macOS framework
+/// build, which takes `sys.executable` from the path the kernel ran. A plain
+/// link still gets a spare.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[test]
 fn a_version_managers_shim_gets_no_spare() {
 	let Some(python) = python() else {
@@ -413,19 +534,18 @@ fn a_version_managers_shim_gets_no_spare() {
 	};
 	let _spares = SPARES.lock();
 	let dir = tempfile::tempdir().unwrap();
-	let env = env(&[]);
+	let env = env_bytes(&[(SHIM_TARGET.to_str().unwrap(), python.as_slice())]);
 	let spawner = spawner(true);
-	let link = |name: &str| {
+	let link = |name: &str, to: &OsStr| {
 		let bin = dir.path().join(name);
 		fs::create_dir(&bin).unwrap();
 		let link = bin.join("python3");
-		symlink(OsStr::from_bytes(&python), &link).unwrap();
+		symlink(to, &link).unwrap();
 		BString::from(link.as_os_str().as_bytes())
 	};
-	let chosen = write(dir.path(), "python3", "");
-	let chosen = chosen.to_str().unwrap();
+	let direct = link("direct", OsStr::from_bytes(&python));
+	let shim = link("shim", std::env::current_exe().unwrap().as_os_str());
 
-	let (direct, shim) = (link("direct"), link("shim"));
 	run(&spawner, &direct, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
 	let of = |path: &BString| ready_spares().iter().any(|(_, key)| key.path == *path);
 	let deadline = Instant::now() + Duration::from_secs(30);
@@ -434,7 +554,7 @@ fn a_version_managers_shim_gets_no_spare() {
 		thread::sleep(Duration::from_millis(10));
 	}
 
-	let case = Case { argv0: Some(chosen), args: &["-c", "pass"], ..Case::default() };
+	let case = Case { args: &["-c", "print('ran')"], ..Case::default() };
 	let refused = || {
 		super::POOL
 			.lock()
@@ -443,7 +563,8 @@ fn a_version_managers_shim_gets_no_spare() {
 			.any(|(path, _)| *path == shim)
 	};
 	while !refused() {
-		run(&spawner, &shim, dir.path(), &env, &case);
+		let (outcome, _) = run(&spawner, &shim, dir.path(), &env, &case);
+		assert_eq!(outcome.stdout, "ran\n", "the shim runs the interpreter: {outcome:?}");
 		assert!(!of(&shim), "a spare for a shim became ready");
 		assert!(Instant::now() < deadline, "the shim is still tried");
 		thread::sleep(Duration::from_millis(10));
