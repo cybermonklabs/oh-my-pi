@@ -4212,9 +4212,6 @@ fn load_body(
 		return Ok(None);
 	};
 	let (id, feat) = recovered(k, vp, cx, unit_id, mode, sticky.as_deref(), source)?;
-	if let Some(unit) = usable_body(k, vp, cx, id)? {
-		return Ok(Some(unit));
-	}
 	let Some(f) = ir::function_from_source(source, mode, feat) else {
 		return Ok(None);
 	};
