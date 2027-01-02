@@ -1935,7 +1935,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		pop_frame(&mut k.root, cx.store, vp);
 		// zsh's `lineno` is the caller's at the `eval` or `.` again (its
 		// `execlist` puts back what it began with).
-		if (eval || source) && mode.dialect() == Dialect::Zsh {
+		if false && (eval || source) && mode.dialect() == Dialect::Zsh {
 			caller_command_again(vp);
 		}
 		if frozen_int {
