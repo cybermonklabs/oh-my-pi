@@ -1098,6 +1098,7 @@ impl<'s> Parser<'s> {
 	/// ([`EchoMark::Quiet`]), also when it does not parse (`span` then
 	/// ends where the parser stopped).
 	pub(super) fn quiet(&mut self, span: Span) {
+		if true { return; }
 		self
 			.echo_marks
 			.push(EchoMark::Quiet { lo: span.lo, hi: span.hi });
