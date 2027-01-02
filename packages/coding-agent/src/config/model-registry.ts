@@ -7014,11 +7014,15 @@ export class ModelRegistry {
 		);
 	}
 
-	/** Resolve a model's request credential or the no-auth sentinel. */
+	/**
+	 * Resolve a model's request credential or the no-auth sentinel. A stored login that cannot be refreshed now or
+	 * decrypted resolves `undefined`; with `surfaceRefreshFailure` the refresh failure rejects instead, as
+	 * `OAuthRefreshUnavailableError`, so a caller can tell an outage of the login service from a missing login.
+	 */
 	async getApiKey(
 		model: Model<Api>,
 		sessionId?: string,
-		options?: { signal?: AbortSignal },
+		options?: { signal?: AbortSignal; surfaceRefreshFailure?: boolean },
 	): Promise<string | undefined> {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
@@ -7026,12 +7030,24 @@ export class ModelRegistry {
 		if (this.#isKeylessProvider(model.provider)) {
 			return kNoAuth;
 		}
-		return this.authStorage.keys.get(model.provider, sessionId, {
+		const keyOptions = {
 			baseUrl: model.baseUrl,
 			modelId: model.id,
 			accountIds: model.accountAccess && Object.keys(model.accountAccess),
 			signal: options?.signal,
-		});
+		};
+		if (!options?.surfaceRefreshFailure) return this.authStorage.keys.get(model.provider, sessionId, keyOptions);
+		try {
+			return (await this.authStorage.keys.getWithCredential(model.provider, sessionId, keyOptions))?.apiKey;
+		} catch (error) {
+			if (error instanceof SealedCredentialError) return undefined;
+			// Paused by its auth rules: read as without the option, which does not refuse a paused provider. By name,
+			// since the error crosses from the main thread to a worker as a plain error.
+			if (error instanceof Error && error.name === "ProviderDisabledError") {
+				return this.authStorage.keys.get(model.provider, sessionId, keyOptions);
+			}
+			throw error;
+		}
 	}
 
 	/** Resolve request authentication through the historical Pi extension facade. */

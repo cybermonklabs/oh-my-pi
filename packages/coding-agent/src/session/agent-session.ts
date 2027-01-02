@@ -147,6 +147,7 @@ import {
 	postmortem,
 	prompt,
 	sanitizeText,
+	sleepLong,
 	Snowflake,
 	stringProperty,
 	toError,
@@ -687,6 +688,7 @@ import {
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
 import {
+	calculateRetryBackoffDelayMs,
 	formatRetryFallbackSelector,
 	parseRetryFallbackSelector,
 	type PreferredModel,
@@ -878,6 +880,7 @@ import {
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	configuredCacheRetention,
+	cfgRetry,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -1128,6 +1131,12 @@ class AgentStartPolicyChangedError extends Error {
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
 class PromptPreflightError extends Error {}
+
+/** One read of a prompt's key: the key, or the refusal of a session restricted to its pool or of a failed refresh. */
+interface PromptKeyRead {
+	apiKey?: string;
+	refusal?: AIError.MissingApiKeyError | AIError.OAuthRefreshUnavailableError;
+}
 
 /**
  * Whether a prompt failed with `error` after the session handed it to the drop handler
@@ -2660,6 +2669,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptSetupAbortController: AbortController | undefined;
 	/** Every turn setup still running ({@link #beginTurnSetup}), which the dispose's abort point cancels together. */
 	readonly #turnSetupAbortControllers = new Set<AbortController>();
+	/** The wait of a prompt's key check for a login service that could not be reached ({@link #waitOutLoginOutage}). */
+	#loginOutageWait: AbortController | undefined;
 	/**
 	 * The reason {@link #doDispose} aborts the running turn with, set at that abort point. It counts only while that
 	 * dispose is under way ({@link #disposeEndedTurns}).
@@ -14657,7 +14668,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.isEvalRunning ||
 			this.isCompacting ||
 			this.isBackgroundCompacting ||
-			this.isRetrying
+			// A prompt whose key check waits out a login outage has not started its run either.
+			this.#recovery.isRetrying
 		);
 	}
 
@@ -16955,33 +16967,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Validate API key; without one, the run starts on the first route of the retry fallback chain that has one.
-			// With no such route, a key command that failed is left to the turn, whose retry runs it again.
-			let apiKey: string | undefined;
-			let keyRefusal: Error | undefined;
-			try {
-				apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
-			} catch (error) {
-				// The session is restricted to accounts that cannot serve, or its login cannot be refreshed now.
-				if (
-					!(error instanceof AIError.MissingApiKeyError || error instanceof AIError.OAuthRefreshUnavailableError)
-				) {
-					throw error;
+			// With no such route, a key command that failed is left to the turn, whose retry runs it again, and a login
+			// whose refresh failed for a passing reason is waited out as the turn's retry waits.
+			const readKey = async (signal?: AbortSignal): Promise<PromptKeyRead> => {
+				try {
+					return {
+						apiKey: await logger.time("prompt:apiKey", () =>
+							this.#modelRegistry.getApiKey(model, this.sessionId, { signal, surfaceRefreshFailure: true }),
+						),
+					};
+				} catch (error) {
+					// The session is restricted to accounts that cannot serve, or its login cannot be refreshed now.
+					if (
+						!(
+							error instanceof AIError.MissingApiKeyError ||
+							error instanceof AIError.OAuthRefreshUnavailableError
+						)
+					) {
+						throw error;
+					}
+					return { refusal: error };
 				}
-				keyRefusal = error;
-			}
+			};
+			let key = await readKey();
 			if (
-				!apiKey &&
+				!key.apiKey &&
 				!(await this.#serveRequestedModel(setupAbort.signal, { withoutKey: model })).canServe &&
 				!this.#modelRegistry.retriesFailedCommandKey(model.provider)
 			) {
 				if (setupAbort.signal.aborted) return false;
-				if (keyRefusal) throw new PromptPreflightError(keyRefusal.message, { cause: keyRefusal });
-				throw new PromptPreflightError(
-					this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
-						? new AIError.SealedCredentialError(model.provider).message
-						: `No API key found for ${model.provider}.\n\n` +
-								`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
-				);
+				if (key.refusal instanceof AIError.OAuthRefreshUnavailableError) {
+					const served = await this.#waitOutLoginOutage(model.provider, key.refusal, readKey, setupAbort.signal);
+					if (!served) return false;
+					key = served;
+				}
+				if (key.refusal) throw new PromptPreflightError(key.refusal.message, { cause: key.refusal });
+				if (!key.apiKey) {
+					throw new PromptPreflightError(
+						this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
+							? new AIError.SealedCredentialError(model.provider).message
+							: `No API key found for ${model.provider}.\n\n` +
+									`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
+					);
+				}
 			}
 
 			// Recover a previously failed/incomplete assistant turn before sending.
@@ -23182,6 +23210,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * retry is that turn: stop it too, so one cancel ends both.
 	 */
 	abortRetry(): void {
+		this.#loginOutageWait?.abort();
 		const retriedRequestInFlight = this.isRetryRequestInFlight;
 		this.#recovery.abortRetry();
 		if (retriedRequestInFlight) void this.abort({ reason: USER_INTERRUPT_LABEL });
@@ -23195,9 +23224,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.isStoppedAttempt(message);
 	}
 
-	/** Whether auto-retry is currently in progress. */
+	/** Whether auto-retry is currently in progress, a prompt's wait for its login service included. */
 	get isRetrying(): boolean {
-		return this.#recovery.isRetrying;
+		return this.#recovery.isRetrying || this.#loginOutageWait !== undefined;
+	}
+
+	/**
+	 * Waits out a login service that could not be reached, for a prompt whose key check found no other route: the
+	 * stored login is intact and its refresh failed for a passing reason (network, timeout, 5xx, broker down). Reads
+	 * the key again after each backoff of a turn's retry (`retry.maxRetries` waits of
+	 * {@link calculateRetryBackoffDelayMs}), under the retry notice of a turn, until a read gives the key or anything
+	 * but this refusal, which it returns. Input that arrives meanwhile queues as in a turn's retry wait, and goes with
+	 * the prompt once it runs. Resolves undefined when {@link abortRetry} (Escape), {@link abort} or the dispose ends
+	 * the wait; after the last try it throws an error that says the login service could not be reached and that the
+	 * login is still usable.
+	 */
+	async #waitOutLoginOutage(
+		provider: string,
+		refusal: AIError.OAuthRefreshUnavailableError,
+		readKey: (signal?: AbortSignal) => Promise<PromptKeyRead>,
+		setupSignal: AbortSignal,
+	): Promise<PromptKeyRead | undefined> {
+		const retry = cfgRetry.get(this.settings);
+		const maxRetries = retry.enabled ? retry.maxRetries : 0;
+		const startedAt = performance.now();
+		const wait = new AbortController();
+		const signal = AbortSignal.any([setupSignal, wait.signal]);
+		this.#loginOutageWait = wait;
+		let attempt = 0;
+		let lastRefusal: Error = refusal;
+		const end = async (success: boolean, finalError?: string, options?: { detachExtensions?: boolean }) => {
+			if (this.#loginOutageWait === wait) this.#loginOutageWait = undefined;
+			if (attempt === 0) return;
+			await this.#emitSessionEvent({ type: "auto_retry_end", success, attempt, finalError }, options);
+		};
+		try {
+			while (attempt < maxRetries) {
+				attempt++;
+				const delayMs = calculateRetryBackoffDelayMs(retry.baseDelayMs, attempt);
+				await this.#emitSessionEvent({
+					type: "auto_retry_start",
+					attempt,
+					maxAttempts: maxRetries,
+					delayMs,
+					errorMessage: lastRefusal.message,
+				});
+				await sleepLong(delayMs, signal);
+				const read = await readKey(signal);
+				signal.throwIfAborted();
+				if (!(read.refusal instanceof AIError.OAuthRefreshUnavailableError)) {
+					await end(read.apiKey !== undefined, read.refusal?.message);
+					return read;
+				}
+				lastRefusal = read.refusal;
+			}
+		} catch (error) {
+			if (!signal.aborted) {
+				await end(false, error instanceof Error ? error.message : String(error));
+				throw error;
+			}
+			await end(false, "Retry cancelled", { detachExtensions: true });
+			return undefined;
+		}
+		const tries = attempt + 1;
+		const seconds = Math.round((performance.now() - startedAt) / 1000);
+		// The code that gives the prompt back says where it went; this text holds for a terminal, a helper, print mode
+		// and RPC alike.
+		const message =
+			`The login service for ${provider} could not be reached: ${tries} ${tries === 1 ? "try" : "tries"} over ${seconds} s failed (${lastRefusal.message}).\n\n` +
+			"The message was not sent. The login is still stored, so no new login is needed: send the message again when the service is back.";
+		await end(false, message);
+		throw new PromptPreflightError(message, { cause: lastRefusal });
 	}
 
 	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */

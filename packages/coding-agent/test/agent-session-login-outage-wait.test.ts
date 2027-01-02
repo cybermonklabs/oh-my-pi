@@ -1,0 +1,355 @@
+/**
+ * A prompt whose stored login cannot be refreshed for a passing reason (network, timeout, 5xx, broker down) waits
+ * out the outage in its key check, as a turn's retry waits, and reads the key again, instead of ending at once with
+ * a text that asks for a new login. A login the provider revoked, or none at all, still ends the prompt at once.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { createTestSession, disposeTestSessions, harnessDir, onDispose } from "./helpers/t-agent-session-7";
+
+const ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+const saved: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
+const OUTAGE = "fetch failed: ECONNRESET";
+
+beforeEach(() => {
+	for (const key of ENV_KEYS) {
+		saved[key] = process.env[key];
+		delete process.env[key];
+	}
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await disposeTestSessions();
+	for (const key of ENV_KEYS) {
+		if (saved[key] === undefined) delete process.env[key];
+		else process.env[key] = saved[key];
+	}
+});
+
+/** A session whose only anthropic login is an expired OAuth token, so every key read refreshes it. */
+async function loggedIn(options: { settings?: Record<string, unknown>; responses?: string[]; login?: boolean } = {}) {
+	const authStorage = createInMemoryAuthStorage();
+	onDispose(() => authStorage.close());
+	if (options.login !== false) {
+		await authStorage.credentials.set("anthropic", [
+			{ type: "oauth", access: "expired-access", refresh: "refresh-1", expires: Date.now() - 60_000 },
+		]);
+	}
+	const modelRegistry = new ModelRegistry(authStorage, harnessDir().join("models.yml"));
+	const harness = createTestSession({
+		registry: { authStorage, modelRegistry },
+		responses: (options.responses ?? ["answer"]).map(text => ({ content: [text] })),
+		settings: { "retry.enabled": true, "retry.maxRetries": 3, "todo.enabled": false, ...options.settings },
+	});
+	const handed: string[] = [];
+	harness.session.setPromptDropped(prompt => handed.push(prompt.text));
+	const events: Extract<AgentSessionEvent, { type: "auto_retry_start" | "auto_retry_end" }>[] = [];
+	harness.session.subscribe(event => {
+		if (event.type === "auto_retry_start" || event.type === "auto_retry_end") events.push(event);
+	});
+	return { ...harness, handed, events };
+}
+
+/** Each refresh fails as an outage of the login service does, until `comesBack` is set. */
+function loginService() {
+	const state = { comesBack: false };
+	const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async () => {
+		if (!state.comesBack) throw new Error(OUTAGE);
+		return { access: "fresh-access", refresh: "refresh-2", expires: Date.now() + 3_600_000 };
+	});
+	return { state, refresh };
+}
+
+/**
+ * Parks the sleep of each backoff `session` announces (`auto_retry_start`) until it is aborted or `release()` ends
+ * it. The clock is fake: a released sleep and every other wait of the prompt path advance it by their delay at once.
+ */
+function parkedWaits(session: Pick<AgentSession, "isRetrying" | "subscribe">) {
+	let reached = Promise.withResolvers<number>();
+	const releases: Array<() => void> = [];
+	let announced: number | undefined;
+	session.subscribe(event => {
+		if (event.type === "auto_retry_start") announced = event.delayMs;
+	});
+	const now = performance.now.bind(performance);
+	let advancedMs = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => now() + advancedMs);
+	vi.spyOn(scheduler, "wait").mockImplementation((delayMs, options) => {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const signal = options?.signal;
+		if (signal?.aborted) {
+			reject(signal.reason);
+			return promise;
+		}
+		// sleepLong asks for what is left of the delay: a hair under the announced one.
+		if (announced === undefined || !session.isRetrying || Math.abs(delayMs - announced) > 100) {
+			advancedMs += delayMs;
+			resolve();
+			return promise;
+		}
+		announced = undefined;
+		const onAbort = () => reject(signal?.reason);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		releases.push(() => {
+			signal?.removeEventListener("abort", onAbort);
+			advancedMs += delayMs;
+			resolve();
+		});
+		reached.resolve(delayMs);
+		return promise;
+	});
+	return {
+		/** Resolves with the delay of the next wait that parks. */
+		next: async () => {
+			const delay = await withTimeout(reached.promise, 5_000, "the key check never began its wait");
+			reached = Promise.withResolvers<number>();
+			return delay;
+		},
+		release: () => releases.shift()?.(),
+	};
+}
+
+function userTexts(messages: readonly { role: string; content?: unknown }[]): string[] {
+	return messages.flatMap(message => {
+		if (message.role !== "user") return [];
+		if (typeof message.content === "string") return [message.content];
+		if (!Array.isArray(message.content)) return [];
+		return message.content.flatMap(part =>
+			part && typeof part === "object" && "text" in part && typeof part.text === "string" ? [part.text] : [],
+		);
+	});
+}
+
+describe("a prompt whose login service cannot be reached", () => {
+	it("waits, reads the key again, and runs the turn once the service is back", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn();
+		const service = loginService();
+		service.refresh.mockImplementationOnce(async () => {
+			throw new Error(OUTAGE);
+		});
+		service.state.comesBack = true;
+
+		await session.prompt("Work through the outage");
+
+		expect(handed).toEqual([]);
+		expect(userTexts(session.messages)).toEqual(["Work through the outage"]);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(service.refresh).toHaveBeenCalledTimes(2);
+		expect(events).toEqual([
+			{
+				type: "auto_retry_start",
+				attempt: 1,
+				maxAttempts: 3,
+				delayMs: expect.any(Number),
+				errorMessage: `OAuth token refresh failed for provider anthropic: ${OUTAGE}`,
+			},
+			{ type: "auto_retry_end", success: true, attempt: 1, finalError: undefined },
+		]);
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it("backs off as a turn's retry does: retry.baseDelayMs doubling, under the 8 s cap", async () => {
+		const waits = mockSchedulerWaitWithClock();
+		const { session, events } = await loggedIn({ settings: { "retry.maxRetries": 6, "retry.baseDelayMs": 500 } });
+		loginService();
+
+		await expect(session.prompt("Keep trying")).rejects.toThrow("could not be reached");
+
+		const delays = events.flatMap(event => (event.type === "auto_retry_start" ? [event.delayMs] : []));
+		expect(delays).toHaveLength(6);
+		for (const [index, cap] of [500, 1_000, 2_000, 4_000, 8_000, 8_000].entries()) {
+			expect(delays[index]).toBeLessThanOrEqual(cap);
+			expect(delays[index]).toBeGreaterThanOrEqual(cap * 0.75);
+		}
+		// Each announced delay is slept: sleepLong asks for what is left of it, a hair under the announced one.
+		const slept = waits.mock.calls.map(([delayMs]) => delayMs);
+		for (const delay of delays) expect(slept.some(ms => ms <= delay && ms > delay - 100)).toBe(true);
+	});
+
+	it("gives the prompt back after the last try with a text that asks for no new login", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn();
+		const service = loginService();
+
+		const error = await session.prompt("A long typed text").catch((failure: unknown) => failure);
+
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		expect(message).toMatch(/^The login service for anthropic could not be reached: 4 tries over \d+ s failed/);
+		expect(message).toContain(`OAuth token refresh failed for provider anthropic: ${OUTAGE}`);
+		expect(message).toContain("The message was not sent.");
+		expect(message).toContain("no new login is needed");
+		expect(message).not.toContain("/login");
+		expect((error as Error).cause).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
+		expect(handed).toEqual(["A long typed text"]);
+		expect(session.messages).toEqual([]);
+		expect(service.refresh).toHaveBeenCalledTimes(4);
+		expect(events.map(event => [event.type, event.attempt])).toEqual([
+			["auto_retry_start", 1],
+			["auto_retry_start", 2],
+			["auto_retry_start", 3],
+			["auto_retry_end", 3],
+		]);
+		expect(events.at(-1)).toMatchObject({ success: false, finalError: message });
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it("does not wait with retry.enabled off, and still says what is true", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn({ settings: { "retry.enabled": false } });
+		const service = loginService();
+
+		await expect(session.prompt("No retries here")).rejects.toThrow(
+			/^The login service for anthropic could not be reached: 1 try over 0 s failed/,
+		);
+		expect(service.refresh).toHaveBeenCalledTimes(1);
+		expect(events).toEqual([]);
+		expect(handed).toEqual(["No retries here"]);
+	});
+
+	it("ends the wait at once on Escape and gives the prompt back", async () => {
+		const { session, handed, events } = await loggedIn();
+		const parked = parkedWaits(session);
+		const service = loginService();
+
+		const prompting = session.prompt("Stop waiting");
+		await parked.next();
+		expect(session.isRetrying).toBe(true);
+		expect(session.isRetryRequestInFlight).toBe(false);
+		session.abortRetry();
+		await withTimeout(prompting, 5_000, "Escape did not end the wait");
+
+		expect(handed).toEqual(["Stop waiting"]);
+		expect(session.messages).toEqual([]);
+		expect(service.refresh).toHaveBeenCalledTimes(1);
+		expect(events.at(-1)).toEqual({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 1,
+			finalError: "Retry cancelled",
+		});
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it.each(["abort", "dispose"] as const)("ends the wait at once on %s", async command => {
+		const { session, handed } = await loggedIn();
+		const parked = parkedWaits(session);
+		const service = loginService();
+
+		const prompting = session.prompt("Stop waiting");
+		await parked.next();
+		if (command === "abort") await session.abort();
+		else await session.dispose();
+		await withTimeout(prompting, 5_000, `${command} did not end the wait`);
+
+		expect(handed).toEqual(["Stop waiting"]);
+		expect(service.refresh).toHaveBeenCalledTimes(1);
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it("keeps a message that arrives during the wait queued, and sends both once, in order, when the service is back", async () => {
+		const { session, handed, mock } = await loggedIn({ responses: ["answer", "second answer"] });
+		const parked = parkedWaits(session);
+		const service = loginService();
+
+		const prompting = session.prompt("First message");
+		await parked.next();
+		await session.prompt("Second message", { streamingBehavior: "steer" });
+		expect(session.isRetrying).toBe(true);
+		service.state.comesBack = true;
+		parked.release();
+		await withTimeout(prompting, 5_000, "the prompt did not run after the service came back");
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+		expect(handed).toEqual([]);
+		expect(userTexts(session.messages)).toEqual(["First message", "Second message"]);
+		expect(session.queuedMessageCount).toBe(0);
+		const sent = mock.calls.map(call => userTexts(call.context.messages));
+		expect(sent.at(-1)).toEqual(["First message", "Second message"]);
+	});
+
+	it("keeps both texts when a message arrives during the wait and the service stays down", async () => {
+		const { session, handed } = await loggedIn();
+		const parked = parkedWaits(session);
+		loginService();
+
+		const prompting = session.prompt("First message");
+		await parked.next();
+		await session.prompt("Second message", { streamingBehavior: "steer" });
+		for (let attempt = 2; attempt <= 3; attempt++) {
+			parked.release();
+			await parked.next();
+		}
+		parked.release();
+		await expect(withTimeout(prompting, 5_000, "the prompt did not end")).rejects.toThrow("could not be reached");
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+		const where = {
+			handed,
+			queued: [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()].flatMap(message =>
+				userTexts([message]),
+			),
+			sent: userTexts(session.messages),
+		};
+		expect(where).toEqual({ handed: ["First message"], queued: [], sent: ["Second message"] });
+	});
+});
+
+describe("a prompt whose login cannot serve for a lasting reason", () => {
+	it("ends at once when the provider revoked the login", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn();
+		const refresh = vi
+			.spyOn(oauthUtils, "refreshOAuthToken")
+			.mockRejectedValue(new Error('HTTP 400 invalid_grant {"error":"invalid_grant"}'));
+
+		await expect(session.prompt("After a revoke")).rejects.toThrow("No API key found for anthropic");
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(events).toEqual([]);
+		expect(handed).toEqual(["After a revoke"]);
+	});
+
+	it("ends at once with no login at all", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn({ login: false });
+
+		await expect(session.prompt("Never logged in")).rejects.toThrow("No API key found for anthropic");
+		expect(events).toEqual([]);
+		expect(handed).toEqual(["Never logged in"]);
+	});
+});
+
+describe("a prompt whose every pool account rests", () => {
+	it("starts on a resting account, as the selector's last pass hands one out", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, handed, events, authStorage } = await loggedIn({ login: false });
+		await authStorage.credentials.set("anthropic", [
+			{ type: "oauth", access: "resting-access", refresh: "refresh-1", expires: Date.now() + 3_600_000 },
+		]);
+		const [row] = authStorage.credentials.list("anthropic");
+		if (!row) throw new Error("Expected the seeded anthropic login");
+		authStorage.blocks.upsert({
+			credentialId: row.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: Date.now() + 3_600_000,
+		});
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken");
+
+		await session.prompt("While every account rests");
+
+		expect(handed).toEqual([]);
+		expect(events).toEqual([]);
+		expect(userTexts(session.messages)).toEqual(["While every account rests"]);
+		expect(refresh).not.toHaveBeenCalled();
+	});
+});

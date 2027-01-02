@@ -213,6 +213,29 @@ describe("auth thread service", () => {
 		expect(await storage.keys.get("unit-mirror")).toBe("mirror-config-key");
 	});
 
+	it("tells a worker's prompt key check that its login could not be refreshed, not that it has none", async () => {
+		const saved = { api: process.env.ANTHROPIC_API_KEY, oauth: process.env.ANTHROPIC_OAUTH_TOKEN };
+		delete process.env.ANTHROPIC_API_KEY;
+		delete process.env.ANTHROPIC_OAUTH_TOKEN;
+		try {
+			await storage.credentials.set("anthropic", [
+				{ type: "oauth", access: "expired-access", refresh: "refresh-1", expires: Date.now() - 60_000 },
+			]);
+			const outage = new Error("fetch failed: ECONNRESET");
+			vi.spyOn(oauthUtils, "getOAuthApiKey").mockRejectedValue(outage);
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(outage);
+
+			expect(await probe.refreshFailure(registry, "anthropic", "claude-sonnet-4-5", "child")).toEqual({
+				probed: undefined,
+				refreshUnavailable: true,
+				message: "OAuth token refresh failed for provider anthropic: fetch failed: ECONNRESET",
+			});
+		} finally {
+			if (saved.api !== undefined) process.env.ANTHROPIC_API_KEY = saved.api;
+			if (saved.oauth !== undefined) process.env.ANTHROPIC_OAUTH_TOKEN = saved.oauth;
+		}
+	});
+
 	it("shares the main thread's slow-mode lane state", async () => {
 		const observed = await probe.observeWrapUp(LANE);
 		expect(observed).toEqual({ remoteLane: true, stage: "wrap_up" });
