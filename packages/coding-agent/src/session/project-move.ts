@@ -28,6 +28,7 @@ import { ProjectMoveBroker } from "./project-move-broker";
 import { assertMoveKeepsNoSqlSessions } from "./project-move-storage";
 import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
 import { tryAcquireSessionLock } from "./session-storage";
+import { headerDelta, movedHeader } from "./sql-header-splice";
 
 export { SqlSessionMoveUnsupportedError } from "./project-move-storage";
 
@@ -324,22 +325,9 @@ async function stageJournal(
 		file,
 		prefix: { header, start, end },
 	} = journal;
-	if (typeof header.cwd !== "string") return undefined;
-	const cwd = rebase(header.cwd);
-	const additional = Array.isArray(header.additionalDirectories) ? header.additionalDirectories : undefined;
-	const dirs = additional?.map(dir => (typeof dir === "string" ? rebase(dir) : dir));
-	const parentSession =
-		typeof header.parentSession === "string" ? moveFile(header.parentSession) : header.parentSession;
-	if (
-		cwd === header.cwd &&
-		parentSession === header.parentSession &&
-		!dirs?.some((dir, index) => dir !== additional?.[index])
-	)
-		return undefined;
-	const updated = Buffer.from(
-		JSON.stringify({ ...header, cwd, parentSession, ...(dirs && { additionalDirectories: dirs }) }),
-	);
-	const delta = Math.max(0, updated.length - (end - start));
+	const updated = movedHeader(header, rebase, moveFile);
+	if (!updated) return undefined;
+	const delta = headerDelta(updated, start, end);
 	const edit = await stage(file, file, scratch, async (staged, mode) => {
 		if (delta === 0) {
 			// Leave the indexed byte offsets unchanged when the header still fits.
