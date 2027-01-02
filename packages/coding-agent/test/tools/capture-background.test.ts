@@ -8,7 +8,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { spillUrlIds, TempDir } from "@oh-my-pi/pi-utils";
 import { evalResult, toolSession } from "../helpers/ucodingagen7";
 
 function sessionFor(root: string, manager?: AsyncJobManager): ToolSession {
@@ -56,7 +56,7 @@ describe("capture failure across background and cancellation boundaries", () => 
 		if (!(error instanceof Error)) throw new Error("Expected cancellation error");
 		expect(error.message).toContain("partial command output");
 		expect(error.message).toContain("not saved completely");
-		expect(error.message).not.toMatch(/local:\/\/\d+\.log/);
+		expect(spillUrlIds(error.message)).toEqual([]);
 	});
 
 	it.each(["bash", "eval"] as const)("completes background %s even when output capture fails", async kind => {
@@ -108,7 +108,7 @@ describe("capture failure across background and cancellation boundaries", () => 
 			expect(manager.getJob(jobId)?.status).toBe("completed");
 			if (kind === "eval") expect(deliveries[0]).toContain("completed cell");
 			expect(deliveries[0]).toContain("not saved completely");
-			expect(deliveries[0]).not.toMatch(/local:\/\/\d+\.log/);
+			expect(spillUrlIds(deliveries[0]!)).toEqual([]);
 		} finally {
 			gate.resolve();
 			await manager.dispose();

@@ -741,7 +741,7 @@ describe("OutputSink maxColumns (per-line cap)", () => {
 		expect(meta?.limits?.columnTruncated).toEqual({ maxColumn: 8, unit: "bytes" });
 		const notice = formatOutputNotice(meta);
 		expect(notice).toContain("Some lines truncated to 8 bytes");
-		expect(notice).not.toMatch(/Showing lines|limit|local:\/\/\d+\.log/);
+		expect(notice).not.toMatch(/Showing lines|limit|local:\/\//);
 	});
 
 	/** A column-capped summary carrying a mirrored artifact. */

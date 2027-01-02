@@ -4,6 +4,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
+import { spillCopyFilter, SPILL_RECORD } from "../session/spill-record";
 import {
 	buildDirectoryResource,
 	containedRealPath,
@@ -141,6 +142,7 @@ async function listFilesRecursively(rootPath: string): Promise<string[]> {
 		const entries = await fs.readdir(path.join(rootPath, relativeDir), { withFileTypes: true });
 		const subdirs: Promise<void>[] = [];
 		for (const entry of entries) {
+			if (relativeDir === "" && entry.name === SPILL_RECORD && entry.isFile()) continue;
 			const entryPath = path.join(relativeDir, entry.name);
 			if (entry.isDirectory()) {
 				subdirs.push(walk(entryPath));
@@ -281,18 +283,23 @@ export async function copyLocalArtifacts(sourceRoot: string, destinationRoot: st
 	if (!sourceRootStat.isDirectory()) return;
 
 	await fs.mkdir(destinationRoot, { recursive: true });
-	await copyLocalArtifactEntries(sourceRoot, destinationRoot);
+	await copyLocalArtifactEntries(sourceRoot, destinationRoot, spillCopyFilter(sourceRoot));
 }
 
-async function copyLocalArtifactEntries(sourceDir: string, destinationDir: string): Promise<void> {
+async function copyLocalArtifactEntries(
+	sourceDir: string,
+	destinationDir: string,
+	includeEntry: (source: string, destination: string) => Promise<boolean>,
+): Promise<void> {
 	const entries = await fs.readdir(sourceDir, { withFileTypes: true });
 	for (const entry of entries) {
 		const sourcePath = path.join(sourceDir, entry.name);
 		const destinationPath = path.join(destinationDir, entry.name);
+		if (!(await includeEntry(sourcePath, destinationPath))) continue;
 
 		if (entry.isDirectory()) {
 			await fs.mkdir(destinationPath, { recursive: true });
-			await copyLocalArtifactEntries(sourcePath, destinationPath);
+			await copyLocalArtifactEntries(sourcePath, destinationPath, includeEntry);
 			continue;
 		}
 

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Spotlight rows and the artifacts of a shaped call keep spill ids of the new form (`local://<time>-<random>.log`) as well as numbered ones
 - Recovery and rewind copies count once in usage totals, including orphan-copy forks and copies cached by older readers. The next sync repairs readable transcripts once; deleted transcripts retain their cached rows. Copied tails stay incremental and request details keep physical entry ids.
 - Usage stats, tool sizes, request errors, Spotlight rows, and snapcompact token counts apply later `entry_patch` records; the next sync repairs rows stored before this fix once.
 - The trace timeline and request details show patched entry fields, omit patch records, and link replies through those records, including across syncs.

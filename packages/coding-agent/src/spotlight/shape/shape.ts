@@ -378,8 +378,8 @@ function cutTarget(run: Run, view: View): { url: string; spans: Span[] | null } 
 
 /** Stands in the shaped text for the saved copy's URL until the copy is written; no tool output holds it. */
 const PENDING_COPY = "\u0000spotlight-copy\u0000";
-/** What the savings gate counts {@link PENDING_COPY} as: a session spill's URL with an id of 16 digits, as new ids have. */
-const COUNTED_COPY = spillUrl(Number.MAX_SAFE_INTEGER);
+/** What the savings gate counts {@link PENDING_COPY} as before the copy is saved: a session spill's URL with a tagged id. */
+const COUNTED_COPY = spillUrl("0mjlwa3k2-q7z0x4m1p9b2c");
 
 /**
  * Lines of no file (notes of earlier shaping) can't be named by file lines, so a file-addressed cut keeps them, as
@@ -968,13 +968,29 @@ export async function shapeBlock(
 		steps = [];
 		outTokens = inTokens;
 	}
-	// A kept text names its saved copy: written now, so a reverted or capped result leaves no artifact behind.
+	// A kept text names its saved copy: written now, so a result reverted or capped before the save leaves no artifact behind.
 	let textUrl = input.artifact;
 	if (run.copy !== undefined && text !== input.text && !capped) {
 		const url = await sink.save(run.copy, input.tool);
-		text = text.replaceAll(PENDING_COPY, url);
-		outTokens = countTokens(text);
-		if (run.copy === input.text) textUrl ??= url;
+		const named = text.replaceAll(PENDING_COPY, url);
+		const namedTokens = countTokens(named);
+		if (inTokens - namedTokens < minSaved) {
+			bump(run, "reverted");
+			text = input.text;
+			steps = [];
+			outTokens = inTokens;
+		} else {
+			text = named;
+			outTokens = namedTokens;
+			capped =
+				plain !== undefined &&
+				plain.tokens - outTokens < minSaved &&
+				!(plain.widthCut && text.length <= VALVE_OVER);
+			if (capped) {
+				bump(run, "plainCapped");
+				steps.push("plain-cap");
+			} else if (run.copy === input.text) textUrl ??= url;
+		}
 	}
 	const applied = text !== input.text && !holdout && !capped;
 	stats.charsOut = text.length;

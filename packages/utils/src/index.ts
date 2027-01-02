@@ -1,4 +1,5 @@
 export { once, untilAborted } from "./abortable";
+export * from "./artifact-id";
 export * from "./async";
 export type * from "./bun/types";
 export type { WhichOptions } from "./which";
