@@ -280,7 +280,7 @@ function namespacePrelude(
 			// Resources change without the tools changing: the next read sees what this one starts reading.
 			void refresh();
 			const listed = namespace.servers.flatMap(server => {
-				const catalog = catalogs.get(server);
+				const catalog = (resources?.() as MCPManagerApi | undefined)?.getServerResources?.(server);
 				if (!catalog) return [];
 				return [
 					...catalog.resources.map(resource => ({
