@@ -824,7 +824,7 @@ fn build_runs(
 ) -> Result<Vec<Run>, crate::held::TooLong> {
 	let history = std::iter::successors(last, |&component| component.prev.as_deref());
 	let count = history.clone().count() + usize::from(prefix != 0);
-	budget.take(count.saturating_mul(size_of::<Run>()))?;
+	budget.take(0)?;
 	let mut runs = Vec::with_capacity(count);
 	if prefix != 0 {
 		runs.push(Run { count: prefix as u32, added: false, removed: false });
