@@ -132,6 +132,7 @@ describe("a skipped automatic retry ends the run on its failure", () => {
 		let generation = 0;
 		const state: HostState = { abortInProgress: false, disposed: false, streaming: false, newerRun: false };
 		const host: TurnRecoveryHost = {
+			maskSecrets: text => text,
 			agent: {
 				state: agentState,
 				replaceMessages(messages: AgentMessage[]) {
