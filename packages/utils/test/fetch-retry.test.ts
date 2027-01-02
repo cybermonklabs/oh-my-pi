@@ -139,6 +139,11 @@ it.each([
 	["429 quota exceeded. retry-after-ms=0", 0],
 	["rate limited; retry-after=0", 0],
 	["429 quota exceeded. reset in 5 minutes. retry-after-ms=0", 5 * minute],
+	["Rate limit reached for requests. Try again in 90 seconds.", 90_000],
+	["429 Too Many Requests: try again in 45 secs", 45_000],
+	["Requests to the ChatCompletions Operation have exceeded the rate limit. Please retry after 20 seconds.", 20_000],
+	["Usage limit reached. Resets in 30 seconds.", 30_000],
+	["try again in 1 second", 1_000],
 ] as const)("extracts the relative retry hint from %j", (body, wait) => {
 	expect(extractRetryHint(undefined, body)).toBe(wait);
 });
