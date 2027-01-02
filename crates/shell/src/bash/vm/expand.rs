@@ -28,8 +28,8 @@ use crate::bash::{
 	engine::{Refusal, TextError},
 	event::WaitKey,
 	ir::{
-		CaseIr, ComsubForm, OpIr, Opcode, ParamIr, ParamRef, Part, ReplaceIr, SubIr, Unit, Word,
-		WordKind,
+		CaseIr, ComsubForm, ElemIr, OpIr, Opcode, ParamIr, ParamRef, Part, ReplaceIr, SubIr, Unit,
+		Word, WordKind,
 	},
 	pattern::{PatOpts, Pattern},
 	store::{Attrs, Elem, OptId, StoreError, VarValue},
@@ -158,6 +158,12 @@ enum Tilde {
 	/// Also after the first `=` and each unquoted `:` (assignment-like
 	/// arguments).
 	EqColon,
+	/// Only after an unquoted `:`, the prefix ending at a `/` or `:` in the
+	/// same word: a word inside a longer string that bash expands as an
+	/// assignment's value (the text of a prefix `name=(…)`), so no word
+	/// start is a string start and a prefix at a word's end runs on past
+	/// the space after it.
+	Inner,
 }
 
 /// Position of a literal part, for tilde expansion.
@@ -341,6 +347,19 @@ impl<'e, 'c> Expander<'e, 'c> {
 		let a = self.log[self.cursor].clone();
 		self.cursor += 1;
 		Some(a)
+	}
+
+	/// Step past the [`Atom::Branch`] a caller logged at this point of the
+	/// replay (bash's `set -x` of an assignment: [`super::command`]); `None`
+	/// when there is none here.
+	pub fn replay_branch(&mut self) -> Option<bool> {
+		match self.log.get(self.cursor) {
+			Some(&Atom::Branch(taken)) if self.record => {
+				self.cursor += 1;
+				Some(taken)
+			},
+			_ => None,
+		}
 	}
 
 	/// Log the atom `a` makes when this expansion is recorded; otherwise
@@ -553,6 +572,48 @@ impl<'e, 'c> Expander<'e, 'c> {
 		let value = self.scalar_tilde(unit, w, false, Tilde::Colon);
 		self.rhs_word = outer;
 		value
+	}
+
+	/// The value of a `name=(…)` prefix assignment of a command that has
+	/// words: bash's `assign_in_env` takes the text the parser kept, `(`,
+	/// the elements' words one space apart, `)`, and expands it as one
+	/// string (`expand_assignment_string_to_string`): no field splitting,
+	/// no pathname expansion, and a tilde-prefix only after a `:` (5.3.0:
+	/// `a=(~ x:~/p) cmd` gives `cmd` the string `(~ x:$HOME/p)`).
+	pub fn prefix_compound(&mut self, unit: &Arc<Unit>, elems: &[ElemIr]) -> X<BString> {
+		let outer = std::mem::replace(&mut self.rhs_word, true);
+		let mut sink = Sink::Scalar(vec![b'(']);
+		let done = self.prefix_compound_words(unit, elems, &mut sink);
+		self.rhs_word = outer;
+		done?;
+		match sink {
+			Sink::Scalar(mut b) => {
+				b.push(b')');
+				Ok(BString::from(b))
+			},
+			_ => unreachable!(),
+		}
+	}
+
+	/// The words of [`Self::prefix_compound`], with their `[key]=`.
+	fn prefix_compound_words(
+		&mut self,
+		unit: &Arc<Unit>,
+		elems: &[ElemIr],
+		sink: &mut Sink<'_>,
+	) -> X<()> {
+		for (j, e) in elems.iter().enumerate() {
+			if j > 0 {
+				sink.lit(b" ", false);
+			}
+			if let Some(key) = e.key {
+				sink.lit(b"[", false);
+				self.word_tilde(unit, &unit.words[key as usize], sink, false, false, Tilde::Inner)?;
+				sink.lit(if e.append { b"]+=" } else { b"]=" }, false);
+			}
+			self.word_tilde(unit, &unit.words[e.value as usize], sink, false, false, Tilde::Inner)?;
+		}
+		Ok(())
 	}
 
 	/// The subscript of an element assignment (`a[k]=v`) to array `name`:
@@ -1032,8 +1093,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 			match part {
 				Part::Lit(b) if mode != Tilde::Off => {
 					let at = TildeAt {
-						first: i == 0,
-						last: i + 1 == w.parts.len(),
+						first: i == 0 && mode != Tilde::Inner,
+						last: i + 1 == w.parts.len() && mode != Tilde::Inner,
 						quote_follows: quote_follows(&w.parts[i + 1..]),
 						mode,
 					};
@@ -1125,7 +1186,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			return Ok(());
 		}
 		let assign = at.mode != Tilde::Start;
-		let after_colon = matches!(at.mode, Tilde::Colon | Tilde::EqColon);
+		let after_colon = matches!(at.mode, Tilde::Colon | Tilde::EqColon | Tilde::Inner);
 		let mut done = 0;
 		let mut cand = at.first;
 		let mut j = 0;
@@ -1243,8 +1304,29 @@ impl<'e, 'c> Expander<'e, 'c> {
 				// `${ … }` holds even where it does not expand it. The
 				// `${ … }` test first: `reports_due` reads every job, which a
 				// plain `$name` beside thousands of kept jobs must not pay.
-				if param_reparsed(unit, p) && super::killed::reports_due(self.vp) {
-					super::killed::expanded(self.k, self.cx, self.vp, self.line);
+				if param_reparsed(unit, p) {
+					if super::killed::reports_due(self.vp) {
+						super::killed::expanded(self.k, self.cx, self.vp, self.line);
+					}
+					// A function `{` in that text moves `function_bstart`, in
+					// the shell unless a child makes the redirections
+					// ([`super::exec::start_sub`]); once, not again on replay.
+					if !self.k.redirs_in_child {
+						let engine = &self.k.engine;
+						let mode = self.vp.mode;
+						let arith = |t: &[u8]| {
+							engine
+								.text_unit(t, super::TextKind::Arith, mode, false)
+								.ok()
+						};
+						if let Some(at) = param_last_brace(unit, p, &arith) {
+							self.effect(|ex| {
+								let now = super::exec::lineno_now(ex.k, ex.cx, ex.vp);
+								ex.vp.set_bstart(now + at);
+								Ok(())
+							})?;
+						}
+					}
 				}
 				self.param(unit, p, sink, inq || p.quoted, rhs)?;
 			},
@@ -2287,7 +2369,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		globs: Option<&mut Vec<(u32, BString)>>,
 	) -> X<()> {
 		// bash re-parses the list (`parse_string_to_word_list`).
-		super::killed::reparsed(self.k, self.cx, self.vp, self.line);
+		super::killed::list_reparsed(self.k, self.cx, self.vp, self.line);
 		let assoc = match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
 			state::Deref::Plain => self.is_assoc(name)?,
 			state::Deref::To { name: target, index: None } => self.is_assoc(&target)?,
@@ -2475,7 +2557,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			return Ok(false);
 		};
 		// bash re-parses the list (`parse_string_to_word_list`).
-		super::killed::reparsed(self.k, self.cx, self.vp, self.line);
+		super::killed::list_reparsed(self.k, self.cx, self.vp, self.line);
 		let mut sink = Sink::Scalar(Vec::new());
 		for part in &w.parts[..w.parts.len() - 1] {
 			self.part(unit, part, &mut sink, false, false)?;
@@ -2601,7 +2683,11 @@ impl<'e, 'c> Expander<'e, 'c> {
 						i -= 1;
 					}
 				},
-				b's' => lit(&mut out, b"bash"),
+				b's' => {
+					// bash's `base_pathname (shell_name)`.
+					let name = super::callstack::shell_name(self.k, self.cx.store, self.vp)?;
+					lit(&mut out, super::callstack::base_pathname(&name));
+				},
 				b'v' | b'V' => {
 					let release = super::BASH_VERSION.split('(').next().unwrap_or_default();
 					let shown = if esc == b'v' {
@@ -2926,13 +3012,16 @@ impl<'e, 'c> Expander<'e, 'c> {
 				None => Val::Unset,
 			},
 			ParamRef::Flags => {
+				// bash's `i` is `forced_interactive`, which an asynchronous
+				// subshell keeps while it turns `interactive_shell` off.
 				let interactive = matches!(
 					state::record(
 						self.cx.store,
 						self.vp,
 						crate::bash::store::Key::Misc(crate::bash::store::MiscKey::Interactive)
 					)?,
-					Some(crate::bash::store::Record::Misc(v)) if v.as_slice() == b"1"
+					Some(crate::bash::store::Record::Misc(v))
+						if v.as_slice() == b"1" || v.as_slice() == crate::bash::store::ASYNC_SUBSHELL
 				);
 				let mut s = BString::default();
 				for opt in FLAG_OPTS {
@@ -3565,7 +3654,11 @@ pub fn look_dynamic(
 	if matches!(name, b"BASH_ARGC" | b"BASH_ARGV") {
 		super::callstack::read_base(k, cx.store, vp)?;
 	}
-	let line = super::exec::current_line(vp);
+	let line = if name == b"LINENO" {
+		super::exec::lineno_now(k, cx, vp)
+	} else {
+		super::exec::current_line(vp)
+	};
 	let v = dynamic_value(k, cx, vp, line, name)?;
 	if dynvars::cell_attrs(name).is_some() {
 		return Ok(None);
@@ -4131,6 +4224,22 @@ pub struct CompoundElem {
 /// `text`). So a job is reported before an operand bash does not expand
 /// (`${x:-$( )}` with `x` set).
 fn param_reparsed(unit: &Unit, p: &ParamIr) -> bool {
+	param_words(p).any(|w| word_reparsed(unit, w)) || substr_texts(p).any(arith_reparsed)
+}
+
+/// The offset and length of `${name:offset:length}`: arithmetic text
+/// `extract_dollar_brace_string` reads after the subscript.
+fn substr_texts(p: &ParamIr) -> impl Iterator<Item = &[u8]> {
+	let (offset, len) = match &p.op {
+		OpIr::Substr { offset, len } => (Some(offset.as_slice()), len.as_ref().map(|l| l.as_slice())),
+		_ => (None, None),
+	};
+	offset.into_iter().chain(len)
+}
+
+/// The words of `p` bash's `extract_dollar_brace_string` reads, in the
+/// order of its text: the subscript, then the operands.
+fn param_words(p: &ParamIr) -> impl Iterator<Item = u32> {
 	let index = match p.index {
 		Some(SubIr::Expr(w)) => Some(w),
 		_ => None,
@@ -4151,10 +4260,7 @@ fn param_reparsed(unit: &Unit, p: &ParamIr) -> bool {
 		| OpIr::Transform(_)
 		| OpIr::BadTransform(..) => [None, None],
 	};
-	std::iter::once(index)
-		.chain(words)
-		.flatten()
-		.any(|w| word_reparsed(unit, w))
+	std::iter::once(index).chain(words).flatten()
 }
 
 /// Whether word `w` of `unit` holds text bash re-parses ([`param_reparsed`]).
@@ -4167,6 +4273,57 @@ fn word_reparsed(unit: &Unit, w: u32) -> bool {
 			_ => false,
 		})
 	})
+}
+
+/// The line, counting its text's first as 1, of the last function `{`
+/// bash's parser reads as `extract_dollar_brace_string` re-parses the text
+/// of each `$( )`, `${ ;}` and `${| ;}` of `p`, at any depth of nested
+/// parameters and of `$(( ))` and substring text, whether or not it expands
+/// it ([`crate::bash::ir::text_last_brace`]). `arith` parses arithmetic
+/// text as its expansion does.
+fn param_last_brace(
+	unit: &Unit,
+	p: &ParamIr,
+	arith: &dyn Fn(&[u8]) -> Option<Arc<Unit>>,
+) -> Option<u32> {
+	let words = param_words(p)
+		.filter_map(|w| word_last_brace(unit, w, arith))
+		.last();
+	// A substring's offset and length come after its subscript.
+	substr_texts(p)
+		.filter_map(|t| arith_last_brace(t, arith))
+		.last()
+		.or(words)
+}
+
+/// [`param_last_brace`] of word `w` of `unit`.
+fn word_last_brace(unit: &Unit, w: u32, arith: &dyn Fn(&[u8]) -> Option<Arc<Unit>>) -> Option<u32> {
+	let word = unit.words.get(w as usize)?;
+	word
+		.parts
+		.iter()
+		.filter_map(|part| match part {
+			Part::Comsub { text: Some(t), .. } => unit
+				.strs
+				.get(*t as usize)
+				.and_then(|src| crate::bash::ir::text_last_brace(src, unit.mode, unit.features)),
+			Part::Arith { text, .. } => arith_last_brace(text, arith),
+			Part::Param(inner) => param_last_brace(unit, inner, arith),
+			_ => None,
+		})
+		.last()
+}
+
+/// [`param_last_brace`] of arithmetic text: each `$( )` in it is re-parsed
+/// from the line the shell is at (`extract_delimited_string`'s
+/// `SX_COMMAND` case), as the words of its parse hold it.
+fn arith_last_brace(text: &[u8], arith: &dyn Fn(&[u8]) -> Option<Arc<Unit>>) -> Option<u32> {
+	if !arith_reparsed(text) {
+		return None;
+	}
+	let u = arith(text)?;
+	let last = u32::try_from(u.words.len().checked_sub(1)?).ok()?;
+	word_last_brace(&u, last, arith)
 }
 
 /// Whether `$(( ))` text `text` holds a `$( )`, `${ ;}` or `${| ;}`, which
@@ -4756,7 +4913,7 @@ pub fn compound_string(
 	text: &[u8],
 	assoc: bool,
 ) -> Result<Result<Vec<CompoundElem>, TextError>, Stop> {
-	super::killed::reparsed(k, cx, vp, line);
+	super::killed::list_reparsed(k, cx, vp, line);
 	let mode = super::exec::mode_of(vp);
 	let unit = match k.engine.text_unit(
 		text,
@@ -4842,7 +4999,7 @@ impl arith::Env for Vars<'_, '_> {
 	/// evaluator cannot park, so a command substitution there is
 	/// unsupported.
 	fn expand_index(&mut self, text: &[u8]) -> Result<BString, arith::Error> {
-		let line = super::exec::current_line(self.vp);
+		let line = super::exec::lineno_now(self.k, self.cx, self.vp);
 		let mut log = Vec::new();
 		let mut ex = Expander::new(self.k, self.cx, self.vp, &mut log, false, line);
 		ex.arith_cmd = self.prefix;
@@ -4875,7 +5032,7 @@ impl arith::Env for Vars<'_, '_> {
 		{
 			return Ok(BString::from(key));
 		}
-		let line = super::exec::current_line(self.vp);
+		let line = super::exec::lineno_now(self.k, self.cx, self.vp);
 		let mut log = Vec::new();
 		let mut ex = Expander::new(self.k, self.cx, self.vp, &mut log, false, line);
 		let diag = match ex
@@ -4921,7 +5078,11 @@ impl arith::Env for Vars<'_, '_> {
 		}
 		// `$((LINENO))`: dynamic variables are computed here too.
 		if is_dynamic(name) {
-			let line = super::exec::current_line(self.vp);
+			let line = if name == b"LINENO" {
+				super::exec::lineno_now(self.k, self.cx, self.vp)
+			} else {
+				super::exec::current_line(self.vp)
+			};
 			if let Ok(Some(v)) = dynamic_value(self.k, self.cx, self.vp, line, name) {
 				let n: i64 = index
 					.and_then(|i| std::str::from_utf8(i).ok()?.parse().ok())
@@ -5379,7 +5540,11 @@ pub fn dynamic_elements(
 	vp: &mut Vproc,
 	name: &[u8],
 ) -> Result<Option<(Vec<BString>, bool)>, StoreError> {
-	let line = super::exec::current_line(vp);
+	let line = if name == b"LINENO" {
+		super::exec::lineno_now(k, cx, vp)
+	} else {
+		super::exec::current_line(vp)
+	};
 	Ok(match dynamic_value(k, cx, vp, line, name)? {
 		Some(DynVal::Str(s)) => Some((vec![s], false)),
 		Some(DynVal::List(items)) => Some((items, true)),

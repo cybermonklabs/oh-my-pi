@@ -38,17 +38,20 @@ pub fn lower(
 	mode: ModeId,
 	features: syn::Features,
 ) -> Result<Unit, &'static str> {
-	lower_command(cc, src, mode, features, false, None)
+	lower_command(cc, src, mode, features, false, None, 0)
 }
 
-/// Lower a command while retaining parsed function bodies for their first call.
+/// Lower a command while retaining parsed function bodies for their first
+/// call. `start`: bash's `function_bstart` before the command was parsed
+/// ([`Braces`]).
 pub(crate) fn lower_deferred(
 	cc: &syn::CompleteCommand,
 	src: &[u8],
 	mode: ModeId,
 	features: syn::Features,
+	start: u32,
 ) -> Result<Unit, &'static str> {
-	lower_command(cc, src, mode, features, true, None)
+	lower_command(cc, src, mode, features, true, None, start)
 }
 
 /// [`lower_deferred`] with the command's source-context hasher
@@ -61,18 +64,21 @@ pub(crate) fn lower_deferred_hashed(
 	features: syn::Features,
 	source_hash: blake3::Hasher,
 	id: super::UnitId,
+	start: u32,
 ) -> Result<Unit, &'static str> {
-	lower_command(cc, src, mode, features, true, Some((source_hash, Some(id))))
+	lower_command(cc, src, mode, features, true, Some((source_hash, Some(id))), start)
 }
 
 /// The source-context hasher of a source-replayable command, whose unit
 /// [`lower_deferred`] names by that context alone
-/// ([`Unit::seal_source_from`]); `None` for other commands.
+/// ([`Unit::seal_source_from`]); `None` for other commands. `start` as for
+/// [`lower_deferred`]: part of the context when a definition takes it.
 pub(crate) fn replay_hasher(
 	cc: &syn::CompleteCommand,
 	src: &[u8],
 	mode: ModeId,
 	features: syn::Features,
+	start: u32,
 ) -> Option<blake3::Hasher> {
 	if !cc.source_replay {
 		return None;
@@ -82,7 +88,9 @@ pub(crate) fn replay_hasher(
 		.iter()
 		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
 		.collect();
-	Some(super::source_hasher(mode, features.bits(), cc.span.slice(src), &aliases, cc.line))
+	let bytes = cc.span.slice(src);
+	let bstart = braces(&cc.tree, bytes, cc.span.lo, cc.line, mode, start).bstart(start);
+	Some(super::source_hasher(mode, features.bits(), bytes, &aliases, cc.line, bstart))
 }
 
 /// The id [`lower_deferred`] gives the source-replayable command whose
@@ -93,8 +101,179 @@ pub(crate) fn replay_id(h: &blake3::Hasher) -> super::UnitId {
 	super::UnitId(*h.finalize().as_bytes())
 }
 
+/// bash's `function_bstart` (parse.y) over one parsed text: the line of the
+/// last `{` its parser read as the first word after a function's header
+/// (`name ()` or `function name`; a `{ … }` body, or a `{` that starts a
+/// `( … )` body). A definition's body line (`function_line_number`,
+/// [`Unit::fn_line`]) is the value once the definition is read: a
+/// definition in its body, or in a `$( )` of it, moves the value past the
+/// body's own `{`, and a body that is not `{ … }` and holds none keeps the
+/// value from before it, or the value before the text when no function
+/// `{` comes first. Text in backquotes bash parses only when it runs.
+#[derive(Clone, Default)]
+struct Braces {
+	/// Per definition, by its command's node id: the value once it is read
+	/// and, when a definition in its body takes a value from before the
+	/// body's text, the value as that text starts ([`Unit::fn_start`]).
+	defs:  Vec<(u32, u32, Option<u32>)>,
+	/// The value the text leaves, when it read a function `{`.
+	last:  Option<u32>,
+	/// A definition took the value from before the text.
+	stale: bool,
+}
+
+impl Braces {
+	/// [`Unit::bstart`] of the text when `start` was the value before it.
+	const fn bstart(&self, start: u32) -> Option<u32> {
+		if self.stale { Some(start) } else { None }
+	}
+
+	/// The body line and text start of the definition with node `id`.
+	fn of(&self, id: u32) -> Option<(u32, Option<u32>)> {
+		self
+			.defs
+			.iter()
+			.find(|d| d.0 == id)
+			.map(|&(_, line, start)| (line, start))
+	}
+}
+
+/// [`Braces`] of `tree`, whose spans less `base` are offsets in `source`,
+/// the text's first line being `line`; `start` is the value before it.
+/// zsh keeps no such value: none.
+fn braces(
+	tree: &st::Tree,
+	source: &[u8],
+	base: u32,
+	line: u32,
+	mode: ModeId,
+	start: u32,
+) -> Braces {
+	use st::Code as _;
+	let is_def = |n: &st::Node| n.kind == st::K::Command && st::Ck::of(n.x) == st::Ck::FuncDef;
+	if mode.dialect() != crate::bash::ids::Dialect::Bash || !tree.nodes.iter().any(is_def) {
+		return Braces::default();
+	}
+	let quoted: Vec<(u32, u32)> = tree
+		.nodes
+		.iter()
+		.filter(|n| {
+			n.kind == st::K::Part
+				&& st::Pk::of(n.x) == st::Pk::Comsub
+				&& syn::ComsubKind::of(n.c as u16) == syn::ComsubKind::Backtick
+		})
+		.map(|n| (n.lo, n.hi))
+		.collect();
+	let mut lines = Lines::default();
+	// Each definition: node id, span, and the offset of its header's `{`.
+	let mut defs: Vec<(u32, u32, u32, Option<u32>)> = Vec::new();
+	let mut events: Vec<(u32, u32)> = Vec::new();
+	for (i, n) in tree.nodes.iter().enumerate() {
+		if !is_def(n) || quoted.iter().any(|&(lo, hi)| lo < n.lo && n.lo < hi) {
+			continue;
+		}
+		let cmd = st::Command::at(tree, i as u32);
+		let st::CommandKind::FuncDef(f) = cmd.kind() else {
+			continue;
+		};
+		let brace = header_brace(f.body());
+		if let Some(at) = brace {
+			let (l, _) = lines.line_col(source, at.saturating_sub(base));
+			events.push((at, line + l));
+		}
+		defs.push((cmd.id().0, cmd.span().lo, cmd.span().hi, brace));
+	}
+	events.sort_unstable();
+	// The value once the parser read up to offset `at` (exclusive).
+	let before = |at: u32| {
+		let n = events.partition_point(|&(pos, _)| pos < at);
+		n.checked_sub(1).map(|i| events[i])
+	};
+	let mut out = Braces { last: events.last().map(|e| e.1), ..Braces::default() };
+	for &(id, lo, hi, brace) in &defs {
+		let line = before(hi).map_or_else(
+			|| {
+				out.stale = true;
+				start
+			},
+			|e| e.1,
+		);
+		// The body's text starts after the header's `{`, if any.
+		let first = brace.map_or(lo, |at| at + 1);
+		let inner = defs.iter().any(|&(other, olo, ohi, _)| {
+			other != id && lo < olo && ohi <= hi && before(ohi).is_none_or(|e| e.0 < first)
+		});
+		let text_start = inner.then(|| before(first).map_or(start, |e| e.1));
+		out.defs.push((id, line, text_start));
+	}
+	out
+}
+
+/// The offset of the `{` bash reads as the first word after a function's
+/// header: a `{ … }` body's, or that of a `{ … }` that starts a `( … )`
+/// body before any other word (`f() ( { …; } )`).
+fn header_brace(body: st::Command<'_>) -> Option<u32> {
+	match body.kind() {
+		st::CommandKind::Brace(_) => Some(body.span().lo),
+		st::CommandKind::Subshell(list) => {
+			let p = list.items().first()?.and_or().first();
+			if p.bang() || p.time().is_some() {
+				return None;
+			}
+			header_brace(p.stages().first()?)
+		},
+		_ => None,
+	}
+}
+
+/// The line, counting `text`'s first as 1, of the last function `{` bash's
+/// parser reads in `text` ([`Braces::last`]): as the shell expands a `$( )`,
+/// bash parses its text again to find where it ends (`xparse_dolparen`),
+/// which moves `function_bstart` to the line the shell is at plus this
+/// value. `None` when `text` defines no function with a `{`, or `mode` is
+/// not bash's.
+pub(crate) fn text_last_brace(text: &[u8], mode: ModeId, features: u32) -> Option<u32> {
+	if mode.dialect() != crate::bash::ids::Dialect::Bash
+		|| !text.contains(&b'{')
+		|| !(has_empty_parens(text) || text.contains_str("function"))
+	{
+		return None;
+	}
+	let mut parser = syn::Parser::new(text, syn::Features::from_bits(features), syn::NO_ALIASES);
+	let mut last = None;
+	while let Some(res) = parser.next_command() {
+		match res {
+			Ok(cc) => {
+				let bytes = cc.span.slice(text);
+				last = braces(&cc.tree, bytes, cc.span.lo, cc.line, mode, 0)
+					.last
+					.or(last);
+			},
+			// A `{` read before the error counts as well.
+			Err(_) => {
+				last = parser.fn_brace().or(last);
+				break;
+			},
+		}
+	}
+	last
+}
+
+/// Whether `text` holds a `(` and a `)` with nothing but blanks between,
+/// as a function header has (`f()`, `f ( )`).
+fn has_empty_parens(text: &[u8]) -> bool {
+	text.iter().enumerate().any(|(i, &c)| {
+		c == b'('
+			&& text[i + 1..]
+				.iter()
+				.find(|&&b| b != b' ' && b != b'\t')
+				.is_some_and(|&b| b == b')')
+	})
+}
+
 /// Lower `cc`. `source_hash`: its source-context hasher, with the id it
-/// names a source-replayable command by, when the caller has them.
+/// names a source-replayable command by, when the caller has them. `start`
+/// as for [`lower_deferred`].
 fn lower_command(
 	cc: &syn::CompleteCommand,
 	src: &[u8],
@@ -102,6 +281,7 @@ fn lower_command(
 	features: syn::Features,
 	deferred: bool,
 	source_hash: Option<(blake3::Hasher, Option<super::UnitId>)>,
+	start: u32,
 ) -> Result<Unit, &'static str> {
 	let bytes = cc.span.slice(src);
 	let mut unit = Unit::empty(bytes, mode, features.bits());
@@ -111,6 +291,9 @@ fn lower_command(
 		.iter()
 		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
 		.collect();
+	let braces = braces(&cc.tree, bytes, cc.span.lo, cc.line, mode, start);
+	unit.bstart = braces.bstart(start);
+	unit.last_brace = braces.last;
 	if !deferred {
 		unit.nodes = vec![
 			NodeInfo { kind: NodeKind::Word, lo: 0, hi: 0, line: 0, col: 1 };
@@ -121,6 +304,7 @@ fn lower_command(
 	let mut l = Lower::new(unit, cc.span.lo, features, source_hash);
 	l.deferred = deferred;
 	l.source_replay = cc.source_replay;
+	l.braces = braces;
 	for w in &cc.warnings {
 		let idx = l.str(&w.bash_msg);
 		l.emit(Opcode::Warn, idx, w.line, w.line);
@@ -410,6 +594,18 @@ pub fn function_from_source(src: &[u8], mode: ModeId, features: syn::Features) -
 	lone_function(syn::Parser::new(src, features, syn::NO_ALIASES), src, mode, features)
 }
 
+/// [`function_from_source`] with `src`'s first line numbered `line`.
+pub fn function_from_source_numbered(
+	src: &[u8],
+	mode: ModeId,
+	features: syn::Features,
+	line: u32,
+) -> Option<FuncIr> {
+	let parser =
+		syn::Parser::new(src, features, syn::NO_ALIASES).with_pos(syn::Pos { offset: 0, line });
+	lone_function(parser, src, mode, features)
+}
+
 /// A function definition with `src`'s first line numbered `line`, retaining
 /// its parsed body until first call. An autoloaded file wrapped in a
 /// definition on line 0 keeps the file's line numbers.
@@ -436,7 +632,7 @@ pub(crate) fn function_from_parsed(
 	mode: ModeId,
 	features: syn::Features,
 ) -> Option<FuncIr> {
-	lone_definition(lower_deferred(cc, src, mode, features).ok()?)
+	lone_definition(lower_deferred(cc, src, mode, features, 0).ok()?)
 }
 
 /// The function `parser` reads from `src` when it is the lone command.
@@ -475,7 +671,11 @@ pub(crate) fn materialize(unit: &Unit, observed: bool) -> Option<Unit> {
 		let mut parser = syn::Parser::new(&unit.source, features, syn::NO_ALIASES)
 			.with_pos(syn::Pos { offset: 0, line: unit.line });
 		let cc = parser.next_command()?.ok()?;
-		let compiled = lower(&cc, &unit.source, unit.mode, features).ok()?;
+		// A definition that took `function_bstart` from before the command
+		// recorded it ([`Unit::bstart`]): the command lowers as it did.
+		let start = unit.bstart.unwrap_or(0);
+		let compiled =
+			lower_command(&cc, &unit.source, unit.mode, features, false, None, start).ok()?;
 		let mut body = take_body(compiled, unit.root?)?;
 		body.id = unit.id;
 		if observed && body.trace_syntax.get().is_none() {
@@ -492,6 +692,10 @@ pub(crate) fn materialize(unit: &Unit, observed: bool) -> Option<Unit> {
 	let unit_root = body.root?;
 	let mut lower = Lower::new(body, base, features, None);
 	lower.deferred = true;
+	// The definitions in the body from its own syntax, from the value its
+	// text starts with ([`Unit::fn_start`]).
+	let start = lower.unit.fn_start.unwrap_or(0);
+	lower.braces = braces(&tree, &lower.unit.source, base, lower.unit.line, lower.unit.mode, start);
 	lower.command(st::Command::at(&tree, root)).ok()?;
 	lower.emit(Opcode::End, 0, 0, unit_root);
 	for word in &mut lower.unit.words {
@@ -710,6 +914,8 @@ struct Lower {
 	/// The next pipeline is a background job's body. A fork consumes this
 	/// flag: commands lowered inside the fork are no longer asynchronous.
 	async_job:     bool,
+	/// bash's `function_bstart` over the text: each definition's body line.
+	braces:        Braces,
 }
 
 /// The line starts of a unit's source (unit-relative offsets), scanned on
@@ -783,6 +989,7 @@ impl Lower {
 			dq: false,
 			arith: false,
 			async_job: false,
+			braces: Braces::default(),
 		}
 	}
 
@@ -826,6 +1033,62 @@ impl Lower {
 			});
 		}
 		self.unit.nodes[id.0 as usize] = NodeInfo { kind, lo: span.lo, hi: span.hi, line, col };
+	}
+
+	/// For a bash unit, node `id`'s line becomes the line of unit offset
+	/// `at`: where bash's lexer is when the parser makes the command, and so
+	/// the `line_number` its `$LINENO`, messages and substitutions see.
+	fn bash_line(&mut self, id: syn::NodeId, at: usize) {
+		if self.unit.mode.dialect() != crate::bash::ids::Dialect::Bash {
+			return;
+		}
+		let at = u32::try_from(at).unwrap_or(u32::MAX);
+		let (line, _) = self.lines.line_col(&self.unit.source, at);
+		if let Some(node) = self.unit.nodes.get_mut(id.0 as usize) {
+			node.line = line;
+		}
+	}
+
+	/// Unit offset of script offset `at`.
+	fn local(&self, at: u32) -> usize {
+		at.saturating_sub(self.base) as usize
+	}
+
+	/// Where the `[[ ]]` expression `e` ends: past its last word or `)`.
+	fn cond_end(&self, e: st::CondExpr<'_>) -> usize {
+		match e.get() {
+			st::Cond::Unary { arg: w, .. } | st::Cond::Binary { rhs: w, .. } | st::Cond::Word(w) => {
+				self.local(w.span().hi)
+			},
+			st::Cond::Not(x) | st::Cond::And(_, x) | st::Cond::Or(_, x) => self.cond_end(x),
+			st::Cond::Group(x) => past_blanks(&self.unit.source, self.cond_end(x), true) + 1,
+		}
+	}
+
+	/// Where bash's lexer is when it makes the node of the `[[ ]]`
+	/// expression `e` (`cond_term`, `cond_and`, `cond_or`): past its last
+	/// word or `)`; past the token after it for a lone word, which bash
+	/// reads as an operator first, and for `&&` and `||`, whose right side
+	/// reads the token after it (`cond_skip_newlines`). That token is `)` or
+	/// of two characters, which a `\`-newline may split (`]\`-newline`]`).
+	/// bash's lexer reads the `\`-newlines right after a token as it looks
+	/// past it.
+	fn cond_made(&self, e: st::CondExpr<'_>) -> usize {
+		let src = &self.unit.source;
+		let at = match e.get() {
+			st::Cond::Not(x) => return self.cond_made(x),
+			st::Cond::Unary { .. } | st::Cond::Binary { .. } | st::Cond::Group(_) => self.cond_end(e),
+			st::Cond::Word(_) | st::Cond::And(..) | st::Cond::Or(..) => {
+				let newlines = !matches!(e.get(), st::Cond::Word(_));
+				let next = past_blanks(src, self.cond_end(e), newlines);
+				if src.get(next) == Some(&b')') {
+					next + 1
+				} else {
+					past_continuations(src, next + 1) + 1
+				}
+			},
+		};
+		past_continuations(src, at)
 	}
 
 	fn list(&mut self, list: st::List<'_>) -> R {
@@ -1034,6 +1297,20 @@ impl Lower {
 		let redirs = cmd.redirs();
 		if let st::CommandKind::Simple(s) = cmd.kind() {
 			self.node(cmd.id(), NodeKind::Simple, cmd.span());
+			// bash's `Simple->line` (`simplecmd_lineno`): the line once its
+			// first element is read.
+			let first = [
+				s.assigns().first().map(|a| a.span()),
+				s.words().first().map(|w| w.span()),
+				redirs.first().map(|r| r.span()),
+			]
+			.into_iter()
+			.flatten()
+			.min_by_key(|span| span.lo);
+			if let Some(first) = first {
+				let at = past_continuations(&self.unit.source, self.local(first.hi));
+				self.bash_line(cmd.id(), at);
+			}
 			let redirs = if redirs.is_empty() {
 				None
 			} else {
@@ -1277,6 +1554,10 @@ impl Lower {
 			},
 			st::CommandKind::Arith(a) => {
 				self.node(cid, NodeKind::Arith, cspan);
+				// bash's `make_arith_command`: the line once `))` is read; its
+				// lexer does not look past it.
+				let at = self.local(a.span().hi);
+				self.bash_line(cid, at);
 				self.emit(Opcode::Enter, 0, 0, id);
 				let (i, b) = self.arith(a.src());
 				self.emit(Opcode::Arith, i, b, id);
@@ -1284,6 +1565,9 @@ impl Lower {
 			},
 			st::CommandKind::Cond(e) => {
 				self.node(cid, NodeKind::Cond, cspan);
+				// bash's `make_cond_command`: the line of its top node.
+				let at = self.cond_made(e);
+				self.bash_line(cid, at);
 				self.emit(Opcode::Enter, 0, 0, id);
 				self.cond_expr(e, id)?;
 				self.emit(Opcode::Leave, 0, 0, id);
@@ -1406,6 +1690,11 @@ impl Lower {
 		body.nodes.clone_from(&self.unit.nodes);
 		body.root = Some(root);
 		body.line = self.unit.line;
+		body.bstart = self.unit.bstart;
+		if let Some((line, start)) = self.braces.of(root) {
+			body.fn_line = Some(line);
+			body.fn_start = start;
+		}
 		if self.deferred {
 			body.deferred = Some(if self.source_replay {
 				BString::default()
@@ -1432,6 +1721,7 @@ impl Lower {
 			dq:            false,
 			arith:         false,
 			async_job:     false,
+			braces:        self.braces.clone(),
 		};
 		sub.command(cmd)?;
 		sub.emit(Opcode::End, 0, 0, root);
@@ -2240,6 +2530,23 @@ fn func_source(cmd: st::Command<'_>, name: &[u8], mode: ModeId) -> BString {
 	}
 }
 
+/// The environment value of an exported function whose canonical text is
+/// `source` (`declare -f`'s, which reads back as the same definition):
+/// bash's one-line function text ([`syn::export_text`]). `None` when
+/// `source` does not read back as one bash function definition (zsh
+/// text); `extglob` is on for the read, as the text can hold its patterns.
+/// A name that is a reserved word (`time () …`) reads back only after the
+/// `function` keyword.
+pub fn export_text(source: &[u8]) -> Option<BString> {
+	let read = |text: &[u8]| {
+		let command = syn::Parser::new(text, syn::Features::EXTGLOB, syn::NO_ALIASES)
+			.next_command()?
+			.ok()?;
+		syn::export_text(command.list()).map(BString::from)
+	};
+	read(source).or_else(|| read(&[b"function ".as_slice(), source].concat()))
+}
+
 /// bash's `u32toutf8` (lib/sh/unicode.c): UTF-8 without validity checks,
 /// so surrogates encode in 3 bytes and values up to `0x7fffffff` in up to
 /// 6; larger values produce nothing.
@@ -2446,6 +2753,34 @@ pub fn ansi_c_with(raw: &[u8], code_point: &mut dyn FnMut(u32, &mut Vec<u8>)) ->
 	BString::from(out)
 }
 
+/// Past the `\`-newlines right at `at`, which bash's lexer reads as it
+/// looks past a token.
+fn past_continuations(src: &[u8], mut at: usize) -> usize {
+	while src.get(at..at + 2) == Some(b"\\\n".as_slice()) {
+		at += 2;
+	}
+	at
+}
+
+/// Past the blanks and `\`-newlines at `at`, and with `newlines` the
+/// newlines and comments too.
+fn past_blanks(src: &[u8], mut at: usize, newlines: bool) -> usize {
+	loop {
+		match src.get(at) {
+			Some(b' ' | b'\t') => at += 1,
+			Some(b'\\') if src.get(at + 1) == Some(&b'\n') => at += 2,
+			Some(b'\n') if newlines => at += 1,
+			Some(b'#') if newlines => {
+				at += src[at..]
+					.iter()
+					.position(|&b| b == b'\n')
+					.unwrap_or(src.len() - at);
+			},
+			_ => return at,
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{
@@ -2470,7 +2805,7 @@ mod tests {
 				.with_pos(syn::Pos { offset: 0, line: 17 });
 			let cc = parser.next_command().unwrap().unwrap();
 			let eager = lower(&cc, src, ModeId::Bash, syn::Features::NONE).unwrap();
-			let lazy = lower_deferred(&cc, src, ModeId::Bash, syn::Features::NONE).unwrap();
+			let lazy = lower_deferred(&cc, src, ModeId::Bash, syn::Features::NONE, 0).unwrap();
 			let body = &lazy.funcs[0].body;
 			assert!(body.ops.is_empty());
 			assert_eq!(body.deferred.as_ref().unwrap().is_empty(), cc.aliases.is_empty());

@@ -331,7 +331,7 @@ mod tests {
 			.next_command()
 			.unwrap()
 			.unwrap();
-		let deferred = ir::lower_deferred(&cc, source, ModeId::Bash, Features::NONE).unwrap();
+		let deferred = ir::lower_deferred(&cc, source, ModeId::Bash, Features::NONE, 0).unwrap();
 		let saved = postcard::to_allocvec(deferred.funcs[0].body.as_ref()).unwrap();
 		let restored: ir::Unit = postcard::from_bytes(&saved).unwrap();
 		assert!(restored.trace_syntax.get().is_none());

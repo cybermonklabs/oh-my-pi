@@ -10,7 +10,7 @@ use std::{borrow::Cow, fmt, io};
 
 use bstr::BString;
 
-use crate::bash::{event::Origin, fd::BadFd};
+use crate::bash::fd::BadFd;
 
 /// A diagnostic, by catalog entry.
 #[derive(Debug, thiserror::Error, strum::EnumDiscriminants)]
@@ -629,20 +629,32 @@ const fn posix_text(kind: io::ErrorKind) -> Option<&'static str> {
 /// Where a diagnostic is printed from, for its prefix.
 #[derive(Clone, Copy, Debug)]
 pub struct DiagSite<'a> {
-	/// `$0` (bash uses it as the message prefix).
-	pub shell_name: &'a [u8],
-	/// Origin of the running script.
-	pub origin:     &'a Origin,
+	/// bash's `get_name_for_error`: `BASH_SOURCE[0]`, else `$0`; the
+	/// shell's name in an interactive shell.
+	pub shell_name:  &'a [u8],
+	/// The input name a syntax error prints after the prefix (bash's
+	/// `yy_input_name`): `-c` for the `-c` string, `trap`, `exit trap`, …
+	/// for a trap action, the `.` file; empty where bash leaves it out (it
+	/// is the prefix already).
+	pub input:       &'a [u8],
 	/// Current line.
-	pub line:       u32,
+	pub line:        u32,
 	/// The locale is UTF-8 (which bytes print as they are in names).
-	pub utf8:       bool,
+	pub utf8:        bool,
+	/// bash's `interactive_shell`: a message that is not a syntax error
+	/// leaves the line out (`error_prolog`).
+	pub interactive: bool,
+	/// bash's `interactive`: the shell reads its commands at the prompt,
+	/// not from a `.` file, a trap action or in a subshell. A syntax error
+	/// (also `eval`'s) is then `name: msg` alone (`parser_error`).
+	pub prompt:      bool,
 }
 
-/// The full stderr line for `diag` printed at `site`, newline included.
-///
-/// Runtime errors print as `name: line N: msg`; syntax errors in a `-c`
-/// string print as `name: -c: line N: msg`, as bash 5.3 does.
+/// Runtime errors print as `name: line N: msg` (`name: msg` in an
+/// interactive shell, and on line 0 for one that is not a builtin's:
+/// [`by_error_prolog`]); syntax errors print as `name: input: line N: msg`
+/// when they have an input name of their own (`bash: -c: line 1:`, `bash:
+/// trap: line 1:`), as bash 5.3 does, and as `name: msg` at the prompt.
 pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 	use std::io::Write;
 
@@ -658,9 +670,13 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 		return out;
 	}
 	if let Diag::Eval { diag } = diag {
-		out.extend_from_slice(b": eval: line ");
-		out.extend_from_slice(site.line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
-		out.extend_from_slice(b": ");
+		if site.prompt && matches!(**diag, Diag::Syntax { .. } | Diag::SyntaxContext { .. }) {
+			out.extend_from_slice(b": ");
+		} else {
+			out.extend_from_slice(b": eval: line ");
+			out.extend_from_slice(site.line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
+			out.extend_from_slice(b": ");
+		}
 		write!(out, "{diag}").expect("writing to a Vec cannot fail");
 		out.push(b'\n');
 		return out;
@@ -680,8 +696,16 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 		out.push(b'\n');
 		return out;
 	}
-	if syntax && matches!(site.origin, Origin::Command) {
-		out.extend_from_slice(b": -c");
+	let hidden_line = site.interactive || (site.line == 0 && by_error_prolog(diag));
+	if (syntax && site.prompt) || (!syntax && hidden_line) {
+		out.extend_from_slice(b": ");
+		message(diag, site.utf8, &mut out);
+		out.push(b'\n');
+		return out;
+	}
+	if syntax && !site.input.is_empty() {
+		out.extend_from_slice(b": ");
+		out.extend_from_slice(site.input);
 	}
 	out.extend_from_slice(b": line ");
 	out.extend_from_slice(site.line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
@@ -689,6 +713,38 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 	message(diag, site.utf8, &mut out);
 	out.push(b'\n');
 	out
+}
+
+/// Whether bash prints `diag` through `error_prolog` (`report_error`,
+/// `internal_error`: expansion, assignment, arithmetic, redirection and
+/// command search errors), which gives the line only above 0, rather than
+/// through `builtin_error`, which gives `line 0:` too (a builtin's
+/// `CMD: msg`).
+const fn by_error_prolog(diag: &Diag) -> bool {
+	matches!(
+		diag,
+		Diag::CommandNotFound { .. }
+			| Diag::NoSuchFile { .. }
+			| Diag::PermissionDenied { .. }
+			| Diag::IsADirectory { .. }
+			| Diag::Readonly { .. }
+			| Diag::Unbound { .. }
+			| Diag::ParamUnset { .. }
+			| Diag::BadSubst { .. }
+			| Diag::Arith { .. }
+			| Diag::ArithSubscript { .. }
+			| Diag::ArithValue { .. }
+			| Diag::AmbiguousRedirect { .. }
+			| Diag::NoClobber { .. }
+			| Diag::CannotAssign { .. }
+			| Diag::InvalidIndirect { .. }
+			| Diag::InvalidVarName { .. }
+			| Diag::BadSubscript { .. }
+			| Diag::ListToMember { .. }
+			| Diag::AssocSubscript { .. }
+			| Diag::NonNumericIndex { .. }
+			| Diag::FileError { .. }
+	)
 }
 
 /// Where a zsh-dialect diagnostic is printed (zsh `zwarning`/`zerrmsg`).
