@@ -38,11 +38,13 @@ pub fn level(vp: &Vproc) -> u32 {
 #[inline]
 pub fn on(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	// The call the line editor makes of a hook or widget function is not
-	// a command line (zsh calls the function directly): never traced.
+	// a command line (zsh calls the function directly): never traced. A
+	// glob qualifier's code is (zsh `execode`).
 	if matches!(
 		vp.frames.last().map(|f| &f.kind),
 		Some(FrameKind::Script { what: ScriptKind::Hook, .. })
-	) {
+	) && !super::zsh::zglob::runs_qualifier_code(vp, vp.frames.len() - 1)
+	{
 		return false;
 	}
 	state::option(&mut k.root, cx.store, vp, OptId::Xtrace).unwrap_or(false)
@@ -144,6 +146,11 @@ pub fn emit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32, body: &[
 /// Queue `bytes` (a whole trace line, or zsh's pieces of one) for the
 /// trace output.
 pub fn write(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, bytes: Vec<u8>) {
+	// zsh closed the trace's descriptor
+	// ([`super::proc::VprocZsh::trace_closed`]).
+	if vp.zsh.as_deref().is_some_and(|z| z.trace_closed.is_some()) {
+		return;
+	}
 	let fd = trace_fd(k, cx, vp);
 	vp.out
 		.push_back(PendingWrite::new(fd, BString::from(bytes)));

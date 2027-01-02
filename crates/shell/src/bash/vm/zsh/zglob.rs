@@ -14,9 +14,14 @@
 //! The qualifiers that run shell code (`(e:…:)`, `(+func)`, zsh
 //! `qualsheval`) are questions too: the walk runs each (code, file) pair
 //! once, in the current shell above the op's frame (`REPLY` set to the
-//! file, `reply` unset), and keeps its status and `reply`/`REPLY` as the
-//! answer. A restored op starts over and runs them again. Sorting by shell
-//! code (`(oe:…:)`, `(o+…)`) is not supported and fails loudly.
+//! file, `reply` unset, traced under `xtrace`), and keeps its status,
+//! `reply`/`REPLY` and the shell's directory as the answer; zsh tests each
+//! file as the walk meets it, so the questions after a code that moved
+//! the shell (`cd`) are asked in the directory it moved to, the others in
+//! the one the walk began in. An external command's words are generated
+//! in the child forked for it ([`may_run_code`]). A restored op starts
+//! over and runs them again. Sorting by shell code (`(oe:…:)`, `(o+…)`)
+//! is not supported and fails loudly.
 //!
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
@@ -45,14 +50,16 @@ use crate::bash::{
 		expand::{Expander, Stop, X},
 		glob::{Ask, Fact, answer, first_of_each},
 		probe,
-		proc::{Atom, Scratch, Vproc},
+		proc::{Atom, FrameKind, Scratch, ScriptKind, Vproc},
 	},
 	zshopt::ZshOpt,
 };
 
-/// A `(e:code:)` / `(+func)` question: the code (metafied, untokenized)
-/// and the file (metafied, as the qualifier sees it).
-type EvalAsk = (Vec<u8>, Vec<u8>);
+/// A `(e:code:)` / `(+func)` question: the index of the word among the
+/// command's glob words (zsh runs the code for each word, also for two
+/// equal words), the code (metafied, untokenized) and the file (metafied,
+/// as the qualifier sees it).
+type EvalAsk = (u32, Vec<u8>, Vec<u8>);
 
 /// The answer to an [`EvalAsk`] (zsh `qualsheval`).
 #[derive(Clone, Debug)]
@@ -62,6 +69,9 @@ struct EvalFact {
 	/// zsh `inserts`: the words `reply` (array, association values or
 	/// scalar) or `REPLY` left, metafied, which replace the file name.
 	inserts: Option<Vec<Vec<u8>>>,
+	/// The shell's directory after the code ran: zsh tests the files the
+	/// walk meets after it there (a `cd` in the code).
+	cwd:     BString,
 }
 
 /// The answers and open questions of the file-system walks of one
@@ -84,6 +94,16 @@ pub struct Walk {
 	/// The question whose code runs above the op's frame, with the `$?` to
 	/// restore when it is done.
 	eval_running: Option<(EvalAsk, i32)>,
+	/// The shell's directory when the walk began: relative questions are
+	/// asked in it, whatever directory a qualifier's code moved to since.
+	base:         Option<BString>,
+}
+
+impl Walk {
+	/// Whether a shell-code qualifier's code runs above the op's frame.
+	pub const fn running_code(&self) -> bool {
+		self.eval_running.is_some()
+	}
 }
 
 /// A qualifier test (zsh's `qual*` functions).
@@ -259,6 +279,60 @@ pub fn cond_globqual(ex: &mut Expander<'_, '_>, word: &[u8]) -> X<bool> {
 	}
 	let o = zpattern::opts(ex)?;
 	Ok(checkglobqual(word, true, &o).is_some())
+}
+
+/// Whether the tokenized glob word `pat` ends in `( … )` groups, one with
+/// a `+` or an `e`, which may be a qualifier that runs shell code
+/// (`+NAME`, `e:…:`, zsh `qualsheval`); every group of the run is read, as
+/// zsh reads each `(#q…)` group before the last (glob.c:1259). A byte test
+/// made before filename generation, with no option read: it says yes also
+/// for a group zsh reads otherwise (`(u:eve:)`, `(L+9)`, a pattern group),
+/// which only forks the child an external command gets anyway.
+pub fn may_run_code(pat: &[u8]) -> bool {
+	let mut end = pat.len();
+	while end > 0 && pat[end - 1] == OUTPAR {
+		let mut depth = 0u32;
+		let mut start = None;
+		for (i, &c) in pat[..end].iter().enumerate().rev() {
+			match c {
+				OUTPAR => depth += 1,
+				INPAR => {
+					depth = depth.saturating_sub(1);
+					if depth == 0 {
+						start = Some(i);
+						break;
+					}
+				},
+				_ => {},
+			}
+		}
+		let Some(start) = start else {
+			return false;
+		};
+		if pat[start..end].iter().any(|&c| matches!(c, b'+' | b'e')) {
+			return true;
+		}
+		end = start;
+	}
+	false
+}
+
+/// Whether frame `at` of `vp` runs a glob qualifier's shell code (zsh
+/// `qualsheval`'s `execode(…, "globqual")`): the hook frame the run loop
+/// pushes above the op whose walk waits for that code. zsh traces the
+/// code, and `zsh_eval_context` names it `globqual`.
+pub fn runs_qualifier_code(vp: &Vproc, at: usize) -> bool {
+	matches!(
+		vp.frames.get(at).map(|f| &f.kind),
+		Some(FrameKind::Script { what: ScriptKind::Hook, .. })
+	) && at
+		.checked_sub(1)
+		.and_then(|below| vp.frames.get(below))
+		.and_then(|f| f.scratch.as_deref())
+		.and_then(|s| s.io.as_deref())
+		.and_then(|io| io.zsh.as_deref())
+		.and_then(|z| z.zglob.as_deref())
+		.is_some_and(Walk::running_code)
 }
 
 /// zsh `qgetnum`.
@@ -866,19 +940,41 @@ struct Run<'a> {
 	now:          i64,
 	matches:      Vec<Gmatch>,
 	approx:       Approx,
+	/// The shell's directory at this point of the walk, where a qualifier's
+	/// code that ran before it left it (zsh tests each file as it meets
+	/// it, so a `cd` in the code moves the tests after it); `None` while it
+	/// is the one the walk began in ([`Walk::base`]).
+	cwd:          Option<BString>,
+	/// [`Walk::base`].
+	base:         &'a [u8],
+	/// The word's index among the command's glob words ([`EvalAsk`]).
+	word:         u32,
 }
 
 impl Run<'_> {
-	/// The cwd-relative fs path for a metafied path. Keep an empty path
-	/// empty: `answer` lists the cwd for it without an artificial `.`
-	/// component, and its stat fails, as zsh's `stat("")` does.
-	fn fspath(p: &[u8]) -> BString {
-		BString::from(unmetafy(p))
+	/// The fs path for a metafied path: relative to the walk's directory,
+	/// or absolute in the one a qualifier's code moved to. Keep an empty
+	/// path empty: `answer` lists the walk's directory for it without an
+	/// artificial `.` component, and its stat fails, as zsh's `stat("")`
+	/// does.
+	fn fspath(&self, p: &[u8]) -> BString {
+		let p = unmetafy(p);
+		match &self.cwd {
+			Some(cwd) if !p.is_empty() && p.first() != Some(&b'/') => {
+				let mut abs = cwd.clone();
+				if abs.last() != Some(&b'/') {
+					abs.push(b'/');
+				}
+				abs.extend_from_slice(&p);
+				abs
+			},
+			_ => BString::from(p),
+		}
 	}
 
 	/// `stat`/`lstat` of `p`.
 	fn stat(&mut self, p: &[u8], follow: bool) -> Got<Stat> {
-		let ask = Ask::Stat { path: Self::fspath(p), follow };
+		let ask = Ask::Stat { path: self.fspath(p), follow };
 		match self.facts.get(&ask) {
 			Some(Fact::Stat(Some(s))) => Got::Ok(*s),
 			Some(Fact::Stat(None) | Fact::List(_)) => Got::Failed,
@@ -891,7 +987,11 @@ impl Run<'_> {
 
 	/// The names in directory `p` (without `.` and `..`).
 	fn list(&mut self, p: &[u8]) -> Got<Vec<BString>> {
-		let ask = Ask::List(Self::fspath(p));
+		let path = match &self.cwd {
+			Some(cwd) if p.is_empty() => cwd.clone(),
+			_ => self.fspath(p),
+		};
+		let ask = Ask::List(path);
 		match self.facts.get(&ask) {
 			Some(Fact::List(Some(l))) => Got::Ok(
 				l.iter()
@@ -1156,8 +1256,9 @@ impl Run<'_> {
 				let code = usize::try_from(q.data)
 					.ok()
 					.and_then(|i| self.spec.evals.get(i))?;
-				let ask = (code.clone(), shown.to_vec());
+				let ask = (self.word, code.clone(), shown.to_vec());
 				if let Some(f) = self.evals.get(&ask) {
+					self.cwd = (f.cwd.as_slice() != self.base).then(|| f.cwd.clone());
 					self.inserts.clone_from(&f.inserts);
 					f.ok
 				} else {
@@ -1335,6 +1436,16 @@ enum Globbed {
 	CshFail,
 }
 
+/// The directories of the walks of one command's words: the one they
+/// began in ([`Walk::base`]) and the one a qualifier's code moved to so far
+/// ([`Run::cwd`]), where the next word's walk starts.
+struct Dirs<'a> {
+	base: &'a [u8],
+	cwd:  Option<BString>,
+	/// The index of the next word ([`EvalAsk`]).
+	word: u32,
+}
+
 /// zsh `zglob` for one word: `Ok(None)` while the walk needs answers.
 fn zglob_one(
 	ex: &mut Expander<'_, '_>,
@@ -1343,8 +1454,11 @@ fn zglob_one(
 	missing: &mut Vec<Ask>,
 	evals: &HashMap<EvalAsk, EvalFact>,
 	eval_missing: &mut Vec<EvalAsk>,
+	dirs: &mut Dirs<'_>,
 ) -> X<Option<Globbed>> {
 	let o = zpattern::opts(ex)?;
+	let word_index = dirs.word;
+	dirs.word += 1;
 	let spec = parse_spec(ex, word, &o)?;
 	let mut pattern = spec.pattern.clone();
 	crate::bash::pattern::zsh::remnulargs(&mut pattern);
@@ -1377,9 +1491,13 @@ fn zglob_one(
 		now,
 		matches: Vec::new(),
 		approx: Approx::START,
+		cwd: dirs.cwd.take(),
+		base: dirs.base,
+		word: word_index,
 	};
 	let mut pathbuf = if abs { b"/".to_vec() } else { Vec::new() };
 	run.scanner(&comps, 0, false, &mut pathbuf);
+	dirs.cwd = run.cwd.take();
 	if !run.missing.is_empty() || !run.eval_missing.is_empty() {
 		missing.append(&mut run.missing);
 		eval_missing.append(&mut run.eval_missing);
@@ -1481,7 +1599,7 @@ pub fn expand_globs(
 	if no_exec(k, vp, cx) {
 		return Ok(());
 	}
-	let words = glob_words(k, vp, cx, globs, line)?;
+	let words = glob_words(k, vp, cx, globs, line).map_err(|e| e.flow(k, vp, cx, line))?;
 	for ((i, _), ws) in globs.iter().zip(words).rev() {
 		let i = *i as usize;
 		if i < items.len() {
@@ -1489,6 +1607,59 @@ pub fn expand_globs(
 		}
 	}
 	Ok(())
+}
+
+/// [`expand_globs`] in the child zsh forks for an external command before
+/// it generates file names (exec.c:3570, 3611): an error is the child's,
+/// which prints it and exits 1, and the shell goes on. `Ok(false)`: that
+/// error, printed.
+pub fn expand_globs_forked(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	items: &mut Vec<BString>,
+	globs: &[(u32, BString)],
+	line: u32,
+) -> Result<bool, Flow> {
+	if no_exec(k, vp, cx) {
+		return Ok(true);
+	}
+	let words = match glob_words(k, vp, cx, globs, line) {
+		Ok(words) => words,
+		Err(GlobErr::Stop(Stop::Fail(d) | Stop::Fatal(d))) => {
+			// As [`exec::stop_flow`]: signals `kill` held for a job still
+			// deciding its pid come first.
+			if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+				return Err(Flow::Block(crate::bash::event::WaitKey::Signal));
+			}
+			k.diag(cx, vp, line, d);
+			return Ok(false);
+		},
+		Err(e) => return Err(e.flow(k, vp, cx, line)),
+	};
+	for ((i, _), ws) in globs.iter().zip(words).rev() {
+		let i = *i as usize;
+		if i < items.len() {
+			items.splice(i..=i, ws);
+		}
+	}
+	Ok(true)
+}
+
+/// Why [`glob_words`] stopped: a flow for the op, or an expansion error
+/// the caller turns into one ([`exec::stop_flow`]) or reports itself.
+enum GlobErr {
+	Flow(Flow),
+	Stop(Stop),
+}
+
+impl GlobErr {
+	fn flow(self, k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Flow {
+		match self {
+			Self::Flow(flow) => flow,
+			Self::Stop(stop) => exec::stop_flow(k, vp, cx, line, stop),
+		}
+	}
 }
 
 /// [`expand_globs`] over the elements of a compound assignment `(…)`:
@@ -1504,7 +1675,7 @@ pub fn expand_compound_globs(
 	if no_exec(k, vp, cx) {
 		return Ok(());
 	}
-	let words = glob_words(k, vp, cx, globs, line)?;
+	let words = glob_words(k, vp, cx, globs, line).map_err(|e| e.flow(k, vp, cx, line))?;
 	for ((i, _), ws) in globs.iter().zip(words).rev() {
 		let i = *i as usize;
 		let Some(e) = elems.get(i).cloned() else {
@@ -1554,7 +1725,7 @@ fn glob_words(
 	cx: &mut Cx<'_>,
 	globs: &[(u32, BString)],
 	line: u32,
-) -> Result<Vec<Vec<BString>>, Flow> {
+) -> Result<Vec<Vec<BString>>, GlobErr> {
 	if globs.is_empty() {
 		return Ok(Vec::new());
 	}
@@ -1572,24 +1743,28 @@ fn glob_words(
 		let inserts = eval_inserts(&mut Expander::new(k, cx, vp, &mut log, false, line));
 		match inserts {
 			Ok(inserts) => {
+				let cwd = vp.cwd.clone();
 				walk
 					.evals
-					.insert(ask, EvalFact { ok: status == 0, inserts });
+					.insert(ask, EvalFact { ok: status == 0, inserts, cwd });
 			},
 			Err(stop) => {
 				if let Some(f) = vp.frames.last_mut() {
 					f.scratch = Some(sc);
 				}
-				return Err(exec::stop_flow(k, vp, cx, line, stop));
+				return Err(GlobErr::Stop(stop));
 			},
 		}
 	}
+	// Relative questions are the walk's directory's, also after a
+	// qualifier's code moved the shell elsewhere.
+	let base = walk.base.get_or_insert_with(|| vp.cwd.clone()).clone();
 	let result = loop {
 		// Ask every open question first.
 		let mut tcx = Context::from_waker(&k.waker);
 		let mut pending = None;
 		while let Some(ask) = walk.asking.front() {
-			match answer(ask, &mut walk.names, &mut tcx, cx, &mut sc, &vp.cwd) {
+			match answer(ask, &mut walk.names, &mut tcx, cx, &mut sc, &base) {
 				Ok(fact) => {
 					if let Some(ask) = walk.asking.pop_front() {
 						walk.facts.insert(ask, fact);
@@ -1606,7 +1781,7 @@ fn glob_words(
 			if let Some(f) = vp.frames.last_mut() {
 				f.scratch = Some(sc);
 			}
-			return Err(Flow::Block(key));
+			return Err(GlobErr::Flow(Flow::Block(key)));
 		}
 		let mut log = walk.probes.clone();
 		let mut missing = Vec::new();
@@ -1615,6 +1790,7 @@ fn glob_words(
 		let r: X<()> = {
 			let mut ex = Expander::new(k, cx, vp, &mut log, false, line);
 			let mut r = Ok(());
+			let mut dirs = Dirs { base: &base, cwd: None, word: 0 };
 			for (_, pattern) in globs {
 				match zglob_one(
 					&mut ex,
@@ -1623,6 +1799,7 @@ fn glob_words(
 					&mut missing,
 					&walk.evals,
 					&mut eval_missing,
+					&mut dirs,
 				) {
 					Ok(Some(g)) => words.push(g),
 					Ok(None) => words.push(Globbed::CshFail),
@@ -1649,7 +1826,7 @@ fn glob_words(
 						if let Some(f) = vp.frames.last_mut() {
 							f.scratch = Some(sc);
 						}
-						return Err(Flow::Block(key));
+						return Err(GlobErr::Flow(Flow::Block(key)));
 					},
 				}
 				continue;
@@ -1684,12 +1861,12 @@ fn glob_words(
 			let mut log = Vec::new();
 			let mut ex = Expander::new(k, cx, vp, &mut log, false, line);
 			params::unsetparam(&mut ex, b"reply")
-				.and_then(|()| params::assignsparam(&mut ex, b"REPLY", &unmetafy(&ask.1), 0))
+				.and_then(|()| params::assignsparam(&mut ex, b"REPLY", &unmetafy(&ask.2), 0))
 		};
 		if let Err(stop) = set {
 			break Err(stop);
 		}
-		let code = BString::from(unmetafy(&ask.0));
+		let code = BString::from(unmetafy(&ask.1));
 		walk.eval_running = Some((ask, vp.status));
 		sc.io().zsh().zglob = Some(walk);
 		if let Some(f) = vp.frames.last_mut() {
@@ -1698,19 +1875,19 @@ fn glob_words(
 		// The run loop pushes the code's frame once the op has put its
 		// own state back.
 		vp.zsh.get_or_insert_with(Box::default).glob_hook = Some((code, line));
-		return Err(Flow::Call);
+		return Err(GlobErr::Flow(Flow::Call));
 	};
 	if let Some(f) = vp.frames.last_mut() {
 		f.scratch = Some(sc);
 	}
 	let words = match result {
 		Ok(w) => w,
-		Err(stop) => return Err(exec::stop_flow(k, vp, cx, line, stop)),
+		Err(stop) => return Err(GlobErr::Stop(stop)),
 	};
 	let all_failed = words.iter().all(|w| matches!(w, Globbed::CshFail));
 	if all_failed && words.iter().any(|w| matches!(w, Globbed::CshFail)) {
 		let d = Diag::ZshFileExp { msg: BString::from("no match") };
-		return Err(exec::stop_flow(k, vp, cx, line, Stop::Fail(d)));
+		return Err(GlobErr::Stop(Stop::Fail(d)));
 	}
 	Ok(words
 		.into_iter()

@@ -4520,11 +4520,62 @@ pub fn heredoc(ex: &mut Expander<'_, '_>, raw: &[u8]) -> X<BString> {
 /// # Errors
 /// A substitution or math error.
 pub fn arith_value(ex: &mut Expander<'_, '_>, src: &[u8]) -> X<Number> {
+	arith_in(ex, src, None)
+}
+
+/// [`arith_value`] for zsh `execarith` under `XTRACE` (exec.c:5150-5168):
+/// `PS4` and `((` go out before the substitution, a space and the
+/// substituted text after it, so what a math function's body traces comes
+/// next; the caller writes ` ))` and the newline once the value (or the
+/// error's message) is out. Each piece goes out once across replays (the
+/// expansion must be recorded). `for_part`: a part of an arithmetic `for`
+/// header, which zsh's `execfor` traces whole after the substitution:
+/// `PS4`, the text from its first non-blank, a newline (loop.c:69-73,
+/// 132-134, 190-192).
+///
+/// # Errors
+/// A substitution or math error.
+pub fn arith_traced(ex: &mut Expander<'_, '_>, src: &[u8], for_part: bool) -> X<Number> {
+	arith_in(ex, src, Some(for_part))
+}
+
+fn arith_in(ex: &mut Expander<'_, '_>, src: &[u8], trace: Option<bool>) -> X<Number> {
+	use crate::bash::vm::xtrace;
+	if trace == Some(false) {
+		effect(ex, |ex| {
+			let line = ex.line;
+			let mut out = xtrace::ps4(ex.k, ex.cx, ex.vp, line);
+			out.extend_from_slice(b"((");
+			xtrace::write(ex.k, ex.cx, ex.vp, out);
+			Ok(())
+		})?;
+	}
 	let e = if crate::bash::syntax::zsh::tok::has_token(src) {
 		singsub(ex, src.to_vec())?
 	} else {
 		src.to_vec()
 	};
+	if let Some(for_part) = trace {
+		effect(ex, |ex| {
+			let mut shown = e.clone();
+			untokenize(&mut shown);
+			let shown = unmetafy(&shown);
+			let mut out = if for_part {
+				let line = ex.line;
+				xtrace::ps4(ex.k, ex.cx, ex.vp, line)
+			} else {
+				b" ".to_vec()
+			};
+			if for_part {
+				out.extend_from_slice(shown.trim_ascii_start());
+				out.push(b'\n');
+			} else {
+				out.extend_from_slice(&shown);
+			}
+			xtrace::write(ex.k, ex.cx, ex.vp, out);
+			Ok(())
+		})?;
+	}
 	let s = once(ex, |ex| {
 		Ok(match arith::matheval(ex, &e)? {
 			Number::Int(i) => i.to_string(),

@@ -410,6 +410,17 @@ pub fn function_from_source(src: &[u8], mode: ModeId, features: syn::Features) -
 	lone_function(syn::Parser::new(src, features, syn::NO_ALIASES), src, mode, features)
 }
 
+/// [`function_from_source`] parsed with the alias table `aliases`
+/// (zsh/parameter's `setfunction` parses a value with the shell's aliases).
+pub fn function_from_source_aliased(
+	src: &[u8],
+	mode: ModeId,
+	features: syn::Features,
+	aliases: &dyn syn::AliasLookup,
+) -> Option<FuncIr> {
+	lone_function(syn::Parser::new(src, features, aliases), src, mode, features)
+}
+
 /// A function definition with `src`'s first line numbered `line`, retaining
 /// its parsed body until first call. An autoloaded file wrapped in a
 /// definition on line 0 keeps the file's line numbers.
@@ -1339,7 +1350,7 @@ impl Lower {
 				// zsh `execfuncdef`: names with expansions (`function f$$`)
 				// are expanded when the definition runs; `b` is their word
 				// list plus one, and that one op defines every name.
-				if let Some((t, root)) = zsh_funcdef_words(cspan, f, self.unit.mode) {
+				if let Some((t, root)) = zsh_funcdef_words(cspan, f, self.unit.mode, self.features) {
 					let list = self.word_list(st::At::new(&t, root).seq(0))?;
 					let pc = self.emit(Opcode::FuncDef, func, list + 1, id);
 					self.unit.ops[pc as usize].flags |= traced;
@@ -2153,16 +2164,26 @@ fn func_name(name: &[u8], mode: ModeId) -> BString {
 
 /// The names of zsh definition `f` as words to expand when it runs, when
 /// one of them has an expansion or a pattern (zsh `execfuncdef`'s `htok`
-/// beyond quoting); `None` keeps the names as written. The words are the
-/// children of the returned root, spanning `span`.
-fn zsh_funcdef_words(span: syn::Span, f: st::FuncDef<'_>, mode: ModeId) -> Option<(st::Tree, u32)> {
+/// beyond quoting); `None` keeps the names as written. Each name is the
+/// token string the lexer made of it (`function n{1,2}` has a brace
+/// expansion unless `ignorebraces`). The words are the children of the
+/// returned root, spanning `span`.
+fn zsh_funcdef_words(
+	span: syn::Span,
+	f: st::FuncDef<'_>,
+	mode: ModeId,
+	features: syn::Features,
+) -> Option<(st::Tree, u32)> {
 	use syn::zsh::tok;
 	if mode.dialect() != crate::bash::ids::Dialect::Zsh {
 		return None;
 	}
 	let toks = std::iter::once(f.name())
 		.chain(f.extra_names())
-		.map(|n| syn::zsh::parse_subst_string(&tok::metafy(n)).ok())
+		.map(|n| {
+			syn::zsh::lex_word(n, features)
+				.or_else(|| syn::zsh::parse_subst_string(&tok::metafy(n)).ok())
+		})
 		.collect::<Option<Vec<_>>>()?;
 	let expands = |t: &Vec<u8>| {
 		t.iter().any(|&c| {

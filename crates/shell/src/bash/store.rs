@@ -1470,6 +1470,13 @@ impl Attrs {
 	/// function-only [`Self::ZSH_UNALIASED`] (every flag bit is taken; a
 	/// variable and a function never carry each other's attributes).
 	pub const ZSH_PRIVATE: Self = Self(1 << 23);
+	/// zsh `PM_RESTRICTED` on a variable: the binding zsh `restrictparam`
+	/// flagged, the one visible when the `restricted` option came on (of
+	/// `SHELL`, `HISTFILE` and the `LD_*` names); while `restricted` is on
+	/// it cannot be set, unset or redeclared. A binding of an outer scope
+	/// stays free. Shares its bit with the function-only
+	/// [`Self::ZSH_KSHSTORED`].
+	pub const ZSH_RESTRICTED: Self = Self(1 << 48);
 	/// zsh `-R`: right-justify with blanks.
 	pub const ZSH_RIGHT_B: Self = Self(1 << 16);
 	/// zsh `-Z`: right-justify with zeros.
@@ -1478,6 +1485,12 @@ impl Attrs {
 	pub const ZSH_TIED: Self = Self(1 << 19);
 	/// zsh function `-T`: traced for one call.
 	pub const ZSH_TRACE_ONCE: Self = Self(1 << 50);
+	/// zsh function `TRAPNAL` that is not its signal's trap: zsh's
+	/// `disable -f` cleared `ZSIG_FUNC` and left the function (and a
+	/// definition `TRAPNAL () …` over such a function is not the trap
+	/// either). Shares its bit with the variable-only
+	/// [`Self::ZSH_DEFAULTED`].
+	pub const ZSH_TRAP_OFF: Self = Self(1 << 51);
 	/// zsh function `-U`: aliases not expanded when it is loaded.
 	pub const ZSH_UNALIASED: Self = Self(1 << 23);
 	/// zsh function not loaded yet (zsh `PM_UNDEFINED`: an `autoload`

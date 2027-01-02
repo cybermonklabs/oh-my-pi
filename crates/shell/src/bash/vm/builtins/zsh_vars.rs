@@ -17,9 +17,9 @@ use bstr::{BString, ByteSlice};
 use super::{
 	super::jobctl,
 	Control, Ctx, Need, Outcome, R, done, options,
-	zsh_args::{Func, Ops, isset, pattern_arg, zerr, zx},
+	zsh_args::{Func, Ops, isset, zerr, zx},
 	zsh_print::charset,
-	zsh_typeset::{PM_ARRAY, PRINT_NAMEONLY, pm_type, print_params},
+	zsh_typeset::{PM_ARRAY, PRINT_NAMEONLY, print_params},
 };
 use crate::bash::{
 	diag::Diag,
@@ -212,35 +212,62 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 	if ops.isset(b'm') {
 		let mut returnval = 0;
 		let mut matched = 0;
+		// zsh's `errflag` as below: the first error is printed, later ones
+		// are not, every match is still unset and counted, and the command
+		// line is abandoned at the end.
+		let mut errflag = false;
+		// zsh skips a parameter `PM_RESTRICTED` under `restricted`: it is
+		// neither unset nor a match.
+		let restricted = isset(ctx, ZshOpt::Restricted)?;
 		for s in args {
-			let Some(pat) = pattern_arg(ctx, s)? else {
+			let warn = (!errflag).then_some("bad pattern : ");
+			let Some(pat) = super::zsh_args::pattern_arg_warn(ctx, s, warn)? else {
 				returnval = 1;
 				continue;
 			};
-			let r = zx(ctx, |ex| {
-				let names: Vec<BString> = params::scan(ex)?
-					.into_iter()
-					.filter(|p| pat.matches(&p.name))
-					.map(|p| p.name)
-					.collect();
-				for n in &names {
-					params::unsetparam(ex, n)?;
+			let names = zx(ctx, |ex| {
+				let mut names = Vec::new();
+				for p in params::scan(ex)? {
+					if pat.matches(&p.name) && !(restricted && params::is_restricted(ex, &p.name)?) {
+						names.push(p.name);
+					}
 				}
-				Ok(names.len())
+				Ok(names)
 			})?;
-			match r {
-				Ok(n) => matched += n,
+			let names = match names {
+				Ok(n) => n,
 				Err(d) => {
-					ctx.diag(d);
-					returnval = 1;
+					if !errflag {
+						ctx.diag(d);
+					}
+					errflag = true;
+					continue;
 				},
+			};
+			for n in &names {
+				matched += 1;
+				if let Err(d) = zx(ctx, |ex| params::unsetparam(ex, n))? {
+					if !errflag {
+						ctx.diag(d);
+					}
+					errflag = true;
+				}
 			}
 		}
-		return done(if matched == 0 { 1 } else { returnval });
+		// No match at all is status 1.
+		let status = if matched == 0 { 1 } else { returnval };
+		if errflag {
+			return Ok(super::Outcome { status, control: super::Control::DiscardAll });
+		}
+		return done(status);
 	}
 	let mut returnval = 0;
-	// zsh `unsetparam_pm`'s errors are `zerr`s: the other operands are
-	// still unset, then the command line is abandoned.
+	// zsh's `errflag`: an error sets it, and while it is set zsh prints no
+	// other error (`zerr`, `zerrnam`); the operands after it are still
+	// unset. The element path of a scalar or an array runs clear of it,
+	// takes its own error as the status and clears it again (`returnval =
+	// errflag`), so the command line is abandoned only when an error is
+	// still set at the end.
 	let mut errflag = false;
 	for s in args {
 		let (name, sub) = match s.find_byte(b'[') {
@@ -250,46 +277,88 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		if sub.is_some_and(|sub| !sub.ends_with(b"]"))
 			|| !params::isident(name, params::wide_idents_ctx(ctx))
 		{
-			ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			if !errflag {
+				ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			}
 			returnval = 1;
+			errflag = true;
+			continue;
+		}
+		// zsh `bin_unset`: a parameter `PM_RESTRICTED` under `restricted`
+		// is `NAME: restricted` (`zerrnam`), the element forms too: a
+		// special zsh defines so, or the binding `setopt restricted` found
+		// (`restrictparam`; [`params::is_restricted`]).
+		if isset(ctx, ZshOpt::Restricted)?
+			&& matches!(zx(ctx, |ex| params::is_restricted(ex, name))?, Ok(true))
+		{
+			if !errflag {
+				ctx.usage(format!("{}: restricted", name.as_bstr()));
+			}
+			returnval = 1;
+			errflag = true;
 			continue;
 		}
 		let full = s.to_vec();
 		let base = name.to_vec();
-		let r = zx(ctx, |ex| {
-			// zsh `bin_unset` (`gethashnode2`) does not load the module
-			// of an autoloadable parameter: the stub goes.
-			if sub.is_none() && params::unset_stub(ex, &base)? {
-				return Ok(None);
-			}
-			// Only the type is checked here: reading the value would copy a
-			// whole association to drop one key.
-			let Some(p) = params::getparam_type(ex, &base)? else {
-				return Ok(None);
-			};
-			if sub.is_some()
-				&& pm_type(p.flags.bits()) & !PM_ARRAY != 0
-				&& pm_type(p.flags.bits()) != super::zsh_typeset::PM_HASHED
-			{
-				return Ok(Some(false));
-			}
-			params::unsetparam(ex, &full)?;
-			Ok(Some(true))
-		})?;
-		match r {
-			Ok(Some(false)) => {
-				ctx.usage(format!("{}: invalid element for unset", s.as_bstr()));
+		let Some(sub) = sub else {
+			// zsh `bin_unset` (`gethashnode2`) does not load the module of
+			// an autoloadable parameter: the stub goes ([`params::unsetparam`]).
+			if let Err(d) = zx(ctx, |ex| params::unsetparam(ex, &full))? {
+				if !errflag {
+					ctx.diag(d);
+				}
 				returnval = 1;
-			},
-			Ok(_) => {},
-			Err(d) => {
-				ctx.diag(d);
 				errflag = true;
+			}
+			continue;
+		};
+		let path = match zx(ctx, |ex| params::elem_path(ex, &base))? {
+			Ok(p) => p,
+			Err(d) => {
+				if !errflag {
+					ctx.diag(d);
+				}
+				errflag = true;
+				continue;
+			},
+		};
+		match path {
+			params::ElemPath::Absent => {},
+			params::ElemPath::Invalid => {
+				if !errflag {
+					ctx.usage(format!("{}: invalid element for unset", name.as_bstr()));
+				}
+				returnval = 1;
+				errflag = true;
+			},
+			params::ElemPath::Hash(sp) => {
+				let key = &sub[1..sub.len() - 1];
+				if let Some(sp) = sp
+					&& super::zsh_names::unset_table_elem(ctx, sp, key, !errflag)?
+				{
+					continue;
+				}
+				// The element's node, its key the text between the brackets as
+				// it stands: its errors leave the status alone.
+				if let Err(d) = zx(ctx, |ex| params::unset_hash_key(ex, &base, key))? {
+					if !errflag {
+						ctx.diag(d);
+					}
+					errflag = true;
+				}
+			},
+			params::ElemPath::Range => {
+				let r = zx(ctx, |ex| params::unset_range(ex, &full))?;
+				returnval = i32::from(r.is_err());
+				if let Err(d) = r {
+					ctx.diag(d);
+				}
+				errflag = false;
 			},
 		}
 	}
 	if errflag {
-		return Ok(super::Outcome { status: 1, control: super::Control::DiscardAll });
+		return Ok(super::Outcome { status: returnval, control: super::Control::DiscardAll });
 	}
 	done(returnval)
 }

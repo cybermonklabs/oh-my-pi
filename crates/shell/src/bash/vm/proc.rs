@@ -582,6 +582,22 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// zsh's `doneps4`: since the simple command now running began, an
+	/// assignment was traced (`addvars` printed `PS4`), so the words of an
+	/// external command are traced without `PS4` (`makecline`). Set by the
+	/// code a glob qualifier or a math function ran in it. Never imaged: it
+	/// lives within one command.
+	#[serde(skip)]
+	pub doneps4:            bool,
+	/// zsh closed the trace's copy of standard error (`FDT_XTRACE`,
+	/// exec.c:731) in the child of a command not found, which then runs
+	/// `command_not_found_handler` (`commandnotfound`: `doshfunc`, with no
+	/// trace of the call): its trace goes nowhere. `Some(false)`: the
+	/// handler's call is still to come; `Some(true)`: it runs. A function
+	/// it calls (`execshfunc`) sets the trace to standard error for good
+	/// (exec.c:5485): `None` again. A fork keeps it.
+	#[serde(default)]
+	pub trace_closed:       Option<bool>,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -615,6 +631,8 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& !self.doneps4
+			&& self.trace_closed.is_none()
 	}
 }
 
@@ -3035,6 +3053,17 @@ pub enum InlineStage {
 	Running,
 	/// It finished with this status.
 	Done(i32),
+	/// Its simple command ended before zsh decided whether to fork (no such
+	/// builtin, no command word, `command` alone): zsh's job has no
+	/// `STAT_CURSH`, so the stage adds no status (exec.c:3589, jobs.c:424).
+	/// Set from the stage's frame; `true` once the command waited for a
+	/// command substitution. The `Spawn` op takes it to [`Self::Silent`].
+	Empty(bool),
+	/// It finished after [`Self::Empty`]: `pipestatus` is the earlier
+	/// stages'. `$?` is too, unless zsh took in their ends while the stage
+	/// waited for its substitution (`update_job` set `lastval`, jobs.c:535,
+	/// then the stage's own status replaced it): then it is this status.
+	Silent(Option<i32>),
 }
 
 /// Which replay log of a [`Scratch`] an expansion uses.

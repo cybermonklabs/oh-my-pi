@@ -15,7 +15,7 @@ use super::{Ctx, R, done, opts};
 use crate::bash::{
 	diag::Diag,
 	signal::Signal,
-	store::{Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
+	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 	vm::{
 		Kernel,
 		exec::mode_of,
@@ -82,7 +82,9 @@ fn func_name(key: TrapKey, platform: crate::bash::ids::Platform) -> Option<BStri
 /// Remove the trap functions of `key` under each of its names but `keep`:
 /// a definition replaces the signal's trap function under another name
 /// (zsh's `settrap` calls `removetrap`, which removes the function
-/// `gettrapnode` finds), and a removal removes it under any name.
+/// `gettrapnode` finds), and a removal removes it under any name. A
+/// function that is not the trap ([`trap_off`]) stays: zsh's
+/// `removetrap` removes a node only for a `ZSIG_FUNC` trap.
 pub fn remove_trap_funcs(
 	root: &mut state::Root,
 	store: &mut dyn StateStore,
@@ -91,15 +93,30 @@ pub fn remove_trap_funcs(
 	keep: Option<&[u8]>,
 ) {
 	for name in func_names(key, root.platform()) {
-		if keep != Some(name.as_slice()) {
-			state::store_record(root, store, vp, KeyBuf::Func(name), None);
+		if keep == Some(name.as_slice()) {
+			continue;
 		}
+		match state::record(store, vp, Key::Func(BStr::new(&name))) {
+			Ok(Some(rec)) if trap_off(rec) => continue,
+			Ok(_) => {},
+			Err(err) => {
+				root.fail(err);
+				continue;
+			},
+		}
+		state::store_record(root, store, vp, KeyBuf::Func(name), None);
 	}
 }
 
+/// Whether `rec` is a `TRAPNAL` function that is not its signal's trap
+/// ([`Attrs::ZSH_TRAP_OFF`]: zsh's `disable -f` cleared `ZSIG_FUNC`).
+pub const fn trap_off(rec: &Record) -> bool {
+	matches!(rec, Record::Func { attrs, .. } if attrs.contains(Attrs::ZSH_TRAP_OFF))
+}
+
 /// zsh `gettrapnode`: the function that is the trap for `key` in `vp`,
-/// the first of [`func_names`] defined, passed to `found` with its name;
-/// `None` when there is none.
+/// the first of [`func_names`] defined (not one [`trap_off`]), passed to
+/// `found` with its name; `None` when there is none.
 ///
 /// # Errors
 ///
@@ -114,6 +131,7 @@ pub fn find_func_trap<T>(
 	for name in func_names(key, platform) {
 		if let Some(rec @ Record::Func { .. }) =
 			state::record(store, vp, Key::Func(BStr::new(&name)))?
+			&& !trap_off(rec)
 		{
 			return Ok(Some(found(name, rec)));
 		}
@@ -302,10 +320,11 @@ pub fn end_scope(
 
 /// zsh `entersubsh` for `child`, a new zsh subshell. Without
 /// `ESUB_KEEPTRAP` (`keep` false: `( … )`, `&`, `$( )`, `<( )`, a
-/// coproc) it unsets every signal trap but the `TRAPNAL` functions,
-/// ignored ones included unless `posixtraps` is set. With it (`keep`: a
-/// pipeline stage) every trap stays, and a caught signal's trap runs in
-/// the child, where bash's subshells reset it. Every signal's trap goes, as
+/// coproc) it unsets every signal trap but the `ZSIG_FUNC` ones (the
+/// `TRAPNAL` functions, and a signal caught with no function left:
+/// [`NO_ACTION`]), ignored ones included unless `posixtraps` is set. With it
+/// (`keep`: a pipeline stage) every trap stays, and a caught signal's trap runs
+/// in the child, where bash's subshells reset it. Every signal's trap goes, as
 /// in zsh after 5.9 (zsh-users/zsh@4616ea398a): zsh 5.9 keeps the trap of
 /// its `SIGCOUNT`, signal 31 (`exec.c:1037` loops `sig < SIGCOUNT`), a
 /// difference `process_signals` pins.
@@ -324,7 +343,9 @@ pub fn zsh_enter_subshell(
 		let (KeyBuf::Trap(key @ TrapKey::Signal(_)), Record::Trap { action, .. }) = (key, rec) else {
 			continue;
 		};
-		if keep {
+		// A kept trap is the child's own: an inherited caught-signal trap
+		// is hidden from a subshell ([`state::inherited_trap`]).
+		if keep || no_action(&action) {
 			child.own_traps = child.own_traps.with(key);
 		} else if !(posixtraps && action.is_empty()) {
 			state::store_record(root, store, child, KeyBuf::Trap(key), None);
@@ -372,6 +393,12 @@ pub fn save_local(
 			{
 				now = None;
 			}
+			// Nor the caught state with no function ([`NO_ACTION`]):
+			// `dosavetrap` saves no function (signals.c:859), and the
+			// restore then unsets the trap (signals.c:1126, 1145).
+			if matches!(&now, Some(Record::Trap { action, .. }) if no_action(action)) {
+				now = None;
+			}
 			z.traps.push((key, now));
 			state::set_scope_zsh(root, store, vp, i, Some(z));
 		}
@@ -410,11 +437,198 @@ pub fn func_changing(
 	let Some(key) = func_key(name, platform) else {
 		return Ok(None);
 	};
-	if let Err((sig, err)) = zsh_settrap(k, cx, vp, key, ZshTrap::Func(name, how))? {
+	let r = zsh_settrap(k, cx, vp, key, ZshTrap::Func(name, how))?;
+	settrap_report(k, cx, vp, r);
+	Ok(Some(key))
+}
+
+/// Report a host failure of [`zsh_settrap`].
+fn settrap_report(
+	k: &mut Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &mut Vproc,
+	r: Result<(), (Signal, std::io::Error)>,
+) {
+	if let Err((sig, err)) = r {
 		let line = crate::bash::vm::exec::current_line(vp);
 		k.diag(cx, vp, line, Diag::SignalSetup { sig, err });
 	}
-	Ok(Some(key))
+}
+
+/// Set (`off`) or clear [`Attrs::ZSH_TRAP_OFF`] on function `name`:
+/// `false` when there is no such function.
+fn set_trap_off(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	off: bool,
+) -> Result<bool, StoreError> {
+	let rec = state::record(store, vp, Key::Func(BStr::new(name)))?.cloned();
+	let Some(Record::Func { mode, sticky, source, unit, attrs, file }) = rec else {
+		return Ok(false);
+	};
+	let attrs = if off {
+		attrs.with(Attrs::ZSH_TRAP_OFF)
+	} else {
+		attrs.without(Attrs::ZSH_TRAP_OFF)
+	};
+	let rec = Record::Func { mode, sticky, source, unit, attrs, file };
+	state::store_record(root, store, vp, KeyBuf::Func(BString::from(name)), Some(rec));
+	Ok(true)
+}
+
+/// Take function `name` off zsh's list of disabled functions (a removed
+/// function is no longer listed).
+fn drop_disabled(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<(), StoreError> {
+	let Some(Record::Words(mut w)) =
+		state::record(store, vp, Key::Misc(MiscKey::ZshDisabledFuncs))?.cloned()
+	else {
+		return Ok(());
+	};
+	if !w.iter().any(|n| n.as_slice() == name) {
+		return Ok(());
+	}
+	w.retain(|n| n.as_slice() != name);
+	let rec = (!w.is_empty()).then_some(Record::Words(w));
+	state::store_record(root, store, vp, KeyBuf::Misc(MiscKey::ZshDisabledFuncs), rec);
+	Ok(())
+}
+
+/// zsh `disableshfuncnode` for function `name` (`disable -f`): a
+/// `TRAPNAL` function stays but is no longer its signal's trap (zsh
+/// clears `ZSIG_FUNC`), and the signal's trap is unset (`unsettrap`,
+/// which a `localtraps` function saves as no trap).
+///
+/// # Errors
+///
+/// A store failure reading the functions, the option or the scopes.
+pub fn func_trap_disable(
+	k: &mut Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<(), StoreError> {
+	let Some(key) = func_key(name, k.engine.config().platform) else {
+		return Ok(());
+	};
+	if !set_trap_off(&mut k.root, cx.store, vp, name, true)? {
+		return Ok(());
+	}
+	let r = zsh_settrap(k, cx, vp, key, ZshTrap::Trap(None))?;
+	settrap_report(k, cx, vp, r);
+	Ok(())
+}
+
+/// zsh `enableshfuncnode` for function `name` (`enable -f`): for a
+/// `TRAPNAL` function, `settrap(sig, NULL, ZSIG_FUNC)`, whose
+/// `removetrap` first removes the function that is the trap now (this
+/// one, when `dis_functions` or a definition left it the trap); a
+/// function `disable -f` took off its signal becomes the trap again.
+/// With none left zsh keeps the signal caught with nothing to run
+/// (`dotrap` finds no function): [`NO_ACTION`]; `EXIT`, `ZERR` and `DEBUG`
+/// have no trap.
+///
+/// # Errors
+///
+/// A store failure reading the functions, the option or the scopes.
+pub fn func_trap_enable(
+	k: &mut Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<(), StoreError> {
+	let platform = k.engine.config().platform;
+	let Some(key) = func_key(name, platform) else {
+		return Ok(());
+	};
+	save_local(&mut k.root, cx.store, vp, key)?;
+	if let Some(live) = find_func_trap(cx.store, vp, key, platform, |n, _| n)? {
+		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Func(live.clone()), None);
+		drop_disabled(&mut k.root, cx.store, vp, &live)?;
+	}
+	let change = if set_trap_off(&mut k.root, cx.store, vp, name, false)? {
+		ZshTrap::Func(name, FuncChange::Defined)
+	} else if matches!(key, TrapKey::Signal(_)) {
+		ZshTrap::Trap(Some(BString::from(NO_ACTION)))
+	} else {
+		ZshTrap::Trap(None)
+	};
+	let r = zsh_settrap(k, cx, vp, key, change)?;
+	settrap_report(k, cx, vp, r);
+	Ok(())
+}
+
+/// zsh `execfuncdef` for function `name` (`name () …`; not
+/// `functions[name]=…`): for a `TRAPNAL` function `settrap`, then
+/// `removetrapnode`, which removes a function of the signal `disable -f`
+/// took off it and with it the trap just set (`removeshfuncnode` calls
+/// `removetrap`). `true`: the new function is then not the trap (the
+/// caller marks it, [`mark_trap_off`]).
+///
+/// # Errors
+///
+/// A store failure reading the functions, the option or the scopes.
+pub fn funcdef_trap(
+	k: &mut Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<bool, StoreError> {
+	let platform = k.engine.config().platform;
+	let Some(key) = func_key(name, platform) else {
+		return Ok(false);
+	};
+	let mut off = Vec::new();
+	for n in func_names(key, platform) {
+		if matches!(state::record(cx.store, vp, Key::Func(BStr::new(&n)))?, Some(rec) if trap_off(rec))
+		{
+			off.push(n);
+		}
+	}
+	func_changing(k, cx, vp, name, FuncChange::Defined)?;
+	if off.is_empty() {
+		return Ok(false);
+	}
+	for n in off {
+		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Func(n.clone()), None);
+		drop_disabled(&mut k.root, cx.store, vp, &n)?;
+	}
+	let r = zsh_settrap(k, cx, vp, key, ZshTrap::Trap(None))?;
+	settrap_report(k, cx, vp, r);
+	Ok(true)
+}
+
+/// Mark the function `name` just defined as not its signal's trap
+/// ([`funcdef_trap`]).
+///
+/// # Errors
+///
+/// A store failure reading the function.
+pub fn mark_trap_off(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<(), StoreError> {
+	set_trap_off(root, store, vp, name, true).map(|_| ())
+}
+
+/// The action of a zsh signal trap that is caught with nothing to run
+/// (`ZSIG_FUNC` with no function left, [`func_trap_enable`]): the shell
+/// lives on when it comes, a child gets the default action (a caught
+/// signal's), and `trap` lists nothing. A text between NULs, which no
+/// script writes as an action.
+pub const NO_ACTION: &[u8] = b"\0ZSIG_FUNC\0";
+
+/// Whether a trap's action is [`NO_ACTION`].
+pub fn no_action(action: &[u8]) -> bool {
+	action == NO_ACTION
 }
 
 /// What a zsh trap change sets ([`zsh_settrap`]).
@@ -534,20 +748,33 @@ fn zsh_quote(text: &[u8]) -> Vec<u8> {
 }
 
 /// Every trap set (records and `TRAPNAL` functions), with zsh's number for
-/// ordering.
-fn zsh_traps(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(TrapKey, Record)>, super::Need> {
+/// ordering; not a function that is not its signal's trap ([`trap_off`]).
+/// `listing`: not the functions `disable -f` or `dis_functions` turned off
+/// (`bin_trap` lists `gettrapnode(sig, 0)`, which skips them).
+fn zsh_traps(ctx: &mut Ctx<'_, '_>, listing: bool) -> Result<Vec<(TrapKey, Record)>, super::Need> {
 	let platform = ctx.k.engine.config().platform;
 	let mut all = Vec::new();
 	for (key, rec) in state::listed_traps(&ctx.k.root, ctx.cx.store, ctx.vp)? {
 		if let (KeyBuf::Trap(key), rec @ Record::Trap { .. }) = (key, rec)
 			&& key != TrapKey::Return
+			&& !(listing && matches!(&rec, Record::Trap { action, .. } if no_action(action)))
 		{
 			all.push((key, rec));
 		}
 	}
+	let off = if listing {
+		match ctx.record(Key::Misc(MiscKey::ZshDisabledFuncs))? {
+			Some(Record::Words(w)) => w,
+			_ => Vec::new(),
+		}
+	} else {
+		Vec::new()
+	};
 	for (key, rec) in state::scan(&ctx.k.root, ctx.cx.store, ctx.vp, Table::Func)? {
 		if let (KeyBuf::Func(name), rec @ Record::Func { .. }) = (key, rec)
 			&& let Some(key) = func_key(&name, platform)
+			&& !off.contains(&name)
+			&& !trap_off(&rec)
 		{
 			all.push((key, rec));
 		}
@@ -572,6 +799,16 @@ fn zsh_change(
 	}
 }
 
+/// zsh `unsettrap` for `key`: `removetrap` of a `TRAPNAL` name with no
+/// trap function (`unfunction TRAPINT` unsets a `trap` action too).
+///
+/// # Errors
+///
+/// A store failure reading the option, the scopes or the trap.
+pub fn zsh_unsettrap(ctx: &mut Ctx<'_, '_>, key: TrapKey) -> Result<(), super::Need> {
+	zsh_change(ctx, key, None).map(|_| ())
+}
+
 /// zsh `trap` (`bin_trap`): without arguments list every trap (`trap --
 /// ACTION NAME`, or a `TRAPNAL` function's text) in signal order; `trap
 /// [-] SIG …` (a first argument that is a signal, or `-`) removes the
@@ -584,7 +821,7 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		_ => args,
 	};
 	let Some(first) = args.first() else {
-		for (key, rec) in zsh_traps(ctx)? {
+		for (key, rec) in zsh_traps(ctx, true)? {
 			match rec {
 				Record::Trap { action, .. } => {
 					let mut line = b"trap -- ".to_vec();
@@ -611,7 +848,10 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			args
 		};
 		if specs.is_empty() {
-			let keys: Vec<TrapKey> = zsh_traps(ctx)?.into_iter().map(|(key, _)| key).collect();
+			let keys: Vec<TrapKey> = zsh_traps(ctx, false)?
+				.into_iter()
+				.map(|(key, _)| key)
+				.collect();
 			for key in keys {
 				zsh_change(ctx, key, None)?;
 			}

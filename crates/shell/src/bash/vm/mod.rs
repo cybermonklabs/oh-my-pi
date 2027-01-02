@@ -5983,6 +5983,7 @@ impl Vproc {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
 				z.last_math = parent.last_math;
+				z.trace_closed = parent.trace_closed.map(|_| true);
 			}
 		}
 		// The session's terminal (a `zpty` slave) whatever the mode.

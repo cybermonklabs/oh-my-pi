@@ -205,8 +205,13 @@ pub enum Special {
 	Options,
 	/// `functions`.
 	Functions,
+	/// `dis_functions`: the functions `disable -f` turned off.
+	DisFunctions,
 	/// `functions_source`: the file each function was defined in.
 	FunctionsSource,
+	/// `dis_functions_source`: `functions_source` of the functions
+	/// `disable -f` turned off.
+	DisFunctionsSource,
 	/// `functrace`: `caller:line` of each call on the function stack.
 	Functrace,
 	/// `funcsourcetrace`: `file:line` where each level was defined.
@@ -215,16 +220,32 @@ pub enum Special {
 	Funcfiletrace,
 	/// `aliases`.
 	Aliases,
+	/// `dis_aliases`: the regular aliases `disable -a` turned off.
+	DisAliases,
 	/// `galiases`.
 	Galiases,
+	/// `dis_galiases`: the global aliases `disable -a` turned off.
+	DisGaliases,
 	/// `saliases`.
 	Saliases,
+	/// `dis_saliases`: the suffix aliases `disable -s` turned off.
+	DisSaliases,
 	/// `commands`.
 	Commands,
 	/// `parameters`.
 	Parameters,
 	/// `builtins`.
 	Builtins,
+	/// `dis_builtins`: the builtins `disable` turned off.
+	DisBuiltins,
+	/// `reswords`: the reserved words in use.
+	Reswords,
+	/// `dis_reswords`: the reserved words `disable -r` turned off.
+	DisReswords,
+	/// `patchars`: the pattern characters in use.
+	Patchars,
+	/// `dis_patchars`: the pattern characters `disable -p` turned off.
+	DisPatchars,
 	/// `modules`.
 	Modules,
 	/// `jobstates`: each job's state, `state:mark:pid=state…`.
@@ -381,8 +402,8 @@ pub const NAMES: &[u8] = b"argv * @ # ARGC ? status $ ! - 0 _ LINENO PPID RANDOM
 	HISTSIZE SAVEHIST histchars HISTCHARS history historywords \
 	UID EUID GID EGID USERNAME TTYIDLE ZSH_SUBSHELL pipestatus funcstack dirstack TRY_BLOCK_ERROR \
 	TRY_BLOCK_INTERRUPT path fpath cdpath manpath module_path mailpath psvar fignore \
-	zsh_eval_context ZSH_EVAL_CONTEXT options functions functions_source functrace funcsourcetrace funcfiletrace aliases galiases saliases commands \
-	parameters builtins modules jobstates jobtexts jobdirs nameddirs userdirs mapfile EPOCHSECONDS EPOCHREALTIME epochtime langinfo terminfo termcap zsh_scheduled_events errnos sysparams exint exstr exarr zcurses_colors zcurses_attrs zcurses_keycodes zcurses_windows ZCURSES_COLORS ZCURSES_COLOR_PAIRS watch WATCH ZSH_VERSION ZSH_PATCHLEVEL ZSH_NAME ZSH_ARGZERO";
+	zsh_eval_context ZSH_EVAL_CONTEXT options functions dis_functions functions_source dis_functions_source functrace funcsourcetrace funcfiletrace aliases dis_aliases galiases dis_galiases saliases dis_saliases commands \
+	parameters builtins dis_builtins reswords dis_reswords patchars dis_patchars modules jobstates jobtexts jobdirs nameddirs userdirs mapfile EPOCHSECONDS EPOCHREALTIME epochtime langinfo terminfo termcap zsh_scheduled_events errnos sysparams exint exstr exarr zcurses_colors zcurses_attrs zcurses_keycodes zcurses_windows ZCURSES_COLORS ZCURSES_COLOR_PAIRS watch WATCH ZSH_VERSION ZSH_PATCHLEVEL ZSH_NAME ZSH_ARGZERO";
 
 /// [`scan`]'s answers for every name it knows ([`NAMES`], the tie
 /// scalars, [`PLAIN`], [`PROMPTS`], [`VERSION`], the ZLE and completion
@@ -453,16 +474,26 @@ fn scan(name: &[u8]) -> Option<Special> {
 		b"TRY_BLOCK_INTERRUPT" => Special::TryBlockInterrupt,
 		b"options" => Special::Options,
 		b"functions" => Special::Functions,
+		b"dis_functions" => Special::DisFunctions,
 		b"functions_source" => Special::FunctionsSource,
+		b"dis_functions_source" => Special::DisFunctionsSource,
 		b"functrace" => Special::Functrace,
 		b"funcsourcetrace" => Special::Funcsourcetrace,
 		b"funcfiletrace" => Special::Funcfiletrace,
 		b"aliases" => Special::Aliases,
+		b"dis_aliases" => Special::DisAliases,
 		b"galiases" => Special::Galiases,
+		b"dis_galiases" => Special::DisGaliases,
 		b"saliases" => Special::Saliases,
+		b"dis_saliases" => Special::DisSaliases,
 		b"commands" => Special::Commands,
 		b"parameters" => Special::Parameters,
 		b"builtins" => Special::Builtins,
+		b"dis_builtins" => Special::DisBuiltins,
+		b"reswords" => Special::Reswords,
+		b"dis_reswords" => Special::DisReswords,
+		b"patchars" => Special::Patchars,
+		b"dis_patchars" => Special::DisPatchars,
 		b"modules" => Special::Modules,
 		b"jobstates" => Special::Jobstates,
 		b"jobtexts" => Special::Jobtexts,
@@ -526,16 +557,26 @@ impl Special {
 			| Self::Dirstack
 			| Self::Options
 			| Self::Functions
+			| Self::DisFunctions
 			| Self::FunctionsSource
+			| Self::DisFunctionsSource
 			| Self::Functrace
 			| Self::Funcsourcetrace
 			| Self::Funcfiletrace
 			| Self::Aliases
+			| Self::DisAliases
 			| Self::Galiases
+			| Self::DisGaliases
 			| Self::Saliases
+			| Self::DisSaliases
 			| Self::Commands
 			| Self::Parameters
 			| Self::Builtins
+			| Self::DisBuiltins
+			| Self::Reswords
+			| Self::DisReswords
+			| Self::Patchars
+			| Self::DisPatchars
 			| Self::Modules
 			| Self::Jobstates
 			| Self::Jobtexts
@@ -591,7 +632,10 @@ impl Special {
 			Self::History => PmFlags::HASHED.0 | RO.0 | HH.0,
 			Self::Historywords => PmFlags::ARRAY.0 | RO.0 | HH.0,
 			Self::Funcstack => PmFlags::ARRAY.0 | RO.0 | HH.0,
-			Self::FunctionsSource => PmFlags::HASHED.0 | RO.0 | HH.0,
+			Self::FunctionsSource | Self::DisFunctionsSource => PmFlags::HASHED.0 | RO.0 | HH.0,
+			Self::Reswords | Self::DisReswords | Self::Patchars | Self::DisPatchars => {
+				PmFlags::ARRAY.0 | RO.0 | HH.0
+			},
 			Self::Functrace | Self::Funcsourcetrace | Self::Funcfiletrace => {
 				PmFlags::ARRAY.0 | RO.0 | HH.0
 			},
@@ -606,9 +650,13 @@ impl Special {
 			Self::TiedScalar(_) => PmFlags::TIED.0,
 			Self::Options
 			| Self::Functions
+			| Self::DisFunctions
 			| Self::Aliases
+			| Self::DisAliases
 			| Self::Galiases
+			| Self::DisGaliases
 			| Self::Saliases
+			| Self::DisSaliases
 			| Self::Commands
 			| Self::Nameddirs
 			| Self::Mapfile => PmFlags::HASHED.0 | HH.0,
@@ -635,6 +683,7 @@ impl Special {
 			Self::Epochtime => PmFlags::ARRAY.0 | RO.0 | HH.0,
 			Self::Parameters
 			| Self::Builtins
+			| Self::DisBuiltins
 			| Self::Modules
 			| Self::Jobstates
 			| Self::Jobtexts
@@ -685,7 +734,9 @@ impl Special {
 		matches!(
 			self,
 			Self::Functions
+				| Self::DisFunctions
 				| Self::FunctionsSource
+				| Self::DisFunctionsSource
 				| Self::Parameters
 				| Self::Commands
 				| Self::History
@@ -1124,15 +1175,23 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			}
 			Ok(Some(PValue::Hash(out)))
 		},
-		Special::Functions => {
+		// zsh/parameter `scanpmfunctions`/`scanpmdisfunctions`: the
+		// functions `disable -f` left on, or those it turned off.
+		Special::Functions | Special::DisFunctions => {
+			let off = disabled(ex, MiscKey::ZshDisabledFuncs)?;
+			let dis = sp == Special::DisFunctions;
 			let recs = state::scan(&ex.k.root, ex.cx.store, ex.vp, Table::Func)?;
 			let engine = &ex.k.engine;
 			Ok(Some(PValue::Hash(
 				recs
 					.into_iter()
 					.filter_map(|(k, r)| match (k, r) {
-						(KeyBuf::Func(n), Record::Func { source, .. }) => {
-							Some((n, engine.function_body(&source, func_body)))
+						(KeyBuf::Func(n), Record::Func { source, attrs, .. })
+							if off.contains(&n) == dis =>
+						{
+							let body = stub_text(attrs)
+								.unwrap_or_else(|| engine.function_body(&source, func_body));
+							Some((n, body))
 						},
 						_ => None,
 					})
@@ -1164,14 +1223,19 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			}
 			Ok(Some(PValue::Array(out)))
 		},
-		// zsh/parameter `getfunctionsource`: the file it was defined in.
-		Special::FunctionsSource => {
+		// zsh/parameter `getfunctionsource`: the file it was defined in;
+		// `dis_functions_source` of the functions `disable -f` turned off.
+		Special::FunctionsSource | Special::DisFunctionsSource => {
+			let off = disabled(ex, MiscKey::ZshDisabledFuncs)?;
+			let dis = sp == Special::DisFunctionsSource;
 			let recs = state::scan(&ex.k.root, ex.cx.store, ex.vp, Table::Func)?;
 			Ok(Some(PValue::Hash(
 				recs
 					.into_iter()
 					.filter_map(|(k, r)| match (k, r) {
-						(KeyBuf::Func(n), Record::Func { file, attrs, .. }) => {
+						(KeyBuf::Func(n), Record::Func { file, attrs, .. })
+							if off.contains(&n) == dis =>
+						{
 							let src = function_source(&n, file, attrs);
 							Some((n, src))
 						},
@@ -1180,26 +1244,41 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 					.collect(),
 			)))
 		},
-		Special::Aliases => {
+		// zsh/parameter `scanaliases`: the aliases whose flags are the
+		// table's, `DISABLED` (`disable -a`, `disable -s`) among them.
+		Special::Aliases | Special::DisAliases => {
+			let off = disabled(ex, MiscKey::ZshDisabledAliases)?;
+			let dis = sp == Special::DisAliases;
 			let recs = state::scan(&ex.k.root, ex.cx.store, ex.vp, Table::Alias)?;
 			Ok(Some(PValue::Hash(
 				recs
 					.into_iter()
 					.filter_map(|(k, r)| match (k, r) {
-						(KeyBuf::Alias(n), Record::Alias(v)) => Some((n, v)),
+						(KeyBuf::Alias(n), Record::Alias(v)) if off.contains(&n) == dis => Some((n, v)),
 						_ => None,
 					})
 					.collect(),
 			)))
 		},
-		Special::Galiases | Special::Saliases => {
-			let want = sp == Special::Saliases;
+		Special::Galiases | Special::Saliases | Special::DisGaliases | Special::DisSaliases => {
+			let want = matches!(sp, Special::Saliases | Special::DisSaliases);
+			let dis = matches!(sp, Special::DisGaliases | Special::DisSaliases);
+			let off = disabled(
+				ex,
+				if want {
+					MiscKey::ZshDisabledSuffixAliases
+				} else {
+					MiscKey::ZshDisabledAliases
+				},
+			)?;
 			let recs = state::scan(&ex.k.root, ex.cx.store, ex.vp, Table::ZshAlias)?;
 			Ok(Some(PValue::Hash(
 				recs
 					.into_iter()
 					.filter_map(|(k, r)| match (k, r) {
-						(KeyBuf::ZshAlias { suffix, name }, Record::Alias(v)) if suffix == want => {
+						(KeyBuf::ZshAlias { suffix, name }, Record::Alias(v))
+							if suffix == want && off.contains(&name) == dis =>
+						{
 							Some((name, v))
 						},
 						_ => None,
@@ -1244,9 +1323,41 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			}
 			Ok(Some(PValue::Hash(out)))
 		},
-		Special::Builtins => Ok(Some(PValue::Hash(
-			crate::bash::vm::builtins::zsh_module::builtins_param(ex.cx.store, ex.vp)?,
-		))),
+		// zsh/parameter `scanbuiltins`: the builtins `disable` left on, or
+		// those it turned off.
+		Special::Builtins | Special::DisBuiltins => {
+			let off = disabled(ex, MiscKey::DisabledBuiltins)?;
+			let dis = sp == Special::DisBuiltins;
+			let all = crate::bash::vm::builtins::zsh_module::builtins_param(ex.cx.store, ex.vp)?;
+			Ok(Some(PValue::Hash(
+				all.into_iter()
+					.filter(|(n, _)| off.contains(n) == dis)
+					.collect(),
+			)))
+		},
+		// zsh/parameter `getreswords`: the reserved words in `reswdtab`'s
+		// order, those `disable -r` turned off or the others.
+		Special::Reswords | Special::DisReswords => {
+			let off = disabled(ex, MiscKey::ZshDisabledReswords)?;
+			Ok(Some(PValue::Array(crate::bash::vm::builtins::zsh_names::reswords(
+				&off,
+				sp == Special::DisReswords,
+			))))
+		},
+		// zsh/parameter `getpatchars`: the pattern characters in zsh's
+		// order, those `disable -p` turned off or the others.
+		Special::Patchars | Special::DisPatchars => {
+			use crate::bash::pattern::zsh::Disables;
+			let off = disabled(ex, MiscKey::ZshPatDisables)?
+				.iter()
+				.filter_map(|w| Disables::from_name(w))
+				.fold(Disables::NONE, |a, b| a | b);
+			Ok(Some(PValue::Array(
+				off.names(sp == Special::DisPatchars)
+					.map(BString::from)
+					.collect(),
+			)))
+		},
 		Special::Modules => Ok(Some(PValue::Hash(
 			crate::bash::vm::builtins::zsh_module::modules_param(ex.cx.store, ex.vp)?,
 		))),
@@ -1309,6 +1420,15 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 	}
 }
 
+/// The names `disable` turned off in the table `key` holds
+/// ([`MiscKey::DisabledBuiltins`], [`MiscKey::ZshDisabledFuncs`], …).
+fn disabled(ex: &mut Expander<'_, '_>, key: MiscKey) -> X<Vec<BString>> {
+	Ok(match state::record(ex.cx.store, ex.vp, Key::Misc(key))? {
+		Some(Record::Words(w)) => w.clone(),
+		_ => Vec::new(),
+	})
+}
+
 /// One key of a keyed special ([`Special::keyed`]), as zsh/parameter's
 /// `getnode` functions answer it (`None`: no such key) without the scan
 /// [`get`] does.
@@ -1317,19 +1437,30 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 /// [`Stop::Store`] when the state cannot be read.
 pub fn get_elem(ex: &mut Expander<'_, '_>, sp: Special, key: &[u8]) -> X<Option<BString>> {
 	match sp {
-		Special::Functions => match state::record(ex.cx.store, ex.vp, Key::Func(key.as_bstr()))? {
-			Some(Record::Func { source, .. }) => {
-				Ok(Some(ex.k.engine.function_body(source, func_body)))
-			},
-			_ => Ok(None),
-		},
-		Special::FunctionsSource => {
-			match state::record(ex.cx.store, ex.vp, Key::Func(key.as_bstr()))? {
-				Some(Record::Func { file, attrs, .. }) => {
-					Ok(Some(function_source(key, file.clone(), *attrs)))
-				},
-				_ => Ok(None),
+		// zsh `getfunction`: a function `disable -f` turned off is only in
+		// `dis_functions`, the others only in `functions`.
+		Special::Functions
+		| Special::DisFunctions
+		| Special::FunctionsSource
+		| Special::DisFunctionsSource => {
+			let dis = matches!(sp, Special::DisFunctions | Special::DisFunctionsSource);
+			if disabled(ex, MiscKey::ZshDisabledFuncs)?
+				.iter()
+				.any(|n| n == key)
+				!= dis
+			{
+				return Ok(None);
 			}
+			let want_file = matches!(sp, Special::FunctionsSource | Special::DisFunctionsSource);
+			Ok(match state::record(ex.cx.store, ex.vp, Key::Func(key.as_bstr()))? {
+				Some(Record::Func { file, attrs, .. }) if want_file => {
+					Some(function_source(key, file.clone(), *attrs))
+				},
+				Some(Record::Func { source, attrs, .. }) => Some(
+					stub_text(*attrs).unwrap_or_else(|| ex.k.engine.function_body(source, func_body)),
+				),
+				_ => None,
+			})
 		},
 		Special::Parameters => parameter_type(ex, key),
 		// zsh `getpmcommand`: an unhashed name fills the table first under
@@ -1398,8 +1529,9 @@ fn parameter_type(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<BString>> 
 /// zsh `zsh_eval_context`: `toplevel` (`cmdarg` while the root shell runs a
 /// `-c` string, or the context a subshell started in), then one word per
 /// function call (`shfunc`), `eval`, sourced file
-/// (`file`), trap (`trap`) and command substitution (`cmdsubst`) on the
-/// vproc's stack, outermost first. `child_running` keeps it for a child.
+/// (`file`), trap (`trap`), command substitution (`cmdsubst`) and glob
+/// qualifier's code (`globqual`) on the vproc's stack, outermost first.
+/// `child_running` keeps it for a child.
 pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 	use crate::bash::vm::proc::{FrameKind, ScriptKind};
 	let mut out = match vp.zsh.as_deref() {
@@ -1434,6 +1566,11 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 			FrameKind::Script { what: ScriptKind::Source, .. } => "file",
 			FrameKind::Script { what: ScriptKind::Trap { .. }, .. } => "trap",
 			FrameKind::Script { what: ScriptKind::Code(c), .. } => c.context(),
+			FrameKind::Script { what: ScriptKind::Hook, .. }
+				if super::zglob::runs_qualifier_code(vp, i) =>
+			{
+				"globqual"
+			},
 			_ => continue,
 		};
 		out.push(BString::from(word));
@@ -1700,6 +1837,23 @@ fn funcstack_levels(ex: &Expander<'_, '_>) -> Vec<FuncLevel> {
 	out
 }
 
+/// zsh/parameter `getfunction` for an autoload stub (`PM_UNDEFINED`):
+/// `builtin autoload -X`, then `U` for `-U` (`PM_UNALIASED`) and `t` for
+/// `-t` (`PM_TAGGED`), in that order. `None`: a defined function.
+fn stub_text(attrs: Attrs) -> Option<BString> {
+	if !attrs.contains(Attrs::ZSH_UNDEFINED) {
+		return None;
+	}
+	let mut out = BString::from("builtin autoload -X");
+	if attrs.contains(Attrs::ZSH_UNALIASED) {
+		out.push(b'U');
+	}
+	if attrs.contains(Attrs::TRACE) {
+		out.push(b't');
+	}
+	Some(out)
+}
+
 /// The body of a function as `$functions` shows it (zsh `getfunction`):
 /// regenerated from its canonical source; for a source that is no one
 /// definition, the text between the outer braces re-indented with one tab.
@@ -1841,22 +1995,30 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 						.collect()
 				},
 			};
+			// zsh/parameter `setpmoptions`: each entry through `dosetopt`,
+			// which refuses an unknown name (`optlookup` gives 0).
 			for (k, v) in pairs {
-				set_option(ex, &k, &v)?;
-			}
-		},
-		Special::Aliases | Special::Galiases | Special::Saliases => {
-			let PValue::Hash(h) = value else {
-				return Ok(());
-			};
-			for (k, v) in h {
-				let key = match sp {
-					Special::Aliases => KeyBuf::Alias(k),
-					s => KeyBuf::ZshAlias { suffix: s == Special::Saliases, name: k },
+				if v != "on" && v != "off" {
+					let msg = BString::from(format!("invalid value: {v}"));
+					ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
+					continue;
+				}
+				let changed = match ZshOpt::lookup(&k) {
+					Some((opt, inv)) => change_option(ex, opt, (v == "on") != inv)?,
+					None => false,
 				};
-				state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, key, Some(Record::Alias(v)));
+				if !changed {
+					let msg = BString::from(format!("can't change option: {k}"));
+					ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
+				}
 			}
 		},
+		Special::Aliases
+		| Special::Galiases
+		| Special::Saliases
+		| Special::DisAliases
+		| Special::DisGaliases
+		| Special::DisSaliases => return set_aliases(ex, sp, value),
 		Special::Dirstack => {
 			let entries = as_array(value);
 			let rec = (!entries.is_empty()).then_some(Record::DirStack(entries));
@@ -1901,8 +2063,17 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 		Special::Langinfo => {},
 		Special::Zle(z) => return crate::bash::vm::zle::params::set(ex, z, value),
 		Special::Comp(c) => return crate::bash::vm::zle::comp::complete::set(ex, c, value),
-		Special::Functions => return set_functions(ex, value),
-		Special::Username | Special::Commands => {
+		Special::Functions | Special::DisFunctions => {
+			return set_functions(ex, value, sp == Special::DisFunctions);
+		},
+		// zsh/parameter `setpmcommands`: each pair hashed, none removed, no
+		// `restricted` test.
+		Special::Commands => {
+			for (k, v) in pairs_of(value) {
+				hash_command(ex, &k, &v);
+			}
+		},
+		Special::Username => {
 			return Err(Stop::Fail(Diag::Unsupported {
 				what: format!("assigning to zsh special `{}'", bstr::BStr::new(name)).into(),
 			}));
@@ -1912,53 +2083,387 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 	Ok(())
 }
 
-/// zsh/parameter `setpmfunctions` (`functions=(…)`, `functions+=(…)`)
-/// and `setpmfunction` (`functions[f]=…`, which comes here with the whole
-/// table): each entry whose body is not the function's text already is
-/// defined from it (`setfunction`); one that does not parse is `invalid
-/// function definition`. Functions not named stay.
-fn set_functions(ex: &mut Expander<'_, '_>, value: PValue) -> X<()> {
-	let pairs: Vec<(BString, BString)> = match value {
+/// zsh/parameter `setpmfunctions` (`functions=(…)`), `dis_functions` alike
+/// with `DISABLED`: `setfunction` for each entry of the value
+/// ([`set_function`]). Functions not named stay as they are.
+fn set_functions(ex: &mut Expander<'_, '_>, value: PValue, dis: bool) -> X<()> {
+	for (name, body) in pairs_of(value) {
+		set_function(ex, &name, &body, dis)?;
+	}
+	Ok(())
+}
+
+/// The key/value pairs of a value given to a table: an association's, or
+/// an array's words in pairs.
+fn pairs_of(value: PValue) -> Vec<(BString, BString)> {
+	match value {
 		PValue::Hash(h) => h,
-		other => {
-			let a = match other {
-				PValue::Array(a) => a,
-				PValue::Scalar(s) => vec![s],
-				PValue::Hash(_) => Vec::new(),
-			};
-			a.chunks(2)
-				.map(|p| (p[0].clone(), p.get(1).cloned().unwrap_or_default()))
-				.collect()
-		},
-	};
+		PValue::Array(a) => a
+			.chunks(2)
+			.map(|p| (p[0].clone(), p.get(1).cloned().unwrap_or_default()))
+			.collect(),
+		PValue::Scalar(s) => vec![(s, BString::default())],
+	}
+}
+
+/// zsh/parameter `setfunction(name, val, dis)` (`functions[f]=…`, and
+/// `dis_functions[f]=…` with `DISABLED`): the value, parsed alone as a
+/// program with the shell's aliases (`parse_string`), is a new definition
+/// of `name`, whatever the name, on or turned off, even when it is the
+/// function's own text: the function loses its file (`$functions_source`),
+/// and an autoload stub becomes a function that runs `builtin autoload
+/// -X`. A value that does not parse is its syntax errors, numbered from
+/// the value's first line, then `invalid function definition`, and
+/// nothing changes. A `TRAPNAL` name takes its signal's trap first
+/// (`settrap`), on or off.
+///
+/// # Errors
+/// A store failure.
+pub fn set_function(ex: &mut Expander<'_, '_>, name: &[u8], body: &[u8], dis: bool) -> X<()> {
+	use crate::bash::syntax::{AliasLookup, NO_ALIASES, Parser};
 	let feat = crate::bash::vm::mode::features(
 		&mut ex.k.root,
 		ex.cx.store,
 		ex.vp,
 		crate::bash::syntax::Features::ZSH,
 	)?;
-	for (name, body) in pairs {
-		let current = state::record(ex.cx.store, ex.vp, Key::Func(bstr::BStr::new(&name)))?;
-		if let Some(Record::Func { source, .. }) = &current
-			&& ex.k.engine.function_body(source, func_body) == body
-		{
-			continue;
-		}
-		let mut src = name.to_vec();
-		src.extend_from_slice(b" () {\n");
-		src.extend_from_slice(&body);
-		src.extend_from_slice(b"\n}");
-		let Some(mut f) = crate::bash::ir::function_from_source(&src, ex.vp.mode, feat) else {
-			ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning {
-				msg: "invalid function definition".into(),
-			});
+	let aliases = crate::bash::vm::builtins::alias_table(ex.k, ex.cx, ex.vp)?;
+	let lookup: &dyn AliasLookup = aliases.as_ref().map_or(NO_ALIASES, |a| a);
+	let mut parser = Parser::new(body, feat, lookup);
+	while let Some(cmd) = parser.next_command() {
+		let Err(e) = cmd else {
 			continue;
 		};
-		f.name = name;
-		let line = ex.line;
-		let _ = crate::bash::vm::builtins::define_function(ex.k, ex.vp, ex.cx, &f, line, false);
+		// zsh's parser numbers the value's lines from 1 wherever the
+		// assignment runs: in a function too (`f:1: parse error near
+		// `}'`), whose own lines count from its definition's.
+		let base = match ex.k.zsh_site_base(ex.cx.store, ex.vp).1 {
+			u32::MAX => 0,
+			base => base,
+		};
+		for (line, msg) in e
+			.detail()
+			.into_iter()
+			.map(|w| (w.line, w.bash_msg))
+			.chain([(e.line, e.bash_msg())])
+		{
+			ex.k
+				.diag(ex.cx, ex.vp, line.saturating_add(base), Diag::Syntax { msg: msg.into() });
+		}
+		ex.k
+			.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg: "invalid function definition".into() });
+		return Ok(());
+	}
+	// The function: the value as the body of a definition of a name no
+	// alias of the table expands, parsed with the same aliases.
+	let mut src = WRAP_NAME.to_vec();
+	src.extend_from_slice(b" () {\n");
+	src.extend_from_slice(body);
+	src.extend_from_slice(b"\n}");
+	let wrap = WrapAliases(lookup);
+	let Some(mut f) = crate::bash::ir::function_from_source_aliased(&src, ex.vp.mode, feat, &wrap)
+	else {
+		ex.k
+			.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg: "invalid function definition".into() });
+		return Ok(());
+	};
+	f.name = BString::from(name);
+	let changed = crate::bash::vm::builtins::trap::FuncChange::Defined;
+	crate::bash::vm::builtins::trap::func_changing(ex.k, ex.cx, ex.vp, name, changed)?;
+	let line = ex.line;
+	let flow = crate::bash::vm::builtins::store_function(ex.k, ex.vp, ex.cx, &f, line, false);
+	if !matches!(flow, crate::bash::vm::exec::Flow::Next) || ex.vp.status != 0 {
+		return Ok(());
+	}
+	// zsh `setfunction` gives the new function no file (`shf->filename`),
+	// so it has no `$functions_source`, in a sourced file too.
+	if let Some(mut rec) =
+		state::record(ex.cx.store, ex.vp, Key::Func(bstr::BStr::new(name)))?.cloned()
+		&& let Record::Func { file, .. } = &mut rec
+	{
+		*file = Default::default();
+		state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::Func(name.into()), Some(rec));
+	}
+	// The new definition is on ([`define_function`], zsh's `addnode`
+	// replacing the node `disable -f` flagged); `dis_functions` makes it
+	// `DISABLED`.
+	if dis {
+		let mut off = disabled(ex, MiscKey::ZshDisabledFuncs)?;
+		if !off.iter().any(|n| n.as_slice() == name) {
+			off.push(BString::from(name));
+			store_disabled(ex, MiscKey::ZshDisabledFuncs, off);
+		}
 	}
 	Ok(())
+}
+
+/// The name [`set_function`] wraps a value in a definition of.
+const WRAP_NAME: &[u8] = b"zsh_parameter_setfunction";
+
+/// The shell's alias table for [`set_function`]'s wrapped value: the
+/// wrapper's own name is no alias.
+struct WrapAliases<'a>(&'a dyn crate::bash::syntax::AliasLookup);
+
+impl crate::bash::syntax::AliasLookup for WrapAliases<'_> {
+	fn alias(&self, name: &[u8]) -> Option<&[u8]> {
+		if name == WRAP_NAME {
+			None
+		} else {
+			self.0.alias(name)
+		}
+	}
+
+	fn global_alias(&self, name: &[u8]) -> Option<&[u8]> {
+		if name == WRAP_NAME {
+			None
+		} else {
+			self.0.global_alias(name)
+		}
+	}
+
+	fn suffix_alias(&self, suffix: &[u8]) -> Option<&[u8]> {
+		self.0.suffix_alias(suffix)
+	}
+
+	fn reserved_disabled(&self, word: &[u8]) -> bool {
+		self.0.reserved_disabled(word)
+	}
+
+	fn module_reserved(&self, word: &[u8]) -> bool {
+		self.0.module_reserved(word)
+	}
+}
+
+/// Replace the list of names `disable` turned off in `key` (removed when
+/// empty, as the `disable` builtin leaves it).
+fn store_disabled(ex: &mut Expander<'_, '_>, key: MiscKey, off: Vec<BString>) {
+	let rec = (!off.is_empty()).then_some(Record::Words(off));
+	state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::Misc(key), rec);
+}
+
+/// zsh/parameter `setaliases` for `aliases`, `galiases`, `saliases` and
+/// their `dis_` tables (`setpmralias` and the others come here with the
+/// whole table): the aliases of the table's kind and state (`DISABLED`
+/// for a `dis_` table) give way to the value's, which take that kind and
+/// state. Regular and global aliases share zsh's `aliastab`, so a new
+/// one replaces the other kind's alias of its name.
+fn set_aliases(ex: &mut Expander<'_, '_>, sp: Special, value: PValue) -> X<()> {
+	let PValue::Hash(pairs) = value else {
+		return Ok(());
+	};
+	let t = AliasTable::of(sp);
+	let mut off = disabled(ex, t.list())?;
+	let before = off.clone();
+	t.clear(ex, &mut off)?;
+	t.add(ex, pairs, &mut off);
+	if off != before {
+		store_disabled(ex, t.list(), off);
+	}
+	Ok(())
+}
+
+/// The kind and state of one of zsh/parameter's alias tables.
+#[derive(Clone, Copy)]
+struct AliasTable {
+	suffix: bool,
+	global: bool,
+	/// A `dis_` table: the aliases `disable` turned off.
+	dis:    bool,
+}
+
+impl AliasTable {
+	const fn of(sp: Special) -> Self {
+		Self {
+			suffix: matches!(sp, Special::Saliases | Special::DisSaliases),
+			global: matches!(sp, Special::Galiases | Special::DisGaliases),
+			dis:    matches!(sp, Special::DisAliases | Special::DisGaliases | Special::DisSaliases),
+		}
+	}
+
+	/// The list of names `disable` turned off in the table's hash table.
+	const fn list(self) -> MiscKey {
+		if self.suffix {
+			MiscKey::ZshDisabledSuffixAliases
+		} else {
+			MiscKey::ZshDisabledAliases
+		}
+	}
+
+	const fn key(self, name: BString) -> KeyBuf {
+		if self.suffix || self.global {
+			KeyBuf::ZshAlias { suffix: self.suffix, name }
+		} else {
+			KeyBuf::Alias(name)
+		}
+	}
+
+	/// `setaliases`' first loop: the aliases of the table's kind and state
+	/// go.
+	fn clear(self, ex: &mut Expander<'_, '_>, off: &mut Vec<BString>) -> X<()> {
+		let table = if self.suffix || self.global {
+			Table::ZshAlias
+		} else {
+			Table::Alias
+		};
+		let mut stale = Vec::new();
+		for (k, _) in state::scan(&ex.k.root, ex.cx.store, ex.vp, table)? {
+			match k {
+				KeyBuf::Alias(name) => stale.push(name),
+				KeyBuf::ZshAlias { suffix: s, name } if s == self.suffix => stale.push(name),
+				_ => {},
+			}
+		}
+		for name in stale {
+			if off.contains(&name) == self.dis {
+				off.retain(|n| *n != name);
+				state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, self.key(name), None);
+			}
+		}
+		Ok(())
+	}
+
+	/// `setalias` for each pair: an alias of the table's kind and state,
+	/// which replaces any alias of its name in its hash table.
+	fn add(self, ex: &mut Expander<'_, '_>, pairs: Vec<(BString, BString)>, off: &mut Vec<BString>) {
+		for (name, text) in pairs {
+			if !self.suffix {
+				let other = if self.global {
+					KeyBuf::Alias(name.clone())
+				} else {
+					KeyBuf::ZshAlias { suffix: false, name: name.clone() }
+				};
+				state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, other, None);
+			}
+			off.retain(|n| *n != name);
+			if self.dis {
+				off.push(name.clone());
+			}
+			let key = self.key(name);
+			state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, key, Some(Record::Alias(text)));
+		}
+	}
+}
+
+/// Whether `sp` is one of zsh/parameter's tables whose whole-table setter
+/// does nothing without a table (`setpmcommands`, `setfunctions`,
+/// `setpmoptions`, `setpmnameddirs`, `setaliases`: `if (!ht) return`),
+/// which is what zsh `arrhashsetfn` gives it for an empty value
+/// (`functions=()`), and whose `+=` goes through [`augment`].
+pub const fn module_table(sp: Special) -> bool {
+	matches!(
+		sp,
+		Special::Commands
+			| Special::Functions
+			| Special::DisFunctions
+			| Special::Options
+			| Special::Nameddirs
+			| Special::Aliases
+			| Special::Galiases
+			| Special::Saliases
+			| Special::DisAliases
+			| Special::DisGaliases
+			| Special::DisSaliases
+	)
+}
+
+/// zsh `arrhashsetfn` with `ASSPM_AUGMENT` (`functions+=(…)`) for a
+/// [`module_table`]: the table it builds in is the module's own (`getfn`),
+/// so each pair is set at once through the element's setter
+/// (`setpmfunction`, `setpmoption`, `setpmcommand`, `setpmralias`,
+/// `setpmnameddir`, …), a `[key]+=value` appending to the element's value
+/// as the table gives it then (a function's text as `$functions` shows
+/// it); the whole-table setter then gets that table, which has no entries:
+/// `setaliases` and `setpmnameddirs` still empty the table's kind first
+/// (their first loop), the others do nothing more. `pairs`: each key, its
+/// value, and whether it was `[key]+=value`.
+///
+/// # Errors
+/// A store failure.
+pub fn augment(
+	ex: &mut Expander<'_, '_>,
+	sp: Special,
+	pairs: Vec<(BString, BString, bool)>,
+) -> X<()> {
+	let aliases = AliasTable::of(sp);
+	for (key, raw, append) in pairs {
+		let value = if append {
+			let mut v = get_elem(ex, sp, &key)?.unwrap_or_default();
+			v.extend_from_slice(&raw);
+			v
+		} else {
+			raw
+		};
+		match sp {
+			Special::Functions | Special::DisFunctions => {
+				set_function(ex, &key, &value, sp == Special::DisFunctions)?;
+			},
+			Special::Options => set_option(ex, &key, &value)?,
+			Special::Commands => set_command(ex, &key, &value)?,
+			Special::Nameddirs => {
+				let mut t = super::nameddir::load(ex)?;
+				t.add(&key, &value, 0);
+				super::nameddir::save(ex, &t);
+			},
+			_ => {
+				let mut off = disabled(ex, aliases.list())?;
+				aliases.add(ex, vec![(key, value)], &mut off);
+				store_disabled(ex, aliases.list(), off);
+			},
+		}
+	}
+	match sp {
+		Special::Aliases
+		| Special::Galiases
+		| Special::Saliases
+		| Special::DisAliases
+		| Special::DisGaliases
+		| Special::DisSaliases => {
+			let mut off = disabled(ex, aliases.list())?;
+			let before = off.clone();
+			aliases.clear(ex, &mut off)?;
+			if off != before {
+				store_disabled(ex, aliases.list(), off);
+			}
+		},
+		Special::Nameddirs => {
+			// `setpmnameddirs`' first loop: every entry not from a user
+			// name goes.
+			let mut t = super::nameddir::load(ex)?;
+			let stale: Vec<BString> = t
+				.entries()
+				.filter(|e| e.flags & super::nameddir::ND_USERNAME == 0)
+				.map(|e| BString::from(e.name))
+				.collect();
+			for n in stale {
+				t.remove(&n);
+			}
+			super::nameddir::save(ex, &t);
+		},
+		_ => {},
+	}
+	Ok(())
+}
+
+/// zsh/parameter `setpmcommand` (`commands[NAME]=PATH`, `commands+=(…)`):
+/// `NAME` hashed to `PATH`; under `restricted` nothing but the warning
+/// `restricted: PATH`.
+///
+/// # Errors
+/// A store failure.
+pub fn set_command(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) -> X<()> {
+	if state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Restricted)? {
+		let msg = BString::from(format!("restricted: {}", bstr::BStr::new(path)));
+		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
+		return Ok(());
+	}
+	hash_command(ex, name, path);
+	Ok(())
+}
+
+/// `NAME` hashed to `PATH` in zsh's `cmdnamtab` (`HASHED`).
+fn hash_command(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) {
+	let rec = Record::CmdHash { path: BString::from(path), hits: 0 };
+	state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::CmdHash(name.into()), Some(rec));
 }
 
 /// A prefix assignment `UID=value cmd` (`EUID`, `GID`, `EGID` alike): zsh
@@ -2001,9 +2506,32 @@ fn set_id(ex: &Expander<'_, '_>, sp: Special, want: i64) -> X<()> {
 	}))
 }
 
+/// zsh/parameter `unsetpmoption` (`unset 'options[NAME]'`): a known option
+/// is turned off as `options[NAME]=off` does (`can't change option`
+/// where it cannot be, unless `warn` is false: zsh's `zwarn` prints
+/// nothing while an error is set, as `unset` leaves it after a bad
+/// operand); an unknown name's node is unset (`getpmoption`), so nothing
+/// happens.
+///
+/// # Errors
+/// A store failure.
+pub fn unset_option(ex: &mut Expander<'_, '_>, name: &[u8], warn: bool) -> X<()> {
+	let Some((opt, inv)) = ZshOpt::lookup(name) else {
+		return Ok(());
+	};
+	if !change_option(ex, opt, inv)? && warn {
+		let msg = BString::from(format!("can't change option: {}", bstr::BStr::new(name)));
+		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
+	}
+	Ok(())
+}
+
 /// `options[name]=value` (zsh `setpmoption`): `on` or `off`, else
 /// `invalid value`; an unknown name is `no such option`.
-fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
+///
+/// # Errors
+/// A store failure.
+pub fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
 	if value != b"on" && value != b"off" {
 		let msg = BString::from(format!("invalid value: {}", bstr::BStr::new(value)));
 		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
@@ -2014,10 +2542,19 @@ fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
 		ex.k.diag(ex.cx, ex.vp, ex.line, d);
 		return Ok(());
 	};
-	let on = (value == b"on") != inv;
+	if !change_option(ex, opt, (value == b"on") != inv)? {
+		let msg = BString::from(format!("can't change option: {}", bstr::BStr::new(name)));
+		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
+	}
+	Ok(())
+}
+
+/// zsh `dosetopt` for the option tables: set `opt` to `on`. `false`: the
+/// option cannot change (the caller reports it).
+fn change_option(ex: &mut Expander<'_, '_>, opt: ZshOpt, on: bool) -> X<bool> {
 	let cur = state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, opt)?;
 	if cur == on {
-		return Ok(());
+		return Ok(true);
 	}
 	let interactive = matches!(opt, ZshOpt::Exec | ZshOpt::Zle)
 		&& state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Interactive)?
@@ -2027,12 +2564,14 @@ fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
 			&& on
 			&& !crate::bash::vm::jobctl::enable_monitor(ex.k, ex.cx, ex.vp))
 	{
-		let msg = BString::from(format!("can't change option: {}", bstr::BStr::new(name)));
-		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
-		return Ok(());
+		return Ok(false);
 	}
 	state::set_zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, opt, on)?;
-	Ok(())
+	// zsh `restrictparam` over `rparams` as `restricted` comes on.
+	if opt == ZshOpt::Restricted && on {
+		super::params::restrict_params(&mut ex.k.root, ex.cx.store, ex.vp)?;
+	}
+	Ok(true)
 }
 
 /// Unset the computed special `sp` (zsh unsets the value and keeps the
