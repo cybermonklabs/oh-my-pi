@@ -624,7 +624,6 @@ mod filter {
 			over_limit(data.session, sum.more())?;
 			let array = op.run(l, r)?;
 			kept.summed(sum, &array);
-			over_limit(data.session, 0)?;
 			Ok(array)
 		}
 	}
