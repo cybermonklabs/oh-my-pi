@@ -9,8 +9,8 @@
  * The digest names only frames recorded as omp's own code (`PerfWindow.app`). Extensions, project
  * files and evaluated code appear as {@link OTHER_CODE}: their names and paths are the user's.
  */
-import { Database } from "bun:sqlite";
 import { APP_NAME, getDotenvEnvValues, isRecord, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import type { Settings } from "../config/settings";
 import { truncateHead } from "../tools/streaming-output";
 import { redactUrlForLog } from "../utils/redact-url";

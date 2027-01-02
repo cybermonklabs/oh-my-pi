@@ -1,9 +1,9 @@
 /** WAL-safe agy conversation checkpoints and copy-on-rewind forks. */
-import { Database } from "bun:sqlite";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import type { AntigravityCliCheckpoint } from "../../types";
 import type { Ledger, LedgerEntry } from "./reconcile";
 

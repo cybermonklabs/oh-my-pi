@@ -1,5 +1,6 @@
 import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
 import { formatBytes } from "@oh-my-pi/pi-utils";
+import { assertSqliteRawReadSafe } from "@oh-my-pi/pi-utils/held-file";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { ToolError } from "./tool-errors";
 
@@ -330,6 +331,7 @@ export function parseSqliteSelectorBoundaryCandidates(filePath: string): SqliteP
 }
 
 export async function isSqliteFile(absolutePath: string): Promise<boolean> {
+	assertSqliteRawReadSafe(absolutePath);
 	try {
 		return looksLikeSqlite(await Bun.file(absolutePath).slice(0, SQLITE_MAGIC.byteLength).bytes());
 	} catch {

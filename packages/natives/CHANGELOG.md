@@ -40,6 +40,15 @@
 - Fixed an aborted or timed-out `xargs`, `find -exec`, `env` or `ifne` in the bash tool leaving a task and a thread behind for the life of the process when the abort caught a command it had just asked to run: that command now never starts, and the utility ends
 - Fixed the process aborting when a `globalThis.queueMicrotask` getter, read during an IPC send, flushed the pending IPC writes and sent again.
 - Fixed memory growth in `bun test --isolate` and `--parallel` runs: a test file that sent over an IPC connection or created a `MessageCounter` no longer stays in memory for the rest of the run.
+- Prevent raw writes from overwriting live SQLite databases and WAL-index files locked by another process on Linux, including gVisor.
+- Name the SQLite database when a connection prevents a write to its write-ahead log (`-wal`) or shared-memory index (`-shm`).
+- `heldFileKind` and `heldFileMutation` report an inconclusive lock check as `unknown`. The mutation probe includes a `reason` and any operating-system `errno`.
+- On Linux, refuse unsafe overwrites and raw reads of SQLite files opened in the same process outside the lock shim. Embedded shell commands and native searches check before opening a new descriptor, which could release the original POSIX locks when closed. Close the unmanaged SQLite connection before retrying.
+- Require open-file-description locks for all Oh My Pi SQLite connections on Linux. Even an in-memory connection can attach a persistent SQLite file, so SQLite opens also fail under Bun `--no-addons`.
+- Check SQLite headers and record locks when `/proc/self/fd` cannot be listed. Ordinary files remain writable, and deferred shell redirections still resolve symlinks without procfs.
+- Deferred shell redirections refuse unresolved targets and targets that change during the open check. Without procfs, a device swapped in for a regular file can be opened before the guard refuses it.
+- Refuse overwrites of nonempty files with multiple hard links when permissions prevent checking for SQLite data. Readable hard links are checked by content.
+- Do not fork to check open ordinary files after strict SQLite locking starts, unless a legacy connection could still hold a process-owned lock on the same inode.
 - `Process.terminate()` now kills the tree at once when its abort signal fires during the grace period, then fails with the abort without waiting for the processes to exit
 - Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
 - The embedded shell now waits for pipe capacity without repeatedly waking under gVisor, keeps each write's result for its caller, and preserves byte order when the shell reads a pipe also fed to an external program

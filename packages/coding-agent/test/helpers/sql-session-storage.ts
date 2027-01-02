@@ -5,6 +5,7 @@ import type {
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { requireSqliteLocksForDsn } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -18,14 +19,14 @@ type SqlClient = InstanceType<typeof SQL>;
  * documents that data committed with synchronous OFF is safe when the process crashes; an operating-system crash or
  * a power loss can lose it.
  *
- * Tests of durability, or of recovery after a crash, a kill or the end of a process, keep SQLite's default (FULL):
- * they open their database with `new SQL(…)`, or with `durable: true` in the lease fixture (`openLeaseDb`).
+ * Tests that exercise durability or recovery can set `durable` to keep SQLite's default synchronous setting.
  * Other adapters open as `new SQL(target)` opens them.
  */
 export function openTestSqlClient(
 	target: string | { adapter: "sqlite"; filename: string },
 	{ durable = false, ...options }: TestStoreClientOptions = {},
 ): SqlClient {
+	requireSqliteLocksForDsn(typeof target === "string" ? target : `sqlite:${target.filename}`);
 	const client = typeof target === "string" ? new SQL(target, options) : new SQL(target);
 	// On SQLite, `execute()` runs the statement at once, so the pragma holds before the caller's first statement.
 	if (!durable && client.options.adapter === "sqlite") void client.unsafe("PRAGMA synchronous = OFF").execute();

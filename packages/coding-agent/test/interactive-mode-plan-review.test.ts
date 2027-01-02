@@ -36,6 +36,7 @@ import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
+import { withHeldSqlite } from "./fixtures/with-held-sqlite";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { createModeTerminal, type ModeTerminal, pressKey, renderRows } from "./helpers/mode-terminal";
 import { joinWelcomed, runDeferred, startHost } from "./helpers/tcodingagen21";
@@ -1154,6 +1155,44 @@ describe("InteractiveMode plan review rendering", () => {
 		// showPlanReview does not hide on settle: the approval caller fuses the hide with the replacement paint.
 		expect(mode.shell.overlays.open()).toBe(true);
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"refuses to save overlay edits to a plan replaced by a held SQLite file",
+		async () => {
+			await planReady("# Plan\n\noriginal body\n");
+			const resolvedPlanPath = localPath(PLAN);
+			const prompt = stubPrompt();
+			const showError = vi.spyOn(mode, "showError");
+			const reviewOpened = Promise.withResolvers<void>();
+			const fileReplaced = Promise.withResolvers<void>();
+			scriptReviews(async dialog => {
+				reviewOpened.resolve();
+				await fileReplaced.promise;
+				dialog.onPlanEdited?.("# Edited plan\n");
+				return "execute";
+			});
+			const approval = approve();
+			await Promise.race([
+				reviewOpened.promise,
+				approval.then(() => {
+					throw new Error("Plan approval returned without opening its review");
+				}),
+			]);
+			try {
+				await fs.unlink(resolvedPlanPath);
+				await withHeldSqlite(resolvedPlanPath, async () => {
+					const errorsBefore = showError.mock.calls.length;
+					fileReplaced.resolve();
+					await approval;
+					expect(showError.mock.calls.length - errorsBefore).toBe(2);
+					expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(false);
+				});
+			} finally {
+				fileReplaced.resolve();
+				await approval;
+			}
+		},
+	);
 
 	it("saves the overlay's plan to the chosen path and keeps the review and plan mode", async () => {
 		await planReady("# Draft plan\n\noriginal body\n");

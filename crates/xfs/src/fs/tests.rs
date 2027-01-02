@@ -1115,3 +1115,38 @@ async fn provider_sessions_open_directories_as_facade_paths() {
 		assert_eq!(data, b"ok");
 	}
 }
+
+fn refuse_reads(_: &Path) -> io::Result<()> {
+	Err(io::Error::from(io::ErrorKind::ResourceBusy))
+}
+
+const fn reads_needed() -> bool {
+	true
+}
+
+/// A pooled native session serves the next walk with that walk's checks: a
+/// session an unguarded walk returned does not skip a facade's read check,
+/// and one a guarded walk returned does not refuse an unguarded walk's read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_session_takes_the_checks_of_the_walk_that_reuses_it() {
+	let tmp = TempDir::new("pool-guards");
+	let file = tmp.write("f.txt", b"ok");
+	let vfs = omp_vfs::Fs::native().with_native_read_guard(refuse_reads, reads_needed);
+	let guarded = Fs::new(&vfs, &tmp.0);
+	assert!(guarded.is_native());
+	let plain = Fs::native();
+	for _ in 0..4 {
+		crate::walk::give_session(&plain, plain.session());
+	}
+	let mut session = crate::walk::take_session(&guarded);
+	let refused = session.open_file(&file).await.err().map(|e| e.kind());
+	assert_eq!(
+		refused,
+		Some(io::ErrorKind::ResourceBusy),
+		"a pooled session skipped the read check"
+	);
+	crate::walk::give_session(&guarded, session);
+	let mut session = crate::walk::take_session(&plain);
+	assert!(session.open_file(&file).await.is_ok(), "a pooled session kept another walk's check");
+	crate::walk::give_session(&plain, session);
+}

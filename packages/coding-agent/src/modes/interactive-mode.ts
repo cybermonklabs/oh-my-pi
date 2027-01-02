@@ -43,6 +43,7 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
 import { existingSubagentWorkerPool } from "../thread/subagent-worker";
@@ -5630,6 +5631,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		try {
+			assertNotHeldOpen(destination);
 			await Bun.write(destination, planContent);
 		} catch (error) {
 			this.showError(`Failed to save plan to ${shortenPath(destination)}: ${errorMessage(error)}`);
@@ -5638,6 +5640,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const message = `Saved plan to ${shortenPath(destination)}`;
 		if (review && this.#planReview === review && !this.shell.native()) review.setSaveNotice(message);
 		this.showStatus(message, feedback.receipt);
+	}
+
+	async #writePlanReviewEdit(planFilePath: string, content: string): Promise<void> {
+		const destination = this.#resolvePlanFilePath(planFilePath);
+		assertNotHeldOpen(destination);
+		await Bun.write(destination, content);
 	}
 
 	async #openPlanInExternalEditor(planFilePath: string): Promise<void> {
@@ -5650,6 +5658,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const resolvedPath = this.#resolvePlanFilePath(planFilePath);
 		let currentText: string;
 		try {
+			assertNotHeldOpen(resolvedPath);
 			currentText = await Bun.file(resolvedPath).text();
 		} catch (error) {
 			if (isEnoent(error)) {
@@ -5668,6 +5677,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				}),
 			);
 			if (result !== null) {
+				assertNotHeldOpen(resolvedPath);
 				await Bun.write(resolvedPath, result);
 				this.#planReview?.setPlanContent(result);
 			}
@@ -5744,6 +5754,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				await copyLocalArtifacts(oldLocalRoot, newLocalRoot);
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
 				await fs.mkdir(path.dirname(newLocalPath), { recursive: true });
+				assertNotHeldOpen(newLocalPath);
 				await fs.writeFile(newLocalPath, planContent);
 			} else if (options.compactBeforeExecute) {
 				// Distill the plan-mode transcript so the plan-approved prompt lands as a fresh cache anchor.
@@ -6536,7 +6547,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const helpText = `${actionKey("tui.select.cancel", this.keybindings)} cancel`;
 		// In-overlay edits (mirrored to disk) and the annotation feedback Refine re-prompts with.
 		let editedContent: string | undefined;
-		let editWrite: Promise<number> | undefined;
+		let editWrite: Promise<void> | undefined;
 		let feedback = "";
 		const annotationStateKey = this.#resolvePlanFilePath(planFilePath);
 
@@ -6671,7 +6682,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
-					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content);
+					editWrite = this.#writePlanReviewEdit(planFilePath, content);
+					editWrite.catch(error => {
+						this.showError(`Failed to save plan edit: ${error instanceof Error ? error.message : String(error)}`);
+					});
 				},
 				onFeedbackChange: value => {
 					feedback = value;
@@ -6718,7 +6732,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
 				const latestPlanContent = guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
 				if (guestApprovedContent === undefined && editedContent !== undefined) {
-					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
+					await this.#writePlanReviewEdit(planFilePath, editedContent);
 				}
 				if (!latestPlanContent) {
 					this.showError(`Plan file not found at ${planFilePath}`);

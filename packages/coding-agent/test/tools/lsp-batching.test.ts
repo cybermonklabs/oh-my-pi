@@ -17,6 +17,7 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { addFileWriteFallback } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir as repoDir } from "../helpers/tcodingagen38";
 import { resultText } from "../helpers/Ucodingagen27";
 
@@ -333,13 +334,27 @@ describe.skipIf(process.getuid?.() === 0)("createLspWritethrough batching with a
 
 		const brokered: Array<{ dst: string; content: string }> = [];
 		disposers.push(
-			addFileWriteFallback(async req => {
-				brokered.push({ dst: req.dst, content: req.content });
-				await fs.chmod(req.dst, 0o600);
-				await Bun.write(req.dst, req.content);
-				await fs.chmod(req.dst, 0o000);
-				return true;
-			}),
+			addFileWriteFallback(
+				async req => {
+					brokered.push({ dst: req.dst, content: req.content });
+					await fs.chmod(req.dst, 0o600);
+					try {
+						await Bun.write(req.dst, req.content);
+					} finally {
+						await fs.chmod(req.dst, 0o000);
+					}
+					return true;
+				},
+				async dst => {
+					await fs.chmod(dst, 0o600);
+					try {
+						assertNotHeldOpen(dst);
+						return true;
+					} finally {
+						await fs.chmod(dst, 0o000);
+					}
+				},
+			),
 		);
 
 		const sibling = path.join(root, "sibling.ts");

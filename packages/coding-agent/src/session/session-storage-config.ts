@@ -31,6 +31,8 @@
  */
 
 import { toError } from "@oh-my-pi/pi-utils";
+import { isGuardError, keepGuardFields } from "@oh-my-pi/pi-utils/held-file";
+import { requireSqliteLocksForDsn, SqliteLegacyConnectionError } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
@@ -91,6 +93,9 @@ const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) /
 
 /** A session-storage configuration the process refuses to start with. */
 export class SessionStorageConfigError extends Error {
+	declare readonly code?: string;
+	declare readonly path?: string;
+
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "SessionStorageConfigError";
@@ -140,9 +145,11 @@ export async function resolveSessionStorage({
 				idleTimeoutSeconds: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS,
 			});
 		} else {
+			requireSqliteLocksForDsn(dsn);
 			client = new SQL(dsn, { max: SESSION_SQL_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
 		}
 	} catch (err) {
+		if (isGuardError(err)) throw openFailure(source, dsnFile, err);
 		throw driverRefusal(source, dsnFile, dsn, err);
 	}
 	// Bun's SQL reads a string with no scheme (`host:5432/db`, `sessions.db`) as PostgreSQL; PostgreSQL opens only through postgres.js.
@@ -367,9 +374,18 @@ export async function checkSessionStore({
  */
 function openFailure(source: string, dsnFile: string, err: unknown): SessionStorageConfigError {
 	const error = toError(err);
-	return new SessionStorageConfigError(
-		`${source} names ${dsnFile}, but the session database could not be opened: ${failureDetail(error)}`,
-		{ cause: error },
+	const code = "code" in error ? error.code : undefined;
+	const hint =
+		error instanceof SqliteLegacyConnectionError
+			? " Call requireSqliteLocksForDsn before opening any Bun.SQL SQLite connection."
+			: process.platform === "linux" && code === "SQLITE_IOERR_LOCK"
+				? " If this process opened the database before SQLite lock protection was installed, close those connections. Call requireSqliteLocksForDsn before opening any Bun.SQL SQLite connection."
+				: "";
+	return keepGuardFields(
+		new SessionStorageConfigError(
+			`${source} names ${dsnFile}, but the session database could not be opened: ${failureDetail(error)}${hint}`,
+		),
+		error,
 	);
 }
 

@@ -7,7 +7,7 @@
  * `smokeTestSpotlightWorker`, which proves the worker loads in compiled binaries and the npm bundle.
  */
 
-import { Database } from "bun:sqlite";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { spotlightDashboard } from "./spotlight-aggregator";
 
 export type SpotlightWorkerRequest =

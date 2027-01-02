@@ -107,7 +107,7 @@ export function liveLeaseClients(): number {
 
 /** An inspection client whose lifetime the fixture tracks. */
 function leaseClient(dsn: string, durable = false): SqlClient {
-	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
+	const client = openTestSqlClient(dsn, { durable });
 	liveClients.add(client);
 	return client;
 }

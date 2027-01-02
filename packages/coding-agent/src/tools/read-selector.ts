@@ -20,6 +20,14 @@ export function isRawSelector(parsed: ParsedSelector): boolean {
 	return parsed.kind === "raw" || ((parsed.kind === "lines" || parsed.kind === "tail") && parsed.raw === true);
 }
 
+/**
+ * Whether `sel` names `raw` as one of its `:` chunks. {@link isRawSelector} can hold only then, so a caller can skip
+ * {@link parseSel}, which throws on selectors only other readers accept (an audio clip `:0-1`, a video frame `:0:00`).
+ */
+export function selectorNamesRaw(sel: string | undefined): boolean {
+	return sel?.split(":").some(chunk => chunk.toLowerCase() === "raw") ?? false;
+}
+
 /** Whether the selector requested multiple line ranges. */
 export function isMultiRange(parsed: ParsedSelector): boolean {
 	return (

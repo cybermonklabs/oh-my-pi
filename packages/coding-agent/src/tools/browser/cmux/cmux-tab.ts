@@ -1,4 +1,5 @@
 import { Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
@@ -1806,7 +1807,10 @@ export class CmuxTab implements InProcessRunTab {
 		const { png_base64: png } = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
 		if (opts.encoding === "base64" && dest === undefined) return png;
 		const bytes = Buffer.from(png, "base64");
-		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		if (dest !== undefined) {
+			assertNotHeldOpen(dest);
+			await Bun.write(dest, bytes, { createPath: false });
+		}
 		return opts.encoding === "base64" ? png : bytes;
 	}
 

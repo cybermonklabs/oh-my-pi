@@ -22,9 +22,9 @@
  * SELECT datetime(at / 1000, 'unixepoch'), thread, ms, cause FROM stalls WHERE ms >= 1000 ORDER BY ms DESC;
  * ```
  */
-import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import { isRecord, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import type { PerfStall, PerfWindow } from "./protocol";
 import { drainWals, type WalDrain } from "./wal";
 

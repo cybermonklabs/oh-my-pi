@@ -3460,6 +3460,13 @@ export declare enum Encoding {
 }
 
 /**
+ * Installs the SQLite shim and requires OFD locks on new SQLite descriptors.
+ * Returns false outside Linux or when the syscall table or descriptor snapshot
+ * is unavailable.
+ */
+export declare function ensureSqliteOfdLocks(): boolean
+
+/**
  * execve in place: clears CLOEXEC on keepFds, replaces the image, same PID.
  * Throws ENOSYS on Windows.
  *
@@ -3918,22 +3925,46 @@ export declare function hasMatch(content: string | Uint8Array, pattern: string |
 export declare function hasSeccompTracking(): boolean
 
 /**
- * How `path` is held by this process: open through another descriptor and
- * locked. `null` when it is not, and always outside Linux.
+ * Classifies a SQLite file open in this process or held with locks by a peer.
  *
- * Looks at the path's inode through the descriptors already open, without
- * opening the file.
+ * Also reports other record-locked files held in this process.
+ * For mutation checks, also reports WAL and rollback-journal paths whose
+ * SQLite sibling files are held.
+ *
+ * With `raw_read`, limits the check to locally open files that could have
+ * process-owned SQLite locks. Returns `null` when the check found no conflict
+ * and outside Linux, `probe-denied` for a permission failure, and `unknown`
+ * when some other inspection failure prevents a decision.
  */
-export declare function heldFileKind(path: string): HeldFileKind | null
+export declare function heldFileKind(path: string, rawRead?: boolean | undefined | null): HeldFileKind | null
 
-/** What a file this process holds locked is. */
+/** The kind of a file held with record locks. */
 export declare enum HeldFileKind {
-  /** A SQLite database this process has open with its locks. */
+  /** A SQLite database held with record locks. */
   Database = 'database',
-  /** A SQLite WAL-index (`-shm`) file this process has open with its locks. */
+  /** A SQLite WAL (`-wal`) protected by a lock on its database or WAL index. */
+  Wal = 'wal',
+  /** A SQLite WAL-index (`-shm`) file held with record locks. */
   WalIndex = 'wal-index',
-  /** Another file this process holds open with a record lock. */
+  /** A locked file whose SQLite format is not known. */
   Locked = 'locked',
+  /** The caller does not have permission to inspect the target. */
+  ProbeDenied = 'probe-denied',
+  /** A locally open SQLite file not protected by the shim. */
+  UnguardedSqlite = 'unguarded-sqlite',
+  /** The guard could not establish that the file is safe to access. */
+  Unknown = 'unknown',
+}
+
+/** Classifies a mutation refusal and returns its sidecar database when known. */
+export declare function heldFileMutation(path: string): HeldFileMutation | null
+
+/** A mutation refusal and, for a recognized sidecar, the database it protects. */
+export interface HeldFileMutation {
+  kind: HeldFileKind
+  databasePath?: string
+  reason?: string
+  errno?: number
 }
 
 /** A live external a shell session holds ([`Shell::held_processes`]). */
@@ -4020,9 +4051,9 @@ export interface InlineSloppyRegion {
 /**
  * Moves this process's SQLite record locks onto open-file-description locks.
  *
- * No other close of the file can release those (see `ofd_locks.rs`). Call it
- * before the process opens any SQLite database. Returns whether SQLite now
- * uses them: `false` outside Linux, or when Bun's SQLite is not found.
+ * Closing another descriptor does not release these locks. Install before the
+ * first SQLite open. Returns false outside Linux or when the syscall table or
+ * descriptor snapshot is unavailable.
  */
 export declare function installSqliteLockShim(): boolean
 
