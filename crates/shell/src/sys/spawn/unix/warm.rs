@@ -176,6 +176,8 @@ impl Pool {
 /// Kill the spares nobody claimed within [`IDLE`]; ends once the pool is
 /// empty.
 fn janitor() {
+	#[cfg(test)]
+	tests::record_mask("omp-warm-janitor");
 	let mut pool = POOL.lock();
 	loop {
 		let now = Instant::now();
