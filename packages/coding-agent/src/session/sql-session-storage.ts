@@ -10729,7 +10729,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (err instanceof CommitAnswerLost) {
 				const answer = await this.settleRequest(request);
 				if (answer.state === "done") {
-					return this.#answerReceipt(path, request, { state: "done", result: answer.result }, err.cause);
+					return { outcome: "written", result: answer.result };
 				}
 				if (answer.state === "void") throw new SessionWriteVoidError(path, undefined, err.cause);
 				throw new SessionWriteOutcomeUnknownError(path, err.cause);
