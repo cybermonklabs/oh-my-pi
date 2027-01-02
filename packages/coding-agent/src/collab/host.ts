@@ -1016,9 +1016,19 @@ export class CollabHost {
 		// shared, or one whose room is already ending.
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
-			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+			case "hello": {
+				const registered = this.#peers.get(fromPeer);
+				try {
+					this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				} catch (err) {
+					// No welcome follows: end the join with the reason, as a refused hello does, not leave the guest waiting.
+					logger.error("Collab host could not build a guest's welcome", { fromPeer, error: String(err) });
+					if (registered) this.#peers.set(fromPeer, registered);
+					else this.#peers.delete(fromPeer);
+					this.#send({ t: "error", message: `the host could not send the session: ${String(err)}` }, fromPeer);
+				}
 				break;
+			}
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
 				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, fromPeer);
