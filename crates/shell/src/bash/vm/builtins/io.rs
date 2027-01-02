@@ -705,10 +705,15 @@ fn read_line(
 		// limit in bytes. Where this part stopped short of the line's end (at
 		// `-n`, or at a continued line of a timed read) it drops the rest of
 		// the line first, or cuts the stream (no line end, the deadline
-		// passed). `finish_line` reports the refusal.
+		// passed). Its refusal is the one reported: on a terminal it names
+		// what the drain discarded.
 		if st.over() && !eof {
-			ctx.probe(input(part + 1, true))?;
-			return Ok(finish_line(ctx, st, limit, Ended::Eof));
+			let msg = match ctx.probe(input(part + 1, true))? {
+				ProbeResult::Bytes(Err(msg)) => msg,
+				_ => probe::limit_message(limit),
+			};
+			ctx.err(Diag::Usage { msg: msg.to_string().into() });
+			return Ok((Line::default(), Ended::Eof));
 		}
 		if timed_out {
 			return Ok(finish_line(ctx, st, limit, Ended::TimedOut));

@@ -2387,7 +2387,9 @@ fn read_script_line(
 		ProbeResult::Input { data, eof, .. } => (data, eof),
 		// A script line past `EngineConfig::input_limit`: reported, and the
 		// script ends there with status 1. The rest of the line is left
-		// (`OnLimit::Leave`): the stream is cut inside it.
+		// (`OnLimit::Leave`): the stream is cut inside it. Not on a terminal,
+		// whose next reader is often the shell that started this one: there it
+		// is drained within the terminal's bounds (`probe::drain`).
 		ProbeResult::Bytes(Err(msg)) => {
 			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
 			vp.status = 1;

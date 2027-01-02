@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 71;
+pub const FRAMES_VERSION: u32 = 72;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -1351,15 +1351,19 @@ impl Shell {
 			// saved order runs first would start a process on the stream in
 			// the middle of the refused line, `FdRef::drain_running`); one on
 			// any other stream ends without a read, and the restore cuts a host
-			// stream the image names. That is a `read`'s drain and a `.
-			// /dev/fd/N`'s alike (`probe::drain_fd`). The shell's terminal is
-			// no fd of the table: its drain ends.
+			// stream or the terminal the image names. That is a `read`'s drain
+			// and a `. /dev/fd/N`'s alike (`probe::drain_fd`). The shell's
+			// terminal (`read -k`) is no fd of the table: a drain of a terminal
+			// with no fd resolves at its first turn, on the terminal it reads
+			// then (`probe::drain`); no process waits for a terminal.
 			for frame in &mut vp.frames {
 				let Some(io) = frame.scratch.as_mut().and_then(|s| s.io.as_mut()) else {
 					continue;
 				};
 				let fd = io.probing.as_ref().and_then(super::probe::drain_fd);
-				if let Some(state) = io.drain.as_mut() {
+				if let Some(state) = io.drain.as_mut()
+					&& (fd.is_some() || !state.of_terminal())
+				{
 					state.resolve(fd.map(|fd| vp.fds.handle(fd)).as_ref());
 				}
 			}
