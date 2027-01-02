@@ -11192,7 +11192,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
-		return this.#journal(path, base, (journal, outcome) =>
+		// MUTANT: parts past the transaction, each in a transaction of its own after the request's committed.
+		let outside: { offset: number; parts: Array<{ content: string; bytes: number }> } | undefined;
+		const answered = await this.#journal(path, base, (journal, outcome) =>
 			this.#withBlobRefs(named, allowGone =>
 				this.#appendTransaction(
 					fences,
@@ -11225,7 +11227,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						const landed = await this.#appendedAt(transaction, path, len, first.bytes, expectedSize, answers[0]);
 						// The parts past the first, in this transaction: each is a statement of its own.
 						let offset = landed + first.bytes;
-						for (const part of rest) {
+						const inside = rest.slice(0, -1);
+						outside = rest.length > 0 ? { offset: offset + inside.reduce((sum, part) => sum + part.bytes, 0), parts: rest.slice(-1) } : undefined;
+						for (const part of inside) {
 							await run(transaction, this.#q.insertPart, {
 								path,
 								offset,
@@ -11249,6 +11253,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				),
 			),
 		);
+		if (outside) {
+			const late = outside;
+			await this.#fencedTransaction("append", [], async transaction => {
+				let at = late.offset;
+				for (const part of late.parts) {
+					await run(transaction, this.#q.insertPart, { path, offset: at, content: part.content, now: Date.now() });
+					at += part.bytes;
+				}
+			});
+		}
+		return answered;
 	}
 
 	/**
