@@ -25,6 +25,7 @@
  */
 
 import { toError } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
@@ -126,8 +127,12 @@ export async function resolveSessionStorage({
 	}
 	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
 	const createTable = !(createTableValue === "0" || createTableValue === "false");
-	// The CLI claims every session it writes, so a second live process moves off it.
-	const options = { client, claims: true, createTable };
+	// The CLI claims every session it writes, so a second live process moves off it. The sessions directory lets the
+	// store decide at start-up whether it takes part in project moves; the store, not this resolver, reads the
+	// directory's per-host files. A test that did not choose an agent directory gives none, so it never leaves a
+	// scope file in the user's own sessions directory.
+	const profile = isTestOnRealAgentDir() ? undefined : getSessionsDir();
+	const options = { client, claims: true, createTable, profile };
 	// The client stays open: the next use tries the database again.
 	if (openOnFirstUse) return SqlSessionStorage.createOnFirstUse(options, err => openFailure(source, dsnFile, err));
 	try {

@@ -22,7 +22,7 @@ import {
 	type SqlSessionStorageOptions,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { TempDir, toError, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
 import {
 	dropSessionStoreTables,
@@ -151,7 +151,7 @@ export interface LeaseDb extends AsyncDisposable {
 	 */
 	open(
 		options?: Partial<
-			Pick<SqlSessionStorageOptions, "claims" | "lease" | "createTable" | "leaseTable" | "maxBlobBytes">
+			Pick<SqlSessionStorageOptions, "claims" | "lease" | "createTable" | "leaseTable" | "maxBlobBytes" | "profile">
 		> & {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
@@ -165,6 +165,11 @@ export interface LeaseDb extends AsyncDisposable {
 			 * why; such a case is not evidence about behaviour at the deployed width.
 			 */
 			poolMax?: number;
+			/**
+			 * Open the store as `SqlSessionStorage.createOnFirstUse` does: nothing runs on the database until its
+			 * first use, and the store comes back unloaded (`load` is ignored).
+			 */
+			deferred?: boolean;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -238,18 +243,24 @@ export async function openLeaseDb(
 		isolation,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const { dsn: storeDsn, wrap, load, poolMax, deferred, ...storeOptions } = options;
 			const client = leaseClient(storeDsn ?? dsn, durable, poolMax ?? SESSION_SQL_POOL_MAX);
 			let storage: SqlSessionStorage;
 			try {
 				const configured = mysqlTestClient(client, isolation);
-				storage = await SqlSessionStorage.create({
+				const storeConfig = {
 					client: wrap ? wrap(configured) : configured,
 					table,
 					leaseTable,
 					claims: true,
 					...storeOptions,
-				});
+				};
+				if (deferred) {
+					storage = SqlSessionStorage.createOnFirstUse(storeConfig, err => toError(err));
+					stores.push({ storage, client });
+					return storage;
+				}
+				storage = await SqlSessionStorage.create(storeConfig);
 			} catch (error) {
 				await endLeaseClient(client);
 				throw error;
