@@ -78,6 +78,8 @@ pub(crate) use crate::bash::vm::input_tally;
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.
 pub use crate::bash::vm::newuser_startup_scripts;
+#[cfg(test)]
+pub(crate) use crate::bash::vm::recovered_id;
 pub use crate::bash::{
 	diag::Diag,
 	engine::{Engine, EngineConfig, os_pid_limit},

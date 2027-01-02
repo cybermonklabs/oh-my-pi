@@ -3439,15 +3439,29 @@ fn declare_functions(
 				out.extend_from_slice(name);
 				// `extdebug`: the line and file it was defined in.
 				if ctx.option(OptId::Extdebug)? {
-					let line = crate::bash::vm::frames::load_unit(
+					let stored = crate::bash::vm::frames::load_unit(
 						&ctx.k.engine,
 						ctx.cx.store,
 						unit,
 						ctx.k
 							.mask
 							.contains(crate::bash::event::EventKind::UnitCompiled),
-					)
-					.map_or(0, |u| crate::bash::vm::callstack::definition_line(&u));
+					);
+					// A body whose blob is refused: the one lowered again from the
+					// text, once a call lowered it.
+					let body = match stored {
+						Ok(unit) => Some(unit),
+						Err(_) => crate::bash::vm::command::recovered_body(
+							ctx.k,
+							ctx.vp,
+							ctx.cx,
+							unit,
+							mode,
+							sticky.as_deref(),
+							&source,
+						)?,
+					};
+					let line = body.map_or(0, |u| crate::bash::vm::callstack::definition_line(&u));
 					out.push(b' ');
 					out.extend_from_slice(line.to_string().as_bytes());
 					out.push(b' ');
