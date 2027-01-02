@@ -115,9 +115,10 @@ pub struct Vproc {
 	/// Private input of a source loader in this command tree, if any.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 	/// Resource usage of the externals this vproc waited for and of its
-	/// ended child vprocs ([`crate::bash::ProcUsage`]); boxed on the first
-	/// one, so an idle vproc pays a pointer. Not imaged.
-	pub usage:           Option<Box<crate::bash::host::ProcUsage>>,
+	/// ended child vprocs, and whether its externals run measured
+	/// ([`Usage`]); boxed on the first of those, so an idle vproc pays a
+	/// pointer. Not imaged.
+	pub usage:           Option<Box<Usage>>,
 	/// `set -x` nesting this vproc starts at, beyond the first level (bash's
 	/// `indirection_level`): its parent's, plus one in a command
 	/// substitution.
@@ -492,6 +493,66 @@ impl PartialEq for Ctty {
 
 impl Eq for Ctty {}
 
+/// zsh's own descriptors at 10 and above ([`VprocZsh::own_fds`]): zsh
+/// `movefd` puts them there and marks them `FDT_INTERNAL`, so no `{var}`
+/// redirection or module gets their numbers, no external inherits them,
+/// and `{var}>&-` does not close them. In an image: a restored shell keeps
+/// its `SHIN` (a document of the fd table) and the numbers it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnFds {
+	/// `SHTTY`: the terminal an interactive shell opened at its start, or a
+	/// zpty command's (zsh's child runs `init_io` again).
+	pub shtty:      Option<i32>,
+	/// `SHIN` moved up: the `-c` string's `/dev/null` or the script file
+	/// (zsh `init_misc`, `setupshin`); standard input stays fd 0. The fd
+	/// table holds it: a read-only document, close-on-exec.
+	pub shin:       Option<i32>,
+	/// `SHIN` waits for the startup files (zsh moves it up after
+	/// `run_init_scripts`): it opens when the frame count is back to this,
+	/// the run's frame on top.
+	pub shin_after: Option<u32>,
+	/// The file of each `source` or `.` under way (zsh `source`'s
+	/// `movefd(open(…))`): `(frame count with its frame on top, fd)`,
+	/// innermost last; `None` for a startup file still waiting for the ones
+	/// above it to end (zsh opens each when it starts).
+	pub sources:    Vec<(u32, Option<i32>)>,
+	/// Descriptors of the fd table that are zsh's own besides the zpty
+	/// masters: `ztcp` listeners opened without `-d` (tcp.c:456 `movefd`;
+	/// with `-d` they are the module's). Not in an image: sockets are host
+	/// objects, lost on restore like the host fds.
+	#[serde(skip)]
+	pub moved:      Vec<i32>,
+	/// Closed in a builtin zsh forked (`closem(FDT_INTERNAL)`, exec.c:4026):
+	/// no `SHTTY` there any more, so `read` changes no terminal mode.
+	pub closed:     bool,
+}
+
+impl OwnFds {
+	/// Whether it holds nothing.
+	pub const fn is_empty(&self) -> bool {
+		self.shtty.is_none()
+			&& self.shin.is_none()
+			&& self.shin_after.is_none()
+			&& self.sources.is_empty()
+			&& self.moved.is_empty()
+			&& !self.closed
+	}
+
+	/// The ones the fd table holds (`SHIN`, the `ztcp` listeners): what a
+	/// `closem` takes out of it.
+	pub fn table_fds(&self) -> impl Iterator<Item = i32> + '_ {
+		self.shin.into_iter().chain(self.moved.iter().copied())
+	}
+
+	/// Whether `fd` is one of them.
+	pub fn holds(&self, fd: i32) -> bool {
+		self.shtty == Some(fd)
+			|| self.shin == Some(fd)
+			|| self.sources.iter().any(|&(_, s)| s == Some(fd))
+			|| self.moved.contains(&fd)
+	}
+}
+
 /// A vproc's zsh state ([`Vproc::zsh`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VprocZsh {
@@ -532,6 +593,11 @@ pub struct VprocZsh {
 	/// serialized: a pty is a host object, lost on restore like the host fds.
 	#[serde(skip)]
 	pub ctty:               Ctty,
+	/// zsh's own descriptors at 10 and above ([`OwnFds`]). A subshell keeps
+	/// them; a builtin zsh forked closes them, and a zpty command has only
+	/// its terminal's.
+	#[serde(default)]
+	pub own_fds:            OwnFds,
 	/// zsh/curses' state (ncurses' screen and zsh's window table) once
 	/// `zcurses init` ran; a subshell starts with a copy, as a zsh fork has
 	/// its own.
@@ -615,14 +681,37 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.own_fds.is_empty()
 	}
 }
 
 impl Vproc {
 	/// Count `usage` (a waited-for external's, an ended child's) into
-	/// [`Self::usage`].
-	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage) {
-		self.usage.get_or_insert_default().add(usage);
+	/// [`Self::usage`], and, when it is part of the pipelines timed now
+	/// (`timed`: an external this vproc waited for, or a child forked
+	/// inside a zsh `time`, [`Usage::timed`]), into each `time` still open
+	/// in its frames ([`TimeMark::usage`]).
+	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage, timed: bool) {
+		self
+			.usage
+			.get_or_insert_default()
+			.counted
+			.get_or_insert_default()
+			.add(usage);
+		if timed {
+			for mark in self.frames.iter_mut().flat_map(|f| f.times.iter_mut()) {
+				mark.usage.add(usage);
+			}
+		}
+	}
+
+	/// Whether this vproc's externals run measured
+	/// ([`crate::bash::SpawnSpec::measured`]): inside a zsh `time` of its
+	/// own, or forked inside one ([`Usage::timed`]).
+	pub fn timed(&self) -> bool {
+		self.usage.as_deref().is_some_and(|u| u.timed)
+			|| (self.mode.dialect() == crate::bash::ids::Dialect::Zsh
+				&& self.frames.iter().any(|f| !f.times.is_empty()))
 	}
 
 	/// zsh: a `( … )` the root runs in place of itself
@@ -2514,6 +2603,18 @@ impl Frame {
 	}
 }
 
+/// What [`Vproc::usage`] holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+	/// Resource usage of the externals the vproc waited for and of its
+	/// ended child vprocs (what a reaped process's parent counts as its
+	/// children's); `None` before the first.
+	pub counted: Option<crate::bash::host::ProcUsage>,
+	/// Forked inside a zsh `time` (or from a vproc that was): its
+	/// externals run measured, as the timed pipeline's stages.
+	pub timed:   bool,
+}
+
 /// Where a `time`d pipeline started: the monotonic clock and the CPU times
 /// of the shell and its children (all in ns), for the report at its end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2527,6 +2628,15 @@ pub struct TimeMark {
 	/// The vproc's [`OwnTraps::reset_pending`] when the `time` started: a
 	/// jump out reports it only while that is unchanged.
 	pub reset_traps: bool,
+	/// Resource usage of the externals the vproc waited for since, and of
+	/// its child vprocs that ended since ([`Vproc::count_usage`]): what
+	/// zsh's report prints. Not imaged, as [`Vproc::usage`].
+	#[serde(skip)]
+	pub usage:       crate::bash::host::ProcUsage,
+	/// The user and system CPU times of the shell's process alone, without
+	/// its children's; `None` in a restored image (not imaged).
+	#[serde(skip)]
+	pub own:         Option<[u64; 2]>,
 }
 
 /// An fd slot saved by a redirection, restored when it ends.

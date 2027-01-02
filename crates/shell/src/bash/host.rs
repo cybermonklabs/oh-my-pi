@@ -272,6 +272,14 @@ pub trait Host {
 	fn cpu_times(&self) -> io::Result<CpuTimes> {
 		Err(io::ErrorKind::Unsupported.into())
 	}
+	/// The resource usage of the shell's process and of its waited-for
+	/// children, each as one `getrusage` call reports it (`RUSAGE_SELF`,
+	/// `RUSAGE_CHILDREN`): zsh's `time` without a pipeline, whose lines
+	/// describe the host process. Hosts that cannot measure it return
+	/// `Unsupported`.
+	fn shell_usage(&self) -> io::Result<ShellUsage> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
 	/// The host's current soft and hard limit for `res` (`None`: unlimited),
 	/// the base of `ulimit`. The engine keeps per-vproc changes itself and
 	/// hands them to externals in [`SpawnSpec::rlimits`]; it never changes
@@ -474,18 +482,22 @@ pub struct SpawnSpec<'a> {
 	/// for every other spawn.
 	pub redirs:      Option<ChildRedirs>,
 	/// The terminal of the session the external belongs to (a `zpty`
-	/// slave, on its stdio) rather than the shell's: the child leads a new
-	/// session (`setsid`), so its `/dev/tty` cannot reach the shell's
-	/// terminal; `pgroup` is not applied. It does not claim the pty as its
-	/// controlling terminal: a session leader's exit hangs its controlling
-	/// terminal up for every holder, cutting the zpty off from the shell
-	/// (zsh's long-lived zpty child shell is the leader there; the engine
-	/// has no such process). `None` for every other spawn. Hosts that
+	/// slave, on its stdio) rather than the shell's. Where the host leads a
+	/// session on it ([`Terminal::lead_pty`](crate::bash::Terminal::lead_pty)),
+	/// the external starts in that session, in the leader's process group,
+	/// with the pty as its controlling terminal, as under zsh's zpty child;
+	/// elsewhere it leads a new session (`setsid`) without a controlling
+	/// terminal, so its `/dev/tty` cannot reach the shell's terminal.
+	/// `pgroup` is not applied. `None` for every other spawn. Hosts that
 	/// cannot do this on their platform fail the spawn with `Unsupported`.
 	pub ctty:        Option<OsHandle>,
 	/// What the host does with a program the kernel refuses as busy
 	/// (`ETXTBSY`: a process holds it open for writing) ([`OnBusy`]).
 	pub on_busy:     OnBusy,
+	/// The external runs inside a `time`d pipeline (zsh's `time`): the host
+	/// measures it ([`ExtProc::usage`]) as the program's own, never with
+	/// the shell's memory in it. Hosts that measure nothing ignore it.
+	pub measured:    bool,
 }
 
 /// What a host does with a program the kernel refuses to run because a
@@ -676,6 +688,15 @@ pub struct CpuTimes {
 	pub child_user_ns: u64,
 	/// System time of waited-for children.
 	pub child_sys_ns:  u64,
+}
+
+/// The resource usage of [`Host::shell_usage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShellUsage {
+	/// The shell's process (`RUSAGE_SELF`).
+	pub shell:    ProcUsage,
+	/// Its waited-for children (`RUSAGE_CHILDREN`).
+	pub children: ProcUsage,
 }
 
 /// Resource usage of exited externals ([`ExtProc::usage`]); a vproc sums
@@ -890,6 +911,14 @@ pub trait ExtProc: Send {
 	/// the exit and right before it drops the process. `None` while it runs
 	/// or when the host measures nothing (the default).
 	fn usage(&mut self) -> Option<ProcUsage> {
+		None
+	}
+	/// Why the exit status [`ExtProc::poll_wait`] reported is not the
+	/// process's own, where the host lost it (macOS: the helper that led the
+	/// process's pty session ended first, and the status went with it; the
+	/// report is then status 127). The engine prints it after the exit.
+	/// `None` (the default) for a status of the process's own.
+	fn lost(&self) -> Option<String> {
 		None
 	}
 	/// Let the process outlive this handle: dropping it then leaves the

@@ -968,7 +968,7 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				.iter()
 				.any(|(p, _)| matches!(p, Probe::Input { fd, .. } if *fd == tty_fd));
 			if !started {
-				jobctl::set_cbreak(ctx.k, ctx.cx, &tty);
+				jobctl::set_read_modes(ctx.k, ctx.cx, &tty, true, ops.isset(b's'));
 			}
 			let r = read_input(
 				ctx,
@@ -1008,7 +1008,28 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	}
 	let (data, _, timed_out) = match &zbuf {
 		Some(z) => (z.to_vec(), true, false),
-		None => read_input(ctx, fd, Some(&delim), None, cs.utf8, raw, timeout_ns, prompt.as_deref())?,
+		None => {
+			// zsh `bin_read`: `-s` turns echo off and `-d` line editing off
+			// on `SHTTY` (wherever the input comes from) for the read; a
+			// builtin zsh forked has none.
+			let started = ctx
+				.answered()
+				.iter()
+				.any(|(p, _)| matches!(p, Probe::Input { fd: f, .. } if *f == fd));
+			let (silent, raw_tty) = (ops.isset(b's'), ops.isset(b'd'));
+			let tty = (silent || raw_tty)
+				.then(|| jobctl::shtty_of(ctx.k, ctx.vp))
+				.flatten();
+			if !started && let Some(tty) = &tty {
+				jobctl::set_read_modes(ctx.k, ctx.cx, tty, raw_tty, silent);
+			}
+			let r =
+				read_input(ctx, fd, Some(&delim), None, cs.utf8, raw, timeout_ns, prompt.as_deref())?;
+			if tty.is_some() {
+				jobctl::end_cbreak(ctx.k, ctx.cx);
+			}
+			r
+		},
 	};
 	if timed_out && data.is_empty() {
 		return done(1);

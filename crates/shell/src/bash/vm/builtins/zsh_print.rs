@@ -655,6 +655,20 @@ pub fn print(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], func: Func)
 			fd
 		};
 		match i32::try_from(fd) {
+			// zsh `fdopen(dup(fd), "w")`: an fd open for reading only
+			// (`SHIN`, `<` a file, a here-document) is a bad mode, named
+			// by the duplicate's number.
+			Ok(fd)
+				if ctx
+					.vp
+					.fds
+					.get(fd)
+					.is_some_and(|h| h.is_open() && read_only(h)) =>
+			{
+				let dup = ctx.vp.fds.lowest_free(0);
+				ctx.usage(format!("bad mode on fd {dup}"));
+				return done(1);
+			},
 			Ok(fd) if ctx.vp.fds.get(fd).is_some() => sink = Sink::Fd(fd),
 			_ => {
 				ctx.usage(format!("bad file number: {fd}"));
@@ -1497,4 +1511,22 @@ mod tests {
 		assert_eq!(strtoul_underscore(b"010", false), Some(10));
 		assert_eq!(strtoul_underscore(b"1+2", false), None);
 	}
+}
+
+/// Whether `h` is open for reading only: a zero-length write fails the
+/// way a write the object cannot do fails (the
+/// [`crate::bash::fs::File`] direction contract, `EBADF`).
+fn read_only(h: &crate::bash::FdRef) -> bool {
+	let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+	let std::task::Poll::Ready(Err(e)) = h.poll_write(&mut cx, &[]) else {
+		return false;
+	};
+	#[cfg(unix)]
+	if e.raw_os_error() == Some(libc::EBADF) {
+		return true;
+	}
+	e.kind() == std::io::ErrorKind::Unsupported
+		|| e
+			.get_ref()
+			.is_some_and(|inner| inner.is::<crate::bash::fd::BadFd>())
 }

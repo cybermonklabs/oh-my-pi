@@ -58,6 +58,7 @@ pub(super) struct Rest {
 	redirs:      Option<ChildRedirs>,
 	ctty:        Option<OsHandle>,
 	on_busy:     OnBusy,
+	measured:    bool,
 }
 
 impl Rest {
@@ -78,6 +79,7 @@ impl Rest {
 			redirs,
 			ctty,
 			on_busy,
+			measured,
 		} = self;
 		launch(SpawnSpec {
 			path: names.path.as_bstr(),
@@ -96,6 +98,7 @@ impl Rest {
 			redirs,
 			ctty,
 			on_busy,
+			measured,
 		})
 	}
 }
@@ -159,6 +162,7 @@ pub(super) fn split(spec: SpawnSpec<'_>) -> (Names, Rest) {
 		redirs,
 		ctty,
 		on_busy,
+		measured,
 	} = spec;
 	let names = Names {
 		path: BString::from(path.as_bytes()),
@@ -179,6 +183,7 @@ pub(super) fn split(spec: SpawnSpec<'_>) -> (Names, Rest) {
 		redirs,
 		ctty,
 		on_busy,
+		measured,
 	};
 	(names, rest)
 }

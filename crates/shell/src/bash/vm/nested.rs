@@ -460,6 +460,14 @@ fn launch(
 		*s = stdin;
 	}
 	child.frames.push(Frame::new(None, 0, kind));
+	// zsh `init_io`: the new zsh opens its terminal (`SHTTY`) first when it
+	// has one, the zpty command's or the shell's.
+	if child.mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& (super::jobctl::session_terminal(vp).is_some() || super::jobctl::shtty_file(k).is_some())
+	{
+		let fd = super::jobctl::lowest_free_fd(&child, 10);
+		child.zsh_state().own_fds.shtty = Some(fd);
+	}
 	if k.mask.contains(crate::bash::event::EventKind::UnitCompiled)
 		&& k.trace_sources.len() < crate::bash::trace::history::HISTORY_EVENTS
 	{
@@ -478,6 +486,10 @@ fn launch(
 	}
 	for text in startup.iter().rev() {
 		push_script(&mut child, text, 1, ScriptKind::Source);
+	}
+	exec::defer_source_fds(&mut child, startup.len());
+	if !stdin {
+		exec::note_shin_after(&mut child, startup.len());
 	}
 	let vpid = child.vpid;
 	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file });
@@ -627,6 +639,7 @@ fn fresh_shell(
 			MiscKey::LoadedBuiltins,
 			MiscKey::ForeignEnv,
 			MiscKey::HardIgnored,
+			MiscKey::ZshPpid,
 		]
 		.map(KeyBuf::Misc),
 	);
@@ -720,6 +733,17 @@ fn fresh_shell(
 	};
 	let mut child =
 		Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(image), true);
+	// A new program: the close-on-exec descriptors (zpty masters, zsh's
+	// own, `sysopen -o cloexec`'s) are not its.
+	let cloexec: Vec<i32> = child
+		.fds
+		.iter()
+		.filter(|(fd, h)| *fd > 2 && h.flags().contains(crate::bash::FdFlags::CLOEXEC))
+		.map(|(fd, _)| fd)
+		.collect();
+	for fd in cloexec {
+		child.fds.set(fd, None);
+	}
 	child.clock = Some(super::proc::Clock {
 		rand: state::Random::new((cx.host.random() & 0xffff_ffff) as u32),
 		reseed: false,

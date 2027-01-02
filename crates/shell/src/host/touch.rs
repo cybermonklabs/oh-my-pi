@@ -425,6 +425,7 @@ mod tests {
 					redirs:      None,
 					ctty:        None,
 					on_busy:     crate::bash::OnBusy::Retry,
+					measured:    false,
 				})
 				.expect("spawn /bin/sleep");
 			TouchLog::start(&command, fs.clone(), &active)

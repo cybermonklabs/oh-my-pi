@@ -2,9 +2,13 @@
 //!
 //! A pty command runs in a subshell of this shell (zsh forks one: the
 //! shell's functions and parameters are visible in it) whose fds 0–2 are
-//! the slave side of a new pty; the externals it starts lead sessions of
-//! their own ([`crate::bash::SpawnSpec::ctty`]) and `/dev/tty` there opens
-//! the slave. The
+//! the slave side of a new pty; `/dev/tty` there opens the slave. zsh's
+//! forked child leads a session with the pty as its controlling terminal:
+//! here a host process does ([`crate::bash::PtyLeader`]), which starts the
+//! externals of the command ([`crate::bash::SpawnSpec::ctty`]) in its
+//! session and process group, the terminal's foreground, and exits when
+//! the subshell ends. A host without one leaves those externals in
+//! sessions of their own, without a controlling terminal. The
 //! master sits in the shell's fd table at 10 or above (`$REPLY`), close on
 //! exec, so subshells reach it as zsh's forks do. The command table lives
 //! in the vproc ([`crate::bash::vm::proc::VprocZsh::ptys`]) and subshells
@@ -38,11 +42,11 @@ use crate::bash::{
 	ControlHandle, FdFlags, FdRef, SetWhen, SigTarget, Signal, TermFlag, TtyInfo, Vpid,
 	diag::Diag,
 	event::EventData,
-	store::Attrs,
+	store::{Attrs, Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	syntax::{NO_ALIASES, ParseError, Parser, Pos},
 	vm::{
 		ProcState, exec,
-		proc::{Ctty, Fork, Probe, ProbeResult, Vproc},
+		proc::{Ctty, Fork, OwnFds, Probe, ProbeResult, Vproc},
 		set_subshell_depth, state, subshell_depth,
 		zsh::params,
 	},
@@ -116,6 +120,11 @@ pub struct PtyCmd {
 	/// command ended and its output is drained. Never serialized.
 	#[serde(skip)]
 	pub hold:     Ctty,
+	/// The list found the command ended during its run ([`settle`]) and
+	/// parked on a later one: the list's next try still reports it as
+	/// running, as zsh's one pass does. Cleared when the list is done.
+	#[serde(skip)]
+	pub unreaped: bool,
 }
 
 /// A read the builtin parked on ([`PtyCmd::wait`]).
@@ -254,10 +263,15 @@ const fn probe(fd: i32, part: u32) -> Probe {
 /// Take the answer of the read `cmd` parked on: the byte becomes
 /// `cmd.read`, end of input `cmd.eof`. `Err` while it is not answered;
 /// but when the command ended meanwhile (its end wakes this shell), take
-/// a remaining byte or release the slave hold for the caller's next read.
-fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
+/// a remaining byte or release the slave hold for the caller's next read,
+/// and `Ok(true)`: the command ended while this run of the builtin waited
+/// for it. zsh's read there returns once the child's end closes the slave,
+/// and the child is reaped on the `SIGCHLD` zsh handles after the
+/// builtin, so `kill(pid, 0)` still finds it for the rest of the run
+/// ([`check`]).
+fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<bool, Need> {
 	let Some(w) = cmd.wait else {
-		return Ok(());
+		return Ok(false);
 	};
 	let answer = match ctx.probe(probe(cmd.fd, w.part)) {
 		Ok(a) => a,
@@ -273,7 +287,7 @@ fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
 					// Let the resumed read see the master's EIO/EOF.
 				},
 			}
-			return Ok(());
+			return Ok(true);
 		},
 	};
 	cmd.wait = None;
@@ -283,7 +297,7 @@ fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
 			None => cmd.eof = true,
 		}
 	}
-	Ok(())
+	Ok(false)
 }
 
 /// Park `cmd` on a one-byte read.
@@ -306,9 +320,11 @@ fn finish(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) {
 }
 
 /// zsh `checkptycmd`: unless a byte is already read ahead, read one; when
-/// nothing comes and the command no longer runs, it is finished. A
-/// blocking pty waits for the byte (`Err`: park).
-fn check(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Park> {
+/// nothing comes and `kill(pid, 0)` fails, the command is finished. A
+/// blocking pty waits for the byte (`Err`: park). `unreaped`: the command
+/// ended during this run of the builtin ([`settle`]), so it is not
+/// finished yet.
+fn check(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd, unreaped: bool) -> Result<(), Park> {
 	if cmd.read.is_some() || cmd.fin {
 		return Ok(());
 	}
@@ -316,7 +332,7 @@ fn check(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Park> {
 		Rd::Byte(c) => cmd.read = Some(c),
 		Rd::Again if !cmd.nblock && alive(ctx, cmd.vpid) => return Err(Park { at_read: false }),
 		Rd::Again | Rd::Eof | Rd::Err => {
-			if !alive(ctx, cmd.vpid) {
+			if !unreaped && !alive(ctx, cmd.vpid) {
 				finish(ctx, cmd);
 			}
 		},
@@ -338,11 +354,24 @@ fn reap(ctx: &mut Ctx<'_, '_>) {
 }
 
 /// zsh `deleteptycmd`: forget command `i`, close its master and send
-/// `SIGHUP` to its subshell and everything it started.
+/// `SIGHUP` to its subshell and everything it started. Where its session's
+/// leader lives, that is the leader's process group (zsh's
+/// `kill(-pid, SIGHUP)`), which reaches what the command's externals
+/// started but not a program that left the group (`setsid`); the virtual
+/// processes get it from the engine.
 fn delete(ctx: &mut Ctx<'_, '_>, i: usize) {
 	let cmd = table_mut(ctx.vp).cmds.remove(i);
 	if !cmd.fin {
 		ctx.vp.fds.set(cmd.fd, None);
+	}
+	if ctx
+		.k
+		.pty_leaders
+		.iter()
+		.find(|(v, _)| *v == cmd.vpid)
+		.is_some_and(|(_, leader)| leader.hangup())
+	{
+		ctx.k.hung_up.push(cmd.vpid);
 	}
 	ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Tree(cmd.vpid), Signal::Hup);
 	if cmd.owner == ctx.vp.vpid && !cmd.fin && ctx.k.proc_collect(ctx.cx.store, cmd.vpid).is_none() {
@@ -424,7 +453,7 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return done(1);
 		};
 		let mut cmd = table_mut(ctx.vp).cmds[i].clone();
-		let r = settle(ctx, &mut cmd).map(|()| check(ctx, &mut cmd));
+		let r = settle(ctx, &mut cmd).map(|unreaped| check(ctx, &mut cmd, unreaped));
 		let r = match r {
 			Ok(Ok(())) => done(i32::from(cmd.fin)),
 			Ok(Err(p)) => Err(park(&mut cmd, p.at_read)),
@@ -462,7 +491,11 @@ fn list(ctx: &mut Ctx<'_, '_>, calls: bool) -> R {
 	let mut out = Vec::new();
 	for i in 0..n {
 		let mut cmd = table_mut(ctx.vp).cmds[i].clone();
-		let checked = settle(ctx, &mut cmd).map(|()| check(ctx, &mut cmd));
+		let checked = settle(ctx, &mut cmd).map(|unreaped| {
+			cmd.unreaped |= unreaped;
+			let unreaped = cmd.unreaped;
+			check(ctx, &mut cmd, unreaped)
+		});
 		match checked {
 			Ok(Ok(())) => {},
 			Ok(Err(p)) => {
@@ -503,6 +536,9 @@ fn list(ctx: &mut Ctx<'_, '_>, calls: bool) -> R {
 		}
 		out.push(b'\n');
 		store(ctx, i, cmd);
+	}
+	for cmd in &mut table_mut(ctx.vp).cmds {
+		cmd.unreaped = false;
 	}
 	ctx.out(&out);
 	done(0)
@@ -594,12 +630,29 @@ fn newptycmd(
 	// inherit it.
 	master.set_flags(FdFlags::CLOEXEC);
 	let slave = FdRef::from_file(pty.slave);
+	// zsh's zpty child: `setsid`, then the slave as its controlling terminal.
+	let leader = match (ctx.cx.host.terminal(), slave.os_handle()) {
+		(Some(term), Some(h)) => term.lead_pty(h).ok(),
+		_ => None,
+	};
 	let hold = slave.clone();
-	// The subshell: fds 0–2 on the slave, no other command's master.
+	// The subshell: fds 0–2 on the slave, no other command's master, and
+	// none of the module descriptors zsh's `closem(FDT_UNUSED, 0)` closes
+	// in its zpty child (zpty.c:410): `ztcp`'s at 10 and above.
 	let mut fds = ctx.vp.fds.clone();
 	if let Some(t) = table(ctx.vp) {
 		for p in &t.cmds {
 			fds.set(p.fd, None);
+		}
+	}
+	for s in super::zsh_mod_tcp::sessions(ctx)? {
+		if s.fd >= 10 {
+			fds.set(s.fd, None);
+		}
+	}
+	if let Some(z) = ctx.vp.zsh.as_deref() {
+		for fd in z.own_fds.table_fds() {
+			fds.set(fd, None);
 		}
 	}
 	for fd in 0..3 {
@@ -625,7 +678,12 @@ fn newptycmd(
 		}
 		z.first_context = Some(BString::from("zpty"));
 		z.ctty = Ctty(Some(slave));
+		// `closem` closed the shell's own descriptors too (`SHIN`, a
+		// sourced file's); `init_io` then moves the slave up as `SHTTY`.
+		z.own_fds = OwnFds::default();
 	}
+	let shtty = crate::bash::vm::jobctl::lowest_free_fd(&child, 10);
+	child.zsh_state().own_fds.shtty = Some(shtty);
 	// zsh's zpty child makes the slave its SHTTY (`init_io`): the line
 	// editor there opens it afresh instead of drawing on the shell's.
 	if let Some(z) = child.zle.as_deref_mut() {
@@ -640,11 +698,16 @@ fn newptycmd(
 		state::Level::Dynamic,
 	);
 	state::set_zsh_option(&mut ctx.k.root, ctx.cx.store, &mut child, ZshOpt::Interactive, false)?;
+	keep_traps(ctx, &mut child)?;
+	own_pids(ctx, &mut child)?;
 	let vpid = child.vpid;
+	if let Some(leader) = leader {
+		ctx.k.pty_leaders.push((vpid, leader));
+	}
 	ctx.k
 		.emit_op(ctx.cx, ctx.vp, 0, EventData::Subshell { child: vpid, script_file: false });
 	ctx.k.spawned.push(Box::new(child));
-	let fd = ctx.vp.fds.lowest_free(10);
+	let fd = crate::bash::vm::jobctl::lowest_free_fd(ctx.vp, 10);
 	ctx.vp.fds.set(fd, Some(master));
 	let owner = ctx.vp.vpid;
 	table_mut(ctx.vp).cmds.insert(0, PtyCmd {
@@ -663,12 +726,85 @@ fn newptycmd(
 		progress: None,
 		parts: 0,
 		hold: Ctty(Some(hold)),
+		unreaped: false,
 	});
 	let reply = fd.to_string();
 	match zx(ctx, |ex| params::assignsparam(ex, b"REPLY", reply.as_bytes(), 0))? {
 		Ok(()) => done(0),
 		Err(d) => zerr(ctx, d),
 	}
+}
+
+/// zsh's zpty child is a fork without `entersubsh` (zpty.c:342-436): the
+/// traps the shell runs stay set in it and it runs them as its own, its
+/// signal traps and, at its `zexit`, its `EXIT` trap.
+fn keep_traps(ctx: &mut Ctx<'_, '_>, child: &mut Vproc) -> Result<(), StoreError> {
+	let shell = ctx.vp.parent.is_none();
+	for (key, _) in state::listed_traps(&ctx.k.root, ctx.cx.store, child)? {
+		if let KeyBuf::Trap(key) = key
+			&& (shell || ctx.vp.own_traps.has(key))
+		{
+			child.own_traps = child.own_traps.with(key);
+		}
+	}
+	Ok(())
+}
+
+/// zsh's zpty child: `mypid = getpid(); ppid = getppid()` (zpty.c:348-349),
+/// which `$$` and `$PPID` read there and in its forks. The child's pid is
+/// its vpid, as the command list shows it; its parent's is the shell's
+/// `$$`, or a subshell's vpid (as zsh/system's `$sysparams` has them).
+fn own_pids(ctx: &mut Ctx<'_, '_>, child: &mut Vproc) -> Result<(), StoreError> {
+	let ppid = if ctx.vp.parent.is_some() {
+		BString::from(ctx.vp.vpid.0.to_string())
+	} else {
+		match state::record(ctx.cx.store, ctx.vp, Key::Misc(MiscKey::ShellPid))? {
+			Some(Record::Misc(v)) => v.clone(),
+			_ => BString::from(ctx.k.shell_pid.to_string()),
+		}
+	};
+	let pid = BString::from(child.vpid.0.to_string());
+	for (key, value) in [(MiscKey::ShellPid, pid), (MiscKey::ZshPpid, ppid)] {
+		let record = Some(Record::Misc(value));
+		state::store_record(&mut ctx.k.root, ctx.cx.store, child, KeyBuf::Misc(key), record);
+	}
+	Ok(())
+}
+
+/// Whether `vp` is a zpty command's subshell, which zsh ends with
+/// `zexit(lastval)` once its commands run out (zpty.c:436): the one vproc
+/// whose first frame has a `zsh_eval_context` word of its own.
+pub fn is_command(vp: &Vproc) -> bool {
+	vp.zsh.as_deref().is_some_and(|z| z.first_context.is_some())
+}
+
+/// zsh closes its internal descriptors in a builtin that `execcmd_exec`
+/// forked (a pipeline's element or an async command: `closem(FDT_INTERNAL)`,
+/// exec.c:4025), and the masters are internal (zpty.c:439 `movefd`): there
+/// the commands stay listed, but no read reaches them, so the data stays
+/// for the shell; `zpty -r` returns 1 unless a byte was read ahead before
+/// the fork (`checkptycmd`'s `cmd->read`, which it still returns). Drops
+/// them from `vp`'s fd table.
+pub fn close_masters(vp: &mut Vproc) {
+	for fd in masters(vp) {
+		vp.fds.set(fd, None);
+	}
+}
+
+/// The fds of the commands' masters in `vp` (zsh's own: `FDT_INTERNAL`).
+pub fn masters(vp: &Vproc) -> Vec<i32> {
+	table(vp).map_or_else(Vec::new, |t| t.cmds.iter().filter(|c| !c.fin).map(|c| c.fd).collect())
+}
+
+/// Whether the module's exit hook is gone in `vp`: a zpty command's
+/// subshell or a fork of it (what [`own_pids`] set `$PPID` in). zsh's zpty
+/// child removes it (zpty.c:346) before it runs the command, so its
+/// `zexit` deletes none of the commands it started.
+///
+/// # Errors
+/// [`StoreError`] when the state cannot be read.
+pub fn exit_hook_removed(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreError> {
+	Ok(state::record(store, vp, Key::Misc(MiscKey::ZshPpid))?.is_some())
 }
 
 /// A decimal `u16` (`$LINES`, `$COLUMNS`).
@@ -773,10 +909,9 @@ fn ptyread(
 			None => return done(1),
 		}
 	}
-	// A loop that parked in its own read resumes there: the answer is that
-	// read's result (end of input included), not `checkptycmd`'s.
-	let resume_at_read = cmd.progress.is_some() && cmd.wait.is_some_and(|w| w.at_read);
-	settle(ctx, cmd)?;
+	let at_read = cmd.progress.is_some() && cmd.wait.is_some_and(|w| w.at_read);
+	let unreaped = settle(ctx, cmd)?;
+	let resume = Resume { at_read, unreaped };
 	let mut p = if let Some(p) = cmd.progress.take() {
 		p
 	} else {
@@ -801,7 +936,7 @@ fn ptyread(
 	};
 	let matchok = match p.matched {
 		Some(m) => m,
-		None => match read_loop(ctx, cmd, &mut p, args, prog.as_ref(), noblock, resume_at_read) {
+		None => match read_loop(ctx, cmd, &mut p, args, prog.as_ref(), noblock, resume) {
 			Ok(m) => m,
 			Err(park_at) => {
 				let need = park(cmd, park_at.at_read);
@@ -841,6 +976,16 @@ fn ptyread(
 	done(ret)
 }
 
+/// How a run of `zpty -r` starts after a park.
+#[derive(Clone, Copy)]
+struct Resume {
+	/// The loop parked in its own read: the answer is that read's result
+	/// (end of input included), not `checkptycmd`'s.
+	at_read:  bool,
+	/// The command ended while this run waited for it ([`settle`]).
+	unreaped: bool,
+}
+
 /// The read loop of zsh `ptyread`; `Ok` is zsh's `matchok`, `Err` a park.
 fn read_loop(
 	ctx: &mut Ctx<'_, '_>,
@@ -849,9 +994,9 @@ fn read_loop(
 	args: &[BString],
 	prog: Option<&ZPat>,
 	noblock: bool,
-	resume_at_read: bool,
+	resume: Resume,
 ) -> Result<bool, Park> {
-	let mut skip_checks = resume_at_read;
+	let mut skip_checks = resume.at_read;
 	loop {
 		if !std::mem::take(&mut skip_checks) {
 			if noblock && cmd.read.is_none() && !cmd.eof && !ready(ctx, cmd.fd) && alive(ctx, cmd.vpid)
@@ -859,7 +1004,7 @@ fn read_loop(
 				return Ok(false);
 			}
 			if p.ret == 0 {
-				check(ctx, cmd)?;
+				check(ctx, cmd, resume.unreaped)?;
 				if cmd.fin {
 					return Ok(false);
 				}

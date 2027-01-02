@@ -57,6 +57,12 @@
 //! places it and hands over the terminal again after the spawn, so neither
 //! side races the other.
 //!
+//! An external of a `zpty` command ([`SpawnSpec::ctty`]) starts through
+//! the leader of the pty's session where the engine started one (Linux and
+//! macOS, [`session`]): in that session and the leader's group, with the pty as
+//! its controlling terminal, and a `Process` scope as under `Inherit`.
+//! Without a leader it leads a session of its own.
+//!
 //! **Busy programs.** On the vfork, `posix_spawn` and fork paths an exec
 //! that fails with `ETXTBSY` comes back at once as [`super::Started::Busy`], no
 //! process left of it, with the spawn kept for another try after a wait on the
@@ -328,23 +334,32 @@ impl Scope {
 	/// now: a member that moved to a group or session of its own (a
 	/// debugger's stopped inferior, a `setsid` daemon) is no longer in the
 	/// scope, and its parent's TERM may have left it to init.
-	/// Identity-pinned; a `Process` scope has nothing beyond the pid (and
-	/// no family: [`UnixProc::family`]). Returns the processes signalled, or
-	/// the first signal error after signalling every process read.
+	/// Identity-pinned. A `Process` scope has nothing beyond the pid; its
+	/// family is at most a measuring helper's program
+	/// ([`UnixProc::family`]), killed alone, as the pid would be. Returns
+	/// the processes signalled, or the first signal error after signalling
+	/// every process read.
 	fn sweep(self, family: &[ProcInfo]) -> io::Result<Vec<ProcInfo>> {
-		if matches!(self, Self::Process { .. }) {
-			return Ok(Vec::new());
-		}
-		let table = proc::list()?;
-		let mut doomed = proc::family(&table, family);
-		let family_len = doomed.len();
-		let me = std::process::id() as i32;
-		for p in table {
-			if p.pid != me && self.contains(&p) && !doomed[..family_len].iter().any(|d| d.pid == p.pid)
-			{
-				doomed.push(p);
+		let mut doomed = if matches!(self, Self::Process { .. }) {
+			family
+				.iter()
+				.filter_map(|p| proc::info(p.pid).filter(|now| now.start == p.start))
+				.collect()
+		} else {
+			let table = proc::list()?;
+			let mut doomed = proc::family(&table, family);
+			let family_len = doomed.len();
+			let me = std::process::id() as i32;
+			for p in table {
+				if p.pid != me
+					&& self.contains(&p)
+					&& !doomed[..family_len].iter().any(|d| d.pid == p.pid)
+				{
+					doomed.push(p);
+				}
 			}
-		}
+			doomed
+		};
 		let mut signalled = Ok(());
 		doomed.retain(|p| {
 			if p.state == ProcState::Zombie {
@@ -1060,6 +1075,12 @@ struct Program<'a> {
 	/// the exec to close.
 	#[cfg(target_os = "linux")]
 	image:   Option<RawFd>,
+	/// The leader of the pty session the program starts in (a `zpty`
+	/// command's, [`session`]): it clones the child, in its session and
+	/// process group (`Place::Inherit`). Where the leader ended, the child
+	/// leads a session of its own instead (`Place::Session`).
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	lead:    Option<&'a session::Leader>,
 }
 
 /// A possible shell text file needs the engine's ENOEXEC retry. The child
@@ -1136,15 +1157,26 @@ fn try_start(
 		// The engine retries with its own asynchronous redirection opens.
 		return Err(io::Error::other("script requires engine redirection"));
 	}
-	// A process of a `zpty` session leads a session of its own, without a
-	// controlling terminal (it cannot reach the user's terminal through
-	// `/dev/tty`; taking the pty as its controlling terminal would hang
-	// the pty up for the session when it exits): no group placement
-	// applies.
-	let place = if ctty.is_some() {
-		Place::Session
-	} else {
-		place(shared.config.sessions, pgroup)?
+	// A process of a `zpty` command runs in the session its pty's leader
+	// leads, with the pty as its controlling terminal (zsh's zpty child):
+	// the leader clones it, in the leader's process group, which is the
+	// terminal's foreground ([`session`]). No group placement of the shell's
+	// applies: zsh's zpty child has a job table of its own. Without a
+	// leader (none on this platform) the process leads a session of its
+	// own, without a controlling terminal: it cannot reach the user's
+	// terminal through `/dev/tty`.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	let lead = ctty
+		.and_then(|h| RawFd::try_from(h.0).ok())
+		.and_then(session::find);
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	let led = lead.is_some();
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	let led = false;
+	let place = match ctty {
+		Some(_) if led => Place::Inherit,
+		Some(_) => Place::Session,
+		None => place(shared.config.sessions, pgroup)?,
 	};
 	let tty = job_terminal(place, pgroup)?;
 	let mut pumps = Vec::new();
@@ -1168,13 +1200,14 @@ fn try_start(
 		}
 		fds.push((fd, child_fd(shared, s, Dir::Probe, &mut pumps, &mut feeds)?));
 	}
+	// A spawn that signals the pid alone (`Place::Inherit`) signals the
+	// program under the helper instead ([`Measured`]), through a pidfd:
+	// where none can signal, the program runs without the helper, which
+	// would take the signals in its stead and die alone.
 	#[cfg(target_os = "linux")]
-	let report = (measured
-		&& redirs.is_none()
-		&& place != Place::Inherit
-		&& !sigmask_ign.contains(Signal::Chld))
-	.then(|| measure::Report::attach(&mut fds))
-	.flatten();
+	let report = (measured && redirs.is_none() && (place != Place::Inherit || pidfd_signals()))
+		.then(|| measure::Report::attach(&mut fds))
+		.flatten();
 	#[cfg(not(target_os = "linux"))]
 	let _ = measured;
 	lift(&mut fds)?;
@@ -1194,6 +1227,8 @@ fn try_start(
 		closed: &closed,
 		#[cfg(target_os = "linux")]
 		image: None,
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		lead: lead.as_deref(),
 	};
 	let handover = Handover::of(tty);
 	// A setuid program would refuse (or escape) the filter: untracked. A
@@ -1284,6 +1319,8 @@ fn try_start(
 				seccomp,
 				#[cfg(target_os = "linux")]
 				measuring,
+				#[cfg(any(target_os = "linux", target_os = "macos"))]
+				lead.clone(),
 			)
 			.map(|busy| Started::Busy(super::Busy(Box::new(busy))));
 		},
@@ -1368,6 +1405,11 @@ fn started(
 		}
 	}
 	let scope = Scope::of(place, pid);
+	// Under a measuring helper, a pid-only scope's signals go to the program.
+	#[cfg(target_os = "linux")]
+	let program = (report.is_some() && place == Place::Inherit)
+		.then(|| Measured::of(pid))
+		.flatten();
 	// A detached external is meant to outlive the shell: not a leak.
 	if !lineage.detached {
 		shared.state.record(scope);
@@ -1417,6 +1459,8 @@ fn started(
 		#[cfg(target_os = "linux")]
 		report,
 		#[cfg(target_os = "linux")]
+		program,
+		#[cfg(target_os = "linux")]
 		collector: changes.and_then(|changes| match changes {
 			SpawnChanges::Child(collector) => Some(collector),
 			SpawnChanges::Shared(_) => None,
@@ -1454,6 +1498,9 @@ pub(super) struct Busy {
 	seccomp:   Option<Seccomp>,
 	#[cfg(target_os = "linux")]
 	measuring: bool,
+	/// The pty session's leader ([`Program::lead`]).
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	lead:      Option<Arc<session::Leader>>,
 }
 
 impl Busy {
@@ -1467,6 +1514,7 @@ impl Busy {
 		kept: Kept,
 		seccomp: Option<Seccomp>,
 		#[cfg(target_os = "linux")] measuring: bool,
+		#[cfg(any(target_os = "linux", target_os = "macos"))] lead: Option<Arc<session::Leader>>,
 	) -> io::Result<Self> {
 		own(&mut fds)?;
 		let tty = prog.tty.map(|tty| dup_above(tty, 3)).transpose()?;
@@ -1487,6 +1535,8 @@ impl Busy {
 			seccomp,
 			#[cfg(target_os = "linux")]
 			measuring,
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
+			lead,
 		})
 	}
 
@@ -1554,6 +1604,8 @@ impl Busy {
 			closed: &self.closed,
 			#[cfg(target_os = "linux")]
 			image: None,
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
+			lead: self.lead.as_deref(),
 		}
 	}
 }
@@ -1591,6 +1643,17 @@ fn best_exec(
 	place: Place,
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
+	// A program of a pty session starts through the session's helper, in
+	// its group (`Place::Inherit`); where the helper ended, the program
+	// leads a session of its own.
+	#[cfg(target_os = "macos")]
+	let place = match prog.lead {
+		Some(lead) => match led_spawn(lead, prog, fds, None, None) {
+			Some(spawned) => return spawned.map(|pid| (pid, Place::Inherit)),
+			None => Place::Session,
+		},
+		None => place,
+	};
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
 	// to the child's group before the exec, nor install a seccomp filter.
 	#[cfg(target_os = "macos")]
@@ -1619,6 +1682,51 @@ fn best_exec(
 		let _ = seccomp;
 		fork_exec(prog, fds, place)
 	}
+}
+
+/// macOS: start `prog` through its pty session's helper ([`leader`]), with
+/// `fds` placed and, on the fork path, its redirections and its report of a
+/// program that stays busy: the pid, the error of its exec (the plain path),
+/// or `None` where the helper ended.
+#[cfg(target_os = "macos")]
+fn led_spawn(
+	lead: &session::Leader,
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	redirs: Option<(&[leader::AskStep<'_>], &[u8])>,
+	busy: Option<(&[u8], i32)>,
+) -> Option<io::Result<i32>> {
+	// The checks the other paths make: no NUL in a C string.
+	if let Err(err) = Exec::new(prog) {
+		return Some(Err(err));
+	}
+	let argv: Vec<&[u8]> = prog.argv.iter().map(|a| a.as_slice()).collect();
+	let env: Vec<Vec<u8>> = prog
+		.env
+		.iter()
+		.map(|(k, v)| [&**k, b"=", &**v].concat())
+		.collect();
+	let env: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+	let ignored = ignored(prog.ign)
+		.iter()
+		.enumerate()
+		.skip(1)
+		.filter(|&(_, &ign)| ign)
+		.fold(0u64, |set, (n, _)| set | (1 << (n - 1)));
+	let limits = limits(prog);
+	lead.spawn(&leader::Ask {
+		path: prog.path,
+		argv: &argv,
+		env: &env,
+		cwd: prog.cwd,
+		umask: prog.umask,
+		ignored,
+		fds,
+		closed: prog.closed,
+		limits: &limits,
+		redirs,
+		busy,
+	})
 }
 
 /// What [`after_exec`] runs.
@@ -1821,6 +1929,21 @@ fn vfork_exec(
 		.collect();
 	let host = omp_builtins::HostFiles::list(&kept);
 	child.host = Some(&host);
+	// A program of a pty session starts through the session's leader, in
+	// its group (`Place::Inherit`: the child neither leads nor joins one).
+	// Where the leader ended, the program leads a session of its own.
+	let mut place = place;
+	if let Some(lead) = prog.lead {
+		// SAFETY: as below.
+		match unsafe { lead.spawn(&child) } {
+			Some(spawned) => {
+				return spawned
+					.map(|pid| (pid, Place::Inherit))
+					.map_err(io::Error::from);
+			},
+			None => place = Place::Session,
+		}
+	}
 	let handover = Handover::of(prog.tty);
 	retry_join(
 		place,
@@ -2110,6 +2233,9 @@ thread_local! {
 	/// process waited. A child forked from this thread inherits it.
 	pub(super) static BUSY_WAIT_REPORT: std::cell::Cell<RawFd> =
 		const { std::cell::Cell::new(-1) };
+	/// Whether spawns on this thread take pidfds to be unable to signal
+	/// ([`pidfd_signals`]), as under a filter that refuses them.
+	pub(super) static NO_PIDFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// In tests, whether this exec try reports the program busy without trying
@@ -2355,39 +2481,12 @@ fn fork_redirs(
 	if let Some(f) = BEFORE_FORK.with(|b| b.borrow_mut().take()) {
 		f();
 	}
-	// Every signal stays blocked across the fork: the child runs with the
-	// host's handlers until it resets them, and a signal delivered then (a
-	// `kill $!` right after the spawn) would run host code and be lost
-	// while the child goes on to wait in a FIFO open. Blocked, it stays
-	// pending until the child's dispositions are the program's. A refused
-	// block fails the spawn before the fork.
-	// SAFETY: sigset_t is plain data; the calls only read and write the
-	// sets passed.
-	let old = unsafe {
-		let mut all = std::mem::zeroed::<libc::sigset_t>();
-		let mut old = std::mem::zeroed::<libc::sigset_t>();
-		libc::sigfillset(&raw mut all);
-		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
-		if blocked != 0 {
-			return Err(io::Error::from_raw_os_error(blocked));
-		}
-		old
-	};
-	// SAFETY: the child calls only async-signal-safe functions on data
-	// prepared above, without allocating, and ends in `execve` or `_exit`.
-	let pid = unsafe { libc::fork() };
-	// Read before the restore, which sets `errno` where it fails.
-	let forked = (pid < 0).then(io::Error::last_os_error);
-	if pid != 0 {
-		// Restores the mask saved above, a block of glibc's signals 32 and
-		// 33 included (`restore_mask`).
-		crate::sys::restore_mask(&old);
-	}
-	if let Some(err) = forked {
-		return Err(err);
-	}
-	if pid == 0 {
-		// SAFETY: as above (the forked child).
+	// The child: it places itself, installs its fds, applies the
+	// redirections and execs, calling only async-signal-safe functions on
+	// data prepared above, without allocating; it ends in `execve` or
+	// `_exit`.
+	let child = |place: Place| {
+		// SAFETY: as above (a forked child).
 		unsafe {
 			// A fork child has memory of its own: this changes only its value.
 			#[cfg(target_os = "linux")]
@@ -2543,6 +2642,79 @@ fn fork_redirs(
 			}
 			child_fail(&exec_diag, e, if e == libc::ENOENT { 127 } else { 126 }, texts);
 		}
+	};
+	// A program of a pty session forks from the session's leader, in its
+	// group, with every signal blocked as below; where the leader ended, it
+	// leads a session of its own.
+	#[cfg(target_os = "linux")]
+	let (led, place) = match prog.lead {
+		Some(lead) => (lead.fork(&|| child(Place::Inherit)), Place::Session),
+		None => (None, place),
+	};
+	#[cfg(target_os = "macos")]
+	let (led, place) = match prog.lead {
+		Some(lead) => {
+			let asked: Vec<leader::AskStep<'_>> = steps
+				.iter()
+				.map(|step| match step {
+					ChildStep::Open { fds, path, flags, mode, diag } => leader::AskStep::Open {
+						fds,
+						path: path.as_bytes(),
+						flags: *flags,
+						mode: *mode,
+						diag,
+					},
+					ChildStep::Dup { fd, src, diag } => {
+						leader::AskStep::Dup { fd: *fd, src: *src, diag }
+					},
+					ChildStep::Close { fd } => leader::AskStep::Close { fd: *fd },
+					ChildStep::Fail { text } => leader::AskStep::Fail { text },
+				})
+				.collect();
+			let report = busy
+				.as_ref()
+				.map(|(text, status)| (text.as_slice(), *status));
+			(led_spawn(lead, prog, fds, Some((&asked, &exec_diag)), report), Place::Session)
+		},
+		None => (None, place),
+	};
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	let led: Option<io::Result<i32>> = None;
+	if let Some(forked) = led {
+		return forked.map(|pid| (pid, Place::Inherit));
+	}
+	// Every signal stays blocked across the fork: the child runs with the
+	// host's handlers until it resets them, and a signal delivered then (a
+	// `kill $!` right after the spawn) would run host code and be lost
+	// while the child goes on to wait in a FIFO open. Blocked, it stays
+	// pending until the child's dispositions are the program's. A refused
+	// block fails the spawn before the fork.
+	// SAFETY: sigset_t is plain data; the calls only read and write the
+	// sets passed.
+	let old = unsafe {
+		let mut all = std::mem::zeroed::<libc::sigset_t>();
+		let mut old = std::mem::zeroed::<libc::sigset_t>();
+		libc::sigfillset(&raw mut all);
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
+		old
+	};
+	// SAFETY: the child runs `child`, which ends in `execve` or `_exit`.
+	let pid = unsafe { libc::fork() };
+	// Read before the restore, which sets `errno` where it fails.
+	let forked = (pid < 0).then(io::Error::last_os_error);
+	if pid == 0 {
+		child(place);
+		// SAFETY: not reached: the child ends in `execve` or `_exit`.
+		unsafe { libc::_exit(127) }
+	}
+	// Restores the mask saved above, a block of glibc's signals 32 and 33
+	// included (`restore_mask`).
+	crate::sys::restore_mask(&old);
+	if let Some(err) = forked {
+		return Err(err);
 	}
 	// The parent places the child too, so a signal to its group cannot
 	// come before it joined; whichever of the two runs first decides.
@@ -3224,6 +3396,11 @@ mod posix {
 /// consumed with a non-reaping `waitid(WSTOPPED | WCONTINUED | WNOHANG)`
 /// (the event reported is the one consumed) and the wait goes on.
 fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
+	// A program of a pty session's helper: the helper waits for it.
+	#[cfg(target_os = "macos")]
+	if let Some(status) = leader::wait(pid, |event| tracker.changed(event)) {
+		return status;
+	}
 	loop {
 		// SAFETY: siginfo_t is plain data, valid zeroed.
 		let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -3287,6 +3464,35 @@ fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
 	}
 }
 
+/// Whether a pidfd can signal a process here: `pidfd_open` and
+/// `pidfd_send_signal` work (Linux 5.3 and later, unless a syscall filter
+/// refuses either). Probed once, on this process.
+#[cfg(target_os = "linux")]
+fn pidfd_signals() -> bool {
+	static WORKS: LazyLock<bool> = LazyLock::new(|| {
+		// SAFETY: getpid takes nothing.
+		let Some(fd) = pidfd_open(unsafe { libc::getpid() }) else {
+			return false;
+		};
+		// SAFETY: the pidfd is open for the call; signal 0 sends nothing.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_pidfd_send_signal,
+				fd.as_raw_fd(),
+				0,
+				std::ptr::null::<libc::siginfo_t>(),
+				0,
+			)
+		};
+		rc == 0
+	});
+	#[cfg(test)]
+	if NO_PIDFD.get() {
+		return false;
+	}
+	*WORKS
+}
+
 /// A pidfd of child `pid` (close-on-exec; readable once it exited); `None`
 /// where the kernel has none (before 5.3) or refuses it. The child is
 /// unreaped, so no failure means it is gone: each leaves it to a waiter.
@@ -3341,6 +3547,11 @@ fn signaled(n: i32) -> ExitStatus {
 /// Reap `pid`, which has exited (or is about to: SIGKILL was sent); its
 /// resource usage (zeroed when the reap failed).
 fn reap(pid: i32) -> libc::rusage {
+	// A program of a pty session's helper: the helper reaps it.
+	#[cfg(target_os = "macos")]
+	if let Some(ru) = leader::reap(pid) {
+		return ru;
+	}
 	let mut st = 0;
 	// SAFETY: rusage is plain data, valid zeroed.
 	let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -3381,6 +3592,26 @@ fn proc_usage(ru: &libc::rusage) -> ProcUsage {
 	}
 }
 
+/// [`Host::shell_usage`](crate::bash::Host::shell_usage): what `getrusage`
+/// reports for this process and for its reaped children.
+pub(crate) fn shell_usage() -> io::Result<crate::bash::ShellUsage> {
+	Ok(crate::bash::ShellUsage {
+		shell:    rusage(libc::RUSAGE_SELF)?,
+		children: rusage(libc::RUSAGE_CHILDREN)?,
+	})
+}
+
+/// What `getrusage` reports for `who`, as a [`ProcUsage`].
+fn rusage(who: libc::c_int) -> io::Result<ProcUsage> {
+	// SAFETY: rusage is plain data, valid zeroed.
+	let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+	// SAFETY: getrusage writes one `rusage` into the valid pointer.
+	if unsafe { libc::getrusage(who, &raw mut ru) } != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(proc_usage(&ru))
+}
+
 /// What macOS keeps of the unreaped child `pid`'s usage beyond `rusage`
 /// (`wait4` reports no instructions, cycles or footprint).
 #[cfg(target_os = "macos")]
@@ -3391,6 +3622,67 @@ fn apple_usage(pid: i32) -> Option<libc::rusage_info_v4> {
 	// fills; the zombie stays queryable until it is reaped.
 	let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) };
 	(rc == 0).then_some(info)
+}
+
+/// A measured spawn's program under its helper ([`measure`]) where the
+/// spawn signals the pid alone ([`Place::Inherit`]): the helper holds
+/// signals blocked, so what the shell sends the external goes to the
+/// program, as it would to one spawned without the helper.
+#[cfg(target_os = "linux")]
+struct Measured {
+	/// Pins the program: a signal through it cannot reach a recycled pid.
+	fd:   OwnedFd,
+	/// The program when the spawn returned; its pid and start time
+	/// identify it to the drop's escalation ([`UnixProc::family`]).
+	info: ProcInfo,
+}
+
+#[cfg(target_os = "linux")]
+impl Measured {
+	/// The program of the helper `helper`: its one child, pinned by a
+	/// pidfd taken before its parent is checked. `None` when it is gone
+	/// already or the process table cannot say.
+	fn of(helper: i32) -> Option<Self> {
+		let pids: Vec<i32> =
+			match std::fs::read_to_string(format!("/proc/{helper}/task/{helper}/children")) {
+				Ok(list) => list
+					.split_ascii_whitespace()
+					.filter_map(|p| p.parse().ok())
+					.collect(),
+				Err(_) => proc::list()
+					.ok()?
+					.into_iter()
+					.filter(|p| p.ppid == helper)
+					.map(|p| p.pid)
+					.collect(),
+			};
+		pids.into_iter().find_map(|pid| {
+			let fd = pidfd_open(pid)?;
+			let info = proc::info(pid).filter(|p| p.ppid == helper)?;
+			Some(Self { fd, info })
+		})
+	}
+
+	/// Send `sig`; a program its helper reaped already is gone.
+	fn signal(&self, sig: Signal) -> io::Result<()> {
+		let n = i32::from(sig.number(Platform::current()));
+		// SAFETY: the pidfd is open for the call; a null siginfo makes the
+		// kernel fill in what kill(2) would.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_pidfd_send_signal,
+				self.fd.as_raw_fd(),
+				n,
+				std::ptr::null::<libc::siginfo_t>(),
+				0,
+			)
+		};
+		if rc == 0 || errno() == libc::ESRCH {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
 }
 
 /// A spawned external. Its process is reaped only once the engine is done
@@ -3427,6 +3719,10 @@ struct UnixProc {
 	/// program's usage there ([`measure`]).
 	#[cfg(target_os = "linux")]
 	report:    Option<fs::File>,
+	/// A measured spawn's program, where the scope is the helper's pid
+	/// alone ([`Measured`]).
+	#[cfg(target_os = "linux")]
+	program:   Option<Measured>,
 	/// Collects the files the process tree changed (seccomp supervisor);
 	/// flushed at the exit, before the next command runs.
 	#[cfg(target_os = "linux")]
@@ -3447,12 +3743,18 @@ impl UnixProc {
 	/// The process and every process descended from it, those in other
 	/// groups and sessions included ([`proc::family`]), seeded also with the
 	/// family taken at an earlier TERM or KILL (members its parent's death
-	/// left to init). Empty for a process-only scope (`Sessions::Inherit`:
-	/// termination reaches the pid alone, as in bash) or when the process
-	/// table cannot be read. Only while the process is unreaped, so its pid
+	/// left to init). For a process-only scope (`Sessions::Inherit`:
+	/// termination reaches the pid alone, as in bash) only a measuring
+	/// helper's program ([`Measured`]), which the helper's death would
+	/// leave running; empty there otherwise, or when the process table
+	/// cannot be read. Only while the process is unreaped, so its pid
 	/// names it.
 	fn family(&self) -> Vec<ProcInfo> {
 		if matches!(self.scope, Scope::Process { .. }) {
+			#[cfg(target_os = "linux")]
+			if let Some(program) = &self.program {
+				return vec![program.info.clone()];
+			}
 			return Vec::new();
 		}
 		let Ok(table) = proc::list() else {
@@ -3468,9 +3770,30 @@ impl UnixProc {
 	}
 
 	/// TERM (and continue) the members of `family` the scope's TERM did not
-	/// reach: those that moved to a group or session of their own.
+	/// reach: those that moved to a group or session of their own, and a
+	/// measuring helper's program (the helper holds the TERM blocked).
 	fn term_outside_scope(&self, family: &[ProcInfo]) {
 		let _ = proc::signal_each(family.iter().filter(|p| !self.scope.contains(p)), libc::SIGTERM);
+	}
+
+	/// Send `sig` where the external's signals go: its scope, or for a
+	/// pid-only scope under a measuring helper the program ([`Measured`]).
+	/// A stop or continue reaches the helper too, as the terminal's does,
+	/// so a waiter sees the external stop as it would a plain spawn.
+	fn send(&self, sig: Signal) -> io::Result<()> {
+		#[cfg(target_os = "linux")]
+		if let Some(program) = &self.program {
+			program.signal(sig)?;
+			return if matches!(
+				sig,
+				Signal::Stop | Signal::Tstp | Signal::Ttin | Signal::Ttou | Signal::Cont
+			) {
+				self.scope.signal(sig)
+			} else {
+				Ok(())
+			};
+		}
+		self.scope.signal(sig)
 	}
 }
 
@@ -3565,15 +3888,15 @@ impl ExtProc for UnixProc {
 			self.family = self.family();
 		}
 		self.tracker.lock().signalled(sig);
-		self.scope.signal(sig)
+		self.send(sig)
 	}
 
 	fn stop(&mut self) -> io::Result<()> {
-		self.scope.signal(Signal::Stop)
+		self.send(Signal::Stop)
 	}
 
 	fn cont(&mut self) -> io::Result<()> {
-		self.scope.signal(Signal::Cont)
+		self.send(Signal::Cont)
 	}
 
 	/// Reaps the collected exit with `wait4`; nothing signals the scope
@@ -3602,6 +3925,11 @@ impl ExtProc for UnixProc {
 			None => usage,
 		};
 		Some(usage)
+	}
+
+	#[cfg(target_os = "macos")]
+	fn lost(&self) -> Option<String> {
+		leader::lost(self.pid)
 	}
 
 	/// Drop then releases it as a detached one ([`Self::detached`]). Its
@@ -3672,10 +4000,10 @@ impl Drop for UnixProc {
 				// Under the lock: the waiter cannot record the exit and reap
 				// in between, so the scope is still ours.
 				if term {
-					let _ = self.scope.signal(Signal::Term);
+					let _ = self.send(Signal::Term);
 				}
 				// A stopped (paused) group acts on TERM only once continued.
-				let _ = self.scope.signal(Signal::Cont);
+				let _ = self.send(Signal::Cont);
 				drop(life);
 				self.term_outside_scope(&family);
 				let journal = Journal::open(&self.shared.state, self.scope, true, now);
@@ -3776,10 +4104,13 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 	Ok(killed)
 }
 
+#[cfg(target_os = "macos")]
+mod leader;
 #[cfg(target_os = "linux")]
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+pub(super) mod session;
 #[cfg(target_os = "linux")]
 mod vfork;
 mod warm;

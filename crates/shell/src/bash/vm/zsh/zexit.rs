@@ -3,7 +3,8 @@
 //! (`runhookdef(EXITHOOK)`: zsh/zftp closes its sessions, sending `QUIT`;
 //! zsh/zpty ends its commands). zsh runs them when the shell ends through
 //! `zexit`: at the end of its script, `-c` string or input, and on `exit`,
-//! in a subshell too; not when a subshell just runs out of commands.
+//! in a subshell too; not when a subshell just runs out of commands, except
+//! a zpty command's (zpty.c:436).
 //!
 //! The hooks run on the vproc's own stack, above a base frame (an empty
 //! [`ScriptKind::Hook`] script that also holds the module hooks' probe
@@ -25,7 +26,7 @@ use crate::bash::{
 	event::WaitKey,
 	vm::{
 		Cx, Kernel,
-		builtins::{Chunk, Ctx, Need, zsh_module},
+		builtins::{Chunk, Ctx, Need, zsh_mod_zpty, zsh_module},
 		exec::{pop_frame, push_script},
 		expand::Expander,
 		probe,
@@ -97,6 +98,17 @@ pub fn start(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
 	z.zexit = Some(ZExit { status, exit: status, depth, step: Step::Zshexit, once, resumed: 0 });
 	push_script(vp, b"", 1, ScriptKind::Hook);
 	true
+}
+
+/// zsh `realexit` (an `ERR_EXIT` exit): the shell ends without the hooks,
+/// as if they had run.
+pub fn skip(vp: &mut Vproc, status: i32) {
+	let depth = u32::try_from(vp.frames.len()).unwrap_or(u32::MAX);
+	let z = vp.zsh.get_or_insert_with(Box::default);
+	if z.zexit.is_none() {
+		z.zexit =
+			Some(ZExit { status, exit: status, depth, step: Step::Done, once: false, resumed: 0 });
+	}
 }
 
 /// `exit` while a hook runs (zsh's `shell_exiting == -1`): the status is
@@ -278,8 +290,9 @@ fn modules(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<WaitKey> {
 }
 
 /// zsh `runhookdef(EXITHOOK)`: each loaded module's exit hook (zsh/zftp's
-/// `zftp_cleanup`, zsh/zpty's `deleteallptycmds`). `true`: a hook pushed
-/// a shell function's frame and runs again after it.
+/// `zftp_cleanup`, zsh/zpty's `deleteallptycmds`, which a zpty command's
+/// subshell and its forks do not have). `true`: a hook pushed a shell
+/// function's frame and runs again after it.
 fn module_hooks(ctx: &mut Ctx<'_, '_>) -> Result<bool, Need> {
 	if zsh_module::loaded(ctx.cx.store, ctx.vp, b"zsh/zftp")? {
 		let out = crate::bash::vm::builtins::zsh_mod_zftp::exit_hook(ctx)?;
@@ -287,8 +300,10 @@ fn module_hooks(ctx: &mut Ctx<'_, '_>) -> Result<bool, Need> {
 			return Ok(true);
 		}
 	}
-	if zsh_module::loaded(ctx.cx.store, ctx.vp, b"zsh/zpty")? {
-		crate::bash::vm::builtins::zsh_mod_zpty::delete_all(ctx);
+	if zsh_module::loaded(ctx.cx.store, ctx.vp, b"zsh/zpty")?
+		&& !zsh_mod_zpty::exit_hook_removed(ctx.cx.store, ctx.vp)?
+	{
+		zsh_mod_zpty::delete_all(ctx);
 	}
 	Ok(false)
 }

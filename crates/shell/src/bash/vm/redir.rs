@@ -767,7 +767,7 @@ fn target_fd(
 					fail(k, vp, cx, line, Diag::AmbiguousRedirect { word: name.clone() })
 				});
 			}
-			let fd = super::jobctl::lowest_free_fd(k, vp, 10);
+			let fd = super::jobctl::lowest_free_fd(vp, 10);
 			assign_fd_var(k, vp, cx, name, fd, record, line)?;
 			Ok(fd)
 		},
@@ -1028,7 +1028,7 @@ fn install(
 			// readonly one leaves the file created); a parked open keeps
 			// its slot free, so the fd is the same on resume.
 			let fd = match &r.fd {
-				RedirFdIr::Var(_) => super::jobctl::lowest_free_fd(k, vp, 10),
+				RedirFdIr::Var(_) => super::jobctl::lowest_free_fd(vp, 10),
 				_ => target_fd(k, vp, cx, r, false, false, line)?,
 			};
 			// bash moves a `{var}` fd to 10 or above with `F_DUPFD`, which
@@ -1549,7 +1549,7 @@ fn zsh_target_fd(
 					name.as_bstr()
 				)));
 			}
-			Ok(super::jobctl::lowest_free_fd(k, vp, 10))
+			Ok(super::jobctl::lowest_free_fd(vp, 10))
 		},
 	}
 }
@@ -1816,6 +1816,15 @@ fn zsh_close(
 					zsh_msg(format!("parameter {} does not contain a file descriptor", name.as_bstr()));
 				return Err(fail(k, vp, cx, line, d));
 			};
+			// One of zsh's own descriptors (`FDT_INTERNAL`): `SHIN`, `SHTTY`,
+			// a sourced file's, a zpty master, a `ztcp` listener.
+			if fd >= 10
+				&& (super::jobctl::zsh_own_fd(vp, fd)
+					|| super::builtins::zsh_mod_zpty::masters(vp).contains(&fd))
+			{
+				let d = zsh_msg(format!("file descriptor {fd} used by shell, not closed"));
+				return Err(fail(k, vp, cx, line, d));
+			}
 			if !vp.fds.get(fd).is_some_and(FdRef::is_open) {
 				let d = zsh_msg(format!("failed to close file descriptor {fd}: bad file descriptor"));
 				return Err(fail(k, vp, cx, line, d));

@@ -89,8 +89,14 @@ pub(crate) use self::unix::Escalation;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use self::unix::seccomp::timed_waits;
+#[cfg(unix)]
+pub(crate) use self::unix::session::{Session as PtySession, lead as lead_pty};
+#[cfg(unix)]
+pub(crate) use self::unix::shell_usage;
 #[cfg(windows)]
 use self::windows as imp;
+#[cfg(windows)]
+pub(crate) use self::windows::shell_usage;
 use crate::{
 	bash::{ExtProc, SpawnSpec, StdioSpec},
 	sys::pump::{End, Feed, Pump, os},
@@ -404,9 +410,10 @@ impl NativeSpawner {
 	/// [`ExtProc`]'s process, so that its peak resident set size
 	/// ([`ExtProc::usage`]) is its own: a process exec'd straight from the
 	/// host keeps the host's peak as its own. The helper shares the
-	/// program's process group and exits as the program did; where it
-	/// cannot run, or the spawn signals the program's pid alone
-	/// ([`Sessions::Inherit`] outside job control), this is a plain spawn.
+	/// program's process group and exits as the program did; where the
+	/// spawn signals the program's pid alone ([`Sessions::Inherit`]
+	/// outside job control) the [`ExtProc`]'s signals go to the program.
+	/// Where the helper cannot run this is a plain spawn.
 	///
 	/// # Errors
 	///
@@ -433,7 +440,8 @@ impl NativeSpawner {
 		self.start_tracked(spec, false, None)
 	}
 
-	/// First try with resource measurement and file-change tracking.
+	/// First try with resource measurement (asked here or by the spec,
+	/// [`SpawnSpec::measured`]) and file-change tracking.
 	pub(crate) fn start_tracked(
 		&self,
 		spec: SpawnSpec<'_>,
@@ -450,6 +458,7 @@ impl NativeSpawner {
 		changes: Option<SpawnChanges>,
 		child_open: Option<omp_vfs::NativeChildOpen>,
 	) -> Started {
+		let measured = measured || spec.measured;
 		#[cfg(any(test, feature = "test-support"))]
 		crate::sys::work::spawned();
 		#[cfg(unix)]

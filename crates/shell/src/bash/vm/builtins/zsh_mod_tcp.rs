@@ -21,6 +21,7 @@ use super::{
 	zsh_mod_system::{atoi, errmsg, fd_probe, set_errno, setiparam},
 };
 use crate::bash::{
+	fd::FdFlags,
 	socket::{IpFamily, ListenStage, SockAddr},
 	store::{Key, KeyBuf, MiscKey, Record},
 	vm::{
@@ -118,6 +119,22 @@ pub fn sessions(ctx: &mut Ctx<'_, '_>) -> Result<Vec<Session>, super::Need> {
 	})
 }
 
+/// The fds of the session table `vp` sees (what zsh's `closem` in a fork
+/// closes at 10 and above: the module's descriptors).
+pub fn session_fds(
+	store: &mut dyn crate::bash::store::StateStore,
+	vp: &crate::bash::vm::proc::Vproc,
+) -> Vec<i32> {
+	match crate::bash::vm::state::record(store, vp, Key::Misc(MiscKey::ZshTcpSessions)) {
+		Ok(Some(Record::Words(w))) => w
+			.iter()
+			.filter_map(|e| Session::decode(e))
+			.map(|s| s.fd)
+			.collect(),
+		_ => Vec::new(),
+	}
+}
+
 /// Store the session table.
 pub fn store_sessions(ctx: &mut Ctx<'_, '_>, list: &[Session]) {
 	let rec = (!list.is_empty()).then(|| Record::Words(list.iter().map(Session::encode).collect()));
@@ -144,6 +161,7 @@ pub fn close_session(ctx: &mut Ctx<'_, '_>, fd: i32) -> Result<(), super::Need> 
 	if let Some(at) = list.iter().position(|s| s.fd == fd) {
 		list.remove(at);
 		ctx.vp.fds.set(fd, None);
+		forget_moved(ctx.vp, fd);
 		store_sessions(ctx, &list);
 	}
 	Ok(())
@@ -157,9 +175,18 @@ pub fn close_session(ctx: &mut Ctx<'_, '_>, fd: i32) -> Result<(), super::Need> 
 pub fn cleanup(ctx: &mut Ctx<'_, '_>) -> Result<(), super::Need> {
 	for s in sessions(ctx)? {
 		ctx.vp.fds.set(s.fd, None);
+		forget_moved(ctx.vp, s.fd);
 	}
 	store_sessions(ctx, &[]);
 	Ok(())
+}
+
+/// A listener's fd closed: no longer one of zsh's own
+/// ([`crate::bash::vm::proc::OwnFds::moved`]).
+fn forget_moved(vp: &mut crate::bash::vm::proc::Vproc, fd: i32) {
+	if let Some(z) = vp.zsh.as_deref_mut() {
+		z.own_fds.moved.retain(|&m| m != fd);
+	}
 }
 
 /// A TCP port argument: a `/etc/services` name, else a number (zsh
@@ -260,6 +287,14 @@ pub fn ztcp(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			FdSlot::Free(10)
 		};
 		let fd = install(ctx, slot, file);
+		if targetfd == 0 {
+			// zsh's own descriptor (`FDT_INTERNAL`): no external inherits
+			// it, and a builtin zsh forks does not have it.
+			if let Some(h) = ctx.vp.fds.get(fd) {
+				h.set_flags(FdFlags::CLOEXEC);
+			}
+			ctx.vp.zsh_state().own_fds.moved.push(fd);
+		}
 		add_session(ctx, Session { fd, kind: SessionKind::Listen, local, peer: ZERO })?;
 		if let Err(d) = setiparam(ctx, b"REPLY", i64::from(fd))? {
 			return zerr(ctx, d);

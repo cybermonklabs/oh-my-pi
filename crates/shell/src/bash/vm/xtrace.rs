@@ -265,6 +265,9 @@ fn zsh_trace_fd(vp: &mut Vproc) -> i32 {
 			found = Some(i);
 		}
 	}
+	// zsh `movefd`: the lowest fd at 10 or above that no descriptor of
+	// zsh's own holds.
+	let free = super::jobctl::lowest_free_fd(vp, 10);
 	let Some(io) = found.and_then(|i| vp.frames[i].scratch.as_mut()?.io.as_mut()) else {
 		return 2;
 	};
@@ -284,7 +287,7 @@ fn zsh_trace_fd(vp: &mut Vproc) -> i32 {
 	{
 		return s.fd;
 	}
-	let fd = vp.fds.lowest_free(10);
+	let fd = free;
 	vp.fds.set(fd, Some(prev));
 	io.saved.push(Saved { fd, prev: None });
 	fd

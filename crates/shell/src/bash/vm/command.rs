@@ -2781,6 +2781,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		st(vp).raised = true;
 		exec::raise_element_level(vp);
 	}
+	// zsh closes its internal descriptors before a builtin it forked as a
+	// simple command ([`exec::close_internal`]).
+	if matches!(target, Target::Intrinsic(_)) && exec::zsh_forked_builtin(vp) {
+		exec::close_internal(vp);
+	}
 	match target {
 		Target::Function(fname) => call_function(k, vp, cx, op, line, fname),
 		Target::Intrinsic(id) => run_builtin(k, vp, cx, line, id),
@@ -2791,8 +2796,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
 			// bash's `exec`: a nonempty name not found that is a directory
 			// "cannot execute" (126); an empty name never names the cwd.
+			// zsh looks for a name without a slash in no directory.
 			let name = argv0(vp);
-			let dir = !name.is_empty() && {
+			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+			let dir = !zsh && !name.is_empty() && {
 				let path = absolute(&vp.cwd, &name);
 				match command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
 					Err(key) => return Some(Flow::Block(key)),
@@ -2816,6 +2823,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				exec_failed(k, cx, vp);
 				return None;
 			}
+			// zsh's `exec` fails as the command would (exec.c `execute`):
+			// the not-found hook, else `command not found: NAME`.
+			if zsh {
+				return not_found(k, vp, cx, line);
+			}
 			let (msg, status) = if dir {
 				(format!("{name}: cannot execute: Is a directory"), 126)
 			} else {
@@ -2829,18 +2841,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			None
 		},
 		Target::NotFound | Target::Search | Target::SearchNative(_) | Target::SearchTool(_) => {
-			if let Some(flow) = not_found_hook(k, vp, cx, line) {
-				return Some(flow);
-			}
-			let name = argv0(vp);
-			k.diag(cx, vp, line, Diag::CommandNotFound { name });
-			let s = st(vp);
-			s.status = 127;
-			// The message goes to the command's own (redirected) stderr:
-			// `nosuch 2>/dev/null` prints nothing.
-			s.stage = Stage::Output;
-			exec_failed(k, cx, vp);
-			None
+			not_found(k, vp, cx, line)
 		},
 		Target::SelfShell => match build_env(k, cx, vp) {
 			Ok(env) => super::nested::start(k, vp, cx, line, &env),
@@ -3006,13 +3007,22 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				},
 			};
 			let mut sigmask_ign = SigSet::EMPTY;
+			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 			for (key, record) in traps {
 				if let (
 					crate::bash::store::KeyBuf::Trap(crate::bash::store::TrapKey::Signal(sig)),
 					Record::Trap { action, .. },
 				) = (key, record)
 					&& action.is_empty()
-				{
+					// zsh `settrap` ignores neither in its process
+					// (signals.c:940-945): it handles `CHLD` itself, and
+					// `WINCH` stays as it was, so its programs start with
+					// them at their defaults.
+					&& !(zsh
+						&& matches!(
+							sig,
+							crate::bash::signal::Signal::Chld | crate::bash::signal::Signal::Winch
+						)) {
 					sigmask_ign = sigmask_ign.with(sig);
 				}
 			}
@@ -3109,6 +3119,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					.and_then(|z| z.ctty.0.as_ref())
 					.and_then(crate::bash::fd::FdRef::os_handle),
 				on_busy: on_busy(k, vp.vpid, child_redirs),
+				measured: vp.timed(),
 			};
 			let mut pending = cx.host.spawn(spec);
 			let mut tcx = Context::from_waker(&k.waker);
@@ -5063,10 +5074,10 @@ pub(super) fn builtin_zsh_stop(
 	stop: Stop,
 ) -> Option<Flow> {
 	let flow = match stop {
-		Stop::ZshSub { text, here } => {
+		Stop::ZshSub { text, here, file } => {
 			// A call run here pushes its frame above the builtin's.
 			let fi = vp.frames.len() - 1;
-			let flow = exec::start_zsh_sub(k, vp, cx, &mut sc, &text, here, line);
+			let flow = exec::start_zsh_sub(k, vp, cx, &mut sc, &text, here, file, line);
 			vp.frames[fi].scratch = Some(sc);
 			return Some(flow);
 		},
@@ -5716,13 +5727,23 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					Poll::Pending => return Some(Flow::Block(WaitKey::Ext { pid })),
 				}
 			};
+			// The host lost the status it reported: say so, naming the
+			// command. Asked before the reap below, which forgets the process.
+			let loss = match &scratch(vp).live {
+				Live::Ext(child) if exit.is_some() => child.lost(),
+				_ => None,
+			};
+			if let Some(msg) = loss {
+				let tool = st(vp).argv.first().cloned().unwrap_or_default();
+				k.diag(cx, vp, line, Diag::Tool { tool, msg: msg.into() });
+			}
 			// Reaped now, before the drop below: what `time` reports.
 			let usage = match &mut scratch(vp).live {
 				Live::Ext(child) if exit.is_some() => child.usage(),
 				_ => None,
 			};
 			if let Some(usage) = usage {
-				vp.count_usage(&usage);
+				vp.count_usage(&usage, true);
 			}
 			let killed = match exit {
 				Some(ExitStatus::Signaled(sig)) => Some(sig),
@@ -6493,6 +6514,23 @@ fn exec_failed(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	if execfail || interactive {
 		st(vp).control = None;
 	}
+}
+
+/// A command not found: the not-found hook ([`not_found_hook`]), else
+/// `command not found` and status 127.
+fn not_found(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
+	if let Some(flow) = not_found_hook(k, vp, cx, line) {
+		return Some(flow);
+	}
+	let name = st(vp).argv[0].clone();
+	k.diag(cx, vp, line, Diag::CommandNotFound { name });
+	let s = st(vp);
+	s.status = 127;
+	// The message goes to the command's own (redirected) stderr:
+	// `nosuch 2>/dev/null` prints nothing.
+	s.stage = Stage::Output;
+	exec_failed(k, cx, vp);
+	None
 }
 
 /// The not-found hook function of `vp`'s dialect: bash's
