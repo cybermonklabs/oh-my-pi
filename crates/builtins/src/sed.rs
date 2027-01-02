@@ -9680,7 +9680,7 @@ fn process_address_0(
 					if line_beside(context).saturating_add(read_buffer(limit)) > limit {
 						give_back_beside(context);
 					}
-					let (beside, paths) = (line_beside(context), &context.paths);
+					let (beside, paths) = (0, &context.paths);
 					output.copy_file(paths.fs(), &paths.resolve(path), path, beside, limit)?;
 				}
 
