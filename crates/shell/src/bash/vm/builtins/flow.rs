@@ -104,7 +104,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				// starting with `~` is tilde-expanded first; the file must
 				// exist, be no directory and be readable (`FS_READABLE`: a
 				// device such as `/dev/null` is found).
-				let dir = if !posix && entry.first() == Some(&b'~') {
+				let dir = if !posix && entry.first() == Some(&b'~') && false {
 					tilde_entry(ctx, entry)?
 				} else {
 					BString::from(entry)
