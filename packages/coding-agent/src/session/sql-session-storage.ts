@@ -6667,7 +6667,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Nothing is marked lost here: a beat that did not answer proves nothing about who holds the rows. A first
 			// pass that was sent and did not answer may have refreshed each of them (see #unconfirmedFrom); one that
 			// never got its connection refreshed none.
-			if (firstPassSent && !firstPassAnswered) this.#unconfirmedFrom(live);
+			if (!firstPassAnswered) this.#unconfirmedFrom(live);
 			logger.debug("SqlSessionStorage lease heartbeat failed", {
 				error: toError(err).message,
 				sqlstate: pgSqlstate(err),
