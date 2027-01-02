@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `FileLock.tryAcquireExisting()`, which takes the same lock as `tryAcquire()` but never creates the path: a missing path fails, and nothing is left behind. On Unix it locks the file it opened, so it can lock a file in a directory where no new file can be created; on Windows, where the lock is a named mutex, it checks first that the path exists
+- Added `FileLock.lockedFile()`: the device and inode of the file the handle's lock is on, read from the descriptor that holds the lock, so a caller can tell which file a claim by path locked; `null` without a lock and on Windows
 - Added `toolNice` to the options of `PtySession.startArgv`: on Linux the executable, and what it starts, runs at nice 10 from right after its exec
 - Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Results distinguish moved, occupied and unsupported Linux rename flags, with filesystem details for the unsupported case; permission and cross-device failures still reject.
 - Compiled binaries can embed an x86-64-v3 addon (`pi_natives.<tag>-modern.node`, `embeddedAddonFiles({ modern: true })`) beside the x86-64-v2 one; the loader picks it on Linux when `/proc/cpuinfo` lists `avx2`, falls back to the x86-64-v2 addon when it fails to load, and takes `PI_NATIVE_VARIANT=modern|baseline` as an override. A worker thread started after its starting thread chose a variant takes that variant, also when given an environment of its own. Workspace loads and npm leaves keep their one addon.

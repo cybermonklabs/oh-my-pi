@@ -18,6 +18,13 @@ pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
 	Ok(lock_exclusive(&file)?.then(|| PlatformFileLock { file: Some(file) }))
 }
 
+/// [`try_acquire`] without creating `path`: a missing path fails with
+/// `NotFound`, and the lock is taken on the file that exists.
+pub fn try_acquire_existing(path: &str) -> io::Result<Option<PlatformFileLock>> {
+	let file = OpenOptions::new().read(true).write(true).open(path)?;
+	Ok(lock_exclusive(&file)?.then(|| PlatformFileLock { file: Some(file) }))
+}
+
 /// As [`try_acquire`], for a path whose holders remove its lock file.
 ///
 /// A holder removes its lock file as it lets go
@@ -115,6 +122,16 @@ impl PlatformFileLock {
 			let _ = unlock(&file);
 		}
 		Ok(())
+	}
+
+	/// The device and inode of the locked file, read from the descriptor that
+	/// holds the lock; `None` once released.
+	pub fn identity(&self) -> io::Result<Option<(u64, u64)>> {
+		let Some(file) = self.file.as_ref() else {
+			return Ok(None);
+		};
+		let metadata = file.metadata()?;
+		Ok(Some((metadata.dev(), metadata.ino())))
 	}
 
 	/// Remove the lock file at `path` while this handle still holds its lock,
