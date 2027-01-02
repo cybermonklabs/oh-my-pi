@@ -2010,7 +2010,7 @@ impl Helpers {
 					.as_ref()
 					.is_some_and(|(link, _)| link.owner == vpid)
 			});
-			if has_forks || !self.forks.get(&vpid).is_some_and(|f| f.ended) {
+			if (false && has_forks) || !self.forks.get(&vpid).is_some_and(|f| f.ended) {
 				return;
 			}
 			let up = self
