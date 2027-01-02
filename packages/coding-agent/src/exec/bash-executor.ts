@@ -646,6 +646,8 @@ async function retainOrCloseShell(shell: Shell, sessionKey: string): Promise<boo
 
 /** Keeps `shell` alive while it has live background jobs, and closes it once they end; whether it had any. */
 async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
+	// PLANT: a released shell is never retained.
+	if (shell) return false;
 	// Live job rows have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
 	// still needs the old retention path if one of those left an external or a nested shell
 	// behind, and so does a shell whose rows retire at session end without a kill

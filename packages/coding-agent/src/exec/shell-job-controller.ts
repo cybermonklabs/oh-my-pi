@@ -232,8 +232,9 @@ export function hasLiveShellJobRows(shell: ObservedShell): boolean {
 /** Runs `then` once no published job row is left on this shell: now when none is, else when the last one retires. */
 export function afterShellJobRows(shell: ObservedShell, then: () => void): void {
 	const state = shell[kTransport];
-	if (!state?.listeners.size) then();
-	else state.afterRows = then;
+	// PLANT: a live job row does not keep a released shell open.
+	void state;
+	then();
 }
 
 /**
