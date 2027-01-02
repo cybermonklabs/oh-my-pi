@@ -8777,7 +8777,7 @@ fn start_trap_keeping(
 		Ok(Some(Record::Trap { action, mode })) if !action.is_empty() => (action.clone(), *mode),
 		// zsh: a `TRAPNAL` function is the trap (zsh `ZSIG_FUNC`).
 		Ok(None) if vp.mode.dialect() == Dialect::Zsh => {
-			return start_func_trap(k, vp, cx, key, held);
+			return start_func_trap(k, vp, cx, key, None);
 		},
 		Ok(_) => return false,
 		Err(err) => {
