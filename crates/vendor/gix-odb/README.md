@@ -29,8 +29,9 @@ lock only gains the optional `serde` edges that cargo records for the
 ## Local changes
 
 Three changes for an object store of many thousands of packs, as a clone
-that fetches often and repacks rarely has. The second and third are marked
-"Local change" in the source; the first is upstream's code as it is.
+that fetches often and repacks rarely has, and a fourth for a reader that
+races a refresh. The second to fourth are marked "Local change" in the
+source; the first is upstream's code as it is.
 `src/store_impls/dynamic/scaling_tests.rs` tests them.
 
 - `load_index.rs`, `collect_indices_and_mtime_sorted_by_size`: the names of
@@ -50,6 +51,12 @@ that fetches often and repacks rarely has. The second and third are marked
   function, so each lookup by full id rescanned the pack directory; a short
   id or a miss refreshes as before, so a new pack is still found. Upstream
   has no equivalent.
+- `load_index.rs`, `load_one_index` and `load_next_index`: a reader that
+  finds an index newer than its snapshot's, while it walks the indices or
+  after its refresh found nothing new on disk, takes the newer snapshot,
+  because otherwise an object that another handle's refresh found reads as
+  missing. The skip above added orders of events with this miss; the
+  published crate has it in others. Upstream has no equivalent.
 
 ## Removing the copy
 

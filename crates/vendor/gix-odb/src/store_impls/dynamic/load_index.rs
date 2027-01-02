@@ -68,16 +68,36 @@ impl super::Store {
                 Ok(Some(self.collect_snapshot()))
             } else {
                 // …and if that didn't yield anything new consider refreshing our disk state.
-                match refresh_mode {
-                    RefreshMode::Never => Ok(None),
-                    RefreshMode::AfterAllIndicesLoaded => self.consolidate_with_disk_state(
-                        false, /* needs init */
-                        true,  /* load one new index */
-                        loose_compression,
-                    ),
-                }
+                self.refresh_unless_newer(refresh_mode, marker, loose_compression)
             }
         }
+    }
+
+    /// What `load_one_index` does once no index is left to load: refresh from disk if `refresh_mode` allows it, and
+    /// return `None` only if the store holds nothing newer than `marker`.
+    ///
+    /// Local change (see README.md): another handle can store a newer index after the caller's marker was checked and
+    /// before the refresh takes the lock. The refresh then finds the disk equal to that index and reports no change, but
+    /// the caller's snapshot is older, so it gets the new one.
+    pub(super) fn refresh_unless_newer(
+        &self,
+        refresh_mode: RefreshMode,
+        marker: types::SlotIndexMarker,
+        loose_compression: gix_zlib::Compression,
+    ) -> Result<Option<Snapshot>> {
+        let refreshed = match refresh_mode {
+            RefreshMode::Never => None,
+            RefreshMode::AfterAllIndicesLoaded => self.consolidate_with_disk_state(
+                false, /* needs init */
+                true,  /* load one new index */
+                loose_compression,
+            )?,
+        };
+        Ok(refreshed.or_else(|| {
+            let index = self.index.load();
+            (marker.generation != index.generation || marker.state_id != index.state_id())
+                .then(|| self.collect_snapshot())
+        }))
     }
 
     /// load new indices (those not yet loaded), and return true if one was indeed loaded (leading to a `state_id()` change) of the current index.
@@ -88,7 +108,10 @@ impl super::Store {
     /// as many indices as precede the first one it loads, so a lookup that reaches the last of `n` indices makes `log2(n)` calls,
     /// each followed by a snapshot and a search of every loaded index, instead of `n` of them.
     #[allow(deprecated)] // `try_update` is newer than our MSRV; keep using `fetch_update`.
-    fn load_next_index(&self, mut index: arc_swap::Guard<Arc<SlotMapIndex>>) -> bool {
+    pub(super) fn load_next_index(&self, mut index: arc_swap::Guard<Arc<SlotMapIndex>>) -> bool {
+        // Local change (see README.md): the caller's marker names `index`. Once the walk moves to a newer index, the
+        // caller's snapshot is out of date even if nothing is left to load there.
+        let mut index_changed = false;
         'retry_with_changed_index: loop {
             let previous_state_id = index.state_id();
             let mut batch = None;
@@ -162,10 +185,11 @@ impl super::Store {
                 let potentially_new_index = self.index.load();
                 if std::ptr::eq(Arc::as_ptr(&potentially_new_index), Arc::as_ptr(&index)) {
                     // There isn't a new index with which to retry the whole ordeal, so nothing could be done here.
-                    return false;
+                    return index_changed;
                 } else {
                     // the index changed, worth trying again
                     index = potentially_new_index;
+                    index_changed = true;
                     continue 'retry_with_changed_index;
                 }
             } else {

@@ -1,5 +1,6 @@
 //! Local tests (see README.md): the work a lookup does as the number of pack
-//! indices grows, and that a pack written after the store opened is found.
+//! indices grows, that a pack written after the store opened is found, and
+//! that a reader sees a refresh another handle made while it looked.
 
 use std::{
     collections::HashSet,
@@ -186,4 +187,109 @@ fn a_pack_written_after_the_first_lookup_is_found_by_full_id_short_id_and_find()
     let found = handle.try_find(&by_find, &mut buf).unwrap().expect("the new commit is found");
     assert_eq!(found.kind, gix_object::Kind::Commit);
     assert_eq!(handle.store_ref().metrics().open_reachable_indices, 7);
+}
+
+/// When another handle's refresh lands during a reader's call to `load_one_index`.
+#[derive(Clone, Copy, Debug)]
+enum OtherRefresh {
+    /// After the reader found its marker current and before it walks the indices.
+    BeforeTheWalk,
+    /// After the walk found nothing to load and before the reader's own refresh takes the lock.
+    AfterTheWalk,
+}
+
+/// A reader whose snapshot holds every index misses a commit that a fetch just wrote,
+/// in a pack of its own or covered by a new multi-pack index, and another handle on the
+/// same store refreshes at `when`: as a lookup that missed does, loading one new index
+/// (`other_loads_an_index`), or as opening the store does, loading none. The reader's steps
+/// are those of `load_one_index` after its check of the marker, then the lookup loop of
+/// `find` until `load_one_index` says nothing is newer. Returns whether the reader found
+/// the commit, and the refreshes it made.
+fn reader_with_another_refresh(multi_pack_index: bool, other_loads_an_index: bool, when: OtherRefresh) -> (bool, usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    repository(tmp.path());
+    commit_in_own_packs(tmp.path(), 0, 2);
+    let handle = crate::at(tmp.path().join("objects"), gix_hash::Kind::Sha1).unwrap();
+    let store = handle.store_ref();
+    let old = store.load_all_indices().unwrap();
+    let new_commit = commit_in_own_packs(tmp.path(), 2, 1)[0];
+    if multi_pack_index {
+        git(tmp.path(), &["multi-pack-index", "write"], None);
+    }
+    let guard = store.index.load();
+    assert_eq!(old.marker.state_id, guard.state_id(), "the reader's marker is current");
+    let other_refresh = || {
+        let other = store
+            .consolidate_with_disk_state(false, other_loads_an_index, store.loose_compression)
+            .unwrap();
+        assert!(other.is_some(), "the other handle's refresh saw the fetch");
+    };
+    let refreshes_before = store.metrics().num_refreshes;
+
+    if let OtherRefresh::BeforeTheWalk = when {
+        other_refresh();
+    }
+    let walked = store.load_next_index(guard);
+    if let OtherRefresh::AfterTheWalk = when {
+        other_refresh();
+    }
+    let mut next = if walked {
+        Some(store.collect_snapshot())
+    } else {
+        store
+            .refresh_unless_newer(RefreshMode::AfterAllIndicesLoaded, old.marker, store.loose_compression)
+            .unwrap()
+    };
+    let found = loop {
+        let Some(snapshot) = next else {
+            break old.indices.iter().any(|index| index.contains(&new_commit));
+        };
+        if snapshot.indices.iter().any(|index| index.contains(&new_commit)) {
+            break true;
+        }
+        next = store
+            .load_one_index(IndexCtx {
+                refresh_mode: RefreshMode::AfterAllIndicesLoaded,
+                marker: snapshot.marker,
+                loose_compression: store.loose_compression,
+            })
+            .unwrap();
+    };
+    (found, store.metrics().num_refreshes - refreshes_before - 1)
+}
+
+/// Every layout of the fetch and kind of the other handle's refresh, named for the messages.
+fn cases() -> impl Iterator<Item = (bool, bool, String)> {
+    [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .map(|(midx, loads)| (midx, loads, format!("multi-pack index: {midx}, other refresh loads an index: {loads}")))
+}
+
+#[test]
+fn a_refresh_by_another_handle_before_the_walk_is_seen_without_a_refresh_of_its_own() {
+    let failures: Vec<String> = cases()
+        .filter_map(|(multi_pack_index, other_loads_an_index, case)| {
+            let (found, refreshes) =
+                reader_with_another_refresh(multi_pack_index, other_loads_an_index, OtherRefresh::BeforeTheWalk);
+            if !found {
+                Some(format!("missed the new commit ({case})"))
+            } else if refreshes != 0 {
+                Some(format!("read the disk although the other refresh was in memory ({case})"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(failures.is_empty(), "the reader {failures:#?}");
+}
+
+#[test]
+fn a_refresh_by_another_handle_after_the_walk_is_seen() {
+    let failures: Vec<String> = cases()
+        .filter_map(|(multi_pack_index, other_loads_an_index, case)| {
+            let (found, _) = reader_with_another_refresh(multi_pack_index, other_loads_an_index, OtherRefresh::AfterTheWalk);
+            (!found).then(|| format!("missed the new commit ({case})"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "the reader {failures:#?}");
 }
