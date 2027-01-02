@@ -16,6 +16,7 @@ mod builtins;
 mod direnv;
 mod env_cwd;
 mod held_text_utils;
+mod jq_held;
 mod output_completeness;
 mod output_drain;
 mod process_control;
