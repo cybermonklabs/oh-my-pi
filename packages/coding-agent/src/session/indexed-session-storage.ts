@@ -475,35 +475,161 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 const RESOLVED = Promise.resolve();
 
 /**
- * How long a process exit waits, at most, for the writes still queued on its session stores, from the first exit
- * callback of a store (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines
- * that name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
- * still has time to delete its rows.
+ * How long a process exit waits with none of the writes queued on its session stores stored (see
+ * {@link exitWritesDeadline}). After a signal (SIGTERM, SIGHUP) or a fatal error it bounds the whole wait, from the
+ * first exit callback of a store, or from the signal when it comes while a user's exit waits: that wait ends before
+ * 10 s from the signal, so the lines that name what was not stored still come out, and a SQL store's lease release,
+ * which starts once the wait settles, still has time to delete its rows.
  */
 const EXIT_WAIT_BOUND_MS = 7_000;
-/** When this process's exit stops waiting for queued session writes; set by the first exit callback of a store. */
-let exitWaitUntil: number | undefined;
+/** How long a user's exit waits for the store before it says so on stderr, and that Ctrl+C ends the wait. */
+const EXIT_WAIT_NOTICE_MS = 2_000;
+/** How long postmortem's pass holds for a store's exit wait: as long as a timer can, since the wait bounds itself. */
+const EXIT_WAIT_HOLD_MS = 2_147_483_647;
+/**
+ * How an exit waits for the writes queued on its stores. `fixed`: for at most {@link EXIT_WAIT_BOUND_MS} from its
+ * start, after a signal or a fatal error, whose sender may kill the process at a deadline of its own. `quiet`: a
+ * user's exit (`/exit`, the end of a `-p` run, a closed input, Ctrl+C) waits while the writes queued before it keep
+ * reaching the store, and stops once {@link EXIT_WAIT_BOUND_MS} passed with none of them or part of one stored: a
+ * long queue of a slow store is saved, and a session that goes on writing through the exit does not hold it. A
+ * SIGTERM or SIGHUP that comes meanwhile ends it within {@link EXIT_WAIT_BOUND_MS} of that signal, as it ends an
+ * exit it starts. `stopped`: a quiet wait a Ctrl+C ended.
+ */
+type ExitWaitRule = "fixed" | "quiet" | "stopped";
+/** When this process's exit started to wait for queued session writes; set by the first exit callback of a store. */
+let exitWaitStarted: number | undefined;
+let exitWaitRule: ExitWaitRule = "fixed";
+/** When a write queued before the exit started to wait last reached the store, or a part of one: see {@link noteExitLanding}. */
+let exitLastLanding: number | undefined;
+/** When a Ctrl+C stopped a quiet wait. */
+let exitWaitStoppedAt: number | undefined;
+/** When the first SIGTERM or SIGHUP came while a quiet wait ran: the wait ends within {@link EXIT_WAIT_BOUND_MS} of it. */
+let exitWaitSignalAt: number | undefined;
+/** Resolved by the Ctrl+C that stops a quiet wait: every store's wait ends then. */
+const exitWaitStop = Promise.withResolvers<void>();
+/** Set once a wait said on stderr that the exit waits for the store: one line per process. */
+let exitWaitSaid = false;
 
 /**
- * When this process's exit stops waiting for the writes still queued on its session stores: the first call starts
- * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait, and a SQL store's lease release at exit, share it.
- * Called only from exit-only callbacks, so only once the process exits.
+ * When this process's exit stops waiting for the writes still queued on its session stores. The first call starts
+ * the wait, and takes its rule ({@link ExitWaitRule}) from `reason`: postmortem's `MANUAL` and `SIGINT` wait quietly;
+ * any other reason, and none, wait at most {@link EXIT_WAIT_BOUND_MS}. A quiet deadline moves on each time a write
+ * queued before the wait started reaches the store ({@link noteExitLanding}), but never past
+ * {@link EXIT_WAIT_BOUND_MS} from a SIGTERM or SIGHUP that came meanwhile; a Ctrl+C pins it to that moment. Every
+ * store's wait, and a SQL store's lease release at exit, share it. Called only from exit-only callbacks, so only once
+ * the process exits.
  */
-export function exitWritesDeadline(): number {
-	exitWaitUntil ??= Date.now() + EXIT_WAIT_BOUND_MS;
-	return exitWaitUntil;
+export function exitWritesDeadline(reason?: postmortem.Reason): number {
+	if (exitWaitStarted === undefined) {
+		exitWaitStarted = Date.now();
+		if (reason === postmortem.Reason.MANUAL || reason === postmortem.Reason.SIGINT) exitWaitRule = "quiet";
+	}
+	switch (exitWaitRule) {
+		case "fixed":
+			return exitWaitStarted + EXIT_WAIT_BOUND_MS;
+		case "quiet": {
+			const quiet = Math.max(exitWaitStarted, exitLastLanding ?? 0) + EXIT_WAIT_BOUND_MS;
+			return exitWaitSignalAt === undefined ? quiet : Math.min(quiet, exitWaitSignalAt + EXIT_WAIT_BOUND_MS);
+		}
+		case "stopped":
+			return exitWaitStoppedAt ?? exitWaitStarted;
+	}
 }
 
-/** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. */
+/** Whether a quiet wait's deadline is the bound from a SIGTERM or SIGHUP that came while it ran. */
+function exitBoundBySignal(): boolean {
+	return (
+		exitWaitRule === "quiet" &&
+		exitWaitSignalAt !== undefined &&
+		exitWritesDeadline() === exitWaitSignalAt + EXIT_WAIT_BOUND_MS
+	);
+}
+
+/** A write queued before the exit started to wait reached the store, or a part of one did: a quiet wait's clock starts again. */
+function noteExitLanding(): void {
+	if (exitWaitStarted !== undefined) exitLastLanding = Date.now();
+}
+
+/** Add one to each of `keys` in `counts`. */
+function countUp(counts: Map<string, number>, keys: readonly string[]): void {
+	for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+/** Take one from each of `keys` in `counts`; a key at none has no entry. */
+function countDown(counts: Map<string, number>, keys: readonly string[]): void {
+	for (const key of keys) {
+		const left = (counts.get(key) ?? 1) - 1;
+		if (left > 0) counts.set(key, left);
+		else counts.delete(key);
+	}
+}
+
+/**
+ * While a quiet wait runs on the main thread: a Ctrl+C ends it, and every store's wait, at once; a SIGTERM or SIGHUP
+ * bounds it to {@link EXIT_WAIT_BOUND_MS} from that signal (see {@link exitWritesDeadline}). Postmortem's own handlers
+ * only join the running exit. Each listener is added only when another listener catches its signal already: without
+ * one, the signal ends the process by itself, and a listener here would take that away. A listener added while the
+ * signal that started the exit is emitted does not hear that one. The call it returns removes them.
+ */
+function listenWhileQuiet(): () => void {
+	if (exitWaitRule !== "quiet" || !Bun.isMainThread) return () => {};
+	const stop = (): void => {
+		if (exitWaitRule !== "quiet") return;
+		exitWaitRule = "stopped";
+		exitWaitStoppedAt = Date.now();
+		exitWaitStop.resolve();
+	};
+	// The wait's timer, armed before the signal, ends by the new deadline already: it is at most
+	// EXIT_WAIT_BOUND_MS from a moment before the signal.
+	const bound = (): void => {
+		if (exitWaitRule === "quiet") exitWaitSignalAt ??= Date.now();
+	};
+	const listening: Array<[NodeJS.Signals, () => void]> = [];
+	for (const [signal, listener] of [
+		["SIGINT", stop],
+		["SIGTERM", bound],
+		["SIGHUP", bound],
+	] as const) {
+		if (process.listenerCount(signal) === 0) continue;
+		process.on(signal, listener);
+		listening.push([signal, listener]);
+	}
+	return () => {
+		for (const [signal, listener] of listening) process.off(signal, listener);
+	};
+}
+
+/** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. A Ctrl+C that stops the wait ends it too. */
 async function settledWithin(work: readonly Promise<unknown>[], ms: number): Promise<"done" | "timeout"> {
 	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
 	const timer = setTimeout(() => resolve("timeout"), ms);
 	timer.unref();
 	try {
-		return await Promise.race([Promise.allSettled(work).then(() => "done" as const), timeout]);
+		return await Promise.race([
+			Promise.allSettled(work).then(() => "done" as const),
+			timeout,
+			exitWaitStop.promise.then(() => "timeout" as const),
+		]);
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** A line to stderr, unless a terminal its owner declared gone could block it (see postmortem.declareTerminalDead). */
+function sayAtExit(line: string): void {
+	if (postmortem.isTerminalDeclaredDead()) return;
+	try {
+		fs.writeSync(2, `${APP_NAME}: ${line}\n`);
+	} catch {}
+}
+
+/** Say once per process that the exit waits for the store to take the writes of `files` session files, and that Ctrl+C ends the wait. */
+function sayExitWaits(files: number): void {
+	if (exitWaitSaid) return;
+	exitWaitSaid = true;
+	sayAtExit(
+		`saving the last entries of ${files} session file${files === 1 ? "" : "s"} to the session store; press Ctrl+C to exit without them`,
+	);
 }
 
 /**
@@ -512,21 +638,27 @@ async function settledWithin(work: readonly Promise<unknown>[], ms: number): Pro
  * be lost, not surely.
  */
 function reportUnstored(files: readonly string[], named: Set<string>): void {
+	const waitedMs = exitWaitStarted === undefined ? 0 : Date.now() - exitWaitStarted;
+	const bound = `${EXIT_WAIT_BOUND_MS / 1000} s`;
+	const bySignal = exitBoundBySignal();
 	for (const file of files) {
 		if (named.has(file)) continue;
 		named.add(file);
 		logger.error("Session store: a write was not stored when the exit stopped waiting; its entries may be lost", {
 			file,
-			waitedMs: EXIT_WAIT_BOUND_MS,
+			waitedMs,
+			rule: exitWaitRule,
+			bySignal,
 		});
-		// A terminal its owner declared gone can block a write to fd 2 (see postmortem.declareTerminalDead).
-		if (postmortem.isTerminalDeclaredDead()) continue;
-		try {
-			fs.writeSync(
-				2,
-				`${APP_NAME}: the session store did not store a write to ${file} within ${EXIT_WAIT_BOUND_MS / 1000} s of exit; its last entries may be lost\n`,
-			);
-		} catch {}
+		const why =
+			exitWaitRule === "fixed"
+				? `the session store did not store a write to ${file} within ${bound} of exit`
+				: bySignal
+					? `the session store did not store a write to ${file} within ${bound} of a stop signal`
+					: exitWaitRule === "quiet"
+						? `the session store did not store a write to ${file}: it stored nothing queued before exit for ${bound}`
+						: `the exit did not wait for a write to ${file} (Ctrl+C)`;
+		sayAtExit(`${why}; its last entries may be lost`);
 	}
 }
 
@@ -1187,6 +1319,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * exit while the wait runs.
 	 */
 	#cancelExitWait: (() => void) | undefined;
+	/**
+	 * Per path, the backend operations queued before the exit started to wait ({@link exitWritesDeadline}) that have
+	 * not settled: a part of a streamed write stored on such a path moves a quiet exit wait on ({@link _noteStoredPart}).
+	 */
+	readonly #queuedBeforeExit = new Map<string, number>();
+	/**
+	 * Per path, the asynchronous writes that took their place in its write order before the exit started to wait and
+	 * have not released it: such a write queues its backend operation only once its body is ready, maybe in the exit.
+	 */
+	readonly #reservedBeforeExit = new Map<string, number>();
 	/** The files this store's exit wait has named as not stored, so each is named once. */
 	readonly #namedAtExit = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
@@ -3127,6 +3269,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			})
 			.catch(() => {});
 		tracked.catch(() => {});
+		this.#countForExit(unique, operation);
 		if (options.trackDrain) {
 			this.#drainPending.add(tracked);
 			tracked
@@ -3161,6 +3304,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
 		for (const path of unique) this.#asyncWriteTail.set(path, tail);
 		this.#armExitWait();
+		if (exitWaitStarted === undefined) this.#reserveBeforeExit(unique, settled.promise);
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
@@ -3190,23 +3334,24 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Make a process exit wait for the writes queued on this store: postmortem's exit-only callback, registered once
 	 * at the store's first write, which holds the store only weakly. At exit it waits until no write is queued on the
-	 * whole store, or until the exit's bound ({@link exitWritesDeadline}), and then names each file whose write was not
-	 * stored. It is no `afterOthers` callback, so a SQL store's lease release, which is, starts once this has settled.
-	 * In an exit it is registered again by the next write once its wait ended, and postmortem runs a registration made
-	 * during the exit at once and waits for it: a write queued later in the exit (a session that a teardown closes, or
-	 * whose aborted run ends then) is waited for too, within the same bound. A close in a running process still waits
-	 * for its own files alone (`SessionManager.close`): only the exit, when no session goes on, waits for every one.
+	 * whole store, or until the exit's deadline ({@link exitWritesDeadline}), and then names each file whose write was
+	 * not stored. It is no `afterOthers` callback, so a SQL store's lease release, which is, starts once this has
+	 * settled. In an exit it is registered again by the next write once its wait ended, and postmortem runs a
+	 * registration made during the exit at once and waits for it: a write queued later in the exit (a session that a
+	 * teardown closes, or whose aborted run ends then) is waited for too, until the same deadline. A close in a running
+	 * process still waits for its own files alone (`SessionManager.close`): only the exit, when no session goes on,
+	 * waits for every one. The wait bounds itself, so postmortem's pass holds for it as long as it lasts.
 	 */
 	#armExitWait(): void {
 		if (this.#cancelExitWait) return;
 		const store = new WeakRef(this);
-		const waitAtExit = (): Promise<void> | undefined => {
+		const waitAtExit = (reason: postmortem.Reason): Promise<void> | undefined => {
 			const live = store.deref();
-			return live === undefined ? undefined : live.#waitAtExit();
+			return live === undefined ? undefined : live.#waitAtExit(reason);
 		};
 		this.#cancelExitWait = postmortem.register("session-store-writes", waitAtExit, {
 			exitOnly: true,
-			deadlineMs: EXIT_WAIT_BOUND_MS,
+			deadlineMs: EXIT_WAIT_HOLD_MS,
 		});
 	}
 
@@ -3217,40 +3362,94 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. The
-	 * first exit callback of any store starts the exit's bound, also when it finds nothing queued.
+	 * first exit callback of any store starts the exit's wait, with the rule `reason` gives it, also when it finds
+	 * nothing queued.
 	 */
-	#waitAtExit(): Promise<void> | undefined {
-		const until = exitWritesDeadline();
+	#waitAtExit(reason: postmortem.Reason): Promise<void> | undefined {
+		exitWritesDeadline(reason);
 		if (!this.#hasQueuedWrites()) {
 			this.#disarmExitWait();
 			return undefined;
 		}
-		return this.#waitForQueuedWrites(until);
+		return this.#waitForQueuedWrites();
 	}
 
 	/**
 	 * Cancel this store's exit wait, so the next write registers it again. Called in the same tick as the check that
-	 * found the store idle or the bound spent, so no write queued in between goes without a wait.
+	 * found the store idle or the deadline passed, so no write queued in between goes without a wait.
 	 */
 	#disarmExitWait(): void {
 		this.#cancelExitWait?.();
 		this.#cancelExitWait = undefined;
 	}
 
-	/** Wait until no write is queued on the store, also one queued meanwhile, until `until`; then name what is left. */
-	async #waitForQueuedWrites(until: number): Promise<void> {
+	/**
+	 * Wait until no write is queued on the store, also one queued meanwhile, until the exit's deadline, read again each
+	 * time it is reached, as a quiet wait's moves on ({@link exitWritesDeadline}); then name what is left. A quiet wait
+	 * that lasts {@link EXIT_WAIT_NOTICE_MS} from the exit's start says on stderr how many files it waits for; a Ctrl+C
+	 * ends it, and a SIGTERM or SIGHUP bounds it ({@link listenWhileQuiet}).
+	 */
+	async #waitForQueuedWrites(): Promise<void> {
+		const unlisten = listenWhileQuiet();
+		let notice: NodeJS.Timeout | undefined;
+		if (exitWaitRule === "quiet") {
+			const startedAt = exitWaitStarted ?? Date.now();
+			notice = setTimeout(
+				() => sayExitWaits(this._pathsWithQueuedWrites().length),
+				Math.max(0, startedAt + EXIT_WAIT_NOTICE_MS - Date.now()),
+			);
+			notice.unref();
+		}
 		try {
 			while (this.#hasQueuedWrites()) {
-				const left = until - Date.now();
-				const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
-				if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
+				const left = exitWritesDeadline() - Date.now();
+				if (left <= 0) {
 					reportUnstored(this._pathsWithQueuedWrites(), this.#namedAtExit);
 					return;
 				}
+				await settledWithin(
+					[...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()],
+					left,
+				);
 			}
 		} finally {
+			clearTimeout(notice);
+			unlisten();
 			this.#disarmExitWait();
 		}
+	}
+
+	/**
+	 * Count `operation`, queued on `paths`, for a quiet exit wait ({@link exitWritesDeadline}) when it was queued
+	 * before the wait started, or on a path where an asynchronous write that took its place before then still holds
+	 * it: its landing, and each part of it stored ({@link _noteStoredPart}), start the wait's clock again. A write
+	 * queued once the wait started does not, so a session that goes on writing through the exit does not hold it.
+	 */
+	#countForExit(paths: readonly string[], operation: Promise<void>): void {
+		if (exitWaitStarted !== undefined && !paths.some(path => this.#reservedBeforeExit.has(path))) return;
+		countUp(this.#queuedBeforeExit, paths);
+		void operation.then(
+			() => {
+				countDown(this.#queuedBeforeExit, paths);
+				noteExitLanding();
+			},
+			() => countDown(this.#queuedBeforeExit, paths),
+		);
+	}
+
+	/** Count the place an asynchronous write took on `paths` before the exit started to wait, until `released`. */
+	#reserveBeforeExit(paths: readonly string[], released: Promise<void>): void {
+		countUp(this.#reservedBeforeExit, paths);
+		void released.then(() => countDown(this.#reservedBeforeExit, paths));
+	}
+
+	/**
+	 * A part of a streamed full write of `path` is stored, before the write lands whole: a backend that stores such a
+	 * write part by part says so for each (the SQL store, per transaction of parts). When the path's write was queued
+	 * before the exit started to wait, a quiet wait starts its clock again.
+	 */
+	protected _noteStoredPart(path: string): void {
+		if (this.#queuedBeforeExit.has(path)) noteExitLanding();
 	}
 }
 

@@ -268,6 +268,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
+import { SessionBodyLinesChangedError } from "./session-body";
 import { forgetExternalizedBlobs, persistedEntryText } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
@@ -294,6 +295,7 @@ import {
 	sessionJournalLiveness,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
+	SessionLockError,
 	SessionReadConflictError,
 	SessionFileMissingError,
 	sessionFileIdentity,
@@ -2129,6 +2131,57 @@ function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
 }
 
 /**
+ * What a person can do about a held transcript, by the state its line reports, with each route named by what it
+ * reads. The held entries are the part the store does NOT have, so every route that reads the store misses them: a
+ * parent's `/dump all` builds a child's document from its stored transcript, and a parked or revived copy reads the
+ * store too. The one route that reaches them reads this manager's journal: a retained `AgentSession` handle's
+ * `exportToHtml()`. The closed session's own `/export` and `/dump` go when it closes. Whether the journal outlives
+ * the hold is its owner's choice (`seal`'s `keepEntries`), so the line after a drop differs by it.
+ */
+const HELD_ACTIONS: Record<"open" | "published" | "dropped" | "dropped-kept" | "released", string> = {
+	open:
+		"Unsaved entries are in memory. Another check runs when a write to this store lands. The closed session's " +
+		"own /export and /dump are gone with it, and a parent's /dump all reads this session's stored transcript, " +
+		"which is missing these entries; a retained AgentSession handle still writes them out with exportToHtml() " +
+		"while this process runs.",
+	published: "The entries reached the store. Nothing is held for this session now.",
+	dropped:
+		"The stored transcript is not this session's to replace, so its entries were not saved. The hold is over " +
+		"and this manager's journal is cleared with it, so there is nothing left to export: what the store holds " +
+		"is all there is.",
+	"dropped-kept":
+		"The stored transcript is not this session's to replace, so its entries were not saved. They are still " +
+		"this session's to read, so a retained AgentSession handle writes them out with exportToHtml() while " +
+		"this process runs; what the store holds is missing them.",
+	released: "The session released its entries. Nothing is held for it now.",
+};
+
+/** The sentence a held transcript's line in state `reason` gives a person (see {@link HELD_ACTIONS}). */
+function heldAction(reason: string): string {
+	return Object.hasOwn(HELD_ACTIONS, reason) ? HELD_ACTIONS[reason as keyof typeof HELD_ACTIONS] : HELD_ACTIONS.open;
+}
+
+/** What the line that counts every unsent session says: true of each, whatever sends its entries again. */
+const UNSENT_ACTION =
+	"The entries are in memory, and are lost if this process ends before the store takes them. The line that " +
+	"names each session says what sends its entries again.";
+
+/**
+ * What a person can do about one live session whose entries the store has not accepted: `queued`, a write that lands
+ * on its store sends them again (an outage's refusal, see {@link isSessionStoreOutage}); `writesAgain`, the session
+ * is not sealed, so its own next write sends them. A sealed session whose refusal is no outage has neither.
+ */
+function unsentAction(queued: boolean, writesAgain: boolean): string {
+	if (queued && writesAgain)
+		return "The entries are in memory. They are sent again when a write to this store lands or the session writes again, and are lost if this process ends first.";
+	if (queued)
+		return "The entries are in memory. They are sent again when a write to this store lands, and are lost if this process ends first.";
+	if (writesAgain)
+		return "The entries are in memory. They are sent again when the session writes again, and are lost if this process ends first.";
+	return "The entries are in memory, and nothing sends them again: the session is sealed, and this refusal does not end when the store takes another write. They are lost when the session is released or this process ends.";
+}
+
+/**
  * Whether a stored read ({@link storedTranscriptChunks}) holds exactly the body `expected` describes, compared by
  * stored byte length and {@link snapshotFingerprint} while holding one stored chunk at a time.
  */
@@ -2362,6 +2415,49 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 		this.operationError = cause;
 		this.recoveryErrors = [...recoveryErrors];
 	}
+}
+
+/**
+ * A stable code for why the store did not take a write of a session, read only from what the error shows, for the
+ * lines that report it:
+ * - `unknown-outcome`: a write whose result is not known, and whose repair failed
+ *   ({@link SessionPersistenceIndeterminateError});
+ * - `lock-wait`: a lease check waited past its bound for a lock of the lease row ({@link SessionLeaseFenceTimeoutError});
+ * - `lock-wait-or-lapsed-claim`: the same, once one lease expiry has passed since the write began
+ *   (its `retryUntil`): whether the claim lapsed in that time is known only to the lease code;
+ * - `lease-lost`: another process holds the session's lease ({@link SessionLeaseLostError});
+ * - `write-conflict`, `publish-lock`: the file changed under the write, or its publish lock is held;
+ * - `store-full`: a full disk, quota or database; `idle-transaction-timeout`: PostgreSQL ended a transaction this
+ *   process left idle (25P03); `store-unreachable`: any other refusal that ends when the store comes back (down,
+ *   busy, read-only for now);
+ * - `store-read-only`: a permission refusal, which ends only when someone changes the permission;
+ * - `other`: anything else.
+ */
+export function sessionRefusalReason(error: unknown, now = performance.now()): string {
+	if (error instanceof SessionPersistenceIndeterminateError) return "unknown-outcome";
+	if (error instanceof SessionLeaseFenceTimeoutError)
+		return error.retryUntil !== undefined && now >= error.retryUntil ? "lock-wait-or-lapsed-claim" : "lock-wait";
+	if (error instanceof SessionLeaseLostError) return "lease-lost";
+	if (error instanceof SessionWriteConflictError) return "write-conflict";
+	if (error instanceof SessionLockError) return "publish-lock";
+	if (isSessionStoreOutage(error)) {
+		const codes = errorCodesIn(error, 0);
+		if (codes.some(code => Object.hasOwn(STORE_FULL_CODES, code))) return "store-full";
+		return codes.includes("25P03") ? "idle-transaction-timeout" : "store-unreachable";
+	}
+	return isSessionStoreWriteRefusal(error) ? "store-read-only" : "other";
+}
+
+/** The codes of a store that is full: a file system's, SQLite's, and PostgreSQL's SQLSTATE 53100. */
+const STORE_FULL_CODES: Record<string, true> = { ENOSPC: true, EDQUOT: true, SQLITE_FULL: true, "53100": true };
+
+/** The `code` and `errno` strings of `error` and of what it wraps (an `AggregateError`'s errors, a `cause`), four deep. */
+function errorCodesIn(error: unknown, depth: number): string[] {
+	if (!(error instanceof Error) || depth > 4) return [];
+	const { code, errno } = error as { code?: unknown; errno?: unknown };
+	const own = [code, errno].filter((value): value is string => typeof value === "string");
+	const inner = error instanceof AggregateError ? (error.errors as unknown[]) : [error.cause];
+	return [...own, ...inner.flatMap(item => errorCodesIn(item, depth + 1))];
 }
 
 /**
@@ -2817,6 +2913,39 @@ export class SessionManager {
 	 * (see {@link #hold}).
 	 */
 	#heldBasis: StoredTranscriptState | undefined;
+	/**
+	 * How often a held transcript that nothing wakes says it is still held, and sends itself once (see
+	 * {@link #armHeldEscalation}): a send otherwise runs only when another write lands on the store, so a quiet hold
+	 * would report nothing at all, and would wait for good once nothing else writes.
+	 */
+	static heldTranscriptEscalateMs = 300_000;
+	/** Names the current hold in its lines: one process can hold one path twice, so the path does not name it. */
+	#heldId: string | undefined;
+	/** When the current hold began, for the age its lines carry; unset while nothing is held. */
+	#heldSince: number | undefined;
+	/** How many sends have looked at the store for the current hold. */
+	#heldChecks = 0;
+	/** The timer that says a hold is still open while no write lands to drive a send; ends with the hold. */
+	#heldEscalation: NodeJS.Timeout | undefined;
+	/** Whether a send of this session started since the hold's timer last ticked (see {@link #armHeldEscalation}). */
+	#heldWoken = false;
+	/** How often one line names the live sessions whose entries the store has not accepted (see {@link #reportUnsent}). */
+	static unsentEntriesReportMs = 60_000;
+	/**
+	 * The sessions whose entries the store refused and has not taken since, live and held, each from its first
+	 * refusal until its entries land, its hold ends, it moves on, or it releases its entries.
+	 */
+	static readonly #unsent = new Set<SessionManager>();
+	/** The one timer of {@link #reportUnsent}, armed while {@link #unsent} holds a session; it never keeps the process alive. */
+	static #unsentReport: { timer: NodeJS.Timeout; periodMs: number } | undefined;
+	/** When this session's unsent episode began (see {@link #enterUnsent}); unset outside one. */
+	#unsentSince: number | undefined;
+	/** The refusals this episode has met. */
+	#unsentRefusals = 0;
+	/** Whether a line named this episode, so that its end, once its entries land, is said too. */
+	#unsentReported = false;
+	/** Whether the timer's line for this one session named this episode yet (see {@link #reportUnsent}). */
+	#unsentNamed = false;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
 	#storeSend: Promise<void> | undefined;
 	/** The sends of a write a lock of the lease row keeps out, from its first refusal until its entries are stored. */
@@ -2825,6 +2954,8 @@ export class SessionManager {
 	#relocation: Promise<void> | undefined;
 	/** Closes of this manager now running: while one runs, no landed write chooses it for a send. */
 	#runningCloses = 0;
+	/** Whether a write landed on the store while a close of this manager ran, which the queue then skipped. */
+	#wokeWhileClosing = false;
 	/**
 	 * The {@link #rewriteAtomically} a synchronous write queued: a copy's that only appends ({@link #appendsOnly}),
 	 * which reads the file first, or one an append queued while a rewrite a PostgreSQL lease fence timeout refused is
@@ -3182,12 +3313,151 @@ export class SessionManager {
 		});
 	}
 
-	#clearDiskError(): void {
+	/**
+	 * Unlatch the failure. `stored`: this session's entries reached the store, which ends its unsent episode with a
+	 * line where an earlier line named the session (see {@link #leaveUnsent}). Any other clear is a session that moved
+	 * on (a switch, a reset, a move), whose episode ends without one. A held transcript's episode ends with its hold.
+	 */
+	#clearDiskError(outcome?: "stored"): void {
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
 		this.#endLockWait();
+		if (!this.#heldBasis) this.#leaveUnsent(outcome);
+	}
+
+	/**
+	 * Begin, or go on with, this manager's unsent episode: the store refused entries it holds and has not taken them
+	 * since. While it lasts the manager is in {@link SessionManager.#unsent}, which one line names on a timer.
+	 */
+	#enterUnsent(): void {
+		if (this.#entriesReleased) return;
+		if (this.#unsentSince === undefined) {
+			this.#unsentSince = Date.now();
+			this.#unsentRefusals = 0;
+			this.#unsentReported = false;
+			this.#unsentNamed = false;
+		}
+		SessionManager.#unsent.add(this);
+		SessionManager.#armUnsentReport();
+	}
+
+	/**
+	 * End this manager's unsent episode. One that a line named (the persistence error, or the timer's line) and whose
+	 * entries reached the store (`stored`) ends with a line too, so a monitor pairs the two. Every other end is said by
+	 * what ended it: a hold's resolution, the line of dropped entries, or a session that moved on.
+	 */
+	#leaveUnsent(outcome?: "stored"): void {
+		if (this.#unsentSince === undefined) return;
+		if (outcome === "stored" && this.#unsentReported)
+			logger.warn("Session entries reached the store", {
+				sessionFile: this.#sessionFile,
+				sessionId: this.#sessionId,
+				unsentMs: Date.now() - this.#unsentSince,
+				refusals: this.#unsentRefusals,
+			});
+		this.#unsentSince = undefined;
+		this.#unsentRefusals = 0;
+		this.#unsentReported = false;
+		this.#unsentNamed = false;
+		this.#forgetUnsent();
+	}
+
+	/**
+	 * Take this manager out of the set {@link #reportUnsent} reads, and keep its episode: a close that leaves nothing
+	 * to send its entries again (see {@link #close}) drops the only static reference to it.
+	 */
+	#forgetUnsent(): void {
+		SessionManager.#unsent.delete(this);
+		if (SessionManager.#unsent.size === 0) SessionManager.#disarmUnsentReport();
+	}
+
+	/**
+	 * How many entries the last write the store confirmed (or the load) does not cover; `undefined` when no write of
+	 * these entries, or load of them, was confirmed since the entry array was last replaced: the store then holds an
+	 * older body, and how many of these entries it lacks is not known here.
+	 */
+	#unconfirmedEntryCount(): number | undefined {
+		const durable = this.#durable;
+		const stored = this.#storedEntries;
+		if (durable?.generation === this.#entriesGeneration) return Math.max(0, this.#entries.length - durable.confirmed);
+		if (stored && stored.file === this.#sessionFile && stored.generation === this.#entriesGeneration)
+			return Math.max(0, this.#entries.length - stored.count);
+		return undefined;
+	}
+
+	/**
+	 * What the lines about an unsent session say of it at `now`. `unconfirmedEntries` is left out where the count is
+	 * not known ({@link #unconfirmedEntryCount}), so the field is a number wherever it is set.
+	 */
+	#unsentStatus(now: number): Record<string, unknown> {
+		const unconfirmedEntries = this.#unconfirmedEntryCount();
+		return {
+			sessionFile: this.#sessionFile,
+			sessionId: this.#sessionId,
+			reason: this.#diskFailure ? sessionRefusalReason(this.#diskFailure) : "other",
+			unsentMs: this.#unsentSince === undefined ? 0 : now - this.#unsentSince,
+			refusals: this.#unsentRefusals,
+			...(unconfirmedEntries === undefined ? {} : { unconfirmedEntries }),
+			rewriteOwed: this.#rewriteRequired,
+		};
+	}
+
+	/**
+	 * Arm the timer of {@link #reportUnsent} if it is not armed at {@link unsentEntriesReportMs}: a period changed since
+	 * it was armed takes effect at the next refusal of any session.
+	 */
+	static #armUnsentReport(): void {
+		const periodMs = SessionManager.unsentEntriesReportMs;
+		if (SessionManager.#unsentReport?.periodMs === periodMs) return;
+		SessionManager.#disarmUnsentReport();
+		const timer = setInterval(() => SessionManager.#reportUnsent(), periodMs);
+		timer.unref?.();
+		SessionManager.#unsentReport = { timer, periodMs };
+	}
+
+	static #disarmUnsentReport(): void {
+		if (SessionManager.#unsentReport === undefined) return;
+		clearInterval(SessionManager.#unsentReport.timer);
+		SessionManager.#unsentReport = undefined;
+	}
+
+	/**
+	 * The timer's lines about live sessions whose entries the store refused and has not taken since. Each session is
+	 * named once, the first time the timer finds it, with its status. Then one line on every tick says how many are
+	 * unsent now, how long the oldest has waited and the count by reason: the only line that repeats while they stay
+	 * unsent, since the lines of each session are written once and not every episode ends with a line. A held
+	 * transcript is left out: its own timer speaks for it.
+	 */
+	static #reportUnsent(): void {
+		const now = Date.now();
+		const reasons: Record<string, number> = {};
+		let sessions = 0;
+		let oldestMs = 0;
+		for (const manager of SessionManager.#unsent) {
+			if (manager.#heldBasis !== undefined || manager.#unsentSince === undefined) continue;
+			const status = manager.#unsentStatus(now);
+			manager.#unsentReported = true;
+			if (!manager.#unsentNamed) {
+				manager.#unsentNamed = true;
+				logger.warn("A session's entries have not reached the store", {
+					...status,
+					action: unsentAction(manager.#waitsForStore(), !manager.#released),
+				});
+			}
+			const reason = String(status.reason);
+			reasons[reason] = (reasons[reason] ?? 0) + 1;
+			sessions++;
+			oldestMs = Math.max(oldestMs, now - manager.#unsentSince);
+		}
+		if (sessions === 0) return;
+		logger.warn("Sessions have entries the store has not accepted", {
+			sessions,
+			oldestMs,
+			reasons,
+			action: UNSENT_ACTION,
+		});
 	}
 
 	/**
@@ -3245,15 +3515,18 @@ export class SessionManager {
 		}
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
-		// permission refusal, a conflict or any other failure of a live session
-		// does not end when another session's write lands: it leaves the queue,
-		// and its own next append retries, as before. A held transcript leaves
-		// it in #sendHeld.
-		if (isSessionStoreOutage(error)) this.#joinStoreQueue();
+		// write whose lines changed between the store's two passes counts as
+		// one: it replaced nothing. A permission refusal, a conflict or any
+		// other failure of a live session does not end when another session's
+		// write lands: it leaves the queue, and its own next append retries, as
+		// before. A held transcript leaves it in #sendHeld.
+		if (isSessionStoreOutage(error) || error instanceof SessionBodyLinesChangedError) this.#joinStoreQueue();
 		else if (!this.#heldBasis) this.#leaveStoreQueue();
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedBlobs(this.#blobs);
+		this.#enterUnsent();
+		this.#unsentRefusals++;
 
 		if (!this.#awaitsLock(error)) this.#reportDiskFailure(error);
 
@@ -3264,10 +3537,12 @@ export class SessionManager {
 	#reportDiskFailure(error: Error): void {
 		if (this.#diskFailureLogged) return;
 		this.#diskFailureLogged = true;
+		this.#unsentReported = true;
 		logger.error("Session persistence error.", {
 			sessionFile: this.#sessionFile,
 			error: error.message,
 			stack: error.stack,
+			reason: sessionRefusalReason(error),
 		});
 		this.#notifyPersistenceErrorObservers(error);
 	}
@@ -5004,11 +5279,15 @@ export class SessionManager {
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
 		forgetExternalizedBlobs(this.#blobs);
+		this.#enterUnsent();
+		this.#unsentRefusals++;
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
+			this.#unsentReported = true;
 			logger.error("Session persistence became indeterminate.", {
 				sessionFile: this.#sessionFile,
 				error: error.message,
+				reason: sessionRefusalReason(error),
 			});
 			this.#notifyPersistenceErrorObservers(error);
 		}
@@ -5063,6 +5342,7 @@ export class SessionManager {
 		if (!this.#diskFailure) this.#diskFailure = operationError;
 		const repair = Promise.withResolvers<void>();
 		this.#authoritativeRepair = repair.promise;
+		this.#enterUnsent();
 		try {
 			await previousDiskTail.catch(() => undefined);
 			let closeError: Error | undefined;
@@ -5111,7 +5391,7 @@ export class SessionManager {
 			this.#fileIsCurrent = true;
 			this.#rewriteRequired = false;
 			this.#hasTitleSlot = true;
-			this.#clearDiskError();
+			this.#clearDiskError("stored");
 		} catch (error) {
 			if (error instanceof SessionPersistenceIndeterminateError) throw error;
 			throw this.#latchIndeterminate(operationError, [toError(error)]);
@@ -5189,6 +5469,11 @@ export class SessionManager {
 				return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 			}
 			if (error instanceof SessionLeaseFenceTimeoutError) throw error;
+			// The store fails a write whose lines changed between its passes before it replaces anything: there is
+			// nothing to read back. A close latches it as the refusal it is (#noteDiskFailure keeps the session queued
+			// for the next landed write), a held copy's send keeps its hold (#appendHeld), and a live session's repair
+			// latches it as indeterminate, as it does every failure of the repair.
+			if (error instanceof SessionBodyLinesChangedError) throw error;
 			this.#noteUnansweredFirstPublish(target, body, error);
 			const recoveryErrors = [toError(error)];
 			try {
@@ -5353,7 +5638,7 @@ export class SessionManager {
 			this.#rewriteRequired = false;
 			this.#sealSupersededRewrite = false;
 			// The body edit has landed even if appends that raced it still need confirmation.
-			if (allEntries) this.#clearDiskError();
+			if (allEntries) this.#clearDiskError("stored");
 		}
 		this.#notifyStoredEntries();
 	}
@@ -6254,7 +6539,7 @@ export class SessionManager {
 			durable.confirmed = durable.issued = end;
 			durable.confirmedSize = durable.issuedSize = durable.issuedSize + bytes;
 			this.#expectedDiskSize = durable.confirmedSize;
-			if (end === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
+			if (end === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError("stored");
 			SessionManager.#storeAccepted(this.#storage, this);
 			this.#parentLeaseRefusedFile = undefined;
 			return;
@@ -6288,7 +6573,7 @@ export class SessionManager {
 					durable.issuedSize = durable.confirmedSize;
 				}
 				this.#expectedDiskSize = durable.confirmedSize;
-				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
+				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError("stored");
 				SessionManager.#storeAccepted(this.#storage, this);
 				this.#parentLeaseRefusedFile = undefined;
 				this.#notifyStoredEntries();
@@ -10293,6 +10578,16 @@ export class SessionManager {
 			// Also when the teardown throws (a storage's claim release, or its call to drain): the queue's selectors
 			// skip a manager whose close counts as running, so a transcript it holds would never be sent.
 			this.#runningCloses--;
+			// A write that landed while this close ran skipped it. A transcript the close left held takes that wake
+			// now: it may be the only one, and nothing else sends a hold.
+			if (this.#runningCloses === 0 && this.#wokeWhileClosing) {
+				this.#wokeWhileClosing = false;
+				if (this.#heldBasis) void this.#sendOnce();
+			}
+			// A close that ended with no hold and no place in the store's queue leaves nothing that sends its entries
+			// again: the set the unsent report reads lets the manager go, so one its owner drops without a release is
+			// neither kept nor counted. The episode stays for a release's line, and a later refusal adds it again.
+			if (this.#runningCloses === 0 && !this.#heldBasis && !this.#waitsForStore()) this.#forgetUnsent();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 		this.#releaseHeldPaths();
@@ -10368,7 +10663,13 @@ export class SessionManager {
 		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
 		if (!queue) return;
 		for (const manager of queue) {
-			if (manager === sender || manager.#storeSend || manager.#runningCloses > 0) continue;
+			if (manager === sender || manager.#storeSend) continue;
+			// A close that runs sends nothing of its own here, and the hold a refused close begins can have no later
+			// wake than this write: it takes this one once the close ends (see #close).
+			if (manager.#runningCloses > 0) {
+				manager.#wokeWhileClosing = true;
+				continue;
+			}
 			queue.delete(manager);
 			queue.add(manager);
 			void manager.#sendOnce();
@@ -10387,7 +10688,9 @@ export class SessionManager {
 		if (!queue) return;
 		// A snapshot: sends change the queue as they go.
 		for (const manager of Array.from(queue)) {
-			if (manager !== sender && queue.has(manager) && manager.#runningCloses === 0) await manager.#sendOnce();
+			if (manager === sender || !queue.has(manager)) continue;
+			if (manager.#runningCloses === 0) await manager.#sendOnce();
+			else manager.#wokeWhileClosing = true;
 		}
 	}
 
@@ -10397,6 +10700,8 @@ export class SessionManager {
 	 * have crossed that send, and none can cross the next, which starts after them.
 	 */
 	#sendOnce(): Promise<void> {
+		// A wake of this session: the hold's next tick sends nothing of its own (see #armHeldEscalation).
+		this.#heldWoken = true;
 		if (this.#storeSend)
 			return this.#storeSend.then(() =>
 				this.#heldBasis && this.#keepsStored() ? (this.#storeSend ?? this.#sendOnce()) : undefined,
@@ -10463,8 +10768,80 @@ export class SessionManager {
 	 * sealed with `keepEntries` (see {@link seal}).
 	 */
 	async #hold(): Promise<void> {
-		this.#heldBasis = (await this.#readStoredTranscript()).state;
+		this.#beginHold((await this.#readStoredTranscript()).state);
+	}
+
+	/**
+	 * Hold `basis`, and say so when a hold begins rather than continues: a monitor closes what it saw open, and a
+	 * hold assigned without a line of its own would end without ever having started. Its id names this hold: a
+	 * session id and a path name the file, and one process can hold the same file twice.
+	 */
+	#beginHold(basis: StoredTranscriptState): void {
+		// A released journal is empty, and its manager has left the resend queue: a hold over it would be held for
+		// nothing, checked by nothing, and would keep saying so on its timer. The close's read of the stored
+		// transcript, which comes before this, is where such a release can arrive.
+		if (this.#entriesReleased) return;
+		// Read after that store read, never before it: two closes that both found no hold would otherwise both open
+		// one, and an unpaired open is what the id exists to prevent.
+		const opening = this.#heldSince === undefined;
+		this.#heldBasis = basis;
+		// Join the resend queue where a hold begins, before it is announced: a write that lands while the
+		// announcement runs (a synchronous log sink can make one) may be the only wake this hold gets.
 		this.#joinStoreQueue();
+		this.#enterUnsent();
+		if (!opening) return;
+		this.#heldSince = Date.now();
+		this.#heldId = crypto.randomUUID();
+		this.#heldChecks = 0;
+		this.#heldWoken = false;
+		this.#armHeldEscalation();
+		logger.warn("Holding a session transcript a refused close could not save", this.#heldStatus("held-open"));
+	}
+
+	/**
+	 * A held transcript's state, for an operator reading the log and for a monitor counting: the stable `reason`, how
+	 * long the hold has lasted, how many sends have looked at the store for it, and what a person can do about it now.
+	 */
+	#heldStatus(reason: string): Record<string, unknown> {
+		return {
+			sessionFile: this.#sessionFile,
+			sessionId: this.#sessionId,
+			holdId: this.#heldId,
+			reason,
+			heldMs: this.#heldSince === undefined ? 0 : Date.now() - this.#heldSince,
+			checks: this.#heldChecks,
+			// After a drop the entries go only where the hold's end releases them: a sealed session whose owner did not
+			// ask to keep them. A session sealed with `keepEntries`, or never sealed, still holds them.
+			action:
+				reason === "dropped" && !this.#entriesReleased && (!this.#released || this.#keepsEntries)
+					? HELD_ACTIONS["dropped-kept"]
+					: heldAction(reason),
+		};
+	}
+
+	/**
+	 * Say again, while nothing lands on the store, that a transcript is still held, and send it once when nothing sent
+	 * it since the last tick: the sends that would report and save it run only when another write lands, so a hold
+	 * nothing wakes would say nothing, and a hold whose last send was refused (or replaced nothing, its lines having
+	 * changed while the store streamed them) would wait for good once nothing else writes to the store. A send that
+	 * still runs is not joined, and a close that runs takes the send when it ends, as it takes a landed write's. The
+	 * timer never keeps the process alive, and ends with the hold.
+	 */
+	#armHeldEscalation(): void {
+		if (this.#heldEscalation !== undefined) return;
+		const timer = setInterval(() => {
+			if (this.#heldBasis === undefined) return;
+			logger.warn("A held session transcript has not reached the store", this.#heldStatus("held-unsent"));
+			const woken = this.#heldWoken || this.#storeSend !== undefined;
+			if (!woken) {
+				if (this.#runningCloses > 0) this.#wokeWhileClosing = true;
+				else void this.#sendOnce();
+			}
+			// Cleared after this tick's own send, which is no wake: the next tick looks again.
+			this.#heldWoken = false;
+		}, SessionManager.heldTranscriptEscalateMs);
+		timer.unref?.();
+		this.#heldEscalation = timer;
 	}
 
 	/**
@@ -10490,12 +10867,23 @@ export class SessionManager {
 	}
 
 	/**
-	 * End the hold; a sealed session has nothing left to write, so it drops its
-	 * transcript too, unless its owner sealed it with `keepEntries`.
+	 * End the hold; a sealed session has nothing left to write, so it drops its transcript too, unless its owner
+	 * sealed it with `keepEntries`. A hold that existed ends with one line saying how, at the level of the line that
+	 * opened it: `published`, `dropped` (after the drop's own line) or `released`.
 	 */
-	#unhold(): void {
+	#unhold(outcome: "published" | "dropped" | "released" = "released"): void {
 		const held = this.#heldBasis !== undefined;
+		if (held) logger.warn("Held session transcript resolved", { ...this.#heldStatus(outcome), outcome });
 		this.#heldBasis = undefined;
+		if (this.#heldEscalation !== undefined) {
+			clearInterval(this.#heldEscalation);
+			this.#heldEscalation = undefined;
+		}
+		this.#heldSince = undefined;
+		this.#heldId = undefined;
+		this.#heldChecks = 0;
+		// The line above reported how the hold's entries ended; no other line reports them again.
+		if (held) this.#leaveUnsent();
 		this.#leaveStoreQueue();
 		if (held) this.#releaseHeldPaths();
 		// The held transcript was the store's last reader on this closed manager, unless its owner keeps the entries.
@@ -10559,6 +10947,10 @@ export class SessionManager {
 			this.#unhold();
 			return;
 		}
+		// A release of the entries ends the hold (see #unhold), as any other end does, and a later hold has a basis
+		// of its own: either, while the send waits on the store, ends the send. It writes nothing (an emptied journal
+		// would replace the stored transcript), and says nothing of a hold that is over.
+		const stale = (): boolean => this.#heldBasis !== left;
 		let release: (() => void) | null | undefined;
 		try {
 			// A close that kept no claim (an internal appender returns its loan) takes one
@@ -10567,13 +10959,15 @@ export class SessionManager {
 				release = this.#storage.claimSession?.(this.#sessionId, sessionFile);
 				if (release === null) return this.#dropHeld(sessionFile, "another session owns the file");
 			}
+			// This send looks at the store for the hold, by a read of the file or of what a copy lacks.
+			this.#heldChecks++;
 			if (this.#keepsStored() && (await this.#storage.exists(sessionFile))) {
-				await this.#appendHeld(sessionFile);
+				if (!stale()) await this.#appendHeld(sessionFile, stale);
 				return;
 			}
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
-			if (now.state.kind === "unread") return;
+			if (now.state.kind === "unread" || stale()) return;
 			// One body throughout: its byte count is known once a pass has read
 			// every line (its digest, or the write).
 			const body = this.#serializeBody();
@@ -10586,21 +10980,32 @@ export class SessionManager {
 			if (storedIsBody(now.state)) return this.#heldSent(body);
 			if (!this.#storedAsLeft(left, now.state, now.first))
 				return this.#dropHeld(sessionFile, "another writer changed the file");
-			const options = this.#replacing(sessionFile, body, now.state.kind === "present" ? now.state : { size: null });
+			const options = {
+				...this.#replacing(sessionFile, body, now.state.kind === "present" ? now.state : { size: null }),
+				// The store asks this last, before it publishes: a release meanwhile refuses the write.
+				commitGuard: () => !stale(),
+			};
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
 					: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
 				await this.#storage.drain(sessionFile);
 			} catch (error) {
+				// The lines changed between the store's two passes over them (its streamed fallback), so it replaced
+				// nothing: the hold stays, and the next landed write sends the body as it stands then.
+				if (error instanceof SessionBodyLinesChangedError) return;
 				if (!(error instanceof SessionWriteConflictError)) throw error;
 				// A file is there after all, which a copy appends to.
-				if (this.#keepsStored()) return await this.#appendHeld(sessionFile);
-				if (storedIsBody((await this.#readStoredTranscript()).state)) return this.#heldSent(body);
+				if (this.#keepsStored()) return await this.#appendHeld(sessionFile, stale);
+				const stored = (await this.#readStoredTranscript()).state;
+				if (stale()) return;
+				if (storedIsBody(stored)) return this.#heldSent(body);
 				return this.#dropHeld(sessionFile, "another writer changed the file");
 			}
+			if (stale()) return;
 			this.#heldSent(body);
 		} catch (error) {
+			if (stale()) return;
 			this.#noteDiskFailure(error);
 			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
 		} finally {
@@ -10610,18 +11015,28 @@ export class SessionManager {
 
 	/**
 	 * Append the entries of a held copy that the stored file lacks, as its close does ({@link #publishAuthoritativeBody}).
-	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing: the copy stays
-	 * held, and the next write that lands on the store sends it again.
+	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing, nor does a whole
+	 * body whose lines changed between the store's passes (a copy moved to a sibling writes one): the copy stays held,
+	 * and the next write that lands on the store sends it again.
 	 */
-	async #appendHeld(sessionFile: string): Promise<void> {
+	async #appendHeld(sessionFile: string, stale: () => boolean): Promise<void> {
 		const refusal = this.#diskFailure;
 		// Unlatched while it sends: an indeterminate refusal would hide what this send meets.
 		this.#diskFailure = undefined;
 		const lacking = new Error("The store lacks entries of a held session.");
 		try {
-			await this.#publishAuthoritativeBody(sessionFile, lacking);
+			await this.#publishAuthoritativeBody(sessionFile, lacking, () => !stale());
 		} catch (error) {
 			await this.#queuedConflictRecovery;
+			if (stale()) {
+				this.#diskFailure ??= refusal;
+				return;
+			}
+			// A whole body whose lines changed between the store's passes replaced nothing: the copy stays held.
+			if (error instanceof SessionBodyLinesChangedError) {
+				this.#diskFailure = refusal;
+				return;
+			}
 			if (this.#durable?.confirmed !== this.#entries.length) {
 				const met: unknown = this.#diskFailure ?? error;
 				this.#diskFailure = refusal;
@@ -10629,8 +11044,12 @@ export class SessionManager {
 				throw met;
 			}
 		}
+		if (stale()) {
+			this.#diskFailure ??= refusal;
+			return;
+		}
 		this.#clearDiskError();
-		this.#unhold();
+		this.#unhold("published");
 	}
 
 	#heldSent(body: SessionFileBody): void {
@@ -10639,12 +11058,16 @@ export class SessionManager {
 		this.#rewriteRequired = false;
 		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, body.identity);
 		this.#materializeOwnFreshBreadcrumb();
-		this.#unhold();
+		this.#unhold("published");
 	}
 
-	#dropHeld(sessionFile: string, reason: string): void {
-		logger.warn("Dropped a held session transcript", { sessionFile, reason });
-		this.#unhold();
+	/**
+	 * End the hold without a write, and say why: `reason` stays the stable code `dropped` a monitor counts, and
+	 * `detail` says which writer changed the file or what the send met.
+	 */
+	#dropHeld(sessionFile: string, detail: string): void {
+		logger.warn("Dropped a held session transcript", { ...this.#heldStatus("dropped"), sessionFile, detail });
+		this.#unhold("dropped");
 	}
 
 	/** Drop this manager's move-offs from `sessionMoveOffs`, and from its own record of files it moved off. */
@@ -10831,6 +11254,16 @@ export class SessionManager {
 	 * dispose, after the final `close()`; idempotent.
 	 */
 	releaseRetainedEntries(): void {
+		// Entries the store refused and never took go with the journal: say how many and why, once. A hold's
+		// entries are reported by the hold's own end (see #unhold), which then leaves this episode.
+		if (this.#unsentSince !== undefined && this.#heldBasis === undefined && this.#diskFailure) {
+			const unconfirmedEntries = this.#unconfirmedEntryCount();
+			if (unconfirmedEntries === undefined || unconfirmedEntries > 0 || this.#rewriteRequired)
+				logger.warn("Dropped unsaved session entries", {
+					...this.#unsentStatus(Date.now()),
+					action: "These entries are not in the store, and this process no longer holds them.",
+				});
+		}
 		this.seal();
 		this.#entries = [];
 		this.#entryIndexes = freshEntryIndexes(this.#entries);
@@ -10846,6 +11279,7 @@ export class SessionManager {
 		this.#entriesReleased = true;
 		// With its entries gone there is nothing left to send.
 		this.#unhold();
+		this.#leaveUnsent();
 		this.#releaseHeldPaths();
 	}
 

@@ -5,15 +5,20 @@
  *
  * Usage: bun session-close-exit-child.ts DIR HOLD [CASE] [DSN]
  * - HOLD: how long after the exit starts B's last write goes on, in ms; `never` holds it to the end; `none` holds
- *   nothing (the control).
+ *   nothing (the control). In `queue`, `many` and `stream`, how long each of their writes takes instead.
  * - CASE: `close` (the default), B's close is in flight; `open`, B is still open; `late`, B appends its last entry and
  *   closes only a turn of the event loop after the exit started; `bare`, the last write is a line written through the
  *   store into a file no session claims (`<DIR>/sessions/elsewhere/Worker.jsonl`); `busy`, B stays open and, from the
- *   exit's start on, appends an entry every 20 ms, each of whose writes takes 50 ms, so its queue is never empty.
+ *   exit's start on, appends an entry every 20 ms, each of whose writes takes 50 ms, so its queue is never empty;
+ *   `queue`, B stays open with {@link QUEUE_WRITES} entries queued as as many writes, each HOLD ms, one after another;
+ *   `many`, {@link MANY_SESSIONS} more sessions each close with a last entry queued, each write HOLD ms, two at a time;
+ *   `stream`, a file no session claims (`<DIR>/sessions/elsewhere/Big.jsonl`) has a streamed full write of
+ *   {@link STREAM_PART_COUNT} parts of 1 MiB queued, each part's insert HOLD ms (SQLite only).
  * - DSN: a PostgreSQL URL; without one, a SQLite file in DIR.
  * B's last entry names a stored blob; its write is held before it reaches the database. Writes `DIR/files.json` with
- * the table, the two files and the log file, then exits through postmortem. Prints `exit took <ms>` from the exit's
- * start.
+ * the table, the two files (in `stream`, the big file as B), the `many` sessions' files and the log file, then exits
+ * through postmortem. Prints `exit took <ms>` from the exit's start. With `EXIT_CHILD_START=signal` in the
+ * environment it installs postmortem's signal handlers, prints `awaiting signal` and waits for a signal to end it.
  */
 import * as path from "node:path";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
@@ -21,12 +26,39 @@ import { SQL } from "bun";
 import { SessionManager } from "../../src/session/session-manager";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
 
+/** Writes B has queued in `queue`. */
+const QUEUE_WRITES = 12;
+/** Sessions beside A and B in `many`. */
+const MANY_SESSIONS = 128;
+/** Parts of 1 MiB of the streamed write in `stream`: three transactions of the store's staging. */
+const STREAM_PART_COUNT = 40;
+
 const [dir, hold = "none", scenario = "close", dsn] = process.argv.slice(2);
 const userTurn = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
 const table = `exit_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+/** How long each write of `queue` and `many`, and each part insert of `stream`, takes. */
+const perWrite = scenario === "queue" || scenario === "many" || scenario === "stream" ? Number(hold) : undefined;
 
+const sql = new SQL(dsn ?? `sqlite://${path.join(dir, "sessions.db")}`);
+// `stream`: every insert of a part under a staging path (see SqlSessionStorageBackend.writeFullStream) takes `perWrite`.
+const client =
+	scenario === "stream"
+		? new Proxy(sql, {
+				get(target, key) {
+					if (key === "unsafe") {
+						return async (query: string, values?: unknown[]) => {
+							const staged = values?.some(value => typeof value === "string" && value.includes("#staging-"));
+							if (staged && /^INSERT INTO \S+_parts /.test(query)) await Bun.sleep(perWrite ?? 0);
+							return target.unsafe(query, values);
+						};
+					}
+					const value: unknown = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			})
+		: sql;
 const storage = await SqlSessionStorage.create({
-	client: new SQL(dsn ?? `sqlite://${path.join(dir, "sessions.db")}`),
+	client,
 	table,
 	leaseTable: `${table}_leases`,
 	claims: true,
@@ -45,10 +77,27 @@ const land = tier.land.bind(tier);
 const gate = Promise.withResolvers<void>();
 const reached = Promise.withResolvers<void>();
 let busy = false;
+// `queue` and `many`: a write that names the blob takes `perWrite`, as many at a time as `lanes`.
+const lanes = scenario === "many" ? 2 : 1;
+let writing = 0;
+const waiting: Array<() => void> = [];
 tier.land = async hashes => {
 	const named = hashes === undefined ? [] : [...hashes];
 	if (busy) await Bun.sleep(50);
-	if (named.includes(hash)) {
+	if (named.includes(hash) && perWrite !== undefined) {
+		while (writing >= lanes) {
+			const turn = Promise.withResolvers<void>();
+			waiting.push(turn.resolve);
+			await turn.promise;
+		}
+		writing++;
+		try {
+			await Bun.sleep(perWrite);
+		} finally {
+			writing--;
+			waiting.shift()?.();
+		}
+	} else if (named.includes(hash)) {
 		reached.resolve();
 		await gate.promise;
 	}
@@ -64,13 +113,28 @@ const b = SessionManager.create(dir, sessions, storage, { suppressBreadcrumb: tr
 b.appendMessage(userTurn("B: first entry"));
 await b.ensureOnDisk();
 await b.flush();
+const many: SessionManager[] = [];
+for (let i = 0; scenario === "many" && i < MANY_SESSIONS; i++) {
+	const session = SessionManager.create(dir, sessions, storage, { suppressBreadcrumb: true });
+	session.appendMessage(userTurn(`M${i}: first entry`));
+	await session.ensureOnDisk();
+	await session.flush();
+	many.push(session);
+}
 const bare = path.join(sessions, "elsewhere", "Worker.jsonl");
-const last = scenario === "bare" ? bare : (b.getSessionFile() as string);
+const big = path.join(sessions, "elsewhere", "Big.jsonl");
+const last = scenario === "bare" ? bare : scenario === "stream" ? big : (b.getSessionFile() as string);
 // The log file is made at the first record; this one names it for files.json.
 logger.warn("session-close-exit-child: sessions ready", { a: a.getSessionFile(), b: last });
 await Bun.write(
 	path.join(dir, "files.json"),
-	JSON.stringify({ table, a: a.getSessionFile(), b: last, log: logger.currentLogFile() }),
+	JSON.stringify({
+		table,
+		a: a.getSessionFile(),
+		b: last,
+		many: many.map(session => session.getSessionFile()),
+		log: logger.currentLogFile(),
+	}),
 );
 
 const lastEntry = hold === "none" ? "B: LAST ENTRY" : `B: LAST ENTRY with blob:sha256:${hash}`;
@@ -79,7 +143,25 @@ const writeLast = (): void => {
 	else b.appendMessage(userTurn(lastEntry));
 	if (scenario !== "open" && scenario !== "busy") void b.close().catch(() => undefined);
 };
-if (scenario !== "late") {
+if (scenario === "queue") {
+	// Each entry its own write: a drain of the session seals the batch an entry would otherwise join.
+	for (let i = 0; i < QUEUE_WRITES; i++) {
+		b.appendMessage(userTurn(`B: QUEUED ${i} with blob:sha256:${hash}`));
+		void storage.drainSessions(() => [last]).catch(() => undefined);
+	}
+} else if (scenario === "many") {
+	for (const [i, session] of many.entries()) {
+		session.appendMessage(userTurn(`M${i}: LAST ENTRY with blob:sha256:${hash}`));
+		void session.close().catch(() => undefined);
+	}
+} else if (scenario === "stream") {
+	const filler = "x".repeat(1024 * 1024 - 100);
+	const lines = Array.from({ length: STREAM_PART_COUNT - 1 }, (_, i) =>
+		JSON.stringify(userTurn(`BIG ${i} ${filler}`)),
+	);
+	lines.push(JSON.stringify(userTurn("BIG LAST LINE")));
+	void storage.writeLinesAtomic(big, lines).catch(() => undefined);
+} else if (scenario !== "late") {
 	writeLast();
 	if (hold !== "none") await reached.promise;
 }
@@ -93,7 +175,7 @@ postmortem.register("mode-session", async () => {
 if (scenario === "late") setTimeout(writeLast, 0);
 // The held write goes on a while after the exit started, as a slow store write does. A timer, since nothing in this
 // process may wait for it: the exit must.
-if (hold !== "none" && hold !== "never") setTimeout(gate.resolve, Number(hold));
+if (hold !== "none" && hold !== "never" && perWrite === undefined) setTimeout(gate.resolve, Number(hold));
 // `busy`: B goes on writing all through the exit, as a session whose run nobody stopped does.
 if (scenario === "busy") {
 	busy = true;
@@ -102,4 +184,10 @@ if (scenario === "busy") {
 }
 const started = performance.now();
 process.on("exit", () => process.stderr.write(`exit took ${Math.round(performance.now() - started)} ms\n`));
-await postmortem.exitAfterCleanup(0);
+if (process.env.EXIT_CHILD_START === "signal") {
+	postmortem.installProcessHandlers();
+	process.stderr.write("awaiting signal\n");
+	setInterval(() => {}, 1_000);
+} else {
+	await postmortem.exitAfterCleanup(0);
+}
