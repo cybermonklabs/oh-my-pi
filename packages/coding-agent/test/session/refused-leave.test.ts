@@ -11,7 +11,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -34,8 +34,10 @@ interface Left {
 	/** Has the store refuse an entry of the session, and every write until {@link accept}. */
 	refuseEntry(): void;
 	accept(): void;
-	/** What the store holds of the session that is left. */
-	content(): Promise<string>;
+	/** What the store holds of the session that is left, or of the file `of`. */
+	content(of?: string): Promise<string>;
+	/** What the store held of the session when it was loaded again, torn last line and all. */
+	loaded?: string;
 }
 
 type Store = "file" | SqlSessionStorageAdapter;
@@ -157,9 +159,11 @@ describe("a session that could not be left", () => {
 		else await manager.flush();
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model || !file || !other) throw new Error("expected the bundled model and two session files");
+		let loaded: string | undefined;
 		if (refusedFrom === "the first entry after a load that owes a whole write") {
 			await manager.close();
-			await storage.writeText(file, `${await storage.readText(file)}{"type":"message","id":"torn"`);
+			loaded = `${await storage.readText(file)}{"type":"message","id":"torn"`;
+			await storage.writeText(file, loaded);
 			await storage.drain();
 			manager = await SessionManager.open(file, sessions, storage, { suppressBreadcrumb: true });
 		}
@@ -184,7 +188,8 @@ describe("a session that could not be left", () => {
 				manager.appendMessage({ role: "user", content: "refused by the store", timestamp: 3 });
 			},
 			accept: () => refuse(false, file),
-			content: () => content(file),
+			content: (of = file) => content(of),
+			loaded,
 		};
 	}
 
@@ -256,11 +261,18 @@ describe("a session that could not be left", () => {
 					`stores every entry when the store (${store}), which refused from ${refusedFrom} on, is back before the ${back} ${way}`,
 					async () => {
 						const left = await stored(undefined, undefined, { store, url, refusedFrom });
+						const notices: SessionPersistenceNotice[] = [];
+						left.manager.onPersistenceNotice(notice => notices.push(notice));
 						if (refusedFrom !== "the first entry") left.refuseEntry();
 						if (back === "second") expect(await tryToLeave(left, leave)).toEndWith(", stayed");
 						left.accept();
 						const outcome = await tryToLeave(left, leave);
-						const content = await left.content();
+						// A SQL store's load of the torn last line dropped a record, so its pin proves nothing a whole write
+						// may replace: the whole write the load owes goes on in a sibling, and the row keeps its bytes.
+						const moved =
+							store !== "file" && refusedFrom === "the first entry after a load that owes a whole write";
+						const at = moved ? notices[0]?.to : left.file;
+						const content = at ? await left.content(at) : "";
 						const entries = [
 							"the first question",
 							"the first answer",
@@ -268,9 +280,17 @@ describe("a session that could not be left", () => {
 							"the second answer",
 							...(refusedFrom === "the first entry" ? [] : ["refused by the store"]),
 						];
-						expect({ outcome, stored: entries.map(text => content.split(text).length - 1) }).toEqual({
+						expect({
+							outcome,
+							stored: entries.map(text => content.split(text).length - 1),
+							...(moved && {
+								notices: notices.map(({ from, reason }) => ({ from, reason })),
+								rowAsLoaded: (await left.content()) === left.loaded,
+							}),
+						}).toEqual({
 							outcome: "resolved, left",
 							stored: entries.map(() => 1),
+							...(moved && { notices: [{ from: left.file, reason: "replaced" }], rowAsLoaded: true }),
 						});
 					},
 				);
