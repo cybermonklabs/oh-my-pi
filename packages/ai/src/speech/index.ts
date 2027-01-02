@@ -1,5 +1,6 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { synthesizeOpenAiSpeech } from "./openai-speech";
 import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from "./types";
 import { synthesizeXaiSpeech } from "./xai-tts";
@@ -27,7 +28,8 @@ export function speechModelSupportsFormat(model: Model<Api>, format: SpeechForma
 
 /**
  * Synthesize speech through the transport selected by the catalog model's `api`.
- * A request without a voice takes the model's configured default (`voice`).
+ * A request without a voice takes the model's configured default (`voice`). Model-written text can quote the
+ * auth-broker credential file; its bearer is masked before the request leaves.
  */
 export function synthesizeSpeech(
 	model: Model<Api>,
@@ -35,6 +37,7 @@ export function synthesizeSpeech(
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
 	if (request.voice === undefined && model.voice !== undefined) request = { ...request, voice: model.voice };
+	request = redactAuthBrokerFileBearersInObject(request);
 	switch (model.api) {
 		case "xai-tts":
 			return synthesizeXaiSpeech(model, request, options);

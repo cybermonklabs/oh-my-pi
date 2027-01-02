@@ -1,6 +1,6 @@
+import { readAuthBrokerFileBearers } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { getAgentDir, getDotenvEnvValues, logger } from "@oh-my-pi/pi-utils";
 import { builtinCredentialSecretEntries, collectEnvSecrets, loadSecrets } from "../secrets";
-import { readAuthBrokerFileBearers } from "../secrets/auth-broker-file-secret";
 import { CREDENTIAL_PREFIX_RULES } from "../secrets/patterns";
 
 const REDACTION = "••••••";

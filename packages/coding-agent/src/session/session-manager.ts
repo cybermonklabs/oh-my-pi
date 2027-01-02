@@ -47,6 +47,7 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import {
+	brokerFileStoreMask,
 	processSessionStoreMasker,
 	recordMaskedHistory,
 	type SessionStoreMask,
@@ -6167,11 +6168,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * The mask this manager's writes apply now, or `null` while the setting is off. Off, no source
-	 * is read and no masker is built. A manager no session bound reads the setting and the agent dir
-	 * of this thread's global settings (the instance `Settings.init` made, or a worker's mirror) and
-	 * masks nothing without them. `null`, not `undefined`, so a writer that took one mask for a whole
-	 * body can pass "no mask" on without a default parameter asking again.
+	 * The mask this manager's writes apply now. While the setting is off, no other source is read and
+	 * no masker is built: the mask holds only the broker credential file's bearers
+	 * ({@link brokerFileStoreMask}), or is `null` without that file. A manager no session bound reads
+	 * the setting and the agent dir of this thread's global settings (the instance `Settings.init`
+	 * made, or a worker's mirror) and masks only those bearers without them. `null`, not `undefined`,
+	 * so a writer that took one mask for a whole body can pass "no mask" on without a default
+	 * parameter asking again.
 	 *
 	 * The mask holds the secrets.yml of every project that this journal, or one it was copied from, had
 	 * in this process. A live entry keeps the value that an earlier project names, and a move, a branch
@@ -6179,7 +6182,7 @@ export class SessionManager {
 	 */
 	storeMask(): SessionStoreMask | null {
 		const bound = this.#storeMasking ?? (isSettingsInitialized() ? storeMaskingOf(Settings.instance) : undefined);
-		if (!bound?.enabled()) return null;
+		if (!bound?.enabled()) return brokerFileStoreMask();
 		this.#noteProject();
 		const cwds: string[] = [];
 		for (let journal: Journal | undefined = this.#journal; journal; journal = journal.copiedFrom) {

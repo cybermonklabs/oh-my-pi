@@ -1,9 +1,9 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { readAuthBrokerFileBearers } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { getSecretPlaceholderKeyPath, isEnoent, isProjectTrusted, logger } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { readAuthBrokerFileBearers } from "./auth-broker-file-secret";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./placeholder";

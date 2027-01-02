@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
@@ -169,7 +170,7 @@ export async function submitOpenRouterVideo(
 	const response = await authenticatedFetch(model, "/videos", options, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(encodeRequest(model, request)),
+		body: JSON.stringify(redactAuthBrokerFileBearersInObject(encodeRequest(model, request))),
 	});
 	return decodeJob(response, model);
 }

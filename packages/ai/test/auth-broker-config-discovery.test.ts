@@ -79,7 +79,9 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 
 	test("rejects an invalid explicit file without falling back to a different broker", async () => {
 		const credentialFile = path.join(agentDir, "broker.json");
-		await fs.writeFile(credentialFile, '{"url":"file:///not-an-http-broker","token":"fixture"}', { mode: 0o600 });
+		await fs.writeFile(credentialFile, '{"url":"file:///not-an-http-broker","token":"fixture-token"}', {
+			mode: 0o600,
+		});
 		await withEnv(
 			{
 				OMP_AUTH_BROKER_URL: "https://fallback.example/v1",
@@ -91,7 +93,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 				await Bun.write(credentialFile, JSON.stringify({ url: "https://file.example", token: "fixture\nbearer" }));
 				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
 				if (process.platform !== "win32") {
-					await Bun.write(credentialFile, JSON.stringify({ url: "https://file.example", token: "fixture" }));
+					await Bun.write(credentialFile, JSON.stringify({ url: "https://file.example", token: "fixture-token" }));
 					for (const mode of [0o640, 0o620, 0o604, 0o602]) {
 						await fs.chmod(credentialFile, mode);
 						await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
@@ -141,7 +143,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		const file = path.join(agentDir, "broker.json");
 		for (const separator of ["?", "#"]) {
 			const url = `https://origin.example/${separator}`;
-			await fs.writeFile(file, JSON.stringify({ url, token: "fixture" }), { mode: 0o600 });
+			await fs.writeFile(file, JSON.stringify({ url, token: "fixture-token" }), { mode: 0o600 });
 			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
 				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("query or fragment");
 			});
@@ -153,7 +155,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		const sentinel = "fixtureSecretCanarySeventeen";
 		for (const [data, explanation] of [
 			[`{\"url\":\"https://origin.example\",\"token\":${sentinel}}`, "valid JSON"],
-			[JSON.stringify({ url: sentinel, token: "fixture" }), "valid HTTP(S) URL"],
+			[JSON.stringify({ url: sentinel, token: "fixture-token" }), "valid HTTP(S) URL"],
 			[JSON.stringify({ url: "https://origin.example", token: `${sentinel}\n` }), "nonempty bearer token"],
 		]) {
 			await fs.writeFile(file, data, { mode: 0o600 });
@@ -195,9 +197,31 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		});
 	});
 
+	test("refuses a bearer shorter than the outbound maskers' minimum with a fixed diagnostic", async () => {
+		const file = path.join(agentDir, "broker.json");
+		const url = "https://origin.example";
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			for (const token of ["x", "Short7!"]) {
+				await fs.writeFile(file, JSON.stringify({ url, token }), { mode: 0o600 });
+				const error = await resolveAuthBrokerConfig({ agentDir }).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				expect(error).toBeInstanceOf(AuthBrokerCredentialFileError);
+				expect((error as Error).message).toBe(
+					"OMP_AUTH_BROKER_TOKEN_FILE must contain a bearer token of at least 8 characters.",
+				);
+				expect(Bun.inspect(error)).not.toContain(file);
+				expect((error as Error).cause).toBeUndefined();
+			}
+			await fs.writeFile(file, JSON.stringify({ url, token: "Exactly8" }), { mode: 0o600 });
+			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ url, token: "Exactly8", credentialFile: file });
+		});
+	});
+
 	test.skipIf(process.getuid === undefined)("rejects a private credential file owned by another user", async () => {
 		const file = path.join(agentDir, "owner.json");
-		const credential = { url: "https://origin.example", token: "fixture" };
+		const credential = { url: "https://origin.example", token: "fixture-token" };
 		await fs.writeFile(file, JSON.stringify(credential), { mode: 0o600 });
 		const owner = (await fs.stat(file)).uid;
 		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
@@ -214,7 +238,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 	test.skipIf(process.platform === "win32")("rejects a credential symlink with native no-follow mode", async () => {
 		const target = path.join(agentDir, "broker.json");
 		const link = path.join(agentDir, "link.json");
-		const credential = { url: "https://origin.example", token: "fixture" };
+		const credential = { url: "https://origin.example", token: "fixture-token" };
 		await fs.writeFile(target, JSON.stringify(credential), { mode: 0o600 });
 		await fs.symlink(target, link);
 		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: link }, async () => {

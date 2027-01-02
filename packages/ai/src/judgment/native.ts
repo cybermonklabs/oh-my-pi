@@ -43,7 +43,7 @@ import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
-import { redactSensitiveInObject } from "../providers/transform-messages";
+import { redactAuthBrokerFileBearersInObject, redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
@@ -570,12 +570,18 @@ export class NativeJudge implements Judge {
 		};
 	}
 
+	/**
+	 * One judgment request. Its body leaves past the chat stream's own read of the auth-broker credential file, so
+	 * the file is read here and its bearers are masked in the body as sent, extra fields included.
+	 */
 	async #judgeOnce<Q extends Questions>(
 		request: JudgmentRequest<Q>,
 		options: NativeJudgeCallOptions | undefined,
 	): Promise<JudgmentResult<Q>> {
 		const encoded = this.#wire.encode(request, this.model, options?.imageAssets);
-		const body = JSON.stringify(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded);
+		const body = JSON.stringify(
+			redactAuthBrokerFileBearersInObject(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded),
+		);
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;

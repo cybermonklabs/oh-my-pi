@@ -62,6 +62,7 @@ import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 import { withOpenAIVendorBaseUrl } from "./providers/openai-vendor-model";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
+import { redactAuthBrokerFileBearersInContext } from "./providers/transform-messages";
 import {
 	streamAnthropic,
 	streamAntigravityCli,
@@ -594,6 +595,11 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
+/**
+ * Stream one request. The context has every observed auth-broker credential-file bearer masked before any route
+ * ({@link redactAuthBrokerFileBearersInContext}), so provider hooks, extension APIs and the pi-native gateway get it
+ * masked.
+ */
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -602,7 +608,9 @@ export function stream<TApi extends Api>(
 	model = withOpenAIVendorBaseUrl(model);
 	return (
 		heldModelCall(model, options) ??
-		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts))
+		withThinkingLoopGuard(model, context, options, (ctx, opts) =>
+			streamUnguarded(model, redactAuthBrokerFileBearersInContext(ctx), opts),
+		)
 	);
 }
 
@@ -961,6 +969,7 @@ function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api
 	return supported;
 }
 
+/** {@link stream} with simple options; the context is masked the same way before any route. */
 export function streamSimple<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -970,7 +979,7 @@ export function streamSimple<TApi extends Api>(
 	return (
 		heldModelCall(model, options) ??
 		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-			streamSimpleAttempt(model, ctx, opts),
+			streamSimpleAttempt(model, redactAuthBrokerFileBearersInContext(ctx), opts),
 		)
 	);
 }

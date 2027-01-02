@@ -743,6 +743,61 @@ describe("a broker credential rewritten in place in the clock tick of its read",
 	});
 });
 
+describe("the broker credential file with secrets.maskSessionStore off", () => {
+	const url = "https://fixture-broker.example";
+	const BEARER_MARKER = "[REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]";
+
+	/** Runs `run` with `env` set in the process environment, as a launcher exports it. */
+	async function withProcessEnv(env: Record<string, string | undefined>, run: () => Promise<void>): Promise<void> {
+		const saved = Object.entries(env).map(([name]) => [name, process.env[name]] as const);
+		try {
+			for (const [name, value] of Object.entries(env)) restoreEnvValue(name, value);
+			await run();
+		} finally {
+			for (const [name, value] of saved) restoreEnvValue(name, value);
+		}
+	}
+
+	/** A session manager whose session has `secrets.maskSessionStore` off. */
+	function unmaskedManager(): SessionManager {
+		const manager = SessionManager.create(cwd, path.join(root, "sessions"), new FileSessionStorage());
+		manager.setStoreMasking({ enabled: () => false, agentDir });
+		return manager;
+	}
+
+	it("keeps the accepted bearer out of the session file, and stores other secrets as written", async () => {
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file, SERVICE_API_KEY: ENV_VALUE }, async () => {
+			const manager = unmaskedManager();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: `Bearer ${FILE_VALUE} key ${ENV_VALUE}`, timestamp: NOW });
+			const contents = await storedContents(manager);
+			await manager.close();
+			expect(contents).toEqual([`Bearer ${BEARER_MARKER} key ${ENV_VALUE}`]);
+			expect(errors).toEqual([]);
+		});
+	});
+
+	it("masks each bearer the file has held, and nothing while no credential file is set", async () => {
+		const next = "file-rotated-value-9012";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		const manager = unmaskedManager();
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			expect(manager.storeMask()?.maskText(FILE_VALUE)).toBe(BEARER_MARKER);
+			await Bun.write(file, JSON.stringify({ url, token: next }));
+			expect(manager.storeMask()?.maskText(`${FILE_VALUE} ${next}`)).toBe(`${BEARER_MARKER} ${BEARER_MARKER}`);
+		});
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: undefined }, async () => {
+			expect(manager.storeMask()).toBeNull();
+		});
+		await manager.close();
+	});
+});
+
 describe("K24: matches that overlap", () => {
 	const LEFT = "left-part-AAAA";
 	const RIGHT = "AAAA-right-part";

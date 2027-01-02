@@ -1,6 +1,7 @@
 import { type Api, IMAGE_GENERATION_APIS, type ImageGenerationApi, type Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { getProviderHooks } from "../provider-hooks";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { assertProviderEnabled } from "../registry/oauth";
 import { generateAntigravityCliImage } from "./antigravity-cli";
 import { generateGoogleImage } from "./google-generative-ai";
@@ -23,7 +24,11 @@ export function isImageGenerationApi(api: Api): api is ImageGenerationApi {
 	return (IMAGE_GENERATION_APIS as readonly Api[]).includes(api);
 }
 
-/** Generate (or edit, when `request.inputImages` is set) images through the provider's hook, else the transport selected by the model's `api`. */
+/**
+ * Generate (or edit, when `request.inputImages` is set) images through the provider's hook, else the transport
+ * selected by the model's `api`. Model-written text can quote the auth-broker credential file; its bearer is masked
+ * before the request reaches the hook or the transport.
+ */
 export async function generateImage(
 	model: Model<Api>,
 	request: ImageGenerationRequest,
@@ -31,6 +36,7 @@ export async function generateImage(
 ): Promise<ImageGenerationResult> {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
+	request = redactAuthBrokerFileBearersInObject(request);
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
 	switch (model.api) {
