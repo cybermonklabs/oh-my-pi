@@ -3740,6 +3740,7 @@ describe("AgentSession retry fallback", () => {
 			settings: { ...COMPACTING, "compaction.enabled": compacts, "contextPromotion.enabled": false },
 			respond: { [SONNET]: [{ content: [BIG_TEXT] }] },
 		});
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("no summary model in this test"));
 		await turn(session, "Grow the context past the fallback's window");
 		h.registry.suppressSelector(SONNET, Date.now() + 3_600_000, { cause: "error: overloaded" });
 
