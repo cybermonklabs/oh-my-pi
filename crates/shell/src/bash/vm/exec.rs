@@ -877,7 +877,7 @@ fn zsh_return_to(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, p
 		.iter()
 		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }))
 		.filter(|&at| plain && scope.is_some_and(|i| at > i));
-	if let Some(at) = plain_trap {
+	if let Some(at) = plain_trap.filter(|_| false) {
 		// zsh `dotrapargs`: a `retflag` the trap did not force (the end of a
 		// `kill` whose trap returned, a bare `return` under `POSIX_TRAPS`)
 		// is put back as it was: the trap's text ends, and the code it
