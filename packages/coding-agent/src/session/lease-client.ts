@@ -1,21 +1,28 @@
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
+import { daemonClient } from "../daemon/client";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
+import { SessionDaemonUnavailableError } from "./session-storage-errors";
 
 export type LeaseRequest =
-	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo } }
+	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo; scoped?: true } }
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
+	| { method: "reserveOwnerFile"; params: { profile: string; key: string; file: string; reservation: string } }
+	| { method: "settleOwnerFile"; params: { profile: string; key: string; file: string; reservation: string } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
-export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
+/** A settle's answer: see {@link settleSessionOwnerFile}. */
+export type OwnerFileSettle = "applied" | "already" | "stale";
+export type LeaseReply = { result: boolean | boolean[] | OwnerFileSettle | null | undefined } | { error: string };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request"; posted: boolean } & LeaseRequest)
@@ -130,7 +137,7 @@ class LeaseBridge {
 	 * closes, a probe throws, and anything else gets the offline answer. A refusal on a live connection throws.
 	 * Posted requests are settled first, so this one never runs on an undecided claim.
 	 */
-	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
+	request(request: LeaseRequest): boolean | boolean[] | OwnerFileSettle | null | undefined {
 		this.settle();
 		if (this.lost) return this.#offline(request);
 		this.#worker.postMessage({ type: "request", posted: false, ...request } satisfies LeaseWorkerInput);
@@ -203,8 +210,8 @@ class LeaseBridge {
 	enroll(): void {
 		for (const [lease, endpoint] of offline) {
 			if (endpoint !== this.endpoint || this.#posted.includes(lease)) continue;
-			const { profile, key, session } = lease;
-			this.#post({ method: "claim", params: { profile, key, session } }, lease);
+			const { profile, key, session, scoped } = lease;
+			this.#post({ method: "claim", params: { profile, key, session, ...(scoped ? { scoped } : {}) } }, lease);
 		}
 	}
 
@@ -311,6 +318,8 @@ interface HeldLease {
 	key: string;
 	profile: string;
 	session?: SessionOwnerInfo;
+	/** A SQL store's registration: the daemon keeps it across its own restarts and lists it in a move's owners. */
+	scoped?: true;
 	client?: LeaseBridge;
 	share: boolean;
 	refs: number;
@@ -385,7 +394,12 @@ function assertProfile(profile: string): void {
 export function claimLease(
 	profile: string,
 	key: string,
-	{ share, session, managed }: { share: boolean; session?: SessionOwnerInfo; managed?: boolean },
+	{
+		share,
+		session,
+		managed,
+		scoped,
+	}: { share: boolean; session?: SessionOwnerInfo; managed?: boolean; scoped?: boolean },
 ): LeaseHandle | null {
 	assertProfile(profile);
 	let held = heldKeys.get(key);
@@ -399,9 +413,21 @@ export function claimLease(
 		const target = daemonTarget();
 		const client = enrolledBridge(target);
 		assertProfile(profile);
-		const granted = client?.request({ method: "claim", params: { profile, key, session } });
+		const granted = client?.request({
+			method: "claim",
+			params: { profile, key, session, ...(scoped ? { scoped: true as const } : {}) },
+		});
 		if (granted === false) return null;
-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
+		held = {
+			key,
+			profile,
+			session,
+			...(scoped ? { scoped: true as const } : {}),
+			client: granted === true ? client : undefined,
+			refs: 1,
+			rawHolders: 0,
+			share,
+		};
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
 	}
@@ -445,6 +471,114 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
 	held.session = session;
+}
+
+/** This realm's held writer claim of session `id` under `profile`, or undefined. */
+function heldSession(profile: string, id: string): HeldLease | undefined {
+	const held = heldKeys.get(`session:${id}`);
+	return held?.session && held.profile === profile ? held : undefined;
+}
+
+/**
+ * Whether this realm's claim of session `id` is registered with a daemon that answered it on a live connection, not
+ * only kept offline for a daemon that may start later.
+ */
+export function sessionClaimEnrolled(profile: string, id: string): boolean {
+	const held = heldSession(profile, id);
+	if (!held) return false;
+	recoverLost(held);
+	return held.client !== undefined && !held.client.lost;
+}
+
+/** How long {@link enrolSession} waits for a daemon to start and answer. */
+const ENROL_BOUND_MS = 10_000;
+
+/**
+ * Enrol this realm's offline claim of session `id` now: start the daemon when none answers, then claim through it.
+ * Throws {@link SessionDaemonUnavailableError} when no daemon answers within its bound, and the daemon's refusal when
+ * it refuses the claim. A test that isolated no daemon starts none.
+ */
+export async function enrolSession(profile: string, id: string): Promise<void> {
+	assertProfile(profile);
+	const held = heldSession(profile, id);
+	if (!held) throw new Error(`No ownership claim on ${id}`);
+	recoverLost(held);
+	if (held.client) return;
+	const target = daemonTarget();
+	if (!target.tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) {
+		throw new SessionDaemonUnavailableError(`no daemon to enrol session ${id} with in this test`);
+	}
+	const starting = daemonClient("startup-only");
+	let started: DaemonClient;
+	try {
+		started = await withTimeout(starting, ENROL_BOUND_MS, `no daemon answered within ${ENROL_BOUND_MS} ms`);
+	} catch (error) {
+		// A start that answers after the bound still hands back a connection: close it then.
+		void starting.then(
+			client => client.close(),
+			() => undefined,
+		);
+		throw new SessionDaemonUnavailableError(`could not start it to enrol session ${id}: ${errorText(error)}`, {
+			cause: error,
+		});
+	}
+	started.close();
+	// A daemon that just stalled is not asked again yet; a started one is asked at once.
+	stalls.delete(target.endpoint);
+	enrolledBridge(target);
+	assertProfile(profile);
+	if (!sessionClaimEnrolled(profile, id)) {
+		throw new SessionDaemonUnavailableError(`it did not answer the claim of session ${id}`);
+	}
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Reserve `file` as the destination of a rename of session `id`'s journal and wait for the daemon's answer: it lists
+ * the destination beside the claim's file until {@link settleSessionOwnerFile} decides. Throws the daemon's refusal
+ * (a project move fences, or another reservation of the claim is pending), or {@link SessionDaemonUnavailableError}
+ * when the claim is not enrolled or no answer came.
+ */
+export function reserveSessionOwnerFile(profile: string, id: string, file: string, reservation: string): void {
+	assertProfile(profile);
+	const held = heldSession(profile, id);
+	if (!held) throw new Error(`No ownership claim on ${id}`);
+	recoverLost(held);
+	const client = held.client;
+	if (!client || client.lost) throw new SessionDaemonUnavailableError(`session ${id} is not enrolled`);
+	const answer = client.request({
+		method: "reserveOwnerFile",
+		params: { profile, key: held.key, file, reservation },
+	});
+	if (answer !== true) throw new SessionDaemonUnavailableError(`no answer to the rename reservation of session ${id}`);
+}
+
+/**
+ * Settle the rename reservation `reservation` of session `id` to `file` (its destination when the rename committed,
+ * else the claim's file) and wait for the daemon's answer: `applied`, `already` for a repeat of the last settled one,
+ * `stale` for any other; `undefined` when no answer came, so the caller tries again. The daemon's refusal throws.
+ */
+export function settleSessionOwnerFile(
+	profile: string,
+	id: string,
+	file: string,
+	reservation: string,
+): OwnerFileSettle | undefined {
+	const held = heldSession(profile, id);
+	if (!held) return undefined;
+	recoverLost(held);
+	if (!held.client) {
+		enrolledBridge();
+		if (!held.client) return undefined;
+	}
+	const answer = held.client.request({
+		method: "settleOwnerFile",
+		params: { profile, key: held.key, file, reservation },
+	});
+	return answer === "applied" || answer === "already" || answer === "stale" ? answer : undefined;
 }
 
 /** This realm owns the session as a writer, not as a GC reservation. */
