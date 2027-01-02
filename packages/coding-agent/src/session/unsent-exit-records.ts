@@ -84,6 +84,11 @@ export interface UnsentRecordSource {
 	 * sent them, which the record holds before {@link lines}.
 	 */
 	head?(): Iterable<string>;
+	/**
+	 * Whether the session's close met another program's write of the session and ended without knowing what the store
+	 * holds: the next open finds that program's transcript and keeps the record ({@link ANOTHER_WRITERS}).
+	 */
+	readonly anotherWriter?: boolean;
 }
 
 /** The last line of a record. */
@@ -509,7 +514,7 @@ function storedIsBody(stored: StoredAgainstRecord, record: UnsentRecord): boolea
 
 /** The log line of a record kept because the stored transcript is another writer's. */
 const ANOTHER_WRITERS =
-	"Kept an exit record of unsaved session entries: the stored transcript is another writer's, so it was not replaced";
+	"Kept an exit record of unsaved session entries: another program wrote the session after they were recorded, so they were not added to it";
 
 /**
  * Write the whole record `record` over the stored transcript at `sessionFile` (see the module's comment). Returns why
@@ -869,8 +874,12 @@ export function keepUnsentRecords(
 		try {
 			if (Date.now() > deadline) throw new UnsentRecordOutOfTimeError();
 			const record = writeUnsentRecord(dir, source, deadline);
-			kept++;
 			logger.error("Kept the entries of a session the store had not taken at exit", { ...about, record });
+			if (source.anotherWriter)
+				say(
+					`${APP_NAME}: the last entries of ${source.sessionFile} were not added to the session store because another program wrote the session while this one had it open; they are kept in ${record}`,
+				);
+			else kept++;
 		} catch (error) {
 			if (error instanceof UnsentRecordOutOfTimeError) late.push(source.sessionFile);
 			else lost++;

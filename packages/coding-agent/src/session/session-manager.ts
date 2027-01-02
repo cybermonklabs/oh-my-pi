@@ -3467,6 +3467,13 @@ export class SessionManager {
 	 * and no place in the store's queue, nothing sends its entries again (see {@link #closedForGood}).
 	 */
 	#closeEnded = false;
+	/**
+	 * Why the last close of this manager ended without knowing what the store holds
+	 * ({@link SessionPersistenceIndeterminateError}): `another-writer` when it met another program's write of the
+	 * session. Such a close does not count as closed for good ({@link #closedForGood}): the entries and head the store
+	 * never confirmed stay for the exit to keep ({@link keepsUnsentEntries}).
+	 */
+	#closeUnknown: "another-writer" | "unknown" | undefined;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
 	#parentMoveFollow: Promise<void> | undefined;
 	/** The transcript {@link #parentMoveFollow} was started for (see {@link #parentMoveFollowOfThisFile}). */
@@ -3736,10 +3743,16 @@ export class SessionManager {
 
 	/**
 	 * Whether this manager's close ended and left nothing that sends its entries again: no close runs, no hold, no
-	 * place in the store's queue. A close that still runs, a hold and a queued session still count.
+	 * place in the store's queue, no close that ended without knowing what the store holds. The others still count.
 	 */
 	#closedForGood(): boolean {
-		return this.#closeEnded && this.#runningCloses === 0 && !this.#heldBasis && !this.#waitsForStore();
+		return (
+			this.#closeEnded &&
+			this.#runningCloses === 0 &&
+			!this.#heldBasis &&
+			!this.#waitsForStore() &&
+			this.#closeUnknown === undefined
+		);
 	}
 
 	/**
@@ -3879,7 +3892,9 @@ export class SessionManager {
 		const sources: UnsentRecordSource[] = [];
 		for (const manager of new Set([...SessionManager.#unsent, ...SessionManager.#closing])) {
 			const source = manager.#unsentRecordSource();
-			if (source) sources.push(source);
+			// A close that met another program's write says so at the exit (see #closeUnknown).
+			const anotherWriter = !manager.#heldBasis && manager.#closeUnknown === "another-writer";
+			if (source) sources.push(anotherWriter ? { ...source, anotherWriter } : source);
 		}
 		return sources;
 	}
@@ -8971,6 +8986,7 @@ export class SessionManager {
 		await this.#drainBeforeSwitch(sessionFile);
 		// A manager that takes a session after its close counts its refusals again (see #closedForGood).
 		this.#closeEnded = false;
+		this.#closeUnknown = undefined;
 		const heldEntries = this.#entries;
 		const heldCount = heldEntries.length;
 		const heldRevision = this.#bodyRevision;
@@ -11541,6 +11557,7 @@ export class SessionManager {
 		// A send chosen before the close (and the recovery it hands off) lands first, and none starts while the
 		// close runs: so nothing writes this session once its close has landed.
 		this.#runningCloses++;
+		this.#closeUnknown = undefined;
 		SessionManager.#closing.add(this);
 		try {
 			let failed = false;
@@ -11557,6 +11574,13 @@ export class SessionManager {
 				if (!this.#heldBasis) this.#leaveStoreQueue();
 			} catch (error) {
 				failed = true;
+				const unknown = error instanceof SessionPersistenceIndeterminateError ? error : this.#diskFailure;
+				if (unknown instanceof SessionPersistenceIndeterminateError)
+					this.#closeUnknown = [unknown.operationError, ...unknown.recoveryErrors].some(
+						inner => inner instanceof SessionWriteConflictError,
+					)
+						? "another-writer"
+						: "unknown";
 				// The rejection can be a repair failure that wraps the refusal
 				// (SessionPersistenceIndeterminateError); the queue is where the
 				// refusal itself was admitted (see #noteDiskFailure). A session that
@@ -11572,10 +11596,12 @@ export class SessionManager {
 				throw error;
 			} finally {
 				// The close's writes read older entries from the store; nothing reads them after close, also when the
-				// close fails early. A failed close whose transcript stays (held for a later send, see #hold, or kept
-				// for an owner that stays open, see seal's `keepEntries`) still reads them: the store then goes when
-				// the hold ends (see #unhold), or when the entries are released (see releaseRetainedEntries).
-				if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+				// close fails early. A failed close whose transcript stays (held for a later send, see #hold, kept for the
+				// exit's record, see #closeUnknown, or kept for an owner that stays open, see seal's `keepEntries`) still
+				// reads them: the store then goes when the hold ends (see #unhold), or when the entries are released (see
+				// releaseRetainedEntries).
+				if (!failed || (!this.#heldBasis && !this.#keepsEntries && this.#closeUnknown === undefined))
+					this.#releaseColdStore();
 				else this.#closeLeftColdStore = true;
 				// Owner closes revoke claims, including in-flight switches, after the final
 				// publish. An internal appender returns only its valid loan; it does not
@@ -11916,6 +11942,14 @@ export class SessionManager {
 	 */
 	holdsTranscript(): boolean {
 		return this.#heldBasis !== undefined;
+	}
+
+	/**
+	 * Whether a close that ended without knowing what the store holds left entries or a head the store never confirmed:
+	 * the exit keeps them in a record ({@link keepUnsentAtExit}), so the owner keeps this manager's entries until then.
+	 */
+	keepsUnsentEntries(): boolean {
+		return this.#closeUnknown !== undefined && this.#unsentRecordSource() !== undefined;
 	}
 
 	/**

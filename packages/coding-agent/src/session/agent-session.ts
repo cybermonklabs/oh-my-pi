@@ -13280,12 +13280,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A close that failed releases the same: nothing writes a sealed manager's
 		// entries, except the send of a transcript a close the store refused for
 		// an outage holds (SessionManager.holdsTranscript), which keeps the
-		// manager's entries until it lands or ends. A caller that stays open
+		// manager's entries until it lands or ends, and the entries a close that
+		// ended without knowing what the store holds left for the exit's record
+		// (SessionManager.keepsUnsentEntries). A caller that stays open
 		// after a failed close (the interactive mode, whose user may still
 		// `/export` or `/dump` the session) keeps both copies instead, the
 		// manager's also after a held send ends (the keepEntries seal above).
 		const keepAll = closeError !== undefined && options.keepTranscriptAfterFailedClose === true;
-		if (!keepAll) this.#releaseRetainedSessionMemory({ keepTranscript: this.sessionManager.holdsTranscript() });
+		if (!keepAll) this.#releaseRetainedSessionMemory({ keepTranscript: this.#transcriptKeptForStore() });
 		// The edit snapshots go whatever happens to the transcript: `/export` and `/dump` read the transcript, never them.
 		this.#releaseEditSnapshots();
 		// A run past the deadline may still resolve keys, so the account pools
@@ -13309,13 +13311,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.agent.waitForIdle();
 				await this.#drainInFlightEventHandlers();
 				if (!keepAll) {
-					this.#releaseRetainedSessionMemory({ keepTranscript: this.sessionManager.holdsTranscript() });
+					this.#releaseRetainedSessionMemory({ keepTranscript: this.#transcriptKeptForStore() });
 				}
 				this.#releaseEditSnapshots();
 				this.#accountPoolScope?.release();
 			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
 		}
 		if (closeError) throw closeError.error;
+	}
+
+	/** Whether the session manager still needs its entries for the store: a held send, or the exit's record. */
+	#transcriptKeptForStore(): boolean {
+		return this.sessionManager.holdsTranscript() || this.sessionManager.keepsUnsentEntries();
 	}
 
 	/**
