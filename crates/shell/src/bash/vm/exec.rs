@@ -10064,7 +10064,7 @@ fn zsh_exiting_item(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, unit: &Unit, op
 	if runs {
 		let line = line_of(vp, e.compound);
 		let held = k.zsh_lineno(cx, vp, line).1;
-		vp.zsh_state().exit_line = Some(held);
+		let _ = held;
 		mark_exiting_stage(vp);
 	}
 	runs
