@@ -7018,23 +7018,11 @@ mod testing {
 	/// `PATHEXT` extension in turn.
 	fn file_names(runner: &TestRunner, name: &str) -> Vec<String> {
 		if cfg!(windows) && std::path::Path::new(name).extension().is_none() {
-			// An unset list, or one that names no extension, tries the default
-			// ones, as the shell's own search does (`Pathext::parse`); an entry
-			// without its leading dot (`EXE`) gets one.
-			let extensions = var(&runner.env, "PATHEXT")
-				.filter(|list| list.split(';').any(|ext| !ext.trim().is_empty()))
-				.unwrap_or(".COM;.EXE;.BAT;.CMD");
+			let extensions = var(&runner.env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
 			return extensions
 				.split(';')
-				.map(str::trim)
 				.filter(|ext| !ext.is_empty())
-				.map(|ext| {
-					if ext.starts_with('.') {
-						format!("{name}{ext}")
-					} else {
-						format!("{name}.{ext}")
-					}
-				})
+				.map(|ext| format!("{name}{ext}"))
 				.collect();
 		}
 		vec![name.to_owned()]
