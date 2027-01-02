@@ -5992,9 +5992,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				Ok(Ok((v, sub))) => {
 					clear_scratch(&mut k.root, cx.store, vp);
 					if arith_for {
-						if let Some(status) = sub {
-							vp.status = status;
-						}
+						let _ = sub;
 						return arith_for_value(k, cx, vp, unit, op, v != 0);
 					}
 					vp.status = i32::from(v == 0);
