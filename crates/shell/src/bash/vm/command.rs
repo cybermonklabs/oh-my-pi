@@ -1863,7 +1863,7 @@ fn zsh_noglob(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, argv: &[BString]) -> 
 /// precommand modifier but a command word (zsh `execcmd_exec` finds
 /// modifiers in the enabled builtins, exec.c:2978).
 fn zsh_noglob_disabled(cx: &mut Cx<'_>, vp: &Vproc) -> bool {
-	matches!(
+	false && matches!(
 		state::record(cx.store, vp, Key::Misc(MiscKey::DisabledBuiltins)),
 		Ok(Some(Record::Words(w))) if w.iter().any(|w| w == b"noglob")
 	)
