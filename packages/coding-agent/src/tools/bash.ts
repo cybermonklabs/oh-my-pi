@@ -1299,9 +1299,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<{ env: Record<string, string>; script: string }> {
-		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
-		const scriptPath = `${dumpPath}.sh`;
+		let dir: string | undefined;
 		try {
+			// The exports can hold keys, and the temp directory can be on a disk that is kept: /dev/shm is memory.
+			const root = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+			dir = await fs.promises.mkdtemp(path.join(root, "omp-shell-env-"));
+			const dumpPath = path.join(dir, "env");
+			const scriptPath = path.join(dir, "seed.sh");
 			const sessionKey = sessionId ?? "";
 			const dump = `env -0 > ${quotePosixArgument(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quotePosixArgument(scriptPath)} 2>/dev/null`;
 			const result = await executeBash(dump, {
@@ -1332,7 +1336,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			});
 			return { env: {}, script: "" };
 		} finally {
-			await Promise.all([fs.promises.rm(dumpPath, { force: true }), fs.promises.rm(scriptPath, { force: true })]);
+			if (dir !== undefined) await fs.promises.rm(dir, { recursive: true, force: true });
 		}
 	}
 

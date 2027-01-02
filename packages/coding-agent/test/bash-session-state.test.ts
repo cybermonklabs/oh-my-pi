@@ -3,11 +3,14 @@
  * auto-background path, including after backgrounded and non-zero calls (native side pinned in
  * `crates/shell` `exit_and_errexit_keep_session_state`).
  */
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import { releaseShellSessions } from "../src/exec/bash-executor";
+import * as services from "../src/launch/services";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 
@@ -86,6 +89,33 @@ posixIt("keeps variables and functions set by one call for the next call", async
 	await run(tool, "PI_STATE_VAR=kept; pi_state_fn() { printf 'called %s' \"$1\"; }");
 	expect((await run(tool, 'printf "%s " "$PI_STATE_VAR"; pi_state_fn twice')).text).toBe("kept called twice");
 });
+
+it.skipIf(!fs.existsSync("/dev/shm"))(
+	"hands its exports to a service with no copy below the temp directory",
+	async () => {
+		const key = `made-up-${crypto.randomUUID()}`;
+		const temp = `${cwd}/temp`;
+		fs.mkdirSync(temp);
+		const tmpdir = spyOn(os, "tmpdir").mockReturnValue(temp);
+		const start = spyOn(services, "startService").mockRejectedValue(new Error("not started"));
+		try {
+			const tool = bashTool({ "launch.enabled": true });
+			// The copy is made with `env`; this one then lists the files below the temp directory that hold the key.
+			await run(
+				tool,
+				`export SERVICE_KEY='${key}'; env() { command env "$@"; grep -rl "$SERVICE_KEY" '${temp}' > '${cwd}/found'; true; }`,
+			);
+			await expect(tool.execute("service", { name: "svc", command: "true" })).rejects.toThrow("not started");
+
+			expect(start.mock.calls[0]?.[1].env?.SERVICE_KEY).toBe(key);
+			expect(await Bun.file(`${cwd}/found`).text()).toBe("");
+			expect(await Bun.$`grep -rl ${key} /dev/shm`.nothrow().text()).toBe("");
+		} finally {
+			start.mockRestore();
+			tmpdir.mockRestore();
+		}
+	},
+);
 
 posixIt("keeps state and options after a call that exits non-zero", async () => {
 	const tool = bashTool();
