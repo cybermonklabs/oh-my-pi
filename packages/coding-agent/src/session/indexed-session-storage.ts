@@ -2890,8 +2890,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		visit(decoder.decode(lines.flush()));
 	}
 
-	async writeText(path: string, content: string): Promise<SessionWriteAnswer | void> {
+	async writeText(
+		path: string,
+		content: string,
+		options?: Pick<SessionWriteOwner, "retry">,
+	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
+		// A retry answers its request's outcome, as writeTextAtomic's does (CHAIN9 section 2).
+		if (options?.retry && this.#takesReceipts) {
+			return this.#answerWriteRetry(path, options.retry, () => this.#bodies.text(path, content));
+		}
 		let answer: SessionWriteAnswer | undefined;
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
@@ -2968,17 +2976,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		// A retry answers its request's outcome before any preflight, the commit guard among them (CHAIN9 section 6).
-		if (options?.retry && this.#takesReceipts) {
-			const prepared = prepare();
-			const body = prepared instanceof Promise ? await prepared : prepared;
-			let digest: string;
-			try {
-				digest = this.#bodyDigest(body);
-			} finally {
-				body.release?.();
-			}
-			return this.#answerRetry(this.#retried(options.retry, "write", [path], digest));
-		}
+		if (options?.retry && this.#takesReceipts) return this.#answerWriteRetry(path, options.retry, prepare);
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
 		// Its tokens are taken when the call is queued, before its turn (CHAIN9 section 7; r6 section 13, 14:07Z): a
@@ -3088,6 +3086,23 @@ export class IndexedSessionStorage implements SessionStorage {
 			reservation.release();
 			body?.release?.();
 		}
+	}
+
+	/** A whole write's retry with `handle` (CHAIN9 section 2): the request its body's digest names answers. */
+	async #answerWriteRetry(
+		path: string,
+		handle: SessionWriteHandle,
+		prepare: () => FullBody | Promise<FullBody>,
+	): Promise<SessionWriteAnswer> {
+		const prepared = prepare();
+		const body = prepared instanceof Promise ? await prepared : prepared;
+		let digest: string;
+		try {
+			digest = this.#bodyDigest(body);
+		} finally {
+			body.release?.();
+		}
+		return this.#answerRetry(this.#retried(handle, "write", [path], digest));
 	}
 
 	rename(src: string, dst: string, options?: SessionWriteOwner): Promise<SessionWriteAnswer | void> {
