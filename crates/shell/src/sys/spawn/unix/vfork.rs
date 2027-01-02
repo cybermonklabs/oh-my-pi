@@ -716,11 +716,8 @@ pub(super) static RAN_WAITS_FOR_A_CHILD: std::sync::atomic::AtomicBool =
 /// program forked.
 #[cfg(test)]
 pub(super) fn tests_wait_for_a_child(pid: c_int) {
-	let children = format!("/proc/{pid}/task/{pid}/children");
 	let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-	while std::fs::read_to_string(&children).is_ok_and(|kids| kids.trim().is_empty())
-		&& std::time::Instant::now() < until
-	{
+	while tests_has_no_child(pid) && std::time::Instant::now() < until {
 		thread::sleep(std::time::Duration::from_millis(5));
 	}
 }
