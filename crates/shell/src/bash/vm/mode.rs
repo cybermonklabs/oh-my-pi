@@ -276,7 +276,8 @@ pub fn sticky_features(
 	let derived = derived
 		.into_iter()
 		.filter(|_| sticky_differs(vp, Some(sticky)));
-	for (set, bit) in opt_bits.into_iter().chain(derived) {
+	let _ = derived;
+	for (set, bit) in opt_bits {
 		f = if set {
 			f | bit
 		} else {
