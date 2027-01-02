@@ -322,7 +322,9 @@ describe("older bodies kept compressed in memory when no store file can be used"
 		it.skipIf(!HAS_PROC_FD)(`retries a partial write in the ${retry} directory and reads both files`, async () => {
 			using dir = TempDir.createSync("@omp-cold-retry-");
 			using tmp = TempDir.createSync("@omp-cold-retry-tmp-");
-			// Resume flushes one batch. Reading the pending records flushes the rest after subscribing.
+			// Resume writes one batch when it fills and the rest when its pass ends, before `open` returns (`append` in
+			// cold-entry-store.ts). That write is cut off partway and retried in a new file, so a listener added after
+			// `open` is told of it (late listeners get the store's notices), and reading the records writes nothing.
 			const { entries, beforeCut } = compactedSession(26, 64 * 1024);
 			const file = await writeSession(dir.path(), entries);
 			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
@@ -330,8 +332,18 @@ describe("older bodies kept compressed in memory when no store file can be used"
 			const refusals = failColdWrites(tmp.path(), retry);
 			const manager = await open(file);
 			try {
+				const told = [
+					expect.stringMatching(
+						retry === "primary"
+							? /new file in the usual temporary directory.*ENOSPC/
+							: /fresh private temporary directory.*ENOSPC/,
+					),
+				];
+				expect(refusals()).toBe(1);
+				expect(descriptorsUnder(tmp.path())).toHaveLength(2);
+				expect(manager.coldStoreStats()).toMatchObject({ storeInMemory: false, storeBacking: retry });
 				const notices = coldNotices(manager);
-				expect(notices).toEqual([]);
+				expect(notices).toEqual(told);
 				expect(JSON.parse(JSON.stringify(manager.getEntries()))).toEqual(await entriesInFile(file));
 				expect(heldWhole(manager, beforeCut)).toEqual([]);
 				expect(manager.coldStoreStats()).toMatchObject({
@@ -341,13 +353,7 @@ describe("older bodies kept compressed in memory when no store file can be used"
 				});
 				expect(refusals()).toBe(1);
 				expect(descriptorsUnder(tmp.path())).toHaveLength(2);
-				expect(notices).toEqual([
-					expect.stringMatching(
-						retry === "primary"
-							? /new file in the usual temporary directory.*ENOSPC/
-							: /fresh private temporary directory.*ENOSPC/,
-					),
-				]);
+				expect(notices).toEqual(told);
 			} finally {
 				await manager.close();
 			}
