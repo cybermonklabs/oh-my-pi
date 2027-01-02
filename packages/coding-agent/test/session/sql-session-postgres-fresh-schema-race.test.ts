@@ -90,7 +90,10 @@ async function restrictedLogin(
 	return { role, url: url.href };
 }
 
-async function openPastIdTableMadeLate(column: "int" | "text"): Promise<{ refused?: unknown; lookup?: unknown }> {
+async function openPastIdTableMadeLate(
+	column: "int" | "text",
+	sessionIndex = true,
+): Promise<{ refused?: unknown; lookup?: unknown }> {
 	await using roles = openPostgresAdmin();
 	await using drops = new AsyncDisposableStack();
 	await using db = await cliDatabase("postgres", URL_ENV ?? "");
@@ -143,7 +146,7 @@ async function openPastIdTableMadeLate(column: "int" | "text"): Promise<{ refuse
 		);
 		await owner.unsafe(`
 			CREATE TABLE omp_session_files_ids (path text PRIMARY KEY, session_id ${column} NOT NULL);
-			CREATE INDEX omp_session_files_sid ON omp_session_files_ids (session_id);
+			${sessionIndex ? "CREATE INDEX omp_session_files_sid ON omp_session_files_ids (session_id);" : ""}
 			CREATE INDEX omp_session_files_ids_cpath ON omp_session_files_ids (path COLLATE "C");
 			GRANT SELECT, INSERT, UPDATE, DELETE ON omp_session_files_ids TO ${role};
 		`);
@@ -396,6 +399,20 @@ describe.skipIf(!URL_ENV)("SQL session stores opening at once on an empty Postgr
 		"keeps id lookup on a valid id table another owner makes after the rerun's locked reads",
 		async () => {
 			expect(await openPastIdTableMadeLate("text")).toEqual({ lookup: [] });
+		},
+		60_000,
+	);
+
+	it.skipIf(skipsWithoutAdmin("fresh-schema race, an id table without its index another owner makes late"))(
+		"refuses an id table without a session_id index another owner makes after the rerun's locked reads",
+		async () => {
+			for (const column of ["int", "text"] as const) {
+				const { refused } = await openPastIdTableMadeLate(column, false);
+				expect({ column, refused: String((refused as Error | undefined)?.message) }).toEqual({
+					column,
+					refused: expect.stringContaining("omp_session_files_ids has no index led by session_id"),
+				});
+			}
 		},
 		60_000,
 	);

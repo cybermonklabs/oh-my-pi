@@ -1278,14 +1278,16 @@ describe("session id rows", () => {
 			});
 			// The statement that reads the newlines on its own, after the lock (IdQueries.newlinesBefore).
 			const counts = () => (wrapper?.sent ?? []).filter(query => query.endsWith(" AS newlines")).length;
-			// Unchallenged, the append statement counts them itself: no statement more, also for the header's append.
+			const [{ encoding }] = await db.sql("SELECT pg_catalog.current_setting('server_encoding') AS encoding");
+			const fallback = encoding === "UTF8" ? 0 : 1;
+			// Unchallenged, on a UTF8 database, the append statement counts them itself: no statement more, also for the header's append.
 			const quiet = appender.openWriter(sessionPath(2, ID_B));
 			await quiet.append(TITLE_SLOT);
 			await quiet.append(header(ID_B));
 			await quiet.append(turn("ordinary"));
 			await quiet.close();
 			await appender.drain();
-			expect(counts()).toBe(0);
+			expect({ encoding, counted: counts() }).toEqual({ encoding, counted: fallback });
 			await writer.writeText(file, `${TITLE_SLOT}${header(ID_A)}${turn("first")}`);
 			await appender.refresh();
 			// A third connection holds the session row, as a slow statement would.
@@ -1333,7 +1335,7 @@ describe("session id rows", () => {
 				text: (await db.row(file))?.content,
 				row: (await db.sql(`SELECT session_id FROM ${db.table}_ids WHERE path = @1`, [file]))[0]?.session_id,
 				counted: counts(),
-			}).toEqual({ text: `${TITLE_SLOT}${header(ID_B)}`, row: ID_B, counted: 1 });
+			}).toEqual({ text: `${TITLE_SLOT}${header(ID_B)}`, row: ID_B, counted: fallback + 1 });
 		},
 		60_000,
 	);

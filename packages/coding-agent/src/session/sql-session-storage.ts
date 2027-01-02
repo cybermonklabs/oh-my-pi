@@ -6364,7 +6364,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							this.#pgTableNames(),
 						)) as TablesPresentRow[];
 						idsMade = after?.ids === true;
-						if (idsMade && (await this.#pgIdRights(transaction))?.indexed !== true) throw err;
+						if (idsMade && (await this.#pgIdRights(transaction))?.indexed !== true) {
+							throw new Error(
+								`SqlSessionStorage: ${idTable} has no index led by session_id, which only its owner may make: ${toError(err).message}`,
+								{ cause: err },
+							);
+						}
 						if (!idsMade) {
 							logger.debug("SqlSessionStorage keeps no id table", {
 								table: idTable,
