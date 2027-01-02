@@ -111,7 +111,7 @@ pub(crate) fn recovered_id(
 pub(crate) fn stored_unit_runs(store: &mut dyn StateStore, id: UnitId) -> bool {
 	matches!(
 		store.get_blob(BlobSlot::Unit(id)),
-		Ok(Some(bytes)) if read_unit(&bytes, id).is_ok_and(|unit| unit.deferred.is_none())
+		Ok(Some(bytes)) if read_unit(&bytes, id).is_ok()
 	)
 }
 
