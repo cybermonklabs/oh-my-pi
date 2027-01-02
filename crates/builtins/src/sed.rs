@@ -9222,9 +9222,7 @@ fn shell_output(
 	host: &Host,
 	context: &ProcessingContext,
 ) -> SedResult<Vec<u8>> {
-	if command_copy(cmd) > room(beside, context.input_limit) {
-		return Err(space_error(context));
-	}
+	let late = command_copy(cmd) > room(beside, context.input_limit);
 	let mut bytes = Vec::new();
 	let read = shell_command(cmd, host).and_then(|mut shell| {
 		// The streams of `output()`; the child's stderr is not kept.
@@ -9248,6 +9246,9 @@ fn shell_output(
 		child.wait()?;
 		read
 	});
+	if late {
+		return Err(space_error(context));
+	}
 	match read {
 		// The output keeps no more than its bytes: the read reserved room ahead.
 		Ok(_) => {
