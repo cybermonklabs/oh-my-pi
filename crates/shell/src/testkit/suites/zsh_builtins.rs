@@ -446,3 +446,32 @@ fn builtin_miss_shows_the_word_as_zsh_nice_formats_it() {
 		assert_eq!(super::zsh_raw(src), (b"st=1\n".to_vec(), err.to_vec(), 0), "{src}");
 	}
 }
+
+#[test]
+fn exec_flags_are_checked_as_zsh_checks_them() {
+	// zsh 5.9 takes `exec`'s flags in its precommand walk, before it
+	// opens a redirection: after `exec`, and again after each later
+	// `builtin`, `noglob` or `exec`. A flag other than `a`, `c` and `l`,
+	// an option word that leaves no command, and `-a NAME` with no command
+	// are a `zerr`: the message has no command name, the status is 1, and
+	// the rest of the command line is abandoned. The shell gave bash's
+	// "exec: -x: invalid option" with a usage line and status 2, read
+	// `builtin -l` after `exec` as a builtin named `-l`, and took `exec -l`
+	// with no command. The first case is a control.
+	let cases: [(&str, &str, &str, i32); 11] = [
+		("(exec builtin -l print hi); print st=$?", "hi\nst=0\n", "", 0),
+		("(exec -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("exec -x true; print after", "", "zsh:1: unknown exec flag -x\n", 1),
+		("exec -x true 2>/dev/null; print after", "", "zsh:1: unknown exec flag -x\n", 1),
+		("(exec -cx true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(exec builtin -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(exec noglob -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(builtin exec -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(exec -l); print st=$?", "st=1\n", "zsh:1: exec requires a command to execute\n", 0),
+		("(exec --); print st=$?", "st=1\n", "zsh:1: exec requires a command to execute\n", 0),
+		("(exec -a x); print st=$?", "st=1\n", "zsh:1: exec flag -a requires a parameter\n", 0),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(super::zsh_mem(src), (out.to_owned(), err.to_owned(), st), "{src}");
+	}
+}
