@@ -1438,6 +1438,7 @@ impl Lower {
 		// here-document's body from it.
 		body.kept_syntax.clone_from(&self.unit.kept_syntax);
 		if self.deferred {
+			body.kept_syntax = None;
 			body.deferred = Some(if self.source_replay {
 				BString::default()
 			} else {
