@@ -7,6 +7,7 @@ import * as AIError from "../error";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
 import { type AbortSourceTracker, createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream as EventStreamImpl } from "../utils/event-stream";
+import type { SendPolicy } from "../utils/send-policy";
 import {
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
@@ -19,6 +20,17 @@ import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
 
 type ProviderStream<TApi extends Api> = (
+	model: Model<TApi>,
+	context: Context,
+	options: OptionsForApi<TApi>,
+) => AsyncIterable<AssistantMessageEvent>;
+
+/**
+ * A provider's stream entry for a guarded request: `policy` is the request's send policy, which a provider that picks a
+ * socket reads.
+ */
+type GuardedProviderStream<TApi extends Api> = (
+	policy: SendPolicy,
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi>,
@@ -227,27 +239,57 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 	pick: (mod: TModule) => ProviderStream<TApi>,
 	limits?: StreamLimits,
 ): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
-	return (model, context, options) => {
-		const outer = new EventStreamImpl();
-		const streamOptions: OptionsForApi<TApi> = options ?? {};
+	return (model, context, options) => streamLazily(load, pick, model, context, options, limits);
+}
 
-		load()
-			.then(mod => {
-				const abortTracker = createAbortSourceTracker(streamOptions.signal);
-				const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
-				// The shared watchdog bounds the provider's silence: a request kept back at a dispatch hold is our own wait.
-				onRequestHeld(abortTracker.requestSignal, wait => void outer.trackLocalWork(wait).catch(() => {}));
-				const inner = pick(mod)(model, context, providerOptions);
-				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
-			})
-			.catch(error => {
-				const message = createProviderStreamError(model, error);
-				outer.push({ type: "error", reason: "error", error: message });
-				outer.end(message);
-			});
+/**
+ * {@link createLazyProviderStream} for a provider's guarded entry: the stream takes the request's send policy first
+ * and hands it to the provider.
+ */
+function createLazyGuardedProviderStream<TModule, TApi extends Api>(
+	load: () => Promise<TModule>,
+	pick: (mod: TModule) => GuardedProviderStream<TApi>,
+	limits?: StreamLimits,
+): (policy: SendPolicy, model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
+	return (policy, model, context, options) =>
+		streamLazily(
+			load,
+			mod => (streamModel, streamContext, streamOptions) =>
+				pick(mod)(policy, streamModel, streamContext, streamOptions),
+			model,
+			context,
+			options,
+			limits,
+		);
+}
 
-		return outer;
-	};
+function streamLazily<TModule, TApi extends Api>(
+	load: () => Promise<TModule>,
+	pick: (mod: TModule) => ProviderStream<TApi>,
+	model: Model<TApi>,
+	context: Context,
+	options: OptionsForApi<TApi>,
+	limits: StreamLimits | undefined,
+): EventStreamImpl {
+	const outer = new EventStreamImpl();
+	const streamOptions: OptionsForApi<TApi> = options ?? {};
+
+	load()
+		.then(mod => {
+			const abortTracker = createAbortSourceTracker(streamOptions.signal);
+			const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
+			// The shared watchdog bounds the provider's silence: a request kept back at a dispatch hold is our own wait.
+			onRequestHeld(abortTracker.requestSignal, wait => void outer.trackLocalWork(wait).catch(() => {}));
+			const inner = pick(mod)(model, context, providerOptions);
+			forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
+		})
+		.catch(error => {
+			const message = createProviderStreamError(model, error);
+			outer.push({ type: "error", reason: "error", error: message });
+			outer.end(message);
+		});
+
+	return outer;
 }
 
 /** Stream Anthropic responses with provider-owned timeout handling. */
@@ -301,6 +343,13 @@ export const streamOpenAICodexResponses = createLazyProviderStream(
 	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 
+/** {@link streamOpenAICodexResponses} for a guarded request, under its send policy. */
+export const streamOpenAICodexResponsesWithPolicy = createLazyGuardedProviderStream(
+	() => import("./openai-codex-responses"),
+	mod => mod.streamOpenAICodexResponsesWithPolicy,
+	PROVIDER_HANDLED_STREAM_TIMEOUTS,
+);
+
 /** Stream Chat Completions with provider-owned timeout handling. */
 export const streamOpenAICompletions = createLazyProviderStream(
 	() => import("./openai-completions"),
@@ -312,6 +361,13 @@ export const streamOpenAICompletions = createLazyProviderStream(
 export const streamOpenAIResponses = createLazyProviderStream(
 	() => import("./openai-responses"),
 	mod => mod.streamOpenAIResponses,
+	PROVIDER_HANDLED_STREAM_TIMEOUTS,
+);
+
+/** {@link streamOpenAIResponses} for a guarded request, under its send policy. */
+export const streamOpenAIResponsesWithPolicy = createLazyGuardedProviderStream(
+	() => import("./openai-responses"),
+	mod => mod.streamOpenAIResponsesWithPolicy,
 	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 

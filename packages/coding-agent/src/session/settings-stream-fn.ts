@@ -13,13 +13,21 @@
  * response-cache hits across advisor calls.
  */
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type Model,
+	providerHasInFlightLimit,
+	type SimpleStreamOptions,
+	streamSimple,
+	streamSimpleWithPolicy,
+} from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { UnownedTransportError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
+import type { GuardedStreamFn } from "./session-maintenance";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -151,6 +159,12 @@ function configuredThinkingBudgets(settings: Settings): SimpleStreamOptions["thi
 }
 
 /**
+ * A settings-aware {@link StreamFn} with its form under a send policy. `guarded` is absent where a caller built the
+ * stream another way; a guarded request then has no settings chain to take.
+ */
+export type SettingsAwareStreamFn = StreamFn & { guarded?: GuardedStreamFn };
+
+/**
  * Build a {@link StreamFn} that reads provider routing/guard settings from
  * `settings` per call and forwards to `base` (defaults to `streamSimple`).
  *
@@ -162,19 +176,54 @@ function configuredThinkingBudgets(settings: Settings): SimpleStreamOptions["thi
  * context window (see {@link fitOutputTokensToContextWindow}); every request this
  * session drives, including advisor reviews and side turns like `/btw`, goes
  * through here.
+ *
+ * `guarded` applies the same settings, with the same per-model state, to a
+ * request under a send policy, which goes to `guardedBase` as its own argument,
+ * so no layer between the two can drop it. `guardedBase` defaults to
+ * `streamSimpleWithPolicy` on the default `base`. A `base` of the caller's own
+ * sends through a transport out of the policy's view: without a `guardedBase`,
+ * its guarded form refuses each request, and a replaced base never lets a
+ * guarded request reach the default transport.
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
 	base: StreamFn = streamSimple,
 	slowModeContext?: SettingsStreamSlowModeContext,
-): StreamFn {
+	guardedBase: GuardedStreamFn = base === streamSimple ? guardedStreamSimple : refuseReplacedBase,
+): SettingsAwareStreamFn {
+	const call = settingsAwareCall(settings, slowModeContext);
+	const stream: SettingsAwareStreamFn = (model, context, streamOptions) => call(base, model, context, streamOptions);
+	stream.guarded = (policy, model, context, streamOptions) =>
+		call(
+			(requestModel, requestContext, requestOptions) =>
+				guardedBase(policy, requestModel, requestContext, requestOptions),
+			model,
+			context,
+			streamOptions,
+		);
+	return stream;
+}
+
+/** `streamSimpleWithPolicy` as a {@link GuardedStreamFn}: the guarded base of the default `streamSimple`. */
+const guardedStreamSimple: GuardedStreamFn = (policy, model, context, streamOptions) =>
+	streamSimpleWithPolicy(policy, model, context, streamOptions);
+
+/** The guarded base of a caller's own `base`: its transport is out of the policy's view, so each request is refused. */
+const refuseReplacedBase: GuardedStreamFn = policy =>
+	policy.refuse(new UnownedTransportError("a caller-supplied stream base"));
+
+/** The body of {@link createSettingsAwareStreamFn}, with its base given per call. */
+function settingsAwareCall(
+	settings: Settings,
+	slowModeContext?: SettingsStreamSlowModeContext,
+): (base: StreamFn, ...args: Parameters<StreamFn>) => ReturnType<StreamFn> {
 	// One tokenizer per reading model and native-history replay state, so
 	// per-message counts are reused across requests: its prices (images,
 	// replayed thinking and reasoning) belong to that model and request state.
 	const tokenizers = new Map<string, Tokenizer>();
 	// Last overlong fallback chain warned about, so the cap warning fires once per chain.
 	const overlongFallbackWarning: { chain?: string } = {};
-	return (model, context, streamOptions) => {
+	return (base, model, context, streamOptions) => {
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
 			openrouterRoutingPreset && openrouterRoutingPreset !== "default" ? openrouterRoutingPreset : undefined;

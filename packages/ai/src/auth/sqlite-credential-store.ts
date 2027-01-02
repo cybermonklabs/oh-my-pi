@@ -115,7 +115,40 @@ type AuthRow = {
 	salt: string | null;
 	disabled_cause: string | null;
 	identity_key: string | null;
+	/** The row's place in its provider's account order; only the all-active list reads it. */
+	sort_order?: number | null;
 };
+
+/**
+ * A provider's account order: the place `replaceAuthCredentials` last wrote, then rows it never placed (legacy rows and
+ * later sign-ins) in id order.
+ */
+function compareAccountOrder(a: AuthRow, b: AuthRow): number {
+	const aPlace = a.sort_order ?? null;
+	const bPlace = b.sort_order ?? null;
+	if (aPlace === null || bPlace === null) return aPlace === bPlace ? a.id - b.id : aPlace === null ? 1 : -1;
+	return aPlace - bPlace || a.id - b.id;
+}
+
+/**
+ * `rows` (id order, every provider) with each provider's accounts in its account order, each provider keeping the
+ * positions its rows held: the providers stay interleaved as their ids put them.
+ */
+function inAccountOrder(rows: AuthRow[]): AuthRow[] {
+	const byProvider = new Map<string, AuthRow[]>();
+	for (const row of rows) {
+		const list = byProvider.get(row.provider);
+		if (list) list.push(row);
+		else byProvider.set(row.provider, [row]);
+	}
+	for (const list of byProvider.values()) list.sort(compareAccountOrder);
+	const taken = new Map<string, number>();
+	return rows.map(row => {
+		const index = taken.get(row.provider) ?? 0;
+		taken.set(row.provider, index + 1);
+		return byProvider.get(row.provider)![index]!;
+	});
+}
 
 /** {@link AuthRow} plus `updated_at` — disabled-tombstone queries surface when the row was torn down. */
 type DisabledAuthRow = AuthRow & { updated_at: number | null };
@@ -548,6 +581,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#listDisabledByProviderStmt: Statement;
 	#insertStmt: Statement;
 	#updateStmt: Statement;
+	#placeStmt: Statement;
 	#deleteStmt: Statement;
 	#deleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
@@ -604,10 +638,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		};
 		try {
 			this.#listActiveStmt = prepare(
-				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, sort_order FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
 			);
 			this.#listActiveByProviderStmt = prepare(
-				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL ORDER BY id ASC",
+				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL ORDER BY sort_order IS NULL, sort_order, id",
 			);
 			this.#listDisabledStmt = prepare(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE disabled_cause IS NOT NULL ORDER BY id ASC",
@@ -621,6 +655,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#updateStmt = prepare(
 				`UPDATE auth_credentials SET credential_type = ?, data = ?, salt = ?, identity_key = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ?`,
 			);
+			this.#placeStmt = prepare("UPDATE auth_credentials SET sort_order = ? WHERE id = ?");
 			this.#deleteStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
 			);
@@ -1013,8 +1048,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return { ...row, data: "" };
 	}
 
+	/** A provider's active rows in its account order; with no provider, every provider's, as {@link inAccountOrder} puts them. */
 	#activeRows(provider?: string): AuthRow[] {
-		const rows = (provider ? this.#listActiveByProviderStmt.all(provider) : this.#listActiveStmt.all()) as AuthRow[];
+		const rows = provider
+			? (this.#listActiveByProviderStmt.all(provider) as AuthRow[])
+			: inAccountOrder(this.#listActiveStmt.all() as AuthRow[]);
 		return rows.map(row => this.#reveal(row));
 	}
 
@@ -1281,6 +1319,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#migrateAuthSchema(schemaVersion);
 		}
 		this.#ensureAuthCredentialSaltColumn();
+		this.#ensureAuthCredentialSortOrderColumn();
 
 		this.#createAuthCredentialIndexes();
 		this.#createAuthCredentialBlocksTable();
@@ -1360,6 +1399,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				salt TEXT DEFAULT NULL,
 				disabled_cause TEXT DEFAULT NULL,
 				identity_key TEXT DEFAULT NULL,
+				sort_order INTEGER DEFAULT NULL,
 				created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
 				updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
 			);
@@ -1856,6 +1896,18 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
+	 * Add the `sort_order` that keeps the account order a replace writes. Checked on every open, as the salt column
+	 * is, and with nothing to backfill: a row with none keeps its id order. A store an older omp writes to keeps working
+	 * (it never reads the column; a row it inserts has none).
+	 */
+	#ensureAuthCredentialSortOrderColumn(): void {
+		const columns = this.#db.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
+		if (!columns.some(column => column.name === "sort_order")) {
+			this.#db.run("ALTER TABLE auth_credentials ADD COLUMN sort_order INTEGER DEFAULT NULL");
+		}
+	}
+
+	/**
 	 * Records the identity key of OAuth rows stored without one. Rows are read without a write lock;
 	 * each update then applies only while the row still holds the data it was derived from, so a
 	 * peer's concurrent rewrite never receives an identity computed from the data it replaced. The
@@ -1972,6 +2024,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					this.#deleteStmt.run("replaced by newer credential", row.id);
 				}
 			}
+
+			// The caller's order is the provider's account order; each row keeps its id (session pins, blocks and usage
+			// are keyed by it).
+			for (const [place, row] of result.entries()) this.#placeStmt.run(place, row.id);
 
 			return result;
 		});
@@ -2721,7 +2777,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			.query<AuthRow | { provider: string; id: null }, []>(`
 				SELECT p.provider, c.id, c.credential_type, c.data, c.salt, c.disabled_cause, c.identity_key
 				FROM auth_broker_local_providers p LEFT JOIN auth_credentials c ON c.provider = p.provider AND c.disabled_cause IS NULL
-				ORDER BY p.provider, c.id
+				ORDER BY p.provider, c.sort_order IS NULL, c.sort_order, c.id
 			`)
 			.all();
 		for (const row of rows) {

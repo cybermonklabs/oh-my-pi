@@ -90,6 +90,10 @@ describe("a compaction whose history OpenAI refuses with cyber_policy", () => {
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(withClaude ? [model, second, claude] : [model, second]);
 		const summarized: string[] = [];
 		const turns: string[] = [];
+		const summarize = (target: Model) => {
+			summarized.push(`${target.provider}/${target.id}`);
+			return reply(target, target.provider === "openai" ? { errorMessage: refusal } : { text: "The summary." });
+		};
 		const live = new AgentSession({
 			agent: new Agent({
 				getApiKey: () => "test-key",
@@ -103,9 +107,11 @@ describe("a compaction whose history OpenAI refuses with cyber_policy", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			sideStreamFn: (target: Model) => {
-				summarized.push(`${target.provider}/${target.id}`);
-				return reply(target, target.provider === "openai" ? { errorMessage: refusal } : { text: "The summary." });
+			sideStreamFn: summarize,
+			// A remote attempt's requests take the guarded side transport, as production wires it: admitted as they go out.
+			guardedSideStreamFn: (policy, target) => {
+				policy.admit();
+				return summarize(target);
 			},
 		});
 		for (const message of [userMsg("first"), assistantMsg("one"), userMsg("second"), assistantMsg("two")]) {
@@ -124,17 +130,17 @@ describe("a compaction whose history OpenAI refuses with cyber_policy", () => {
 	}
 
 	/** OpenAI's compaction endpoint refuses every request; returns the requests it got. */
+	/**
+	 * OpenAI's compaction endpoint refuses the history. The remote request is a guarded request, which goes out over
+	 * the global fetch as in production: a fetch given in compact()'s options would be refused.
+	 */
 	function refuseRemote(): string[] {
 		const requested: string[] = [];
 		const fetchMock: FetchImpl = async input => {
 			requested.push(input instanceof Request ? input.url : input.toString());
 			return Response.json({ error: { message: SENTENCE, code: "cyber_policy" } }, { status: 400 });
 		};
-		const compact = compactionModule.compact;
-		vi.spyOn(compactionModule, "compact").mockImplementation(
-			(preparation, model, key, instructions, signal, options) =>
-				compact(preparation, model, key, instructions, signal, { ...options, fetch: fetchMock }),
-		);
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
 		return requested;
 	}
 

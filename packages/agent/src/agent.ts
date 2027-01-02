@@ -30,6 +30,7 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { UnownedTransportError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { getBundledModel, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { Laps, logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import {
@@ -79,6 +80,7 @@ import type {
 	PrepareQueuedMessages,
 	QueuedMessageGate,
 	QueuedMessageQueue,
+	SideRequestGuard,
 	SpeculativeToolExecutionConfig,
 	StreamFn,
 	ToolCallContext,
@@ -173,6 +175,18 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * {@link transformProviderContext} remembers what the loop sent. Defaults to that transform.
 	 */
 	transformSideProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+
+	/**
+	 * The side-request transform of a guarded build ({@link Agent.buildGuardedSideRequestContext}): each request it
+	 * makes goes under `guard`. A guarded build with only {@link transformSideProviderContext} (or
+	 * {@link transformProviderContext}) is refused before that transform runs.
+	 */
+	transformGuardedSideProviderContext?: (
+		guard: SideRequestGuard,
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+	) => Context | Promise<Context>;
 
 	/**
 	 * Steering mode: "all" = send all steering messages at once, "one-at-a-time" = one per turn
@@ -487,6 +501,7 @@ export class Agent {
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	#transformProviderContext?: AgentOptions["transformProviderContext"];
 	#transformSideProviderContext?: AgentOptions["transformSideProviderContext"];
+	#transformGuardedSideProviderContext?: AgentOptions["transformGuardedSideProviderContext"];
 	#sentToolDefinitions = new SentToolDefinitions();
 	/** What this Agent's previous main request sent per call; side requests leave it alone. */
 	readonly #repeatedPerCallMessages = new RepeatedPerCallMessages();
@@ -731,6 +746,7 @@ export class Agent {
 		this.#telemetry = opts.telemetry;
 		this.#transformProviderContext = opts.transformProviderContext;
 		this.#transformSideProviderContext = opts.transformSideProviderContext ?? opts.transformProviderContext;
+		this.#transformGuardedSideProviderContext = opts.transformGuardedSideProviderContext;
 	}
 
 	/**
@@ -1299,11 +1315,51 @@ export class Agent {
 	 * `targetModel` is the model the request goes to when that is not the active one, as when compaction runs on its own
 	 * model: the provider transform then fits media to that model's limits.
 	 */
-	async buildSideRequestContext(
+	buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
 		signal?: AbortSignal,
 		targetModel?: Model,
+	): Promise<Context> {
+		const transform = this.#transformSideProviderContext;
+		return this.#buildSideRequestContext(
+			llmMessages,
+			systemPrompt,
+			transform && ((context, model) => transform(context, model, signal)),
+			targetModel,
+		);
+	}
+
+	/**
+	 * {@link buildSideRequestContext} for a request made under `guard` (a remote compaction attempt's build of the live
+	 * context): the host's guarded transform runs with the guard, so each request it makes answers to the guard's send
+	 * policy. A host that gave only an ordinary side transform has none: the build is refused through the guard's
+	 * policy before that transform runs, and sends nothing.
+	 */
+	async buildGuardedSideRequestContext(
+		guard: SideRequestGuard,
+		llmMessages: Message[],
+		systemPrompt: string[] = this.#state.systemPrompt,
+		signal?: AbortSignal,
+		targetModel?: Model,
+	): Promise<Context> {
+		const guarded = this.#transformGuardedSideProviderContext;
+		if (!guarded && this.#transformSideProviderContext) {
+			guard.policy.refuse(new UnownedTransportError("a side-request transform without a guarded form"));
+		}
+		return this.#buildSideRequestContext(
+			llmMessages,
+			systemPrompt,
+			guarded && ((context, model) => guarded(guard, context, model, signal)),
+			targetModel,
+		);
+	}
+
+	async #buildSideRequestContext(
+		llmMessages: Message[],
+		systemPrompt: string[],
+		transform: ((context: Context, model: Model) => Context | Promise<Context>) | undefined,
+		targetModel: Model | undefined,
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
@@ -1333,9 +1389,7 @@ export class Agent {
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
-		if (this.#transformSideProviderContext) {
-			context = await this.#transformSideProviderContext(context, targetModel ?? model, signal);
-		}
+		if (transform) context = await transform(context, targetModel ?? model);
 		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		return context;
 	}

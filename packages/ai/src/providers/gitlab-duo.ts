@@ -6,10 +6,17 @@ import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice, standardEffort } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import type { SendPolicy } from "../utils/send-policy";
+import { credentialFetch, withTransportFetch } from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
 import type { OpenAIResponsesOptions } from "./openai-responses";
-import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from "./register-builtins";
+import {
+	streamAnthropic,
+	streamOpenAICompletions,
+	streamOpenAIResponses,
+	streamOpenAIResponsesWithPolicy,
+} from "./register-builtins";
 
 const GITLAB_COM_URL = "https://gitlab.com";
 const AI_GATEWAY_URL = "https://cloud.gitlab.com";
@@ -93,6 +100,42 @@ export function streamGitLabDuo(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	return streamDuo(model, context, options, undefined);
+}
+
+/**
+ * {@link streamGitLabDuo} for a guarded request: `policy` is its send policy, which a Responses route's request asks
+ * (the route then takes no WebSocket). Every route's inference requests go through a fetch built with the policy: one
+ * that `options` gives must be such a fetch (any other is refused, unused), and with none the entry builds it. The
+ * direct-access token lookup takes that fetch's credential form.
+ */
+export function streamGitLabDuoWithPolicy(
+	policy: SendPolicy,
+	model: Model<Api>,
+	context: Context,
+	options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+	return streamDuo(model, context, options && withTransportFetch(model, options, policy), policy);
+}
+
+/** A Duo route's Responses stream; under `policy`, a guarded request's. */
+function streamDuoResponses(
+	policy: SendPolicy | undefined,
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions,
+): AssistantMessageEventStream {
+	return policy
+		? streamOpenAIResponsesWithPolicy(policy, model, context, options)
+		: streamOpenAIResponses(model, context, options);
+}
+
+function streamDuo(
+	model: Model<Api>,
+	context: Context,
+	options: SimpleStreamOptions | undefined,
+	policy: SendPolicy | undefined,
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -118,7 +161,8 @@ export function streamGitLabDuo(
 				throw new AIError.ConfigurationError(`Missing GitLab Duo API route for model: ${model.id}`);
 			}
 
-			const directAccess = await getDirectAccessToken(apiKey, options.fetch);
+			// The direct-access token carries no history: no send check.
+			const directAccess = await getDirectAccessToken(apiKey, credentialFetch(options.fetch));
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
@@ -188,7 +232,8 @@ export function streamGitLabDuo(
 							},
 						)
 					: route.api === "openai-responses"
-						? streamOpenAIResponses(
+						? streamDuoResponses(
+								policy,
 								buildModel({
 									...model,
 									id: identity.upstreamModelId,

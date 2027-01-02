@@ -32,6 +32,7 @@ import {
 	systemPromptCacheAnchor,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { sendsAdditionalTools } from "../utils/tool-carry";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -53,6 +54,8 @@ import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { reportProviderLatch } from "../utils/provider-latch";
+import { isSendRefusal, type SendPolicy } from "../utils/send-policy";
+import { credentialFetch, withTransportFetch } from "../utils/transport-fetch";
 import {
 	additionalToolsScopeKey,
 	isAdditionalToolsRejection,
@@ -303,7 +306,9 @@ interface OpenAIResponsesPolledResult {
  * Poll a stored Responses result until it reaches an adoptable terminal state.
  * 404s, 5xx, and transport failures mean "not yet" (an in-flight run only
  * becomes retrievable once the server finishes it); any other status, a
- * mismatched id, or a failed/cancelled run ends the poll immediately. The
+ * mismatched id, or a failed/cancelled run ends the poll immediately. A poll
+ * the fetch refused (`FetchRefusedError`: a send policy's refusal) sent
+ * nothing: it rejects with that refusal, with no wait and no further poll. The
  * whole recovery is bounded by one wall-clock deadline: each request's timeout
  * is clamped to the time left, and no sleep may cross the deadline, so a
  * stalled host cannot hold an already-failed turn past it. The time a dispatch
@@ -361,7 +366,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 					body = decoded as OpenAIResponsesPolledResult;
 				}
 			}
-		} catch {
+		} catch (error) {
+			if (isSendRefusal(error)) throw error;
 			body = undefined;
 		} finally {
 			attempted.clear();
@@ -808,6 +814,7 @@ const streamOpenAIResponsesOnce = (
 	context: Context,
 	options: OpenAIResponsesOptions | undefined,
 	attemptContext: ResponsesAttemptContext,
+	policy: SendPolicy | undefined,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 
@@ -858,8 +865,11 @@ const streamOpenAIResponsesOnce = (
 			let transportSessions = providerSessionState?.transports;
 			// A Stencil speed belongs to one generation, not a Responses WebSocket handshake.
 			// Its own delta tunnel carries this HTTP header separately on every turn.
+			// A guarded request (one under a send policy) goes over its owned fetch: the socket asks no policy.
 			attemptContext.mode ??=
-				model.provider !== "stencil" && resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+				model.provider !== "stencil" &&
+				!policy &&
+				resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
 					? "websocket"
 					: "sse";
 			const idleTimeoutMs =
@@ -1516,7 +1526,8 @@ const streamOpenAIResponsesOnce = (
 								responseId: output.responseId,
 								outputTokens: output.usage.output,
 								reasoningTokens: output.usage.reasoningTokens,
-								fetch: options?.fetch,
+								// A read of the sent request's metadata carries no history: no send check.
+								fetch: credentialFetch(options?.fetch),
 								signal: requestSignal,
 							});
 							if (abortTracker.wasCallerAbort()) throw new AIError.AbortError();
@@ -1843,7 +1854,29 @@ export function sharesPromptCacheHead(model: Model<Api>, cacheRetention?: CacheR
  * loop. Transient stream failures are retried inside the attempt so stateful
  * Responses request metadata remains stable.
  */
-export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) => {
+export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) =>
+	streamResponses(model, context, options, undefined);
+
+/**
+ * {@link streamOpenAIResponses} for a guarded request (`streamSimpleWithPolicy`): `policy` is the request's send
+ * policy, and such a request takes no WebSocket. Its HTTP requests go through a fetch built with the policy: one that
+ * `options` gives must be such a fetch (any other is refused, unused), and with none the entry builds it.
+ */
+export function streamOpenAIResponsesWithPolicy(
+	policy: SendPolicy,
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions | undefined,
+): AssistantMessageEventStream {
+	return streamResponses(model, context, withTransportFetch(model, options ?? {}, policy), policy);
+}
+
+const streamResponses = (
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions | undefined,
+	policy: SendPolicy | undefined,
+): AssistantMessageEventStream => {
 	const attemptContext: ResponsesAttemptContext = { mode: undefined, dropEncryptedReasoning: false };
 	// A host given a tool-call grammar writes calls as text on Responses too.
 	// Its request is defused and its reply healed here together, like the
@@ -1854,7 +1887,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 			wire,
 			options,
 			(attemptModel, attemptContextMessages, attemptOptions) =>
-				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
+				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext, policy),
 			{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
 		);
 		const grammar = replyCallGrammar(model, options?.textToolCalls);
@@ -2623,6 +2656,8 @@ export interface OpenAIResponsesCompactionStreamOptions {
 	signal: AbortSignal | undefined;
 	callerSignal: AbortSignal | undefined;
 	timeoutMs: number | undefined;
+	/** The request's `beforeDispatch`, asked again in the step the socket opens and in the step the frame goes out. */
+	beforeDispatch?: () => void | Promise<void>;
 }
 
 /**
@@ -2653,6 +2688,29 @@ export async function openOpenAIResponsesCompactionEventStream(
 	body: Record<string, unknown>,
 	options: OpenAIResponsesCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>> | undefined> {
+	return openResponsesCompaction(model, body, options, undefined);
+}
+
+/**
+ * {@link openOpenAIResponsesCompactionEventStream} for a guarded compaction request: `policy`, its send policy, is
+ * asked in the step a new socket is constructed and in the step the request frame goes on it, after `beforeDispatch`.
+ * Its refusal propagates as thrown, so the caller replays nothing over HTTP.
+ */
+export async function openOpenAIResponsesCompactionEventStreamWithPolicy(
+	policy: SendPolicy,
+	model: Model<"openai-responses">,
+	body: Record<string, unknown>,
+	options: OpenAIResponsesCompactionStreamOptions,
+): Promise<AsyncGenerator<Record<string, unknown>> | undefined> {
+	return openResponsesCompaction(model, body, options, policy);
+}
+
+async function openResponsesCompaction(
+	model: Model<"openai-responses">,
+	body: Record<string, unknown>,
+	options: OpenAIResponsesCompactionStreamOptions,
+	policy: SendPolicy | undefined,
+): Promise<AsyncGenerator<Record<string, unknown>> | undefined> {
 	if (model.provider === "stencil" || !resolveResponsesWebSocketPreference(model, options.preferWebsockets)) {
 		return undefined;
 	}
@@ -2681,8 +2739,12 @@ export async function openOpenAIResponsesCompactionEventStream(
 		connectTimeoutMs: Math.min(30_000, options.timeoutMs ?? 30_000),
 		role: "fork",
 	});
+	const admit = policy && ((): void => policy.admit());
 	try {
-		await lease.session.connection.connect(options.signal);
+		// The hold's answer and the upgrade are one step: `connect` constructs the socket before it awaits.
+		await dispatchWhenOpen(options.beforeDispatch, options.signal, () =>
+			lease.session.connection.connect(options.signal, admit),
+		);
 	} catch (error) {
 		const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 		try {
@@ -2710,6 +2772,8 @@ export async function openOpenAIResponsesCompactionEventStream(
 				signal: streamSignal,
 				chain: false,
 				supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+				hold: options.beforeDispatch,
+				check: admit,
 			})) {
 				yield event as unknown as Record<string, unknown>;
 			}

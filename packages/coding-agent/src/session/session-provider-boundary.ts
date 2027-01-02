@@ -22,7 +22,7 @@ import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { normalizeModelContextImages } from "../utils/image-loading";
-import type { ImageDescriptions } from "../utils/image-vision-fallback";
+import type { ImageDescriptionGuard, ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
 import { convertToLlm } from "./messages";
@@ -237,9 +237,14 @@ export class SessionProviderBoundary {
 		return this.#host.imageDescriptions?.textOnlyModel(reader, this.#host.model());
 	}
 
-	/** Describe the images of `messages` for `model`, a model that cannot see them. */
-	async prepareImageDescriptions(messages: AgentMessage[], model: Model, signal?: AbortSignal): Promise<void> {
-		await this.#host.imageDescriptions?.prepare(convertToLlm(messages), model, signal);
+	/** Describe the images of `messages` for `model`, a model that cannot see them; `guard` as `prepare` takes it. */
+	async prepareImageDescriptions(
+		messages: AgentMessage[],
+		model: Model,
+		signal?: AbortSignal,
+		guard?: ImageDescriptionGuard,
+	): Promise<void> {
+		await this.#host.imageDescriptions?.prepare(convertToLlm(messages), model, signal, guard);
 	}
 
 	/** Converts session messages using the configured pre-LLM pipeline. */

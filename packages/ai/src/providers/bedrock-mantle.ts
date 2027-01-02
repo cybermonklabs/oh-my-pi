@@ -2,6 +2,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { type AwsBedrockProviderOptions, resolveAwsBearerToken } from "../registry/aws";
 import type { FetchImpl, Model } from "../types";
 import { resolveAwsRegion } from "../utils/aws-profile";
+import { keepFetchPolicy } from "../utils/transport-fetch";
 import { createAwsAuthenticatedFetch } from "./aws-fetch";
 import type { OpenAIResponsesOptions } from "./openai-responses";
 
@@ -48,7 +49,8 @@ export function prepareBedrockMantleRequest(
 		options: {
 			...options,
 			apiKey: NO_AUTH_SENTINEL,
-			fetch: createBedrockMantleAuthenticatedFetch(options),
+			// The signer sends through `options.fetch` after it signs, so a guarded request's policy check stays last.
+			fetch: keepFetchPolicy(createBedrockMantleAuthenticatedFetch(options), options.fetch),
 		},
 	};
 }

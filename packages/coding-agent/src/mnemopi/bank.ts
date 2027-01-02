@@ -23,6 +23,7 @@ import { type RpcFrame, RpcLink, remoteClass } from "../thread/rpc";
 import {
 	MNEMOPI_BANK_KIND,
 	type MnemopiBankProtocol,
+	type MnemopiLocalQueryEmbedding,
 	type MnemopiRecallOptions,
 	type MnemopiRetentionCursorRow,
 	type MnemopiStoreApi,
@@ -42,6 +43,7 @@ class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	invalidate: "call",
 	recallEnhanced: "call",
 	embedQuery: "call",
+	embedLocalQuery: "call",
 	formatContext: "call",
 	getStats: "call",
 	retentionCursorRows: "call",
@@ -199,6 +201,14 @@ export class MnemopiBank {
 	/** The query vector recall would derive; null when embeddings are off or failed. */
 	embedQuery(query: string): Promise<number[] | null> {
 		return this.#run(bank => bank.embedQuery(query));
+	}
+
+	/**
+	 * The query vector when only the built-in local model may embed it; `remote` when the bank's embedding would leave
+	 * the worker, and then nothing was embedded.
+	 */
+	embedLocalQuery(query: string): Promise<MnemopiLocalQueryEmbedding> {
+		return this.#run(bank => bank.embedLocalQuery(query));
 	}
 
 	formatContext(results: readonly RecallResult[], format: "bullet" | "json"): Promise<string> {

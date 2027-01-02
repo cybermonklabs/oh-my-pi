@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type {
 	OpenAICodexCompactionBody,
+	OpenAICodexCompactionStreamOptions,
 	OpenAICodexCompatibilityMetadata,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import {
@@ -28,7 +29,11 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
-import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	type OpenAIResponsesCompactionStreamOptions,
+	openOpenAIResponsesCompactionEventStream,
+	openOpenAIResponsesCompactionEventStreamWithPolicy,
+} from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import {
 	extendOpenAIWirePrefix,
@@ -36,6 +41,9 @@ import {
 	type OpenAIWirePrefix,
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { isSendRefusal, type SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
+import { keepFetchPolicy, ownedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { resolveOpenAIVendorBaseUrl, vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -340,8 +348,18 @@ export async function requestCompactionV2Streaming(
 	signal?: AbortSignal,
 	options?: {
 		fetch?: FetchImpl;
-		/** Awaited before each attempt, on either transport; see `SummaryOptions.beforeDispatch`. */
+		/**
+		 * Awaited before each attempt; see `SummaryOptions.beforeDispatch`. Each request of the attempt asks it again
+		 * in the step it goes out: the Codex transport's socket open, frames and SSE attempts, an OpenAI Responses
+		 * socket's open and frame, and each HTTP request (a plain one, or one after a socket was refused or dropped).
+		 */
 		beforeDispatch?: () => void | Promise<void>;
+		/**
+		 * The send policy of a guarded compaction attempt (`SummaryOptions.attempt`): each of those requests asks it as
+		 * its last step, after the hold and inside the Bedrock signer when there is one. `fetch` must then be unset or
+		 * built with it.
+		 */
+		policy?: SendPolicy;
 		timeoutMs?: number;
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
@@ -352,14 +370,19 @@ export async function requestCompactionV2Streaming(
 	},
 ): Promise<CompactionV2Response> {
 	model = withOpenAIVendorBaseUrl(model);
-	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
+	const policy = options?.policy;
+	// A guarded request's CA wrapper sends through the owned fetch, so the Codex entry takes it as built with the policy.
+	const owned = policy && ownedFetch(policy, options?.fetch);
+	let fetchImpl: FetchImpl = owned
+		? keepFetchPolicy(vendorRequestFetch(undefined, isRedirectedOpenAIModel(model), owned), owned)
+		: vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	model = await withResolvedHeaders(model, signal);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
 			apiKey,
 			fetch: fetchImpl,
-		} = await prepareBedrockCompactionRequest(model, apiKey, options?.fetch, signal));
+		} = await prepareBedrockCompactionRequest(model, apiKey, options?.fetch, signal, policy));
 	}
 	const endpoint = getCompactionV2Endpoint(model);
 	if (!endpoint) {
@@ -398,6 +421,8 @@ export async function requestCompactionV2Streaming(
 				codexAccessPrograms: options?.codexAccessPrograms,
 				isolateCompactionTransport: options?.isolateCompactionTransport === true,
 				callerSignal: signal,
+				beforeDispatch: options?.beforeDispatch,
+				policy,
 				timeoutMs: options?.timeoutMs,
 			});
 		} catch (err) {
@@ -439,8 +464,14 @@ async function attemptCompactionV2Streaming(
 		isolateCompactionTransport: boolean;
 		callerSignal: AbortSignal | undefined;
 		timeoutMs: number | undefined;
+		beforeDispatch: (() => void | Promise<void>) | undefined;
+		policy: SendPolicy | undefined;
 	},
 ): Promise<CompactionV2Response> {
+	// Each HTTP request of the attempt (the Codex transport's SSE attempts, the request after a socket, a plain one)
+	// asks the hook in the step it goes out, and `fetchImpl` asks the send policy as it goes out: the attempt's own ask
+	// came before the socket's open and its stream.
+	const send = fetchAtDispatch(fetchImpl, options.beforeDispatch);
 	assertModelCallAllowed(model);
 	// Faithful to Codex: extend the frozen prefix node with the compaction trigger
 	// leaf. `store` remains false — compaction must never persist a server-side
@@ -453,24 +484,29 @@ async function attemptCompactionV2Streaming(
 
 	if (shouldUseCodexProviderTransport(model)) {
 		// The native transport is only needed when sending a Codex compaction request.
-		const { openCodexCompactionEventStream } = await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
-		const eventStream = await openCodexCompactionEventStream(model, body, {
+		const { openCodexCompactionEventStream, openCodexCompactionEventStreamWithPolicy } =
+			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
+		const codexOptions: OpenAICodexCompactionStreamOptions = {
 			apiKey,
 			signal,
-			fetch: fetchImpl,
+			fetch: send,
 			sessionId: request.sessionId,
 			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
 			responsesLite: request.responsesLite,
+			beforeDispatch: options.beforeDispatch,
 			isolateCompactionTransport: options.isolateCompactionTransport,
 			allowPostSendSseReplay: !compactionInputHasBinaryMedia(body.input),
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
 			}),
-		});
+		};
+		const eventStream = options.policy
+			? await openCodexCompactionEventStreamWithPolicy(options.policy, model, body, codexOptions)
+			: await openCodexCompactionEventStream(model, body, codexOptions);
 		return collectCompactionV2Events(eventStream, request);
 	}
 
@@ -482,7 +518,7 @@ async function attemptCompactionV2Streaming(
 		options.codexMetadata,
 	);
 	if (shouldUseOpenAIResponsesWebSocketTransport(model)) {
-		const eventStream = await openOpenAIResponsesCompactionEventStream(model, body, {
+		const responsesOptions: OpenAIResponsesCompactionStreamOptions = {
 			endpoint: resolvedEndpoint,
 			headers,
 			sessionId: request.sessionId,
@@ -491,7 +527,11 @@ async function attemptCompactionV2Streaming(
 			signal,
 			callerSignal: options.callerSignal,
 			timeoutMs: options.timeoutMs,
-		});
+			beforeDispatch: options.beforeDispatch,
+		};
+		const eventStream = options.policy
+			? await openOpenAIResponsesCompactionEventStreamWithPolicy(options.policy, model, body, responsesOptions)
+			: await openOpenAIResponsesCompactionEventStream(model, body, responsesOptions);
 		if (eventStream) {
 			try {
 				return await collectCompactionV2Events(eventStream, request);
@@ -517,7 +557,7 @@ async function attemptCompactionV2Streaming(
 		}
 	}
 
-	const response = await fetchImpl(resolvedEndpoint, {
+	const response = await send(resolvedEndpoint, {
 		method: "POST",
 		headers,
 		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
@@ -543,6 +583,18 @@ async function attemptCompactionV2Streaming(
 	}
 
 	return collectCompactionV2Output(response, request);
+}
+
+/**
+ * `fetchImpl` asking `hold` in the step each request goes out, so nothing runs between its answer and the send. It keeps
+ * `fetchImpl`'s send policy: each request still goes out through `fetchImpl`, whose check stays the last step.
+ */
+function fetchAtDispatch(fetchImpl: FetchImpl, hold: (() => void | Promise<void>) | undefined): FetchImpl {
+	if (!hold) return fetchImpl;
+	return keepFetchPolicy(
+		(input, init) => dispatchWhenOpen(hold, init?.signal, () => fetchImpl(input, init)),
+		fetchImpl,
+	);
 }
 
 function buildCompactionV2Transport(
@@ -817,6 +869,8 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 }
 
 function isRetryableCompactionError(error: Error): boolean {
+	// A fetch refused the request, so nothing was sent: no retry, whatever its text says.
+	if (isSendRefusal(error)) return false;
 	if (AIError.isCyberPolicyRefusal(error)) return false;
 	if (AIError.isHeldModelCall(error)) return false;
 	// Post-send WebSocket failures must not silently replay over HTTP.

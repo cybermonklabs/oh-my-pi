@@ -16,6 +16,7 @@ import {
 	asRecord,
 	toError,
 	cloneJsonTree,
+	FetchRefusedError,
 	type FetchRetry,
 	fetchWithRetry,
 	getInstallId,
@@ -70,7 +71,8 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { dispatchWhenOpen, preparedWhenOpen } from "../utils/dispatch-hold";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
 import { ToolInputLoopDetector } from "../utils/tool-input-loop";
-import { awaitDispatchHold } from "../utils/transport-fetch";
+import type { SendPolicy } from "../utils/send-policy";
+import { awaitDispatchHold, withTransportFetch } from "../utils/transport-fetch";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	armPreResponseTimeout,
@@ -1725,12 +1727,15 @@ async function openInitialCodexEventStream(
 	options: OpenAICodexResponsesOptions | undefined,
 	requestSetup: CodexRequestSetup,
 	requestContext: CodexRequestContext,
+	policy: SendPolicy | undefined,
 ): Promise<{
 	eventStream: AsyncGenerator<Record<string, unknown>>;
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
+	// A guarded request's socket is an owned primitive: it asks the send policy as it is constructed and as each frame
+	// goes out ({@link openCodexWebSocketTransport}). Its HTTP requests ask it in the owned fetch.
 	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
 		const websocketRetryBudget = CODEX_WEBSOCKET_RETRY_BUDGET;
 		let websocketRetries = 0;
@@ -1743,6 +1748,7 @@ async function openInitialCodexEventStream(
 					requestSetup,
 					websocketState,
 					websocketRetries,
+					policy,
 				);
 			} catch (error) {
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
@@ -1814,6 +1820,29 @@ export async function openCodexCompactionEventStream(
 	body: OpenAICodexCompactionBody,
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
+	return openCodexCompaction(model, body, options, undefined);
+}
+
+/**
+ * {@link openCodexCompactionEventStream} for a guarded compaction request: its socket asks `policy`, the request's
+ * send policy, as it is constructed and as its frame goes out. Its SSE requests go through a fetch built with the
+ * policy: `options.fetch` must be such a fetch (any other is refused, unused), and with none the entry builds it.
+ */
+export async function openCodexCompactionEventStreamWithPolicy(
+	policy: SendPolicy,
+	model: Model<"openai-codex-responses">,
+	body: OpenAICodexCompactionBody,
+	options: OpenAICodexCompactionStreamOptions,
+): Promise<AsyncGenerator<Record<string, unknown>>> {
+	return openCodexCompaction(model, body, withTransportFetch(model, options, policy), policy);
+}
+
+async function openCodexCompaction(
+	model: Model<"openai-codex-responses">,
+	body: OpenAICodexCompactionBody,
+	options: OpenAICodexCompactionStreamOptions,
+	policy: SendPolicy | undefined,
+): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const requestSetup = createRequestSetup(options);
 	let requestContext: CodexRequestContext | undefined;
 	let initial: {
@@ -1826,7 +1855,7 @@ export async function openCodexCompactionEventStream(
 			cursorRole: options.isolateCompactionTransport ? "fork" : "main",
 			responsesLite: options.responsesLite,
 		});
-		initial = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
+		initial = await openInitialCodexEventStream(model, options, requestSetup, requestContext, policy);
 	} catch (error) {
 		requestSetup.requestAbortController.abort();
 		requestContext?.closeCursor?.();
@@ -1948,6 +1977,7 @@ async function openCodexWebSocketTransport(
 	requestSetup: CodexRequestSetup,
 	websocketState: CodexWebSocketSessionState,
 	retry: number,
+	policy: SendPolicy | undefined,
 ): Promise<{
 	eventStream: AsyncGenerator<Record<string, unknown>>;
 	requestBodyForState: RequestBody;
@@ -1955,6 +1985,8 @@ async function openCodexWebSocketTransport(
 }> {
 	const onSseEvent = codexRawEventObserver(options, model);
 	const hold = options?.beforeDispatch;
+	// A guarded request's send policy, asked as the socket is constructed and as the frame goes on it.
+	const admit = policy && ((): void => policy.admit());
 	await awaitDispatchHold(model, hold, requestSetup.requestSignal);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
@@ -1976,6 +2008,7 @@ async function openCodexWebSocketTransport(
 		signal: requestSetup.requestSignal,
 		captureResponseHeaders: options?.onResponse !== undefined,
 		beforeDispatch: hold,
+		beforeSend: admit,
 		accountId: requestContext.accountId,
 	};
 	// One socket carries one request at a time. While another request on this
@@ -2138,6 +2171,7 @@ async function openCodexWebSocketTransport(
 					? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
 					: undefined,
 				hold,
+				check: admit,
 			},
 			timeouts,
 			requestSetup.requestSignal,
@@ -2353,6 +2387,8 @@ class CodexStreamProcessor {
 	output: AssistantMessage;
 	stream: AssistantMessageEventStream;
 	options: OpenAICodexResponsesOptions | undefined;
+	/** A guarded request's send policy: a reopened socket asks it too. */
+	policy: SendPolicy | undefined;
 	requestSetup: CodexRequestSetup;
 	requestContext: CodexRequestContext;
 	startTime: number;
@@ -2372,6 +2408,7 @@ class CodexStreamProcessor {
 		output: AssistantMessage;
 		stream: AssistantMessageEventStream;
 		options: OpenAICodexResponsesOptions | undefined;
+		policy: SendPolicy | undefined;
 		requestSetup: CodexRequestSetup;
 		requestContext: CodexRequestContext;
 		startTime: number;
@@ -2382,6 +2419,7 @@ class CodexStreamProcessor {
 		this.output = init.output;
 		this.stream = init.stream;
 		this.options = init.options;
+		this.policy = init.policy;
 		this.requestSetup = init.requestSetup;
 		this.requestContext = init.requestContext;
 		this.startTime = init.startTime;
@@ -3544,6 +3582,7 @@ class CodexStreamProcessor {
 				this.requestSetup,
 				state,
 				this.runtime.websocketStreamRetries,
+				this.policy,
 			);
 			this.runtime.eventStream = next.eventStream;
 			this.runtime.requestBodyForState = next.requestBodyForState;
@@ -3596,10 +3635,12 @@ class CodexStreamProcessor {
 	}
 }
 
-export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"> = (
+/** The Codex stream; `policy` is a guarded request's send policy, asked by each socket the request uses. */
+const streamCodexResponses = (
 	model: Model<"openai-codex-responses">,
 	context: Context,
-	options?: OpenAICodexResponsesOptions,
+	options: OpenAICodexResponsesOptions | undefined,
+	policy: SendPolicy | undefined,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 
@@ -3628,7 +3669,13 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 
 		try {
 			requestContext = await buildCodexRequestContext(model, context, options);
-			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
+			const initialTransport = await openInitialCodexEventStream(
+				model,
+				options,
+				requestSetup,
+				requestContext,
+				policy,
+			);
 			const runtime = new CodexStreamRuntime({
 				...initialTransport,
 				websocketState: requestContext.websocketState,
@@ -3643,6 +3690,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				output,
 				stream,
 				options,
+				policy,
 				requestSetup,
 				requestContext,
 				startTime,
@@ -3704,6 +3752,26 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 
 	return stream;
 };
+
+export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"> = (
+	model: Model<"openai-codex-responses">,
+	context: Context,
+	options?: OpenAICodexResponsesOptions,
+): AssistantMessageEventStream => streamCodexResponses(model, context, options, undefined);
+
+/**
+ * {@link streamOpenAICodexResponses} for a guarded request (`streamSimpleWithPolicy`): each socket the request uses asks
+ * `policy`, the request's send policy. Its SSE requests go through a fetch built with the policy: one that `options`
+ * gives must be such a fetch (any other is refused, unused), and with none the entry builds it.
+ */
+export function streamOpenAICodexResponsesWithPolicy(
+	policy: SendPolicy,
+	model: Model<"openai-codex-responses">,
+	context: Context,
+	options?: OpenAICodexResponsesOptions,
+): AssistantMessageEventStream {
+	return streamCodexResponses(model, context, withTransportFetch(model, options ?? {}, policy), policy);
+}
 
 export async function prewarmOpenAICodexResponses(
 	model: Model<"openai-codex-responses">,
@@ -4208,6 +4276,8 @@ type CodexWebSocketExchange =
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
 			/** The request's `beforeDispatch`, asked again in the step the frame goes out. */
 			hold?: StreamOptions["beforeDispatch"];
+			/** Asked in the step the frame goes out, after `hold`: a throw refuses the frame. */
+			check?: () => void;
 	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
@@ -4343,10 +4413,10 @@ class CodexWebSocketConnection {
 		this.#channel.close(reason);
 	}
 
-	async connect(signal?: AbortSignal): Promise<void> {
+	async connect(signal?: AbortSignal, check?: () => void): Promise<void> {
 		logger.time(this.#channel.isConnecting() ? "codexWs:awaitSharedHandshake" : "codexWs:awaitTcpHandshake");
 		try {
-			await this.#channel.connect(signal);
+			await this.#channel.connect(signal, check);
 		} catch (error) {
 			throw translateCodexWebSocketError(error);
 		}
@@ -4489,6 +4559,8 @@ interface CodexWebSocketOpenOptions {
 	captureResponseHeaders?: boolean;
 	/** Asked right before a socket opens. */
 	beforeDispatch?: StreamOptions["beforeDispatch"];
+	/** Asked in the step a new socket is constructed, after `beforeDispatch`. */
+	beforeSend?: () => void;
 	/** The account a socket's attestation is minted for. */
 	accountId: string | undefined;
 }
@@ -4564,7 +4636,7 @@ async function getOrCreateCodexWebSocketConnection(
 			proxy,
 		});
 		state.connection = connection;
-		await connection.connect(options.signal);
+		await connection.connect(options.signal, options.beforeSend);
 		return connection;
 	});
 	return opened ?? getOrCreateCodexWebSocketConnection(state, turnState, url, headers, provider, options);
@@ -4663,6 +4735,8 @@ async function openCodexSseEventStream(
 		});
 	} catch (error) {
 		clearPreResponseTimeout?.();
+		// A refused request was not sent: it keeps its own error.
+		if (error instanceof FetchRefusedError) throw error;
 		// Transport rejection after the retry budget: name the host and the cause
 		// instead of surfacing the runtime's bare `getaddrinfo …` text.
 		throw AIError.networkFailureError(error, url);

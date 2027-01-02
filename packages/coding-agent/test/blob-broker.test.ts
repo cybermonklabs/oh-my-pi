@@ -1,10 +1,11 @@
 import { SentImages } from "@oh-my-pi/pi-coding-agent/session/sent-images";
-import { afterAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage, AssistantMessageEvent, Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -15,6 +16,7 @@ import { ImageUrlService } from "../src/blob-broker/service";
 import { type BlobPersistence, BlobRegistry } from "../src/blob-broker/store";
 import { wrapStreamFnWithBlobUrlFallback } from "../src/blob-broker/stream-fallback";
 import { createCommandUploader, extractUploadUrl, splitCommandTemplate } from "../src/blob-broker/uploaders";
+import * as daemonClientModule from "../src/daemon/client";
 import { BlobStore as SessionBlobStore } from "../src/session/blob-store";
 import { writeFakeExecutable } from "./helpers/fake-executable";
 
@@ -289,6 +291,7 @@ describe("ImageUrlService", () => {
 								),
 							}
 						: context,
+				retire: () => {},
 			} as unknown as ProviderFileManager;
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
@@ -383,6 +386,7 @@ describe("ImageUrlService", () => {
 							: message,
 					),
 				}),
+				retire: () => {},
 			} as unknown as ProviderFileManager;
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
@@ -462,6 +466,7 @@ describe("ImageUrlService", () => {
 							: message,
 					),
 				}),
+				retire: () => {},
 			} as unknown as ProviderFileManager;
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
@@ -741,5 +746,238 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		expect((await (await wrapped(anthropicModel, plain, undefined)).result()).stopReason).toBe("error");
 		expect(calls).toHaveLength(2);
 		expect(calls[1]).toBe(plain);
+	});
+});
+
+describe("guarded URL decisions and a stopped service (round 15)", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+	const policy: SendPolicy = {
+		admit: () => {},
+		admitCredential: () => {},
+		refuse: error => {
+			throw error;
+		},
+		refusal: () => undefined,
+	};
+	const PINGGY = { kind: "pinggy", options: {}, credentials: {}, bindHost: "127.0.0.1" } as const;
+	const FIRST_URL = "https://blobs.test/first.png";
+	const SUFFIX_URL = "https://blobs.test/suffix.png";
+	const INLINE: ImageContent = { type: "image", data: PNG_B64, mimeType: "image/png" };
+	/** One user image, the first image of {@link makeContext}. */
+	const oneImage = (): Context => ({
+		messages: [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "look" },
+					{ type: "image", data: PNG_B64, mimeType: "image/png" },
+				],
+				timestamp: 0,
+			},
+		],
+	});
+
+	it("(P6q) a guarded request sends no saved URL form once the provider is quarantined", async () => {
+		const sent = new SentImages({ epoch: () => 0 });
+		const service = makeService();
+		const url = imageAt(await service.decorateContext(oneImage(), anthropicModel, sent), 0, 1).url;
+		expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\//);
+		// The saved form and its live publication exist: before the quarantine a guarded request carries the URL.
+		const before = await service.guarded(policy).decorateContext(oneImage(), anthropicModel, sent.fork());
+		expect(imageAt(before, 0, 1).url).toBe(url);
+		service.quarantine(anthropicModel.provider, "round-15 row");
+		const ensureBlob = vi.spyOn(LocalBlobBackend.prototype, "ensureBlob");
+		const lookupBlob = vi.spyOn(LocalBlobBackend.prototype, "lookupBlob");
+		const guarded = await service.guarded(policy).decorateContext(oneImage(), anthropicModel, sent.fork());
+		expect({
+			image: imageAt(guarded, 0, 1),
+			calls: ensureBlob.mock.calls.length + lookupBlob.mock.calls.length,
+		}).toEqual({ image: INLINE, calls: 0 });
+	});
+
+	it("(P6el) a guarded request sends no saved URL form to a model of the same provider, id and epoch that takes no URLs", async () => {
+		const sent = new SentImages({ epoch: () => 0 });
+		const service = makeService();
+		const url = imageAt(await service.decorateContext(oneImage(), anthropicModel, sent), 0, 1).url;
+		expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\//);
+		const inlineOnly = buildModel({ ...anthropicModel, api: "google-generative-ai" });
+		expect({
+			provider: inlineOnly.provider,
+			id: inlineOnly.id,
+			urls: supportsRemoteImageUrls(inlineOnly),
+			epoch: sent.epoch(inlineOnly),
+		}).toEqual({
+			provider: anthropicModel.provider,
+			id: anthropicModel.id,
+			urls: false,
+			epoch: sent.epoch(anthropicModel),
+		});
+		const guarded = await service.guarded(policy).decorateContext(oneImage(), inlineOnly, sent.fork());
+		expect(imageAt(guarded, 0, 1)).toEqual(INLINE);
+	});
+
+	/**
+	 * Two URL destinations with provider files last: the one current URL range is [0,2). Publications are stubbed in
+	 * order: the first from the first destination, every later one from the second.
+	 */
+	function twoDestinations() {
+		// A test double: provider files that attach nothing, so each image reaches the URL destinations.
+		const providerFiles = {
+			decorateContext: async (context: Context) => context,
+			retire: () => {},
+		} as unknown as ProviderFileManager;
+		const service = new ImageUrlService(process.cwd(), [DIRECT, PINGGY], {
+			daemon: false,
+			providerFiles,
+			providerFilePosition: 2,
+		});
+		cleanups.push(() => service.stop());
+		let published = 0;
+		vi.spyOn(LocalBlobBackend.prototype, "ensureBlob").mockImplementation(async () => {
+			published++;
+			return published === 1
+				? { url: FIRST_URL, destination: "direct", bytes: 24 }
+				: { url: SUFFIX_URL, destination: "pinggy", bytes: 24 };
+		});
+		return { service, published: () => published };
+	}
+
+	/** An ordinary rejection of the first destination's URL: the recovery publishes from the suffix range [1,2). */
+	async function suffixPublication(service: ImageUrlService): Promise<Context> {
+		const decorated = await service.decorateContext(oneImage(), anthropicModel);
+		expect(imageAt(decorated, 0, 1).url).toBe(FIRST_URL);
+		const recovered = await service.fallbackContext(decorated, anthropicModel);
+		expect(imageAt(recovered, 0, 1).url).toBe(SUFFIX_URL);
+		return recovered;
+	}
+
+	it("(P6rm-fresh) a guarded request reuses no publication made in a range that is not a current range", async () => {
+		const { service, published } = twoDestinations();
+		await suffixPublication(service);
+		const before = published();
+		const guarded = await service.guarded(policy).decorateContext(oneImage(), anthropicModel);
+		expect({ image: imageAt(guarded, 0, 1), calls: published() - before }).toEqual({ image: INLINE, calls: 0 });
+	});
+
+	it("(P6rm-saved) a guarded request restores no saved URL form made in a range that is not a current range", async () => {
+		const sent = new SentImages({ epoch: () => 0 });
+		const { service, published } = twoDestinations();
+		const recovered = await suffixPublication(service);
+		// The conversation sends the recovered request, which carries the suffix URL: that form is saved in the epoch.
+		expect(imageAt(await service.decorateContext(recovered, anthropicModel, sent), 0, 1).url).toBe(SUFFIX_URL);
+		const before = published();
+		const guarded = await service.guarded(policy).decorateContext(oneImage(), anthropicModel, sent.fork());
+		expect({ image: imageAt(guarded, 0, 1), calls: published() - before }).toEqual({ image: INLINE, calls: 0 });
+	});
+
+	it("(P6rm) control: a saved URL form made in the current range is restored", async () => {
+		const sent = new SentImages({ epoch: () => 0 });
+		const { service } = twoDestinations();
+		expect(imageAt(await service.decorateContext(oneImage(), anthropicModel, sent), 0, 1).url).toBe(FIRST_URL);
+		const guarded = await service.guarded(policy).decorateContext(oneImage(), anthropicModel, sent.fork());
+		expect(imageAt(guarded, 0, 1).url).toBe(FIRST_URL);
+	});
+
+	it("(P7o) a stopped service resolves no backend for a stale call, and publishes nothing", async () => {
+		const daemon = vi
+			.spyOn(daemonClientModule, "daemonClient")
+			.mockRejectedValue(new Error("no daemon in this test"));
+		const service = new ImageUrlService(process.cwd(), [DIRECT]);
+		cleanups.push(() => service.stop());
+		const ensureBlob = vi.spyOn(LocalBlobBackend.prototype, "ensureBlob");
+		// Control: live, the service resolves its backend once and publishes the image.
+		expect(imageAt(await service.decorateContext(oneImage(), anthropicModel), 0, 1).url).toMatch(
+			/^http:\/\/127\.0\.0\.1:/,
+		);
+		expect(daemon.mock.calls.length).toBe(1);
+		const resolved = daemon.mock.calls.length;
+		const published = ensureBlob.mock.calls.length;
+		service.stop();
+		const stale = await service.decorateContext(oneImage(), anthropicModel);
+		const recovered = await service.fallbackContext(stale, anthropicModel);
+		expect({
+			resolutions: daemon.mock.calls.length - resolved,
+			published: ensureBlob.mock.calls.length - published,
+			stale: imageAt(stale, 0, 1),
+			recovered: imageAt(recovered, 0, 1),
+		}).toEqual({ resolutions: 0, published: 0, stale: INLINE, recovered: INLINE });
+	});
+
+	it("(P7a) a decoration that resumes after its service stopped carries no URL the stopped service made", async () => {
+		const service = makeService();
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const real = LocalBlobBackend.prototype.ensureBlob;
+		vi.spyOn(LocalBlobBackend.prototype, "ensureBlob").mockImplementation(async function (
+			this: LocalBlobBackend,
+			...args: Parameters<typeof real>
+		) {
+			const publication = await Reflect.apply(real, this, args);
+			arrived.resolve();
+			await release.promise;
+			return publication;
+		});
+		const pending = service.decorateContext(oneImage(), anthropicModel);
+		await arrived.promise;
+		service.stop();
+		release.resolve();
+		expect(imageAt(await pending, 0, 1)).toEqual(INLINE);
+	});
+
+	it("(P7a) control: a decoration that finishes while its service runs carries the URL", async () => {
+		const service = makeService();
+		expect(imageAt(await service.decorateContext(oneImage(), anthropicModel), 0, 1).url).toMatch(
+			/^http:\/\/127\.0\.0\.1:/,
+		);
+	});
+});
+
+describe("a lazy frame recovered by a guarded request, then by an ordinary one (round 15)", () => {
+	const policy: SendPolicy = {
+		admit: () => {},
+		admitCredential: () => {},
+		refuse: error => {
+			throw error;
+		},
+		refusal: () => undefined,
+	};
+	/** A request whose one image is `frame`: a data-empty lazy URL. */
+	const carrying = (frame: ImageContent): Context => ({
+		messages: [{ role: "user", content: [{ ...frame }], timestamp: 0 }],
+	});
+	/** The first block of a recovered request, as its kind and whether it holds bytes. */
+	const recovered = (context: Context) => {
+		const content = context.messages[0]?.content;
+		const block = typeof content === "string" ? undefined : content?.[0];
+		return { type: block?.type, bytes: block?.type === "image" ? block.data.length > 0 : false };
+	};
+	const lazyFrame = async (service: ImageUrlService) => {
+		const frames = await service.frameSink.framesFor("lazy frame body\n".repeat(40), snapcompact.resolveShape(), 1);
+		const frame = frames?.[0];
+		if (!frame?.url || frame.data.length > 0) throw new Error("expected a data-empty lazy frame");
+		return frame;
+	};
+
+	it("(P13s) after a guarded recovery of a lazy frame, an ordinary recovery of the same URL still renders the frame", async () => {
+		const service = makeService();
+		const frame = await lazyFrame(service);
+		// The base has no guarded publisher: its guarded requests recover through the ordinary fallback.
+		const guarded = "guarded" in service ? service.guarded(policy) : service;
+		const first = await guarded.fallbackContext(carrying(frame), anthropicModel);
+		expect(recovered(first)).toEqual({ type: "image", bytes: true });
+		const second = await service.fallbackContext(carrying(frame), anthropicModel);
+		expect(recovered(second)).toEqual({ type: "image", bytes: true });
+		expect(JSON.stringify(second.messages)).not.toContain("image unavailable");
+	});
+
+	it("(P13s) control: an ordinary recovery alone of a fresh lazy frame renders it", async () => {
+		const service = makeService();
+		const frame = await lazyFrame(service);
+		expect(recovered(await service.fallbackContext(carrying(frame), anthropicModel))).toEqual({
+			type: "image",
+			bytes: true,
+		});
 	});
 });

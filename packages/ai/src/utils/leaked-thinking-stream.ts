@@ -43,6 +43,7 @@ import {
 	setStreamingPartialJson,
 	syncToolCallSymbols,
 } from "./block-symbols";
+import { refusedSendMessages } from "./empty-completion-retry";
 import { AssistantMessageEventStream } from "./event-stream";
 import { generateHealedToolCallId, type MarkupHealingOptions, MarkupHealingScanner } from "./stream-markup-healing";
 
@@ -168,7 +169,10 @@ export function wrapLeakedThinkingStream(
 						}
 						projector ??= new LeakedThinkingProjector(out, event.error, options);
 						const content = projector.finish(event.error);
-						out.push({ type: "error", reason: event.reason, error: { ...event.error, content } });
+						const error = { ...event.error, content };
+						// A request its send policy refused sent nothing: the copy keeps that mark, so no fallback replays it.
+						if (refusedSendMessages.has(event.error)) refusedSendMessages.add(error);
+						out.push({ type: "error", reason: event.reason, error });
 						return;
 					}
 					// text_start/thinking_start are ignored: the projector opens blocks
