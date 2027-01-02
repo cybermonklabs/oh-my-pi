@@ -9919,7 +9919,7 @@ fn interrupted_line(vp: &Vproc) -> u32 {
 				.enumerate()
 				.filter(|(_, n)| compound_kind(n.kind) && ended(n))
 				.max_by_key(|(_, n)| n.hi - n.lo);
-			if let Some((id, _)) = outer
+			if let Some((id, _)) = outer.filter(|_| false)
 				&& !unit
 					.nodes
 					.iter()
