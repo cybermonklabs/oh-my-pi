@@ -102,6 +102,7 @@ import {
 	renderComposerPredictionPrompt,
 } from "./composer-prediction";
 import { cfgCompactionEnabled } from "./context-settings";
+import { createTurnAbortRecord } from "./exit-diagnostics";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
 import {
 	classifyPreciseStop,
@@ -5695,8 +5696,21 @@ export class TurnRecovery {
 		const attempt = this.#retryAttempt;
 		if (attempt === 0) return false;
 		this.#retryAbortController = undefined;
-		if (this.#retriedFailure && this.#retryCancelRequested && this.#retryCancelStopsTurn) {
-			this.#stoppedAttempts.add(this.#retriedFailure);
+		const stopped = this.#retriedFailure;
+		if (stopped && this.#retryCancelRequested && this.#retryCancelStopsTurn) {
+			this.#stoppedAttempts.add(stopped);
+			// The stop ends the turn in the session too: else `omp --restore` would send a key outage's turn again. A stop
+			// of the retried request in flight needs none: that request's abort already stored a stop record of its own.
+			if (stopped.credentialUnavailable) {
+				const last = this.#host.sessionManager.getBranchView().findLast(entry => entry.type === "message");
+				if (
+					last?.type !== "message" ||
+					last.message.role !== "assistant" ||
+					last.message.stopReason !== "aborted"
+				) {
+					this.#host.appendSessionMessage(createTurnAbortRecord(stopped, "Retry cancelled", Date.now()));
+				}
+			}
 		}
 		// The saga is taken before the first await, so a saga that starts meanwhile keeps its own state.
 		const saga = this.#takeRetrySaga();

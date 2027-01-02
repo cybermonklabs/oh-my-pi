@@ -325,11 +325,16 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
 
 /**
  * Whether `omp --restore` has a turn to go on with on this branch: one its last
- * process left unfinished ({@link findUnfinishedTurn}, the exit assumed), or one exit
+ * process left unfinished ({@link findUnfinishedTurn}, the exit assumed), one exit
  * recovery already closed that nothing followed, not even a normal exit, unless that
- * abort only closed an idle eval snapshot ({@link isFalseAbortAfterSnapshot}).
+ * abort only closed an idle eval snapshot ({@link isFalseAbortAfterSnapshot}), or one
+ * that failed because no credential gave a key even after its retries
+ * (`credentialUnavailable`): nothing was sent and nobody chose to stop. A person who
+ * stops its wait for a retry ends it with an aborted record after it. `keyOutage: false`
+ * leaves that last kind out: a subagent's run that ended on it gave its parent the
+ * failure, and nothing here tells it from a run cut off in its wait.
  */
-export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
+export function hasRestorableTurn(entries: readonly SessionEntry[], options?: { keyOutage?: boolean }): boolean {
 	const tailIndex = findTailIndex(entries);
 	if (tailIndex < 0) return false;
 	for (let index = entries.length - 1; index > tailIndex; index--) {
@@ -338,6 +343,15 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
 	const tail = entries[tailIndex]!;
 	if (tail.type === "message" && isInterruptedTurnAbort(tail.message)) {
 		return !isFalseAbortAfterSnapshot(entries, tailIndex);
+	}
+	const last = tail.type === "message" ? tail.message : undefined;
+	if (
+		options?.keyOutage !== false &&
+		last?.role === "assistant" &&
+		last.stopReason === "error" &&
+		last.credentialUnavailable === true
+	) {
+		return true;
 	}
 	return findUnfinishedTurn(entries, { assumeExit: true }) !== undefined;
 }
@@ -369,6 +383,19 @@ export function createInterruptedTurnAbortMessage(
 	if (!model) return undefined;
 
 	const recordedAt = Date.parse(turn.recordedAt);
+	return createTurnAbortRecord(model, INTERRUPTED_TURN_ERROR, Number.isFinite(recordedAt) ? recordedAt : Date.now());
+}
+
+/**
+ * The assistant record that ends a turn as aborted: no content, no usage, under `model`'s identity, with
+ * `errorMessage` saying why. Exit recovery closes an interrupted turn with one; a person's stop of a key outage's
+ * wait for a retry closes its turn with one.
+ */
+export function createTurnAbortRecord(
+	model: AssistantModelMetadata,
+	errorMessage: string,
+	timestamp: number,
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -384,8 +411,8 @@ export function createInterruptedTurnAbortMessage(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "aborted",
-		errorMessage: INTERRUPTED_TURN_ERROR,
-		timestamp: Number.isFinite(recordedAt) ? recordedAt : Date.now(),
+		errorMessage,
+		timestamp,
 	};
 }
 
@@ -401,6 +428,9 @@ export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]):
 	}
 	return false;
 }
+
+/** The text of each result exit recovery gives a call that its process left without one. */
+const INTERRUPTED_TOOL_RESULT_TEXT = "Previous OMP process exited before this tool returned; its outcome is unknown.";
 
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */
 export function createInterruptedToolResults(
@@ -454,7 +484,7 @@ export function createInterruptedToolResults(
 					text:
 						context === "fork"
 							? "Owned by the parent session, which may still be running this tool; its outcome is unknown."
-							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+							: INTERRUPTED_TOOL_RESULT_TEXT,
 				},
 			],
 			isError: true,
@@ -462,6 +492,17 @@ export function createInterruptedToolResults(
 		});
 	}
 	return results;
+}
+
+/**
+ * Whether `message` is a result exit recovery wrote for a call its process left without one
+ * ({@link createInterruptedToolResults}): a record of a cut-off turn, written when a later process opened the session,
+ * not a turn the session took.
+ */
+export function isInterruptedToolResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || message.isError !== true || message.content.length !== 1) return false;
+	const [part] = message.content;
+	return part?.type === "text" && part.text === INTERRUPTED_TOOL_RESULT_TEXT;
 }
 
 function isToolCallContent(value: unknown): value is ToolCallContent {

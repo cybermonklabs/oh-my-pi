@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { postmortem, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -1130,10 +1130,17 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		};
 		promptCacheMember = request.session.promptCacheFanout?.join();
 		baseOptions.promptCacheMember = promptCacheMember;
-		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
-		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
+		// A kept-alive agent comes back from its transcript after a kill or a release for as long as the process
+		// runs, so the lifecycle gets no hook that gives back its hold on a temporary lease: the hold goes at the
+		// process's exit, once every other cleanup (the sessions that still write the transcript) has settled. A
+		// one-shot agent lets go when it is done.
 		if (temporaryHolds) {
-			baseOptions.onRelease = temporaryHolds.releaseAgent;
+			if (baseOptions.keepAlive === false) baseOptions.onRelease = temporaryHolds.releaseAgent;
+			else
+				postmortem.register(`temporary-lease:${lease.artifactsDir}`, temporaryHolds.releaseAgent, {
+					exitOnly: true,
+					afterOthers: true,
+				});
 			baseOptions.onReleaseAdopted = temporaryHolds.markAgentAdopted;
 		}
 		baseOptions.planReference = await loadPlanReference(request, policy);
@@ -1257,12 +1264,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	} finally {
 		promptCacheMember?.leave();
 		if (temporaryHolds) {
-			// Only an agent the lifecycle adopted with this run's hook still holds the lease, and from then on the
-			// lifecycle alone lets go of that hold: when it releases the agent, when the registry removes it (once a
-			// park still disposing its session has finished), or at its own end. A release or removal already under
-			// way when this run ends still writes the transcript, so this run must not let go of the hold for it. A
-			// launch the registry refused never reached the lifecycle, and the lifecycle says nothing for an adoption
-			// it refused: this run lets go of the agent's hold itself then.
+			// An agent that reached the lifecycle (adopted, or ended through it) holds the lease from then on: a
+			// kept-alive one for the life of the process, a one-shot one until the lifecycle lets go of it. A release
+			// already under way when this run ends still writes the transcript, so this run must not let go of the
+			// hold for it. A launch the registry refused never reached the lifecycle, and the lifecycle says nothing
+			// for an adoption it refused: this run lets go of the agent's hold itself then.
 			if (!temporaryHolds.agentAdopted()) await temporaryHolds.releaseAgent();
 			const shouldRetainArtifacts =
 				request.detached === true ||

@@ -924,6 +924,11 @@ export interface CreateAgentSessionOptions {
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
+	/**
+	 * Whether `systemPrompt` replays prompt blocks a transcript stored (a cold revive) rather than building them from live
+	 * inputs. A render then holds no change the model was not told, so the session tells no prompt change from one.
+	 */
+	replaysStoredSystemPrompt?: boolean;
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -6748,6 +6753,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			replaysStoredSystemPrompt: options.replaysStoredSystemPrompt,
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),

@@ -3043,6 +3043,8 @@ export class Agent {
 			const errorInternal =
 				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
 				undefined;
+			// A credential source that gave no key: nothing was sent, so the turn stays one a restore can go on with.
+			const credentialUnavailable = failure instanceof AIError.CredentialUnavailableError || undefined;
 			if (errorInternal) {
 				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: failure });
 			}
@@ -3077,6 +3079,7 @@ export class Agent {
 							errorId,
 							errorFromAgentLoop,
 							errorInternal,
+							credentialUnavailable,
 						}
 					: {
 							role: "assistant",
@@ -3098,6 +3101,7 @@ export class Agent {
 							errorId,
 							errorFromAgentLoop,
 							errorInternal,
+							credentialUnavailable,
 							timestamp: Date.now(),
 						};
 

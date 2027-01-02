@@ -599,6 +599,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
 			}),
 			systemPrompt: () => [...init.systemPrompt],
+			// The live inputs of the spawn's prompt are gone: a render is the stored blocks, not a change to tell.
+			replaysStoredSystemPrompt: true,
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
@@ -607,7 +609,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// createAgentSession default to wildcard ("*").
 			spawns: init.spawns ?? "",
 			hasUI: false,
-			enableLsp: restrictToolNames ? false : spec.enableLsp,
+			// The spawn's LSP value, where it had LSP off; the root's otherwise. A stored value never turns LSP on.
+			enableLsp: restrictToolNames || init.enableLsp === false ? false : spec.enableLsp,
 			...(restrictToolNames
 				? {
 						enableIrc: false,

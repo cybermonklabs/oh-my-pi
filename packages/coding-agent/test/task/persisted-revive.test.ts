@@ -1552,6 +1552,27 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(warm.toolRequests.at(-1)).toBe(spawned.toolRequests.at(-1)!);
 	});
 
+	it("cold-revives with the LSP value its spawn had, not the root's", async () => {
+		const cwd = makeTempDir();
+		// The spawn runs with LSP off (runChild); the reviver's root has it on (createFactory).
+		const spawned = await spawn(cwd, subagentPrompt);
+		await spawned.session.dispose();
+		let options: CreateAgentSessionOptions | undefined;
+		nextRecordingSession(
+			subagentPrompt,
+			[{ content: ["follow-up"] }],
+			undefined,
+			undefined,
+			(_recording, created) => {
+				options = created;
+			},
+		);
+		const ref = { ...createRef(path.join(cwd, "prompt-blocks.jsonl")), id: "prompt-blocks" };
+		const revive = await reviverFor(cwd, ref);
+		await revive(ref);
+		expect(options?.enableLsp).toBe(false);
+	});
+
 	it("warm-revives with the roster it was sent with, not a discarded rebuild's or a joined peer's", async () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
 		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");

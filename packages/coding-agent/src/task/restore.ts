@@ -45,6 +45,7 @@ import { assistantToolCallContent } from "../session/cold-message";
 import {
 	type ContinuingSubagents,
 	hasRestorableTurn,
+	isInterruptedToolResult,
 	isInterruptedTurnAbort,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
@@ -87,11 +88,17 @@ function previousActivation(entries: readonly SessionEntry[]): { start: number; 
 	return undefined;
 }
 
+/**
+ * When the last message of `entries` was written. A later process that only opens a cut-off transcript runs exit
+ * recovery on it, which writes results for the calls the cut left without one ({@link isInterruptedToolResult}), passed
+ * over here, and the record that ends the turn ({@link isInterruptedTurnAbort}), which counts at the cut time it gives,
+ * not at the time it was written: neither is work of the process that wrote it.
+ */
 function lastMessageTime(entries: readonly SessionEntry[]): number | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type !== "message") continue;
-		const timestamp = Date.parse(entry.timestamp);
+		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
+		const timestamp = isInterruptedTurnAbort(entry.message) ? entry.message.timestamp : Date.parse(entry.timestamp);
 		return Number.isFinite(timestamp) ? timestamp : undefined;
 	}
 	return undefined;
@@ -220,7 +227,8 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			spawned: hasChildren ? readSpawnRecords(sub.entries, sub.leafId) : undefined,
 		};
 		subjects.set(file.key, subject);
-		if (sub.aborted || !hasRestorableTurn(branch)) continue;
+		// A key outage's failed turn is left: the parent may hold that failure, and a revive would run the work twice.
+		if (sub.aborted || !hasRestorableTurn(branch, { keyOutage: false })) continue;
 		const id = sub.agentId;
 		const lastMessage = lastMessageTime(branch);
 		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(id))) continue;

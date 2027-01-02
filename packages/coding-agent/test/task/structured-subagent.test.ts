@@ -693,7 +693,7 @@ describe("structured subagent artifacts and results", () => {
 		if (!patch.exitCode) expect(settled.result.structuredOutput?.data).toEqual({ ok: true });
 	});
 
-	it("keeps a parked agent's transcript in a temporary lease until its lifecycle releases it", async () => {
+	it("keeps a parked agent's transcript in a temporary lease after its lifecycle releases it", async () => {
 		// `--no-session` runs lease a temp dir that also holds the child's transcript. The async job's
 		// cleanup used to delete it once the result was delivered, so a message to the parked agent
 		// failed to revive it (ENOENT on `<id>.jsonl`).
@@ -730,9 +730,10 @@ describe("structured subagent artifacts and results", () => {
 
 			expect(await Bun.file(transcript).exists()).toBe(true);
 			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
+			// A released agent can still come back from its transcript: the lease stays for the life of the process.
 			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-			expect(artifactsDirsFromRegistry()).toEqual([]);
+			expect(await Bun.file(transcript).exists()).toBe(true);
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		} finally {
 			await AgentLifecycleManager.global().dispose();
 			AgentRegistry.resetGlobalForTests();
@@ -779,11 +780,10 @@ describe("structured subagent artifacts and results", () => {
 		}
 	});
 
-	it("keeps a detached run's lease with the agent the executor's lifecycle step adopted, until its release", async () => {
+	it("keeps a detached run's lease with the agent the executor's lifecycle step adopted, also after its release", async () => {
 		// The run's end leaves the agent's hold on the lease to the lifecycle only once `finalizeSubagentLifecycle`
-		// says the lifecycle took the release hook. This row runs that step itself, so it fails if the step adopts
-		// the agent without saying so (the eviction would remove the lease under the parked agent) or says so
-		// without adopting it (nothing would ever remove the lease).
+		// says the lifecycle took the agent. This row runs that step itself, so it fails if the step adopts the agent
+		// without saying so: the eviction would remove the lease under the parked agent.
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		let artifactsDir: string | undefined;
@@ -836,10 +836,10 @@ describe("structured subagent artifacts and results", () => {
 			await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
 			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 
-			// The agent is the last holder: its release removes the lease.
+			// The agent's release gives back no hold: it can come back from its transcript for the life of the process.
 			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+			await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		} finally {
 			await AgentLifecycleManager.global().dispose();
 			AgentRegistry.resetGlobalForTests();
@@ -847,15 +847,15 @@ describe("structured subagent artifacts and results", () => {
 		}
 	});
 
-	it("removes a detached run's lease when the registry drops its parked agent after the result let go", async () => {
+	it("keeps a detached run's lease when the registry drops its parked agent after the result let go", async () => {
 		// An SDK host that disposes a child itself unregisters its ref without a lifecycle release
-		// (`unregisterUnlessParked` in `sdk.ts`). The adoption goes with the ref, so its release hook is the
-		// only thing left that can let go of the agent's hold: if nothing runs it, the lease outlives both holds.
+		// (`unregisterUnlessParked` in `sdk.ts`). The adoption goes with the ref, but no hook of the lease goes with
+		// it: the transcript stays readable for the life of the process.
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		let artifactsDir: string | undefined;
 		let parked: AgentRef | undefined;
-		// The release the hook started, so the row awaits the removal itself instead of a guessed delay.
+		// A release the lease's hook would start if the lifecycle held one.
 		let released: Promise<void> | undefined;
 		try {
 			mockDiscovery();
@@ -908,10 +908,9 @@ describe("structured subagent artifacts and results", () => {
 
 			expect(AgentRegistry.global().unregister(settled.result.id, parked)).toBe(true);
 			expect(AgentLifecycleManager.global().has(settled.result.id)).toBe(false);
-			if (!released) throw new Error("Expected the registry's removal of the agent to run its release hook");
-			await released;
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+			expect(released).toBeUndefined();
+			await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		} finally {
 			await AgentLifecycleManager.global().dispose();
 			AgentRegistry.resetGlobalForTests();
@@ -1068,8 +1067,9 @@ describe("structured subagent artifacts and results", () => {
 				finishDispose.resolve();
 				await ending;
 				await hook;
-				await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-				expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+				// The transcript keeps the dispose's last entry, and the lease stays for the life of the process.
+				expect(await fs.readFile(transcript, "utf8")).toBe("{}\n");
+				expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 			} finally {
 				finishDispose.resolve();
 				await lifecycle.dispose();
@@ -1106,7 +1106,7 @@ describe("structured subagent artifacts and results", () => {
 			}
 		});
 		try {
-			await runStructuredSubagent(request());
+			await runStructuredSubagent(request({ keepAlive: false }));
 			await expect(fs.stat(artifactsDir)).resolves.toBeDefined();
 
 			deferred.reject(new Error("worker link closed"));
@@ -1131,7 +1131,11 @@ describe("structured subagent artifacts and results", () => {
 			return { ...result(), id: options.id };
 		});
 		const retained: Array<() => Promise<void>> = [];
-		const settled = await settle({ detached: true, onArtifactsRetained: cleanup => retained.push(cleanup) });
+		const settled = await settle({
+			detached: true,
+			keepAlive: false,
+			onArtifactsRetained: cleanup => retained.push(cleanup),
+		});
 		expect(retained).toHaveLength(1);
 		let deferredDone = false;
 		const removals: string[] = [];

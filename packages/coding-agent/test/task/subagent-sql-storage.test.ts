@@ -25,6 +25,7 @@ import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { mockDiscovery, quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
@@ -314,7 +315,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("leaves no row behind when its parent is unsaved, its kill marker included", async () => {
+		it("leaves no row behind at exit when its parent is unsaved, its kill marker included", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const cwd = workspace.join("home", "work");
 			const setup = agentSetup("reply");
@@ -324,6 +325,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			try {
 				const { session: toolSession } = session.getToolByName("task") as unknown as { session: ToolSession };
 				let releaseArtifacts: (() => Promise<void>) | undefined;
+				// The lease's release at the process's exit, which the run registers for its kept-alive agent.
+				const atExit: Array<() => Promise<void> | void> = [];
+				const register = postmortem.register;
+				vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+					if (!id.startsWith("temporary-lease:")) return register(id, callback, options);
+					atExit.push(() => callback(postmortem.Reason.EXIT));
+					return () => {};
+				});
 				const { result, artifactsDir } = await runStructuredSubagent({
 					session: toolSession,
 					invocationKind: "task",
@@ -341,6 +350,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 				await releaseArtifacts?.();
 				await AgentLifecycleManager.global().release(result.id, undefined, { tombstone: true });
+				await store.drain();
+				// The killed agent can come back from its transcript while the process runs.
+				expect(await db.paths()).toContain(path.join(artifactsDir, `${result.id}.jsonl`));
+				expect(atExit).toHaveLength(1);
+				await atExit[0]!();
 				await store.drain();
 				expect(await db.paths()).toEqual([]);
 				expect(fs.existsSync(artifactsDir)).toBe(false);
