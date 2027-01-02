@@ -2,7 +2,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -138,6 +137,7 @@ import {
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
+import { AcpAsides, asksForAside } from "./acp-asides";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { formatPersistenceNotice } from "../persistence-failure";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
@@ -148,6 +148,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { replyOutcome } from "./acp-reply-outcome";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -1166,6 +1167,8 @@ export class AcpAgent implements Agent {
 	#initialSession: AgentSession | undefined;
 	#createSession: CreateAcpSession;
 	#sessions = new Map<string, ManagedSessionRecord>();
+	/** Side questions beside these sessions (`session/fork` with `_meta.omp.aside`), by the ID the client got. */
+	readonly #asides: AcpAsides;
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
@@ -1196,6 +1199,7 @@ export class AcpAgent implements Agent {
 		options: AcpAgentOptions = {},
 	) {
 		this.#connection = connection;
+		this.#asides = new AcpAsides(notification => connection.sessionUpdate(notification));
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
 		this.#persistSessions = options.persistSessions ?? true;
@@ -1249,7 +1253,9 @@ export class AcpAgent implements Agent {
 					embeddedContext: true,
 					image: true,
 				},
-				sessionCapabilities: this.#persistSessions ? { list: {}, fork: {}, resume: {}, close: {} } : { close: {} },
+				sessionCapabilities: this.#persistSessions
+					? { list: {}, fork: { _meta: { omp: { aside: true } } }, resume: {}, close: {} }
+					: { close: {} },
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
 			// claude-agent-acp and codex-acp advertise steering; clients such as
@@ -1341,6 +1347,10 @@ export class AcpAgent implements Agent {
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
 		this.#assertPersistedSessions("session/fork");
 		this.#assertAbsoluteCwd(params.cwd);
+		if (asksForAside(params._meta)) {
+			const sessionId = this.#asides.open(this.#getSessionRecord(params.sessionId));
+			return { sessionId, _meta: { omp: { aside: true } } };
+		}
 		const record = await this.#forkManagedSession(params);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ForkSessionResponse = {
@@ -1353,6 +1363,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+		if (this.#asides.end(params.sessionId)) return {};
 		const record = this.#sessions.get(params.sessionId);
 		if (!record) {
 			return {};
@@ -1417,6 +1428,10 @@ export class AcpAgent implements Agent {
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
+		if (this.#asides.has(params.sessionId)) {
+			const { text, images } = this.#convertPromptBlocks(params.prompt);
+			return await this.#asides.prompt(params.sessionId, text, images);
+		}
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#activateLifetimeUpdates(record);
 		const activeTurn = record.promptTurn;
@@ -2033,6 +2048,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async cancel(params: { sessionId: string }): Promise<void> {
+		if (this.#asides.cancel(params.sessionId)) return;
 		const record = this.#getSessionRecord(params.sessionId);
 		// Stop means stop everything accepted on this session: prompts still
 		// inside the dispatch window or queued behind the running turn must not
@@ -3063,41 +3079,7 @@ export class AcpAgent implements Agent {
 			return "cancelled";
 		}
 		if (event.stop) return RequestError.internalError(routeStopError(event.stop), event.stop.reason);
-		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
-		switch (lastAssistant?.stopReason) {
-			case "aborted":
-				return "cancelled";
-			case "length":
-				return "max_tokens";
-			case "error": {
-				const { errorMessage = "", stopDetails, heldByModelCallGuard } = lastAssistant;
-				// A refused connection is a transport failure, not a model refusal, and a held call reached no model.
-				if (
-					!heldByModelCallGuard &&
-					(stopDetails?.type === "refusal" ||
-						stopDetails?.type === "sensitive" ||
-						/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
-						(/\brefused\b/i.test(errorMessage) &&
-							!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient)))
-				) {
-					return "refusal";
-				}
-				if (lastAssistant.errorFromAgentLoop) {
-					return "end_turn";
-				}
-				const failure = lastAssistant.errorInternal ? "Agent run failed" : "Provider request failed";
-				return RequestError.internalError(
-					{
-						provider: lastAssistant.provider,
-						model: lastAssistant.model,
-						httpStatus: lastAssistant.errorStatus,
-					},
-					errorMessage ? `${failure}: ${stripRawHttpRequestDiagnostics(errorMessage)}` : failure,
-				);
-			}
-			default:
-				return "end_turn";
-		}
+		return replyOutcome(event.messages.findLast(message => message.role === "assistant"));
 	}
 
 	/** Track command deliveries already in flight when cancellation begins. */
@@ -4333,6 +4315,7 @@ export class AcpAgent implements Agent {
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
+		this.#asides.endAllOf(record);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record);
 	}
@@ -4415,6 +4398,7 @@ export class AcpAgent implements Agent {
 				records.map(async ([sessionId, record]) => {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
+						this.#asides.endAllOf(record);
 						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, { reason });
 					} catch (error) {

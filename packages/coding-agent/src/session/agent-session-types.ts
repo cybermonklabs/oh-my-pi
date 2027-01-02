@@ -933,7 +933,7 @@ export interface EphemeralTurnOptions {
 	promptImages?: ImageContent[];
 	/** Detached prior side-turn messages to prepend to this request. They are copied and never appended to the session history. */
 	history?: readonly Message[];
-	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
+	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. The provider's state of a key stays until `AgentSession.releaseSideConversation` or the end of the session. */
 	conversationKey?: string;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Without `readTools`, tool calls are never executed, even when this option is omitted. */
 	tools?: false;
@@ -1003,4 +1003,12 @@ export interface EphemeralTurnResult {
 	 * one looked up, not only what it answered.
 	 */
 	messages: Message[];
+}
+
+/** A side turn whose model call failed; `reply` is the message the provider ended the call with. */
+export class EphemeralTurnError extends Error {
+	constructor(readonly reply: AssistantMessage) {
+		super(reply.errorMessage || "Ephemeral turn failed");
+		this.name = "EphemeralTurnError";
+	}
 }

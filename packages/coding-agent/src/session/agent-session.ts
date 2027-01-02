@@ -490,7 +490,7 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
-import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
+import { EphemeralTurnError, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { pendingArtifactCopyInto } from "./artifact-copies";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
@@ -1668,6 +1668,11 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 		streamMessage,
 		pendingToolCalls: [...state.pendingToolCalls].map(id => `${toolNames.get(id) ?? "unknown"} (${id})`),
 	};
+}
+
+/** The provider session of the side turns that `sessionId`'s session runs under `conversationKey`. */
+function sideConversationSessionId(sessionId: string, conversationKey: string): string {
+	return `${sessionId}:side:conversation:${conversationKey}`;
 }
 
 /** A side-turn tool call answered with `text` as an error, without running anything. */
@@ -24390,6 +24395,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Drop the provider state that side turns under `conversationKey` kept, after the last of them. */
+	releaseSideConversation(conversationKey: string): void {
+		this.releaseSideSession(sideConversationSessionId(this.sessionId, conversationKey));
+	}
+
 	/**
 	 * Reasoning switches every request replaying this conversation on `model` sends. Requests built
 	 * outside {@link prepareConversationRequest} (native compaction re-issuing the turn) read them here.
@@ -24614,7 +24624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
 		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+			? sideConversationSessionId(cacheSessionId, args.conversationKey)
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
@@ -24712,7 +24722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					if (event.type === "error") {
 						reportUsage(event.error);
-						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+						throw new EphemeralTurnError(event.error);
 					}
 				}
 				assistantMessage = roundMessage;
@@ -24746,7 +24756,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} catch (error) {
 			streamAbort.abort();
-			throw obfuscateProviderError(this.#obfuscator, error);
+			// The stream's projection has masked an error reply already.
+			throw error instanceof EphemeralTurnError ? error : obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);

@@ -276,6 +276,26 @@ While the flag is granted:
 
 A client that does not ask gets none of these notifications and sees no change. A `_session/steering` request sent while none of its prompts runs still answers `promptRequired`.
 
+### Side questions
+
+A client can ask about a session without adding to it, as `/btw` does in the terminal. omp offers this in its answer to `initialize`: `agentCapabilities.sessionCapabilities.fork` has `_meta.omp.aside: true`. `session/fork` with `aside` under `_meta.omp` opens an *aside* beside a session that is open on the connection:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"session/fork","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","cwd":"/home/me/project","mcpServers":[],"_meta":{"omp":{"aside":true}}}}
+{"jsonrpc":"2.0","id":7,"result":{"sessionId":"019c625b-b900-4000-8000-000000000004","_meta":{"omp":{"aside":true}}}}
+```
+
+`_meta.omp.aside: true` in the answer confirms the aside. An omp that does not offer it ignores the request's `_meta` and forks a whole session. Only the value `true` asks for an aside. An aside reads in the session's own folder and starts no MCP server: the request's `cwd` must be absolute, and otherwise it and `mcpServers` have no effect.
+
+- `session/prompt` with the aside's ID asks a question, also while the session's own turn runs. The model is the session's, and it sees the session's conversation so far and the earlier questions and answers of this aside. The answer comes as `agent_message_chunk` updates with the aside's ID, then the prompt's `stopReason`. No other update goes to an aside.
+- The model can use tools that only read, such as `read`, `grep` and `web_search`. A call of any other tool is refused.
+- Each aside answers one question at a time. A `session/prompt` sent while one runs fails with code `-32003` and `data.reason` `"session_busy"`.
+- `session/cancel` with the aside's ID stops the question, which answers `cancelled`. The session's own turn goes on.
+- A question that fails has the JSON-RPC error that a prompt of the session would fail with, and the aside's later questions do not include it. When the model refuses, the prompt answers `refusal`, and the provider's reason, if it gave one, comes before that as an `agent_message_chunk`.
+- `session/close` with the aside's ID ends the aside. The end of the session ends its asides too.
+
+omp saves no message of an aside: it is not in `session/list`, `session/load` cannot open it, and the session's conversation does not contain it. Its cost is added to the session's. As for `/btw`, the usage record for that cost also keeps the text of an answer of up to 4,000 characters. `omp --no-session` offers no `session/fork`, so it has no asides either.
+
 ## Related
 
 <Cards>

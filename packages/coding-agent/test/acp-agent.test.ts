@@ -868,7 +868,12 @@ describe("ACP agent without session persistence (--no-session)", () => {
 		const withPersistence = await createHarness();
 		const on = await withPersistence.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
 		expect(on.agentCapabilities?.loadSession).toBe(true);
-		expect(on.agentCapabilities?.sessionCapabilities).toEqual({ list: {}, fork: {}, resume: {}, close: {} });
+		expect(on.agentCapabilities?.sessionCapabilities).toEqual({
+			list: {},
+			fork: { _meta: { omp: { aside: true } } },
+			resume: {},
+			close: {},
+		});
 		expect(on._meta).toEqual({ steering: { supported: true }, "dev.theorem.legion/messageId": true });
 		await withPersistence.agent.dispose();
 	});
