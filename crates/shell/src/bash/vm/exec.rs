@@ -10234,7 +10234,7 @@ fn zsh_chain_runs(cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, from: ir::ExitFrom) 
 	}
 	let own = |cx: &mut Cx<'_>| match &first.kind {
 		FrameKind::Script { src, pos, aux, what, .. } => {
-			let at_end = src.get(pos.0 as usize..).is_none_or(blanks_and_comments)
+			let at_end = src.get(pos.0 as usize..).is_none_or(|r| r.is_empty())
 				&& aux.as_ref().is_none_or(|a| a.pending.is_none());
 			at_end
 				&& match what {
