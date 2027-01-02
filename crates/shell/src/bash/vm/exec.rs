@@ -11679,7 +11679,8 @@ fn zsh_abandon(
 	};
 	// The function frame a `break` left pending ends at ([`break_ends_at`]).
 	let cut = match carry {
-		Some(Carry::Break { .. }) => break_ends_at(k, cx, vp),
+		// MUTANT: no function ends a pending break.
+		Some(Carry::Break { .. }) => None,
 		_ => None,
 	};
 	let status = top
