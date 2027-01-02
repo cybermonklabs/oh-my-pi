@@ -286,7 +286,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 			Ok(Some(false)) => {
 				// zsh's operand holds a NUL at its `[` here: the name alone.
 				if !errflag {
-					ctx.usage(format!("{}: invalid element for unset", name.as_bstr()));
+					ctx.usage(format!("{}: invalid element for unset", s.as_bstr()));
 				}
 				errflag = true;
 				returnval = 1;
