@@ -95,6 +95,7 @@ class RawManagedChild implements ManagedChild {
 	readonly #stdout = new OutputChannel();
 	readonly #stderr = new OutputChannel();
 	#done = false;
+	#reaped = false;
 	#inputClosed = false;
 
 	constructor(state: ManagedChildState) {
@@ -131,6 +132,7 @@ class RawManagedChild implements ManagedChild {
 				while (isSameProcess(pid, startedAt)) await Bun.sleep(250);
 				exit = {};
 			}
+			this.#reaped = true;
 			// Output written right before exit is still in the pipes. The grace timer is cleared
 			// once they close: left pending it would hold an in-process host's exit for its full length.
 			const grace = Promise.withResolvers<void>();
@@ -146,6 +148,10 @@ class RawManagedChild implements ManagedChild {
 			stderr.close();
 			return exit;
 		})();
+	}
+
+	get reaped(): boolean {
+		return this.#reaped;
 	}
 
 	write(data: string | Uint8Array): boolean {

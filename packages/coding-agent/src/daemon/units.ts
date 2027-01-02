@@ -67,6 +67,8 @@ const MAX_TERMINAL_UNITS_PER_SCOPE = 10;
 const DETACHED_POLL_MS = 250;
 /** How often an unleased unit that reports in-flight work is re-checked for idleness. */
 const BUSY_RECHECK_MS = 1_000;
+/** How soon a start mark that a launch could not read (no descriptor was free) is read again while the process is held. */
+const PID_START_REREAD_MS = 250;
 /** First wait before rows the store refused are written again; it doubles while the store keeps refusing them. */
 const PERSIST_RETRY_BASE_MS = 1_000;
 const PERSIST_RETRY_MAX_MS = 30_000;
@@ -907,9 +909,12 @@ export class UnitTable {
 				else runtime.pty.kill();
 			} else {
 				const found = this.#identify(entry);
-				if (found.kind === "unknown") throw new Error(`Unit ${entry.snapshot.key}: ${this.#unproven(entry)}`);
-				if (found.kind === "gone") throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
-				found.process.killTree(SIGNAL_NUMBER[operation.signal]);
+				// No other process can have the pid of a child this image has not reaped: its own handle signals it.
+				const handle = runtime.child?.reaped === false ? runtime.child : undefined;
+				if (found.kind === "same") found.process.killTree(SIGNAL_NUMBER[operation.signal]);
+				else if (found.kind === "unknown" && handle) handle.kill(operation.signal);
+				else if (found.kind === "unknown") throw new Error(`Unit ${entry.snapshot.key}: ${this.#unproven(entry)}`);
+				else throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
 			}
 		}
 		return { unit: copySnapshot(entry.snapshot) };
@@ -1620,6 +1625,9 @@ export class UnitTable {
 		}
 		const target = Process.fromPid(pid);
 		if (!target || target.status() !== "running") throw new Error(`No process with pid ${pid}`);
+		// Without its start nothing could later prove that the pid still names this process, so no stop could end it.
+		const startedAt = target.startTime();
+		if (startedAt === null) throw new Error(`Process ${pid} cannot be adopted: its start time cannot be read`);
 		for (const other of this.#units.values()) {
 			if (!isTerminal(other.snapshot.state) && other.snapshot.pids.includes(pid)) {
 				throw new Error(`Process ${pid} already belongs to ${other.snapshot.kind} unit ${other.snapshot.key}`);
@@ -1639,8 +1647,8 @@ export class UnitTable {
 		snapshot.command = target.args().join(" ") || undefined;
 		snapshot.state = "running";
 		snapshot.pids = [pid];
-		entry.pidStartedAt = target.startTime() ?? undefined;
-		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
+		entry.pidStartedAt = startedAt;
+		snapshot.startedAt = startedAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
 		const dir = unitLogDir(snapshot.id);
@@ -1904,11 +1912,33 @@ export class UnitTable {
 		entry.snapshot.pids = [pid];
 		entry.pidStartedAt = processStartTime(pid);
 		this.#transition(entry);
+		if (entry.pidStartedAt === undefined) this.#rereadPidStart(entry, entry.procRuntime!.launch);
+	}
+
+	/**
+	 * Read a start mark that the launch could not read again soon, while this image still holds the process: once it
+	 * no longer does, the pid may name another process, and a daemon that crashed could prove nothing about it.
+	 */
+	#rereadPidStart(entry: UnitEntry, launch: number): void {
+		setTimeout(() => {
+			if (this.#shuttingDown || entry.procRuntime?.launch !== launch || entry.pidStartedAt !== undefined) return;
+			if (!this.#holds(entry)) return;
+			this.#identify(entry);
+			if (entry.pidStartedAt === undefined) this.#rereadPidStart(entry, launch);
+		}, PID_START_REREAD_MS).unref();
 	}
 
 	#trackPidStart(entry: UnitEntry): void {
 		const pid = entry.snapshot.pids[0];
 		entry.pidStartedAt = pid === undefined ? undefined : processStartTime(pid);
+	}
+
+	/** Whether this image holds the unit's process, so that no other process can have its pid. */
+	#holds(entry: UnitEntry): boolean {
+		const runtime = entry.procRuntime;
+		return Boolean(
+			runtime?.child?.reaped === false || runtime?.pty || (runtime?.detached && !runtime.detached.exited),
+		);
 	}
 
 	/**
@@ -1919,9 +1949,7 @@ export class UnitTable {
 	#identify(entry: UnitEntry): ProcessIdentity {
 		const pid = entry.snapshot.pids[0];
 		if (pid === undefined) return { kind: "gone" };
-		const runtime = entry.procRuntime;
-		const held = Boolean(runtime?.child || runtime?.pty || (runtime?.detached && !runtime.detached.exited));
-		if (entry.pidStartedAt === undefined && held) {
+		if (entry.pidStartedAt === undefined && this.#holds(entry)) {
 			entry.pidStartedAt = processStartTime(pid);
 			if (entry.pidStartedAt !== undefined) this.#persist(entry);
 		}
@@ -2468,12 +2496,18 @@ export class UnitTable {
 		}
 		entry.snapshot.state = "stopping";
 		this.#transition(entry);
-		// Only a process proven to be the unit's is signalled through its pin.
+		// Only a process proven to be the unit's is signalled: through its pin, or through this image's own handle on a
+		// child it has not reaped, whose pid no other process can have.
 		const found = this.#identify(entry);
 		const processRef = found.kind === "same" ? found.process : null;
+		const handle = found.kind === "unknown" && runtime.child?.reaped === false ? runtime.child : undefined;
 		if (processRef) await terminateUnitProcess(entry, processRef, timeoutMs, timeoutMs + 1_000);
 		else if (runtime.pty) runtime.pty.kill();
-		else if (found.kind === "unknown") {
+		else if (handle) {
+			handle.kill("SIGTERM");
+			await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs);
+			if (!handle.reaped) handle.kill("SIGKILL");
+		} else if (found.kind === "unknown") {
 			const message = this.#unproven(entry);
 			logger.warn("Daemon unit stop left its process alone", { id: entry.snapshot.id, message });
 			runtime.log?.append(`[stop: ${message}]\n`);

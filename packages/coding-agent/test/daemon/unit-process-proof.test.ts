@@ -1,13 +1,14 @@
 /**
  * The daemon signals a unit's process only with proof that the pid still names the process the unit started: the pid
- * and the start mark recorded with it. A pid whose start could not be read when it was launched (no free descriptor)
- * proves nothing, and neither does a pid the daemon cannot read now: such a process is neither signalled nor reported
- * as exited. A unit row whose write failed (a full disk) is written again once the store takes writes, so a restarted
- * daemon does not read a stale row.
+ * and the start mark recorded with it, or the daemon's own handle on a child it launched and has not reaped yet. A pid
+ * whose start could not be read when it was launched (no free descriptor) proves nothing, and neither does a pid the
+ * daemon cannot read now: such a process is neither signalled nor reported as exited, and its start is read again
+ * while the daemon still holds it. A unit row whose write failed (a full disk) is written again once the store takes
+ * writes, so a restarted daemon does not read a stale row.
  *
  * A missing descriptor is injected as the natives report it (`Process.fromPid` cannot pin any process), and a full disk
  * as a store write that throws. A process of the test's own (`sleep`, in its own session) stands for an unrelated
- * process that took a unit's pid.
+ * process that took a unit's pid, and where the kernel cannot be made to reuse a pid in time, the natives report one.
  */
 import { afterEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -206,40 +207,58 @@ it("signals no process that took the pid of a detached unit whose start could no
 	});
 }, 60_000);
 
-it("leaves a service it cannot read stopping while no descriptor is free, and starts no second copy", async () => {
+it("stops a service it launched through its own handle while no descriptor is free, and runs one copy at a time", async () => {
+	const dir = scratch();
+	const { table } = await startTable(dir);
+	// A service that ignores TERM, so only the KILL after the stop's grace ends it.
+	const opened = await table.open(connection(), {
+		...request(dir, { hold: "persist" }),
+		proc: {
+			application: "/bin/sh",
+			args: ["-c", 'trap "" TERM; exec /bin/sleep 600'],
+			env: {},
+			cwd: dir,
+			pty: false,
+		},
+	});
+	const first = { unit: opened.unit, ref: pin(opened.unit.pids[0]) };
+	const blind = noDescriptor();
+	const stop = await table.stop({ op: "stop", unit: KEY, timeoutMs: 500 });
+	const afterStop = first.ref.status();
+	const restart = await table.restart({ op: "restart", unit: KEY });
+	blind.mockRestore();
+	const second = restart.unit.pids[0];
+	if (second !== undefined) pin(second);
+	expect({
+		stopped: stop.unit.state,
+		afterStop,
+		second: second !== undefined && second !== first.unit.pids[0],
+	}).toEqual({
+		stopped: "exited",
+		afterStop: ProcessStatus.Exited,
+		second: true,
+	});
+}, 60_000);
+
+it("signals a service it launched through its own handle on a send while no descriptor is free", async () => {
 	const dir = scratch();
 	const { table } = await startTable(dir);
 	const first = await openSleeper(table, dir, { hold: "persist" });
 	const blind = noDescriptor();
-	const stop = await table.stop({ op: "stop", unit: KEY, timeoutMs: 0 });
-	const restart = await table.restart({ op: "restart", unit: KEY }).then(
-		result => ({ pid: result.unit.pids[0], refusal: undefined }),
-		(error: unknown) => ({ pid: undefined, refusal: error instanceof Error ? error.message : String(error) }),
+	const sent = await table.send({ op: "send", unit: KEY, signal: "SIGTERM" }).then(
+		() => "sent",
+		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	);
+	const ended = await settled(
+		() => listed(table),
+		unit => unit.state === "failed" || unit.state === "exited",
+		5_000,
 	);
 	blind.mockRestore();
-	if (restart.pid !== undefined && restart.pid !== first.unit.pids[0]) pin(restart.pid);
-	const { text } = await table.logs({ op: "logs", unit: KEY, lines: 20, head: false, follow: false, timeoutMs: 0 });
-	expect({
-		stopped: stop.unit.state,
-		pids: stop.unit.pids,
-		second: restart.pid,
-		refusal: restart.refusal,
-		said: text.includes(
-			`process ${first.unit.pids[0]} was not signalled: nothing proves it is still this unit's process (its start cannot be read now)`,
-		),
-		first: first.ref.status(),
-	}).toEqual({
-		stopped: "stopping",
-		pids: first.unit.pids,
-		second: undefined,
-		refusal: `Service ${KEY} did not stop`,
-		said: true,
-		first: ProcessStatus.Running,
-	});
-	// With descriptors free again, a stop reaches the process.
-	const again = await table.stop({ op: "stop", unit: KEY, timeoutMs: 2_000 });
-	expect({ state: again.unit.state, first: first.ref.status() }).toEqual({
-		state: "exited",
+	expect({ sent, state: ended.state, exitCode: ended.exitCode, first: first.ref.status() }).toEqual({
+		sent: "sent",
+		state: "failed",
+		exitCode: 143,
 		first: ProcessStatus.Exited,
 	});
 }, 60_000);
@@ -338,5 +357,137 @@ it("writes a detached service's pid once the store takes writes again, so a rest
 		restored: "running",
 		pids: first.unit.pids,
 		first: ProcessStatus.Running,
+	});
+}, 60_000);
+
+it("reads the start of a service that its launch could not read once a descriptor is free, with no stop or send", async () => {
+	const dir = scratch();
+	const { table, store } = await startTable(dir);
+	const blind = noDescriptor();
+	const opened = await table.open(connection(), request(dir, { hold: "persist" }));
+	const launched = stored(store)?.pidStartedAt;
+	blind.mockRestore();
+	const started = pin(opened.unit.pids[0]).startTime();
+	const row = await settled(
+		() => stored(store),
+		unit => unit?.pidStartedAt !== undefined,
+		5_000,
+	);
+	expect({
+		launched,
+		read: row?.pidStartedAt !== undefined && started !== null && Math.abs(row.pidStartedAt - started) < 1_000,
+	}).toEqual({ launched: undefined, read: true });
+}, 60_000);
+
+it("neither reads a start from nor signals the pid that its service's process left when it was reaped", async () => {
+	const dir = scratch();
+	const { table, store } = await startTable(dir);
+	// The service starts while no descriptor is free, so its start could not be read. It exits at once, but a process it
+	// left behind keeps its output pipes open, and this daemon drains them for up to two seconds after the reap.
+	const blind = noDescriptor();
+	const opened = await table.open(connection(), {
+		...request(dir, { hold: "persist" }),
+		proc: { application: "/bin/sh", args: ["-c", "/bin/sleep 600 & exit 0"], env: {}, cwd: dir, pty: false },
+	});
+	const pid = opened.unit.pids[0];
+	if (pid === undefined) throw new Error(`${KEY} has no pid`);
+	cleanups.push(() => {
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			// Its group is gone.
+		}
+	});
+	const reaped = await settled(
+		() => {
+			try {
+				process.kill(pid, 0);
+				return false;
+			} catch {
+				return true;
+			}
+		},
+		gone => gone,
+		5_000,
+	);
+	// The daemon learns of the reap from a native thread on a later turn of its event loop; the pid is free from the
+	// kernel's reap on. The wait gives it that turn: the window up to it is not what this test probes.
+	await Bun.sleep(250);
+	blind.mockRestore();
+	// An unrelated process that took the pid, as the natives would report it.
+	const signalled: string[] = [];
+	const other = {
+		pid,
+		status: () => ProcessStatus.Running,
+		startTime: () => Date.now(),
+		args: () => ["/bin/sleep", "600"],
+		killTree: () => signalled.push("killTree"),
+		signal: () => signalled.push("signal"),
+		terminate: async () => signalled.push("terminate"),
+		waitForExit: async () => false,
+	} as unknown as Process;
+	const fromPid = Process.fromPid;
+	const natives = spyOn(Process, "fromPid").mockImplementation(target =>
+		target === pid ? other : fromPid.call(Process, target),
+	);
+	cleanups.push(() => natives.mockRestore());
+	const kill = process.kill.bind(process);
+	const kills = spyOn(process, "kill").mockImplementation((target: number, signal?: string | number) => {
+		if (Math.abs(target) === pid && signal !== 0) signalled.push(`kill ${target} ${signal}`);
+		return kill(target, signal);
+	});
+	cleanups.push(() => kills.mockRestore());
+	const sent = await table.send({ op: "send", unit: KEY, signal: "SIGTERM" }).then(
+		() => "sent",
+		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	);
+	const mark = stored(store)?.pidStartedAt;
+	await table.stop({ op: "stop", unit: KEY, timeoutMs: 0 });
+	kills.mockRestore();
+	natives.mockRestore();
+	const { text } = await table.logs({ op: "logs", unit: KEY, lines: 20, head: false, follow: false, timeoutMs: 0 });
+	const unproven = `process ${pid} was not signalled: nothing proves it is still this unit's process (its start was never recorded)`;
+	expect({ reaped, sent, mark, signalled, said: text.includes(`[stop: ${unproven}]`) }).toEqual({
+		reaped: true,
+		sent: `Unit ${KEY}: ${unproven}`,
+		mark: undefined,
+		signalled: [],
+		said: true,
+	});
+}, 60_000);
+
+it("refuses to adopt a process whose start cannot be read", async () => {
+	const dir = scratch();
+	const { table } = await startTable(dir);
+	const other = stranger();
+	const fromPid = Process.fromPid;
+	const natives = spyOn(Process, "fromPid").mockImplementation(target => {
+		const found = fromPid.call(Process, target);
+		if (!found || target !== other.pid) return found;
+		// The process is there, but its start cannot be read.
+		return new Proxy(found, {
+			get: (ref, key) => {
+				if (key === "startTime") return () => null;
+				const value = Reflect.get(ref, key);
+				return typeof value === "function" ? value.bind(ref) : value;
+			},
+		});
+	});
+	cleanups.push(() => natives.mockRestore());
+	const adopted = await table
+		.open(connection(), { kind: "proc", scope: GLOBAL_SCOPE, key: KEY, lease: false, adopt: other.pid, policy: {} })
+		.then(
+			result => result.unit.state,
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+	natives.mockRestore();
+	expect({
+		adopted,
+		listed: table.list({ op: "list" }).units.some(unit => unit.key === KEY),
+		other: other.status(),
+	}).toEqual({
+		adopted: `Process ${other.pid} cannot be adopted: its start time cannot be read`,
+		listed: false,
+		other: ProcessStatus.Running,
 	});
 }, 60_000);
