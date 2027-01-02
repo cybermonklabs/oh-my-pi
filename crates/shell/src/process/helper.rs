@@ -233,10 +233,11 @@ const SEND_FLAGS: libc::c_int = 0;
 /// at most [`MAX_FDS`] in one message, as the kernel refuses more, each
 /// further part with the next byte ([`Inbox::take_fds`] collects them).
 fn send_all(sock: RawFd, mut data: &[u8], fds: &[RawFd]) -> io::Result<()> {
-	let mut parts = fds.chunks(MAX_FDS);
+	let all = fds.len().max(1);
+	let mut parts = fds.chunks(all);
 	let mut fds = parts.next().unwrap_or_default();
 	// SAFETY: CMSG_SPACE only computes a size.
-	let most = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
+	let most = unsafe { libc::CMSG_SPACE((all.max(MAX_FDS) * size_of::<RawFd>()) as u32) } as usize;
 	// `u64`s align the control buffer for `cmsghdr`.
 	let mut control = vec![0u64; most.div_ceil(8)];
 	while !data.is_empty() {
