@@ -10,8 +10,8 @@
 //! controlling terminal, F is 1 where its process group is that terminal's
 //! foreground group. Outside zpty it shares obash's session (the process
 //! host keeps externals in its own session and group) and obash leads a
-//! group of its own, so there C is whether the test process has a
-//! controlling terminal and F is 0. Linux: elsewhere the process host
+//! group of its own without a terminal (the test harness gives up the
+//! runner's), so there C and F are 0. Linux: elsewhere the process host
 //! starts no session on the pty.
 
 #![cfg(target_os = "linux")]
@@ -78,12 +78,6 @@ fn check(env: &[(&str, &str)], script: &str, stdout: &str) {
 	assert_eq!(status, 0, "status of {script}");
 }
 
-/// Whether this test process has a controlling terminal: what `probe`
-/// outside zpty reports as C.
-fn ours() -> u8 {
-	u8::from(fs::File::open("/dev/tty").is_ok())
-}
-
 /// An external of the command, and each of a pipeline, has the pty as its
 /// controlling terminal, in the terminal's foreground group. Control: the
 /// same probe outside zpty, in the same run.
@@ -97,16 +91,15 @@ zpty z 'probe S; probe P | cat; print END'
 zpty -r z out '*END*'
 print -r -- ${out//$'\\r'/}
 zpty -d z",
-		&format!("O:{}:0\nS:1:1\nP:1:1\nEND\n", ours()),
+		"O:0:0\nS:1:1\nP:1:1\nEND\n",
 	);
 }
 
 /// An external of the command opens the pty as `/dev/tty` (ssh's, sudo's
-/// and gpg's prompts do). Control: the same open outside zpty, where the
-/// test process's terminal decides, and a failing open in the same run.
+/// and gpg's prompts do). Control: the same open outside zpty, where obash
+/// has no terminal, and a failing open in the same run.
 #[test]
 fn zsh_mod_zpty_externals_open_the_pty_as_dev_tty() {
-	let outside = if ours() == 1 { "O-TTY" } else { "O-NOTTY" };
 	check(
 		&[],
 		"zmodload zsh/zpty
@@ -116,7 +109,7 @@ sh -c \": </nonexistent/tty && echo TTY-OK\" 2>/dev/null || echo TTY-FAIL; print
 zpty -r z out '*END*'
 print -r -- ${out//$'\\r'/}
 zpty -d z",
-		&format!("{outside}\nTTY-OK\nTTY-FAIL\nEND\n"),
+		"O-NOTTY\nTTY-OK\nTTY-FAIL\nEND\n",
 	);
 }
 

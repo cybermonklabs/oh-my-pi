@@ -247,10 +247,11 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 	Some(line)
 }
 
-/// Queue a job notice on the shell's terminal (zsh `shout`), else its
-/// standard output. Later output and commands wait until it is out.
+/// Queue a job notice on an interactive shell's terminal (zsh `shout`),
+/// else its standard output. Later output and commands wait until it is
+/// out.
 pub fn notice(k: &Kernel, vp: &mut Vproc, bytes: &[u8]) {
-	if k.jobctl.shtty.is_none() {
+	if !k.jobctl.interactive || k.jobctl.shtty.is_none() {
 		vp.out.push_back(PendingWrite::new(1, BString::from(bytes)));
 		return;
 	}
@@ -379,12 +380,7 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 		k.root
 			.set_record(cx.store, KeyBuf::Misc(MiscKey::HeldIgnored), None);
 	}
-	open_shtty(k, cx);
-	// zsh `init_io` moves `SHTTY` up before anything else is open there.
-	if vp.mode.dialect() == Dialect::Zsh && k.jobctl.shtty.is_some() {
-		let fd = lowest_free_fd(vp, 10);
-		vp.zsh_state().own_fds.shtty = Some(fd);
-	}
+	init_shtty(k, cx, vp);
 	let monitor = state::option(&mut k.root, cx.store, vp, OptId::Monitor).unwrap_or(false);
 	if monitor
 		&& !acquire(k, cx)
@@ -397,6 +393,20 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	let own = CAUGHT.into_iter().chain(IGNORED).chain(STOPS);
 	if let Err(err) = rule::reinstall_these(k, cx, vp, own) {
 		k.fail(err);
+	}
+}
+
+/// zsh `init_io`'s `SHTTY`, interactive or not: the shell's terminal
+/// ([`open_shtty`]), moved up before anything else is open at 10 or above.
+/// A zsh that is not interactive opens it too (when it has a terminal):
+/// `read -s` and `read -d` change its modes, and it holds its fd. What an
+/// interactive shell does with it (job notices, the line editor, job
+/// control) asks whether the shell is interactive.
+pub fn init_shtty(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
+	open_shtty(k, cx);
+	if vp.mode.dialect() == Dialect::Zsh && k.jobctl.shtty.is_some() {
+		let fd = lowest_free_fd(vp, 10);
+		vp.zsh_state().own_fds.shtty = Some(fd);
 	}
 }
 
@@ -1410,7 +1420,7 @@ fn print_settled(k: &mut Kernel, i: usize) {
 		return;
 	};
 	let number = k.jobctl.announce.swap_remove(i).number;
-	if k.jobctl.shtty.is_some() {
+	if k.jobctl.interactive && k.jobctl.shtty.is_some() {
 		let mut line = format!("[{number}]");
 		for pid in pids {
 			let _ = write!(line, " {pid}");

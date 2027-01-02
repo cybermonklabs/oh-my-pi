@@ -1,7 +1,8 @@
 //! How the cli tests start processes, all through [`command`]: hermetic (no
 //! variable of the caller that changes what obash does, stdin `/dev/null`,
-//! stdout and stderr pipes, on Unix nothing but stdio inherited) and bounded
-//! (on Unix in its own process group, killed with whatever it left in it).
+//! stdout and stderr pipes, on Unix nothing but stdio inherited and no
+//! controlling terminal) and bounded (on Unix in its own process group,
+//! killed with whatever it left in it).
 
 #![allow(dead_code, reason = "each test crate uses a subset")]
 
@@ -55,7 +56,11 @@ pub fn open_fds() -> Vec<i32> {
 /// `program`, started hermetically (see the module docs). On Unix every fd
 /// above 2 gets close-on-exec before `exec`, so the process inherits
 /// nothing but stdio whatever the runner left open; fds other threads open
-/// after the listing fall in a 64-fd margin.
+/// after the listing fall in a 64-fd margin. The process also gives up the
+/// runner's controlling terminal (`TIOCNOTTY`; it leads no session, so no
+/// later open takes one), as on a runner without one: a zsh opens its
+/// terminal whether or not it is interactive, which moves its first free fd
+/// at 10 and above.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
 	let mut cmd = Command::new(program);
 	for var in CALLER_VARS {
@@ -71,11 +76,18 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 		let top = open_fds().into_iter().max().unwrap_or(2) + 64;
 		cmd.process_group(0);
 		// SAFETY: the hook runs in the forked child before `exec` and only
-		// calls fcntl (async-signal-safe) on the child's own descriptor table.
+		// calls fcntl, open, ioctl and close (async-signal-safe) on the
+		// child's own descriptor table.
 		unsafe {
 			cmd.pre_exec(move || {
 				for fd in 3..=top {
 					libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+				}
+				let tty =
+					libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+				if tty >= 0 {
+					libc::ioctl(tty, libc::TIOCNOTTY);
+					libc::close(tty);
 				}
 				Ok(())
 			});
