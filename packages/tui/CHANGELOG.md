@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- The event-loop watchdog now probes every 50 ms against a 200 ms threshold, instead of a quarter second for both: a main-thread block between a quarter and half a second was reported only when it happened to straddle a probe's deadline, every reported block was up to a quarter second short, and the input path, which asks the watchdog whether a read holds keys a block batched, was told nothing about such a block and could take those keys for a paste.
 - One update that reaches more than 100,000 parts of a long transcript no longer ends with "reactive flush did not settle"; only updates that keep waking each other do.
 
 ## [19.9.0] - 2026-12-29

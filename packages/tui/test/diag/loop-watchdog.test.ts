@@ -30,6 +30,10 @@ function harness(options: LoopWatchdogOptions = {}) {
 			timers.push(cb);
 			return handle;
 		},
+		// The rows below time their ticks against a quarter-second interval of their own; the defaults have a row of
+		// their own, which builds its watchdog without them.
+		intervalMs: 250,
+		thresholdMs: 250,
 		...options,
 	});
 	return {
@@ -151,6 +155,30 @@ describe("LoopWatchdog", () => {
 		h.wd.stop();
 		h.setNow(5000);
 		expect(h.wd.isStalled()).toBe(false);
+	});
+
+	test("at its defaults reports a block of 300 ms and marks the loop stalled through it", () => {
+		// A block this long batches the keys typed into it; the input path reads that batch as typed keys rather than
+		// a paste only while the watchdog knows the loop was blocked.
+		let now = 0;
+		const timers: Array<() => void> = [];
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const wd = new LoopWatchdog({
+			now: () => now,
+			cpuNow: () => 0,
+			sampler: null,
+			schedule: cb => {
+				timers.push(cb);
+				return {};
+			},
+		});
+		wd.start();
+		// The loop blocks at 10 ms and runs again at 310 ms, when the tick armed at the start finally fires.
+		now = 310;
+		timers.at(-1)!();
+		expect(warn.mock.calls).toEqual([warning(260)]);
+		expect(wd.isStalled()).toBe(true);
+		wd.stop();
 	});
 
 	// #5372: duration cannot tell CPU work, even throttled, from a wait. Neither can CPU time: a

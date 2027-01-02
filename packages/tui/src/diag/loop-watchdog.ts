@@ -3,9 +3,9 @@ import { logger, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-p
 import { createJscLoopSampler, type LoopSampler, summarizeBlock } from "./loop-sampler";
 
 export interface LoopWatchdogOptions {
-	/** How far ahead each probe tick is scheduled, in ms. Default 250. */
+	/** How far ahead each probe tick is scheduled, in ms. Default 50. */
 	intervalMs?: number;
-	/** A tick later than this past its deadline counts as a block. Default 250. */
+	/** A tick later than this past its deadline counts as a block. Default 200. */
 	thresholdMs?: number;
 	/** Monotonic clock source; injectable for tests. Default `performance.now`. */
 	now?: () => number;
@@ -33,7 +33,13 @@ const CPU_WINDOW_MS = 1000;
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
  * with that target recorded as its deadline; a tick that fires `thresholdMs`
- * past its deadline means the loop was blocked that long. Every late tick logs
+ * past its deadline means the loop was blocked that long. A block is seen only
+ * once it outlasts the rest of the armed interval plus the threshold, and its
+ * reported length leaves out the part before the deadline, so the interval is
+ * the smaller of the two numbers: at the defaults every block past a quarter of
+ * a second is both reported and known to {@link LoopWatchdog.isStalled}, which
+ * is what tells the input path that a read holds keys a block batched rather
+ * than a paste. Every late tick logs
  * one `ui.loop-blocked` line with its `blockedMs` and `cpuMs`, so a freeze made
  * of several blocks logs one line for each late tick. Attribution via
  * {@link takeLoopPhaseAttribution} totals each innermost phase only after the tick's
@@ -79,8 +85,8 @@ export class LoopWatchdog {
 	#sampler: LoopSampler | null;
 
 	constructor(options: LoopWatchdogOptions = {}) {
-		this.#intervalMs = options.intervalMs ?? 250;
-		this.#thresholdMs = options.thresholdMs ?? 250;
+		this.#intervalMs = options.intervalMs ?? 50;
+		this.#thresholdMs = options.thresholdMs ?? 200;
 		this.#now = options.now ?? (() => performance.now());
 		this.#cpuNow =
 			options.cpuNow ??
