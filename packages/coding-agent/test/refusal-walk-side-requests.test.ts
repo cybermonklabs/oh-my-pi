@@ -589,6 +589,13 @@ describe("auth-gateway stdio", () => {
 		expect(result.asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
 	});
 
+	it("answers with the refusal, not a later 400 a client would act on, when Claude rejects the request", async () => {
+		const result = await stdioChat([OPENAI, CODEX, CLAUDE], refusedThen("reject"));
+		expect(result.status).toBe(400);
+		expect(result.text).toContain("cyber_policy");
+		expect(result.asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
 	it("control: an ordinary failure still walks to the next OpenAI model", async () => {
 		const result = await stdioChat([OPENAI, CODEX], model => (ref(model) === ref(OPENAI) ? "fail" : "answer"));
 		expect(result.status).toBe(200);

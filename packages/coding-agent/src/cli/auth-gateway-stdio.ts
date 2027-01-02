@@ -212,13 +212,16 @@ export function createSelectorRouter(
 			// The gateway answers OpenAI's refusal as a 400 that names
 			// `cyber_policy`; a model of another family may still answer it. Any
 			// other 400 is the request's own fault, so no other candidate would
-			// fare better: return it rather than walk on.
+			// fare better: return it rather than walk on, unless an earlier
+			// candidate refused the request. Then the refusal is the answer: a
+			// client may act on a later 400 (compact, send again) and start at
+			// OpenAI again.
 			const failure = await response
 				.clone()
 				.text()
 				.catch(() => "");
 			if (walk.note(model, failure)) refusal = response;
-			else if (response.status === 400) return response;
+			else if (response.status === 400) return refusal ?? response;
 			logger.warn("auth-gateway stdio attempt failed", {
 				selector,
 				model: formatModelStringWithRouting(model),
