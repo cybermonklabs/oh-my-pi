@@ -956,7 +956,7 @@ pub(super) fn exit_shell_at(
 	// after `emulate zsh` ([`InlineStage::Last1`]).
 	let sh_stage = (vp.mode == ModeId::ZshSh
 		&& vp.frames.iter().any(|f| f.kind == FrameKind::Stage))
-		|| last1_stage(vp);
+		|| false && last1_stage(vp);
 	if !in_exit_trap
 		&& (zsh_level
 			|| sh_stage
