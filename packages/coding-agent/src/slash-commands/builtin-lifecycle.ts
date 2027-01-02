@@ -809,15 +809,17 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				return usage("Wait for the current response to finish or abort it before retrying.", runtime);
 			}
-			if (!(await runtime.session.retry())) return usage("Nothing to retry.", runtime);
+			const attempt = await runtime.session.retryWithOutcome();
+			if (!attempt) return usage("Nothing to retry.", runtime);
 			await runtime.output("Retrying the last failed turn.");
-			// `retry()` only schedules the continuation as a post-prompt task. ACP's prompt
+			// `retryWithOutcome()` only schedules the continuation as a post-prompt task. ACP's prompt
 			// turn owns the event subscription, so it must stay open across the retried turn
 			// or the whole turn is swallowed; RPC and TUI omit the hook (they stream through
 			// their own subscription, and blocking their queue would strand an `abort`).
 			await runtime.keepTurnOpenUntilIdle?.();
-			// A real agent turn is now scheduled: RPC hosts must not treat this as local-only work.
-			return commandConsumed({ agentInvoked: true });
+			// A real agent turn is now scheduled: RPC hosts must not treat this as local-only work. The attempt tells a
+			// host that reads results (print mode) which failure it served again and how the attempt ended.
+			return commandConsumed({ agentInvoked: true, retry: attempt });
 		},
 		// The viewed session, like Alt+R: a focused subagent retries its own failed turn.
 		handleTui: thenClear(async ctx => {

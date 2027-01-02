@@ -32,6 +32,7 @@ import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
+import type { RetryAttempt } from "../session/turn-recovery";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import { finalizeSubprocessOutput } from "../task/executor";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
@@ -343,7 +344,7 @@ async function runPrintModeCore(
 		reloadPlugins: restartExtensions => session.reloadSources(restartExtensions),
 		mcpManager,
 		reconnectMcpServer,
-		// `/retry` only schedules its continuation (`session.retry()` posts a
+		// `/retry` only schedules its continuation (`session.retryWithOutcome()` posts a
 		// post-prompt task) and returns before the retried turn streams: hold
 		// the dispatch open until the session is idle — same pairing as the
 		// ACP runtime — or the next CLI-authored message would prompt ~1ms
@@ -379,6 +380,40 @@ async function runPrintModeCore(
 	// The settled reply of a failed prompt in a run held to one model: the run's result until a `/retry` serves that
 	// prompt again. No later prompt runs, and no turn a background job would wake takes its place.
 	let failedPrompt: AssistantMessage | undefined;
+	// The last reply the session settled, and the failed reply that a turn the current input did not ask for followed
+	// (a `session_stop` continuation, a hook's `sendMessage` with `triggerTurn`, a peer's aside). The first such failure
+	// stays the input's result: the exit code is the asked model's last error, not the answer of a turn after it.
+	let lastSettledReply: AssistantMessage | undefined;
+	let failureBeforeUnaskedTurn: AssistantMessage | undefined;
+	// The failure a role or list run's `/retry` served again when its attempt settled no reply of the model's: the
+	// run's result until a later reply settles. A held run keeps it in `failedPrompt` instead.
+	let retriedFailure: AssistantMessage | undefined;
+	/** Starts an input: no reply has settled for it, and no unasked turn has followed a failure of it. */
+	const startInput = (): void => {
+		lastSettledReply = undefined;
+		failureBeforeUnaskedTurn = undefined;
+	};
+	/**
+	 * Takes a `/retry`'s result from its attempt's own end, never from a reply found in the session: a failed reply the
+	 * model settled; else the failure it served again when the model settled none (a `--max-time` cut before or while
+	 * the model replied, say; an abort is no reply of the model's, and a failure only the saved transcript held prints
+	 * its own error); else nothing failed (an answer, or a terminal `yield` of its replayed tool calls). In a run held to
+	 * one model, a failure that a turn the retry did not ask for then followed stays the result, as it does for a prompt.
+	 */
+	const settleRetry = async (attempt: RetryAttempt): Promise<void> => {
+		const end = await attempt.ended;
+		const reply = end.kind === "reply" && end.reply.stopReason !== "aborted" ? end.reply : undefined;
+		const failure = reply
+			? endedInFailure(reply)
+				? reply
+				: undefined
+			: end.kind === "yield"
+				? undefined
+				: attempt.retried;
+		if (options.holdsOneModel) failedPrompt = failureBeforeUnaskedTurn ?? failure;
+		// A role or list run latches nothing: the model's reply to the retry is its last reply in the session.
+		else retriedFailure = reply ? undefined : failure;
+	};
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
@@ -412,7 +447,7 @@ async function runPrintModeCore(
 				: Object.hasOwn(PRINT_DISPATCHED_COMMANDS, parsed.name));
 		if (!dispatched) return false;
 		// `/retry` schedules its model turn outside `promptTurn`
-		// (`session.retry()` posts the continuation as a post-prompt task),
+		// (`session.retryWithOutcome()` posts the continuation as a post-prompt task),
 		// so run `promptTurn`'s pre-turn prep BEFORE the command executes:
 		// the readiness binding (`waitForStartup` + `refreshMCPTools`), the
 		// strict `OMP_MCP_REQUIRE_READY` gate, the working indicator, and
@@ -427,6 +462,8 @@ async function runPrintModeCore(
 		}
 		const { executeAcpBuiltinSlashCommand } = await import("../slash-commands/acp-builtins");
 		const refusalBeforeCommand = session.costCapRefusal;
+		// A `/retry` is an input of its own: an unasked turn after its attempt's failure leaves that failure the result.
+		if (parsed.name === "retry") startInput();
 		const result = await executeAcpBuiltinSlashCommand(message, builtinRuntimeFor());
 		// The allow-list only matches registered commands, so `false` (not a
 		// command) and a `{ prompt }` residual cannot occur; stay defensive.
@@ -437,10 +474,8 @@ async function runPrintModeCore(
 		if (result.agentInvoked) {
 			admittedAgentTurn = true;
 			costCapRefusalBeforeTurn = refusalBeforeCommand;
-			// `/retry` serves a failed prompt again and its result is read from the session as before the latch:
-			// the latch holds a failure against later prompts, not against a retry of that prompt.
-			if (parsed.name === "retry") failedPrompt = undefined;
 		}
+		if (result.retry) await settleRetry(result.retry);
 		// A recovery command may have repaired a server the strict gate
 		// failed on, so the gate re-evaluates before the next model turn.
 		return true;
@@ -529,6 +564,18 @@ async function runPrintModeCore(
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		if (schemaRun) trackYield(event);
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			lastSettledReply = event.message;
+			retriedFailure = undefined;
+		} else if (
+			event.type === "message_start" &&
+			(event.message.role === "custom" || event.message.role === "user") &&
+			// An automatic retry's or fallback walk's turn is the asked turn going on.
+			!session.isRetrying &&
+			endedInFailure(lastSettledReply)
+		) {
+			failureBeforeUnaskedTurn ??= lastSettledReply;
+		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -552,6 +599,10 @@ async function runPrintModeCore(
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer.
 			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
+		}
+		if (event.type === "retry_fallback_succeeded") {
+			// In every mode: the answer came from a later entry of a model list or chain, not the model the run started on.
+			writeStderrLine(`Answered by fallback model ${event.model}`);
 		}
 	});
 
@@ -738,6 +789,7 @@ async function runPrintModeCore(
 			consecutiveYieldErrors = 0;
 		}
 		const previousReply = session.getLastAssistantMessage();
+		startInput();
 		try {
 			await logger.time("print:prompt", () =>
 				submitCliPrompt(cliPromptHost, text, { images, audios, commandStart, throwOnDrop: true }),
@@ -748,7 +800,11 @@ async function runPrintModeCore(
 		}
 		// `prompt` resolves once the turn's retries and recovery settled, so its last reply is the prompt's outcome.
 		const reply = session.getLastAssistantMessage();
-		if (options.holdsOneModel && reply !== previousReply && endedInFailure(reply)) failedPrompt = reply;
+		// Only a run held to one model latches a failed prompt; a role or list run goes on to its later prompts.
+		if (options.holdsOneModel) {
+			if (failureBeforeUnaskedTurn) failedPrompt = failureBeforeUnaskedTurn;
+			else if (reply !== previousReply && endedInFailure(reply)) failedPrompt = reply;
+		}
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -835,10 +891,12 @@ async function runPrintModeCore(
 				signalTeardownActive() ||
 				invalidYieldLoop !== undefined ||
 				droppedInput !== undefined ||
+				failedPrompt !== undefined ||
 				endedByDeliberateStop(session) ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
 			send: async (reminder, promptOptions) => {
+				startInput();
 				try {
 					await session.prompt(reminder, { ...promptOptions, runCommands: false });
 				} catch (error) {
@@ -848,6 +906,8 @@ async function runPrintModeCore(
 				// Forced for the reminder's own turn only: a turn a background result starts may send sections again.
 				session.forcedFinalYield = false;
 				await waitForRunEnd();
+				// Only a run held to one model latches a failed turn; a role or list run's result stays its last reply.
+				if (options.holdsOneModel && failureBeforeUnaskedTurn) failedPrompt = failureBeforeUnaskedTurn;
 			},
 		});
 	}
@@ -864,9 +924,12 @@ async function runPrintModeCore(
 	// can trail synthetic tool results — both would hide the terminal
 	// assistant message (and its error) from a last-element read.
 	// After a dropped input the last assistant message answers an earlier input, not that one: it is not the result.
-	// A failed prompt stays the result whatever replied after it.
+	// A failed prompt stays the result whatever replied after it; a `/retry` the model settled no reply to leaves the
+	// failure it served again the result until a later reply.
 	const assistantMsg =
-		failedPrompt ?? (admittedAgentTurn && !droppedInput ? session.getLastAssistantMessage() : undefined);
+		failedPrompt ??
+		retriedFailure ??
+		(admittedAgentTurn && !droppedInput ? session.getLastAssistantMessage() : undefined);
 	// A request refused during the last admitted turn ends the run short of an
 	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
 	// stream) is the outcome, with its own exit code.

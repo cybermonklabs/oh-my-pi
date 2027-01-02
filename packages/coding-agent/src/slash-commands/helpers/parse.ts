@@ -1,4 +1,5 @@
 import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
+import type { RetryAttempt } from "../../session/turn-recovery";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 
 export interface ParsedSubcommand {
@@ -38,16 +39,21 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
  * what was asked (usage error, unknown server, refused operation): interactive
  * hosts ignore it, print mode turns it into a nonzero exit code so `omp -p`
  * automation does not treat a failed builtin as success.
+ *
+ * Pass `retry` for the attempt a `/retry` started: print mode takes that attempt's
+ * own end as the result of the input.
  */
-export function commandConsumed(options?: { agentInvoked?: boolean; failed?: boolean }): {
+export function commandConsumed(options?: { agentInvoked?: boolean; failed?: boolean; retry?: RetryAttempt }): {
 	consumed: true;
 	agentInvoked?: boolean;
 	failed?: boolean;
+	retry?: RetryAttempt;
 } {
 	return {
 		consumed: true,
 		...(options?.agentInvoked ? { agentInvoked: true } : {}),
 		...(options?.failed ? { failed: true } : {}),
+		...(options?.retry ? { retry: options.retry } : {}),
 	};
 }
 

@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
+import type { RetryAttempt } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { assistantText } from "../helpers/ucodingagen17";
 import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 
 describe("/retry slash command", () => {
@@ -16,20 +18,20 @@ describe("/retry slash command", () => {
 });
 
 describe("/retry dispatch (ACP)", () => {
-	const acp = ({ isStreaming = false, retryResult = false, withKeepOpen = true } = {}) => {
-		const retry = vi.fn(async () => retryResult);
+	const acp = ({ isStreaming = false, attempt = undefined as RetryAttempt | undefined, withKeepOpen = true } = {}) => {
+		const retryWithOutcome = vi.fn(async () => attempt);
 		const keepTurnOpenUntilIdle = vi.fn(async () => {});
 		return {
-			retry,
+			retryWithOutcome,
 			keepTurnOpenUntilIdle,
-			...acpSlash({ isStreaming, retry }, withKeepOpen ? { keepTurnOpenUntilIdle } : {}),
+			...acpSlash({ isStreaming, retryWithOutcome }, withKeepOpen ? { keepTurnOpenUntilIdle } : {}),
 		};
 	};
 
 	it("refuses to retry while streaming", async () => {
 		const h = acp({ isStreaming: true });
 		expect(await h.run("/retry")).toEqual({ consumed: true, failed: true });
-		expect(h.retry).not.toHaveBeenCalled();
+		expect(h.retryWithOutcome).not.toHaveBeenCalled();
 		expect(h.printed()).toContain("before retrying");
 	});
 
@@ -43,10 +45,14 @@ describe("/retry dispatch (ACP)", () => {
 	// RPC/TUI hosts stream the continuation themselves: RPC's `prompt` awaits this dispatcher before
 	// responding, so blocking would break `RpcClient.prompt()`'s immediate return and strand an `abort`.
 	it.each([true, false])(
-		"announces the retry, holding the turn open only when the host can: %p",
+		"announces the retry and returns its attempt, holding the turn open only when the host can: %p",
 		async withKeepOpen => {
-			const h = acp({ retryResult: true, withKeepOpen });
-			expect(await h.run("/retry")).toEqual({ consumed: true, agentInvoked: true });
+			const attempt: RetryAttempt = {
+				retried: assistantText("", { stopReason: "error", errorMessage: "failed" }),
+				ended: Promise.resolve({ kind: "none" }),
+			};
+			const h = acp({ attempt, withKeepOpen });
+			expect(await h.run("/retry")).toEqual({ consumed: true, agentInvoked: true, retry: attempt });
 			expect(h.output.mock.calls[0]?.[0]).toBe("Retrying the last failed turn.");
 			expect(h.keepTurnOpenUntilIdle).toHaveBeenCalledTimes(withKeepOpen ? 1 : 0);
 		},

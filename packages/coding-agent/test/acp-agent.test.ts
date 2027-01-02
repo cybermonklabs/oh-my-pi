@@ -8,7 +8,7 @@ import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -57,6 +57,7 @@ import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-brid
 import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { RetryAttempt } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -354,6 +355,13 @@ class FakeAgentSession {
 	async retry(): Promise<boolean> {
 		this.retryCalls++;
 		return this.retryResult;
+	}
+
+	/** The `/retry` built-in's call: a started retry serves a failed turn again. */
+	async retryWithOutcome(): Promise<RetryAttempt | undefined> {
+		if (!(await this.retry())) return undefined;
+		const retried: AssistantMessage = { ...makeAssistantMessage(""), stopReason: "error", errorMessage: "failed" };
+		return { retried, ended: Promise.resolve({ kind: "none" }) };
 	}
 
 	async waitForIdle(): Promise<void> {

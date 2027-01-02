@@ -65,6 +65,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
+	namesExactModel,
 	normalizeModelPatternList,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
@@ -577,6 +578,17 @@ export interface AcpSessionFactoryOptions {
 }
 
 /**
+ * The provider `--provider`, or else the known provider before the first `/` of `--model`, names: `--api-key` is its
+ * key from the start, so its discovery list is fetched with it, and another provider's copy of the model never gets
+ * it. Undefined when the launch names no provider the registry knows; the key then goes to the model resolution picks.
+ */
+function namedApiKeyProvider(parsed: Args, modelRegistry: ModelRegistry): string | undefined {
+	const named = parsed.provider?.trim().toLowerCase() || (parsed.model && modelSelectorProviderHint(parsed.model));
+	if (!named) return undefined;
+	return modelRegistry.getDiscoveryProviderId(named) ?? (modelRegistry.hasProvider(named) ? named : undefined);
+}
+
+/**
  * The provider an ACP `--api-key` belongs to when no launch model names one: the provider of the model the
  * launch scope starts on, else the one provider a declared launch scope names. Without a launch scope, or
  * with one naming zero or several providers, the launch is refused, so no workspace can claim the key.
@@ -626,8 +638,11 @@ function assertTrustedExtensionsLoaded(errors: ReadonlyArray<{ error: string }>)
 export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSessionFactory {
 	const { apiKey } = args.parsedArgs;
 	// The launch names the key's provider (a model or the launch scope); without one, only an
-	// explicit CLI pattern names it, by the model it resolves to at session creation.
-	let apiKeyProvider = args.apiKeyProvider ?? args.baseOptions.model?.provider;
+	// explicit CLI pattern names it, by the model it resolves to at session creation. A startup copy's provider
+	// (`foreignCopySelector`) does not own it: the model the session selects names it.
+	let apiKeyProvider =
+		args.apiKeyProvider ??
+		(args.baseOptions.foreignCopySelector === undefined ? args.baseOptions.model?.provider : undefined);
 	const bindApiKey = (provider: string | undefined, key: string) => {
 		if (!provider) throw new CliUsageError(API_KEY_REQUIRES_MODEL);
 		// Auth storage is shared by every session/new. Never copy one CLI key to a second provider.
@@ -656,9 +671,12 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			);
 			applyStartupScopedModels(nextOptions, args.parsedArgs, scope, nextSettings, false);
 		}
+		const launchKeyModel = nextOptions.foreignCopySelector === undefined ? nextOptions.model : undefined;
 		if (apiKey) {
-			if (!apiKeyProvider && !nextOptions.modelPattern) throw new CliUsageError(API_KEY_REQUIRES_MODEL);
-			if (nextOptions.model) bindApiKey(nextOptions.model.provider, apiKey);
+			if (!apiKeyProvider && !nextOptions.modelPattern && nextOptions.foreignCopySelector === undefined) {
+				throw new CliUsageError(API_KEY_REQUIRES_MODEL);
+			}
+			if (launchKeyModel) bindApiKey(launchKeyModel.provider, apiKey);
 		}
 
 		// A --no-session ACP session never reads the configured store, including its default session directory.
@@ -673,7 +691,11 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			: undefined;
 		if (trustedExtensions) assertTrustedExtensionsLoaded(trustedExtensions.errors);
 		// Like every top-level session, it holds process-wide effects on its own project's settings until disposed.
-		const { session: nextSession, setToolUIContext } = await args.createSession({
+		const {
+			session: nextSession,
+			setToolUIContext,
+			modelFallbackMessage,
+		} = await args.createSession({
 			...nextOptions,
 			cwd,
 			sessionManager: nextSessionManager,
@@ -708,7 +730,12 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			}
 			const requestedTools = reparsedArgs?.tools ?? args.parsedArgs.tools;
 			if (requestedTools) validateToolNames(requestedTools, nextSession.getAllToolNames());
-			if (apiKey && !nextOptions.model) bindApiKey(nextSession.model?.provider, apiKey);
+			// A launch that names a model fails `session/new` when no model was selected, with the reason (a discovery
+			// provider's missing key, say), as a print run fails: a session without a model would say only that.
+			if (args.parsedArgs.model !== undefined && !nextSession.model) {
+				throw new Error(modelFallbackMessage ?? `Model "${args.parsedArgs.model}" not found.`);
+			}
+			if (apiKey && !launchKeyModel) bindApiKey(nextSession.model?.provider, apiKey);
 		} catch (error) {
 			// The server goes on serving its other sessions.
 			await closeSession(nextSession);
@@ -1831,25 +1858,31 @@ export async function buildSessionOptions(
 		if (resolved.disabledProvider !== undefined) {
 			return exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
 		}
+		// A comma text is one model only when the model's exact id is the whole text: a fuzzy match (`alpha,beta` for
+		// `alpha,beta-v2`) leaves it unresolved here, a list the SDK splits once extensions and discovery have run.
+		const inexactList =
+			resolved.model !== undefined && selector.includes(",") && !namesExactModel(selector, resolved.model);
+		const error = inexactList ? `Model "${selector}" not found.` : resolved.error;
 		// A print run that names one model reports that model's failure: walking retry.fallbackChains (the default
 		// role's among them, which `--model` becomes), a provider's server-side fallback or an automatic or
 		// configured prewalk would print another model's answer and exit 0. A configured role or a comma list still
 		// walks its fallbacks. A resolved model is one model even when its literal id holds a comma; a static alias
 		// (`@name` with no role behind it) expands to one pattern and no role.
+		const heldPrint =
+			printMode && resolved.configuredRole === undefined && (resolved.configuredPatterns?.length ?? 1) === 1;
 		if (
-			printMode &&
-			resolved.configuredRole === undefined &&
-			(resolved.configuredPatterns?.length ?? 1) === 1 &&
-			(resolved.model !== undefined || normalizeModelPatternList(selector).length === 1)
+			heldPrint &&
+			((resolved.model !== undefined && !inexactList) || normalizeModelPatternList(selector).length === 1)
 		) {
 			pinsOneModel = true;
+			options.holdPrintModel = true;
 			options.disableModelFallback = true;
 			options.disableServerSideFallback = true;
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = selector;
-		} else if (resolved.error) {
+		} else if (error) {
 			if (
 				parsed.provider &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
@@ -1863,7 +1896,7 @@ export async function buildSessionOptions(
 				// Extensions may still register the model: defer resolution until they load.
 				options.modelPattern = selector;
 			} else {
-				return exitWithError(resolved.error);
+				return exitWithError(error);
 			}
 		} else if (resolved.model) {
 			const speedError = speed && modelSpeedError(resolved.model, speed);
@@ -1871,6 +1904,17 @@ export async function buildSessionOptions(
 			options.model = resolved.model;
 			if (resolved.configuredRole) options.modelRole = resolved.configuredRole;
 			options.rebindModelAfterDiscovery = true;
+			// Another provider's literal id matched a prefix no provider answers to yet (an aggregator's flat `late/one`):
+			// an extension that registers `late` makes the text name late's own model, which the SDK then selects.
+			const namedProvider = modelSelectorProviderHint(selector);
+			if (
+				!parsed.provider &&
+				namedProvider !== undefined &&
+				namedProvider !== resolved.model.provider.toLowerCase() &&
+				!modelRegistry.hasProvider(namedProvider)
+			) {
+				options.foreignCopySelector = selector;
+			}
 			// The recorded role carries the starting effort, or cycling back into `default` overrides it.
 			activeSettings.overrideModelRoles({
 				default: formatModelSelectorValue(
@@ -1879,6 +1923,21 @@ export async function buildSessionOptions(
 				),
 			});
 			if (!parsed.thinking && resolved.thinkingLevel) options.thinkingLevel = resolved.thinkingLevel;
+		}
+		// A comma selector that matched nothing yet may name one literal id once extensions and discovery have run:
+		// the SDK then holds the run to it, as it would be held here.
+		if (heldPrint && !pinsOneModel && options.modelPattern !== undefined) options.holdLiteralModelPattern = true;
+		// A comma list the user wrote walks its later entries after a provider error, in every mode: the SDK installs
+		// them as the `default` role's chain behind the entry it starts on, as `--model` becomes the `default` role. A
+		// comma text found to be one literal id is one model and installs no chain; a role keeps its own chain. A list
+		// under `--provider` does not walk.
+		if (
+			!parsed.provider &&
+			options.modelPattern === selector &&
+			resolved.configuredRole === undefined &&
+			normalizeModelPatternList(selector).length > 1
+		) {
+			options.modelPatternFallbackRole = "default";
 		}
 	}
 
@@ -2521,9 +2580,12 @@ export async function runRootCommand(
 			startupTelemetry = sessionOptions.telemetry;
 		}
 
-		let apiKeyProvider = sessionOptions.model?.provider;
+		// A startup copy's provider does not own the key: the model the session selects once extensions load names it.
+		let apiKeyProvider =
+			namedApiKeyProvider(parsedArgs, modelRegistry) ??
+			(sessionOptions.foreignCopySelector === undefined ? sessionOptions.model?.provider : undefined);
 		if (parsedArgs.apiKey) {
-			if (!apiKeyProvider && !sessionOptions.modelPattern) {
+			if (!apiKeyProvider && !sessionOptions.modelPattern && sessionOptions.foreignCopySelector === undefined) {
 				// ACP sessions select their own workspace's model, so only the launch scope can name the provider.
 				const launchKey =
 					mode === "acp"
@@ -2820,7 +2882,7 @@ export async function runRootCommand(
 			},
 			() => Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settingsInstance)) || 0),
 		);
-		if (parsedArgs.apiKey && !sessionOptions.model && session.model) {
+		if (parsedArgs.apiKey && !apiKeyProvider && session.model) {
 			authStorage.keys.setRuntime(session.model.provider, parsedArgs.apiKey);
 		}
 
@@ -2889,8 +2951,10 @@ export async function runRootCommand(
 		const modelPresetWarning = unsavedModelPresetWarning(session.settings);
 		if (modelPresetWarning) notifs.push({ kind: "warn", message: modelPresetWarning });
 
+		// The provider a startup copy's `--model` named was registered without that model: the run starts no model.
+		const copyRefused = sessionOptions.foreignCopySelector !== undefined && !session.model;
 		if (modelFallbackMessage) {
-			notifs.push({ kind: "warn", message: modelFallbackMessage });
+			notifs.push({ kind: copyRefused ? "error" : "warn", message: modelFallbackMessage });
 			// Non-interactive runs report a substitute model on stderr; a run with no model reports below.
 			if (!isInteractive && session.model) writeStartupWarning(modelFallbackMessage);
 		}
@@ -2901,6 +2965,7 @@ export async function runRootCommand(
 
 		if (!isInteractive && !session.model) {
 			if (modelRegistryError) process.stderr.write(`${chalk.red(modelRegistryError.message)}\n\n`);
+			if (copyRefused && modelFallbackMessage) return exitWithError(`Error: ${modelFallbackMessage}`);
 			process.stderr.write(`${chalk.red(modelFallbackMessage || "No models available.")}\n`);
 			const availableModels = modelRegistry.getAvailable();
 			if (parsedArgs.model && availableModels.length > 0) {
@@ -2931,17 +2996,6 @@ export async function runRootCommand(
 			process.stderr.write(`${chalk.yellow("\nSet an API key environment variable:")}\n`);
 			process.stderr.write("  ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, etc.\n");
 			process.stderr.write(`${chalk.yellow(`\nOr create ${ModelsConfigFile.path()}`)}\n`);
-			return postmortem.exitAfterCleanup(1);
-		}
-
-		// A print run held to one model with `--provider` runs on that provider's model or not at all: a lookup
-		// deferred past the startup catalog can match another provider's flat id with the same text (an
-		// aggregator's literal `bad/primary` for `--provider bad --model primary`).
-		const heldProvider = sessionOptions.disableModelFallback ? parsedArgs.provider?.trim().toLowerCase() : undefined;
-		if (heldProvider && session.model && session.model.provider.toLowerCase() !== heldProvider) {
-			process.stderr.write(
-				`${chalk.red(`Error: --provider ${parsedArgs.provider} has no model "${parsedArgs.model}"; ${session.model.provider}/${session.model.id} belongs to another provider.`)}\n`,
-			);
 			return postmortem.exitAfterCleanup(1);
 		}
 
@@ -3030,7 +3084,8 @@ export async function runRootCommand(
 				initialCommandStart,
 				printThoughts: initialArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,
-				holdsOneModel: sessionOptions.disableModelFallback === true,
+				holdsOneModel:
+					sessionOptions.disableModelFallback === true || createdSession.heldLiteralModelPattern === true,
 				mcpManager,
 				deadline: sessionOptions.deadline,
 				outputSchema: sessionOptions.outputSchema,

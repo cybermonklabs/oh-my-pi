@@ -84,7 +84,10 @@ describe("print mode builtin exit codes", () => {
 			timestamp: 1,
 		} as AssistantMessage;
 		const { session, prompts } = printSession(dir.path(), {
-			retry: async () => true,
+			retryWithOutcome: async () => ({
+				retried: { ...answer, stopReason: "error", errorMessage: "failed" },
+				ended: Promise.resolve({ kind: "reply", reply: answer }),
+			}),
 			getLastAssistantMessage: () => answer,
 		});
 		expect(await runPrintMode(session, { mode: "text", messages: ["/retry"] })).toBe(0);

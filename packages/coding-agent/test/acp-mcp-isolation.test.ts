@@ -1,14 +1,23 @@
-import { afterAll, describe, expect, it, mock } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, mock } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
+import { buildSessionOptions, createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
+import {
+	type CreateAgentSessionOptions,
+	type CreateAgentSessionResult,
+	createAgentSession,
+	type ExtensionFactory,
+} from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const authStorage = createInMemoryAuthStorage();
 const modelRegistry = new ModelRegistry(authStorage);
@@ -73,6 +82,98 @@ it("rejects missing tools and disposes the completed session", async () => {
 	});
 	await expect(open(dir.path())).rejects.toThrow(/Unknown tool in --tools: missing/);
 	expect(dispose).toHaveBeenCalledTimes(1);
+});
+
+it("fails session/new with the selection failure when the launch's --model selected no model", async () => {
+	using dir = TempDir.createSync("pi-acp-model-failure-");
+	const failure = 'Model "late/one" not found: No API key found for late, so its model list could not be fetched';
+	const dispose = mock(async () => {});
+	const created = recordCreation({ dispose });
+	const open = factory(dir, {
+		createSession: async options => ({ ...(await created(options)), modelFallbackMessage: failure }),
+		parsedArgs: { model: "late/one", invalidFlagValues: [] },
+		rawArgs: ["--model", "late/one"],
+	});
+	await expect(open(dir.path())).rejects.toThrow(failure);
+	expect(dispose).toHaveBeenCalledTimes(1);
+});
+
+describe("session/new with a --model whose startup match was another provider's copy", () => {
+	afterEach(() => AgentStorage.close());
+
+	const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const inlineModel = (id: string) => ({
+		id,
+		name: id,
+		reasoning: false,
+		input: ["text" as const],
+		cost: zeroCost,
+		contextWindow: 128_000,
+		maxTokens: 8192,
+	});
+
+	/**
+	 * Opens an ACP session for `--model late/one`: at launch `aggregator`'s flat id `late/one` is the only match, and the
+	 * workspace's extension then registers `late` with `lateIds`.
+	 */
+	async function openWithLate(dir: TempDir, lateIds: string[]) {
+		const aggregator = {
+			baseUrl: "http://127.0.0.1:9993/v1",
+			api: "openai-completions",
+			auth: "none",
+			models: [inlineModel("late/one")],
+		};
+		await Bun.write(dir.join("models.yml"), JSON.stringify({ providers: { aggregator } }));
+		const copyRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const settings = Settings.isolated();
+		const rawArgs = ["--model", "late/one", "--no-session"];
+		const parsedArgs = parseArgs(rawArgs);
+		const baseOptions = await buildSessionOptions(parsedArgs, [], SessionManager.inMemory(), copyRegistry, settings);
+		expect(baseOptions.model?.provider).toBe("aggregator");
+		const late: ExtensionFactory = pi => {
+			pi.registerProvider("late", {
+				baseUrl: "http://127.0.0.1:9992/v1",
+				apiKey: "LATE_KEY",
+				api: "openai-completions",
+				models: lateIds.map(inlineModel),
+			});
+		};
+		const open = factory(dir, {
+			baseOptions,
+			settings,
+			modelRegistry: copyRegistry,
+			parsedArgs,
+			rawArgs,
+			createSession: options =>
+				createAgentSession({
+					...options,
+					...bareSessionOptions(),
+					agentDir: dir.path(),
+					extensions: [late],
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+				}),
+		});
+		return open(dir.path());
+	}
+
+	it("starts on the provider's own model once an extension registers it", async () => {
+		using dir = TempDir.createSync("pi-acp-late-provider-");
+		const { session } = await openWithLate(dir, ["one"]);
+		try {
+			expect(`${session.model?.provider}/${session.model?.id}`).toBe("late/one");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("fails with an error naming both providers when that provider lacks the model", async () => {
+		using dir = TempDir.createSync("pi-acp-late-provider-");
+		await expect(openWithLate(dir, ["two"])).rejects.toThrow(
+			'--model late/one: provider late has no model "one"; the startup match was aggregator/late/one',
+		);
+	});
 });
 
 it.each([false, true])("loads only trusted extensions before creating the session (throws=%s)", async throws => {

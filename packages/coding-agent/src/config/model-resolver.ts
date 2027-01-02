@@ -36,12 +36,7 @@ import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
-import {
-	getBundledModelSlice,
-	getUpstreamPin,
-	modelsAreEqual,
-	routedModelsAreEqual,
-} from "@oh-my-pi/pi-catalog/models";
+import { getUpstreamPin, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { fuzzyMatch } from "../utils/fuzzy";
@@ -657,7 +652,7 @@ export interface ModelMatchPreferences {
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
 type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
-	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels" | "hasConfiguredAuth">>;
+	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels">>;
 
 /** `provider/id` → last position in the snapshot, used only to break a preference tie. */
 function getModelOrderIndex(availableModels: readonly Model<Api>[]): Map<string, number> {
@@ -809,70 +804,69 @@ function includeSyntheticAllowedModels(available: Model<Api>[], allowedModels: I
 }
 
 /**
- * Provider-lock a raw-id cross match.
- *
- * A slash-prefixed selector like `anthropic/claude-opus-5` is ambiguous: it is
- * both the `anthropic` provider's canonical selector and — verbatim — an
- * OpenRouter aggregator model id. When the named provider genuinely carries
- * that model id in the bundled catalog but the model is missing from the
- * candidate set (provider disabled, no credentials, or filtered out), letting
- * the raw-id fallback re-bind the request onto a different provider's
- * same-named model is a silent, expensive surprise — typically the aggregator's
- * copy (OpenRouter bills published per-token Claude prices). Such a reference
- * is provider-locked: it must fail rather than shadow.
- *
- * The lock only applies when the named provider carries the exact id in the
- * bundled catalog. An aggregator raw id the named provider does NOT carry
- * (e.g. `openai/gpt-4o:extended` — `openai` bundles `gpt-4o`, not the
- * `:extended` variant) is legitimately an aggregator id and keeps resolving
- * through the raw-id fallback, so bare aggregator selectors keep working.
+ * Whether a lookup over `pool` knows `provider` (lower-case): the pool lists it, the catalog (KDL) declares it, even
+ * with no bundled rows or credentials, or the caller knows it otherwise (a discovery provider with an empty cache).
  */
-function isProviderLockedCrossMatch(pattern: string, matchedModel: Model<Api>): boolean {
-	const slashIdx = pattern.indexOf("/");
-	if (slashIdx <= 0) {
-		return false;
-	}
-	const provider = pattern.slice(0, slashIdx).toLowerCase();
-	const modelId = revisionSpellingKey(pattern.slice(slashIdx + 1));
-	if (matchedModel.provider.toLowerCase() === provider) {
-		return false;
-	}
-	// A cross-provider exact-id match on a provider that has no bundled
-	// catalog at all is a user-configured custom provider (models.json /
-	// models.yml): the user wrote this literal id explicitly, so resolving
-	// it is stated intent rather than an aggregator shadow, and the lock
-	// must not fire (#8800). Bundled providers (e.g. OpenRouter) keep the
-	// lock below unchanged.
-	if (!getBundledModelSlice(matchedModel.provider.toLowerCase()).length) {
-		return false;
-	}
-	// Case- and revision-spelling-insensitive on both halves: the surrounding
-	// matcher lowercases the selector before comparing ids, and
-	// resolveProviderModelReference accepts `5.1` for `5-1`, so the lock must
-	// not evaporate on either variance (catalog provider keys are lowercase;
-	// model ids may not be).
-	return getBundledModelSlice(provider).some(m => revisionSpellingKey(m.id) === modelId);
+function isKnownProvider(provider: string, pool: Model<Api>[], context: ModelPreferenceContext): boolean {
+	return (
+		(indexesForPool(pool).providers ??= groupModelCandidates(pool, "provider")).has(provider) ||
+		providerEntry(provider) !== undefined ||
+		context.isKnownProvider?.(provider) === true
+	);
 }
 
 /**
- * Why `model` cannot stand for `selector`, or undefined when it can. An aggregator lists `openai/<id>` as its own
- * flat id, so an id that a provider with credentials lacks would start on a copy no credential reaches, and the
- * session's fallback would answer for a model that never ran. A copy of a provider with credentials is a match, and
- * so is the id of a provider without a bundled catalog, which the user declared.
+ * Whether `matchedModel`, found by its raw id, is another provider's copy of the model `pattern` names with its
+ * provider. A selector like `anthropic/claude-opus-5` whose text before the first `/` is a known provider names that
+ * provider's own model, at startup and later: another provider's flat id with the same text (an aggregator's
+ * `anthropic/claude-opus-5`) never stands in for it, whether or not the named provider lists the id or has
+ * credentials. Only a prefix no provider answers to (`openai-oss/...` on an aggregator) is part of a raw id.
  */
-export function describeUnusableForeignCopy(
-	selector: string,
-	model: Model<Api>,
-	registry: Partial<Pick<ModelRegistry, "hasConfiguredAuth">>,
-): string | undefined {
-	const slashIdx = selector.indexOf("/");
-	if (slashIdx <= 0) return undefined;
-	const named = selector.slice(0, slashIdx).trim();
-	if (model.provider.toLowerCase() === named.toLowerCase()) return undefined;
-	if (!getBundledModelSlice(model.provider.toLowerCase()).length) return undefined;
-	const hasAuth = (provider: string) => registry.hasConfiguredAuth?.({ ...model, provider });
-	if (hasAuth(model.provider) !== false || !(hasAuth(named) || hasAuth(named.toLowerCase()))) return undefined;
-	return `${named} does not list "${selector}", and ${model.provider}'s copy has no credentials`;
+function isProviderLockedCrossMatch(
+	pattern: string,
+	matchedModel: Model<Api>,
+	pool: Model<Api>[],
+	context: ModelPreferenceContext,
+): boolean {
+	const slashIdx = pattern.indexOf("/");
+	if (slashIdx <= 0) return false;
+	const provider = pattern.slice(0, slashIdx).toLowerCase();
+	return matchedModel.provider.toLowerCase() !== provider && isKnownProvider(provider, pool, context);
+}
+
+/**
+ * Whether `text` names `model` by its exact id or exact `provider/id`, case-insensitive, once a valid trailing thinking
+ * suffix and then an `@upstream` pin that is `model`'s own are split off: only then is a comma text one model, not a
+ * list (`openrouter/one,two@cerebras` is `one,two` routed to cerebras). A fuzzy or substring match never is
+ * (`alpha,beta` does not name `alpha,beta-v2`).
+ */
+export function namesExactModel(text: string, model: Model<Api>): boolean {
+	const id = model.id.toLowerCase();
+	const qualified = formatModelString(model).toLowerCase();
+	const names = (spelling: string) => {
+		const lower = spelling.toLowerCase();
+		if (lower === id || lower === qualified) return true;
+		const { base, level } = splitThinkingSuffix(spelling, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		const bare = base.toLowerCase();
+		return level !== undefined && (bare === id || bare === qualified);
+	};
+	const trimmed = text.trim();
+	if (names(trimmed)) return true;
+	const routed = splitUpstreamRouting(trimmed);
+	return (
+		routed !== undefined &&
+		routed.upstream.toLowerCase() === getUpstreamPin(model)?.toLowerCase() &&
+		names(routed.base)
+	);
+}
+
+/**
+ * Whether `a` and `b` are one model on one upstream route; an upstream slug's case does not count (`@Cerebras` is
+ * `@cerebras`).
+ */
+export function sameModelRoute(a: Model<Api>, b: Model<Api> | undefined): boolean {
+	if (!b) return false;
+	return a === b || (modelsAreEqual(a, b) && getUpstreamPin(a)?.toLowerCase() === getUpstreamPin(b)?.toLowerCase());
 }
 
 /**
@@ -913,17 +907,18 @@ function matchExactModel(
 	}
 
 	// Exact ID match (case-insensitive) — this must happen before the
-	// provider-qualified cut-off below so raw IDs that contain slashes (for example OpenRouter model
-	// IDs like "openai/gpt-4o:extended") still resolve as IDs instead of being
-	// misread as a provider-qualified selector. A provider-qualified pattern
-	// whose named provider carries the id stays locked to that provider when its
-	// only exact-id matches live on a different provider (isProviderLockedCrossMatch).
+	// provider-qualified cut-off below so raw IDs that contain slashes and no
+	// known provider prefix still resolve as IDs instead of being misread as a
+	// provider-qualified selector. A pattern whose prefix names a known provider
+	// never matches another provider's copy (isProviderLockedCrossMatch).
 	const lowerPattern = modelPattern.toLowerCase();
 	const indexes = indexesForPool(availableModels);
 	const byId = (indexes.ids ??= groupModelCandidates(availableModels, "id"));
 	const exactMatches = byId.get(lowerPattern);
 	if (exactMatches) {
-		const unlockedMatches = exactMatches.filter(m => !isProviderLockedCrossMatch(modelPattern, m));
+		const unlockedMatches = exactMatches.filter(
+			m => !isProviderLockedCrossMatch(modelPattern, m, availableModels, context),
+		);
 		if (unlockedMatches.length > 0) {
 			return pickPreferredModel(unlockedMatches, context);
 		}
@@ -979,7 +974,6 @@ function matchPartialModel(
 	availableModels: Model<Api>[],
 	context: ModelPreferenceContext,
 ): Model<Api> | undefined {
-	const indexes = indexesForPool(availableModels);
 	// A `provider/modelId` selector naming a known provider resolves exactly or
 	// not at all: the exact phases above already covered its ids and aliases, and
 	// fuzzy-matching within the provider would silently run a sibling model
@@ -987,22 +981,16 @@ function matchPartialModel(
 	// lets the aggregator routing fallback apply `@upstream` slugs.
 	const slashIndex = modelPattern.indexOf("/");
 	if (slashIndex !== -1) {
-		const lowerProvider = modelPattern.substring(0, slashIndex).toLowerCase();
-		// Known means in this candidate set, a catalog provider (KDL), even one
-		// with no bundled rows or credentials, or one the caller knows otherwise (a
-		// discovery provider with an empty cache): absent from an availability-filtered
-		// pool, its selector must still not fall through to another provider's raw
-		// ids (`google/gemini-2.5` → OpenRouter's `google/gemini-2.5-*`).
-		if (
-			(indexes.providers ??= groupModelCandidates(availableModels, "provider")).has(lowerProvider) ||
-			providerEntry(lowerProvider) ||
-			context.isKnownProvider?.(lowerProvider)
-		) {
+		// Absent from an availability-filtered pool, a known provider's selector
+		// must still not fall through to another provider's raw ids
+		// (`google/gemini-2.5` → OpenRouter's `google/gemini-2.5-*`).
+		if (isKnownProvider(modelPattern.substring(0, slashIndex).toLowerCase(), availableModels, context)) {
 			return undefined;
 		}
 		// The prefix is not a known provider, so treat the slash as part of the
 		// raw model ID and continue with generic matching.
 	}
+	const indexes = indexesForPool(availableModels);
 
 	// Cache candidates, not a choice: usage order and provider preferences are live on every call.
 	// Keep the cache bounded even for arbitrary user-entered selectors.
@@ -2449,16 +2437,17 @@ function findExactCliModel(
 	// Flat-id (or full-selector-string) matches prefer authenticated providers,
 	// ranked like any other ambiguous bare id (recent use, modelProviderOrder),
 	// then fall back to catalog order. This covers aggregator-style flat ids
-	// that merely look provider-qualified (e.g. "openai/gpt-oss-120b" hosted on
-	// OpenRouter), where the provider/id decomposition above found nothing. A
-	// provider-qualified selector whose named provider carries the id must not
-	// re-bind onto another provider's same-named flat id
-	// (isProviderLockedCrossMatch); it stays provider-locked and fails instead.
+	// whose prefix names no known provider, where the provider/id decomposition
+	// above found nothing. A selector whose prefix names a known provider never
+	// re-binds onto another provider's same-named flat id
+	// (isProviderLockedCrossMatch); it stays on its provider and fails instead.
 	const lower = selector.toLowerCase();
+	const context = buildPreferenceContext(availableModels, preferences);
 	const isFlatMatch = (model: Model<Api>) =>
-		model.id.toLowerCase() === lower || formatModelString(model).toLowerCase() === lower;
-	const preferred = availableModels.filter(m => isFlatMatch(m) && !isProviderLockedCrossMatch(selector, m));
-	if (preferred.length > 0) return pickPreferredModel(preferred, buildPreferenceContext(availableModels, preferences));
+		(model.id.toLowerCase() === lower || formatModelString(model).toLowerCase() === lower) &&
+		!isProviderLockedCrossMatch(selector, model, allModels, context);
+	const preferred = availableModels.filter(isFlatMatch);
+	if (preferred.length > 0) return pickPreferredModel(preferred, context);
 	// The unauthenticated catalog fallback is a weak match: a bare id like
 	// `default` collides with the bundled `cursor/default` model, which must not
 	// shadow a configured `modelRoles.default` role the user can actually run.
@@ -2466,9 +2455,7 @@ function findExactCliModel(
 	// role gets a chance first; the deferred fuzzy fallback below still recovers
 	// the catalog id when no role matches.
 	if (options?.catalogFallback === false) return undefined;
-	return availableModels === allModels
-		? undefined
-		: allModels.find(m => isFlatMatch(m) && !isProviderLockedCrossMatch(selector, m));
+	return availableModels === allModels ? undefined : allModels.find(isFlatMatch);
 }
 
 export interface ResolveCliModelResult {
@@ -2908,12 +2895,7 @@ function resolveCliModelInScope(
 						settings,
 						matchPreferences: preferences,
 					});
-			const matchedPattern = configuredPatterns[resolved.matchedPatternIndex ?? 0];
-			const refusal =
-				resolved.model && matchedPattern
-					? describeUnusableForeignCopy(matchedPattern, resolved.model, modelRegistry)
-					: undefined;
-			if (resolved.model && !refusal) {
+			if (resolved.model) {
 				return {
 					model: resolved.model,
 					selector: formatModelStringWithRouting(resolved.model),
@@ -2933,7 +2915,7 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found${refusal ? `: ${refusal}` : ""}. Run "omp models" to see available models.`,
+					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
 				};
 			}
 		}

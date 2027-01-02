@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 // An id the startup catalog lacks may still come from an extension or account discovery, so
@@ -33,7 +34,7 @@ describe("--provider with a model the startup catalog lacks", () => {
 	])("%s", async (_label, provider, model, expected) => {
 		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(id => id === "proxy" || hasProvider(id));
-		vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
 			throw new Error(`buildSessionOptions exited with ${code}`);
 		});
 		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -61,7 +62,8 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	function build(args: string[]) {
-		vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+		// A real cleanup pass closes this process's agent storage for every later test file.
+		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
 			throw new Error(`buildSessionOptions exited with ${code}`);
 		});
 		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -89,6 +91,51 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 
 	test("still fails at once on an unknown --provider", async () => {
 		await expect(build(["--provider", "nope", "--model", "some-model:high"])).rejects.toThrow("exited with 1");
+	});
+});
+
+// A comma text is one model only when it is that model's exact id; a fuzzy match stays a list the SDK splits.
+describe("print-mode --model with a comma text a model id only contains", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	test("is not pinned to that model, and goes to the SDK as a list", async () => {
+		using dir = TempDir.createSync("pi-cli-comma-list-");
+		const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const models = ["alpha,beta-v2", "alpha"].map(id => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text"],
+			cost: zeroCost,
+			contextWindow: 128_000,
+			maxTokens: 8192,
+		}));
+		const fuzzy = { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", auth: "none", models };
+		await Bun.write(dir.join("models.yml"), JSON.stringify({ providers: { fuzzy } }));
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+			vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+				throw new Error(`buildSessionOptions exited with ${code}`);
+			});
+			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			const options = await buildSessionOptions(
+				parseArgs(["--model", "alpha,beta"]),
+				[],
+				SessionManager.inMemory(),
+				modelRegistry,
+				Settings.isolated(),
+				() => {},
+				undefined,
+				undefined,
+				true,
+			);
+			expect(options.model).toBeUndefined();
+			expect(options.modelPattern).toBe("alpha,beta");
+			expect(options.disableModelFallback).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
 	});
 });
 

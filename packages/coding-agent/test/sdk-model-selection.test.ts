@@ -686,28 +686,26 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.configWarnings.filter(warning => warning.includes("discovered-only-model"))).toEqual([]);
 	});
 
-	describe("a model the named provider lacks and only a provider without credentials lists", () => {
+	describe("a model the named provider lacks and only another provider lists", () => {
 		const COPY = "openai/gpt-4o-audio-preview";
-		const missing = (selector: string) =>
-			`${selector.slice(0, 6)} does not list "${selector}", and kilo's copy has no credentials`;
 		const chain = ["openai/gpt-4o-mini"];
 
 		test.each([COPY, `${COPY}:high`, COPY.replace("openai", "OpenAI")])(
 			"is reported as not found, and no fallback answers for %s",
 			async modelPattern => {
 				const { session, modelFallbackMessage } = await start({
-					...authed(["openai"]),
+					...authed(["openai", "kilo"]),
 					settings: Settings.isolated({ "retry.fallbackChains": { default: chain } }),
 					modelPattern,
 				});
 				expect(session.model).toBeUndefined();
-				expect(modelFallbackMessage).toContain(`Model "${modelPattern}" not found: ${missing(modelPattern)}`);
+				expect(modelFallbackMessage).toContain(`Model "${modelPattern}" not found`);
 			},
 		);
 
-		test("is named when the chain of its role starts the session", async () => {
+		test("falls to the next model of its role's chain", async () => {
 			const { session, modelFallbackMessage } = await start({
-				...authed(["openai"]),
+				...authed(["openai", "kilo"]),
 				settings: Settings.isolated({
 					modelRoles: { review: COPY },
 					"retry.fallbackChains": { review: chain },
@@ -715,8 +713,276 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				modelPattern: "@review",
 			});
 			expect(modelKey(session.model)).toBe(chain[0]);
-			expect(modelFallbackMessage).toBe(`Fallback: ${COPY} -> ${chain[0]}\n${missing(COPY)}`);
+			expect(modelFallbackMessage).toBeUndefined();
 		});
+	});
+
+	describe("a deferred selector whose provider has no credentials", () => {
+		// A keyed provider lists the same text as a flat id: that is another provider's model.
+		const flatCopyExtension: ExtensionFactory = pi => {
+			pi.registerProvider("flat-provider", {
+				baseUrl: "https://flat.example.com/v1",
+				apiKey: "FLAT_KEY",
+				api: "openai-completions",
+				models: [inlineModel(SONNET)],
+			});
+		};
+		const keyless = () => {
+			const authStorage = auth();
+			hideEnvAuth(authStorage);
+			return { authStorage, modelRegistry: new ModelRegistry(authStorage, modelsPath()) };
+		};
+
+		test("stays on the named provider's model, not another provider's flat id", async () => {
+			const { session } = await start({ ...keyless(), extensions: [flatCopyExtension], modelPattern: SONNET });
+			expect(modelKey(session.model)).toBe(SONNET);
+		});
+
+		test.each([
+			{ name: "another provider's flat id", extensions: [flatCopyExtension, providerExtension] },
+			{ name: "no copy", extensions: [providerExtension] },
+		])("is passed over in a list for the next entry with credentials, with $name", async ({ extensions }) => {
+			const { session } = await start({
+				...keyless(),
+				extensions: [...extensions],
+				modelPattern: `${SONNET},${RUNTIME}`,
+			});
+			expect(modelKey(session.model)).toBe(RUNTIME);
+		});
+	});
+
+	describe("a selector naming a discovery provider whose id another provider lists as a flat id", () => {
+		const LATE = "late/one";
+		const LIST_URL = "http://127.0.0.1:9994/v1/models";
+		/** models.yml: `late` lists its models by discovery; `aggregator` lists the flat id `late/one` statically. */
+		async function lateWithCopy(list: (signal: AbortSignal | undefined) => Promise<Response>, timeoutMs?: number) {
+			const discovery = { type: "openai-models-list", ...(timeoutMs ? { timeoutMs } : {}) };
+			await Bun.write(
+				modelsPath(),
+				JSON.stringify({
+					providers: {
+						late: { baseUrl: "http://127.0.0.1:9994", api: "openai-completions", auth: "none", discovery },
+						aggregator: {
+							baseUrl: "http://127.0.0.1:9993/v1",
+							api: "openai-completions",
+							auth: "none",
+							models: [inlineModel(LATE)],
+						},
+					},
+				}),
+			);
+			const lists: string[] = [];
+			const fetch: FetchImpl = async (input, init) => {
+				if (String(input) !== LIST_URL) throw new Error(`Unexpected URL: ${input}`);
+				lists.push(String(input));
+				return list(init?.signal ?? undefined);
+			};
+			return { env: authed([], { fetch }), lists };
+		}
+		const listsOne = async () => Response.json({ data: [{ id: "one", context_length: 65_536 }] });
+
+		test.each([
+			{ name: "a provider prefix", args: ["--model", LATE] },
+			{ name: "--provider", args: ["--provider", "late", "--model", "one"] },
+		])("waits for the provider's list with $name", async ({ args }) => {
+			const { env, lists } = await lateWithCopy(listsOne);
+			const settings = Settings.isolated();
+			const cli = await cliOptions([...args], env.modelRegistry, settings);
+			expect(cli.model).toBeUndefined();
+			expect(cli.modelPattern).toBe(LATE);
+			const { session, modelFallbackMessage } = await start({ ...env, settings }, cli);
+			expect(lists.length).toBeGreaterThan(0);
+			expect(modelKey(session.model)).toBe(LATE);
+			expect(modelFallbackMessage).toBeUndefined();
+		});
+
+		test.each([
+			{
+				name: "fails",
+				list: async () => new Response("{}", { status: 500 }),
+				message: "late's model list could not be fetched",
+			},
+			{
+				name: "times out",
+				list: (signal: AbortSignal | undefined) => {
+					const { promise, reject } = Promise.withResolvers<Response>();
+					signal?.addEventListener("abort", () => reject(signal.reason));
+					return promise;
+				},
+				timeoutMs: 200,
+				message: "timed out",
+			},
+		])("reports a list that $name, and no flat id answers", async ({ list, timeoutMs, message }) => {
+			const { env } = await lateWithCopy(list, timeoutMs);
+			const { session, modelFallbackMessage } = await start({ ...env, modelPattern: LATE });
+			expect(session.model).toBeUndefined();
+			expect(modelFallbackMessage).toContain(`Model "${LATE}" not found: late's model list could not be fetched`);
+			expect(modelFallbackMessage).toContain(message);
+		});
+
+		test("holds a comma text only the provider's list carries, beside the provider's static model", async () => {
+			const late = { baseUrl: "http://127.0.0.1:9994", api: "openai-completions", auth: "none" };
+			const discovery = { type: "openai-models-list" };
+			await Bun.write(
+				modelsPath(),
+				JSON.stringify({ providers: { late: { ...late, discovery, models: [inlineModel("one")] } } }),
+			);
+			const lists: string[] = [];
+			const fetch: FetchImpl = async input => {
+				if (String(input) !== LIST_URL) throw new Error(`Unexpected URL: ${input}`);
+				lists.push(String(input));
+				return Response.json({ data: ["one", "one,two"].map(id => ({ id, context_length: 65_536 })) });
+			};
+			const { session, heldLiteralModelPattern } = await start({
+				...authed([], { fetch }),
+				holdLiteralModelPattern: true,
+				modelPattern: `${LATE},two`,
+			});
+			expect(lists.length).toBeGreaterThan(0);
+			expect(modelKey(session.model)).toBe(`${LATE},two`);
+			expect(heldLiteralModelPattern).toBe(true);
+		});
+	});
+
+	describe("an interactive --model whose startup match was another provider's copy, once an extension registers the named provider", () => {
+		const COPY = "aggregator/late/one";
+		/** `aggregator` lists the flat id `late/one`; no provider answers to `late` until the extension registers it. */
+		async function startWithLate(lateIds: string[]) {
+			const aggregator = {
+				baseUrl: "http://127.0.0.1:9993/v1",
+				api: "openai-completions",
+				auth: "none",
+				models: [inlineModel("late/one")],
+			};
+			await Bun.write(modelsPath(), JSON.stringify({ providers: { aggregator } }));
+			const env = authed();
+			const settings = Settings.isolated();
+			const cli = await cliOptions(["--model", "late/one"], env.modelRegistry, settings);
+			expect(modelKey(cli.model)).toBe(COPY);
+			const late: ExtensionFactory = pi => {
+				pi.registerProvider("late", {
+					baseUrl: "http://127.0.0.1:9992/v1",
+					apiKey: "LATE_KEY",
+					api: "openai-completions",
+					models: lateIds.map(id => inlineModel(id)),
+				});
+			};
+			const result = await start({ ...env, settings, hasUI: true, extensions: [late] }, cli);
+			return { ...result, settings };
+		}
+
+		test("starts on that provider's own model, which becomes the default role", async () => {
+			const { session, settings, modelFallbackMessage } = await startWithLate(["one"]);
+			expect(modelKey(session.model)).toBe("late/one");
+			expect(settings.getModelRole("default")).toBe("late/one");
+			expect(modelFallbackMessage).toBeUndefined();
+		});
+
+		test("starts with no model and names both providers when that provider lacks the model", async () => {
+			const { session, modelFallbackMessage } = await startWithLate(["two"]);
+			expect(session.model).toBeUndefined();
+			expect(modelFallbackMessage).toBe(
+				`--model late/one: provider late has no model "one"; the startup match was ${COPY}`,
+			);
+			await expect(session.prompt("Answer READY")).rejects.toThrow("No model selected");
+		});
+	});
+
+	test("a comma text that names a model only fuzzily is a list, not that model", async () => {
+		const extension: ExtensionFactory = pi => {
+			pi.registerProvider("fuzzy-provider", {
+				baseUrl: "https://fuzzy.example.com/v1",
+				apiKey: "FUZZY_KEY",
+				api: "openai-completions",
+				models: [inlineModel("alpha,beta-v2"), inlineModel("alpha")],
+			});
+		};
+		const { session, heldLiteralModelPattern } = await deferred("alpha,beta", {
+			extensions: [extension],
+			holdLiteralModelPattern: true,
+		});
+		expect(modelKey(session.model)).toBe("fuzzy-provider/alpha");
+		expect(heldLiteralModelPattern).toBeFalsy();
+	});
+
+	describe("a handoff armed for a comma text that names one model once extensions load", () => {
+		const HELD = "literal-provider/one,two";
+		const literalExtension: ExtensionFactory = pi => {
+			pi.registerProvider("literal-provider", {
+				baseUrl: "https://literal.example.com/v1",
+				apiKey: "LITERAL_KEY",
+				api: "openai-completions",
+				models: [inlineModel("one,two"), inlineModel("one")],
+			});
+		};
+		const held = (extra: CreateAgentSessionOptions) =>
+			deferred(HELD, { extensions: [literalExtension], holdLiteralModelPattern: true, ...extra });
+
+		test("passes when its target is the held model itself", async () => {
+			const { session, heldLiteralModelPattern } = await held({
+				deferredPrewalk: { target: HELD, patterns: [HELD] },
+			});
+			expect(heldLiteralModelPattern).toBe(true);
+			expect(modelKey(session.getPrewalkState()?.target)).toBe(HELD);
+		});
+	});
+
+	test("a session with fallback disabled still sends a request to its second approved model", async () => {
+		const requested: string[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const body: unknown = await request.json();
+				if (body && typeof body === "object" && "model" in body && typeof body.model === "string") {
+					requested.push(body.model);
+				}
+				const chunk = {
+					id: "loopback",
+					object: "chat.completion.chunk",
+					created: 0,
+					model: "loopback",
+					choices: [{ index: 0, delta: { role: "assistant", content: "READY" }, finish_reason: "stop" }],
+					usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+				};
+				return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+		});
+		try {
+			const loop = { baseUrl: `${server.url.origin}/v1`, api: "openai-completions", auth: "none" };
+			await Bun.write(
+				modelsPath(),
+				JSON.stringify({ providers: { loop: { ...loop, models: [inlineModel("one"), inlineModel("two")] } } }),
+			);
+			const env = authed();
+			const [one, two] = ["one", "two"].map(id => env.modelRegistry.find("loop", id));
+			if (!one || !two) throw new Error("Expected the loop provider's models");
+			const approved: Record<string, true> = { "loop/one": true, "loop/two": true };
+			const { session } = await start({
+				...env,
+				model: one,
+				settings: Settings.isolated({ "retry.enabled": false, "compaction.enabled": false }),
+				disableModelFallback: true,
+				disableServerSideFallback: true,
+				assertDispatchModel: model => {
+					if (approved[`${model.provider}/${model.id}`] !== true) throw new Error(`not approved: ${model.id}`);
+				},
+			});
+			await session.setModel(two);
+			await session.prompt("Answer READY");
+			expect(session.getLastAssistantMessage()?.errorMessage).toBeUndefined();
+			expect(requested).toEqual(["two"]);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test("refuses a deferred selector's invalid suffix instead of dropping it", async () => {
+		const { session, modelFallbackMessage } = await deferred(`${RUNTIME}:eea`);
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toContain(`Model "${RUNTIME}:eea" not found`);
 	});
 
 	test("rehydrates credential-scoped caches after credentials change", async () => {
@@ -1258,18 +1524,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				return hydrate(providers);
 			},
 		});
-		if (selection === "literal shadow" || selection === "standard cache shadow") {
-			expect(session.model?.provider).toBe(selection === "standard cache shadow" ? "openai" : "opencode-go");
-			expect(session.model?.id).toBe(selector);
-			expect(events[0]).toBe("hydrate-all");
-		} else {
-			expect(session.model && formatModelStringWithRouting(session.model)).toBe(
-				`${provider}/${id}${routes ? "@test-upstream" : ""}`,
-			);
-			expect(session.configuredThinkingLevel()).toBe(Effort.High);
-			expect(events[0]).toBe(selection === "unrelated available roster" ? "hydrate-all" : "selected");
-			if (selection === "unrelated available roster") expect(broadReadsAtSelection).toBe(0);
-		}
+		// Another provider's flat id spelling the whole selector never answers for the provider the selector names.
+		expect(session.model && formatModelStringWithRouting(session.model)).toBe(
+			`${provider}/${id}${routes ? "@test-upstream" : ""}`,
+		);
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+		// A roster that lists the selector's text, or an unrelated keyed one, is hydrated before the role is chosen.
+		const hydratesFirst =
+			selection === "unrelated available roster" ||
+			selection === "literal shadow" ||
+			selection === "standard cache shadow";
+		expect(events[0]).toBe(hydratesFirst ? "hydrate-all" : "selected");
+		if (selection === "unrelated available roster") expect(broadReadsAtSelection).toBe(0);
 	});
 
 	test.each(["default role", "discovered default role", "default retry chain"] as const)(

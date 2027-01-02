@@ -490,6 +490,25 @@ export const FAILED_CALL_CONTINUE_SOURCES: ReadonlySet<string> = new Set([
 	"context-promotion-incomplete",
 ]);
 
+/** A `/retry` that started: the failed turn it serves again, found in the live context or the saved transcript. */
+export interface RetryStart {
+	readonly retried: AssistantMessage;
+}
+
+/**
+ * How a `/retry` attempt ended: on the last reply it settled itself, on a terminal `yield` its replayed tool calls ran
+ * with no reply of its own, or with neither (a `--max-time` cut before the model replied, say).
+ */
+export type RetryEnd =
+	| { readonly kind: "reply"; readonly reply: AssistantMessage }
+	| { readonly kind: "yield" }
+	| { readonly kind: "none" };
+
+/** A started `/retry` and, once its turn is over, how that attempt ended. `ended` never rejects. */
+export interface RetryAttempt extends RetryStart {
+	readonly ended: Promise<RetryEnd>;
+}
+
 /**
  * Anthropic's error type for an HTTP 429 rate limit, in its own body (`{"type":"rate_limit_error",...}`), escaped in a
  * gateway's wrapper, or in the short form `429 rate_limit_error: ...`.
@@ -5980,15 +5999,20 @@ export class TurnRecovery {
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
 	 *
-	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
+	 * @returns the failed turn the retry serves again; undefined when no turn failed or the agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
-		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
+	async retry(
+		prunedTerminalFailure?: AssistantMessage,
+		options?: { replayTools?: boolean },
+	): Promise<RetryStart | undefined> {
+		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return undefined;
 
 		const replayTools = options?.replayTools !== false;
-		if (!prunedTerminalFailure) {
+		let retried = prunedTerminalFailure;
+		if (!retried) {
 			const decision = this.#retryDecision(replayTools);
-			if (!decision) return false;
+			if (!decision) return undefined;
+			retried = decision.failure;
 			const { messages } = this.#host.agent.state;
 			if (decision.replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, decision.replayStart);
@@ -6005,14 +6029,16 @@ export class TurnRecovery {
 		// Re-attempt the turn
 		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
 
-		return true;
+		return { retried };
 	}
 
 	/**
 	 * What {@link retry} does: run the failed tool batch again from `replayStart` ({@link toolReplayStart}), else ask
-	 * the model again without `replaced`. Undefined when nothing failed.
+	 * the model again without `replaced`. `failure` is the failed turn served again. Undefined when nothing failed.
 	 */
-	#retryDecision(replayTools: boolean): { replayStart?: number; replaced?: AssistantMessage } | undefined {
+	#retryDecision(
+		replayTools: boolean,
+	): { replayStart?: number; replaced?: AssistantMessage; failure: AssistantMessage } | undefined {
 		const messages = this.#host.agent.state.messages;
 		const conversation = expandLeftOutTurns(messages);
 		const turnEnd = retryableAssistantTurnEnd(conversation);
@@ -6026,14 +6052,14 @@ export class TurnRecovery {
 				const mark = retryReplacedTurn(entry);
 				return mark?.dropped === true && mark.entryId === latestId;
 			});
-			if (latest && isLatestDropped) return { replaced: latest };
+			if (latest && isLatestDropped) return { replaced: latest, failure: latest };
 			const replayStart = replayTools ? toolReplayStart(conversation) : undefined;
+			const failure = conversation[turnEnd - 1] as AssistantMessage;
 			return {
 				replayStart: replayStart === undefined ? undefined : indexBeforeExpansion(messages, replayStart),
 				// The reminder of a continuation that never ran asks to pick up from the turn before it: both stay.
-				replaced: endsOnContinueReminder(conversation)
-					? undefined
-					: (conversation[turnEnd - 1] as AssistantMessage),
+				replaced: endsOnContinueReminder(conversation) ? undefined : failure,
+				failure,
 			};
 		}
 		const last = messages.findLast(message => !isExcludedFromContext(message) && !isEvalStateContext(message));
@@ -6042,7 +6068,11 @@ export class TurnRecovery {
 		if (!stored) return undefined;
 		// A failed turn with calls of its own came after the batch at the end of the context: the model is asked again.
 		const asksAgain = stored.content.some(block => block.type === "toolCall");
-		return { replayStart: asksAgain || !replayTools ? undefined : toolReplayStart(messages), replaced: stored };
+		return {
+			replayStart: asksAgain || !replayTools ? undefined : toolReplayStart(messages),
+			replaced: stored,
+			failure: stored,
+		};
 	}
 
 	/**

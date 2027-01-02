@@ -10,6 +10,7 @@ import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
 import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
+import type { RetryAttempt } from "../session/turn-recovery";
 
 /** Declarative subcommand definition for commands like /mcp. */
 export interface SubcommandDef {
@@ -57,10 +58,11 @@ export interface ParsedSlashCommand {
 /**
  * Result returned by a slash-command handler: `undefined` (or a plain `return`) and
  * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input.
+ * `retry` is the attempt a `/retry` started: the failed turn it serves again and how the attempt ends.
  */
 export type SlashCommandResult =
 	| undefined
-	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
+	| { consumed: true; agentInvoked?: boolean; failed?: boolean; retry?: RetryAttempt }
 	| { prompt: string };
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
@@ -221,5 +223,5 @@ export type SlashCommandHostFeature = "plan" | "loop" | "goal" | "live";
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =
 	| false
-	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
+	| { consumed: true; agentInvoked?: boolean; failed?: boolean; retry?: RetryAttempt }
 	| { prompt: string };

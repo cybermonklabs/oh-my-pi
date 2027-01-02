@@ -87,7 +87,7 @@ function lastAgentMessage(session: AgentSession): AssistantMessage {
 	return message;
 }
 
-type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
+type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm" | "deadline"> & {
 	tools?: AgentTool[];
 	messages?: AgentMessage[];
 	sessionManager?: SessionManager;
@@ -583,6 +583,59 @@ describe("AgentSession manual retry", () => {
 			type: "text",
 			text: "recovered after session reopen",
 		});
+	});
+
+	it("returns a failure only the saved transcript holds as the turn it serves again", async () => {
+		const mock = createMockModel({ responses: [stalledWrite, { content: ["recovered"], stopReason: "stop" }] });
+		const sessionManager = SessionManager.inMemory();
+		await prompt(startSession(mock, { sessionManager }), "write before reopen");
+		const reopenedManager = SessionManager.inMemory();
+		reopenedManager.restoreState(sessionManager.captureState());
+		const restoredMessages = reopenedManager.buildSessionContext().messages;
+		const session = startSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
+		// The live context lost the failed turn: only the saved transcript holds it.
+		expect(session.agent.state.messages.some(isAssistant)).toBe(false);
+
+		const attempt = await session.retryWithOutcome();
+
+		expect(attempt?.retried.stopReason).toBe("error");
+		expect(attempt?.retried.errorMessage).toBe(stalledWrite.errorMessage);
+		expect(await attempt?.ended).toEqual({ kind: "reply", reply: lastAgentMessage(session) });
+	});
+
+	it("ends with no reply when the attempt is cut before the model answers, though its rewrite copied an earlier reply", async () => {
+		const manager = SessionManager.inMemory();
+		const task = { role: "user", content: "answer again", timestamp: 1 } as const;
+		manager.appendMessage(task);
+		const earlier = assistant({
+			content: [{ type: "text", text: "EARLIER ANSWER" }],
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		manager.appendMessage(earlier);
+		const failed = assistant({ stopReason: "error", errorMessage: "named model failed", timestamp: 3 });
+		const carried: PersistedAssistantMessage = {
+			...failed,
+			[kPersistedSessionEntryId]: manager.appendMessage(failed),
+		};
+		const carrier = withLeftOutTurns(earlier, [carried]);
+		const mock = createMockModel({ responses: [{ content: ["too late"], stopReason: "stop" }] });
+		// `--max-time` passed before the retry's turn starts.
+		const session = startSession(mock, {
+			sessionManager: manager,
+			messages: [task, carrier],
+			deadline: Date.now() - 1,
+		});
+
+		const attempt = await session.retryWithOutcome();
+
+		expect(attempt?.retried).toBe(carried);
+		expect(await attempt?.ended).toEqual({ kind: "none" });
+		expect(mock.calls).toHaveLength(0);
+		// Dropping the carried failure put a copy of the earlier reply where it stood; the attempt never settled it.
+		const last = session.getLastAssistantMessage();
+		expect(last).not.toBe(carrier);
+		expect(last?.content).toEqual(earlier.content);
 	});
 
 	it("lets an idle aside start a turn after the user resumes an interrupted run with retry", async () => {

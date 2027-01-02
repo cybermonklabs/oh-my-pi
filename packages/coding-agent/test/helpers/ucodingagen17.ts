@@ -94,14 +94,15 @@ export function fakePrintSession(overrides: Record<string, unknown> = {}, reply?
 	} as unknown as AgentSession;
 }
 
-/** A real AgentSession over a mock `model`; dispose with `await using`. */
+/** A real AgentSession over a mock `model`; dispose with `await using`. `deadline` is the agent's `--max-time`. */
 export async function mockModelSession(
 	model: MockModel,
 	{
 		settings,
 		tools = [],
 		sessionManager,
-	}: { settings: Record<string, unknown>; tools?: AgentTool[]; sessionManager?: SessionManager },
+		deadline,
+	}: { settings: Record<string, unknown>; tools?: AgentTool[]; sessionManager?: SessionManager; deadline?: number },
 ) {
 	const dir = TempDir.createSync("pi-print-mode-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
@@ -111,6 +112,7 @@ export async function mockModelSession(
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 			streamFn: model.stream,
+			deadline,
 		}),
 		sessionManager: sessionManager ?? SessionManager.inMemory(dir.path()),
 		settings: Settings.isolated(settings),

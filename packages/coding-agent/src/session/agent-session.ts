@@ -846,6 +846,9 @@ import {
 import {
 	FAILED_CALL_CONTINUE_SOURCES,
 	type ReplyEnd,
+	type RetryAttempt,
+	type RetryEnd,
+	type RetryStart,
 	type TextOutputSink,
 	TurnRecovery,
 	type TurnRecoveryHost,
@@ -23798,16 +23801,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Retry the last failed assistant turn when the session is idle. */
-	retry(): Promise<boolean> {
-		return this.#retry();
+	async retry(): Promise<boolean> {
+		return (await this.#retry()) !== undefined;
 	}
 
-	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
-		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
+	/**
+	 * {@link retry}, for a host that reads the result (print mode's `/retry`): the failed turn served again and how this
+	 * attempt ends once its turn is over: on the last reply it settled, on a terminal `yield` of its replayed tool calls
+	 * with no reply, or with neither. Undefined when no turn failed or the session is busy.
+	 */
+	async retryWithOutcome(): Promise<RetryAttempt | undefined> {
+		// Watched before the continuation is scheduled, so no event of the attempt is missed. Only what the attempt
+		// settled counts: a reply the retry's context rewrite copied is not one of its events.
+		let reply: AssistantMessage | undefined;
+		let yielded = false;
+		const unsubscribe = this.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant") reply = event.message;
+			else if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) yielded = true;
+		});
+		let start: RetryStart | undefined;
+		try {
+			start = await this.#retry();
+		} finally {
+			if (!start) unsubscribe();
+		}
+		if (!start) return undefined;
+		const ended = this.waitForIdle()
+			.then((): RetryEnd => (reply ? { kind: "reply", reply } : yielded ? { kind: "yield" } : { kind: "none" }))
+			.finally(unsubscribe);
+		// A host that never reads the end (TUI, RPC) leaves no unhandled rejection behind.
+		ended.catch(() => {});
+		return { retried: start.retried, ended };
+	}
+
+	async #retry(options?: { replayTools?: boolean }): Promise<RetryStart | undefined> {
+		const start = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
-		if (didRetry) this.#advisors.autoResumeSuppressed = false;
-		return didRetry;
+		if (start) this.#advisors.autoResumeSuppressed = false;
+		return start;
 	}
 
 	/**
@@ -23855,7 +23887,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: Date.now(),
 			});
 		}
-		const restored = await this.#retry({ replayTools: ids.length === 0 && !lastBatchStarted(branch) });
+		const restored =
+			(await this.#retry({ replayTools: ids.length === 0 && !lastBatchStarted(branch) })) !== undefined;
 		if (restored && this.#asyncJobManager) {
 			restoreTerminatedBashJobs(branch, this.#asyncJobManager, this.getAgentId());
 		}

@@ -128,7 +128,8 @@ describe("watchScopedModelSettings", () => {
 	});
 
 	it("updates the cycling scope when provider preference changes an enabled model", async () => {
-		const id = "anthropic/claude-preset-fixture";
+		// A prefix no provider answers to: a known provider's prefix (`anthropic/`) names only that provider's model.
+		const id = "upstream-lab/claude-preset-fixture";
 		const settings = Settings.isolated({ enabledModels: [id], modelProviderOrder: ["openrouter"] });
 		const registry = new FakeRegistry(
 			["openrouter", "vercel-ai-gateway"].map(provider => ({ ...model(id), provider })),

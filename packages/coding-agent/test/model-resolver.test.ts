@@ -207,7 +207,7 @@ describe("parseModelPattern", () => {
 		[QWEN, allModels, QWEN, undefined],
 		["qwen/qwen3-coder:exacto:high", allModels, QWEN, Effort.High],
 		[`${QWEN}:high`, allModels, QWEN, Effort.High],
-		["openai/gpt-4o:extended", allModels, "openrouter/openai/gpt-4o:extended", undefined],
+		["openrouter/openai/gpt-4o:extended", allModels, "openrouter/openai/gpt-4o:extended", undefined],
 		// Route suffixes absent from the catalog clone the base; max stays a thinking level, never a route.
 		["openrouter/z-ai/glm-4.7-20251222:nitro", allModels, "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],
 		["openrouter/z-ai/glm-4.7-20251222:nitro:high", allModels, "openrouter/z-ai/glm-4.7-20251222:nitro", Effort.High],
@@ -238,6 +238,8 @@ describe("parseModelPattern", () => {
 		["sonnet:", sonnet.id],
 		["qwen/qwen3-coder:exacto:random", QWEN_ID],
 		["qwen/qwen3-coder:exacto:high:random", QWEN_ID],
+		// `openai/` names openai's own model: openrouter's flat id `openai/gpt-4o:extended` never answers for it.
+		["openai/gpt-4o:extended", "gpt-4o"],
 	])("%s warns about the invalid level and keeps the base model", (pattern, id) => {
 		const result = parseModelPattern(pattern, allModels);
 		expect(result.model?.id).toBe(id);
@@ -259,7 +261,7 @@ describe("parseModelPattern", () => {
 		// First-party ids spell revisions with dashes; aggregator flat ids use dots.
 		const anthropicFable = opus("anthropic", "claude-fable-5-1");
 		const openRouterFable = opus("openrouter", "anthropic/claude-fable-5.1");
-		// A models.yml provider carries no bundled catalog, so its literal slash id is never locked out.
+		// A models.yml provider's literal slash id answers only under its own prefix, as a catalog aggregator's does.
 		const proxyOpus5 = opus("my-proxy", "anthropic/claude-opus-5");
 		const openRouterGemini = mk("openrouter", "google/gemini-openrouter-only");
 
@@ -275,11 +277,12 @@ describe("parseModelPattern", () => {
 				[anthropicFable, openRouterFable],
 				"openrouter/anthropic/claude-fable-5.1",
 			],
-			["anthropic/claude-opus-5", [proxyOpus5], "my-proxy/anthropic/claude-opus-5"],
+			["anthropic/claude-opus-5", [proxyOpus5], undefined],
 			["my-proxy/anthropic/claude-opus-5", [proxyOpus5], "my-proxy/anthropic/claude-opus-5"],
 			// A catalog provider missing from the pool, even one with no bundled rows, still locks its prefix.
 			["google/gemini-openrouter", [openRouterGemini], undefined],
-			["google/gemini-openrouter-only", [openRouterGemini], "openrouter/google/gemini-openrouter-only"],
+			["google/gemini-openrouter-only", [openRouterGemini], undefined],
+			["openrouter/google/gemini-openrouter-only", [openRouterGemini], "openrouter/google/gemini-openrouter-only"],
 			["ollama/llama3", [mk("custom-gateway", "ollama/llama3-latest")], undefined],
 			// @slug on a non-aggregator model is never silent routing.
 			["gpt-4o@cerebras", allModels, undefined],
@@ -298,7 +301,8 @@ describe("parseModelPattern", () => {
 			const locked = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([openRouterOpus5], []) });
 			expect(locked.model).toBeUndefined();
 			expect(locked.error).toBeTruthy();
-			const proxied = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([proxyOpus5]) });
+			expect(cli("anthropic/claude-opus-5", { modelRegistry: registryOf([proxyOpus5]) }).model).toBeUndefined();
+			const proxied = cli("my-proxy/anthropic/claude-opus-5", { modelRegistry: registryOf([proxyOpus5]) });
 			expect(proxied).toMatchObject({ model: proxyOpus5, error: undefined });
 		});
 
@@ -310,7 +314,8 @@ describe("parseModelPattern", () => {
 				hasProvider: (provider: string) => provider === "proxy",
 			};
 			expect(cli("proxy/foo", { modelRegistry }).model).toBeUndefined();
-			expect(cli("proxy/foo-latest", { modelRegistry }).model).toBe(routedProxy);
+			expect(cli("proxy/foo-latest", { modelRegistry }).model).toBeUndefined();
+			expect(cli("custom-gateway/proxy/foo-latest", { modelRegistry }).model).toBe(routedProxy);
 		});
 
 		test("ambiguous provider references stay unresolved on cold and indexed catalogs", () => {
@@ -874,8 +879,8 @@ describe("resolveCliModel", () => {
 		["sonnet:high", undefined, SONNET, Effort.High],
 		["sonnet:persistent", undefined, SONNET, undefined],
 		[`${SONNET}:persistent`, undefined, SONNET, undefined],
-		// Exact flat ids beat provider inference; route suffixes clone a cataloged base model.
-		["openai/gpt-4o:extended", undefined, "openrouter/openai/gpt-4o:extended", undefined],
+		// An aggregator's flat id answers under its own prefix; route suffixes clone a cataloged base model.
+		["openrouter/openai/gpt-4o:extended", undefined, "openrouter/openai/gpt-4o:extended", undefined],
 		["openrouter/z-ai/glm-4.7-20251222:nitro", undefined, "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],
 		["z-ai/glm-4.7-20251222:nitro", "openrouter", "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],
 		// Provider-prefixed ids resolve exactly while bare selectors keep fuzzy matching.
@@ -892,6 +897,8 @@ describe("resolveCliModel", () => {
 		["not-a-model", undefined],
 		// An invalid :suffix is not stripped as a thinking level (fail fast).
 		["gpt-4o:extended", "openai"],
+		// A provider-named id never resolves to another provider's flat id with the same text.
+		["openai/gpt-4o:extended", undefined],
 		// Provider-prefixed near misses never fuzzy-match a sibling.
 		["openrouter/qwen", undefined],
 		["anthropic/claude-sonnet-5", undefined],
@@ -942,46 +949,31 @@ describe("resolveCliModel", () => {
 		expect(recent.model?.provider).toBe("openai-codex");
 	});
 
-	test("prefers an authenticated provider for flat slashful ids whose prefix is a provider slug", () => {
+	test("a flat slashful id whose prefix is a provider slug answers only under its owner's prefix", () => {
 		// "openai" is a real provider slug, but it does not carry this flat aggregator id.
 		const authenticated = mk("openrouter", "openai/gpt-oss-120b");
 		const catalog = [...allModels, mk("fireworks", "openai/gpt-oss-120b"), authenticated];
-		const result = cli("openai/gpt-oss-120b", {
-			modelRegistry: registryOf(catalog, [authenticated]),
-			availableModels: [authenticated],
-		});
-		expect(result).toMatchObject({ model: authenticated, error: undefined });
+		const options = { modelRegistry: registryOf(catalog, [authenticated]), availableModels: [authenticated] };
+		const named = cli("openai/gpt-oss-120b", options);
+		expect(named.model).toBeUndefined();
+		expect(named.error).toContain("not found");
+		expect(cli("openrouter/openai/gpt-oss-120b", options)).toMatchObject({ model: authenticated, error: undefined });
 	});
 
-	describe("a role's id that the named provider lacks and another provider lists as its own", () => {
-		const SELECTOR = "openai/gpt-unbundled-9";
-		/** Resolves the role where `owner` lists SELECTOR as a flat id and only `keyed` providers have credentials. */
-		function resolve(owner: string, keyed: readonly string[]) {
-			const named = mk("openai", "gpt-listed");
-			const modelRegistry = {
-				...registryOf([named, mk(owner, SELECTOR)], [named]),
-				hasConfiguredAuth: ({ provider }: { provider: string }) => keyed.includes(provider),
-			};
-			return cli("@review", { modelRegistry, settings: roles({ review: SELECTOR }) });
-		}
-
-		test("is not found when only the named provider has credentials", () => {
-			const result = resolve("openrouter", ["openai"]);
+	test.each(["openrouter", "my-proxy"])(
+		"a role's id that the named provider lacks is not found when %s lists it as its own",
+		owner => {
+			const SELECTOR = "openai/gpt-unbundled-9";
+			const copy = mk(owner, SELECTOR);
+			const modelRegistry = registryOf([mk("openai", "gpt-listed"), copy]);
+			const result = cli("@review", { modelRegistry, settings: roles({ review: SELECTOR }) });
 			expect(result.model).toBeUndefined();
 			expect(result.configuredPatterns).toEqual([SELECTOR]);
-			expect(result.error).toContain(
-				`Model "@review" not found: openai does not list "${SELECTOR}", and openrouter's copy has no credentials.`,
-			);
-		});
-
-		test.each([
-			{ when: "that provider has credentials", owner: "openrouter", keyed: ["openai", "openrouter"] },
-			{ when: "neither provider has credentials", owner: "openrouter", keyed: [] },
-			{ when: "models.yml declares that provider", owner: "my-proxy", keyed: ["openai"] },
-		])("is found when $when", ({ owner, keyed }) => {
-			expect(resolve(owner, keyed).model?.provider).toBe(owner);
-		});
-	});
+			expect(result.error).toContain('Model "@review" not found.');
+			const owned = cli("@review", { modelRegistry, settings: roles({ review: `${owner}/${SELECTOR}` }) });
+			expect(owned.model).toBe(copy);
+		},
+	);
 
 	test("prefers decomposed provider+id over a flat id match when ambiguous", () => {
 		// vercel-ai-gateway carries id "zai/glm-5"; zai carries "glm-5".

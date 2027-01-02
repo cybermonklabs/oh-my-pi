@@ -91,13 +91,13 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
 import {
-	describeUnusableForeignCopy,
 	disabledProviderIds,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
 	modelSelectorProviderHint,
+	namesExactModel,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	providerModelHint,
@@ -109,9 +109,10 @@ import {
 	resolveModelRoleValue,
 	type RestoredSessionModel,
 	resolveSessionModelSelector,
+	sameModelRoute,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
-import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
 import {
@@ -832,6 +833,14 @@ export interface CreateAgentSessionOptions {
 	 * Used when model lookup is deferred because extension-provided models aren't registered yet. */
 	modelPattern?: string | string[];
 	/**
+	 * The provider-qualified `--model` text that {@link model} matched as another provider's literal id (an
+	 * aggregator's flat `late/one`) because no provider answered to its prefix at startup. When an extension has
+	 * registered that provider once extensions load, the deferred selection resolves the text again, matching only that
+	 * provider's own entry: it replaces `model` and the `default` role, or the session starts with no model and
+	 * `modelFallbackMessage` names both providers.
+	 */
+	foreignCopySelector?: string;
+	/**
 	 * Parent model selector a subagent falls back to when its deferred patterns
 	 * resolve to no model, or to one without credentials.
 	 */
@@ -864,6 +873,20 @@ export interface CreateAgentSessionOptions {
 	 * held to their named models set it.
 	 */
 	disableServerSideFallback?: boolean;
+	/**
+	 * A print run that names one model (`omp -p --model X`): the session sends a main-loop request to that model alone,
+	 * on its upstream route, and refuses one to another model (a prewalk or plan-yolo handoff, an extension's switch)
+	 * before it is sent. `disableModelFallback` alone keeps the turn on its model but lets a caller's switch, which
+	 * `assertDispatchModel` approves, reach another.
+	 */
+	holdPrintModel?: boolean;
+	/**
+	 * A print run's `--model` text holds a comma and named no model at startup. When its whole text names one model once
+	 * extensions and discovery have run (a literal id takes precedence over a list, as at startup), the session holds to
+	 * that model as `holdPrintModel`, `disableModelFallback` and `disableServerSideFallback` would hold it, and the
+	 * result reports it in `heldLiteralModelPattern`.
+	 */
+	holdLiteralModelPattern?: boolean;
 	/** Thinking selector. Default: from settings, else unset */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); retry-fallback recovery re-clamps to it. */
@@ -1386,6 +1409,8 @@ export interface CreateAgentSessionResult {
 	mcpManager?: MCPManager;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
+	/** `holdLiteralModelPattern` found one model: the session holds to it. */
+	heldLiteralModelPattern?: boolean;
 	/** LSP servers detected for startup; warmup may continue in the background */
 	lspServers?: LspStartupServerInfo[];
 	/** Start cache-aware online runtime model discovery after the first UI paint. */
@@ -2832,6 +2857,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
+	let heldLiteralModelPattern = false;
+	/** The one model a held run (`holdPrintModel`, or a held literal) may send a main-loop request to. */
+	let heldDispatchModel: Model | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
 	let restoredSessionModelIndex = -1;
@@ -3930,6 +3958,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// cache that `omp models find` uses before the online refresh continues in
 		// the background.
 		await modelRegistry.refreshRuntimeProviders("offline");
+		// `--model late/one` matched another provider's literal id at startup, when no provider answered to `late`. An
+		// extension that registered `late` since makes the text name late's own model: the deferred selection below
+		// resolves it again, and another provider's copy no longer matches.
+		const copyProvider = options.foreignCopySelector && modelSelectorProviderHint(options.foreignCopySelector);
+		const startupCopy =
+			copyProvider &&
+			options.foreignCopySelector &&
+			model &&
+			model.provider.toLowerCase() !== copyProvider &&
+			modelRegistry.hasProvider(copyProvider)
+				? { selector: options.foreignCopySelector, provider: copyProvider, model }
+				: undefined;
+		if (startupCopy) {
+			model = undefined;
+			deferredModelPatterns.push(startupCopy.selector);
+		}
 		// Online runtime discovery must not steal the event loop from the first UI
 		// frame. Explicit deferred model selectors still start it immediately
 		// because they await it below; normal UI startup receives a one-shot
@@ -4051,18 +4095,58 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// fresh cache written by the awaited pass, closing the double-fetch
 			// window.
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
-			const matchPreferences = getModelMatchPreferences(settings);
+			// A selector whose prefix names a known provider, a discovery provider with no list yet included, matches only
+			// that provider's own entry: another provider's flat id with the same text never stands in for it.
+			const matchPreferences = {
+				...getModelMatchPreferences(settings),
+				isKnownProvider: (provider: string) => modelRegistry.hasProvider(provider),
+			};
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+			const resolveDeferred = (selector: string) =>
+				resolveCliModel({ cliModel: selector, modelRegistry, settings, preferences: matchPreferences });
+			/** Whether comma text `pattern` is one model: an entry's exact id is the whole text, as at startup. */
+			const namesOneModel = (pattern: string): boolean => {
+				const whole = resolveDeferred(pattern).model;
+				return whole !== undefined && namesExactModel(pattern, whole);
+			};
+			const selectorsOf = (pattern: string): string[] =>
+				pattern.includes(",") && namesOneModel(pattern)
+					? [pattern]
+					: pattern
+							.split(",")
+							.map(selector => selector.trim())
+							.filter(Boolean);
+			/** The enabled discovery provider that the text before `selector`'s first `/` names. */
+			const discoveryProviderOf = (selector: string): string | undefined => {
+				const slash = selector.indexOf("/");
+				const provider =
+					slash > 0 ? modelRegistry.getDiscoveryProviderId(selector.slice(0, slash).trim()) : undefined;
+				return provider === undefined || disabledProviders.has(provider) ? undefined : provider;
+			};
+			/** Why `provider`'s list cannot show whether it carries an id: it needs a key, or its fetch failed. */
+			const discoveryFailure = (provider: string): string | undefined => {
+				const state = modelRegistry.getProviderDiscoveryState(provider);
+				if (state?.error) return `${provider}'s model list could not be fetched: ${state.error}`;
+				if (state?.status === "unauthenticated") {
+					return `No API key found for ${provider}, so its model list could not be fetched`;
+				}
+				return state?.status === "unavailable" ? `${provider}'s model list could not be fetched` : undefined;
+			};
+			// A comma text may be a literal id only that discovery provider's list holds (`late/one,two` beside a static
+			// `late/one`): fetch those lists once before any split entry can count.
+			const literalListProviders = new Set<string>();
+			for (const pattern of deferredModelPatterns) {
+				const provider = pattern.includes(",") ? discoveryProviderOf(pattern) : undefined;
+				if (provider !== undefined && !namesOneModel(pattern)) literalListProviders.add(provider);
+			}
+			if (literalListProviders.size > 0) {
+				await logger.time("resolveModelDiscoveryLiteralIds", () =>
+					modelRegistry.refreshDiscoverableProviders(literalListProviders),
+				);
+			}
 			const runtimeResolved = deferredModelPatterns.some(pattern =>
-				pattern.split(",").some(selector => {
-					const trimmedSelector = selector.trim();
-					if (!trimmedSelector) return false;
-					const resolved = resolveCliModel({
-						cliModel: trimmedSelector,
-						modelRegistry,
-						settings,
-						preferences: matchPreferences,
-					});
+				selectorsOf(pattern).some(selector => {
+					const resolved = resolveDeferred(selector);
 					// Only a concretely resolved model counts as a runtime match. A role
 					// alias that expanded to `configuredPatterns` but resolved no model
 					// (its discoverable provider hasn't been fetched yet) must NOT
@@ -4088,88 +4172,98 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
-			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
-					const trimmedSelector = selector.trim();
-					if (!trimmedSelector) return [];
-					const resolved = resolveCliModel({
-						cliModel: trimmedSelector,
-						modelRegistry,
-						settings,
-						preferences: matchPreferences,
-					});
-					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
-							pattern,
-							retryFallback: undefined,
-						}));
-						if (
-							!resolved.configuredRole ||
-							!cfgRetryModelFallback.get(settings) ||
-							options.exclusiveRetryFallbackRole !== undefined
-						) {
-							return primaryPatterns;
-						}
-						const fallbackContext: RetryFallbackResolutionContext = {
-							chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
-								...Object.keys(settings.getModelRoles()),
-								resolved.configuredRole,
-							]),
-							getModelRole: role => settings.getModelRole(role),
-							modelLookup: modelRegistry,
-						};
-						const originalSelector = resolved.configuredPatterns[0];
-						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
-						const originalModel =
-							availableOriginal.model ??
-							parseModelPattern(originalSelector, allEnabledModels, matchPreferences).model;
-						const chainKey = resolveRetryFallbackChainKey(
-							fallbackContext,
-							originalSelector,
-							originalModel,
-							resolved.configuredRole,
-						);
-						if (!chainKey) return primaryPatterns;
-						const parsedOriginal = parseModelString(originalSelector, {
-							allowMaxSuffix: true,
-							allowAutoAlias: true,
-							isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
-						});
-						const retryFallback: InitialRetryFallbackState = {
-							role: chainKey,
-							originalSelector,
-							originalThinkingLevel: parsedOriginal?.thinkingLevel,
-						};
-						return [
-							...primaryPatterns,
-							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
-								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
-						];
-					}
-					if (resolved.model) {
-						return [
-							{
-								pattern: formatModelSelectorValue(
-									resolved.selector ?? formatModelStringWithRouting(resolved.model),
-									resolved.thinkingLevel,
-								),
-								retryFallback: undefined,
-							},
-						];
-					}
-					return resolveConfiguredModelPatterns([trimmedSelector], settings).map(pattern => ({
+			/**
+			 * One candidate of the deferred selection. `strict`: a selector the CLI lookup matched to nothing, whose
+			 * invalid `:suffix` fails here as it failed there instead of being dropped.
+			 */
+			type DeferredCandidate = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				strict?: boolean;
+			};
+			const expandSelector = (selector: string): DeferredCandidate[] => {
+				const resolved = resolveDeferred(selector);
+				if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
+					const primaryPatterns: DeferredCandidate[] = resolved.configuredPatterns.map(pattern => ({
 						pattern,
 						retryFallback: undefined,
 					}));
-				}),
-			);
-			const resolutionModels = expandedModelPatterns.some(
-				({ pattern }) => parseModelPattern(pattern, availableModels, matchPreferences).model,
-			)
+					if (
+						!resolved.configuredRole ||
+						!cfgRetryModelFallback.get(settings) ||
+						options.exclusiveRetryFallbackRole !== undefined
+					) {
+						return primaryPatterns;
+					}
+					const fallbackContext: RetryFallbackResolutionContext = {
+						chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+							...Object.keys(settings.getModelRoles()),
+							resolved.configuredRole,
+						]),
+						getModelRole: role => settings.getModelRole(role),
+						modelLookup: modelRegistry,
+					};
+					const originalSelector = resolved.configuredPatterns[0];
+					const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
+					const originalModel =
+						availableOriginal.model ??
+						parseModelPattern(originalSelector, allEnabledModels, matchPreferences).model;
+					const chainKey = resolveRetryFallbackChainKey(
+						fallbackContext,
+						originalSelector,
+						originalModel,
+						resolved.configuredRole,
+					);
+					if (!chainKey) return primaryPatterns;
+					const parsedOriginal = parseModelString(originalSelector, {
+						allowMaxSuffix: true,
+						allowAutoAlias: true,
+						isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+					});
+					const retryFallback: InitialRetryFallbackState = {
+						role: chainKey,
+						originalSelector,
+						originalThinkingLevel: parsedOriginal?.thinkingLevel,
+					};
+					return [
+						...primaryPatterns,
+						...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
+							allowMissingPrimary: true,
+						}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
+					];
+				}
+				if (resolved.model) {
+					return [
+						{
+							pattern: formatModelSelectorValue(
+								resolved.selector ?? formatModelStringWithRouting(resolved.model),
+								resolved.thinkingLevel,
+							),
+							retryFallback: undefined,
+						},
+					];
+				}
+				return resolveConfiguredModelPatterns([selector], settings).map(pattern => ({
+					pattern,
+					retryFallback: undefined,
+					strict: pattern === selector,
+				}));
+			};
+			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern => {
+				const selectors = selectorsOf(pattern);
+				if (options.holdLiteralModelPattern && pattern.includes(",") && selectors[0] === pattern) {
+					heldLiteralModelPattern = true;
+				}
+				return selectors.flatMap(expandSelector);
+			});
+			const lookUp = (candidate: DeferredCandidate, pool: Model[]) =>
+				parseModelPattern(
+					candidate.pattern,
+					pool,
+					matchPreferences,
+					candidate.strict ? { allowInvalidThinkingSelectorFallback: false } : undefined,
+				);
+			const resolutionModels = expandedModelPatterns.some(candidate => lookUp(candidate, availableModels).model)
 				? availableModels
 				: allEnabledModels;
 			// A role's primary need not be the first selector the preflight skipped.
@@ -4192,18 +4286,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					health,
 				});
 			};
-			let refusedCopy: { pattern: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
-				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
-				if (!retryFallback) {
-					const listed = primary.model ?? parseModelPattern(pattern, allEnabledModels, matchPreferences).model;
-					const reason = listed && describeUnusableForeignCopy(pattern, listed, modelRegistry);
-					if (reason) {
-						refusedCopy ??= { pattern, reason };
-						continue;
-					}
-				}
+				const candidate = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback } = candidate;
+				const primary = lookUp(candidate, resolutionModels);
 				// A host that resolves credentials itself is the only judge of them.
 				const heldToList = options.exclusiveRetryFallbackRole !== undefined && !options.getApiKey;
 				const needsAuth = retryFallback !== undefined || heldToList;
@@ -4214,11 +4300,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					candidateIndex < expandedModelPatterns.length;
 					candidateIndex += 1
 				) {
-					const candidate = parseModelPattern(
-						expandedModelPatterns[candidateIndex].pattern,
-						resolutionModels,
-						matchPreferences,
-					);
+					const candidate = lookUp(expandedModelPatterns[candidateIndex], resolutionModels);
 					if (candidate.model && hasModelAuth(candidate.model)) {
 						hasUsageFallbackCandidate = true;
 						break;
@@ -4309,7 +4391,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const seenSelectors = new Set<string>([primarySelector]);
 					const fallbackSelectors: string[] = [];
 					for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
-						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
+						const fallback = lookUp(fallbackEntry, resolutionModels);
 						if (!fallback.model) continue;
 						const fallbackSelector = formatModelSelectorValue(
 							formatModelStringWithRouting(fallback.model),
@@ -4364,8 +4446,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						primarySkip !== undefined && getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
-				} else if (refusedCopy) {
-					modelFallbackMessage = `Fallback: ${refusedCopy.pattern} -> ${target}\n${refusedCopy.reason}`;
 				}
 				prewarmUnlessPaused(selectedModel);
 				break;
@@ -4381,7 +4461,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				const unusable =
 					options.exclusiveRetryFallbackRole === undefined ? "not found" : "not found or without credentials";
-				const reason = refusedCopy ? `: ${refusedCopy.reason}` : "";
+				// The first selector naming a discovery provider whose list failed or needs a key says why that provider
+				// showed no model.
+				let reason = "";
+				for (const selector of deferredModelPatterns.flatMap(pattern => selectorsOf(pattern))) {
+					const provider = discoveryProviderOf(selector);
+					const failure = provider === undefined ? undefined : discoveryFailure(provider);
+					if (failure) {
+						reason = `: ${failure}`;
+						break;
+					}
+				}
 				modelFallbackMessage = `Model ${requested} ${unusable}${reason}${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
@@ -4395,6 +4485,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					prewarmUnlessPaused(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
+			}
+		}
+		if (startupCopy) {
+			if (model) {
+				// `--model` is the `default` role, which the CLI set to the copy.
+				settings.overrideModelRoles({
+					default: formatModelSelectorValue(
+						formatModelStringWithRouting(model),
+						options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
+					),
+				});
+			} else {
+				const { selector, provider, model: copy } = startupCopy;
+				const id = parseModelString(selector, MAX_THINKING_SUFFIX_OPTIONS)?.id ?? selector;
+				modelFallbackMessage = `--model ${selector}: provider ${provider} has no model "${id}"; the startup match was ${copy.provider}/${copy.id}`;
 			}
 		}
 
@@ -4597,6 +4702,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				options.onPrewalkWarning?.(warning);
 			}
 		}
+		if (options.holdPrintModel === true || heldLiteralModelPattern) heldDispatchModel = model;
 
 		if (model) {
 			const selectedModel = model;
@@ -5942,7 +6048,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
+						disableServerSideFallback: options.disableServerSideFallback === true || heldLiteralModelPattern,
 					}),
 					currentCostGate,
 				),
@@ -6107,6 +6213,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
 				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				options.assertDispatchModel?.(streamModel);
+				// A model switch during a held run (a prewalk or plan-yolo handoff, an extension's `setModel`) never
+				// reaches another model.
+				if (heldDispatchModel && !sameModelRoute(streamModel, heldDispatchModel)) {
+					throw new Error(
+						`This run is held to ${formatModelStringWithRouting(heldDispatchModel)}; it sent no request to ${formatModelStringWithRouting(streamModel)}.`,
+					);
+				}
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();
@@ -6638,12 +6751,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
-			disableModelFallback: options.disableModelFallback,
+			disableModelFallback: options.disableModelFallback === true || heldLiteralModelPattern,
 			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
-			suppressAutoPrewalk: options.suppressAutoPrewalk,
+			suppressAutoPrewalk: options.suppressAutoPrewalk === true || heldLiteralModelPattern,
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
@@ -7984,6 +8097,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setToolUIContext,
 			mcpManager: ownedMcpManager ?? (mcpManager instanceof MCPManager ? mcpManager : undefined),
 			modelFallbackMessage,
+			heldLiteralModelPattern,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,
 			hydrateDeferredModelCaches: fullStartupModelCaches === undefined ? hydrateFullStartupModelCaches : undefined,

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolChoice } from "@oh-my-pi/pi-ai";
 import {
 	createMockModel,
@@ -20,6 +21,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import * as telemetryExport from "../../src/telemetry-export";
 import * as toolChoice from "../../src/utils/tool-choice";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 const SCHEMA = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
 const SECTIONS_SCHEMA = {
@@ -55,6 +57,8 @@ interface RunOptions {
 	schema?: unknown;
 	schemaMode?: "strict" | "permissive";
 	messages?: string[];
+	/** The positional prompt; `null` runs only `messages`. */
+	initialMessage?: string | null;
 	maxCost?: number;
 	printWake?: boolean;
 	/** `--max-time` in ms, armed when the first model response starts so session startup cannot spend it. */
@@ -124,7 +128,8 @@ describe("print mode with an output schema", () => {
 		options.onSession?.(session);
 		const printOptions: PrintModeOptions = {
 			mode: options.mode ?? "text",
-			initialMessage: "answer with the schema",
+			initialMessage:
+				options.initialMessage === null ? undefined : (options.initialMessage ?? "answer with the schema"),
 			messages: options.messages,
 			outputSchema: schema,
 			outputSchemaMode: schemaMode,
@@ -594,6 +599,39 @@ describe("print mode with an output schema", () => {
 		expect(await run(mock, { messages: ["/retry"] })).toBe(code);
 		expect(stdout.join("")).toBe(out);
 		expect(mock.calls).toHaveLength(calls);
+	});
+
+	it("takes a /retry that replays an interrupted yield as a completed run", async () => {
+		const mock = createMockModel({ handler: () => prose("no model call was due") });
+		// Esc landed after the yield call's arguments finished streaming but before the tool started.
+		const history: AgentMessage[] = [
+			{ role: "user", content: "answer with the schema", timestamp: 1 },
+			{
+				...createAssistantMessage(""),
+				content: [
+					{ type: "toolCall", id: "call_yield", name: "yield", arguments: { data: { answer: "replayed" } } },
+				],
+				stopReason: "toolUse",
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call_yield",
+				toolName: "yield",
+				content: [{ type: "text", text: "Execution interrupted" }],
+				isError: true,
+				details: { __synthetic: true, executed: false, source: "interrupt_skipped" },
+				timestamp: 3,
+			},
+			{ ...createAssistantMessage(""), stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL },
+		];
+		const code = await run(mock, {
+			initialMessage: null,
+			messages: ["/retry"],
+			onSession: session => session.agent.replaceMessages(history),
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"replayed"}\n');
+		expect(mock.calls).toHaveLength(0);
 	});
 
 	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
