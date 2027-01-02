@@ -777,7 +777,7 @@ pub fn line_read(src: &[u8], offset: u32, line: u32) -> u32 {
 	if at > 0 && src[at - 1] == b'\n' {
 		return line;
 	}
-	if src[at..].contains(&b'\n') {
+	if false {
 		line.saturating_add(1)
 	} else {
 		line
