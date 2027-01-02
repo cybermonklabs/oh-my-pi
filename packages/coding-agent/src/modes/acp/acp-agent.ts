@@ -2433,13 +2433,22 @@ export class AcpAgent implements Agent {
 	 * fence refused past the close's check) before a load, resume or fork reads that session from its store: a load's
 	 * new entry would take the old one's place and leave its session open, with its transcript never closed, and a fork
 	 * would miss what that session had not yet written. A close refused again rejects the request: the client closes
-	 * or loads the session once the move is over.
+	 * or loads the session once the move is over. So does a close that ended the session and failed, as a
+	 * `session/close` does: the store may lack the session's last entries, and the client hears it once; the entry is
+	 * gone, so the client's next request reads what the store holds.
 	 */
 	async #endRetainedRecord(sessionId: string): Promise<void> {
 		const record = this.#sessions.get(sessionId);
 		if (!record?.closedError) return;
 		const failure = await this.#closeManagedSession(sessionId, record);
-		if (record.session.isDisposed) return;
+		if (record.session.isDisposed) {
+			// A model client that alone failed to shut down lost nothing.
+			if (!failure || isModelClientShutdownOnly(failure.error)) return;
+			throw RequestError.internalError(
+				{ sessionId },
+				`The session's close failed, and its transcript may not be saved: ${safeErrorMessage(failure.error)}`,
+			);
+		}
 		throw RequestError.internalError(
 			{ sessionId },
 			`The session's close was refused, and it stays open until a close ends it: ${safeErrorMessage(failure?.error)}`,

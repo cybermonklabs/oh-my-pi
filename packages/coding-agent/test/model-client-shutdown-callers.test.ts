@@ -917,13 +917,15 @@ describe("ACP session/close when the session's end fails", () => {
 
 	// A load of a session whose close a project move refused past the close's check ends that session first: the new
 	// entry would take the old one's place and leave it open, its transcript never closed. A move that still holds the
-	// writers refuses that end again, and the load with it. A load after a close that ended the session is the control.
+	// writers refuses that end again, and the load with it. An end that fails to close the transcript fails the load,
+	// as it fails a close; the next load reads the store. A load after a close that ended the session is the control.
 	const loads = {
 		closed: "loads a session whose close ended it",
 		late: "ends a session whose close a project move refused past the close's check before it loads it again",
 		held: "refuses to load a session whose close a project move refused while the move still holds it",
+		failed: "fails the load whose end of a session a project move refused fails to close its transcript, once",
 	} as const;
-	for (const state of ["closed", "late", "held"] as const) {
+	for (const state of ["closed", "late", "held", "failed"] as const) {
 		it(loads[state], async () => {
 			// A load restores the session's model, so this kit holds a key for it.
 			await using loadKit = new LeanSessionKit(`pi-acp-load-${state}-`, { keys: ["openai"] });
@@ -968,9 +970,12 @@ describe("ACP session/close when the session's end fails", () => {
 				} else expect(await closing).toBeUndefined();
 
 				if (state === "held") original.holdProjectMoveInput();
+				const failure = new Error("the store failed the retried close");
+				if (state === "failed") close.mockRejectedValueOnce(failure);
+				const load = () => agent.loadSession({ sessionId, cwd, mcpServers: [] }).catch((error: unknown) => error);
 				let loading: unknown;
 				try {
-					loading = await agent.loadSession({ sessionId, cwd, mcpServers: [] }).catch((error: unknown) => error);
+					loading = await load();
 				} finally {
 					if (state === "held") original.releaseProjectMoveInput();
 				}
@@ -982,6 +987,22 @@ describe("ACP session/close when the session's end fails", () => {
 						closes: 0,
 						disposed: false,
 					});
+				} else if (state === "failed") {
+					expect(loading).toMatchObject({ code: -32603 });
+					expect((loading as Error).message).toContain("transcript may not be saved");
+					expect((loading as Error).message).toContain(failure.message);
+					expect({
+						closes: close.mock.calls.length,
+						disposed: original.isDisposed,
+						opened: opened.length,
+					}).toEqual({
+						closes: 1,
+						disposed: true,
+						opened: 1,
+					});
+					// The entry is gone: the next load reads the store.
+					expect(await load()).toHaveProperty("modes");
+					expect(opened).toHaveLength(2);
 				} else {
 					expect(loading).toHaveProperty("modes");
 					expect({ closes: close.mock.calls.length, disposed: original.isDisposed }).toEqual({
