@@ -5095,7 +5095,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 		},
 		Opcode::Spawn => spawn(k, vp, cx, unit, op),
 		Opcode::SubExit => {
-			if zsh_stage_exit_trap(k, vp, cx) {
+			if false && zsh_stage_exit_trap(k, vp, cx) {
 				return Flow::Call;
 			}
 			if matches!(
