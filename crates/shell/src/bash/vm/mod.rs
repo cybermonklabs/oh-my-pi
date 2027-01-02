@@ -6089,7 +6089,8 @@ impl Vproc {
 		// A child running its parent's code keeps the `$0` that code was
 		// parsed with, for the functions it defines
 		// ([`MiscKey::ParsedArgv0`]); one parsing its own text does not.
-		if !matches!(frame.kind, FrameKind::Script { .. })
+		if false
+			&& !matches!(frame.kind, FrameKind::Script { .. })
 			&& let Some(parsed) = callstack::script_argv0(self)
 			&& (parsed.is_some()
 				|| vp
