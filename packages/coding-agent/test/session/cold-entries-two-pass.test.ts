@@ -139,35 +139,72 @@ interface PassSample {
 
 type IndexInsertObserver = (index: SessionEntryIndex, entry: SessionEntry, insert: SessionEntryIndex["insert"]) => void;
 
-const indexInsertObserver = new AsyncLocalStorage<IndexInsertObserver>();
-const activeIndexInsertObservers = new Set<IndexInsertObserver>();
-let restoreIndexInsert: (() => void) | undefined;
-
-async function openWithIndexObserver(file: string, observe: IndexInsertObserver): Promise<SessionManager> {
-	// Bun may start the next test while a timed-out open is still running. Route inserts to the open that owns
-	// the observation, and keep the hook installed until the last observed open has settled.
-	if (activeIndexInsertObservers.size === 0) {
-		const insert = SessionEntryIndex.prototype.insert;
-		SessionEntryIndex.prototype.insert = function (entry) {
-			const observer = indexInsertObserver.getStore();
-			if (observer && activeIndexInsertObservers.has(observer)) observer(this, entry, insert);
-			else insert.call(this, entry);
-		};
-		restoreIndexInsert = () => {
-			SessionEntryIndex.prototype.insert = insert;
-		};
-	}
-	activeIndexInsertObservers.add(observe);
-	try {
-		return await indexInsertObserver.run(observe, () => open(file));
-	} finally {
-		activeIndexInsertObservers.delete(observe);
-		if (activeIndexInsertObservers.size === 0) {
-			restoreIndexInsert?.();
-			restoreIndexInsert = undefined;
+function scopedObservation<T>(install: (current: () => T | undefined) => () => void) {
+	const scopes = new AsyncLocalStorage<{ observation: T | undefined }>();
+	let active = 0;
+	let restore: (() => void) | undefined;
+	// Bun can start another case before a timed-out operation settles. Only its own scope may observe a call.
+	// Keep the forwarding hook until every operation using it has settled.
+	return async function observe<R>(observation: T, work: () => Promise<R>): Promise<R> {
+		if (active === 0) restore = install(() => scopes.getStore()?.observation);
+		active++;
+		const scope: { observation: T | undefined } = { observation };
+		try {
+			return await scopes.run(scope, work);
+		} finally {
+			scope.observation = undefined;
+			if (--active === 0) {
+				restore?.();
+				restore = undefined;
+			}
 		}
-	}
+	};
 }
+
+const observeIndexInserts = scopedObservation<IndexInsertObserver>(current => {
+	const insert = SessionEntryIndex.prototype.insert;
+	SessionEntryIndex.prototype.insert = function (entry) {
+		const observe = current();
+		if (observe) observe(this, entry, insert);
+		else insert.call(this, entry);
+	};
+	return () => {
+		SessionEntryIndex.prototype.insert = insert;
+	};
+});
+
+function openWithIndexObserver(file: string, observe: IndexInsertObserver): Promise<SessionManager> {
+	return observeIndexInserts(observe, () => open(file));
+}
+
+const observeHydration = scopedObservation<(entry: object) => void>(current => {
+	const note = ColdEntryStore.prototype.noteHydration;
+	ColdEntryStore.prototype.noteHydration = function (entry) {
+		current()?.(entry);
+		note.call(this, entry);
+	};
+	return () => {
+		ColdEntryStore.prototype.noteHydration = note;
+	};
+});
+
+const observeLinkSlices = scopedObservation<(start?: number, end?: number) => void>(current => {
+	const slice = Uint32Array.prototype.slice;
+	const spy = vi.spyOn(Uint32Array.prototype, "slice").mockImplementation(function (this: Uint32Array, start, end) {
+		current()?.(start, end);
+		return slice.call(this, start, end);
+	});
+	return () => spy.mockRestore();
+});
+
+const observeColdBoundary = scopedObservation<(entries: readonly SessionEntry[]) => void>(current => {
+	const boundary = coldEntryPolicy.coldBoundary;
+	const spy = vi.spyOn(coldEntryPolicy, "coldBoundary").mockImplementation((...args) => {
+		current()?.(args[0]);
+		return boundary(...args);
+	});
+	return () => spy.mockRestore();
+});
 
 /** Observe the real loader's indices in order of first use. */
 async function openWithSamples(file: string) {
@@ -231,33 +268,51 @@ function expectSameTranscript(actual: SessionManager, expected: SessionManager):
 	}
 }
 
-async function countLoadCollections<T>(load: () => Promise<T>, coldStoreHeapUsed?: number) {
-	const collections: string[] = [];
+interface CollectionSample {
+	collections: string[];
+	usage: NodeJS.MemoryUsage;
+}
+
+const observeCollections = scopedObservation<CollectionSample>(current => {
+	const collect = Bun.gc;
+	const collectEden = jsc.edenGC;
+	const memoryUsage = process.memoryUsage;
 	const full = vi.spyOn(Bun, "gc").mockImplementation(force => {
-		collections.push(force === true ? "full" : "engine-chosen");
+		const sample = current();
+		if (!sample) return collect(force);
+		sample.collections.push(force === true ? "full" : "engine-chosen");
 		return 0;
 	});
 	const eden = vi.spyOn(jsc, "edenGC").mockImplementation(() => {
-		collections.push("eden");
+		const sample = current();
+		if (!sample) return collectEden();
+		sample.collections.push("eden");
 		return 0;
 	});
-	const usage = process.memoryUsage();
-	const heap = vi
-		.spyOn(process, "memoryUsage")
-		.mockReturnValue({ ...usage, heapUsed: coldStoreHeapUsed ?? 1024 * MIB });
-	try {
-		if (coldStoreHeapUsed !== undefined) {
-			// Give the existing store-wide pacer a known full-collection threshold before the load starts.
-			paceCollection(Number.MAX_SAFE_INTEGER);
-			expect(collections.at(-1)).toBe("full");
-			collections.length = 0;
-		}
-		heap.mockReturnValue({ ...usage, heapUsed: 1024 * MIB });
-		return { loaded: await load(), collections };
-	} finally {
-		heap.mockRestore();
+	process.memoryUsage = Object.assign(() => current()?.usage ?? memoryUsage(), { rss: memoryUsage.rss });
+	return () => {
+		process.memoryUsage = memoryUsage;
 		eden.mockRestore();
 		full.mockRestore();
+	};
+});
+
+async function countLoadCollections<T>(load: () => Promise<T>, coldStoreHeapUsed?: number) {
+	const collections: string[] = [];
+	const usage = { ...process.memoryUsage(), heapUsed: coldStoreHeapUsed ?? 1024 * MIB };
+	try {
+		const loaded = await observeCollections({ collections, usage }, async () => {
+			if (coldStoreHeapUsed !== undefined) {
+				// Give the existing store-wide pacer a known full-collection threshold before the load starts.
+				paceCollection(Number.MAX_SAFE_INTEGER);
+				expect(collections.at(-1)).toBe("full");
+				collections.length = 0;
+			}
+			usage.heapUsed = 1024 * MIB;
+			return load();
+		});
+		return { loaded, collections };
+	} finally {
 		// Return the store-wide pacer to a budget measured on the real heap.
 		if (coldStoreHeapUsed !== undefined) paceCollection(Number.MAX_SAFE_INTEGER);
 	}
@@ -619,16 +674,11 @@ it("indexes small metadata shells for large feature records", async () => {
 	const kept = user("kept", parentId, BODY);
 	entries.push(kept, compaction("compact", kept.id, kept.id), user("tail", "compact"));
 	const file = await writeSession(dir.path(), entries);
-	const noteHydration = ColdEntryStore.prototype.noteHydration;
 	const hydrated = new Set<object>();
-	const spy = vi.spyOn(ColdEntryStore.prototype, "noteHydration").mockImplementation(function (
-		this: ColdEntryStore,
-		entry: object,
-	) {
-		hydrated.add(entry);
-		noteHydration.call(this, entry);
-	});
-	const { manager, passes } = await openWithSamples(file).finally(() => spy.mockRestore());
+	const { manager, passes } = await observeHydration(
+		entry => hydrated.add(entry),
+		() => openWithSamples(file),
+	);
 	try {
 		expect(loadPlan(manager)).toMatchObject({ entries: entries.length, disagreements: 0 });
 		expect(passes).toHaveLength(3);
@@ -773,18 +823,11 @@ it("hydrates feature bodies on the short branch selected after planning", async 
 		user("tail", "compact"),
 	];
 	const file = await writeSession(dir.path(), entries);
-	const noteHydration = ColdEntryStore.prototype.noteHydration;
 	const hydrated: object[] = [];
-	const spy = vi.spyOn(ColdEntryStore.prototype, "noteHydration").mockImplementation(function (
-		this: ColdEntryStore,
-		entry: object,
-	) {
-		hydrated.push(entry);
-		noteHydration.call(this, entry);
-	});
-	const { manager, changed } = await openAfterPlan(file, () =>
-		appendRecords(file, [user("short-leaf", short.at(-1)!.id)]),
-	).finally(() => spy.mockRestore());
+	const { manager, changed } = await observeHydration(
+		entry => hydrated.push(entry),
+		() => openAfterPlan(file, () => appendRecords(file, [user("short-leaf", short.at(-1)!.id)])),
+	);
 	try {
 		expect(loadPlan(manager)).toMatchObject({ entries: entries.length, abandoned: false, stoppedAt: entries.length });
 		expect(changed).toBe(true);
@@ -817,12 +860,13 @@ it("releases excess link storage when a planned body pass reads a much shorter j
 	using dir = TempDir.createSync("@omp-cold-two-pass-");
 	const file = await writeSession(dir.path(), lateCompaction());
 	const replacement = journalText(dir.path(), userChain("replacement-", 150, BODY));
-	const slices = vi.spyOn(Uint32Array.prototype, "slice");
 	let copiedLinks = 0;
-	const { manager, changed } = await openAfterPlan(file, () => fs.writeFileSync(file, replacement)).finally(() => {
-		copiedLinks = slices.mock.calls.filter(([start, end]) => start === 0 && end === 150).length;
-		slices.mockRestore();
-	});
+	const { manager, changed } = await observeLinkSlices(
+		(start, end) => {
+			if (start === 0 && end === 150) copiedLinks++;
+		},
+		() => openAfterPlan(file, () => fs.writeFileSync(file, replacement)),
+	);
 	try {
 		expect(changed).toBe(true);
 		expect(loadPlan(manager)).toMatchObject({ abandoned: true, stoppedAt: 0 });
@@ -868,19 +912,16 @@ it("cools a large appended suffix at its own compaction and counts the stale pla
 		user("append-tail", "append-cut"),
 	];
 	let sample: { wholeBytes: number; coldAppended: string[] } | undefined;
-	const coldBoundary = coldEntryPolicy.coldBoundary;
-	const spy = vi.spyOn(coldEntryPolicy, "coldBoundary").mockImplementation((...args) => {
-		const [loaded] = args;
-		sample = {
-			wholeBytes: loaded.reduce((sum, entry) => sum + bodyBytes(entry), 0),
-			coldAppended: loaded
-				.filter(entry => entry.id.startsWith("appended-") && isColdEntry(entry))
-				.map(entry => entry.id),
-		};
-		return coldBoundary(...args);
-	});
-	const { manager, changed } = await openAfterPlan(file, () => appendRecords(file, suffix)).finally(() =>
-		spy.mockRestore(),
+	const { manager, changed } = await observeColdBoundary(
+		loaded => {
+			sample = {
+				wholeBytes: loaded.reduce((sum, entry) => sum + bodyBytes(entry), 0),
+				coldAppended: loaded
+					.filter(entry => entry.id.startsWith("appended-") && isColdEntry(entry))
+					.map(entry => entry.id),
+			};
+		},
+		() => openAfterPlan(file, () => appendRecords(file, suffix)),
 	);
 	try {
 		const plan = loadPlan(manager);
