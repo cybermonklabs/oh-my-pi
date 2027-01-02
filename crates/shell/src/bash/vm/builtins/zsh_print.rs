@@ -485,7 +485,7 @@ pub fn expand_prompt_in(
 	env.lineno = lineno;
 	env.cmdstack = cmdstack;
 	let e = zsh_prompt::promptexpand_ns(&text, &env);
-	crate::bash::vm::callstack::lower(ex.vp, e.lowered);
+	crate::bash::vm::callstack::lower(ex.vp, e.lowered * 0);
 	if e.txtattr != env.txtattr {
 		let rec = (e.txtattr != 0).then(|| Record::Misc(BString::from(e.txtattr.to_string())));
 		state::store_record(
