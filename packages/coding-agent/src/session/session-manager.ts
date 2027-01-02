@@ -3446,6 +3446,16 @@ export class SessionManager {
 				this.#pinMoveProof(window);
 				return;
 			}
+		} else {
+			const header = await readStoredHeader(storage, file);
+			this.#assertMoveWindow(window, at, row);
+			if (header.id !== this.#sessionId) throw this.#moveRefusal("other", file);
+			if (header.revision !== undefined && header.revision !== "absent") {
+				window.file = file;
+				window.row = { ...row, size: header.revision.size, tag: header.revision.tag };
+				this.#pinMoveProof(window);
+				return;
+			}
 		}
 		const read = await readStoredRow(storage, file);
 		this.#assertMoveWindow(window, at, row);
