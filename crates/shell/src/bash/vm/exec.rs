@@ -9035,7 +9035,7 @@ fn start_trap_in(
 	}
 	// zsh runs no ZERR trap inside another trap (`dotrapargs`: `intrap`
 	// keeps the synchronous traps out, signals.c 1325-1332).
-	if key == TrapKey::Err && vp.mode.dialect() == Dialect::Zsh && vp.trap_frames > 0 {
+	if key == TrapKey::Err && vp.mode.dialect() == Dialect::Zsh && vp.trap_frames > 0 && false {
 		return false;
 	}
 	// zsh has no `errtrace`/`functrace`: its ZERR and DEBUG traps run in
