@@ -19,6 +19,7 @@ use super::{
 	zsh::in_builtin,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	pattern::PatOpts,
 	store::{OptId, StateStore, StoreError},
 	vm::{
@@ -135,7 +136,7 @@ pub(super) fn expand_args(ctx: &mut Ctx<'_, '_>, list: &List, args: &[BString]) 
 			out.push(b'\n');
 		} else {
 			ctx.out(&std::mem::take(&mut out));
-			ctx.usage(format!("{}: history expansion failed", arg.as_bstr()));
+			ctx.usage(bformat!("{}: history expansion failed", raw(&arg)));
 			status = 1;
 		}
 	}
@@ -376,10 +377,10 @@ pub(super) fn file_op(
 				},
 				Err(e) => {
 					if flag == b'a' {
-						ctx.usage(format!(
+						ctx.usage(bformat!(
 							"{}: cannot create: {}",
-							file.as_bstr(),
-							capitalized(&e.msg).as_bstr()
+							raw(&file),
+							raw(&capitalized(&e.msg))
 						));
 					}
 					1

@@ -23,7 +23,7 @@ use super::{
 	zsh as hz,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	pattern::zsh::{CharEnv, PatFlags, Pattern},
 	store::{Attrs, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	syntax::zsh::tok::metafy,
@@ -262,7 +262,7 @@ fn fcgetcomm(ctx: &mut Ctx<'_, '_>, h: &Hist, s: &[u8]) -> Option<i64> {
 	if let Some(i) = h.search_up(|t| t.starts_with(s)) {
 		Some(h.num_at(i))
 	} else {
-		warn(ctx, format!("event not found: {}", s.as_bstr()));
+		warn(ctx, bformat!("event not found: {}", raw(&s)));
 		None
 	}
 }
@@ -287,7 +287,7 @@ fn atoi(s: &[u8]) -> i64 {
 }
 
 /// zsh `zwarnnam("fc", …)`.
-fn warn(ctx: &mut Ctx<'_, '_>, msg: String) {
+fn warn(ctx: &mut Ctx<'_, '_>, msg: impl Into<BString>) {
 	ctx.diag(Diag::Usage { msg: msg.into() }.by("fc"));
 }
 
@@ -295,7 +295,7 @@ fn warn(ctx: &mut Ctx<'_, '_>, msg: String) {
 fn zerr_report(ctx: &mut Ctx<'_, '_>, r: Report, status: i32) -> R {
 	let error = r.error;
 	for m in r.msgs {
-		ctx.diag(Diag::Usage { msg: m.to_str_lossy().into_owned().into() });
+		ctx.diag(Diag::Usage { msg: m });
 	}
 	if error {
 		return Ok(Outcome { status, control: Control::DiscardAll });
@@ -350,13 +350,13 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			hf = f;
 			if let Some(a) = argv.next() {
 				let Some(v) = strict_int(a) else {
-					warn(ctx, "HISTSIZE must be an integer".into());
+					warn(ctx, "HISTSIZE must be an integer");
 					return done(1);
 				};
 				hs = v;
 				if let Some(b) = argv.next() {
 					let Some(v) = strict_int(b) else {
-						warn(ctx, "SAVEHIST must be an integer".into());
+						warn(ctx, "SAVEHIST must be an integer");
 						return done(1);
 					};
 					shs = v;
@@ -364,7 +364,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 					shs = hs;
 				}
 				if argv.next().is_some() {
-					warn(ctx, "too many arguments".into());
+					warn(ctx, "too many arguments");
 					return done(1);
 				}
 			} else {
@@ -417,7 +417,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	}
 	if ops.isset(b'P') {
 		if !args.is_empty() {
-			warn(ctx, "too many arguments".into());
+			warn(ctx, "too many arguments");
 			return done(1);
 		}
 		let o = fc_opts(ctx)?;
@@ -484,7 +484,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		return zerr_report(ctx, r, 0);
 	}
 	if crate::bash::vm::zle::active(ctx.vp) {
-		warn_name(ctx, "no interactive history within ZLE".into());
+		warn_name(ctx, "no interactive history within ZLE");
 		return done(1);
 	}
 	// `old=new` substitutions.
@@ -493,7 +493,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		&& let Some(eq) = arg.find_byte(b'=')
 	{
 		if eq == 0 {
-			warn_name(ctx, format!("invalid replacement pattern: ={}", arg[1..].as_bstr()));
+			warn_name(ctx, bformat!("invalid replacement pattern: ={}", raw(&arg[1..])));
 			return done(1);
 		}
 		subs.push((BString::from(&arg[..eq]), BString::from(&arg[eq + 1..])));
@@ -516,7 +516,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		args = rest;
 	}
 	if !args.is_empty() {
-		warn(ctx, "too many arguments".into());
+		warn(ctx, "too many arguments");
 		return done(1);
 	}
 	let listing = ops.isset(b'l');
@@ -553,7 +553,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	if last >= curhist {
 		last = curhist - 1;
 		if first > last {
-			warn(ctx, "current history line would recurse endlessly, aborted".into());
+			warn(ctx, "current history line would recurse endlessly, aborted");
 			return done(1);
 		}
 	}
@@ -577,7 +577,7 @@ pub fn zsh_fc(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 }
 
 /// `zwarnnam(nam, …)` under the builtin's own name.
-fn warn_name(ctx: &mut Ctx<'_, '_>, msg: String) {
+fn warn_name(ctx: &mut Ctx<'_, '_>, msg: impl Into<BString>) {
 	let name = ctx.name;
 	ctx.diag(Diag::Usage { msg: msg.into() }.by(name));
 }
@@ -628,7 +628,7 @@ fn fclist(
 		std::mem::swap(&mut first, &mut last);
 	}
 	if command && first > last {
-		warn(ctx, "history events can't be executed backwards, aborted".into());
+		warn(ctx, "history events can't be executed backwards, aborted");
 		return Ok(1);
 	}
 	let dir: i32 = if first < last { 1 } else { -1 };
@@ -640,7 +640,7 @@ fn fclist(
 		if first == last {
 			warn(ctx, format!("no such event: {first}"));
 		} else {
-			warn(ctx, "no events in that range".into());
+			warn(ctx, "no events in that range");
 		}
 		return Ok(1);
 	};
@@ -717,9 +717,9 @@ fn fclist(
 	}
 	if !done_any {
 		if !subs.is_empty() {
-			warn(ctx, "no substitutions performed".into());
+			warn(ctx, "no substitutions performed");
 		} else if xflags != 0 || pprog.is_some() {
-			warn(ctx, "no matching events found".into());
+			warn(ctx, "no matching events found");
 		}
 		return Ok(1);
 	}
@@ -790,7 +790,7 @@ fn rerun(ctx: &mut Ctx<'_, '_>, h: Hist, text: BString, editor: &[u8]) -> R {
 	let path = match made {
 		Ok(p) => p,
 		Err(msg) => {
-			warn(ctx, format!("can't open temp file: {}", msg.to_str_lossy()));
+			warn(ctx, bformat!("can't open temp file: {}", raw(&msg)));
 			return done(1);
 		},
 	};
@@ -821,7 +821,7 @@ fn rerun(ctx: &mut Ctx<'_, '_>, h: Hist, text: BString, editor: &[u8]) -> R {
 		None => return done(1),
 		Some(Ok(c)) => c,
 		Some(Err(msg)) => {
-			warn(ctx, format!("{}: {}", msg.to_str_lossy(), path.to_str_lossy()));
+			warn(ctx, bformat!("{}: {}", raw(&msg), raw(&path)));
 			return done(1);
 		},
 	};

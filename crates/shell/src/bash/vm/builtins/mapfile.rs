@@ -11,7 +11,7 @@ use super::{
 	vars::Lhs,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::EventData,
 	vm::{
 		exec::push_script,
@@ -132,7 +132,7 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			},
 		};
 		if let Some(what) = bad {
-			ctx.usage(format!("{}: {what}", bstr::BStr::new(arg)));
+			ctx.usage(bformat!("{}: {what}", raw(arg)));
 			return done(1);
 		}
 	}
@@ -162,7 +162,7 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		super::vars::strip_nameref(ctx, name)?;
 	}
 	if let Some(msg) = too_large {
-		ctx.err(Diag::Usage { msg: msg.to_string().into() });
+		ctx.err(Diag::Usage { msg });
 		return done(1);
 	}
 	let items = lines

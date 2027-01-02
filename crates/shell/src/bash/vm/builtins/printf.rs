@@ -15,7 +15,7 @@ use super::{
 	vars::{Lhs, set_value},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	store::Attrs,
 	vm::{is_ident, locale, proc::AssignValue, quote, state::Level},
 };
@@ -46,7 +46,7 @@ pub fn printf(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			break;
 		}
 		if a[1] != b'v' {
-			ctx.usage(format!("-{}: invalid option", char::from(a[1])));
+			ctx.usage(bformat!("-{}: invalid option", raw(&[a[1]])));
 			ctx.out_fd(2, USAGE);
 			return done(2);
 		}
@@ -255,7 +255,7 @@ impl<'x> Fmt<'x, '_, '_> {
 				i += 1;
 			}
 			let Some(&conv) = fmt.get(i) else {
-				self.usage(format!("`{}': missing format character", fmt[start..].as_bstr()));
+				self.usage(bformat!("`{}': missing format character", raw(&fmt[start..])));
 				return Ok(Err(1));
 			};
 			i += 1;
@@ -269,9 +269,9 @@ impl<'x> Fmt<'x, '_, '_> {
 						}
 					},
 					Err(bad) => {
-						self.usage(format!(
+						self.usage(bformat!(
 							"warning: `{}': invalid time format specification",
-							char::from(bad)
+							raw(&[bad])
 						));
 						self.out.push(b'%');
 						i = start + 1;
@@ -304,7 +304,7 @@ impl<'x> Fmt<'x, '_, '_> {
 	}
 
 	/// `printf: MSG`.
-	fn usage(&mut self, msg: impl Into<std::borrow::Cow<'static, str>>) {
+	fn usage(&mut self, msg: impl Into<bstr::BString>) {
 		self.report(Diag::Usage { msg: msg.into() }, true);
 	}
 
@@ -313,7 +313,7 @@ impl<'x> Fmt<'x, '_, '_> {
 		match err {
 			Some(EscError::Hex) => self.usage("missing hex digit for \\x"),
 			Some(EscError::Unicode(c)) => {
-				self.usage(format!("missing unicode digit for \\{}", char::from(c)));
+				self.usage(bformat!("missing unicode digit for \\{}", raw(&[c])));
 			},
 			None => {},
 		}
@@ -484,7 +484,7 @@ impl<'x> Fmt<'x, '_, '_> {
 				self.c_pad(&s, spec)
 			},
 			_ => {
-				self.usage(format!("`{}': invalid format character", char::from(conv)));
+				self.usage(bformat!("`{}': invalid format character", raw(&[conv])));
 				Err(1)
 			},
 		}
@@ -763,7 +763,7 @@ impl<'x> Fmt<'x, '_, '_> {
 
 	/// bash `printf_erange`.
 	fn erange(&mut self, what: &[u8]) {
-		self.usage(format!("{}: Result too large", what.as_bstr()));
+		self.usage(bformat!("{}: Result too large", raw(&what)));
 		self.conv_err = true;
 	}
 }

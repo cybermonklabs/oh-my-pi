@@ -63,7 +63,7 @@ pub(super) const fn fin(status: i32, failed: bool) -> R {
 /// zsh `zwarnnam(nam, msg)`: `NAME: msg` on stderr; the builtin's status
 /// is 1.
 #[allow(clippy::unnecessary_wraps, reason = "a handler's result: `return warn(ctx, …)` ends it")]
-pub(super) fn warn(ctx: &mut Ctx<'_, '_>, msg: impl Into<std::borrow::Cow<'static, str>>) -> R {
+pub(super) fn warn(ctx: &mut Ctx<'_, '_>, msg: impl Into<bstr::BString>) -> R {
 	ctx.usage(msg);
 	done(1)
 }

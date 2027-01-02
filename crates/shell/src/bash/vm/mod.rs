@@ -9,6 +9,7 @@
 mod api;
 pub(crate) mod arith;
 mod builtins;
+pub(crate) use builtins::zsh_quote;
 mod callstack;
 mod command;
 mod control;
@@ -22,7 +23,7 @@ mod glob;
 mod jobctl;
 pub(crate) use jobctl::death_signal;
 mod killed;
-mod locale;
+pub(crate) mod locale;
 mod mode;
 mod nested;
 mod orphans;
@@ -33,6 +34,7 @@ pub mod quote;
 mod redir;
 mod state;
 mod untrapped;
+pub(crate) mod wctype;
 mod xtrace;
 mod zle;
 mod zsh;
@@ -1919,6 +1921,16 @@ impl Kernel {
 		bytes
 	}
 
+	/// What zsh's `nicezputs` reads for `vp`: whether the locale is UTF-8
+	/// (its characters, whatever `MULTIBYTE` says), and `PRINT_EIGHT_BIT`.
+	pub fn zsh_nice_mode(&mut self, store: &mut dyn StateStore, vp: &Vproc) -> (bool, bool) {
+		let utf8 = locale::is_utf8(self, store, vp);
+		let print_eight =
+			state::zsh_option(&mut self.root, store, vp, crate::bash::zshopt::ZshOpt::Printeightbit)
+				.unwrap_or(false);
+		(utf8, print_eight)
+	}
+
 	/// The stderr bytes of a diagnostic, without its event: also what a
 	/// spawned process prints for a redirection it applies itself
 	/// ([`crate::bash::ChildRedir`]).
@@ -1931,11 +1943,12 @@ impl Kernel {
 				prefix.clear();
 				zline = 0;
 			}
-			let utf8 = zsh::params::mb_in(self, cx.store, vp).unwrap_or(false);
+			let (utf8, print_eight) = self.zsh_nice_mode(cx.store, vp);
 			return crate::bash::diag::render_zsh(diag, crate::bash::diag::ZshSite {
 				prefix: &prefix,
 				line: zline,
 				utf8,
+				print_eight,
 			});
 		}
 		static COMMAND: Origin = Origin::Command;
@@ -1962,7 +1975,7 @@ impl Kernel {
 	/// killed-command notice).
 	fn diag_event(&mut self, cx: &mut Cx<'_>, vp: &Vproc, diag: &Diag, tail: &[u8]) {
 		if self.mask.contains(crate::bash::event::EventKind::Diag) {
-			let mut message = BString::from(diag.to_string());
+			let mut message = crate::bash::diag::bytes_of(diag);
 			message.extend_from_slice(tail);
 			self.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Diag {
 				code:    diag.code(),

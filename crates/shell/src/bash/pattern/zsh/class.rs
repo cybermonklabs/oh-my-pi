@@ -9,13 +9,15 @@
 //! would use at that point of the pattern.
 //!
 //! Without multibyte, characters are bytes classified as in the C locale
-//! (zsh's `isalpha` and friends); with it, code points classified by
-//! Unicode properties standing in for the locale's `iswalpha` family.
+//! (zsh's `isalpha` and friends); with it, code points classified by the
+//! C library's `iswalpha` family in a UTF-8 locale (the generated tables of
+//! [`wctype`]).
 //!
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
 use super::{CharEnv, mbchar::Zmb};
+use crate::bash::vm::wctype;
 
 /// `[:alpha:]` (zsh `PP_ALPHA`).
 pub(super) const PP_ALPHA: u8 = 1;
@@ -148,36 +150,27 @@ fn wide_class(pp: u8, ch: u32, env: &CharEnv) -> bool {
 		// reads the byte table for an ASCII character.
 		return byte_class(pp, ch, env);
 	}
-	let Some(c) = char::from_u32(ch) else {
+	if char::from_u32(ch).is_none() {
 		return false;
-	};
+	}
 	match pp {
-		PP_ALPHA => c.is_alphabetic(),
-		PP_ALNUM => c.is_alphanumeric(),
-		PP_ASCII => false,
-		PP_BLANK => c.is_whitespace() && !is_line_break(c),
-		PP_CNTRL => c.is_control(),
-		PP_DIGIT => false,
-		PP_GRAPH => !c.is_control() && !c.is_whitespace(),
-		PP_LOWER => c.is_lowercase(),
-		PP_PRINT => !c.is_control(),
-		PP_PUNCT => !c.is_control() && !c.is_whitespace() && !c.is_alphanumeric(),
-		PP_SPACE => c.is_whitespace(),
-		PP_UPPER => c.is_uppercase(),
-		PP_XDIGIT => false,
-		PP_IDENT => !env.posix_identifiers && c.is_alphanumeric(),
+		PP_ALPHA => wctype::iswalpha(ch),
+		PP_ALNUM => wctype::iswalnum(ch),
+		PP_ASCII | PP_DIGIT | PP_XDIGIT | PP_IFSSPACE => false,
+		PP_BLANK => wctype::iswblank(ch),
+		PP_CNTRL => wctype::iswcntrl(ch),
+		PP_GRAPH => wctype::iswgraph(ch),
+		PP_LOWER => wctype::iswlower(ch),
+		PP_PRINT => wctype::iswprint(ch),
+		PP_PUNCT => wctype::iswpunct(ch),
+		PP_SPACE => wctype::iswspace(ch),
+		PP_UPPER => wctype::iswupper(ch),
+		// zsh `wcsitype`: `iswalnum`, and for `WORD` the `$WORDCHARS`.
+		PP_IDENT => !env.posix_identifiers && wctype::iswalnum(ch),
 		PP_IFS => wide_member(env.ifs, ch),
-		// `[:IFSSPACE:]` is ASCII only.
-		PP_IFSSPACE => false,
-		PP_WORD => c.is_alphanumeric() || wide_member(env.wordchars, ch),
+		PP_WORD => wctype::iswalnum(ch) || wide_member(env.wordchars, ch),
 		_ => false,
 	}
-}
-
-/// Whether `c` is a line or paragraph break, which `iswblank` excludes
-/// from the blanks.
-const fn is_line_break(c: char) -> bool {
-	matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Whether the non-ASCII character `ch` occurs in the raw string `s`
@@ -234,8 +227,9 @@ fn iword(b: u8, env: &CharEnv) -> bool {
 }
 
 /// zsh's `ISUPPER`/`TOLOWER` pair used by `CHARMATCH`: the lower case of
-/// `c` if it is upper case. With `wide`, Unicode simple case mapping
-/// (`towlower`); otherwise ASCII (the C locale).
+/// `c` if it is upper case. With `wide`, the C library's `iswupper` and
+/// Unicode simple case mapping (`towlower`); otherwise ASCII (the C
+/// locale).
 #[inline]
 pub(super) fn fold_lower(c: u32, wide: bool) -> u32 {
 	if c < 0x80 {
@@ -245,7 +239,7 @@ pub(super) fn fold_lower(c: u32, wide: bool) -> u32 {
 		return c;
 	}
 	match char::from_u32(c) {
-		Some(ch) if ch.is_uppercase() => ch.to_lowercase().next().map_or(c, |l| l as u32),
+		Some(ch) if wctype::iswupper(c) => ch.to_lowercase().next().map_or(c, |l| l as u32),
 		_ => c,
 	}
 }
@@ -263,7 +257,7 @@ pub(super) fn lower_to_upper(c: u32, wide: bool) -> Option<u32> {
 	if !wide {
 		return None;
 	}
-	let ch = char::from_u32(c).filter(|ch| ch.is_lowercase())?;
+	let ch = char::from_u32(c).filter(|_| wctype::iswlower(c))?;
 	let mut up = ch.to_uppercase();
 	match (up.next(), up.next()) {
 		(Some(u), None) => Some(u as u32),

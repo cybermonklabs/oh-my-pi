@@ -811,6 +811,7 @@ fn exec_immortal(zw: &mut Zw<'_, '_>, mut t: Box<ExecTask>) -> Next {
 }
 
 fn exec_start(zw: &mut Zw<'_, '_>, mut t: Box<ExecTask>) -> Next {
+	super::utils::refresh_charset(zw);
 	t.vichg = Some(widgets::vi::exec_begin(zw.zle));
 	if t.set_bindk {
 		t.saved_bindk = zw.ed.bindk.replace(t.name.clone());
@@ -820,7 +821,7 @@ fn exec_start(zw: &mut Zw<'_, '_>, mut t: Box<ExecTask>) -> Next {
 	}
 	let Some(w) = zw.zle.widgets.get(&t.name).cloned() else {
 		let mut msg = BString::from("No such widget `");
-		msg.extend_from_slice(&super::utils::nicedup(&t.name));
+		msg.extend_from_slice(&super::utils::nicedup(&t.name, &zw.ed.ls));
 		msg.push(b'\'');
 		showmsg(zw.ed, &msg);
 		return exec_immortal(zw, t);
@@ -939,7 +940,7 @@ fn exec_start(zw: &mut Zw<'_, '_>, mut t: Box<ExecTask>) -> Next {
 		Kind::User(func) => {
 			if !has_function(zw, &func) {
 				let mut msg = BString::from("No such shell function `");
-				msg.extend_from_slice(&super::utils::nicedup(&func));
+				msg.extend_from_slice(&super::utils::nicedup(&func, &zw.ed.ls));
 				msg.push(b'\'');
 				showmsg(zw.ed, &msg);
 				return exec_immortal(zw, t);
@@ -1665,7 +1666,7 @@ pub fn selectkeymap(
 	let mut name = BString::from(name);
 	if !km.exists(&name) {
 		let mut msg = BString::from("No such keymap `");
-		msg.extend_from_slice(&super::utils::nicedup(&name));
+		msg.extend_from_slice(&super::utils::nicedup(&name, &ed.ls));
 		msg.push(b'\'');
 		showmsg(ed, &msg);
 		if !fb {

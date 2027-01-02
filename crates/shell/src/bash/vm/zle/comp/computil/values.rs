@@ -11,11 +11,12 @@ use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use super::{
-	args::{Caarg, at, lossy, parse_caarg, xor_list},
+	args::{Caarg, at, parse_caarg, xor_list},
 	compcurrent, compstr, compwords, fin, gate, ignore_prefix, ignore_suffix, load, save, setaparam,
 	sethparam, setsparam, warn,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	pattern::zsh::remnulargs,
 	store::MiscKey,
 	syntax::zsh::{
@@ -81,7 +82,7 @@ struct Record {
 }
 
 /// zsh `parse_cvdef`: `Err` with the warning to print.
-fn parse_cvdef(args: &[BString]) -> Result<Cvdef, String> {
+fn parse_cvdef(args: &[BString]) -> Result<Cvdef, BString> {
 	let mut i = 0;
 	let (mut sep, mut asep, mut hassep, mut words) = (0u8, b'=', false, false);
 	while i + 1 < args.len()
@@ -111,7 +112,7 @@ fn parse_cvdef(args: &[BString]) -> Result<Cvdef, String> {
 	let mut ret =
 		Cvdef { descr: args[i].clone(), hassep, sep, argsep: asep, vals: Vec::new(), words };
 	for spec in &args[i + 1..] {
-		let invalid = |what: &str| Err(format!("{what}: {}", lossy(spec)));
+		let invalid = |what: &str| Err(bformat!("{what}: {}", raw(spec)));
 		let p: &[u8] = spec;
 		let mut k = 0;
 		let mut bs = false;
@@ -460,7 +461,7 @@ pub fn compvalues(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		return warn(ctx, "not enough arguments");
 	};
 	if a0.len() != 2 || a0[0] != b'-' {
-		return warn(ctx, format!("invalid argument: {}", lossy(a0)));
+		return warn(ctx, bformat!("invalid argument: {}", raw(a0)));
 	}
 	let o = a0[1];
 	let rec: Option<Record> = load(ctx, MiscKey::ZshCompValues)?;
@@ -475,7 +476,7 @@ pub fn compvalues(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		b'C' | b's' | b'S' | b'd' | b'v' => (1, Some(1)),
 		b'V' => (3, Some(3)),
 		b'L' => (3, Some(4)),
-		_ => return warn(ctx, format!("invalid option: {}", lossy(a0))),
+		_ => return warn(ctx, bformat!("invalid option: {}", raw(a0))),
 	};
 	let n = args.len() - 1;
 	if n < min {

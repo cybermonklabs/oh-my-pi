@@ -758,7 +758,8 @@ impl Bv<'_> {
 			b'g' => i64::from(env.egid) == arg,
 			b'j' => i64::try_from(env.jobs).unwrap_or(i64::MAX) >= arg,
 			b'l' => {
-				let (mut t0, _) = countprompt(tail(&self.buf, self.bufline), env.columns, 0);
+				let (mut t0, _) =
+					countprompt(tail(&self.buf, self.bufline), env.columns, 0, env.charset.locale_utf8);
 				if minus {
 					t0 = env.columns.saturating_sub(t0);
 				}
@@ -976,7 +977,12 @@ impl Bv<'_> {
 				d @ (b'<' | b'>') => {
 					// A negative width counts from the right margin.
 					if minus {
-						let (t0, _) = countprompt(tail(&self.buf, self.bufline), env.columns, 0);
+						let (t0, _) = countprompt(
+							tail(&self.buf, self.bufline),
+							env.columns,
+							0,
+							env.charset.locale_utf8,
+						);
 						arg += i64::try_from(env.columns).unwrap_or(i64::MAX)
 							- i64::try_from(t0).unwrap_or(0);
 						if arg <= 0 {
@@ -1186,14 +1192,17 @@ impl Bv<'_> {
 		self.trunccount = self.dontcount;
 		self.put(doprint, endchar);
 		self.trunccount = 0;
-		let (width, _) = countprompt(tail(&self.buf, w), self.env.columns, -1);
+		let (width, _) =
+			countprompt(tail(&self.buf, w), self.env.columns, -1, self.env.charset.locale_utf8);
 		let truncwidth = usize::try_from(self.truncwidth).unwrap_or(usize::MAX);
 		if width > truncwidth {
 			let twidth = metastrwidth(&truncstr, self.env.charset.utf8);
 			let fulltext = self.buf.split_off(w);
 			if twidth < truncwidth {
 				let maxwidth = truncwidth - twidth;
-				let utf8 = self.env.charset.utf8;
+				// zsh's truncation loops decode with `mbrtowc`, which reads
+				// the locale and no option (prompt.c, `%<<`/`%>>`).
+				let utf8 = self.env.charset.locale_utf8;
 				if truncatleft {
 					self.buf.extend_from_slice(&truncstr);
 					let mut remw = width;
@@ -1634,8 +1643,10 @@ pub fn strip_markers(s: &[u8]) -> Vec<u8> {
 /// zsh `countprompt(str, &w, &h, overf)` over a [`promptexpand_ns`]
 /// buffer: the column after it and the lines it takes on a terminal of
 /// `columns` columns (`overf` -1: no wrapping, the absolute width; 0: a
-/// full last line counts as wrapped).
-pub fn countprompt(s: &[u8], columns: usize, overf: i32) -> (usize, usize) {
+/// full last line counts as wrapped). zsh decodes with `mbrtowc`: UTF-8
+/// characters in a UTF-8 locale (`utf8`), else a column for each byte
+/// above 0x7f.
+pub fn countprompt(s: &[u8], columns: usize, overf: i32, utf8: bool) -> (usize, usize) {
 	let cols = i64::try_from(columns.max(1)).unwrap_or(i64::MAX);
 	let (mut w, mut h): (i64, i64) = (0, 1);
 	let mut multi = false;
@@ -1681,7 +1692,12 @@ pub fn countprompt(s: &[u8], columns: usize, overf: i32) -> (usize, usize) {
 				c
 			};
 			pending.push(inchar);
-			match decode_pending(&pending) {
+			let decoded = if utf8 || inchar < 0x80 {
+				decode_pending(&pending)
+			} else {
+				Decoded::Invalid
+			};
+			match decoded {
 				Decoded::Incomplete => multi = true,
 				Decoded::Invalid => {
 					pending.clear();
@@ -1809,8 +1825,11 @@ mod tests {
 		let want: Vec<u8> =
 			[&[INPAR][..], &b"\x1b[1m"[..], &[OUTPAR][..], &b"ab"[..], &[NULARG][..]].concat();
 		assert_eq!(e.text, want);
-		assert_eq!(countprompt(&e.text, 80, -1).0, 3);
-		assert_eq!(countprompt(b"abc\tx", 80, -1), (9, 1));
-		assert_eq!(countprompt(b"ab\ncd", 80, -1), (2, 2));
+		assert_eq!(countprompt(&e.text, 80, -1, true).0, 3);
+		assert_eq!(countprompt(b"abc\tx", 80, -1, true), (9, 1));
+		assert_eq!(countprompt(b"ab\ncd", 80, -1, true), (2, 2));
+		// zsh 5.9 in the C locale: a column for each byte of `é`.
+		assert_eq!(countprompt("éa".as_bytes(), 80, -1, false), (3, 1));
+		assert_eq!(countprompt("éa".as_bytes(), 80, -1, true), (2, 1));
 	}
 }

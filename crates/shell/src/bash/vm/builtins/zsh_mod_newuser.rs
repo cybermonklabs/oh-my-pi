@@ -12,11 +12,11 @@
 //! Ported from zsh 5.9 `Src/Modules/newuser.c` (MIT-style licence,
 //! Copyright (c) 1992-1997 Paul Falstad and the zsh development group).
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Ctx, Need};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::ModeId,
 	vm::{
 		probe::absolute,
@@ -97,7 +97,7 @@ pub fn boot(ctx: &mut Ctx<'_, '_>) -> Result<(), Need> {
 	for script in candidates {
 		if access(ctx, &script)? {
 			ctx.diag(Diag::Unsupported {
-				what: format!("sourcing {} from `zmodload zsh/newuser'", script.as_bstr()).into(),
+				what: bformat!("sourcing {} from `zmodload zsh/newuser'", raw(&script)),
 			});
 			return Ok(());
 		}

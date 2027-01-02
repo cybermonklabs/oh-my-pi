@@ -15,7 +15,7 @@ use bstr::{BString, ByteSlice};
 
 use super::{Ctx, R, done, zsh_args::Ops};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	vm::{
 		Cx, Kernel,
@@ -289,9 +289,7 @@ pub fn cond(ex: &mut Expander<'_, '_>, name: &[u8], args: &[BString]) -> X<bool>
 			s.extend_from_slice(arg(1));
 			Ok(s == b"example")
 		},
-		_ => Err(Stop::Fail(Diag::Usage {
-			msg: format!("unknown condition: {}", name.as_bstr()).into(),
-		})),
+		_ => Err(Stop::Fail(Diag::Usage { msg: bformat!("unknown condition: {}", raw(&name)) })),
 	}
 }
 
@@ -342,9 +340,7 @@ pub fn call_math(name: &[u8], args: FuncArgs<'_>) -> X<Number> {
 				Number::Int(l)
 			})
 		},
-		_ => Err(Stop::Fail(Diag::BadMathExpr {
-			msg: format!("unknown function: {}", name.as_bstr()).into(),
-		})),
+		_ => Err(Stop::Fail(Diag::BadMathExpr { msg: bformat!("unknown function: {}", raw(&name)) })),
 	}
 }
 

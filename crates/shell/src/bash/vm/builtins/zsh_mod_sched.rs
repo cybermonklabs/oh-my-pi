@@ -11,7 +11,7 @@
 //! Ported from zsh 5.9 `Src/Builtins/sched.c` (MIT-style licence,
 //! Copyright (c) 1992-1997 Paul Falstad and the zsh development group).
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 
 use super::{
 	Ctx, R, done,
@@ -19,6 +19,7 @@ use super::{
 	zsh_mod_util::{local_zone, zstrtol, ztrftime},
 };
 use crate::bash::{
+	diag::zchar_meta,
 	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	vm::{
 		proc::Vproc,
@@ -192,7 +193,7 @@ pub fn sched(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			flags |= TRASH_ZLE;
 		} else {
 			match arg.first() {
-				Some(&c) => ctx.usage(format!("bad option: -{}", BStr::new(&[c]))),
+				Some(&c) => ctx.usage_shown(format_args!("bad option: -{}", zchar_meta(c))),
 				None => ctx.usage("option expected"),
 			}
 			return done(1);

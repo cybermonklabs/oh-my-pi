@@ -32,7 +32,7 @@ use super::{
 	subscript, text, zpattern,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw, zchar},
 	fs::{Stat, StatKind},
 	pattern::zsh::{Approx, FileGlobState, Opts, PatFlags, Pattern},
 	syntax::zsh::tok::{
@@ -550,7 +550,7 @@ fn parse_spec(ex: &mut Expander<'_, '_>, word: &[u8], o: &Opts) -> X<Spec> {
 						if c == b'u' && unmetafy(&name) == me.name.as_slice() {
 							data = i64::from(me.uid);
 						} else if c == b'u' {
-							return Err(gerr(format!("unknown username '{}'", bstr::BStr::new(&name))));
+							return Err(gerr(bformat!("unknown username '{}'", raw(&name))));
 						} else {
 							return Err(gerr("unknown group"));
 						}
@@ -727,8 +727,9 @@ fn parse_spec(ex: &mut Expander<'_, '_>, word: &[u8], o: &Opts) -> X<Spec> {
 				_ => {
 					let mut t = vec![c];
 					untokenize(&mut t);
-					let shown = char::from(t.first().copied().unwrap_or(c));
-					return Err(gerr(format!("unknown file attribute: {shown}")));
+					let shown = t.first().copied().unwrap_or(c);
+					let msg = ex.zsh_shown(format_args!("unknown file attribute: {}", zchar(shown)));
+					return Err(Stop::Fail(Diag::ZshShown { msg }));
 				},
 			}
 			if let (Some(func), Some(last)) = (func, alts.last_mut()) {

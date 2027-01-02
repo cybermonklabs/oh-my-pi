@@ -7,7 +7,7 @@ use bstr::{BStr, BString, ByteSlice};
 
 use super::{Ctx, Need, R, done, number, opts};
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	engine::{Refusal, TextError},
 	event::{ASSIGN_PREVIEW_BYTES, AssignScope, EventData, EventKind, assign_preview},
 	ids::IntrinsicId,
@@ -299,7 +299,7 @@ fn element_text(name: &[u8], index: &[u8]) -> BString {
 /// `builtin_error`, no `report_error` (`set -e` waits for the builtin's
 /// status), under the name [`expanding_name`] gives.
 fn compound_readonly(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<(), Need> {
-	let d = Diag::Usage { msg: format!("{}: readonly variable", name.as_bstr()).into() };
+	let d = Diag::Usage { msg: bformat!("{}: readonly variable", diag::raw(&name)) };
 	match expanding_name(ctx)? {
 		Some(cmd) => ctx.diag(d.by(cmd)),
 		None => ctx.diag(d),
@@ -389,8 +389,8 @@ pub fn set_value(
 				// first (`declare -n r; r+=(a)`), with a warning.
 				if is_ref {
 					let line = exec::current_line(vp);
-					let msg = format!("warning: {}: removing nameref attribute", name.as_bstr());
-					k.diag(cx, vp, line, Diag::Warning { msg: msg.into() });
+					let msg = bformat!("warning: {}: removing nameref attribute", diag::raw(&name));
+					k.diag(cx, vp, line, Diag::Warning { msg });
 					drop_nameref(k, cx, vp, name, VarValue::Indexed(Default::default()))?;
 				}
 			}
@@ -429,8 +429,8 @@ pub fn set_value(
 			// warning, dropping its value) and assigns the element.
 			if target_is_ref {
 				let line = exec::current_line(vp);
-				let msg = format!("warning: {}: removing nameref attribute", target.as_bstr());
-				k.diag(cx, vp, line, Diag::Warning { msg: msg.into() });
+				let msg = bformat!("warning: {}: removing nameref attribute", diag::raw(&target));
+				k.diag(cx, vp, line, Diag::Warning { msg });
 				drop_nameref(k, cx, vp, &target, VarValue::Str(BString::default()))?;
 			}
 			// A reference to an element takes neither a list nor another
@@ -485,8 +485,8 @@ pub fn set_value(
 			// plain variable (with a warning) and assigns that element.
 			if let Some(idx) = element_of_chain_start(k, cx, vp, name)? {
 				let line = exec::current_line(vp);
-				let msg = format!("warning: {}: removing nameref attribute", name.as_bstr());
-				k.diag(cx, vp, line, Diag::Warning { msg: msg.into() });
+				let msg = bformat!("warning: {}: removing nameref attribute", diag::raw(&name));
+				k.diag(cx, vp, line, Diag::Warning { msg });
 				drop_nameref(k, cx, vp, name, VarValue::Str(BString::default()))?;
 				let lhs = Lhs { name, index: Some(idx.as_slice()), append: lhs.append };
 				return set_value_plain(k, cx, vp, lhs, value, Level::Dynamic);
@@ -1068,8 +1068,9 @@ fn set_value_plain(
 		});
 	if let Some(v) = bad_tracefd {
 		let line = exec::current_line(vp);
-		let msg = format!("BASH_XTRACEFD: {}: invalid value for trace file descriptor", v.as_bstr());
-		k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
+		let msg =
+			bformat!("BASH_XTRACEFD: {}: invalid value for trace file descriptor", diag::raw(&v));
+		k.diag(cx, vp, line, Diag::Usage { msg });
 	}
 	state::store_var(&mut k.root, cx.store, vp, name, Some(var), level);
 	emit_assignment(k, cx, vp, name, level);
@@ -1509,7 +1510,7 @@ pub fn define_function(
 	} else if posix
 		&& IntrinsicId::from_name(&f.name).is_some_and(crate::bash::vm::command::is_special)
 	{
-		Some(Diag::Usage { msg: format!("`{}': is a special builtin", f.name.as_bstr()).into() })
+		Some(Diag::Usage { msg: bformat!("`{}': is a special builtin", diag::raw(&f.name)) })
 	} else {
 		None
 	};
@@ -1544,8 +1545,8 @@ pub fn define_function(
 		},
 	};
 	if attrs.contains(Attrs::READONLY) {
-		let msg = format!("{}: readonly function", f.name.as_bstr());
-		k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
+		let msg = bformat!("{}: readonly function", diag::raw(&f.name));
+		k.diag(cx, vp, line, Diag::Usage { msg });
 		vp.status = 1;
 		return Flow::Next;
 	}
@@ -1611,8 +1612,9 @@ fn func_name_quoted(name: &[u8]) -> bool {
 		|| name.windows(2).any(|w| matches!(w, b"<(" | b">("))
 }
 
-/// `declare -p` text of one variable (no newline).
-pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
+/// `declare -p` text of one variable (no newline); `utf8`: the locale is
+/// UTF-8 ([`quote`]).
+pub fn declare_line(name: &[u8], var: Option<&Var>, utf8: bool, out: &mut Vec<u8>) {
 	out.extend_from_slice(b"declare -");
 	let letters = var.map_or_default(attr_letters);
 	if letters.is_empty() {
@@ -1627,7 +1629,7 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 	};
 	out.push(b'=');
 	match &var.value {
-		VarValue::Str(s) => out.extend_from_slice(&quote::declare(s)),
+		VarValue::Str(s) => out.extend_from_slice(&quote::declare(s, utf8)),
 		VarValue::Indexed(items) => {
 			out.push(b'(');
 			for (n, (i, v)) in items.iter().enumerate() {
@@ -1637,7 +1639,7 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 				out.push(b'[');
 				out.extend_from_slice(i.format_into(&mut NumBuffer::new()).as_bytes());
 				out.extend_from_slice(b"]=");
-				out.extend_from_slice(&quote::declare(v));
+				out.extend_from_slice(&quote::declare(v, utf8));
 			}
 			out.push(b')');
 		},
@@ -1645,9 +1647,9 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 			out.push(b'(');
 			for (key, v) in state::assoc_order_sized(items, var.attrs) {
 				out.push(b'[');
-				out.extend_from_slice(&quote::assoc_key(key));
+				out.extend_from_slice(&quote::assoc_key(key, utf8));
 				out.extend_from_slice(b"]=");
-				out.extend_from_slice(&quote::declare(v));
+				out.extend_from_slice(&quote::declare(v, utf8));
 				out.push(b' ');
 			}
 			out.push(b')');
@@ -1655,25 +1657,24 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 	}
 }
 
-/// `name=value` as `set` prints it.
-fn set_line(name: &[u8], var: &Var, out: &mut Vec<u8>) {
+/// `name=value` as `set` prints it; `utf8`: the locale is UTF-8.
+fn set_line(name: &[u8], var: &Var, utf8: bool, posix: bool, out: &mut Vec<u8>) {
 	out.extend_from_slice(name);
 	out.push(b'=');
 	if let VarValue::Str(s) = &var.value {
-		// bash's `print_var_value`: `$'…'` for control bytes, `'…'` (a
-		// lone quote as `\'`) for shell metacharacters, else as is.
-		if s.iter().any(|&c| c < 0x20 || c == 0x7f) {
-			out.extend_from_slice(&quote::single(s));
-		} else if s.as_slice() == b"'" {
-			out.extend_from_slice(b"\\'");
+		// bash's `print_var_value`: `$'…'` for unprintable bytes or
+		// characters (not in POSIX mode), `'…'` (a lone quote as `\'`)
+		// for shell metacharacters, else as is.
+		if !posix && quote::ansic_shouldquote(s, utf8) {
+			out.extend_from_slice(&quote::ansic(s, utf8));
 		} else if has_shell_metas(s) {
-			out.extend_from_slice(&quote::single(s));
+			out.extend_from_slice(&quote::sh_single_quote(s));
 		} else {
 			out.extend_from_slice(s);
 		}
 	} else {
 		let mut line = Vec::new();
-		declare_line(b"", Some(var), &mut line);
+		declare_line(b"", Some(var), utf8, &mut line);
 		if let Some(eq) = line.iter().position(|&c| c == b'=') {
 			out.extend_from_slice(&line[eq + 1..]);
 		}
@@ -1947,6 +1948,8 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 	if functions {
 		return declare_functions(ctx, &o, kind, on, off);
 	}
+	// bash quotes listed values by the locale ([`crate::bash::vm::quote`]).
+	let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
 	if o.rest.is_empty() && kind == DeclareKind::Local {
 		// `local` / `local -p`: the current function's own variables.
 		let mut vars: Vec<(BString, Option<Var>)> =
@@ -1961,7 +1964,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				out.extend_from_slice(b"local -\n");
 				continue;
 			}
-			declare_line(name, var.as_ref(), &mut out);
+			declare_line(name, var.as_ref(), utf8, &mut out);
 			out.push(b'\n');
 		}
 		ctx.out(&out);
@@ -1972,9 +1975,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 		let mut out = Vec::new();
 		let filter = on.with(off);
 		// In POSIX mode `readonly`/`export` list as `readonly -a a=(…)`.
+		let posix_mode = ctx.option(OptId::Posix)?;
 		let posix_verb: Option<(&[u8], u8)> = match kind {
-			DeclareKind::Readonly if ctx.option(OptId::Posix)? => Some((b"readonly", b'r')),
-			DeclareKind::Export if ctx.option(OptId::Posix)? => Some((b"export", b'x')),
+			DeclareKind::Readonly if posix_mode => Some((b"readonly", b'r')),
+			DeclareKind::Export if posix_mode => Some((b"export", b'x')),
 			_ => None,
 		};
 		for (name, var) in &vars {
@@ -1983,7 +1987,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			}
 			if let Some((verb, own)) = posix_verb {
 				let mut line = Vec::new();
-				declare_line(name, Some(var), &mut line);
+				declare_line(name, Some(var), utf8, &mut line);
 				// `declare -LETTERS rest`: drop the builtin's own letter.
 				let rest_at = line
 					.iter()
@@ -2003,13 +2007,15 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				out.extend_from_slice(&line[rest_at..]);
 				out.push(b'\n');
 			} else if o.has(b'p') || filter != Attrs::NONE || kind != DeclareKind::Declare {
-				declare_line(name, Some(var), &mut out);
+				declare_line(name, Some(var), utf8, &mut out);
 				out.push(b'\n');
 			} else if !var.attrs.contains(Attrs::INVISIBLE) {
-				set_line(name, var, &mut out);
+				set_line(name, var, utf8, posix_mode, &mut out);
 			}
 		}
-		if kind == DeclareKind::Declare && !o.has(b'p') && filter == Attrs::NONE {
+		// Bare `declare` is `set` (declare.def), which lists no functions
+		// in POSIX mode (set.def, PASC Interp #202).
+		if kind == DeclareKind::Declare && !o.has(b'p') && filter == Attrs::NONE && !posix_mode {
 			for (_, source, _) in all_functions(ctx)? {
 				out.extend_from_slice(&source);
 				out.push(b'\n');
@@ -2059,7 +2065,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				}
 			};
 			if let Some(var) = var {
-				declare_line(name, Some(&var), &mut out);
+				declare_line(name, Some(&var), utf8, &mut out);
 				out.push(b'\n');
 			} else {
 				ctx.out(&std::mem::take(&mut out));
@@ -2262,7 +2268,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				Some(i) => element_text(name, i),
 				None => arg.clone(),
 			};
-			ctx.usage(format!("{}: reference variable cannot be an array", shown.as_bstr()));
+			ctx.usage(bformat!("{}: reference variable cannot be an array", diag::raw(&shown)));
 			status = 1;
 			continue;
 		}
@@ -2272,7 +2278,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			&& compound_word
 			&& value.is_some_and(|v| v.starts_with(b"("))
 		{
-			ctx.usage(format!("{}: reference variable cannot be an array", name.as_bstr()));
+			ctx.usage(bformat!("{}: reference variable cannot be an array", diag::raw(&name)));
 			status = 1;
 			on.without(Attrs::NAMEREF)
 		} else {
@@ -2286,7 +2292,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			&& !v.is_empty()
 			&& !valid_ref_target(v)
 		{
-			ctx.usage(format!("`{}': invalid variable name for name reference", v.as_bstr()));
+			ctx.usage(bformat!("`{}': invalid variable name for name reference", diag::raw(&v)));
 			status = 1;
 			continue;
 		}
@@ -2361,7 +2367,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			};
 			if !target_set && let Some(mut r) = raw.clone() {
 				ctx.diag(Diag::Warning {
-					msg: format!("warning: {}: removing nameref attribute", name.as_bstr()).into(),
+					msg: bformat!("warning: {}: removing nameref attribute", diag::raw(&name)),
 				});
 				r.attrs = r.attrs.without(Attrs::NAMEREF).with(Attrs::INVISIBLE);
 				r.value = VarValue::Str(BString::default());
@@ -2376,7 +2382,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				.as_ref()
 				.is_some_and(|v| !matches!(v.value, VarValue::Str(_)))
 		{
-			ctx.usage(format!("{}: reference variable cannot be an array", name.as_bstr()));
+			ctx.usage(bformat!("{}: reference variable cannot be an array", diag::raw(&name)));
 			status = 1;
 			continue;
 		}
@@ -2713,7 +2719,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			{
 				ctx.err(Diag::Readonly { name: BString::from(name) });
 			} else {
-				ctx.usage(format!("{}: cannot destroy array variables in this way", name.as_bstr()));
+				ctx.usage(bformat!("{}: cannot destroy array variables in this way", diag::raw(&name)));
 			}
 			status = 1;
 			continue;
@@ -2728,13 +2734,13 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			_ => None,
 		};
 		if let Some(msg) = conversion {
-			let msg = format!("{}: {msg}", name.as_bstr());
+			let msg = bformat!("{}: {msg}", diag::raw(&name));
 			if compound_word {
 				// `make_internal_declare` fails first, while bash expands the
 				// word ([`expanding_name`]): that abandons the command, unless
 				// `W_FORCELOCAL` lets `declare` go on and fail again under its
 				// own name.
-				let made = Diag::Usage { msg: msg.clone().into() };
+				let made = Diag::Usage { msg: msg.clone() };
 				match expanding_name(ctx)? {
 					Some(cmd) => ctx.diag(made.by(cmd)),
 					None => ctx.diag(made),
@@ -2745,10 +2751,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 					return r;
 				}
 				if in_function {
-					ctx.err(Diag::Usage { msg: msg.into() });
+					ctx.err(Diag::Usage { msg });
 				}
 			} else {
-				ctx.err(Diag::Usage { msg: msg.into() });
+				ctx.err(Diag::Usage { msg });
 			}
 			// The (inherited) local still comes into being.
 			if let Some(var) = cur
@@ -2862,7 +2868,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			if let Some(s) = r.as_scalar()
 				&& !valid_ref_target(s)
 			{
-				ctx.usage(format!("`{}': invalid variable name for name reference", s.as_bstr()));
+				ctx.usage(bformat!("`{}': invalid variable name for name reference", diag::raw(&s)));
 				status = 1;
 				continue;
 			}
@@ -2906,11 +2912,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				if append && (value == name || element_of_self) {
 					if !in_function {
 						ctx.diag(Diag::Usage {
-							msg: format!(
+							msg: bformat!(
 								"{}: nameref variable self references not allowed",
-								name.as_bstr()
-							)
-							.into(),
+								diag::raw(&name)
+							),
 						});
 						status = 1;
 						continue;
@@ -2918,9 +2923,9 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 					ctx.diag(Diag::CircularNameref { name: name.into() });
 				} else if value == name || element_of_self {
 					if level != Level::Local || !in_function {
-						ctx.usage(format!(
+						ctx.usage(bformat!(
 							"{}: nameref variable self references not allowed",
-							name.as_bstr()
+							diag::raw(&name)
 						));
 						status = 1;
 						continue;
@@ -2951,9 +2956,9 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 					continue;
 				}
 				if !valid_ref_target(value) {
-					ctx.usage(format!(
+					ctx.usage(bformat!(
 						"`{}': invalid variable name for name reference",
-						value.as_bstr()
+						diag::raw(&value)
 					));
 					status = 1;
 					continue;
@@ -2980,9 +2985,9 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				// x=42` leaves no `x`).
 				let own_local = level == Level::Local && func_binds_local(ctx, name)?;
 				if own_local {
-					ctx.usage(format!(
+					ctx.usage(bformat!(
 						"`{}': invalid variable name for name reference",
-						value.as_bstr()
+						diag::raw(&value)
 					));
 				} else {
 					ctx.err(Diag::InvalidIdent { name: BString::from(value) });
@@ -3040,11 +3045,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				// with bash's warning naming the word.
 				if parens && !compound_word && index.is_some() && !array_flag && !array_exists {
 					ctx.diag(Diag::Warning {
-						msg: format!(
+						msg: bformat!(
 							"warning: {}: quoted compound array assignment deprecated",
-							arg.as_bstr()
-						)
-						.into(),
+							diag::raw(&arg)
+						),
 					});
 				}
 				// `declare a[1]=v` makes `a` an indexed array.
@@ -3239,7 +3243,7 @@ pub fn indexed_array_target(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option
 	{
 		if raw.attrs.contains(Attrs::INVISIBLE) {
 			ctx.diag(Diag::Warning {
-				msg: format!("warning: {}: removing nameref attribute", name.as_bstr()).into(),
+				msg: bformat!("warning: {}: removing nameref attribute", diag::raw(&name)),
 			});
 			strip = true;
 		} else {
@@ -3261,7 +3265,7 @@ pub fn indexed_array_target(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option
 		return Ok(None);
 	}
 	if !strip && (matches!(var.value, VarValue::Assoc(_)) || var.attrs.contains(Attrs::ASSOC)) {
-		ctx.usage(format!("{}: not an indexed array", name.as_bstr()));
+		ctx.usage(bformat!("{}: not an indexed array", diag::raw(&name)));
 		return Ok(None);
 	}
 	Ok(Some(strip))
@@ -3365,7 +3369,7 @@ fn declare_functions(
 		.iter()
 		.find(|&&(_, a)| on.contains(a))
 	{
-		ctx.usage(format!("-{}: invalid option", char::from(c)));
+		ctx.usage(bformat!("-{}: invalid option", diag::raw(&[c])));
 		return done(1);
 	}
 	let modify = !o.rest.is_empty()
@@ -3412,7 +3416,7 @@ fn declare_functions(
 		// environment.
 		if kind == DeclareKind::Export && name.iter().any(|&c| matches!(c, b'=' | b'/')) {
 			ctx.out(&std::mem::take(&mut out));
-			ctx.usage(format!("{}: cannot export", name.as_bstr()));
+			ctx.usage(bformat!("{}: cannot export", diag::raw(&name)));
 			status = 1;
 			continue;
 		}
@@ -3425,7 +3429,7 @@ fn declare_functions(
 		if let Some(Record::Func { mode, sticky, source, unit, attrs, file }) = ctx.function(name)? {
 			if modify && off.contains(Attrs::READONLY) && attrs.contains(Attrs::READONLY) {
 				ctx.out(&std::mem::take(&mut out));
-				ctx.usage(format!("{}: readonly function", name.as_bstr()));
+				ctx.usage(bformat!("{}: readonly function", diag::raw(&name)));
 				status = 1;
 			} else if modify {
 				let attrs = attrs
@@ -3464,7 +3468,7 @@ fn declare_functions(
 		} else {
 			if kind != DeclareKind::Declare {
 				ctx.out(&std::mem::take(&mut out));
-				ctx.err(Diag::Usage { msg: format!("{}: not a function", name.as_bstr()).into() });
+				ctx.err(Diag::Usage { msg: bformat!("{}: not a function", diag::raw(&name)) });
 			} else if o.has(b'p') {
 				ctx.out(&std::mem::take(&mut out));
 				ctx.err(Diag::NotFound { name: name.clone() });
@@ -3480,7 +3484,7 @@ fn declare_functions(
 fn unset_function(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<i32, Need> {
 	match ctx.function(name)? {
 		Some(Record::Func { attrs, .. }) if attrs.contains(Attrs::READONLY) => {
-			ctx.usage(format!("{}: cannot unset: readonly function", name.as_bstr()));
+			ctx.usage(bformat!("{}: cannot unset: readonly function", diag::raw(&name)));
 			Ok(1)
 		},
 		Some(_) => {
@@ -3618,7 +3622,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if !o.has(b'f')
 			&& matches!(arg.as_slice(), b"BASH_LINENO" | b"BASH_SOURCE" | b"BASH_ARGC" | b"BASH_ARGV")
 		{
-			ctx.usage(format!("{}: cannot unset", arg.as_bstr()));
+			ctx.usage(bformat!("{}: cannot unset", diag::raw(&arg)));
 			status = 1;
 			continue;
 		}
@@ -3759,7 +3763,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 		if attrs.contains(Attrs::READONLY) {
 			ctx.err(Diag::Usage {
-				msg: format!("{}: cannot unset: readonly variable", name.as_bstr()).into(),
+				msg: bformat!("{}: cannot unset: readonly variable", diag::raw(&name)),
 			});
 			// Fatal to a posix shell.
 			ctx.usage_error = true;
@@ -3846,7 +3850,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						Ok(i) if via_ref && scalar && i != 0 => continue,
 						Ok(i) if scalar && (i != 0 || matches!(idx, b"@" | b"*")) => {
 							ctx.err(Diag::Usage {
-								msg: format!("{}: not an array variable", name.as_bstr()).into(),
+								msg: bformat!("{}: not an array variable", diag::raw(&name)),
 							});
 							status = 1;
 							continue;
@@ -3854,7 +3858,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						Ok(i) => i,
 						Err(_) if scalar && matches!(idx, b"@" | b"*") => {
 							ctx.err(Diag::Usage {
-								msg: format!("{}: not an array variable", name.as_bstr()).into(),
+								msg: bformat!("{}: not an array variable", diag::raw(&name)),
 							});
 							status = 1;
 							continue;
@@ -3875,7 +3879,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					let i = if i < 0 { next + i } else { i };
 					if i < 0 {
 						ctx.err(Diag::Usage {
-							msg: format!("[{}]: bad array subscript", idx.as_bstr()).into(),
+							msg: bformat!("[{}]: bad array subscript", diag::raw(&idx)),
 						});
 						status = 1;
 						continue;
@@ -3919,9 +3923,7 @@ pub fn shift(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Some(a) => match number(a) {
 			Some(n) if n >= 0 => n as usize,
 			Some(_) => {
-				ctx.err(Diag::Usage {
-					msg: format!("{}: shift count out of range", a.as_bstr()).into(),
-				});
+				ctx.err(Diag::Usage { msg: bformat!("{}: shift count out of range", diag::raw(&a)) });
 				return done(1);
 			},
 			None => {
@@ -3947,12 +3949,17 @@ pub fn shift(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if args.is_empty() {
 		let mut out = Vec::new();
+		let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+		let posix = ctx.option(OptId::Posix)?;
 		for (name, var) in all_vars(ctx, false)? {
-			set_line(&name, &var, &mut out);
+			set_line(&name, &var, utf8, posix, &mut out);
 		}
-		for (_, source, _) in all_functions(ctx)? {
-			out.extend_from_slice(&source);
-			out.push(b'\n');
+		// POSIX mode lists no functions (set.def, PASC Interp #202).
+		if !posix {
+			for (_, source, _) in all_functions(ctx)? {
+				out.extend_from_slice(&source);
+				out.push(b'\n');
+			}
 		}
 		ctx.out(&out);
 		return done(0);
@@ -3993,7 +4000,7 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					i += 1;
 					let Some(opt) = OptId::from_name(name).filter(|o| o.kind() == OptKind::Set) else {
 						ctx.err(Diag::Usage {
-							msg: format!("{}: invalid option name", name.as_bstr()).into(),
+							msg: bformat!("{}: invalid option name", diag::raw(&name)),
 						});
 						return done(1);
 					};
@@ -4007,7 +4014,7 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			}
 			let Some(opt) = set_flag(c) else {
 				let sign = if on { '-' } else { '+' };
-				ctx.err(Diag::Usage { msg: format!("{sign}{}: invalid option", c as char).into() });
+				ctx.err(Diag::Usage { msg: bformat!("{sign}{}: invalid option", diag::raw(&[c])) });
 				ctx.builtin_usage();
 				return done(2);
 			};
@@ -4109,7 +4116,7 @@ pub fn shopt(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			} else {
 				"invalid shell option name"
 			};
-			ctx.err(Diag::Usage { msg: format!("{}: {what}", name.as_bstr()).into() });
+			ctx.err(Diag::Usage { msg: bformat!("{}: {what}", diag::raw(&name)) });
 			status = 1;
 		}
 	}
@@ -4238,6 +4245,24 @@ mod tests {
 		]);
 	}
 
+	// bash 5.3.0 `set -x; a=('l
+	// m' $'\x01\xff' [k]="it's")`: each element as `sh_single_quote`
+	// writes it, raw bytes included; the trace adds CTLESC itself.
+	#[test]
+	fn compound_text_single_quotes_each_element_raw() {
+		let e = |key: Option<&str>, value: &[u8]| crate::bash::vm::expand::CompoundElem {
+			key:    key.map(BString::from),
+			append: false,
+			value:  value.into(),
+		};
+		let text = crate::bash::vm::expand::compound_text(&[
+			e(None, b"l\nm"),
+			e(None, b"\x01\xff"),
+			e(Some("k"), b"it's"),
+		]);
+		assert_eq!(text, &b"('l\nm' '\x01\xff' ['k']='it'\\''s')"[..]);
+	}
+
 	#[test]
 	fn assignment_arguments_split_at_the_first_equals() {
 		assert_eq!(
@@ -4255,7 +4280,7 @@ mod tests {
 	#[test]
 	fn declare_p_formats_scalars_and_arrays() {
 		let mut out = Vec::new();
-		declare_line(b"x", Some(&Var::scalar("a\"b", Attrs::EXPORT)), &mut out);
+		declare_line(b"x", Some(&Var::scalar("a\"b", Attrs::EXPORT)), true, &mut out);
 		assert_eq!(out, b"declare -x x=\"a\\\"b\"");
 		let uu = Var {
 			attrs: Attrs::NONE,
@@ -4264,12 +4289,12 @@ mod tests {
 			),
 		};
 		out.clear();
-		declare_line(b"uu", Some(&uu), &mut out);
+		declare_line(b"uu", Some(&uu), true, &mut out);
 		assert_eq!(out, b"declare -a uu=([0]=\"\" [1]=\"kghfjk\" [3]=$'i\\n')");
 		let m =
 			Var { attrs: Attrs::NONE, value: VarValue::Assoc(vec![("k".into(), "v".into())].into()) };
 		out.clear();
-		declare_line(b"m", Some(&m), &mut out);
+		declare_line(b"m", Some(&m), true, &mut out);
 		assert_eq!(out, b"declare -A m=([k]=\"v\" )");
 	}
 }

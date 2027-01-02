@@ -64,6 +64,21 @@ pub fn push_word(out: &mut Vec<u8>, w: &[u8], utf8: bool) {
 	}
 }
 
+/// bash's `quote_escapes` on parsed text: a CTLESC (`\x01`) before each
+/// `\x01` and `\x7f` byte. bash's parser keeps words so, and `set -x`
+/// shows a compound value's text as kept (`a=('\x01\x01')` for
+/// `a=($'\x01')`).
+pub fn ctlesc(text: &[u8]) -> Vec<u8> {
+	let mut out = Vec::with_capacity(text.len());
+	for &c in text {
+		if matches!(c, 0x01 | 0x7f) {
+			out.push(0x01);
+		}
+		out.push(c);
+	}
+	out
+}
+
 /// Append the words of a command, space-separated.
 pub fn push_words<W: AsRef<[u8]>>(out: &mut Vec<u8>, words: &[W], utf8: bool) {
 	for (i, w) in words.iter().enumerate() {
@@ -156,7 +171,7 @@ pub fn ps4(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32) -> Vec<u8
 }
 
 /// zsh's quoting of traced words: `quotedzputs` under the shell's
-/// `RC_QUOTES`, `MULTIBYTE` (in a UTF-8 locale) and `PRINT_EIGHT_BIT`.
+/// `RC_QUOTES`, locale and `PRINT_EIGHT_BIT`.
 #[derive(Clone, Copy)]
 pub struct ZshQuote {
 	rc: bool,
@@ -169,10 +184,12 @@ impl ZshQuote {
 		let mut opt = |o| state::zsh_option(&mut k.root, cx.store, vp, o).unwrap_or(false);
 		let (rc, mb, eight) =
 			(opt(ZshOpt::Rcquotes), opt(ZshOpt::Multibyte), opt(ZshOpt::Printeightbit));
-		let utf8 = mb && locale::is_utf8(k, cx.store, vp);
+		let locale_utf8 = locale::is_utf8(k, cx.store, vp);
 		let (bang, bang_special) =
 			crate::bash::vm::zsh::params::bang_quoting(&mut k.root, cx.store, vp);
-		Self { rc, cs: Charset { utf8, print_eight: eight, bang, bang_special } }
+		let cs =
+			Charset { utf8: mb && locale_utf8, locale_utf8, print_eight: eight, bang, bang_special };
+		Self { rc, cs }
 	}
 
 	/// Append `w` quoted.

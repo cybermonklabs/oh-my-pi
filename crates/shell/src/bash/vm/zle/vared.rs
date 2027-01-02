@@ -14,7 +14,7 @@ use super::{
 	zle_mut,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	syntax::zsh::tok,
 	vm::{
 		builtins::{
@@ -116,11 +116,11 @@ pub fn vared(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let sep = ifs(ctx)?;
 	let value: BString = match fetched {
 		None if !create => {
-			ctx.usage(format!("no such variable: {}", name.as_bstr()));
+			ctx.usage(bformat!("no such variable: {}", raw(&name)));
 			return done(1);
 		},
 		Some((true, ..)) => {
-			ctx.usage(format!("not an identifier: `{}'", name.as_bstr()));
+			ctx.usage(bformat!("not an identifier: `{}'", raw(&name)));
 			return done(1);
 		},
 		Some((false, Some(arr), _)) => {
@@ -143,7 +143,7 @@ pub fn vared(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		Some((false, None, s)) => BString::from(tok::unmetafy(&s)),
 		None => {
 			if !params::isident(&name, params::wide_idents_ctx(ctx)) {
-				ctx.usage(format!("invalid parameter name: {}", name.as_bstr()));
+				ctx.usage(bformat!("invalid parameter name: {}", raw(&name)));
 				return done(1);
 			}
 			BString::default()
@@ -247,7 +247,7 @@ pub fn vared(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	exec::push_root(&mut ed, Task::Read(ReadTask::new(&init, &finish)), owner);
 	z.ed = Some(Box::new(ed));
 	for n in missing {
-		ctx.usage(format!("no such keymap: {}", n.as_bstr()));
+		ctx.usage(bformat!("no such keymap: {}", raw(&n)));
 	}
 	run(ctx, args)
 }

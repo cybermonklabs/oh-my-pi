@@ -2,13 +2,13 @@
 //! and binary primaries (file primaries are probes). The `test` grammar is
 //! a port of bash's `test.c`, quirks and messages included.
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Chunk, Ctx, Need, R, done, number};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	fs::{FileKind, Stat, StatKind},
 	ir::{CondIr, Op, Unit},
 	pattern::{PatOpts, Regex},
@@ -49,13 +49,13 @@ impl From<Need> for Fail {
 type T<V> = Result<V, Fail>;
 
 /// A usage error with bash's message.
-fn syntax(msg: impl Into<Cow<'static, str>>) -> Fail {
+fn syntax(msg: impl Into<BString>) -> Fail {
 	Fail::Syntax(Diag::Usage { msg: msg.into() })
 }
 
 /// bash's `integer_expected_error`.
 fn integer_expected(arg: &[u8]) -> Fail {
-	syntax(format!("{}: integer expected", arg.as_bstr()))
+	syntax(bformat!("{}: integer expected", raw(&arg)))
 }
 
 const UNARY: &[u8] = b"abcdefghknoprstuvwxzGLNORS";
@@ -387,7 +387,7 @@ fn binary(ctx: &mut Ctx<'_, '_>, op: &[u8], l: &[u8], r: &[u8], cond: bool) -> T
 			(Some(a), Some(b)) => a.same_file(&b),
 			_ => false,
 		},
-		_ => return Err(syntax(format!("{}: binary operator expected", op.as_bstr()))),
+		_ => return Err(syntax(bformat!("{}: binary operator expected", raw(&op)))),
 	})
 }
 
@@ -480,7 +480,7 @@ fn test_command<P: Primaries + ?Sized>(
 	}
 	match t.at(t.pos) {
 		Some(a) if t.pos < argc && a.starts_with(b"-") => {
-			Err(syntax(format!("syntax error: `{}' unexpected", a.as_bstr())))
+			Err(syntax(bformat!("syntax error: `{}' unexpected", raw(&a))))
 		},
 		_ => Ok(None),
 	}
@@ -592,7 +592,7 @@ impl<'x, P: Primaries + ?Sized> Test<'x, P> {
 			match self.at(self.pos) {
 				None => return Err(syntax("`)' expected")),
 				Some(a) if a != b")" => {
-					return Err(syntax(format!("`)' expected, found {}", a.as_bstr())));
+					return Err(syntax(bformat!("`)' expected, found {}", raw(&a))));
 				},
 				Some(_) => {},
 			}
@@ -613,7 +613,7 @@ impl<'x, P: Primaries + ?Sized> Test<'x, P> {
 	fn binary_operator(&mut self) -> T<bool> {
 		let (l, op, r) = (self.arg(self.pos), self.arg(self.pos + 1), self.arg(self.pos + 2));
 		if !is_binop(op) {
-			return Err(syntax(format!("{}: binary operator expected", op.as_bstr())));
+			return Err(syntax(bformat!("{}: binary operator expected", raw(&op))));
 		}
 		let v = self.prim.binary(op, l, r)?;
 		self.pos += 3;
@@ -653,7 +653,7 @@ impl<'x, P: Primaries + ?Sized> Test<'x, P> {
 		if is_unary(a) {
 			return self.unary_operator();
 		}
-		Err(syntax(format!("{}: unary operator expected", a.as_bstr())))
+		Err(syntax(bformat!("{}: unary operator expected", raw(&a))))
 	}
 
 	fn three_arguments(&mut self) -> T<bool> {
@@ -679,7 +679,7 @@ impl<'x, P: Primaries + ?Sized> Test<'x, P> {
 			self.pos += 2;
 			return Ok(v);
 		}
-		Err(syntax(format!("{}: binary operator expected", op.as_bstr())))
+		Err(syntax(bformat!("{}: binary operator expected", raw(&op))))
 	}
 
 	/// bash's `posixtest`: the POSIX rules for 0–4 arguments, else the
@@ -848,7 +848,7 @@ pub fn cond_test(
 					unary(&mut ctx, op[1], v_subscript.as_ref().unwrap_or(&vals[0]), true, written)
 				},
 				CondIr::Unary { op, .. } => {
-					Err(syntax(format!("{}: unary operator expected", op.as_bstr())))
+					Err(syntax(bformat!("{}: unary operator expected", raw(&op))))
 				},
 				CondIr::Binary { op, .. } if op.as_slice() == b"=~" => {
 					regex_match(&mut ctx, &vals[0], &vals[1])

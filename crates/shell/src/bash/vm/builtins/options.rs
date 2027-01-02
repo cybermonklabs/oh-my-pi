@@ -9,7 +9,7 @@ use strum::IntoEnumIterator;
 
 use super::{Control, Ctx, Need, Outcome, R, done};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw, zchar, zchar_meta},
 	event::EventData,
 	ids::{Dialect, ModeId},
 	store::{OptId, OptKind, Sticky},
@@ -143,7 +143,7 @@ pub fn setopt(ctx: &mut Ctx<'_, '_>, args: &[BString], unset: bool) -> R {
 						},
 						Some((opt, inv)) => {
 							if !dosetopt(ctx, opt, action != inv)? {
-								ctx.usage(format!("can't change option: {name}"));
+								ctx.usage(bformat!("can't change option: {name}", name = raw(&name)));
 								status = 1;
 							}
 						},
@@ -153,12 +153,12 @@ pub fn setopt(ctx: &mut Ctx<'_, '_>, args: &[BString], unset: bool) -> R {
 				b'm' => matching = true,
 				_ => match ZshOpt::letter(c, mode) {
 					None => {
-						ctx.usage(format!("bad option: -{}", char::from(c)));
+						ctx.usage_shown(format_args!("bad option: -{}", zchar(c)));
 						status = 1;
 					},
 					Some((opt, inv)) => {
 						if !dosetopt(ctx, opt, action != inv)? {
-							ctx.usage(format!("can't change option: -{}", char::from(c)));
+							ctx.usage_shown(format_args!("can't change option: -{}", zchar(c)));
 							status = 1;
 						}
 					},
@@ -180,7 +180,7 @@ pub fn setopt(ctx: &mut Ctx<'_, '_>, args: &[BString], unset: bool) -> R {
 			},
 			Some((opt, inv)) => {
 				if !dosetopt(ctx, opt, unset == inv)? {
-					ctx.usage(format!("can't change option: {name}"));
+					ctx.usage(bformat!("can't change option: {name}", name = raw(&name)));
 					status = 1;
 				}
 			},
@@ -212,7 +212,7 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				b'R' => reset = true,
 				b'l' => list = true,
 				_ => {
-					ctx.usage(format!("bad option: -{}", char::from(ch)));
+					ctx.usage_shown(format_args!("bad option: -{}", zchar(ch)));
 					return done(1);
 				},
 			}
@@ -307,13 +307,13 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				},
 				_ if target.dialect() == Dialect::Zsh => {
 					let Some((opt, inv)) = ZshOpt::letter(ch, target) else {
-						ctx.usage(format!("bad option: -{}", char::from(ch)));
+						ctx.usage_shown(format_args!("bad option: -{}", zchar_meta(ch)));
 						return done(1);
 					};
 					note(&mut on, &mut off, opt, value != inv);
 				},
 				_ => {
-					ctx.usage(format!("bad option: -{}", char::from(ch)));
+					ctx.usage_shown(format_args!("bad option: -{}", zchar_meta(ch)));
 					return done(1);
 				},
 			}
@@ -333,7 +333,7 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		pos += 1;
 	}
 	if let Some(extra) = rest.get(pos) {
-		ctx.usage(format!("unknown argument {extra}"));
+		ctx.usage(bformat!("unknown argument {extra}", extra = raw(&extra)));
 		return done(1);
 	}
 	let Some(cmd) = cmd else {

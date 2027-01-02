@@ -15,7 +15,7 @@
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 
 use super::{
 	Ctx, R, done,
@@ -24,6 +24,7 @@ use super::{
 	zsh_quote::{self, Charset, QuoteOpts},
 };
 use crate::bash::{
+	diag::{self, bformat},
 	store::{Key, KeyBuf, MiscKey, Record},
 	syntax::zsh::{
 		tok,
@@ -77,13 +78,14 @@ fn strtoul(s: &[u8]) -> (usize, usize) {
 	(v, n)
 }
 
-/// The character classification builtins use: `MULTIBYTE` in a UTF-8
-/// locale, `PRINT_EIGHT_BIT`, and the interactive history character.
+/// The character classification builtins use: the locale, `MULTIBYTE`,
+/// `PRINT_EIGHT_BIT`, and the interactive history character.
 pub fn charset(ctx: &mut Ctx<'_, '_>) -> Result<Charset, super::Need> {
-	let utf8 = isset(ctx, ZshOpt::Multibyte)?
-		&& crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+	let locale_utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+	let utf8 = locale_utf8 && isset(ctx, ZshOpt::Multibyte)?;
 	let (bang, bang_special) = params::bang_quoting(&mut ctx.k.root, ctx.cx.store, ctx.vp);
-	Ok(Charset { utf8, print_eight: isset(ctx, ZshOpt::Printeightbit)?, bang, bang_special })
+	let print_eight = isset(ctx, ZshOpt::Printeightbit)?;
+	Ok(Charset { utf8, locale_utf8, print_eight, bang, bang_special })
 }
 
 /// Number of characters of `s` (bytes outside UTF-8; an invalid byte
@@ -244,8 +246,10 @@ pub fn prompt_env_for(
 	let singleline = zopt(ZshOpt::Singlelinezle)?;
 	let multibyte = zopt(ZshOpt::Multibyte)?;
 	let print_eight = zopt(ZshOpt::Printeightbit)?;
+	let locale_utf8 = crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
 	let charset = super::zsh_quote::Charset {
-		utf8: multibyte && crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp),
+		utf8: multibyte && locale_utf8,
+		locale_utf8,
 		print_eight,
 		..Charset::default()
 	};
@@ -513,11 +517,11 @@ pub fn print(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], func: Func)
 		let a = ops.arg(b'C').unwrap_or_default().to_vec();
 		match strtol_all(&a) {
 			None => {
-				ctx.usage(format!("number expected after -C: {}", a.as_bstr()));
+				ctx.usage(bformat!("number expected after -C: {}", diag::raw(&a)));
 				return done(1);
 			},
 			Some(v) if v <= 0 => {
-				ctx.usage(format!("invalid number of columns: {}", a.as_bstr()));
+				ctx.usage(bformat!("invalid number of columns: {}", diag::raw(&a)));
 				return done(1);
 			},
 			Some(v) => nc = usize::try_from(v).unwrap_or(usize::MAX),
@@ -649,7 +653,7 @@ pub fn print(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], func: Func)
 		} else {
 			let u = u.unwrap_or_default();
 			let Some(fd) = strtol_all(&u) else {
-				ctx.usage(format!("number expected after -u: {}", u.as_bstr()));
+				ctx.usage(bformat!("number expected after -u: {}", diag::raw(&u)));
 				return done(1);
 			};
 			fd
@@ -698,7 +702,7 @@ pub fn print(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], func: Func)
 			let expand = match strtol_all(&xarg) {
 				Some(v) if v > 0 => usize::try_from(v).unwrap_or(usize::MAX),
 				_ => {
-					ctx.usage(format!("positive integer expected after -x: {}", xarg.as_bstr()));
+					ctx.usage(bformat!("positive integer expected after -x: {}", diag::raw(&xarg)));
 					return done(1);
 				},
 			};
@@ -1321,7 +1325,7 @@ impl Printf<'_, '_, '_> {
 						let dir = dir.split(|&b| b == 0).next().unwrap_or(dir);
 						self
 							.ctx
-							.usage(format!("{}: invalid directive", BStr::new(dir)));
+							.usage(bformat!("{}: invalid directive", diag::raw(dir)));
 						return Ok(Err(1));
 					},
 				}

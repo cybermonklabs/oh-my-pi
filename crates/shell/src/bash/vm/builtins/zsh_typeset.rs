@@ -18,7 +18,7 @@ use super::{
 	zsh_quote::{Charset, quotedzputs},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	syntax::zsh::{
 		tok,
 		tok::{head, span, tail},
@@ -539,7 +539,7 @@ struct Ts<'o> {
 
 /// zsh `zerrnam(name, msg)`: the message under the builtin's name; the
 /// command line is abandoned.
-fn zerrnam(ctx: &mut Ctx<'_, '_>, msg: String) -> Single {
+fn zerrnam(ctx: &mut Ctx<'_, '_>, msg: impl Into<BString>) -> Single {
 	ctx.usage(msg);
 	Single::Abort
 }
@@ -561,7 +561,7 @@ fn setwidth(ctx: &mut Ctx<'_, '_>, ops: &Ops, on: u32, cur: u16, always: bool) -
 			if let Some(w) = a.to_str().ok().and_then(|s| s.parse::<u16>().ok()) {
 				Ok(w)
 			} else {
-				ctx.usage(format!("bad width value: {}", a.as_bstr()));
+				ctx.usage(bformat!("bad width value: {}", raw(&a)));
 				Err(())
 			}
 		},
@@ -591,7 +591,7 @@ fn setbase(ctx: &mut Ctx<'_, '_>, ops: &Ops, on: u32, cur: u8, always: bool) -> 
 		} else {
 			"precision"
 		};
-		ctx.usage(format!("bad {what} value: {}", a.as_bstr()));
+		ctx.usage(bformat!("bad {what} value: {}", raw(&a)));
 		return Err(());
 	};
 	if on & PM_INTEGER != 0 && !(2..=36).contains(&base) {
@@ -681,13 +681,13 @@ fn typeset_single(
 		if on & (PM_EFLOAT | PM_FFLOAT | PM_INTEGER) != 0 {
 			return Ok(zerrnam(
 				ctx,
-				format!("{}: can't assign array value to non-array", pname.as_bstr()),
+				bformat!("{}: can't assign array value to non-array", raw(&pname)),
 			));
 		}
 		if pmf & PM_SPECIAL != 0 {
 			return Ok(zerrnam(
 				ctx,
-				format!("{}: can't assign array value to non-array special", pname.as_bstr()),
+				bformat!("{}: can't assign array value to non-array special", raw(&pname)),
 			));
 		}
 		tc = true;
@@ -720,13 +720,13 @@ fn typeset_single(
 		} else if pmf & PM_SPECIAL != 0 {
 			return Ok(zerrnam(
 				ctx,
-				format!("{}: can't change type of a special parameter", pname.as_bstr()),
+				bformat!("{}: can't change type of a special parameter", raw(&pname)),
 			));
 		}
 		if pmf & PM_AUTOLOAD != 0 {
 			return Ok(zerrnam(
 				ctx,
-				format!("{}: can't change type of autoloaded parameter", pname.as_bstr()),
+				bformat!("{}: can't change type of autoloaded parameter", raw(&pname)),
 			));
 		}
 	}
@@ -811,7 +811,7 @@ fn typeset_single(
 			matches!(asg.value, AsgVal::Scalar(_)) && pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0
 		};
 		if wrong {
-			return Ok(zerrnam(ctx, format!("{}: inconsistent type for assignment", pname.as_bstr())));
+			return Ok(zerrnam(ctx, bformat!("{}: inconsistent type for assignment", raw(&pname))));
 		}
 		on &= !PM_LOCAL;
 		if on == 0 && roff == 0 && !asg.has_value() {
@@ -882,7 +882,7 @@ fn typeset_single(
 		matches!(asg.value, AsgVal::Scalar(_)) && on & (PM_ARRAY | PM_HASHED) != 0
 	};
 	if wrong {
-		return Ok(zerrnam(ctx, format!("{}: inconsistent type for assignment", pname.as_bstr())));
+		return Ok(zerrnam(ctx, bformat!("{}: inconsistent type for assignment", raw(&pname))));
 	}
 	let mut value = asg.value.clone();
 	// The scope the parameter is created in: a type conversion keeps the
@@ -912,7 +912,7 @@ fn typeset_single(
 		if on & PM_READONLY != 0 {
 			return Ok(zerrnam(
 				ctx,
-				format!("{}: can't create readonly array elements", pname.as_bstr()),
+				bformat!("{}: can't create readonly array elements", raw(&pname)),
 			));
 		}
 		if on & PM_LOCAL != 0 && locallevel.is_some() {
@@ -923,7 +923,7 @@ fn typeset_single(
 			if p.is_none_or(|p| p.scope != locallevel) {
 				return Ok(zerrnam(
 					ctx,
-					format!("{}: can't create local array elements", pname.as_bstr()),
+					bformat!("{}: can't create local array elements", raw(&pname)),
 				));
 			}
 		}
@@ -934,7 +934,7 @@ fn typeset_single(
 			AsgVal::Array { .. } => {
 				return Ok(zerrnam(
 					ctx,
-					format!("{}: inconsistent array element or slice assignment", pname.as_bstr()),
+					bformat!("{}: inconsistent array element or slice assignment", raw(&pname)),
 				));
 			},
 			_ if pm_type(on) == 0 => {
@@ -947,7 +947,7 @@ fn typeset_single(
 			_ => {
 				return Ok(zerrnam(
 					ctx,
-					format!("{}: inconsistent array element or slice assignment", pname.as_bstr()),
+					bformat!("{}: inconsistent array element or slice assignment", raw(&pname)),
 				));
 			},
 		};
@@ -957,15 +957,7 @@ fn typeset_single(
 			Single::Abort
 		});
 	}
-	let known = pm.is_some() || newspecial;
-	if !(params::isident(pname, params::wide_idents_ctx(ctx)) || known)
-		|| (pname.first().is_some_and(u8::is_ascii_digit) && pname != b"0")
-	{
-		let msg = if pname.first().is_some_and(u8::is_ascii_digit) {
-			format!("not an identifier: {}", pname.as_bstr())
-		} else {
-			format!("not valid in this context: {}", pname.as_bstr())
-		};
+	if let Some(msg) = bad_name(ctx, pname, pm.is_some() || newspecial) {
 		return Ok(zerrnam(ctx, msg));
 	}
 	let Ok(width) = setwidth(ctx, ts.ops, on, 0, newspecial) else {
@@ -1129,7 +1121,7 @@ pub fn typeset(
 				Some(1) => printflags |= PRINT_LINE,
 				Some(0) => {},
 				_ => {
-					ctx.usage(format!("bad argument to -p: {}", a.as_bstr()));
+					ctx.usage(bformat!("bad argument to -p: {}", raw(&a)));
 					return done(1);
 				},
 			}
@@ -1236,7 +1228,7 @@ pub fn typeset(
 				};
 				ctx.out(&out);
 			} else {
-				ctx.usage(format!("no such variable: {}", asg.name.as_bstr()));
+				ctx.usage(bformat!("no such variable: {}", raw(&asg.name)));
 				returnval = 1;
 			}
 			continue;
@@ -1250,13 +1242,29 @@ pub fn typeset(
 	done(returnval)
 }
 
+/// `typeset_single`'s message for `pname`, which is not a name to declare:
+/// neither an identifier nor `known` (set, or a special), or it starts
+/// with a digit (other than `0`).
+fn bad_name(ctx: &mut Ctx<'_, '_>, pname: &[u8], known: bool) -> Option<BString> {
+	let digit = pname.first().is_some_and(u8::is_ascii_digit);
+	if !(known || params::isident(pname, params::wide_idents_ctx(ctx))) || (digit && pname != b"0") {
+		Some(if digit {
+			bformat!("not an identifier: {}", raw(pname))
+		} else {
+			bformat!("not valid in this context: {}", raw(pname))
+		})
+	} else {
+		None
+	}
+}
+
 /// `typeset -T SCALAR array [sep]` (the tied branch of `bin_typeset`).
 fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
-	let fail = |ctx: &mut Ctx<'_, '_>, msg: String| {
+	let fail = |ctx: &mut Ctx<'_, '_>, msg: BString| {
 		ctx.usage(msg);
 		done(1)
 	};
-	let abort = |ctx: &mut Ctx<'_, '_>, msg: String| {
+	let abort = |ctx: &mut Ctx<'_, '_>, msg: BString| {
 		ctx.usage(msg);
 		Ok(Outcome { status: 1, control: Control::DiscardAll })
 	};
@@ -1271,19 +1279,19 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 	}
 	let (s, a) = (&asgs[0], &asgs[1]);
 	if s.is_array() {
-		return fail(ctx, format!("first argument of tie must be scalar: {}", s.name.as_bstr()));
+		return fail(ctx, bformat!("first argument of tie must be scalar: {}", raw(&s.name)));
 	}
 	if !a.is_array() && a.has_value() {
-		return fail(ctx, format!("second argument of tie must be array: {}", a.name.as_bstr()));
+		return fail(ctx, bformat!("second argument of tie must be array: {}", raw(&a.name)));
 	}
 	if s.name == a.name {
-		return abort(ctx, format!("can't tie a variable to itself: {}", s.name.as_bstr()));
+		return abort(ctx, bformat!("can't tie a variable to itself: {}", raw(&s.name)));
 	}
 	if s.name.contains(&b'[') || a.name.contains(&b'[') {
-		return abort(ctx, format!("can't tie array elements: {}", s.name.as_bstr()));
+		return abort(ctx, bformat!("can't tie array elements: {}", raw(&s.name)));
 	}
 	if s.has_value() && a.has_value() {
-		return abort(ctx, format!("only one tied parameter can have value: {}", s.name.as_bstr()));
+		return abort(ctx, bformat!("only one tied parameter can have value: {}", raw(&s.name)));
 	}
 	let joinchar = match asgs.get(2) {
 		None => b':',
@@ -1319,10 +1327,10 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 			let e = partner(&pm);
 			return fail(
 				ctx,
-				format!(
+				bformat!(
 					"{} special parameter can only be tied to special parameter {}",
-					sname.as_bstr(),
-					e.as_bstr()
+					raw(&sname),
+					raw(&e)
 				),
 			);
 		}
@@ -1334,10 +1342,10 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		let e = partner(&apm);
 		return fail(
 			ctx,
-			format!(
+			bformat!(
 				"{} special parameter can only be tied to special parameter {}",
-				aname.as_bstr(),
-				e.as_bstr()
+				raw(&aname),
+				raw(&e)
 			),
 		);
 	} else if let Some(p) = &pm {
@@ -1347,11 +1355,11 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		{
 			if f & PM_TIED != 0 {
 				if pm_type(f) != 0 {
-					return fail(ctx, format!("already tied as non-scalar: {}", sname.as_bstr()));
+					return fail(ctx, bformat!("already tied as non-scalar: {}", raw(&sname)));
 				} else if partner(&pm) == *aname {
 					already = true;
 				} else {
-					return fail(ctx, format!("can't tie already tied scalar: {}", sname.as_bstr()));
+					return fail(ctx, bformat!("can't tie already tied scalar: {}", raw(&sname)));
 				}
 			} else {
 				if !s.has_value() && !a.has_value() && pm_type(f) & (PM_ARRAY | PM_HASHED) == 0 {
@@ -1395,6 +1403,13 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 			ts.off & !PM_ARRAY,
 		)?;
 		return done(i32::from(!matches!(r2, Single::Ok)));
+	}
+	// zsh declares each of the pair with `typeset_single`, which checks
+	// its name first.
+	for (name, known) in [(sname, pm.is_some()), (aname, apm.is_some())] {
+		if let Some(msg) = bad_name(ctx, name, known) {
+			return abort(ctx, msg);
+		}
 	}
 	// A local pair lives in the current function; otherwise where the
 	// scalar already is (global when new).

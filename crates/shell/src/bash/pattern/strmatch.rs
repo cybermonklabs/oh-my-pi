@@ -94,8 +94,9 @@ impl Unit for u32 {
 		if flags & CASEFOLD == 0 {
 			return self;
 		}
+		// bash `FOLD`: `iswupper (c) ? towlower (c) : c`.
 		char::from_u32(self)
-			.filter(|c| c.is_uppercase())
+			.filter(|&c| crate::bash::vm::wctype::iswupper(Self::from(c)))
 			.and_then(|c| {
 				let mut lower = c.to_lowercase();
 				match (lower.next(), lower.next()) {

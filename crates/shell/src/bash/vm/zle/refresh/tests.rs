@@ -138,6 +138,19 @@ fn typing_deleting_and_moving() {
 	assert_eq!(s.show("a", 0), "\x08");
 }
 
+/// A character glibc's `iswprint` rejects shows as its code in standout
+/// (zsh `zrefresh`: `WC_ISPRINT(*t) && WCWIDTH(*t) > 0`, else `<%.04x>`),
+/// even where its width is one column; zsh 5.9 on a pty, `LC_ALL=C.UTF-8`.
+#[test]
+fn unprintable_character_shows_its_code() {
+	let mut s = Screen::new(b"% ", b"", 80);
+	assert_eq!(s.refresh(), "\x1b[0m\x1b[27m\x1b[24m\x1b[J% \x1b[K");
+	assert_eq!(s.refresh(), "");
+	assert_eq!(s.show("x", 1), "x");
+	assert_eq!(s.show("x\u{fdd0}", 2), "\x08x\x1b[7m<fdd0>\x1b[27m");
+	assert_eq!(s.show("x\u{fdd0}y", 3), "y");
+}
+
 #[test]
 fn long_line_wraps_at_80_columns() {
 	let text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnop";

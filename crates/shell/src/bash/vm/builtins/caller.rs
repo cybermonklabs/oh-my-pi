@@ -3,7 +3,10 @@
 use bstr::BString;
 
 use super::{Ctx, R, done, number, opts};
-use crate::bash::{diag::Diag, vm::callstack};
+use crate::bash::{
+	diag::{Diag, bformat, raw},
+	vm::callstack,
+};
 
 /// `caller [expr]`: without `expr`, `LINE FILE` of the current call
 /// (`BASH_LINENO[0]`, `BASH_SOURCE[1]`, `NULL` when missing); with it,
@@ -49,7 +52,7 @@ pub fn caller(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(1);
 	}
 	let Some(n) = number(expr) else {
-		ctx.err(Diag::Usage { msg: format!("{}: invalid number", bstr::BStr::new(expr)).into() });
+		ctx.err(Diag::Usage { msg: bformat!("{}: invalid number", raw(expr)) });
 		ctx.builtin_usage();
 		return done(2);
 	};

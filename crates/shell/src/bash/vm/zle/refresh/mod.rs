@@ -199,9 +199,9 @@ fn zr_strncmp(o: &[Elem], n: &[Elem], len: i32, omw: &[u32], nmw: &[u32]) -> boo
 	false
 }
 
-/// C `iswprint` in a UTF-8 locale.
+/// C `iswprint` in a UTF-8 locale (zsh `WC_ISPRINT`).
 fn iswprint(c: char) -> bool {
-	c != '\0' && wcwidth(c) >= 0
+	crate::bash::vm::wctype::iswprint(u32::from(c))
 }
 
 /// C `iswcntrl`.
@@ -216,7 +216,7 @@ fn is_combining(c: char) -> bool {
 
 /// zsh `IS_BASECHAR` (`iswgraph` and wider than nothing).
 fn is_basechar(c: char) -> bool {
-	!c.is_whitespace() && wcwidth(c) > 0
+	crate::bash::vm::wctype::iswgraph(u32::from(c)) && wcwidth(c) > 0
 }
 
 /// The width of `c` when zsh's refresh shows it as itself (printable, not
@@ -226,7 +226,7 @@ fn shown_width(c: char) -> Option<i32> {
 		return None;
 	}
 	let w = wcwidth(c);
-	(w > 0).then_some(w)
+	(iswprint(c) && w > 0).then_some(w)
 }
 
 /// zsh's `^X` notation for control character `c` (the `X`).
@@ -1202,10 +1202,10 @@ impl R<'_, '_> {
 			put(l, 1, ZR_ZR);
 		}
 		let cols = usize::try_from(i.columns).unwrap_or(0);
-		let (w, h) = zp::countprompt(&i.ed.lprompt, cols, 1);
+		let (w, h) = zp::countprompt(&i.ed.lprompt, cols, 1, i.ed.ls.locale_utf8);
 		self.d.lpromptwof = i32::try_from(w).unwrap_or(i32::MAX);
 		self.d.lprompth = i32::try_from(h).unwrap_or(i32::MAX);
-		let (w, h) = zp::countprompt(&i.ed.rprompt, cols, 0);
+		let (w, h) = zp::countprompt(&i.ed.rprompt, cols, 0, i.ed.ls.locale_utf8);
 		self.d.rpromptw = i32::try_from(w).unwrap_or(i32::MAX);
 		self.d.rprompth = i32::try_from(h).unwrap_or(i32::MAX);
 		if self.d.lpromptwof == self.d.winw {

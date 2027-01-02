@@ -40,7 +40,7 @@ use super::{
 	subscript, text,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::Platform,
 	pattern::zsh::Pattern,
 	store::{Attrs, IndexedArray, Key, KeyBuf, LossyKind, MiscKey, Record, Table, VarValue},
@@ -2557,14 +2557,14 @@ fn check_warn_pm(
 		return Ok(());
 	}
 	let func = state::scope_func(ex.cx.store, ex.vp, top)?.unwrap_or_default();
-	let name = BStr::new(&pm.name);
+	let name = raw(&pm.name);
+	let func = raw(&func);
 	let msg = if created {
-		format!("{pmtype} parameter {name} created globally in function {func}")
+		bformat!("{pmtype} parameter {name} created globally in function {func}")
 	} else {
-		format!("{pmtype} parameter {name} set in enclosing scope in function {func}")
+		bformat!("{pmtype} parameter {name} set in enclosing scope in function {func}")
 	};
-	ex.k
-		.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg: msg.into() });
+	ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
 	Ok(())
 }
 
@@ -3194,9 +3194,9 @@ pub(super) fn assignaparam_meta(
 					if i < 0 || (!ksh && i == 0) {
 						let mut shown = idx;
 						untokenize(&mut shown);
-						return Err(bad_subscript(format!(
+						return Err(bad_subscript(bformat!(
 							"bad subscript for direct array assignment: {}",
-							BStr::new(&unmetafy(&shown))
+							raw(&unmetafy(&shown))
 						)));
 					}
 					if !ksh {
@@ -3695,7 +3695,7 @@ pub fn unsetparam(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 		v.end = v.start + 1;
 		return v.setarrvalue(ex, vec![Vec::new()]);
 	}
-	Err(bad_subscript(format!("{}: invalid element for unset", BStr::new(&unmetafy(base)))))
+	Err(bad_subscript(bformat!("{}: invalid element for unset", raw(&unmetafy(base)))))
 }
 
 // ---- typeset hooks --------------------------------------------------------

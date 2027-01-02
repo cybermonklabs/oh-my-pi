@@ -13,7 +13,7 @@ use bstr::{BStr, BString, ByteSlice};
 
 use super::{Ctx, R, done, opts};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	signal::Signal,
 	store::{Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 	vm::{
@@ -44,9 +44,11 @@ fn name(key: TrapKey) -> String {
 	}
 }
 
+/// bash `showtrap`: the action through `sh_single_quote`, unprintable
+/// bytes as they are.
 fn print(ctx: &mut Ctx<'_, '_>, key: TrapKey, action: &[u8]) {
 	let mut line = b"trap -- ".to_vec();
-	line.extend_from_slice(&quote::single(action));
+	line.extend_from_slice(&quote::sh_single_quote(action));
 	line.push(b' ');
 	line.extend_from_slice(name(key).as_bytes());
 	line.push(b'\n');
@@ -513,26 +515,6 @@ fn zsh_name(key: TrapKey, platform: crate::bash::ids::Platform) -> String {
 	}
 }
 
-/// zsh `quotedzputs`: the text as is when nothing in it is special to the
-/// shell, else single-quoted (`'` as `'\''`).
-fn zsh_quote(text: &[u8]) -> Vec<u8> {
-	const SPECIAL: &[u8] = b"#$^*()=|{}[]`<>?~;&\n\t \\'\"";
-	if !text.is_empty() && !text.iter().any(|c| SPECIAL.contains(c)) {
-		return text.to_vec();
-	}
-	let mut out = Vec::with_capacity(text.len() + 2);
-	out.push(b'\'');
-	for &c in text {
-		if c == b'\'' {
-			out.extend_from_slice(b"'\\''");
-		} else {
-			out.push(c);
-		}
-	}
-	out.push(b'\'');
-	out
-}
-
 /// Every trap set (records and `TRAPNAL` functions), with zsh's number for
 /// ordering.
 fn zsh_traps(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(TrapKey, Record)>, super::Need> {
@@ -584,11 +566,14 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		_ => args,
 	};
 	let Some(first) = args.first() else {
+		// zsh `bin_trap` lists a trap's text through `quotedzputs`.
+		let cs = super::zsh_print::charset(ctx)?;
+		let rc = ctx.zsh_option(crate::bash::zshopt::ZshOpt::Rcquotes)?;
 		for (key, rec) in zsh_traps(ctx)? {
 			match rec {
 				Record::Trap { action, .. } => {
 					let mut line = b"trap -- ".to_vec();
-					line.extend_from_slice(&zsh_quote(&action));
+					line.extend_from_slice(&super::zsh_quote::quotedzputs(&action, rc, cs));
 					line.push(b' ');
 					line.extend_from_slice(zsh_name(key, platform).as_bytes());
 					line.push(b'\n');
@@ -619,7 +604,7 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 		for spec in specs {
 			let Some(key) = zsh_key(spec, platform) else {
-				ctx.usage(format!("undefined signal: {}", spec.as_bstr()));
+				ctx.usage(bformat!("undefined signal: {}", raw(&spec)));
 				return done(1);
 			};
 			zsh_change(ctx, key, None)?;
@@ -629,7 +614,7 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let mut status = 0;
 	for spec in &args[1..] {
 		let Some(key) = zsh_key(spec, platform) else {
-			ctx.usage(format!("undefined signal: {}", spec.as_bstr()));
+			ctx.usage(bformat!("undefined signal: {}", raw(&spec)));
 			return done(1);
 		};
 		if !zsh_change(ctx, key, Some(first.clone()))? {

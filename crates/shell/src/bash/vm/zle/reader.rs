@@ -702,7 +702,12 @@ impl Reader {
 		};
 		env.lastval = self.status;
 		let e = crate::bash::vm::builtins::zsh_prompt::promptexpand_ns(&mark, &env);
-		let (w, _) = crate::bash::vm::builtins::zsh_prompt::countprompt(&e.text, 0, -1);
+		let (w, _) = crate::bash::vm::builtins::zsh_prompt::countprompt(
+			&e.text,
+			0,
+			-1,
+			env.charset.locale_utf8,
+		);
 		let hasxn = env.term.hasxn;
 		let mut out = crate::bash::vm::builtins::zsh_prompt::strip_markers(&e.text);
 		let w = i64::try_from(w).unwrap_or(0);
@@ -769,7 +774,7 @@ impl Reader {
 			if file.is_empty() {
 				let mut m = BString::from("empty MAILPATH component: ");
 				m.extend_from_slice(entry);
-				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage { msg: m.to_string().into() });
+				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage { msg: m });
 				continue;
 			}
 			let probe = Probe::Stat { path: BString::from(file), follow: true };
@@ -930,6 +935,7 @@ impl Reader {
 			return false;
 		};
 		let owner = vp.frames.len();
+		let locale_utf8 = crate::bash::vm::locale::is_utf8(k, cx.store, vp);
 		let localhistory = self.localhistory;
 		let status = self.status;
 		let ctx = if self.cont {
@@ -962,6 +968,7 @@ impl Reader {
 		ed.histline = curhist;
 		ed.hline = hline;
 		ed.ls.localhistory = localhistory;
+		ed.ls.locale_utf8 = locale_utf8;
 		let _ = exec::selectkeymap(&z.keymaps, &mut ed, b"main", true);
 		ed.hooks.clear();
 		ed.undo = super::undo::Undo::new(&ed.line, ed.cs);

@@ -35,7 +35,7 @@ use crate::bash::{
 	fs::{Stat, StatKind},
 	host::EnvView,
 	ids::{Dialect, ModeId},
-	invocation::{Input, ShellArgs, default_path},
+	invocation::{Input, InvocationError, ShellArgs, default_path},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 };
 
@@ -94,7 +94,10 @@ pub fn start(
 	let argv = st(vp).argv.clone();
 	let args = match ShellArgs::parse(&argv) {
 		Ok(args) => args,
-		Err(err) => return reply(vp, 2, err.render(&argv[0]), err.status()),
+		Err(err) => {
+			let bytes = render_env(&err, &argv[0], env);
+			return reply(vp, 2, bytes, err.status());
+		},
 	};
 	if args.help {
 		return reply(vp, 1, args.help_text(), 0);
@@ -103,9 +106,8 @@ pub fn start(
 		return reply(vp, 1, args.version_text(), 0);
 	}
 	if args.pretty_print {
-		let diag = crate::bash::diag::Diag::Unsupported {
-			what: std::borrow::Cow::Borrowed("--pretty-print in a nested shell"),
-		};
+		let diag =
+			crate::bash::diag::Diag::Unsupported { what: "--pretty-print in a nested shell".into() };
 		k.diag(cx, vp, line, diag);
 		let s = st(vp);
 		s.status = 2;
@@ -249,7 +251,10 @@ pub fn start_script(
 	argv.extend_from_slice(st(vp).argv.get(1..).unwrap_or_default());
 	let args = match ShellArgs::parse(&argv) {
 		Ok(args) => args,
-		Err(err) => return reply(vp, 2, err.render(&argv[0]), err.status()),
+		Err(err) => {
+			let bytes = render_env(&err, &argv[0], env);
+			return reply(vp, 2, bytes, err.status());
+		},
 	};
 	let pairs = env_pairs(env);
 	let dollar0 = args.dollar0_in(&pairs);
@@ -338,6 +343,15 @@ fn past_jumps(u: &crate::bash::ir::Unit, mut pc: u32) -> u32 {
 		}
 	}
 	pc
+}
+
+/// `err` as the new shell writes it, by the locale `env` sets.
+fn render_env(err: &InvocationError, argv0: &[u8], env: &EnvView) -> Vec<u8> {
+	err.render_env(argv0, |name| {
+		env.iter()
+			.find(|(n, _)| n.as_bytes() == name)
+			.map(|(_, v)| v.as_bytes().to_vec())
+	})
 }
 
 /// The environment as name/value pairs.

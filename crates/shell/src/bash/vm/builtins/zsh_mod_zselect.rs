@@ -6,16 +6,19 @@
 //! Copyright (c) 1992-1997 Paul Falstad and the zsh development group;
 //! zselect.c Copyright (c) 2001 Peter Stephenson).
 
-use bstr::{BStr, BString};
+use bstr::BString;
 
 use super::{
 	Ctx, R, done,
 	zsh_args::{zerr, zx},
 	zsh_mod_system::{errmsg, fd_probe, set_errno, zstrtol},
 };
-use crate::bash::vm::{
-	fdprobe::{FdAnswer, FdProbe},
-	zsh::params,
+use crate::bash::{
+	diag::{bformat, raw},
+	vm::{
+		fdprobe::{FdAnswer, FdProbe},
+		zsh::params,
+	},
 };
 
 /// zselect's three fd sets, in `select(2)` order.
@@ -25,12 +28,12 @@ const FDCHAR: [u8; 3] = *b"rwe";
 /// after the message.
 fn handle_digits(ctx: &mut Ctx<'_, '_>, arg: &[u8], set: &mut Vec<i32>) -> bool {
 	if !arg.first().is_some_and(u8::is_ascii_digit) {
-		ctx.usage(format!("expecting file descriptor: {}", BStr::new(arg)));
+		ctx.usage(bformat!("expecting file descriptor: {}", raw(arg)));
 		return false;
 	}
 	let (fd, rest) = zstrtol(arg);
 	if !rest.is_empty() {
-		ctx.usage(format!("garbage after file descriptor: {}", BStr::new(rest)));
+		ctx.usage(bformat!("garbage after file descriptor: {}", raw(rest)));
 		return false;
 	}
 	let fd = fd as i32;
@@ -67,13 +70,13 @@ pub fn zselect(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				match c {
 					b'a' | b'A' => {
 						let Some(name) = opt_arg(args, &mut i, &arg, p) else {
-							ctx.usage(format!("argument expected after -{}", char::from(c)));
+							ctx.usage(bformat!("argument expected after -{}", raw(&[c])));
 							return done(1);
 						};
 						if name.first().is_some_and(u8::is_ascii_digit)
 							|| !params::isident(&name, params::wide_idents_ctx(ctx))
 						{
-							ctx.usage(format!("invalid array name: {}", BStr::new(&name)));
+							ctx.usage(bformat!("invalid array name: {}", raw(&name)));
 							return done(1);
 						}
 						if c == b'a' {
@@ -88,7 +91,7 @@ pub fn zselect(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					b'e' => which = 2,
 					b't' => {
 						let Some(t) = opt_arg(args, &mut i, &arg, p) else {
-							ctx.usage(format!("argument expected after -{}", char::from(c)));
+							ctx.usage(bformat!("argument expected after -{}", raw(&[c])));
 							return done(1);
 						};
 						if !t.first().is_some_and(u8::is_ascii_digit) {
@@ -97,7 +100,7 @@ pub fn zselect(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						}
 						let (n, rest) = zstrtol(&t);
 						if !rest.is_empty() {
-							ctx.usage(format!("garbage after -t argument: {}", BStr::new(rest)));
+							ctx.usage(bformat!("garbage after -t argument: {}", raw(rest)));
 							return done(1);
 						}
 						// Hundredths of a second.

@@ -7,7 +7,7 @@ use super::{
 	vars::{Lhs, set_value},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	fs::FileKind,
 	vm::{
 		Cx, Kernel,
@@ -146,13 +146,13 @@ pub fn digits(text: &[u8], radix: u32, max: usize) -> (u32, usize) {
 }
 
 /// bash `sh_invalidnum`: `ARG: invalid number` (octal and hex spelled out).
-pub fn invalid_number(arg: &[u8]) -> String {
+pub fn invalid_number(arg: &[u8]) -> BString {
 	let what = match arg {
 		[b'0', d, ..] if d.is_ascii_digit() => "invalid octal number",
 		[b'0', b'x', ..] => "invalid hex number",
 		_ => "invalid number",
 	};
-	format!("{}: {what}", arg.as_bstr())
+	bformat!("{}: {what}", diag::raw(&arg))
 }
 
 /// `name` or `name[subscript]` (bash `valid_identifier` /
@@ -684,7 +684,7 @@ fn read_line(
 			// Input past `EngineConfig::input_limit`, the earlier parts
 			// counted: nothing is kept, not even those parts.
 			ProbeResult::Bytes(Err(msg)) => {
-				ctx.err(Diag::Usage { msg: msg.to_string().into() });
+				ctx.err(Diag::Usage { msg });
 				return Ok((LineState::default().finish(), Ended::Eof));
 			},
 			_ => return Ok(finish_line(ctx, st, limit, Ended::Eof)),
@@ -746,7 +746,7 @@ fn count_arg(arg: &[u8]) -> Option<usize> {
 /// A `-u fd` argument: the fd, or `Err(status)` after bash's message.
 pub fn fd_arg(ctx: &mut Ctx<'_, '_>, arg: &[u8]) -> Result<i32, i32> {
 	let Some(fd) = count_arg(arg).and_then(|n| i32::try_from(n).ok()) else {
-		ctx.usage(format!("{}: invalid file descriptor specification", arg.as_bstr()));
+		ctx.usage(bformat!("{}: invalid file descriptor specification", diag::raw(&arg)));
 		return Err(1);
 	};
 	if !ctx
@@ -787,7 +787,7 @@ pub fn read(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			b'p' => prompt = Some(arg),
 			b't' => {
 				let Some(ns) = timeout_value(arg) else {
-					ctx.usage(format!("{}: invalid timeout specification", arg.as_bstr()));
+					ctx.usage(bformat!("{}: invalid timeout specification", diag::raw(&arg)));
 					return done(1);
 				};
 				timeout = Some(ns);
@@ -909,11 +909,11 @@ fn number_len(n: usize) -> usize {
 
 /// bash `print_select_list`: the menu in columns over `$COLUMNS`.
 fn select_menu(items: &[BString], columns: usize) -> Vec<u8> {
-	use std::fmt::Write as _;
+	use std::io::Write as _;
 	let n = items.len();
 	let indices_len = number_len(n);
 	let max_elem_len = items.iter().map(|i| i.chars().count()).max().unwrap_or(0) + indices_len + 4;
-	let mut out = String::new();
+	let mut out = Vec::new();
 	let cols = (columns / max_elem_len).max(1);
 	let rows = if n == 0 {
 		1
@@ -932,8 +932,10 @@ fn select_menu(items: &[BString], columns: usize) -> Vec<u8> {
 		let mut pos = 0;
 		loop {
 			let width = if pos == 0 { first_len } else { indices_len };
-			let item = items[ind].to_str_lossy();
-			let _ = write!(out, "{:>width$}) {item}", ind + 1);
+			// The item's bytes as they are (`fprintf` `%s`).
+			let item = &items[ind];
+			let _ = write!(out, "{:>width$}) ", ind + 1);
+			out.extend_from_slice(item);
 			let elem_len = item.chars().count() + width + 2;
 			ind += rows;
 			if ind >= n {
@@ -943,18 +945,18 @@ fn select_menu(items: &[BString], columns: usize) -> Vec<u8> {
 			let (mut from, to) = (pos + elem_len, pos + max_elem_len);
 			while from < to {
 				if to / 8 > from / 8 {
-					out.push('\t');
+					out.push(b'\t');
 					from += 8 - from % 8;
 				} else {
-					out.push(' ');
+					out.push(b' ');
 					from += 1;
 				}
 			}
 			pos += max_elem_len;
 		}
-		out.push('\n');
+		out.push(b'\n');
 	}
-	out.into_bytes()
+	out
 }
 
 fn scalar_of(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> Option<BString> {

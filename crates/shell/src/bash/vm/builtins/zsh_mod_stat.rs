@@ -15,6 +15,7 @@ use super::{
 	zsh_print::charset,
 };
 use crate::bash::{
+	diag::{bformat, raw, zchar_meta},
 	fs::{PwQuery, Stat, StatKind},
 	vm::{
 		fsprobe::FsReq,
@@ -72,11 +73,11 @@ pub fn stat(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 				}
 			}
 			if found > 1 {
-				ctx.usage(format!("{}: ambiguous stat element", BString::from(arg)));
+				ctx.usage(bformat!("{}: ambiguous stat element", raw(arg)));
 				return done(1);
 			}
 			if found == 0 {
-				ctx.usage(format!("{}: no such stat element", BString::from(arg)));
+				ctx.usage(bformat!("{}: no such stat element", raw(arg)));
 				return done(1);
 			}
 			// The name of a link is wanted: lstat it.
@@ -145,7 +146,7 @@ pub fn stat(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 						break;
 					},
 					_ => {
-						ctx.usage(format!("bad option: -{}", char::from(c)));
+						ctx.usage_shown(format_args!("bad option: -{}", zchar_meta(c)));
 						return done(1);
 					},
 				}
@@ -239,8 +240,8 @@ pub fn stat(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 		let st = match st {
 			Ok(st) => st,
 			Err(e) => {
-				let what = fname.map_or_else(|| fd.to_string(), |f| nice(cs, f));
-				ctx.usage(format!("{what}: {}", errmsg(&e)));
+				let what = fname.map_or_else(|| fd.to_string().into_bytes(), |f| nice(cs, f));
+				ctx.usage(bformat!("{}: {}", raw(&what), errmsg(&e)));
 				ret = 1;
 				if opt(b'f') || arrnam.is_some() {
 					break;

@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 use serde::{Deserialize, Serialize};
 
 use super::{fin, gate, load, px, save, setaparam, setsparam, warn};
 use crate::bash::{
+	diag::{bformat, raw},
 	pattern::zsh::{PatFlags, haswilds, tokenize},
 	store::MiscKey,
 	syntax::zsh::tok::{COMMA, INBRACE, OUTBRACE, metafy},
@@ -86,7 +87,7 @@ pub fn comptags(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 	let a0 = args[0].as_slice();
 	if a0.first() != Some(&b'-') || a0.len() < 2 || (a0.len() > 2 && (a0[2] != b'-' || a0.len() > 3))
 	{
-		return warn(ctx, format!("invalid argument: {}", BStr::new(a0)));
+		return warn(ctx, bformat!("invalid argument: {}", raw(a0)));
 	}
 	let level = locallevel(ctx.vp) - i64::from(a0.len() > 2);
 	if level >= MAX_TAGS {
@@ -102,7 +103,7 @@ pub fn comptags(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		b'C' | b'R' | b'S' => (1, Some(1)),
 		b'T' | b'N' => (0, Some(0)),
 		b'A' => (2, Some(3)),
-		_ => return warn(ctx, format!("invalid option: {}", BStr::new(a0))),
+		_ => return warn(ctx, bformat!("invalid option: {}", raw(a0))),
 	};
 	let n = args.len() - 1;
 	if n < min {
@@ -270,13 +271,16 @@ pub fn comptry(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 				let Some(popts) = px(ctx, &mut failed, zpattern::opts)? else {
 					return fin(1, failed);
 				};
-				if haswilds(&mut qq, &popts) || brace::hasbraces(&mut qq, braceccl) {
+				let Some(chars) = px(ctx, &mut failed, brace::chars)? else {
+					return fin(1, failed);
+				};
+				if haswilds(&mut qq, &popts) || brace::hasbraces(&mut qq, braceccl, chars) {
 					let mut blist = vec![qq];
 					let mut b = 0;
 					while b < blist.len() {
-						while brace::hasbraces(&mut blist[b], braceccl) {
+						while brace::hasbraces(&mut blist[b], braceccl, chars) {
 							let w = std::mem::take(&mut blist[b]);
-							let exp = brace::xpandbraces(&w, braceccl);
+							let exp = brace::xpandbraces(&w, braceccl, chars);
 							blist.splice(b..=b, exp).for_each(drop);
 						}
 						b += 1;
