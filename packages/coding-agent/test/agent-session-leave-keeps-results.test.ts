@@ -1187,6 +1187,44 @@ describe("a background result that a wave holds for a job still running, in the 
 		}).toEqual({ outgoing: 1, turns: 0, told: 1, waitedOutTheBound: true });
 	});
 
+	// At the stop, a released result that did not come is named unless a caller took it, by the marks of the job the
+	// release named. Before the stop, that job's row can go and another agent's job can take the id, with marks of its
+	// own: a wait that took the later job's result says nothing of the released one, and the released one taken says
+	// nothing of the later one.
+	it.each([
+		["the released result is not taken, and a wait took the later job's", false, 1],
+		["a wait took the released result, and the later job's is not taken", true, 0],
+	] as const)(
+		"is named at the stop by the marks of its own job, not of a later job that took its id: %s",
+		async (_, releasedTaken, told) => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, notices } = await start(dir.path());
+			await heldWaveResult(live, jobs);
+			const generation = jobs.getJob("job")!.generation;
+			const other = "OtherAgent";
+			// The release queues the push of "job", which does not reach the session within the leave's wait. Meanwhile
+			// its row goes (retention would; a clear does it at once), and a job of another agent takes the id.
+			const release = vi.spyOn(jobs, "releaseOwnerWaves").mockImplementation(async () => {
+				if (releasedTaken) jobs.consumeJobResults(["job"], { job: generation });
+				jobs.evictCompletedJobs({ ownerId: OWNER });
+				jobs.register("task", "later", async () => FIRST, { id: "job", ownerId: other });
+				await until(() => jobs.getJob("job")?.status === "completed");
+				if (!releasedTaken) jobs.consumeJobResults(["job"]);
+				return [{ id: "job", generation }];
+			});
+
+			expect(await live.newSession()).toBe(true);
+			await Bun.sleep(50);
+
+			expect({
+				releases: release.mock.calls.length,
+				laterHoldsTheId: jobs.getJob("job")?.ownerId === other && jobs.getJob("job")?.generation !== generation,
+				turns: mock.calls.length,
+				told: notices.filter(notice => notice === MISSED).length,
+			}).toEqual({ releases: 1, laterHoldsTheId: true, turns: 0, told });
+		},
+	);
+
 	it("stays before a clear and out of the conversation that follows it", async () => {
 		using dir = TempDir.createSync("leave-result-");
 		const { live, jobs, mock, outgoingFile } = await start(dir.path());
