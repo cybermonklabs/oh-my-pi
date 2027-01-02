@@ -409,18 +409,18 @@ describe("process-wide model clients on session dispose", () => {
 	});
 
 	it("ends a session that fails to open after the connection's teardown began as the process exit", async () => {
-		// If this regresses, a `session/new` still opening when the connection ends is closed after the teardown is
-		// done: nothing tears the process-wide state down, so the lifecycle and the model clients outlive the exit.
+		// If this regresses, a `session/new` still opening when the connection ends is ended after the teardown is
+		// done: the process exit can come first, and the session's own end then runs after it, or never.
 		using tempDir = TempDir.createSync("@pi-acp-open-after-teardown-");
 		const worker = new FakeTinyWorker();
 		vi.spyOn(titleClient, "tinyWorkerUsesMlx").mockReturnValue(false);
 		connectDaemonWorkers({ tiny: worker });
-		const opening = Promise.withResolvers<void>();
+		const opening = Promise.withResolvers<AgentSession>();
 		const failOpen = Promise.withResolvers<void>();
 		const server = await acpServer(tempDir, {
 			onCreated: session => {
 				vi.spyOn(session.sessionManager, "ensureOnDisk").mockImplementation(async () => {
-					opening.resolve();
+					opening.resolve(session);
 					await failOpen.promise;
 					throw new Error("session file not writable");
 				});
@@ -430,11 +430,24 @@ describe("process-wide model clients on session dispose", () => {
 		const tiny = titleClient.tinyTitleClient.complete(TINY_MODEL, "a request in flight at the exit");
 		const tinyRequest = await worker.nextRequest();
 		const opened = server.open();
-		await opening.promise;
+		opened.catch(() => {});
+		const session = await opening.promise;
 
-		await server.teardown();
-		failOpen.resolve();
+		let endedAtTeardown: boolean | undefined;
+		const teardown = server.teardown().then(() => {
+			endedAtTeardown = session.isDisposed;
+		});
+		try {
+			// A real wait, only for a teardown that does not wait for the open: it ends here, with the open still held
+			// in its session file's write. Nothing signals a teardown that rightly waits on.
+			await Bun.sleep(50);
+		} finally {
+			failOpen.resolve();
+		}
 		await expect(opened).rejects.toThrow();
+		await teardown;
+		// The teardown waited for the open, which ended its session before the teardown was done.
+		expect(endedAtTeardown).toBe(true);
 		worker.emit({ type: "text", id: tinyRequest.id, text: "late" });
 
 		expect(await tiny).toBeNull();
