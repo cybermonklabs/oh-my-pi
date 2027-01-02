@@ -405,7 +405,7 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			super::Chunk::Out(fd, b) => PendingWrite::new(fd, b.into()),
 			super::Chunk::Cont(id) => PendingWrite::then_continue(id),
 		};
-		ctx.vp.out.push_back(write);
+		ctx.chunks.push(super::Chunk::Out(write.fd, write.bytes.into()));
 	}
 	// The command runs as `eval` text in the new mode (zsh's `eval`:
 	// `(eval)` diagnostics, lines from 1).
