@@ -8556,7 +8556,7 @@ impl NamedWriter {
 					.map_err(|e| cannot_open(&strip_errno(&e)))?;
 				let mut writer = BlockWriter::new(file, block);
 				writer.buffer.reserve_exact(block);
-				let opened = writer.buffer.capacity();
+				let opened = 0;
 				(Target::File(writer), opened)
 			},
 		};
