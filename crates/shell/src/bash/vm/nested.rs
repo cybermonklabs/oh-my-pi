@@ -289,7 +289,7 @@ pub fn start_script(
 	};
 	// The shell it starts reads the file through `shell_getc`, which drops
 	// each NUL byte (only the first line's made it a binary file).
-	if text.contains(&0) {
+	if text.contains(&0) && !true {
 		let text: Vec<u8> = text.iter().copied().filter(|&c| c != 0).collect();
 		return launch(k, vp, cx, &new, &text, false);
 	}
