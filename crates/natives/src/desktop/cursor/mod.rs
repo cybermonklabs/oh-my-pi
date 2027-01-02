@@ -549,10 +549,11 @@ fn run(
 			// Only Windows needs to pump messages while the cursor is hidden.
 			rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
 		} else {
-			let now = Instant::now();
+			// Ask from the instant the frame was drawn at: a frame drawn just
+			// before a glide ends is followed by the end frame, not the idle wake.
 			let mut wait = motion
 				.next_wake(now)
-				.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(now));
+				.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(Instant::now()));
 			if matches!(scope, Scope::Window { .. }) {
 				// AX reports moves and resizes at the end, and does not report
 				// another app slipping between the panel and its target.
@@ -632,6 +633,9 @@ mod tests {
 		events:  Mutex<Vec<Event>>,
 		opened:  Mutex<u32>,
 		dropped: AtomicBool,
+		/// Block in the first frame strictly between these x values for this
+		/// long, as a busy compositor would.
+		stall:   Mutex<Option<((f64, f64), Duration)>>,
 	}
 
 	struct Fake {
@@ -651,6 +655,19 @@ mod tests {
 		) -> CoreResult<()> {
 			if self.fail {
 				return Err(DesktopError::window_unavailable("overlay gone"));
+			}
+			let stall = {
+				let mut stall = self.log.stall.lock();
+				match *stall {
+					Some(((low, high), delay)) if frame.x > low && frame.x < high => {
+						*stall = None;
+						Some(delay)
+					},
+					_ => None,
+				}
+			};
+			if let Some(delay) = stall {
+				thread::sleep(delay);
 			}
 			self.log.events.lock().push(Event::Show(*frame, refresh));
 			Ok(())
@@ -705,6 +722,30 @@ mod tests {
 			.collect()
 	}
 
+	/// How long a test waits for the cursor thread to draw what it expects.
+	/// The thread draws on its own schedule, which a busy host can delay by
+	/// several frames. Well under `IDLE`, so an end frame left to the idle wake
+	/// still fails.
+	const SETTLE: Duration = Duration::from_millis(500);
+
+	/// Poll `done` once a frame until it holds or `SETTLE` has passed.
+	fn eventually(done: impl Fn() -> bool) -> bool {
+		let deadline = Instant::now() + SETTLE;
+		loop {
+			if done() {
+				return true;
+			}
+			if Instant::now() >= deadline {
+				return false;
+			}
+			thread::sleep(motion::FRAME_INTERVAL);
+		}
+	}
+
+	fn lands_at(log: &Log, at: Point) -> bool {
+		shown(log).last().is_some_and(|f| (f.x, f.y) == at)
+	}
+
 	#[test]
 	fn lead_waits_for_the_glide_and_the_overlay_lands_on_the_target() {
 		let log = Arc::new(Log::default());
@@ -717,12 +758,33 @@ mod tests {
 		let glide = motion::glide_duration(600.0, MAX_LEAD);
 		assert!(waited >= glide, "input waits for the glide: {waited:?} < {glide:?}");
 		assert!(waited < glide + Duration::from_millis(150), "bounded: {waited:?}");
-		thread::sleep(motion::FRAME_INTERVAL * 3);
+		let returned = Instant::now();
+		eventually(|| lands_at(&log, (610.0, 10.0)));
 		let frames = shown(&log);
 		let last = frames.last().unwrap();
-		assert_eq!((last.x, last.y), (610.0, 10.0));
+		let after = returned.elapsed();
+		assert_eq!((last.x, last.y), (610.0, 10.0), "last frame, {after:?} after the lead returned");
 		assert!(frames.iter().any(|f| f.x > 10.0 && f.x < 610.0), "drawn in between");
 		assert_eq!(*log.opened.lock(), 1, "one overlay per session");
+	}
+
+	#[test]
+	fn a_frame_shown_past_the_glide_end_is_followed_by_the_end_frame() {
+		let log = Arc::new(Log::default());
+		// The first frame of the glide is shown only after the glide has ended.
+		let glide = motion::glide_duration(600.0, MAX_LEAD);
+		*log.stall.lock() = Some(((10.0, 610.0), glide + motion::FRAME_INTERVAL * 2));
+		let mut c = cursor(&log, true, false);
+		let (_source, token) = token();
+		c.lead((10.0, 10.0), Scope::Display, &token);
+		c.lead((610.0, 10.0), Scope::Display, &token);
+		let returned = Instant::now();
+		eventually(|| lands_at(&log, (610.0, 10.0)));
+		let frames = shown(&log);
+		let last = frames.last().unwrap();
+		let after = returned.elapsed();
+		assert!(log.stall.lock().is_none(), "a frame of the glide stalled");
+		assert_eq!((last.x, last.y), (610.0, 10.0), "last frame, {after:?} after the lead returned");
 	}
 
 	#[test]
@@ -761,11 +823,11 @@ mod tests {
 		c.lead((10.0, 10.0), Scope::Window { id: 1, pid: 42, origin: (0, 0) }, &token);
 		{
 			let _held = c.press();
-			thread::sleep(Duration::from_millis(100));
-			assert!(shown(&log).last().unwrap().press > 0.9, "held while the guard lives");
+			let pressed = eventually(|| shown(&log).last().is_some_and(|f| f.press > 0.9));
+			assert!(pressed, "held while the guard lives");
 		}
-		thread::sleep(Duration::from_millis(220));
-		assert_eq!(shown(&log).last().unwrap().press, 0.0, "released on drop");
+		let released = eventually(|| shown(&log).last().is_some_and(|f| f.press == 0.0));
+		assert!(released, "released on drop");
 		assert!(matches!(log.events.lock().first(), Some(Event::Show(_, false))));
 		// After the window moves, a gesture cleanup or click without a new
 		// point must not place the cursor back at the old screen coordinates.
@@ -803,7 +865,9 @@ mod tests {
 		let mut c = cursor(&log, false, true);
 		let (_source, token) = token();
 		c.lead((5.0, 5.0), Scope::Display, &token);
-		thread::sleep(Duration::from_millis(50));
+		// Wait for the cursor thread to record the failure and destroy the
+		// overlay.
+		eventually(|| log.dropped.load(Ordering::Acquire));
 		let started = Instant::now();
 		c.lead((900.0, 5.0), Scope::Display, &token);
 		c.click(1);
@@ -837,7 +901,7 @@ mod tests {
 		c.conceal();
 		assert_eq!(*log.opened.lock(), 0, "releases and captures never open an overlay");
 		c.track((3.0, 4.0), Scope::Display);
-		thread::sleep(Duration::from_millis(30));
+		eventually(|| *log.opened.lock() == 1);
 		assert_eq!(*log.opened.lock(), 1);
 	}
 
