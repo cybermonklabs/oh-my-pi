@@ -2291,9 +2291,6 @@ fn run_tests(host: &mut Host, library_path: &[PathBuf], args: &[OsString]) -> i3
 			}
 			let file = match read::load_file(&fs, &host.resolve(Path::new(arg))) {
 				Ok(file) => file,
-				// jq's `fopen` of a directory succeeds on Unix and its first
-				// read fails, which reads as the end of the file: no tests
-				Err(e) if e.kind() == io::ErrorKind::IsADirectory => Vec::new(),
 				Err(e) => {
 					session.report(format!("fopen: {}\n", strerror(&e)).as_bytes());
 					return 1;
