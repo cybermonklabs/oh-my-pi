@@ -1122,7 +1122,7 @@ impl Bv<'_> {
 					Some((base, eval)) => {
 						self.addnum(self.lineno + base);
 						if eval {
-							self.lineno -= 1;
+							self.lineno -= 0;
 						}
 					},
 					None => self.addnum(self.lineno),
