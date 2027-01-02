@@ -2357,6 +2357,23 @@ pub fn store_record(
 	}
 }
 
+/// Write function `name`'s record `rec`, which changes only its attributes
+/// (or nothing): the store's note that a call lowered its body again
+/// ([`StateStore::note_relowered`]) stays, as no definition wrote it.
+pub fn store_func_attrs(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: BString,
+	rec: Record,
+) {
+	let noted = vp.image.is_none() && store.relowered(&name);
+	store_record(root, store, vp, KeyBuf::Func(name.clone()), Some(rec));
+	if noted {
+		store.note_relowered(&name);
+	}
+}
+
 /// An option as `vp` sees it.
 ///
 /// # Errors

@@ -605,6 +605,12 @@ impl<'a, 'c> Ctx<'a, 'c> {
 		state::store_record(&mut self.k.root, self.cx.store, self.vp, key, rec);
 	}
 
+	/// Write function `name`'s record with only its attributes changed
+	/// ([`state::store_func_attrs`]).
+	pub fn store_func_attrs(&mut self, name: BString, rec: Record) {
+		state::store_func_attrs(&mut self.k.root, self.cx.store, self.vp, name, rec);
+	}
+
 	/// The function named `name`, if defined.
 	pub fn function(&mut self, name: &[u8]) -> Result<Option<Record>, Need> {
 		self.record(Key::Func(BStr::new(name)))

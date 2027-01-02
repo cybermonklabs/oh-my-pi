@@ -1031,7 +1031,7 @@ pub fn functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], _func: Func
 				if on == Attrs::NONE && off == Attrs::NONE && !ops.isset(b'X') {
 					print_func(ctx, &n, &r, pflags, expand, &mut out)?;
 				} else {
-					ctx.store_record(KeyBuf::Func(n.clone()), Some(apply(r)));
+					ctx.store_func_attrs(n.clone(), apply(r));
 					if check_autoload(ctx, ops, &n)? != 0 {
 						returnval = 1;
 					}
@@ -1049,7 +1049,7 @@ pub fn functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], _func: Func
 			if flagged == Attrs::NONE {
 				print_func(ctx, a, &r, pflags, expand, &mut out)?;
 			} else {
-				ctx.store_record(KeyBuf::Func(a.clone()), Some(apply(r)));
+				ctx.store_func_attrs(a.clone(), apply(r));
 				if check_autoload(ctx, ops, a)? != 0 {
 					returnval = 1;
 				}

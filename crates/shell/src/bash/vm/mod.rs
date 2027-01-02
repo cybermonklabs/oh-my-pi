@@ -1617,7 +1617,7 @@ impl Kernel {
 		}
 		let mut buf = core::mem::take(&mut self.blob_buf);
 		buf.clear();
-		let written = postcard::to_extend(unit, buf)
+		let written = frames::unit_blob(unit, buf)
 			.map_err(StoreError::Encode)
 			.and_then(|buf| {
 				let put = store.put_blob(crate::bash::store::BlobSlot::Unit(unit.id), &buf);

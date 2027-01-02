@@ -3431,10 +3431,14 @@ fn declare_functions(
 				let attrs = attrs
 					.without(off)
 					.with(on.without(Attrs::INDEXED).without(Attrs::ASSOC));
-				ctx.store_record(
-					KeyBuf::Func(name.clone()),
-					Some(Record::Func { mode, sticky, source, unit, attrs, file }),
-				);
+				ctx.store_func_attrs(name.clone(), Record::Func {
+					mode,
+					sticky,
+					source,
+					unit,
+					attrs,
+					file,
+				});
 			} else if names_only {
 				out.extend_from_slice(name);
 				// `extdebug`: the line and file it was defined in.

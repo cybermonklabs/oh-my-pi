@@ -51,6 +51,13 @@ pub struct MemStore {
 	local_bloom: Vec<[u64; 5]>,
 	blobs:       CowMap<BlobSlot, Vec<u8>>,
 	epoch:       u64,
+	/// Functions whose record was last written by a call that lowered the
+	/// body again from its text ([`StateStore::note_relowered`]): a call,
+	/// not a definition, which a session does not carry back from a fork.
+	/// Any other write of the record drops the note (the engine notes it
+	/// again after a write of the function's attributes alone). Not
+	/// serialized: it only matters while a session's fork lives.
+	relowered:   std::collections::BTreeSet<BString>,
 }
 
 /// The serialized form of a [`MemStore`]: records sorted by key (scopes
@@ -190,6 +197,24 @@ impl MemStore {
 		&self.image
 	}
 
+	/// Whether function `name`'s record was last written by a call that
+	/// lowered its body again ([`StateStore::note_relowered`]), not by a
+	/// definition.
+	pub fn relowered(&self, name: &[u8]) -> bool {
+		self.relowered.contains(name)
+	}
+
+	/// The functions [`Self::relowered`] holds.
+	pub fn relowered_names(&self) -> impl Iterator<Item = &BString> {
+		self.relowered.iter()
+	}
+
+	/// Drop function `name`'s note ([`Self::relowered`]): a definition wrote
+	/// its record, maybe the record it held.
+	pub fn drop_relowered(&mut self, name: &[u8]) {
+		self.relowered.remove(name);
+	}
+
 	/// Read a blob without the trait's `&mut`.
 	pub fn blob(&self, slot: BlobSlot) -> Option<&[u8]> {
 		self.blobs.get(&slot).map(Vec::as_slice)
@@ -258,6 +283,11 @@ impl MemStore {
 		if !fits {
 			return Err(shape(key));
 		}
+		if let Key::Func(name) = key
+			&& !self.relowered.is_empty()
+		{
+			self.relowered.remove(bytes(name));
+		}
 		match key {
 			Key::Var(name) => self.image.put_var(name, record),
 			Key::Scope(depth) => {
@@ -296,6 +326,11 @@ impl MemStore {
 
 	/// Delete the record at `key` ([`Change::Del`]).
 	fn del(&mut self, key: Key<'_>) {
+		if let Key::Func(name) = key
+			&& !self.relowered.is_empty()
+		{
+			self.relowered.remove(bytes(name));
+		}
 		match key {
 			Key::Var(name) => {
 				self.image.del_var(name);
@@ -490,6 +525,14 @@ impl StateStore for MemStore {
 	fn del_blob(&mut self, slot: BlobSlot) -> Result<(), StoreError> {
 		self.blobs.remove(&slot);
 		Ok(())
+	}
+
+	fn note_relowered(&mut self, name: &[u8]) {
+		self.relowered.insert(BString::from(name));
+	}
+
+	fn relowered(&self, name: &[u8]) -> bool {
+		self.relowered.contains(name)
 	}
 
 	fn epoch(&self) -> u64 {

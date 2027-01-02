@@ -158,7 +158,23 @@ pub fn features(
 	vp: &Vproc,
 	base: Features,
 ) -> Result<Features, StoreError> {
-	if vp.mode.dialect() == Dialect::Bash {
+	dialect_features(root, store, vp, vp.mode.dialect(), base)
+}
+
+/// [`features`] of code in `dialect`, whatever `vp`'s mode is: a function
+/// body parsed from its text before the call switches to the function's
+/// mode.
+///
+/// # Errors
+/// [`StoreError`] when an option cannot be read.
+pub fn dialect_features(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	dialect: Dialect,
+	base: Features,
+) -> Result<Features, StoreError> {
+	if dialect == Dialect::Bash {
 		return Ok(base);
 	}
 	zsh_features(root, store, vp, base)
