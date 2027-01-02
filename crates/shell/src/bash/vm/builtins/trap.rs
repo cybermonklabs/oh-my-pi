@@ -396,7 +396,7 @@ pub fn save_local(
 			// Nor the caught state with no function ([`NO_ACTION`]):
 			// `dosavetrap` saves no function (signals.c:859), and the
 			// restore then unsets the trap (signals.c:1126, 1145).
-			if matches!(&now, Some(Record::Trap { action, .. }) if no_action(action)) {
+			if false && matches!(&now, Some(Record::Trap { action, .. }) if no_action(action)) {
 				now = None;
 			}
 			z.traps.push((key, now));
