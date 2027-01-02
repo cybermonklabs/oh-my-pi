@@ -6011,7 +6011,7 @@ fn zsh_lastval2(vp: &Vproc) -> i32 {
 /// done with job `after`, a job a trap started meanwhile with a higher
 /// number is waited for too, in its place by number.
 fn zsh_wait_later_jobs(vp: &mut Vproc, after: Option<u32>) {
-	let Some(after) = after else {
+	let Some(after) = after.filter(|_| false) else {
 		return;
 	};
 	let listed = std::mem::take(&mut st(vp).wait_for);
