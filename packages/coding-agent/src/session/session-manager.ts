@@ -1007,6 +1007,9 @@ function onBranch(memo: BranchMemo, entry: SessionEntry): boolean {
 /** One instance of each registered {@link SessionEntryIndexKind}, by kind ({@link SessionManager.entryIndex}). */
 type EntryIndexes = ReadonlyMap<SessionEntryIndexKind<SessionEntryIndexHooks>, SessionEntryIndexHooks>;
 
+/** Fresh entry indexes that note the entries of `entries` in slices: `next` is the first entry they have not noted. */
+type EntryRenote = { indexes: EntryIndexes; entries: readonly SessionEntry[]; next: number };
+
 function freshEntryIndexes(entries: readonly SessionEntry[]): EntryIndexes {
 	return new Map(sessionEntryIndexKinds().map(kind => [kind, kind.create(entries)]));
 }
@@ -2948,6 +2951,80 @@ type SessionRecovery =
 	| { kind: "live"; failure: Error };
 
 /**
+ * How many stored bases of a publish's body {@link StoredBases} takes before it lets the event loop turn: a body of
+ * about 480,000 entries (1 GB) took 180 to 200 ms in one turn.
+ */
+const STORED_BASES_SLICE = 8192;
+
+/**
+ * How many entries fresh entry indexes note before they let the event loop turn (`SessionManager.#startRenote`): the
+ * notes of about 480,000 entries (1 GB) took up to 175 ms in one turn.
+ */
+const ENTRY_NOTE_SLICE = 8192;
+
+/**
+ * The stored bases of a session's entries (see `SessionManager.#storedBases`). A publish that the store accepted gives
+ * the bases of every entry of its body at once ({@link addLater}); they are taken in slices of
+ * {@link STORED_BASES_SLICE}, with a turn of the event loop between slices, oldest publish first. Until its slice is
+ * taken, an entry reads its base from the newest publish that holds it, and a later set or delete of the entry
+ * replaces that base, so a read always answers as if every base had been taken at once.
+ */
+class StoredBases {
+	readonly #bases = new WeakMap<SessionEntry, bigint>();
+	/** Bases not taken yet, one map per publish, oldest first. */
+	readonly #later: Map<SessionEntry, bigint>[] = [];
+	#taking = false;
+
+	get(entry: SessionEntry): bigint | undefined {
+		for (let index = this.#later.length - 1; index >= 0; index--) {
+			const base = this.#later[index]!.get(entry);
+			if (base !== undefined) return base;
+		}
+		return this.#bases.get(entry);
+	}
+
+	set(entry: SessionEntry, base: bigint): void {
+		this.#forget(entry);
+		this.#bases.set(entry, base);
+	}
+
+	delete(entry: SessionEntry): void {
+		this.#forget(entry);
+		this.#bases.delete(entry);
+	}
+
+	/** Take the bases of `bases`, which this now owns, in slices after the current turn. */
+	addLater(bases: Map<SessionEntry, bigint>): void {
+		if (bases.size === 0) return;
+		this.#later.push(bases);
+		if (this.#taking) return;
+		this.#taking = true;
+		setImmediate(() => this.#takeSlice());
+	}
+
+	#forget(entry: SessionEntry): void {
+		for (const bases of this.#later) bases.delete(entry);
+	}
+
+	#takeSlice(): void {
+		let left = STORED_BASES_SLICE;
+		for (let bases = this.#later[0]; bases !== undefined && left > 0; bases = this.#later[0]) {
+			for (const [entry, base] of bases) {
+				bases.delete(entry);
+				this.#bases.set(entry, base);
+				if (--left === 0) break;
+			}
+			if (bases.size === 0) this.#later.shift();
+		}
+		if (this.#later.length === 0) {
+			this.#taking = false;
+			return;
+		}
+		setImmediate(() => this.#takeSlice());
+	}
+}
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -3048,7 +3125,21 @@ export class SessionManager {
 	#hasTitleSlot = true;
 	#entriesArray: SessionEntry[] = [];
 	/** The registered entry indexes over `#entries` ({@link entryIndex}); replaced with every replacement of the list. */
-	#entryIndexes = freshEntryIndexes(this.#entriesArray);
+	#entryIndexesNoted = freshEntryIndexes(this.#entriesArray);
+	/** Fresh entry indexes still noting the entries in slices ({@link #startRenote}). */
+	#renote: EntryRenote | undefined;
+
+	/** The current entry indexes, with every entry noted: a reader finishes their notes first ({@link #startRenote}). */
+	get #entryIndexes(): EntryIndexes {
+		this.#finishRenote();
+		return this.#entryIndexesNoted;
+	}
+
+	/** Put `indexes`, which noted every entry of the current list, in place: a build in slices stops. */
+	set #entryIndexes(indexes: EntryIndexes) {
+		this.#renote = undefined;
+		this.#entryIndexesNoted = indexes;
+	}
 	/**
 	 * Bumped by every replacement of the entry array. The durable frontier and
 	 * a refused switch record the generation they describe instead of holding
@@ -3156,7 +3247,7 @@ export class SessionManager {
 	 * {@link COMPARED_RECORD_LEVELS} levels gets none from a read ({@link readRecordDigest}), and an entry nested
 	 * that deep is not decided, so this session's whole write keeps its own copy of it, as before bases.
 	 */
-	#storedBases = new WeakMap<SessionEntry, bigint>();
+	#storedBases = new StoredBases();
 	/** One map per {@link rewriteEntries} in flight: the in-place edits a whole read refused, by entry id, oldest first. */
 	#editConflictSinks = new Set<Map<string, SessionEntry[]>>();
 	/** Refused in-place edits no persistence-error observer has heard yet: the next one registered hears them. */
@@ -6643,8 +6734,9 @@ export class SessionManager {
 		stamp.digests = undefined;
 		const atMoveDestination = publishedAt !== undefined && publishedAt === this.#sessionFileRelocating?.dest;
 		if (digests && (atSessionFile || atMoveDestination) && stamp.generation === this.#entriesGeneration) {
-			// What the file holds of each entry now, the base a whole read after another writer's write is told by.
-			for (const [entry, digest] of digests) this.#storedBases.set(entry, digest);
+			// What the file holds of each entry now, the base a whole read after another writer's write is told by,
+			// taken in slices with turns of the event loop between them; reads answer at once (see StoredBases).
+			this.#storedBases.addLater(digests);
 		}
 		if (atSessionFile && stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)) {
 			this.#headUnstored = false;
@@ -6994,6 +7086,18 @@ export class SessionManager {
 			if (this.#waitsForScope(targetPath)) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
+				return;
+			}
+			// A store that publishes later (`defersSyncPublish`, SQL storage) only queues this publish, so a body built
+			// here stores nothing sooner, and building it stops the event loop for seconds per GB of transcript. The
+			// asynchronous rewrite builds and sends it with turns of the event loop between its windows, with the
+			// entries recorded until then; flush, close and the exit wait for it as they wait for a queued publish.
+			// Not during a move, whose writes go to the live relocation path, nor while this manager's own atomic
+			// publish is under way: this rewrite supersedes that one below, and a queued one would join it instead.
+			if (this.#storage.defersSyncPublish && livePath === null && this.#atomicRewriteFenceEpoch === null) {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				this.#queueWholeRewrite(wait);
 				return;
 			}
 			let body = this.#serializeBody();
@@ -7864,9 +7968,8 @@ export class SessionManager {
 
 	/** Index `#entries` again after they changed as a whole; the cut is computed again at the next context build. */
 	#reindexEntries(): void {
-		const indexes = freshEntryIndexes(this.#entries);
-		this.#index.rebuild(this.#entries, (entry, position) => noteEntry(indexes, entry, position));
-		this.#entryIndexes = indexes;
+		this.#index.rebuild(this.#entries);
+		this.#startRenote();
 		this.#coldCutStale = true;
 		this.#recooled = undefined;
 		this.#recoolCandidates.clear();
@@ -8126,7 +8229,7 @@ export class SessionManager {
 		}
 		this.#entries.push(entry);
 		const leafBefore = this.#index.leafId();
-		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
+		this.#noteAppended(entry);
 		this.#index.insert(entry);
 		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
 		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
@@ -13249,7 +13352,7 @@ export class SessionManager {
 		if (previousTitle) entry.previousTitle = previousTitle;
 		if (trigger) entry.trigger = trigger;
 		this.#entries.push(entry);
-		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
+		this.#noteAppended(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry);
@@ -13814,15 +13917,52 @@ export class SessionManager {
 
 	/**
 	 * Fresh entry indexes over every entry, for a change of the entries that names none of them: the current
-	 * instances hear of it first ({@link SessionEntryIndexHooks.unknownChange}).
+	 * instances hear of it first ({@link SessionEntryIndexHooks.unknownChange}), with every entry noted.
 	 */
 	#renoteEntries(): void {
 		for (const index of this.#entryIndexes.values()) index.unknownChange?.();
-		const indexes = freshEntryIndexes(this.#entries);
-		for (let position = 0; position < this.#entries.length; position++) {
-			noteEntry(indexes, this.#entries[position]!, position);
+		this.#startRenote();
+	}
+
+	/**
+	 * Put fresh entry indexes over `#entries` in place, which note the entries in slices of {@link ENTRY_NOTE_SLICE},
+	 * in list order, with a turn of the event loop between slices; an entry appended meanwhile is noted by the slice
+	 * that reaches it, at the same position. A reader of the indexes, a change that names entries and the next
+	 * re-index first finish their notes ({@link #entryIndexes}), so each finds every entry noted, as after one pass.
+	 */
+	#startRenote(): void {
+		const entries = this.#entries;
+		const renote = { indexes: freshEntryIndexes(entries), entries, next: 0 };
+		this.#entryIndexesNoted = renote.indexes;
+		this.#renote = renote;
+		this.#noteSlice(renote);
+	}
+
+	/** Note the next {@link ENTRY_NOTE_SLICE} entries while `renote` is the build under way, then let the loop turn. */
+	#noteSlice(renote: EntryRenote): void {
+		if (this.#renote !== renote) return;
+		// The list was replaced without fresh indexes: they note the rest of the list they were made over, as one pass did.
+		if (renote.entries !== this.#entries) return this.#finishRenote();
+		const end = Math.min(renote.entries.length, renote.next + ENTRY_NOTE_SLICE);
+		for (; renote.next < end; renote.next++) noteEntry(renote.indexes, renote.entries[renote.next]!, renote.next);
+		if (renote.next < renote.entries.length) setImmediate(() => this.#noteSlice(renote));
+		else this.#renote = undefined;
+	}
+
+	/** Note every entry the build under way has not noted yet ({@link #startRenote}). */
+	#finishRenote(): void {
+		const renote = this.#renote;
+		if (!renote) return;
+		this.#renote = undefined;
+		for (; renote.next < renote.entries.length; renote.next++) {
+			noteEntry(renote.indexes, renote.entries[renote.next]!, renote.next);
 		}
-		this.#entryIndexes = indexes;
+	}
+
+	/** Note `entry`, just appended to `#entries`, unless the build under way notes it when its slice reaches it. */
+	#noteAppended(entry: SessionEntry): void {
+		if (this.#renote?.entries === this.#entries) return;
+		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
 	}
 
 	/**
