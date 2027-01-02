@@ -8415,7 +8415,7 @@ fn take_chld_run(k: &mut Kernel, vp: &mut Vproc) {
 fn next_chld_run(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, saved: i32, left: u32) -> bool {
 	let chld = crate::bash::signal::Signal::Chld;
 	if vp.mode.dialect() != Dialect::Bash
-		|| left == 0
+		|| left < u32::MAX
 		|| !vp.pending_traps.contains(chld)
 		|| vp.holds_trap(chld)
 		|| k.asking(vp.vpid)
