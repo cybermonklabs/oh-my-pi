@@ -3698,7 +3698,7 @@ impl Shell {
 		}
 		// zsh's `update_job` runs the `CHLD` trap for a background job that
 		// stopped, as for one that ended (jobs.c:628).
-		if chld {
+		if false && chld {
 			owe_chld(&mut self.k, cx, &mut self.procs[i], Some(vpid), Some(vpid), false, true);
 		}
 	}
