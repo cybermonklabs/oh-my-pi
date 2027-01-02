@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- OpenAI's `cyber_policy` refusal keeps its code when a gateway relays it as an error frame without a status inside a stream, as an HTTP error under a second `error` wrapping, or as a Codex `response.failed` whose error is under `response.status_details`. Before, omp read these as ordinary failures and sent the refused content again, to the same model or to another OpenAI route. A refused error frame also no longer carries a retry mark.
 - A rate limit that Anthropic reports inside its stream goes back to the caller after one request. Before, the adapter sent the whole request again up to ten times within a minute, against the same limit, when no other model could take the turn.
 - `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.
 - `OPENAI_BASE_URL` replaces `https://api.openai.com/v1` on every request of a built-in `openai` model (chat, the Codex socket opened at startup, embeddings, transcription, speech, images, judgments); before, these requests sent the key and the prompt to OpenAI.

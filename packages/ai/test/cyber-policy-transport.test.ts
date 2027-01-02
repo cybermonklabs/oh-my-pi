@@ -222,3 +222,94 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		expect(AIError.is(result.id, AIError.Flag.AccountPolicy)).toBe(false);
 	});
 });
+
+/** A LiteLLM gateway's relay of a failure: its wording reads as a transient server fault, whatever code it carries. */
+const RELAYED = "litellm.InternalServerError: OpenAIException - Request rejected.";
+
+describe("the cyber_policy code in the shapes a gateway relays it in", () => {
+	const model = createCodexModel("gpt-6-sol", { preferWebsockets: false });
+
+	// An error frame inside a stream, with and without a retryable status. The refusal's code rides on the error and
+	// the refusal carries no retry mark; the twin with an ordinary code keeps its retry mark, as before.
+	it.each([
+		["without a status: a refusal", { code: "cyber_policy", message: RELAYED }, true],
+		["without a status: an ordinary server error", { code: "server_error", message: RELAYED }, false],
+		["with a 503 status: a refusal", { code: "cyber_policy", status: 503, message: RELAYED }, true],
+		[
+			"with a 429 status: an ordinary rate limit",
+			{ code: "rate_limit_exceeded", status: 429, message: RELAYED },
+			false,
+		],
+	])("an error frame in a stream %s", (_label, error, refusal) => {
+		const failure = AIError.createInBandProviderError({ type: "error", error });
+		if (!failure) throw new Error("Expected the frame to read as an in-band failure");
+
+		expect(AIError.isCyberPolicyRefusal(failure)).toBe(refusal);
+		if (refusal) expect(failure).toMatchObject({ code: "cyber_policy" });
+		// The retry mark the frame reader attaches to the error itself.
+		const mark = "errorId" in failure && typeof failure.errorId === "number" ? failure.errorId : undefined;
+		expect(AIError.is(mark, AIError.Flag.Transient)).toBe(!refusal);
+		expect(AIError.retriable(AIError.classify(failure))).toBe(!refusal);
+		expect(AIError.isProviderRetryableError(failure)).toBe(!refusal);
+	});
+
+	// An HTTP error a gateway wraps a second time: OpenAI's error, code and all, sits under the gateway's own.
+	it.each([
+		["refusal", 1, 500, { code: "cyber_policy", message: "Request rejected." }, true],
+		["ordinary overload", 3, 503, { code: "server_is_overloaded", message: "The server is overloaded." }, false],
+	])("the OpenAI wire sends a doubly wrapped %s %d time(s)", async (_label, expected, status, inner, refusal) => {
+		let attempts = 0;
+		const fetch = mockFetch(() => {
+			attempts++;
+			return Response.json(
+				{ error: { message: "Upstream request failed", error: inner } },
+				{ status, headers: { "retry-after-ms": "1" } },
+			);
+		});
+
+		const error = await postOpenAIStream({
+			url: "https://gateway.local/v1/responses",
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			fetch,
+			maxAttempts: 3,
+		}).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect(attempts).toBe(expected);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(refusal);
+		if (refusal) expect(error).toMatchObject({ code: "cyber_policy" });
+	});
+
+	// A Codex `response.failed` whose error sits in `response.status_details.error`. The refusal is one; the twin is no
+	// refusal and is handled as before (the Codex transport does not replay this shape on the base either).
+	it.each([
+		["a refusal", "cyber_policy", true],
+		["an ordinary overload", "server_is_overloaded", false],
+	])("a Codex failure with its error under response.status_details: %s", async (_label, code, refusal) => {
+		const event = {
+			type: "response.failed",
+			response: { status: "failed", status_details: { error: { code, message: "Request rejected." } } },
+		};
+		const { requests, fetch } = codexFetch(
+			() =>
+				new Response(`data: ${JSON.stringify(event)}\n\n`, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+		);
+
+		const result = await streamOpenAICodexResponses(model, context, {
+			apiKey: codexToken(`acct-status-details-${code}`),
+			fetch,
+		}).result();
+
+		expect(requests()).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(AIError.isCyberPolicyRefusal(result)).toBe(refusal);
+		expect(AIError.is(result.errorId, AIError.Flag.ContentBlocked)).toBe(refusal);
+	});
+});
