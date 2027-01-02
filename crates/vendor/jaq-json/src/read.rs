@@ -17,6 +17,12 @@ pub use literal::number;
 /// `Exceeds depth limit for parsing`.
 pub const MAX_DEPTH: usize = 10_000;
 
+/// The most room the parser's token keeps from one token to the next. A
+/// longer token gives its buffer to the string it decodes to, or frees it,
+/// so what the parser holds between values does not grow with the longest
+/// token it has read.
+const TOKEN_KEPT: usize = 4096;
+
 /// A parse error, displayed as jq's message.
 #[derive(Clone, Debug)]
 pub struct Error(String);
@@ -197,7 +203,7 @@ impl Parser {
         self.output = None;
         self.next = None;
         self.stack.clear();
-        self.token.clear();
+        self.clear_token();
         self.st = State::Normal;
     }
 
@@ -635,11 +641,34 @@ impl Parser {
         self.last_seen = if self.path.is_empty() { LastSeen::None } else { LastSeen::Value };
     }
 
+    /// Decode the string token in its own buffer, so its text and the string
+    /// are not held twice. A short string is copied out of it, and the
+    /// buffer stays for the next token; a longer one takes the buffer, cut
+    /// to its length. Invalid UTF-8 is replaced in a copy made at the
+    /// length it decodes to ([`utf8::lossy`]), beside that buffer.
     fn found_string(&mut self) -> Result<(), Msg> {
-        let s = unescape(&self.token)?;
-        self.value(Val::utf8_str(utf8::lossy(s)))?;
-        self.token.clear();
-        Ok(())
+        let len = unescape(&mut self.token)?;
+        self.token.truncate(len);
+        let s = if self.token.capacity() <= TOKEN_KEPT {
+            let s = self.token.clone();
+            self.token.clear();
+            s
+        } else {
+            let mut s = core::mem::take(&mut self.token);
+            s.shrink_to_fit();
+            s
+        };
+        self.value(Val::utf8_str(utf8::lossy(s)))
+    }
+
+    /// Empty the token for the next one, keeping its buffer up to
+    /// [`TOKEN_KEPT`] bytes.
+    fn clear_token(&mut self) {
+        if self.token.capacity() > TOKEN_KEPT {
+            self.token = Vec::new();
+        } else {
+            self.token.clear();
+        }
     }
 
     fn check_literal(&mut self) -> Result<(), Msg> {
@@ -664,7 +693,7 @@ impl Parser {
             let n = number(&self.token[..end]).ok_or("Invalid numeric literal")?;
             self.value(Val::Num(n))?;
         }
-        self.token.clear();
+        self.clear_token();
         Ok(())
     }
 }
@@ -673,30 +702,35 @@ fn unhex4(hex: &[u8]) -> Option<u32> {
     hex.iter().try_fold(0, |acc, &c| Some((acc << 4) | char::from(c).to_digit(16)?))
 }
 
-/// The bytes of a string token, with its escapes resolved (`found_string`).
-fn unescape(token: &[u8]) -> Result<Vec<u8>, Msg> {
-    let mut out = Vec::with_capacity(token.len());
-    let mut i = 0;
+/// Resolve the escapes of the string token `token` in place (`found_string`):
+/// the bytes it stands for are written over its start, and their count is
+/// returned. No escape stands for more bytes than it is written with, so
+/// what is written never passes what is still to read.
+fn unescape(token: &mut [u8]) -> Result<usize, Msg> {
+    let (mut i, mut w) = (0, 0);
+    // the bytes of a `\u` escape, only allocated for a string that has one
+    let mut encoded = Vec::new();
     while let Some(&c) = token.get(i) {
         i += 1;
         if c != b'\\' {
             if c < 0x20 {
                 return Err("Invalid string: control characters from U+0000 through U+001F must be escaped");
             }
-            out.push(c);
+            token[w] = c;
+            w += 1;
             continue;
         }
         let Some(&c) = token.get(i) else {
             return Err("Expected escape character at end of string");
         };
         i += 1;
-        match c {
-            b'\\' | b'"' | b'/' => out.push(c),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0c),
-            b't' => out.push(b'\t'),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
+        let byte = match c {
+            b'\\' | b'"' | b'/' => c,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'r' => b'\r',
             b'u' => {
                 let hex = token.get(i..i + 4).ok_or("Invalid \\uXXXX escape")?;
                 let mut codepoint = unhex4(hex).ok_or("Invalid characters in \\uXXXX escape")?;
@@ -712,20 +746,38 @@ fn unescape(token: &[u8]) -> Result<Vec<u8>, Msg> {
                     codepoint = 0x10000 + (((codepoint - 0xd800) << 10) | (low - 0xdc00));
                 }
                 // a lone low surrogate is encoded as is and replaced later
-                utf8::encode(codepoint, &mut out);
+                encoded.clear();
+                utf8::encode(codepoint, &mut encoded);
+                token[w..w + encoded.len()].copy_from_slice(&encoded);
+                w += encoded.len();
+                continue;
             }
             _ => return Err("Invalid escape"),
-        }
+        };
+        token[w] = byte;
+        w += 1;
     }
-    Ok(out)
+    Ok(w)
 }
 
 /// Parse a text that must hold exactly one value, as jq's `jv_parse_sized`
 /// (`fromjson`, `--argjson`, `--jsonargs`); errors end in `(while parsing '<text>')`.
 pub fn parse_single(text: &[u8]) -> Result<Val, Error> {
+    parse_one(text).map_err(|Error(msg)| {
+        // jq prints the text as a C string, which ends at a NUL
+        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        let text = String::from_utf8_lossy(&text[..end]);
+        Error(format!("{msg} (while parsing '{text}')"))
+    })
+}
+
+/// [`parse_single`] with the parser's error alone, without `(while parsing
+/// '<text>')`, which holds a copy of all of the text: for a caller that does
+/// not show the error.
+pub fn parse_one(text: &[u8]) -> Result<Val, Error> {
     let mut parser = Parser::new(Flags::default());
     parser.set_buf(text, false);
-    let result = match parser.next(text) {
+    match parser.next(text) {
         Some(Ok(v)) => match parser.next(text) {
             Some(Ok(_)) => Err(Error("Unexpected extra JSON values".into())),
             Some(Err(e)) => Err(e),
@@ -733,13 +785,7 @@ pub fn parse_single(text: &[u8]) -> Result<Val, Error> {
         },
         Some(Err(e)) => Err(e),
         None => Err(Error("Expected JSON value".into())),
-    };
-    result.map_err(|Error(msg)| {
-        // jq prints the text as a C string, which ends at a NUL
-        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
-        let text = String::from_utf8_lossy(&text[..end]);
-        Error(format!("{msg} (while parsing '{text}')"))
-    })
+    }
 }
 
 /// The values of a complete input held in one buffer, ending after the first error.
