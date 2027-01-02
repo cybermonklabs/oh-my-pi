@@ -275,9 +275,15 @@ loopback base URL alone does not lift the first-event deadline.
 
 A pre-response timer is cleared once the HTTP attempt settles; it is not an
 absolute deadline on an actively streaming body. Retries arm a fresh timer.
-The Anthropic Messages adapter gives the budget its pre-response timer did not
-use to the event iterator, so the response headers and the first event share
-one first-event bound; the iterator drops it at the first progress event.
+The Anthropic Messages adapter keeps its pre-response timer running through the
+caller's `onResponse` hook and gives what is left to the event iterator, so the
+response headers, the hook and the first event share one first-event bound; the
+iterator drops it at the first progress event. A Bedrock Converse turn keeps a
+timer with the shared watchdog's first-event bound until the server's first
+frame, so a caller of the provider export does not wait forever on headers and
+a silent body. The shared watchdog does not count the `start` event a provider
+pushes before its request; Converse pushes its `start` on the server's
+`messageStart` and marks it (`markUpstreamStart`), and that one counts.
 
 ## Backpressure boundaries
 

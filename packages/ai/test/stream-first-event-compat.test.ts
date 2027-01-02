@@ -113,6 +113,18 @@ function sseBytes(events: readonly Record<string, unknown>[]): Uint8Array {
 	);
 }
 
+/** An `onResponse` hook that returns `ms` later on the fake clock. */
+function hookReturningAfter(ms: number): () => Promise<void> {
+	return () => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, ms);
+		return promise;
+	};
+}
+
+/** An `onResponse` hook that never returns. */
+const hookNeverReturning = (): Promise<void> => Promise.withResolvers<void>().promise;
+
 interface LateHeadersServer {
 	/** When the server sends its response headers, in ms after the request. */
 	headersAtMs: number;
@@ -123,14 +135,20 @@ interface LateHeadersServer {
 
 /**
  * Sends one request (no provider retry) through the real client to a server that answers as `server` says, on a fake
- * clock. `headers()` moves the clock to the headers and waits until the stream reads the body; `at(ms)` moves it to
- * `ms` after the request and returns the stream result once it has settled; `end()` aborts and returns the result.
+ * clock. `headers()` moves the clock to the headers and waits until the stream reads the body, or until it calls
+ * `onResponse`; `at(ms)` moves it to `ms` after the request and returns the stream result once it has settled;
+ * `cancel()` aborts as the caller; `end()` aborts and returns the result.
  */
-async function lateHeadersRequest(testModel: Model<"anthropic-messages">, server: LateHeadersServer) {
+async function lateHeadersRequest(
+	testModel: Model<"anthropic-messages">,
+	server: LateHeadersServer,
+	onResponse?: () => Promise<void>,
+) {
 	vi.useFakeTimers();
 	const controller = new AbortController();
 	let fetches = 0;
 	let bodyRead = false;
+	let responded = false;
 	const abortError = () => new DOMException("The operation was aborted.", "AbortError");
 	const fetch: FetchImpl = (_input, init) => {
 		fetches++;
@@ -165,6 +183,14 @@ async function lateHeadersRequest(testModel: Model<"anthropic-messages">, server
 		client,
 		signal: controller.signal,
 		maxHttpAttempts: 1,
+		...(onResponse
+			? {
+					onResponse: async () => {
+						responded = true;
+						await onResponse();
+					},
+				}
+			: {}),
 	}).result();
 	void resultPromise.then(message => {
 		settled = message;
@@ -180,13 +206,16 @@ async function lateHeadersRequest(testModel: Model<"anthropic-messages">, server
 	return {
 		async headers(): Promise<void> {
 			advanceTo(server.headersAtMs);
-			for (let i = 0; i < 10_000 && !bodyRead; i++) await Promise.resolve();
-			expect(bodyRead).toBe(true);
+			for (let i = 0; i < 10_000 && !bodyRead && !responded; i++) await Promise.resolve();
+			expect(bodyRead || responded).toBe(true);
 		},
 		async at(ms: number): Promise<AssistantMessage | undefined> {
 			advanceTo(ms);
 			for (let i = 0; i < 10_000 && settled === undefined; i++) await Promise.resolve();
 			return settled;
+		},
+		cancel(): void {
+			controller.abort();
 		},
 		async end(): Promise<AssistantMessage> {
 			controller.abort();
@@ -295,6 +324,38 @@ describe("anthropic first-event budget across late response headers", () => {
 			events: textEvents("in time"),
 			eventsAtMs: 119_999,
 		});
+		await request.headers();
+		const result = await request.at(119_999);
+		expect(result?.stopReason).toBe("stop");
+	});
+
+	// The caller's `onResponse` hook runs between the headers and the first event, inside the same budget.
+	it.each([
+		["a 45 s", hookReturningAfter(45_000)],
+		["a never-settling", hookNeverReturning],
+	] as const)("ends an attempt at the bound while %s response hook runs after late headers", async (_case, hook) => {
+		const request = await lateHeadersRequest(configuredAnthropic(compat), { headersAtMs: 119_999 }, hook);
+		await request.headers();
+		expect(await request.at(119_999)).toBeUndefined();
+		const result = await request.at(120_000);
+		expect(result?.stopReason).toBe("error");
+		expect(result?.errorMessage).toBe(FIRST_EVENT_TIMEOUT);
+	});
+
+	it("ends an attempt the caller cancels while the response hook runs", async () => {
+		const request = await lateHeadersRequest(configuredAnthropic(compat), { headersAtMs: 1_000 }, hookNeverReturning);
+		await request.headers();
+		request.cancel();
+		expect((await request.at(1_000))?.stopReason).toBe("aborted");
+	});
+
+	// Control: what the headers and the hook leave of the budget still covers a first event inside the bound.
+	it("streams an answer whose first event comes inside the bound after late headers and a 30 s response hook", async () => {
+		const request = await lateHeadersRequest(
+			configuredAnthropic(compat),
+			{ headersAtMs: 60_000, events: textEvents("in time"), eventsAtMs: 119_999 },
+			hookReturningAfter(30_000),
+		);
 		await request.headers();
 		const result = await request.at(119_999);
 		expect(result?.stopReason).toBe("stop");

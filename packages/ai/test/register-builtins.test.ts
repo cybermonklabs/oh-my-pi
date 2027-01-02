@@ -185,6 +185,26 @@ describe("register-builtins lazy streams", () => {
 		expect(await stream.result()).toMatchObject({ stopReason: "aborted", errorMessage: "Request was aborted" });
 	});
 
+	// Control: a `start` pushed before the request went out (what every provider but Converse pushes) is not the
+	// server's first event, so the shorter idle timeout does not take over from the first-event deadline.
+	it("keeps the first-event deadline over a start the provider pushes before any server event", async () => {
+		vi.useFakeTimers();
+		const provider = stalledProvider(false);
+		const result = streamBedrock(createModel(), baseContext, {
+			streamFirstEventTimeoutMs: 1_000,
+			streamIdleTimeoutMs: 20,
+		}).result();
+		await provider.parked;
+		vi.advanceTimersByTime(999);
+		for (let i = 0; i < 100; i++) await Promise.resolve();
+		expect(provider.signal?.aborted).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(await result).toMatchObject({
+			stopReason: "error",
+			errorMessage: "Provider stream timed out while waiting for the first event",
+		});
+	});
+
 	it.each([true, false])(
 		"restores a full but finite idle budget once local work settles (replies=%s)",
 		async replies => {

@@ -9,6 +9,7 @@ import { withEnv } from "./helpers";
 import {
 	BEDROCK_TEST_CONTEXT,
 	bedrockAnthropicChunkEvent,
+	bedrockEvent,
 	bedrockHappyPathFrames,
 	bedrockStreamExceptionFrame,
 	bedrockTestModel,
@@ -118,6 +119,50 @@ function gatedFetch(chunks: Uint8Array[] = [], { status = 200, respond = true, a
 		cancelled: cancelled.promise,
 		resume: () => resume(),
 	};
+}
+
+/**
+ * Fetch whose response body the test feeds: the headers come at once, `send` enqueues frames when the test says, and
+ * the request's abort errors the body. `reading` settles once the provider waits on the body.
+ */
+function drivenFetch() {
+	const requestSignal = Promise.withResolvers<AbortSignal>();
+	const reading = Promise.withResolvers<void>();
+	let body: ReadableStreamDefaultController<Uint8Array> | undefined;
+	const fetch = withPreconnect(async (_input, init) => {
+		const signal = init?.signal;
+		if (!signal) throw new Error("Expected Bedrock request signal");
+		requestSignal.resolve(signal);
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				start(controller) {
+					body = controller;
+					signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+				},
+				pull() {
+					reading.resolve();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		return new Response(stream, { headers: EVENTSTREAM_HEADERS });
+	});
+	return {
+		fetch,
+		requestSignal: requestSignal.promise,
+		reading: reading.promise,
+		send(...frames: Uint8Array[]): void {
+			for (const frame of frames) body?.enqueue(frame);
+		},
+		close(): void {
+			body?.close();
+		},
+	};
+}
+
+/** Lets the stream's pending reads and pushes run. */
+async function drain(): Promise<void> {
+	for (let i = 0; i < 1000; i++) await Promise.resolve();
 }
 
 const SIGNED_TOOL_CHANGES: Body[] = [
@@ -683,6 +728,51 @@ describe("Bedrock native compaction transport", () => {
 			expect((await pending.result()).stopReason).toBe("aborted");
 		}));
 
+	// Converse pushes its `start` on the server's `messageStart`: the server has answered, so a short gap after it is
+	// the idle timeout's to bound, not the first-event deadline's.
+	it("takes the start a Converse turn pushes on the server's messageStart as the first event", () =>
+		withFakeTimers(async () => {
+			const server = drivenFetch();
+			const pending = streamBedrockWatched(bedrockTestModel(), BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: server.fetch,
+				streamFirstEventTimeoutMs: 120_000,
+				streamIdleTimeoutMs: 60_000,
+			});
+			const signal = await server.requestSignal;
+			await server.reading;
+			vi.advanceTimersByTime(119_999);
+			await drain();
+			const [messageStart, ...rest] = bedrockHappyPathFrames();
+			server.send(messageStart!);
+			await drain();
+			vi.advanceTimersByTime(2);
+			await drain();
+			expect(signal.aborted).toBe(false);
+			server.send(...rest);
+			server.close();
+			const result = await pending.result();
+			expect(result.stopReason).toBe("stop");
+			expect(result.content).toMatchObject([{ type: "text", text: "hi" }]);
+		}));
+
+	// A caller of the provider export has no shared watchdog: the provider's own timer must cover the silent body.
+	it("ends a direct Converse turn whose body stays silent at the model's first-event compat", () =>
+		withFakeTimers(async () => {
+			const model = bedrockTestModel({
+				compat: { streamFirstEventTimeoutMs: 120_000, streamIdleTimeoutMs: 60_000 },
+			});
+			const stalled = gatedFetch();
+			const pending = streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: stalled.fetch,
+			});
+			const signal = await stalled.requestSignal;
+			await stalled.idleRead;
+			expectAbortsAfter(signal, 120_000);
+			expect((await pending.result()).stopReason).toBe("error");
+		}));
+
 	it.each([
 		["first-event", [], { streamFirstEventTimeoutMs: 20, streamIdleTimeoutMs: 0 }],
 		[
@@ -715,17 +805,18 @@ describe("Bedrock native compaction transport", () => {
 		expect((await pending.result()).stopReason).toBe("aborted");
 	});
 
+	// Control: once the server's first frame arrived, the first-event deadline no longer applies.
 	it("continues an ordinary Converse stream beyond its first-event deadline", async () => {
 		vi.useFakeTimers();
 		try {
-			const paused = gatedFetch();
+			const paused = gatedFetch([bedrockEvent("messageStart", '{"role":"assistant"}')]);
 			const pending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
 				bearerToken: "bedrock-test-token",
 				fetch: paused.fetch,
 				streamFirstEventTimeoutMs: 20,
 			});
 			const signal = await paused.requestSignal;
-			await paused.bodyRead;
+			await paused.idleRead;
 			vi.advanceTimersByTime(100);
 			expect(signal.aborted).toBe(false);
 			paused.resume();

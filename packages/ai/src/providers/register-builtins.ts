@@ -12,6 +12,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
+	isUpstreamStart,
 	iterateWithIdleTimeout,
 	onRequestHeld,
 } from "../utils/idle-iterator";
@@ -166,7 +167,11 @@ function forwardStream<TApi extends Api>(
 				// item would flip the watchdog from `firstItemTimeoutMs` to the much shorter
 				// `idleTimeoutMs` while we're still legitimately waiting on the model's
 				// first response (slow first-token from reasoning models, cold proxies, etc.).
-				isProgressItem: event => (event as AssistantMessageEvent).type !== "start",
+				// A provider that pushes its `start` only on the server's first event (Bedrock
+				// Converse, on `messageStart`) marks it, and that one counts: the server has
+				// answered, so the first-event deadline is over.
+				isProgressItem: event =>
+					(event as AssistantMessageEvent).type !== "start" || isUpstreamStart(event as AssistantMessageEvent),
 				localWork: target,
 			});
 

@@ -88,7 +88,7 @@ import {
 	resolveCacheRetention,
 	systemPromptCacheAnchor,
 } from "../utils";
-import { createAbortSourceTracker } from "../utils/abort";
+import { createAbortSourceTracker, raceWithSignal } from "../utils/abort";
 import {
 	clearStreamingPartialJson,
 	copyPerCallContextMessage,
@@ -2548,6 +2548,8 @@ const streamAnthropicOnce = (
 				let streamedReplayUnsafeContent = false;
 				// Settled however the attempt ends, so an errored or aborted stream cannot keep its record open.
 				let armedKeepalive: { sessionId: string; requestId: string } | undefined;
+				// Disarmed where the first-event wait hands over to the event iterator, or however the attempt fails.
+				let disarmRequestTimer: (() => number) | undefined;
 
 				try {
 					let sawMessageStop = false;
@@ -2559,10 +2561,9 @@ const streamAnthropicOnce = (
 						markUnusableEnvelope();
 						reportAnthropicEnvelopeAnomaly(detail);
 					};
-					// One budget bounds the wait for the response headers and then for the first event: the event
-					// iterator gets what the headers left, not a fresh budget, and drops it at the first progress event.
+					// One budget bounds the wait for the response headers, then the response hook, then the first event:
+					// the event iterator gets what is left, not a fresh budget, and drops it at the first progress event.
 					let firstEventBudgetMs = firstEventTimeoutMs;
-					let disarmRequestTimer: (() => number) | undefined;
 					if (requestTimeoutMs !== undefined) {
 						disarmRequestTimer = armRequestTimer(
 							activeAbortTracker.requestSignal,
@@ -2585,10 +2586,6 @@ const streamAnthropicOnce = (
 							throw firstEventTimeoutAbortError;
 						}
 						throw error;
-					} finally {
-						const leftMs = disarmRequestTimer?.();
-						// Never 0, which the iterator reads as no deadline: a spent budget ends the wait at the next tick.
-						if (leftMs !== undefined) firstEventBudgetMs = Math.max(1, leftMs);
 					}
 					const { response, requestId, recordsRawSseEvents } = streamResponse;
 					capture = streamResponse.capture;
@@ -2615,11 +2612,18 @@ const streamAnthropicOnce = (
 						}
 					}
 					output.requestId = requestId ?? undefined;
-					await notifyProviderResponse(options, response, sourceModel, requestId);
+					// The budget runs on through the caller's hook, and its end (or the caller's abort) ends the wait.
+					await raceWithSignal(
+						notifyProviderResponse(options, response, sourceModel, requestId),
+						activeAbortTracker.requestSignal,
+					);
 					if (slowMode) {
 						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
 						if (slowSignal) slowMode.observe(slowSignal, slowLane);
 					}
+					const leftMs = disarmRequestTimer?.();
+					// Never 0, which the iterator reads as no deadline: a spent budget ends the wait at the next tick.
+					if (leftMs !== undefined) firstEventBudgetMs = Math.max(1, leftMs);
 					let sawEvent = false;
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
@@ -3102,6 +3106,7 @@ const streamAnthropicOnce = (
 					}
 					break;
 				} catch (streamError) {
+					disarmRequestTimer?.();
 					capture?.discard();
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
 					if (transport) {

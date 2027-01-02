@@ -1,5 +1,6 @@
 import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import type { AssistantMessageEvent } from "../types";
 import type { LocalWorkSource } from "./event-stream";
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
@@ -199,6 +200,23 @@ export function armRequestTimer(
 		if (holds === 0) remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt));
 		return remainingMs;
 	};
+}
+
+/** The `start` events providers pushed on the server's first event rather than before the request went out. */
+const upstreamStartEvents = new WeakSet<AssistantMessageEvent>();
+
+/**
+ * Marks `event`, a `start` a provider pushes only once the server's first event arrived, as progress for the shared
+ * stream watchdog, which otherwise reads every `start` as the one providers push before they send the request.
+ */
+export function markUpstreamStart(event: Extract<AssistantMessageEvent, { type: "start" }>): AssistantMessageEvent {
+	upstreamStartEvents.add(event);
+	return event;
+}
+
+/** Whether a provider marked `event` with `markUpstreamStart`. */
+export function isUpstreamStart(event: AssistantMessageEvent): boolean {
+	return upstreamStartEvents.has(event);
 }
 
 export interface IdleTimeoutIteratorOptions {

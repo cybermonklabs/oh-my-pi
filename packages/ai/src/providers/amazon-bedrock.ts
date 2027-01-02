@@ -50,7 +50,12 @@ import {
 } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
-import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
+import {
+	armPreResponseTimeout,
+	getStreamFirstEventTimeoutMs,
+	getStreamIdleTimeoutMs,
+	markUpstreamStart,
+} from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
@@ -305,16 +310,14 @@ async function sendBedrockRequest(
 	// the global default; a compaction request summarizes a whole history before
 	// streaming, so it waits as long as the model's idle window allows. A
 	// first-event bound in the model's compat applies to both, floored by the idle
-	// window as the shared watchdog floors it.
-	const compatFirstEventTimeoutMs = model.compat.streamFirstEventTimeoutMs;
+	// window as the shared watchdog floors it. A Converse turn also guards its
+	// wait for the first frame (see `streamBedrock`).
 	const firstEventTimeoutMs =
-		options.streamFirstEventTimeoutMs ??
-		(endpoint === "converse-stream" && compatFirstEventTimeoutMs === undefined
+		endpoint === "converse-stream" &&
+		options.streamFirstEventTimeoutMs === undefined &&
+		model.compat.streamFirstEventTimeoutMs === undefined
 			? getStreamFirstEventTimeoutMs()
-			: getStreamFirstEventTimeoutMs(
-					options.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs),
-					compatFirstEventTimeoutMs,
-				));
+			: bedrockFirstEventTimeoutMs(model, options);
 	const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
 	let response: Response;
 	let responseBody: string | undefined;
@@ -338,6 +341,23 @@ async function sendBedrockRequest(
 		watchdog.clear();
 	}
 	return { response, responseBody };
+}
+
+/**
+ * The first-event bound the shared stream watchdog gives a Bedrock model: the caller's option, else the environment,
+ * else the model's compat or the built-in default, floored by the idle timeout.
+ */
+function bedrockFirstEventTimeoutMs(
+	model: Model<"bedrock-converse-stream">,
+	options: BedrockOptions,
+): number | undefined {
+	return (
+		options.streamFirstEventTimeoutMs ??
+		getStreamFirstEventTimeoutMs(
+			options.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs),
+			model.compat.streamFirstEventTimeoutMs,
+		)
+	);
 }
 
 function inferRegionFromBedrockArn(modelId: string): string | undefined {
@@ -930,6 +950,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let sentMaxTokens: number | undefined;
 		const region = resolveBedrockRegion(model, options);
+		// Bounds one attempt's wait for the response headers and then for the server's first frame.
+		let firstEventWatch: { signal: AbortSignal | undefined; clear: () => void } | undefined;
 
 		try {
 			const base = resolveBedrockBaseUrl(model, region);
@@ -1002,8 +1024,20 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					url: resolveBedrockRequestUrl(model, base, "converse-stream").url,
 					body: commandInput,
 				};
-				({ response } = await sendBedrockRequest(model, options, region, base, commandInput, "converse-stream"));
+				// One budget, the one the shared stream watchdog applies, bounds the wait for the headers and then
+				// for the first frame: a caller of this export has no other guard against a body held open and silent.
+				firstEventWatch = armPreResponseTimeout(options.signal, bedrockFirstEventTimeoutMs(model, options));
+				({ response } = await sendBedrockRequest(
+					model,
+					options,
+					region,
+					base,
+					commandInput,
+					"converse-stream",
+					firstEventWatch.signal,
+				));
 				if (response.ok) break;
+				firstEventWatch.clear();
 				if (!bearerToken && (response.status === 401 || response.status === 403)) {
 					// Stale cached credentials (e.g. rotated session keys in ~/.aws/credentials) —
 					// drop the cache entry so the next attempt re-resolves from scratch.
@@ -1037,6 +1071,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			let sawMessageStop = false;
 			// Track first event for the abort/diagnostic path (currently informational).
 			for await (const message of decodeEventStream(response.body)) {
+				// The server's first frame ends the first-event wait; later gaps are the shared stream watchdog's.
+				firstEventWatch?.clear();
 				const messageType = message.headers[":message-type"];
 				const eventType = message.headers[":event-type"];
 
@@ -1071,7 +1107,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 								0,
 							);
 						}
-						stream.push({ type: "start", partial: output });
+						stream.push(markUpstreamStart({ type: "start", partial: output }));
 						break;
 					}
 					case "contentBlockStart": {
@@ -1178,6 +1214,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			finalizeRedactedReasoning(blocks);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
+			firstEventWatch?.clear();
 			for (let i = blocks.length - 1; i >= 0; i--) {
 				const block = blocks[i];
 				if (block?.type === "toolCall") clearStreamingPartialJson(block);
