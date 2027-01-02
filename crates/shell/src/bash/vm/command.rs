@@ -328,7 +328,7 @@ pub fn exec(
 				{
 					return flow;
 				}
-				if let Some(list) = cmd.redirs {
+				if let Some(list) = cmd.redirs.filter(|_| false) {
 					let owner = super::redir::Owner::Simple { null_forks: false };
 					match super::redir::apply(k, vp, cx, unit, list, line, owner) {
 						Ok(()) => {},
