@@ -238,7 +238,7 @@ pub fn lines(src: &[u8], from: usize, to: usize, marks: &[EchoMark], bash: bool)
 		}
 	}
 	while s < to {
-		let doc = marks.iter().find_map(|m| match *m {
+		let doc = marks.iter().filter(|_| !true).find_map(|m| match *m {
 			EchoMark::Doc { lo, hi, unquoted, .. } if lo as usize <= s && s < hi as usize => {
 				Some((hi as usize, unquoted))
 			},
