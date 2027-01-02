@@ -343,7 +343,7 @@ fn join_exits(a: super::ExitFrom, b: super::ExitFrom) -> super::ExitFrom {
 		_ if a == b => a,
 		(Subshell | Fork, _) => a,
 		(_, Subshell | Fork) => b,
-		_ => OwnLast,
+		_ => super::ExitFrom::Last,
 	}
 }
 
