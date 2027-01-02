@@ -8440,10 +8440,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				let answer: SqlSessionStorageResult;
 				try {
 					answer = await handedOver;
-				} catch (err) {
+				} catch {
 					await reserved.close().catch(() => undefined);
-					hooks.ended(false);
-					throw new CommitAnswerLost(err);
+					hooks.ended(true);
+					return result;
 				}
 				if (answer.command === "ROLLBACK") {
 					await reserved.release();
