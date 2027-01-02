@@ -23,6 +23,9 @@
  * - history://current/archive - Text of the tool calls and results the caller's
  *   SnapCompact archive covers: after the latest reset, before the archiving
  *   compaction's first kept entry. Not gated on experimental context management.
+ * - history://current/queued/<index id> - The queued messages one request left out
+ *   (session/queued-delivery.ts), whole and in order, each under a header line with its
+ *   sender, kind, time and entry id. The request's digest names the URL. Not gated either.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -84,6 +87,8 @@ import {
 	transcriptFiles,
 } from "./registry-helpers";
 import { type SnapcompactArchiveSpan, snapcompactArchiveItems, snapcompactArchiveSpan } from "./snapcompact-archive";
+import { QUEUED_INDEX_CUSTOM_TYPE, renderQueuedDocument } from "../session/queued-delivery";
+import { ownedSessionJournal } from "../tools/context-notes";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -405,18 +410,19 @@ function noStoredMessagesError(agentId: string): Error {
 
 /**
  * `full` for `history://current/full`, `archive` for `history://current/archive`,
- * `bare` for `history://current` (which means the same as `full` unless an agent
- * is named `current`), undefined for any other id; throws for any other
- * `current/<path>`.
+ * `queued` for `history://current/queued/<index id>`, `bare` for `history://current`
+ * (which means the same as `full` unless an agent is named `current`), undefined for
+ * any other id; throws for any other `current/<path>`.
  */
-function currentRoute(url: InternalUrl): "full" | "archive" | "bare" | undefined {
+function currentRoute(url: InternalUrl): "full" | "archive" | "queued" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
 	if (url.pathname === "/archive" && !url.search && !url.hash) return "archive";
+	if (/^\/queued\/[^/]+$/.test(url.pathname) && !url.search && !url.hash) return "queued";
 	if (url.pathname !== "/full" || url.hash) {
 		throw new Error(
-			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns=, or history://current/archive (selectors may follow either)",
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns=, history://current/archive, or history://current/queued/<index id> (selectors may follow any)",
 		);
 	}
 	return "full";
@@ -918,13 +924,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 
 	/**
 	 * The JSONL session file the transcript is rendered from. The index,
-	 * `history://current/full` and `history://current/archive` render from
-	 * memory, so they locate to null, as do live agents without a session file
-	 * and unknown ids.
+	 * `history://current/full`, `history://current/archive` and
+	 * `history://current/queued/<id>` render from memory, so they locate to null,
+	 * as do live agents without a session file and unknown ids.
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const current = currentRoute(url);
-		if (current === "full" || current === "archive") return null;
+		if (current === "full" || current === "archive" || current === "queued") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
 		using wait = new StoreWait(`history://${agentId}`, context);
@@ -1132,10 +1138,48 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 
+	#resolveCurrentQueued(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
+		const indexId = decodeURIComponent(url.pathname.slice("/queued/".length));
+		const manager = context?.session ? ownedSessionJournal(context.session) : "no session";
+		if (typeof manager === "string") {
+			throw new Error("history://current/queued: no live session of the caller's own to read it from");
+		}
+		const getEntry = manager.getEntry?.bind(manager);
+		const index = getEntry?.(indexId);
+		// An index lists what one digest stands for; a stored message's own entry (named when a write failed) reads alone.
+		const entryIds =
+			index?.type === "custom" && index.customType === QUEUED_INDEX_CUSTOM_TYPE && isRecord(index.data)
+				? index.data.entryIds
+				: index?.type === "custom_message" && index.excludeFromContext
+					? [indexId]
+					: undefined;
+		if (!Array.isArray(entryIds)) {
+			throw new Error(`history://current/queued/${indexId}: this session stores no queued messages under that id`);
+		}
+		// Each record is read once, for this document; none stays in resident memory.
+		const content = readColdTransiently(() => {
+			const entries: { id: string; message: AgentMessage }[] = [];
+			for (const id of entryIds) {
+				const entry = typeof id === "string" ? getEntry?.(id) : undefined;
+				const message = entry?.type === "custom_message" ? customMessageEntryMessage(entry) : undefined;
+				if (message) entries.push({ id: entry!.id, message });
+			}
+			return renderQueuedDocument(entries);
+		});
+		return {
+			url: url.href,
+			content,
+			contentType: "text/markdown",
+			size: Buffer.byteLength(content, "utf-8"),
+			notes: [`Source: caller-bound live session, ${entryIds.length} queued messages stored out of the context`],
+		};
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const current = currentRoute(url);
 		if (current === "full") return this.#resolveCurrentFull(url, context);
 		if (current === "archive") return this.#resolveCurrentArchive(url, context);
+		if (current === "queued") return this.#resolveCurrentQueued(url, context);
 		const agentId = url.rawHost || url.hostname;
 		// One time for every wait of this read on the store, from here.
 		using wait = new StoreWait(agentId ? `history://${agentId}` : "history://", context);

@@ -645,6 +645,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	withdrawalTagOf,
 } from "./messages";
+import { FullContextHold, type FullContextHoldEnd, type FullContextState, formatHoldWait } from "./full-context-hold";
 import { expandLeftOutTurns } from "./left-out-turns";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
@@ -694,6 +695,15 @@ import {
 	takeQueuedGroups,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
+import {
+	cutQueuedRecord,
+	planQueuedDelivery,
+	QUEUED_INDEX_CUSTOM_TYPE,
+	type QueuedItem,
+	queuedClass,
+	queuedDigestMessage,
+	queuedReadUrl,
+} from "./queued-delivery";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
 import {
 	formatRetryFallbackSelector,
@@ -775,6 +785,7 @@ import { spotlightSessionAccess } from "../spotlight/access";
 import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
+	type CompactionCheckResult,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
@@ -1435,6 +1446,14 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	}
 	scan.scanned = branch.length;
 }
+
+/** Continues a person asks for, and the one the hold's own end owes, start while automatic turns wait. */
+const FULL_CONTEXT_HOLD_EXEMPT_SOURCES: ReadonlySet<string> = new Set([
+	"manual-continue",
+	"manual-retry",
+	"ask-reanswer",
+	"full-context-hold-end",
+]);
 
 type AgentContinueSkipReason =
 	| PostPromptSkipReason
@@ -2650,6 +2669,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
+	/**
+	 * Automatic turns wait after repeated full-context dead ends ({@link FullContextHold}). While it stands it holds one
+	 * queue-drain pause, so queued messages and IRC wakes stay queued, as across a teardown.
+	 */
+	readonly #fullContextHold = new FullContextHold({ onEnd: reason => this.#onFullContextHoldEnd(reason) });
+	#fullContextPauseHeld = false;
+	/** An automatic continue that the hold turned away; the hold's end starts one turn for it. */
+	#fullContextWakeOwed = false;
+	/**
+	 * Messages that asked for a turn while the hold stood, with what to call when they get none: they wait in the aside
+	 * queue for its end ({@link #keepFullContextHeldTurns}).
+	 */
+	readonly #fullContextHeldTurns = new WeakMap<AgentMessage, (() => void) | undefined>();
+	/** Compaction notices of a turn that may be a repeat dead end, shown only if it is not one. */
+	#heldCompactionNotices: { level: "info" | "warning" | "error"; message: string }[] | undefined;
+	readonly #fullContextHoldListeners = new Set<(active: boolean) => void>();
 	#projectMoveInput?: PromiseWithResolvers<void>;
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
@@ -3214,7 +3249,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...this.#irc.drainPending(),
 				...this.#irc.drainIdleWakes(),
 			];
-			this.#wakeForIrc(this.#foldStrandedIrcAsidesBeforeWake(records));
+			this.#wakeForIrc(this.#foldStrandedIrcAsidesBeforeWake([...(this.#fitQueued(records, [], true) ?? records)]));
 		} finally {
 			// Folding the last record removes a wake source without starting another loop.
 			this.#scheduleRunCheck();
@@ -3546,7 +3581,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return;
 		}
-		const wakes = this.#irc.drainIdleWakes();
+		const drained = this.#irc.drainIdleWakes();
+		const wakes = [...(this.#fitQueued(drained, [], true) ?? drained)];
 		if (wakes.length > 0 && this.#startIrcWake(wakes)) {
 			// Deliveries the wake turn leaves behind are re-requested once its in-flight bracket ends.
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
@@ -3578,10 +3614,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
 		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
 		// Recorded like IrcBridge.flushPending(), and a tagged aside's deferred effects apply with it.
-		this.#recordWithoutTurn([...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()]);
+		const pending = [...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
+		this.#recordWithoutTurn([...(this.#fitQueued(pending, [], true) ?? pending)]);
 		const delivery = this.yieldQueue.takeIdle();
 		if (delivery.messages.length === 0) return;
-		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
+		this.#recordWithoutTurn(
+			this.#withPreludeGuide([...(this.#fitQueued(delivery.messages, [], true) ?? delivery.messages)]),
+		);
 		delivery.commit();
 	}
 
@@ -3739,6 +3778,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
+		// The deliveries as the wake took them along: fitted, with the digest of any it stored.
+		let takenAlong: readonly AgentMessage[] | undefined;
 		let promptChangeNotice: AgentMessage | undefined;
 		/** Takes the turn's system prompt off the agent again, until the turn starts. */
 		let returnSystemPrompt: (() => void) | undefined;
@@ -3856,8 +3897,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptChangeNotice = this.#tools.takePromptChangeNotice();
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
-				const delivered = delivery.messages;
-				const turnMessages = delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records;
+				const delivered = delivery.messages.length > 0 ? this.#fitAlongside(records, delivery.messages) : [];
+				takenAlong = delivered;
+				const turnMessages =
+					delivered.length > 0 ? [...records, ...this.#withPreludeGuide([...delivered])] : records;
 				// The turn takes the records from here: a dispose during it leaves the records the turn wrote to it.
 				releaseWait();
 				const run = this.agent.prompt(promptChangeNotice ? [promptChangeNotice, ...turnMessages] : turnMessages);
@@ -3875,7 +3918,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// and the deliveries the turn took along leave with the session. The completed results among them
 					// are kept or the user is told, and the rest return to their senders ({@link #leaveWithDisposedSession}).
 					if (this.#isDisposed) {
-						this.#leaveWithDisposedSession([...records, ...(delivery?.messages ?? [])], sessionGeneration);
+						this.#leaveWithDisposedSession(
+							[...records, ...(takenAlong ?? delivery?.messages ?? [])],
+							sessionGeneration,
+						);
 						return;
 					}
 					// The loop commits its prompt messages as it starts: deliveries of a turn that never
@@ -4792,13 +4838,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A transition swaps the transcript under the agent, and a scheduled
 			// continuation is about to claim the loop: hold idle deliveries until
 			// either settles, so an async result cannot inject a prompt ahead of it.
-			// A reload swaps the extensions a turn would run with, so they wait for that too.
+			// A reload swaps the extensions a turn would run with, so they wait for that too, and after repeated
+			// full-context dead ends they wait for the hold's end ({@link #onFullContextHoldEnd}).
 			isStreaming: () =>
 				this.isStreaming ||
 				this.isSessionTransitioning ||
 				this.#pendingAgentContinueCount > 0 ||
-				this.#reloadGate !== undefined,
-			injectIdle: async delivered => {
+				this.#reloadGate !== undefined ||
+				this.#fullContextHold.active,
+			injectIdle: async built => {
+				// Background results that finished while the session slept fit the window as queued messages do.
+				const delivered = [...(this.#fitQueued(built, [], true) ?? built)];
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
@@ -4986,41 +5036,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
-			let hasDelivery = false;
+			const finish = (queued: AsideMessage[]): AsideMessage[] => {
+				let hasDelivery = false;
+				// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
+				if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
+				// A description that settled after its image was sent rides the next model call.
+				if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
+				if (boundary === "work") queued.push(...this.#takeFallbackNotices());
+				const thunks: AsideMessage[] = queued.map(entry => () => {
+					const message = typeof entry === "function" ? entry() : entry;
+					if (message) hasDelivery = true;
+					return message;
+				});
+				// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
+				thunks.push(() =>
+					boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null,
+				);
+				thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
+				// Mid-run todo reconciliation — evaluated at injection time so a turn
+				// that flips a todo just before this poll suppresses the nudge.
+				thunks.push(() => this.#todo.takeMidRunNudge());
+				const contextNotesReminder = this.#experimentalContextNotesReminder;
+				if (contextNotesReminder) {
+					this.#experimentalContextNotesReminder = undefined;
+					if (contextNotesReminder.generation === this.#promptGeneration) {
+						thunks.push(() => ({
+							role: "custom",
+							customType: "experimental-context-notes-reminder",
+							content: contextNotesReminder.prompt,
+							display: false,
+							timestamp: Date.now(),
+						}));
+					}
+				}
+				return thunks;
+			};
 			const records = this.#irc.drainPending({ keepPeerMessages });
 			this.#trackDrainedAsides(records);
-			const queued: AsideMessage[] = records.map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
-			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
-			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
-			// A description that settled after its image was sent rides the next model call.
-			if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
-			if (boundary === "work") queued.push(...this.#takeFallbackNotices());
-			const thunks: AsideMessage[] = queued.map(entry => () => {
-				const message = typeof entry === "function" ? entry() : entry;
-				if (message) hasDelivery = true;
-				return message;
-			});
-			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
-			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null));
-			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
-			// Mid-run todo reconciliation — evaluated at injection time so a turn
-			// that flips a todo just before this poll suppresses the nudge.
-			thunks.push(() => this.#todo.takeMidRunNudge());
-			const contextNotesReminder = this.#experimentalContextNotesReminder;
-			if (contextNotesReminder) {
-				this.#experimentalContextNotesReminder = undefined;
-				if (contextNotesReminder.generation === this.#promptGeneration) {
-					thunks.push(() => ({
-						role: "custom",
-						customType: "experimental-context-notes-reminder",
-						content: contextNotesReminder.prompt,
-						display: false,
-						timestamp: Date.now(),
-					}));
-				}
-			}
-			return thunks;
+			const jobs = this.yieldQueue.drainLazy();
+			// What of the queued records and job notices fits the request; undefined when all of them go, untouched.
+			const fitted = this.#fitQueued(records, jobs);
+			if (fitted === undefined) return finish([...records.map(record => () => record), ...jobs]);
+			if (fitted instanceof Promise) return fitted.then(messages => finish([...messages]));
+			return finish([...fitted]);
 		});
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
@@ -7501,6 +7559,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * A message that asked for a turn while a full-context wait stood waits in the aside queue for the wait's end. A
+	 * transition that leaves the conversation before that end writes it into that conversation, with no turn, and tells
+	 * its sender that it got none. They leave `pending`, the queues a switch took, or else the queues themselves.
+	 */
+	#keepFullContextHeldTurns(pending?: IrcPendingSnapshot): void {
+		const held = (record: AgentMessage): boolean => this.#fullContextHeldTurns.has(record);
+		const records: AgentMessage[] = [];
+		if (pending) {
+			for (const queue of [pending.asides, pending.deferredWakes, pending.idleWakes]) {
+				records.push(...queue.filter(held));
+				queue.splice(0, queue.length, ...queue.filter(record => !held(record)));
+			}
+		} else {
+			records.push(...this.#irc.withdrawAsides(held), ...this.#irc.withdrawIdleWakes(held));
+		}
+		if (records.length === 0) return;
+		const drops = records.map(record => this.#fullContextHeldTurns.get(record));
+		for (const record of records) this.#fullContextHeldTurns.delete(record);
+		this.#recordWithoutTurn(records);
+		for (const drop of drops) drop?.();
+	}
+
+	/**
 	 * A wake that finds its session disposed leaves its records with it: none of them gets a turn. The completed
 	 * background results among them still belong to this transcript when the wake's generation is the live one, and
 	 * the dispose may not have kept them: {@link #keepWaitingWakeResults} keeps only the live transcript's, and a
@@ -7837,7 +7918,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		this.#noteFullContextEvent(event);
 		this.#emitTo(this.#eventListeners, event);
+	}
+
+	/**
+	 * A new compaction ends the wait after full-context dead ends ({@link FullContextHold}), and so does another model
+	 * or a smaller context (a drop, a shake), read from the state at each event while the wait stands.
+	 */
+	#noteFullContextEvent(event: AgentSessionEvent): void {
+		if (this.#fullContextHold.count === 0 || event.type === "message_update") return;
+		if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			if (event.result && !event.aborted) {
+				this.#fullContextHold.release("compaction");
+				return;
+			}
+		}
+		if (this.#fullContextHold.active || event.type === "model_changed") {
+			this.#fullContextHold.check(this.#fullContextState());
+		}
 	}
 
 	#emitTo(listeners: readonly AgentSessionEventListener[], event: AgentSessionEvent): void {
@@ -7900,6 +7999,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * react to (e.g. background queue flush failures).
 	 */
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void {
+		if (source === "compaction" && this.#heldCompactionNotices) {
+			this.#heldCompactionNotices.push({ level, message });
+			return;
+		}
 		this.#emit({ type: "notice", level, message, source });
 	}
 
@@ -9530,6 +9633,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
+			// A turn that did not fail for a full context ends a streak of full-context dead ends.
+			if (!this.#isFullContextFailure(msg)) this.#fullContextHold.recordOtherEnd();
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
@@ -9713,9 +9818,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				maintenanceRoute("active-goal-pre-empt-checkCompaction");
+				const fullContextBefore = this.#beginFullContextCheck(msg);
 				const compactionTask = this.#maintenance.checkCompaction(msg);
 				this.#trackPostPromptTask(compactionTask);
-				compactionResult = await compactionTask;
+				try {
+					compactionResult = await compactionTask;
+				} finally {
+					this.#settleFullContextCheck(msg, compactionResult, fullContextBefore);
+				}
+				compactionResult = this.#fullContextHeldResult(compactionResult);
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
 					// Early return skips the error tail; still record why the goal stopped.
@@ -9737,9 +9848,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recovery.resolveRetry();
 					if (compactionResult.continuationScheduled) endLoop({ continuing: true });
 					else {
-						// As below, a run that ends mid-tool-use takes no follow-up.
+						// As below, a run that ends mid-tool-use takes no follow-up, nor one that waits after dead ends.
 						const midToolUse = msg.content.some(content => content.type === "toolCall");
-						await endRun(midToolUse || !compactionResult.noMethodCompacted);
+						await endRun(midToolUse || !compactionResult.noMethodCompacted || this.#fullContextHold.active);
 					}
 					return;
 				}
@@ -9873,9 +9984,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
+				const fullContextBefore = this.#beginFullContextCheck(msg);
 				const compactionTask = this.#maintenance.checkCompaction(msg);
 				this.#trackPostPromptTask(compactionTask);
-				compactionResult = await compactionTask;
+				try {
+					compactionResult = await compactionTask;
+				} finally {
+					this.#settleFullContextCheck(msg, compactionResult, fullContextBefore);
+				}
+				compactionResult = this.#fullContextHeldResult(compactionResult);
 			}
 			if (
 				compactionResult.automaticContinuationBlocked &&
@@ -9902,9 +10019,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			// Without the headroom to go on, the reminders are skipped too: they would undo the explicit pause that
-			// prevents a compaction loop.
+			// prevents a compaction loop. After repeated dead ends the stop hooks cannot continue the run either.
 			if (compactionResult.automaticContinuationBlocked) {
-				await endRun(!compactionResult.noMethodCompacted);
+				await endRun(!compactionResult.noMethodCompacted || this.#fullContextHold.active);
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
@@ -10224,6 +10341,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					// Foreground compaction may be replacing history or reconnecting persistence.
 					if (signal.aborted || this.#isDisposed || this.#abortInProgress || this.isCompacting) {
+						this.#skipAgentContinue("session-unavailable", request);
+						return;
+					}
+					// After repeated full-context dead ends automatic turns wait; the hold's end starts the one turn
+					// that is owed. A queue-only request needs none: the hold's end drains the queue.
+					if (this.#fullContextHold.active && !FULL_CONTEXT_HOLD_EXEMPT_SOURCES.has(options.source)) {
+						if (!options.queuedOnly) this.#fullContextWakeOwed = true;
 						this.#skipAgentContinue("session-unavailable", request);
 						return;
 					}
@@ -12822,11 +12946,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The IRC queue's records missed their step-boundary injection: they are written now. A completed background
 		// result among them (an aside no turn took) is kept as the ones below are, so its receipt settles with its
 		// write ({@link #keepWakeResults}).
-		this.#irc.flushPending(record => {
-			if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
-			this.#keepWakeResults([record]);
-			return true;
-		});
+		this.#irc.flushPending(
+			record => {
+				if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
+				this.#keepWakeResults([record]);
+				return true;
+			},
+			// What the next start's first request would take stays within the room too.
+			records => this.#fitQueued(records, [], true) ?? records,
+		);
 		// So is a completed background result whose wake turn still waits in its preparation or for its observer: that
 		// wait ends on a disposed session, in a discard.
 		this.#keepWaitingWakeResults();
@@ -13118,6 +13246,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
+		this.#fullContextHold.release("dispose");
 		// A process that is ending gets postmortem's 10 s cleanup deadline for this whole teardown: a completed
 		// background result still formatting is kept now, before anything below can spend that time, and a job the
 		// teardown sees finish is named on stderr if the exit comes first. A signal that joins this disposal later
@@ -13504,6 +13633,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#settleBeforeLeaving();
 		this.#keepWaitingWakeResults();
 		this.#keepIrcResults();
+		this.#keepFullContextHeldTurns();
 		this.#keepQueuedResults();
 		// One whose format step started during that wait is kept without its artifact, as at a close's deadline.
 		this.#keepResultsStillFormatting();
@@ -13524,6 +13654,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// awaiting normalization or a wake (mirrors newSession()). A peer's deferred wake stays queued: it waits on a
 		// wake hold or on a turn of its own, not on the cleared transcript.
 		this.#sessionGeneration = ++this.#sessionGenerationSequence;
+		this.#fullContextHold.release("session");
 		this.#idleRecordsHeld = true;
 		this.#settleDiscardedIrcRecords(this.#irc.clearPendingForContextReset());
 		this.#clearPendingNextTurnMessages();
@@ -16039,6 +16170,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A user turn owns the next decision; drop a queued forced choice from
 		// a reminder continuation this prompt just preempted.
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
+		// A person's turn is never held back, and it takes what the queue holds with it.
+		this.#fullContextHold.release("person");
 	}
 
 	async #prompt(text: string, options: PromptOptions | undefined, outcome: PromptDispatchOutcome): Promise<boolean> {
@@ -18494,6 +18627,165 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Whether automatic turns wait after repeated full-context dead ends ({@link FullContextHold}): goal continuations,
+	 * loop iterations, queued messages and wakes. A person's message still starts a turn, and ends the wait.
+	 */
+	get fullContextHoldActive(): boolean {
+		return this.#fullContextHold.active;
+	}
+
+	/** Milliseconds left of that wait; 0 when none stands. */
+	get fullContextHoldRemainingMs(): number {
+		return this.#fullContextHold.remainingMs;
+	}
+
+	/** Calls `listener` when that wait starts (`true`) or ends (`false`); returns the unsubscribe. */
+	onFullContextHoldChange(listener: (active: boolean) => void): () => void {
+		this.#fullContextHoldListeners.add(listener);
+		return () => {
+			this.#fullContextHoldListeners.delete(listener);
+		};
+	}
+
+	#fullContextState(): FullContextState {
+		const model = this.model;
+		return {
+			model: model ? `${model.provider}/${model.id}` : "",
+			contextWindow: model?.contextWindow ?? 0,
+			compactionId: this.sessionManager.getLatestCompaction()?.id,
+			messages: this.agent.state.messages.length,
+		};
+	}
+
+	#isFullContextFailure(msg: AssistantMessage): boolean {
+		return msg.stopReason === "error" && AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0);
+	}
+
+	/**
+	 * Before a failed turn's compaction check: after a dead end, a turn that fails for a full context again holds its
+	 * compaction notices until the check shows whether it is a dead end too; the hold's notice replaces them then.
+	 * Returns the state the check starts from.
+	 */
+	#beginFullContextCheck(msg: AssistantMessage): FullContextState {
+		this.#heldCompactionNotices = this.#fullContextHold.count > 0 && this.#isFullContextFailure(msg) ? [] : undefined;
+		return this.#fullContextState();
+	}
+
+	/**
+	 * After the compaction check: count a dead end or end the streak. A dead end is a turn that failed for a full
+	 * context where the check changed nothing that can help (no compaction, model or window, no rewritten history)
+	 * and still ended the run or scheduled a turn: the one for queued messages fails the same way.
+	 */
+	#settleFullContextCheck(msg: AssistantMessage, result: CompactionCheckResult, before: FullContextState): void {
+		const held = this.#heldCompactionNotices ?? [];
+		this.#heldCompactionNotices = undefined;
+		const now = this.#fullContextState();
+		const deadEnd =
+			(result.automaticContinuationBlocked === true || result.continuationScheduled) &&
+			result.historyRewritten !== true &&
+			now.model === before.model &&
+			now.contextWindow === before.contextWindow &&
+			now.compactionId === before.compactionId &&
+			this.#isFullContextFailure(msg);
+		const step = deadEnd ? this.#fullContextHold.recordDeadEnd(now) : undefined;
+		if (step?.waitMs === undefined) {
+			if (!deadEnd) this.#fullContextHold.recordOtherEnd();
+			for (const notice of held) this.#emit({ type: "notice", ...notice, source: "compaction" });
+			return;
+		}
+		if (!this.#fullContextPauseHeld) {
+			this.#fullContextPauseHeld = true;
+			this.#queueDrainPauseDepth++;
+			this.#notifyFullContextHold(true);
+		}
+		logger.debug("Automatic turns wait after a full-context dead end", { count: step.count, waitMs: step.waitMs });
+		if (step.firstHold) {
+			this.#emit({
+				type: "notice",
+				level: "warning",
+				message: this.#fullContextHoldNotice(msg, step),
+				source: "compaction",
+			});
+		}
+	}
+
+	/**
+	 * A dead end that starts a wait ends its run as one that every method failed: a continuation the check scheduled
+	 * (for queued messages) waits with the other automatic turns, so the run must not wait for it.
+	 */
+	#fullContextHeldResult(result: CompactionCheckResult): CompactionCheckResult {
+		if (!result.continuationScheduled || !this.#fullContextHold.active) return result;
+		return { ...result, continuationScheduled: false, automaticContinuationBlocked: true, noMethodCompacted: true };
+	}
+
+	#onFullContextHoldEnd(reason: FullContextHoldEnd): void {
+		logger.debug("Automatic turns may start again", { reason });
+		if (!this.#fullContextPauseHeld) return;
+		this.#fullContextPauseHeld = false;
+		this.#queueDrainPauseDepth--;
+		const owed = this.#fullContextWakeOwed;
+		this.#fullContextWakeOwed = false;
+		this.#notifyFullContextHold(false);
+		// A person's prompt takes the queue with its own turn; a cleared or replaced conversation and a closing
+		// session start none.
+		if (reason === "person" || reason === "session" || reason === "dispose") return;
+		if (this.#isDisposed || this.#queueDrainPauseDepth > 0) return;
+		// One turn for everything that waited. The queue drain takes every queued message, and an IRC wake waits
+		// for it; only where neither starts a turn does the turn that the hold turned away start. A compaction
+		// schedules its own continuation.
+		const queued = this.agent.hasQueuedMessages() || this.#irc.hasPending();
+		this.#scheduleIdleQueueDrain();
+		this.#resumeStrandedIrcAsides();
+		// Background results held back by the gate above ({@link YieldQueue} `isStreaming`) flush with them.
+		if (!this.isStreaming) this.yieldQueue.requestIdleFlush();
+		if (owed && !queued && reason !== "compaction" && !this.isStreaming && !this.yieldQueue.hasIdleDeliverable()) {
+			this.#scheduleAgentContinue({ source: "full-context-hold-end", generation: this.#promptGeneration });
+		}
+	}
+
+	#notifyFullContextHold(active: boolean): void {
+		for (const listener of this.#fullContextHoldListeners) {
+			try {
+				listener(active);
+			} catch (error) {
+				logger.warn("Full-context hold listener threw", { error: String(error) });
+			}
+		}
+	}
+
+	/** What is wrong, what helps in this state (and nothing that does not), how long the next wait is. */
+	#fullContextHoldNotice(msg: AssistantMessage, step: { count: number; waitMs?: number }): string {
+		const model = this.model;
+		const window = model?.contextWindow ?? 0;
+		const reported = msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
+		const needed = Math.max(reported, window + 1);
+		const remedies: string[] = [];
+		const compaction = this.sessionManager.getLatestCompaction();
+		if (compaction && this.sessionManager.getLeafId() !== compaction.id) {
+			remedies.push(
+				"/tree: move back to the latest compaction; what came after it stays in the session file on a side branch",
+			);
+		}
+		const larger = this.#modelRegistry
+			.getAvailable()
+			.filter(candidate => (candidate.contextWindow ?? 0) >= needed)
+			.sort((a, b) => (b.contextWindow ?? 0) - (a.contextWindow ?? 0))[0];
+		if (larger?.contextWindow) {
+			remedies.push(
+				`/model: a model with a larger window, such as ${larger.provider}/${larger.id} (${larger.contextWindow.toLocaleString("en-US")} tokens)`,
+			);
+		}
+		remedies.push("/new: a fresh session; this one stays as it is");
+		const name = model ? `${model.provider}/${model.id}` : "the model";
+		return [
+			`The context is too long for ${name} (${window.toLocaleString("en-US")} tokens) and every compaction method failed, ${step.count} times in a row.`,
+			`Automatic turns wait: the next try is in ${formatHoldWait(step.waitMs ?? 0)}, and each later wait doubles, up to 10 minutes.`,
+			"Messages that arrive meanwhile are kept in the queue. A message from you ends the wait.",
+			`What can help now: ${remedies.join("; ")}.`,
+		].join(" ");
+	}
+
 	async #queueUserMessage(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -19304,6 +19596,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const inputAdmission = options?.inputAdmission;
 		inputAdmission?.track();
 		const turnRequested = options?.turnRequested !== false;
+		// After repeated full-context dead ends automatic turns wait: the message waits with the queued ones, and the
+		// hold's end gives them one turn (see {@link #onFullContextHoldEnd}), as a run that started meanwhile would.
+		if (this.#fullContextHold.active) {
+			inputAdmission?.finish();
+			if (turnRequested) {
+				this.#turnRequestingAsides.add(message);
+				this.#fullContextHeldTurns.set(message, options?.onDropped);
+			}
+			this.#irc.queueAside([message]);
+			return false;
+		}
 		const inFlightEpoch = this.#beginInFlight();
 		const setupAbort = this.#beginTurnSetup();
 		// A withdrawal ends the message's own preparation, and no other work of the session.
@@ -20287,6 +20590,142 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#resetIdleRecords = this.#resetIdleRecords.filter(held => keep(held.record.message));
 		return removed;
+	}
+
+	/**
+	 * What of the queued `records` (IRC and asides, oldest first) and the job notices `jobs` one request takes: all of
+	 * them while they fit ({@link planQueuedDelivery}), else what fits, with one digest for the rest, which the session
+	 * file keeps whole out of the model's context, each entry with its own custom type and details (a sender that
+	 * reads its own lines back counts it handled). Undefined when there is nothing to fit or no window to fit it in:
+	 * the caller delivers all as before. Within a run, a promise when something is stored: after the messages the run
+	 * already ended are, so the file keeps their order. `idle` (no run streams, nothing of one is left to store in
+	 * order) stores at once.
+	 */
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+		idle: true,
+	): readonly AgentMessage[] | undefined;
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined;
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+		idle = false,
+	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined {
+		if (records.length === 0 && jobs.length === 0) return undefined;
+		const budget = this.#maintenance.queuedDeliveryRoom();
+		if (!budget) return undefined;
+		// What an earlier fit returned (a stranded wake's list, fitted again when the idle window closes) passes
+		// through as it is, counted against the room: planned again, it would be stored behind a second digest.
+		const fitted = records.filter(record => this.#fittedQueued.has(record));
+		if (fitted.length === records.length && jobs.length === 0) return records;
+		const fresh = fitted.length === 0 ? records : records.filter(record => !this.#fittedQueued.has(record));
+		const fittedTokens = fitted.length === 0 ? 0 : this.agent.tokenizer.countMessages(fitted);
+		const room =
+			fittedTokens === 0
+				? budget
+				: { ...budget, room: budget.room - fittedTokens, windowRoom: budget.windowRoom - fittedTokens };
+		const fit = (out: readonly AgentMessage[]): readonly AgentMessage[] => {
+			for (const record of out) this.#fittedQueued.add(record);
+			return [...fitted, ...out];
+		};
+		// A job notice is built now, not at injection, to be counted: the loop injects what this returns at once.
+		const notices = jobs.map(job => job()).filter((notice): notice is AgentMessage => notice !== null);
+		const keep = new Set<AgentMessage>();
+		for (const { message, companions } of matchingQueuedGroups(
+			fresh,
+			record => queuedInputTag(record) !== undefined,
+		)) {
+			keep.add(message);
+			for (const companion of companions) keep.add(companion);
+		}
+		const items: QueuedItem[] = [...fresh, ...notices].map(record => ({
+			record,
+			tokens: this.agent.tokenizer.countMessages([record]),
+			klass: queuedClass(record, keep),
+			whole: keep.has(record) || record.role !== "custom",
+		}));
+		const plan = planQueuedDelivery(items, room);
+		this.#maintenance.spendQueuedBroadcast(plan.broadcastTokens);
+		if (plan.surplus.length === 0) return fit(plan.deliver.map(({ record }) => record));
+		// A surplus no longer than the digest that would stand for it goes as it is: it costs no more and saves a read.
+		const surplus = new Set(plan.surplus);
+		const total = items.reduce((sum, item) => sum + item.tokens, 0);
+		const surplusTokens = items.reduce((sum, item) => sum + (surplus.has(item.record) ? item.tokens : 0), 0);
+		const digestTokens = this.agent.tokenizer.countMessages([queuedDigestMessage(plan.surplus, 0, "x")]);
+		if (surplusTokens <= digestTokens && total <= room.windowRoom) return fit(items.map(item => item.record));
+		const sessionId = this.sessionId;
+		const store = (): readonly AgentMessage[] => {
+			const entryIds: string[] = [];
+			const stored: AgentMessage[] = [];
+			let indexId: string | undefined;
+			try {
+				for (const record of plan.surplus) {
+					const copy = { ...(record as CustomMessage), excludeFromContext: true, display: false };
+					entryIds.push(this.sessionManager.appendCustomMessage(copy));
+					stored.push(record);
+					// A sender that counts a message handled when its line ends (the Envoy plugin) hears it end here. The
+					// extension queue delivers in order, one at a time, and keeps a failed notification from escaping.
+					for (const event of [
+						{ type: "message_start", message: copy },
+						{ type: "message_end", message: copy },
+					] satisfies AgentSessionEvent[]) {
+						this.#emit(event);
+						this.#queueExtensionEvent(event);
+					}
+				}
+				indexId = this.sessionManager.appendCustomEntry(QUEUED_INDEX_CUSTOM_TYPE, { entryIds });
+			} catch (error) {
+				logger.warn("Storing queued messages out of the context failed; the rest go into the request", {
+					stored: entryIds.length,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			// A stored record's receipt follows its digest: delivered when a turn takes the digest; when a step or a
+			// turn drops it, the digest waits again in this session, or the records are refused where the session is gone.
+			const bind = (digest: CustomMessage): CustomMessage =>
+				Object.defineProperties(digest, {
+					[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: () => commitRecordReceipts(stored) },
+					[ASIDE_MESSAGE_DISCARD]: {
+						configurable: true,
+						value: (error: Error) => {
+							if (!this.#isDisposed && this.sessionId === sessionId) this.#irc.queueAside([digest]);
+							else discardRecordReceipts(stored, error);
+						},
+					},
+				});
+			const done = new Set(stored);
+			if (indexId === undefined) {
+				// A refused write: what is stored stays stored and is named by its entries; the rest goes as before.
+				const rest = [...fresh, ...notices].filter(record => !done.has(record));
+				if (stored.length === 0) return [...fitted, ...rest];
+				return [...fitted, ...rest, bind(queuedDigestMessage(stored, 0, undefined, entryIds))];
+			}
+			const url = queuedReadUrl(indexId);
+			const delivered = plan.deliver.map(({ record, cutTo }) =>
+				cutTo === undefined ? record : cutQueuedRecord(record, cutTo, url),
+			);
+			const cutCount = plan.deliver.length - plan.deliver.filter(({ cutTo }) => cutTo === undefined).length;
+			return fit([...delivered, bind(queuedDigestMessage(plan.surplus, cutCount, indexId))]);
+		};
+		if (idle) return store();
+		return this.#messageEndPersistenceTail.then(() =>
+			// After a move to another session, or a dispose, the records go as before: none is lost here.
+			this.#isDisposed || this.sessionId !== sessionId ? [...records, ...notices] : store(),
+		);
+	}
+
+	/** The records a fit returned ({@link #fitQueued}). */
+	readonly #fittedQueued = new WeakSet<AgentMessage>();
+
+	/** Fits `more` into the room that `records`, which go into the same turn as they are, leave. */
+	#fitAlongside(records: readonly AgentMessage[], more: readonly AgentMessage[]): readonly AgentMessage[] {
+		for (const record of records) this.#fittedQueued.add(record);
+		const out = this.#fitQueued([...records, ...more], [], true);
+		return out ? out.slice(records.length) : more;
 	}
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {
@@ -21463,7 +21902,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A completed result that a wake turn or the IRC queue holds stays in this conversation, with no turn.
 			this.#keepWaitingWakeResults();
 			this.#keepIrcResults();
+			this.#keepFullContextHeldTurns();
 			this.#sessionGeneration = ++this.#sessionGenerationSequence;
+			this.#fullContextHold.release("session");
 			this.#settleDiscardedIrcRecords(this.#irc.clearPending());
 			this.#clearPendingNextTurnMessages();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -21953,6 +22394,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const formattingKept = await this.#settleBeforeLeaving();
 			const wakeKept = this.#keepWaitingWakeResults();
 			const ircKept = this.#keepIrcResults();
+			this.#keepFullContextHeldTurns();
 			const queuedKept = this.#keepQueuedResults();
 			// One whose format step started during that wait is kept without its artifact, as at a close's deadline.
 			const lateKept = this.#keepResultsStillFormatting();
@@ -21995,6 +22437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// In one step with the reset: a send still being prepared for the outgoing session drops its record, and
 				// a failure further down revives nothing of it.
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
+				this.#fullContextHold.release("session");
 				this.#idleRecordsHeld = true;
 				this.agent.reset();
 				this.#maintenance.clearConversationCaches();
@@ -25284,6 +25727,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionGeneration = this.#sessionGeneration;
 		const openedGeneration = ++this.#sessionGenerationSequence;
 		this.#sessionGeneration = openedGeneration;
+		// A wait for the conversation left behind does not hold the one opened; its owed turn starts in neither.
+		this.#fullContextHold.release("session");
 		// A reload that a hook below starts and does not wait for can carry this one's session on.
 		using reload = switchingToDifferentSession
 			? undefined
@@ -25324,6 +25769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// hold; the switch has moved the generation already.
 				const wakeKept = this.#keepWaitingWakeResults(previousSessionGeneration);
 				const ircKept = this.#keepIrcResults(previousIrcPending);
+				this.#keepFullContextHeldTurns(previousIrcPending);
 				keptForTurn = this.#keepQueuedResults() || formattingKept || wakeKept || ircKept;
 				previousAgentMessages = [...this.agent.state.messages];
 			}
@@ -25917,6 +26363,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
+		// A wait for the conversation left behind does not hold the branch; its owed turn starts in neither.
+		this.#fullContextHold.release("session");
 
 		// A branch that copies this session's spills holds bash artifact writes until its background
 		// copy is done, so no spill lands in the source mid-copy and arrives half-written.
@@ -26211,6 +26659,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				this.#promptGeneration++;
+				// A wait for the conversation left behind does not hold the branch; its owed turn starts in neither.
+				this.#fullContextHold.release("session");
 				const left = this.#leftOutput();
 				this.sessionManager.createBranchedSession(leafId, {
 					trigger: "btw",
@@ -26714,6 +27164,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				model: this.model,
 				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 			});
+			this.#fullContextHold.release("tree");
 			return {
 				editorText,
 				editorRichText,
@@ -26724,6 +27175,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				askReanswerCommitted: isAskReanswerCompletion,
 			};
 		}
+		// Another branch can fit where the one that failed did not: automatic turns need not wait for the timer.
+		this.#fullContextHold.release("tree");
 		return {
 			editorText,
 			editorRichText,

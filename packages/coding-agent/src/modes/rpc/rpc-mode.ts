@@ -2002,6 +2002,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		() => void settleWatcher.check(),
 		() => loopController.enabled,
 	);
+	// After repeated full-context dead ends goal continuation waits, and no `agent_end` comes meanwhile to ask again.
+	session.onFullContextHoldChange(active => {
+		if (!active) goalController.continuationUnblocked();
+	});
 	// A scheduled or held goal continuation, or a scheduled loop iteration, will start a turn: every settle
 	// report treats it as busy, and any report of "not settled" for that reason is later closed by `session_settled`.
 	const scheduledTurn = watchedScheduledTurnProbe(
