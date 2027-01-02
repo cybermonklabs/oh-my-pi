@@ -117,7 +117,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY
 			&& !vp.waiting_foreground()
 			&& !k.asking(vp.vpid)
-			&& !bash_trap_deferred(vp)
+			&& !(bash_trap_deferred(vp) && false)
 		{
 			let pending = vp.pending_traps.iter().find(|sig| {
 				!vp.frames.iter().any(|frame| {
