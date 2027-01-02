@@ -936,6 +936,40 @@ describe("the broker credential file with secrets.maskSessionStore off", () => {
 			expect(errors).toEqual([]);
 		});
 	});
+
+	it("keeps no part of a rotated bearer out of the session file when its percent-encoded rest follows the old bearer's shared character", async () => {
+		const first = "storeOverlapFirstBearer0123S";
+		const rotated = "SyStoreOverlapRotatedBearer456789abcdefghij";
+		const text = `Bearer ${first}%79${rotated.slice(2)} end`;
+		const windows = [first, rotated].flatMap(bearer =>
+			Array.from({ length: bearer.length - 7 }, (_, at) => bearer.slice(at, at + 8)),
+		);
+		const percentDecoded = (stored: string): string =>
+			stored.replace(/%[0-9A-Fa-f]{2}/g, escape => String.fromCharCode(Number.parseInt(escape.slice(1), 16)));
+		const leaks = (stored: string): string[] =>
+			windows.filter(window => stored.includes(window) || percentDecoded(stored).includes(window));
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: first }));
+		await fs.promises.chmod(file, 0o600);
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			const manager = unmaskedManager();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: "before the rotation", timestamp: NOW });
+			await manager.flush();
+			await Bun.write(file, JSON.stringify({ url, token: rotated }));
+			manager.appendMessage({ role: "user", content: text, timestamp: NOW });
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			await manager.close();
+			if (!sessionFile) throw new Error("Expected a session file");
+			const stored = await Bun.file(sessionFile).text();
+			expect(leaks(stored)).toEqual([]);
+			expect(stored).toContain(`Bearer ${BEARER_MARKER} end`);
+			expect(errors).toEqual([]);
+			expect(leaks(maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file }).snapshot(cwd).maskText(text))).toEqual([]);
+		});
+	});
 });
 
 describe("K24: matches that overlap", () => {

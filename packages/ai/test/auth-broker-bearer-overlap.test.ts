@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	AUTH_BROKER_BEARER_REDACTION,
+	findSecretRuns,
 	redactAuthBrokerBearers,
 } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import {
@@ -102,4 +103,26 @@ test("keeps no part of two sent bearers that overlap out of a broker client erro
 	const scrubbed = redactAuthBrokerBearers(`rejected ${RUN}, then ${NEW}`, [OLD, NEW]);
 	expect(scrubbed).toBe(`rejected ${AUTH_BROKER_BEARER_REDACTION}, then ${AUTH_BROKER_BEARER_REDACTION}`);
 	expect(windowsIn(scrubbed)).toEqual([]);
+});
+
+test("finds a literal, a regex and two overlapping bearers, one of them percent-encoded, in one run of the original text", () => {
+	const old = "finderOldBearer01S";
+	const rotated = "SyFinderRotatedBearer2345";
+	const joined = `key=${old}%79${rotated.slice(2)} end`;
+	const text = `${joined}; ${old}`;
+	const runs = findSecretRuns(
+		text,
+		[old, rotated],
+		[
+			{ pattern: "key=finderOld", oneWay: false },
+			{ pattern: /2345 end/g, oneWay: true, replacement: "[end]" },
+		],
+	);
+	expect(runs.map(run => text.slice(run.start, run.end))).toEqual([joined, old]);
+	expect(runs[0]?.matches.map(match => [match.kind, match.index, text.slice(match.start, match.end)])).toEqual([
+		["literal", 0, "key=finderOld"],
+		["bearer", 0, old],
+		["bearer", 1, `S%79${rotated.slice(2)}`],
+		["regex", 1, "2345 end"],
+	]);
 });

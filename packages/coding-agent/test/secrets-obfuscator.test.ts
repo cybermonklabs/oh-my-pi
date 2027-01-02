@@ -20,6 +20,7 @@ import type {
 	ResponseToolSearchOutputItemParam,
 } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { redactAuthBrokerFileBearersInContext } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { richTextFromProviderText, richTextToMarkdownView } from "@oh-my-pi/pi-coding-agent/atoms/format";
@@ -649,6 +650,68 @@ describe("SecretObfuscator message transforms", () => {
 			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
 			await fs.rm(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("keeps no part of a percent-encoded broker bearer out of a provider request when a replace-mode regex takes its first character", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-provider-bearer-regex-"));
+		const file = path.join(dir, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const bearer = "SfixtureRegexOverlapBearer0123456789abcdefg";
+		const encoded = `%53${bearer.slice(1)}`;
+		const windows = Array.from({ length: bearer.length - 7 }, (_, at) => bearer.slice(at, at + 8));
+		try {
+			await fs.writeFile(file, JSON.stringify({ url: "https://fixture-broker.example", token: bearer }), {
+				mode: 0o600,
+			});
+			await fs.writeFile(
+				path.join(dir, "secrets.yml"),
+				"- type: regex\n  content: 'tag=%53'\n  mode: replace\n  replacement: 'tag=[hidden]'\n",
+			);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator({ cwd: dir, agentDir: dir, keyDir: dir, includeScanner: true });
+			const context: Context = {
+				messages: [{ role: "user", content: `note tag=${encoded} and ${encoded} end`, timestamp: 1 }],
+			};
+			const sent = JSON.stringify(
+				redactAuthBrokerFileBearersInContext(obfuscateProviderContext(obfuscator, context)),
+			);
+			const decoded = sent.replace(/%[0-9A-Fa-f]{2}/g, escape =>
+				String.fromCharCode(Number.parseInt(escape.slice(1), 16)),
+			);
+			expect(windows.filter(window => sent.includes(window) || decoded.includes(window))).toEqual([]);
+			expect(sent).toContain("note tag=[hidden] and ");
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a one-way secret's configured replacement for a run it shares with a reversible secret, unless that text holds a held bearer", () => {
+		const oneWay = "oneWayMaskQ";
+		const reversible = "QreversibleFixture0123";
+		const text = `note ${oneWay.slice(0, -1)}${reversible} end`;
+		const windows = [oneWay, reversible].flatMap(secret =>
+			Array.from({ length: secret.length - 7 }, (_, at) => secret.slice(at, at + 8)),
+		);
+		const configured = new SecretObfuscator([
+			plain(oneWay, { mode: "replace", replacement: "[one-way hidden]" }),
+			plain(reversible),
+		]);
+		const sent = configured.obfuscate(text);
+		expect(windows.filter(window => sent.includes(window))).toEqual([]);
+		expect(sent).toBe("note [one-way hidden] end");
+		expect(configured.deobfuscate(sent)).toBe(sent);
+
+		const bearerMarker = new SecretObfuscator(
+			[plain(oneWay, { mode: "replace", replacement: `[${reversible}]` }), plain(reversible)],
+			KEY,
+			() => [reversible],
+		);
+		const masked = bearerMarker.obfuscate(text);
+		expect(windows.filter(window => masked.includes(window))).toEqual([]);
+		expect(masked).toStartWith("note ");
+		expect(masked).toEndWith(" end");
 	});
 
 	it("redacts a background bash job's command and output in its agent-attributed notice", () => {

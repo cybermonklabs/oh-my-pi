@@ -1,4 +1,9 @@
-import { authBrokerBearerOccurrences } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
+import {
+	findSecretRuns,
+	holdsAuthBrokerBearer,
+	type SecretMatch,
+	type SecretNeedle,
+} from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { buildLiteralDetector, compileLiteralTest } from "@oh-my-pi/pi-utils/regex/literal-test";
 import { SECRET_ID_RE } from "./id";
@@ -329,6 +334,20 @@ function compileConfiguredLiteralTest(literals: readonly string[]): (text: strin
 	};
 }
 
+/** Whether two of `matches` overlap without being the same range of the text. */
+function overlapApart(matches: readonly SecretMatch[]): boolean {
+	return matches.some((first, index) =>
+		matches
+			.slice(index + 1)
+			.some(
+				second =>
+					second.start < first.end &&
+					first.start < second.end &&
+					(first.start !== second.start || first.end !== second.end),
+			),
+	);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SecretObfuscator
 // ═══════════════════════════════════════════════════════════════════════════
@@ -465,6 +484,8 @@ export class SecretObfuscator {
 	 * whether or not it was new: the overlap scan finds these in their encoded forms too.
 	 */
 	readonly #readSecretValues = new Set<string>();
+	/** The replacement each replace-mode plain secret's configuration gives, by secret. */
+	readonly #configuredReplacements = new Map<string, string>();
 
 	constructor(
 		entries: SecretEntry[],
@@ -559,6 +580,7 @@ export class SecretObfuscator {
 				hasConfiguredSecrets = true;
 			} else {
 				// replace mode
+				if (entry.replacement !== undefined) this.#configuredReplacements.set(entry.content, entry.replacement);
 				const replacement = entry.replacement ?? this.#generateSecretReplacement(entry.content);
 				this.#replaceMappings.set(entry.content, replacement);
 				hasConfiguredSecrets = true;
@@ -816,70 +838,71 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * Registers each run of `text` that occurrences of secrets cover together, where replacing them one at a time would
-	 * leave part of one in clear. One scan finds the occurrences of every kind: replace-mode secrets, plain secrets, and
-	 * the values the read callback returned, as written or encoded ({@link authBrokerBearerOccurrences}: a JSON string
-	 * escape, percent-encoding, a JSON Pointer escape). Occurrences that overlap, or where one holds another, make one
-	 * run.
+	 * Registers each run of `text` that matches of secrets cover together, where replacing them one at a time would
+	 * leave part of one in clear, and returns whether `text` holds such a run. One finder ({@link findSecretRuns}) reads
+	 * the original text for every kind of secret: the values the read callback returned, such as the credential-file
+	 * bearers, as written or encoded (a JSON string escape, percent-encoding, a JSON Pointer escape), replace-mode and
+	 * plain secrets, and, while such a value is held, the matches of every regex entry of either mode. Matches that
+	 * overlap, or where one holds another, make one run. A run is registered when two of its literal or bearer matches
+	 * overlap apart, such as a rotated bearer that begins with the end of the one before it, or when it holds a bearer
+	 * written encoded and a regex match apart from it, such as a replace-mode regex whose match ends with the encoded
+	 * bearer's first character: the literal phases do not find an encoded bearer, and the regex phase, the last, would
+	 * take part of it, so no later pass would find the rest. Other regex matches keep the regex phase's own rules: a
+	 * bearer as written is replaced whole by the plain phase before the regex phase runs.
 	 *
-	 * - A run that holds a replace-mode secret and another occurrence becomes a replace-mode secret of its own, such as
-	 *   a one-way secret whose last character is a credential-file bearer's first: the replace phase runs first, and
-	 *   would take the shared character, so the plain phase would no longer find the bearer and its rest would stay.
-	 *   The run is replaced whole and is one-way: restoring it in tool arguments would restore the one-way secret too.
-	 * - A run of other occurrences where none is the whole run, such as a rotated bearer that begins with the end of
-	 *   the one before it, or a plain secret inside an encoded bearer, becomes a plain secret of its own: the plain
-	 *   phase replaces one literal at a time, longest first, so the first would take part of the next, and no literal
-	 *   is the encoded bearer. The run is longer than each literal in it, so it is replaced whole, and its placeholder
-	 *   restores the whole run in tool arguments.
-	 *
-	 * Obfuscate-mode secrets that overlap no replace-mode secret keep their placeholders and restore as before.
+	 * - A run that holds a replace-mode match (a literal or a regex) is one-way: restoring it in tool arguments would
+	 *   restore the one-way secret too. It becomes the configured replacements of its replace-mode matches, in order,
+	 *   when they hold no value the read callback returned in any form; otherwise, or when none is configured, a
+	 *   generated replacement. The replace phase, the first, replaces it whole.
+	 * - Any other run becomes a plain secret of its own, replaced whole by the plain phase before the regex phase, and
+	 *   its placeholder restores the whole run in tool arguments.
 	 */
-	#registerOverlappingSecretRuns(text: string): void {
-		const occurrences: Array<[start: number, end: number, oneWay: boolean]> = [];
-		for (const [entries, oneWay] of [
-			[this.#replaceEntries, true],
-			[this.#plainEntries, false],
-		] as const) {
-			for (const [secret] of entries) {
-				if (secret.length === 0) continue;
-				for (let at = text.indexOf(secret); at !== -1; at = text.indexOf(secret, at + 1)) {
-					occurrences.push([at, at + secret.length, oneWay]);
-				}
+	#registerOverlappingSecretRuns(text: string): boolean {
+		const bearers = [...this.#readSecretValues];
+		const needles: SecretNeedle[] = [];
+		for (const [secret] of this.#replaceEntries) {
+			needles.push({ pattern: secret, oneWay: true, replacement: this.#configuredReplacements.get(secret) });
+		}
+		for (const [secret] of this.#plainEntries) needles.push({ pattern: secret, oneWay: false });
+		if (bearers.length > 0) {
+			for (const { regex, mode, replacement } of this.#regexEntries) {
+				needles.push({ pattern: regex, oneWay: mode === "replace", replacement });
 			}
 		}
-		if (this.#readSecretValues.size > 0) {
-			for (const [start, end] of authBrokerBearerOccurrences(text, [...this.#readSecretValues])) {
-				occurrences.push([start, end, false]);
-			}
-		}
-		if (occurrences.length < 2) return;
-		occurrences.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-		const runs: Array<[run: string, oneWay: boolean]> = [];
-		let [start, end, oneWay] = occurrences[0];
-		let mixed = false;
-		for (const [nextStart, nextEnd, nextOneWay] of occurrences.slice(1)) {
-			if (nextStart < end) {
-				if (nextStart !== start || nextEnd !== end) mixed = true;
-				end = Math.max(end, nextEnd);
-				oneWay ||= nextOneWay;
+		let holds = false;
+		for (const run of findSecretRuns(text, bearers, needles)) {
+			const mixed = run.matches.some(match => match.start !== run.start || match.end !== run.end);
+			const encoded = run.matches.some(
+				match => match.kind === "bearer" && text.slice(match.start, match.end) !== bearers[match.index],
+			);
+			const regex = run.matches.some(match => match.kind === "regex");
+			const literals = overlapApart(run.matches.filter(match => match.kind !== "regex"));
+			if (!literals && !(mixed && encoded && regex)) continue;
+			holds = true;
+			const spanned = text.slice(run.start, run.end);
+			const oneWay = run.matches.filter(match => match.kind !== "bearer" && needles[match.index].oneWay);
+			if (oneWay.length > 0) {
+				if (this.#replaceMappings.has(spanned)) continue;
+				const configured = [
+					...new Set(
+						oneWay
+							.map(match => needles[match.index].replacement)
+							.filter((replacement): replacement is string => replacement !== undefined),
+					),
+				].join("");
+				const replacement =
+					configured.length > 0 && !holdsAuthBrokerBearer(configured, bearers)
+						? configured
+						: this.#generateSecretReplacement(spanned);
+				this.#configuredSecretValues.add(spanned);
+				this.#replaceMappings.set(spanned, replacement);
 				continue;
 			}
-			if (mixed) runs.push([text.slice(start, end), oneWay]);
-			[start, end, oneWay] = [nextStart, nextEnd, nextOneWay];
-			mixed = false;
+			if (this.#plainMappings.has(spanned) || this.#replaceMappings.has(spanned)) continue;
+			this.#configuredSecretValues.add(spanned);
+			this.#plainMappings.set(spanned, this.#createPlaceholder(spanned));
 		}
-		if (mixed) runs.push([text.slice(start, end), oneWay]);
-		for (const [run, runOneWay] of runs) {
-			if (this.#replaceMappings.has(run)) continue;
-			if (runOneWay) {
-				this.#configuredSecretValues.add(run);
-				this.#replaceMappings.set(run, this.#generateSecretReplacement(run));
-				continue;
-			}
-			if (this.#plainMappings.has(run)) continue;
-			this.#configuredSecretValues.add(run);
-			this.#plainMappings.set(run, this.#createPlaceholder(run));
-		}
+		return holds;
 	}
 
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
@@ -1270,15 +1293,17 @@ export class SecretObfuscator {
 		// to equal a prior one (same secret seen raw again) eligible for cross-match.
 		// 1. Process replace-mode plain secrets. Even on a literal miss, replace-mode
 		// regexes can reveal additional values during simulation.
-		if (needsLiteralPhases) this.#registerOverlappingSecretRuns(text);
+		const overlapping =
+			(needsLiteralPhases || this.#readSecretValues.size > 0) && this.#registerOverlappingSecretRuns(text);
+		const literalPhases = needsLiteralPhases || overlapping;
 		let { text: result, origin } =
-			needsLiteralPhases || this.#hasReplaceRegex
+			literalPhases || this.#hasReplaceRegex
 				? this.#applyReplaceLiteralsCollectingRegexValues(text, this.#currentRegexSecretValues)
 				: { text, origin: "I".repeat(text.length) };
 
 		// 2. Without a configured literal or a placeholder to strip, the raw scan
 		// already proved every plain replacement is a no-op.
-		if (needsLiteralPhases) {
+		if (literalPhases) {
 			({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
 			this.#registerOverlappingSecretRuns(result);
 			for (const [secret, placeholder] of this.#plainEntries) {

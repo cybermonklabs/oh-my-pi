@@ -1,14 +1,17 @@
 /**
  * Masking of credential-file bearers in the JSON Schema keywords whose value names another part of a schema: a URI
  * reference (`$ref`, `$id`) can spell a field name percent-encoded and, in a JSON Pointer fragment, with `~0`/`~1`
- * escapes, and an anchor name (`$anchor`) has a grammar of its own. Each is masked in its decoded form, with the
- * aliases the field names it names take ({@link AuthBrokerBearerAliases}), and encoded again by its own grammar,
- * so a reference to a renamed definition, property or anchor still resolves.
+ * escapes, and an anchor name (`$anchor`) has a grammar of its own. The bearers are found in the whole value, as
+ * written and decoded ({@link observedAuthBrokerFileBearerRuns}). Where each lies inside one piece of the URI or one
+ * token of its pointer, each piece is masked in its decoded form, with the aliases the field names it names take
+ * ({@link AuthBrokerBearerAliases}), and encoded again by its own grammar, so a reference to a renamed definition,
+ * property or anchor still resolves.
  */
 import { formatLocalRefPointer, parseLocalRefPointer } from "@oh-my-pi/omptype";
 import {
 	type AuthBrokerBearerAliases,
 	holdsObservedAuthBrokerFileBearer,
+	observedAuthBrokerFileBearerRuns,
 	replaceAuthBrokerFileBearers,
 } from "./credential-file-bearers";
 
@@ -94,19 +97,32 @@ export function referenceHoldsBearer(reference: string): boolean {
 }
 
 /**
- * `reference` with each bearer in its decoded texts replaced by its alias in `aliases`, encoded again by the grammar
- * of its part: a piece of the URI percent-encoded ({@link encodeURIComponent}), a JSON Pointer fragment by
- * {@link formatLocalRefPointer}, the same encoding its parser reverses, and an anchor name by its alias in
- * `anchors`. So a `$ref` to a renamed definition or property, or to a renamed anchor, resolves to it. A part that
- * holds no bearer keeps its text.
- *
- * Then the whole text is masked as other text is ({@link replaceAuthBrokerFileBearers}), as written and in every
- * reading through percent escapes and JSON Pointer escapes, the whole reference percent-decoded and its pointer
- * unescaped included: a bearer that spans a delimiter of the URI, such as `/`, with some of its characters
- * percent-encoded or not, or that holds part of its syntax, such as `#/$defs/`, is masked where it is written, and
- * that reference no longer resolves. The result holds no observed bearer, as written or decoded.
+ * Where each piece of `reference` lies in it, as `[start, end)`: each part of its URI between delimiters, and each
+ * token of its JSON Pointer fragment as written, or its whole fragment when that is an anchor name.
  */
-export function maskReference(
+function referencePieces(reference: string): Array<[start: number, end: number]> {
+	const pieces: Array<[start: number, end: number]> = [];
+	const hash = reference.indexOf("#");
+	const baseEnd = hash === -1 ? reference.length : hash;
+	let from = 0;
+	for (let at = 0; at <= baseEnd; at++) {
+		if (at < baseEnd && !URI_DELIMITERS.test(reference[at])) continue;
+		pieces.push([from, at]);
+		from = at + 1;
+	}
+	if (hash === -1) return pieces;
+	const pointer = parseLocalRefPointer(reference.slice(hash)) !== undefined;
+	from = hash + 1;
+	for (let at = from; at <= reference.length; at++) {
+		if (at < reference.length && !(pointer && reference[at] === "/")) continue;
+		pieces.push([from, at]);
+		from = at + 1;
+	}
+	return pieces;
+}
+
+/** `reference` with each piece that holds a bearer masked in its decoded form and encoded again ({@link maskReference}). */
+function renamePieces(
 	reference: string,
 	aliases: AuthBrokerBearerAliases,
 	anchors: ReadonlyMap<string, string>,
@@ -132,7 +148,41 @@ export function maskReference(
 			masked += `#${(name === undefined ? undefined : anchors.get(name)) ?? fragment}`;
 		}
 	}
-	return replaceAuthBrokerFileBearers(masked, aliases);
+	return masked;
+}
+
+/**
+ * `reference` with the observed bearers it holds masked. The bearers are found in the whole value, as written and in
+ * every reading through escapes, the whole reference percent-decoded and its pointer unescaped included
+ * ({@link observedAuthBrokerFileBearerRuns}); bearers that overlap, such as an old bearer and a rotated one that begins
+ * with its end, are one run.
+ *
+ * When every run lies inside one piece of the URI or one token of its pointer ({@link referencePieces}), each piece
+ * that holds a bearer is masked in its decoded form with its alias in `aliases` and encoded again by the grammar of its
+ * part: a piece of the URI percent-encoded ({@link encodeURIComponent}), a JSON Pointer fragment by
+ * {@link formatLocalRefPointer}, the same encoding its parser reverses, and an anchor name by its alias in `anchors`.
+ * So a `$ref` to a renamed definition or property, or to a renamed anchor, resolves to it, and a part that holds no
+ * bearer keeps its text.
+ *
+ * Otherwise, when a run spans a delimiter, such as `/`, or holds part of the syntax, such as `#/$defs/`, or the pieces
+ * masked alone would still hold a bearer, each run is masked where it is written in the original value
+ * ({@link replaceAuthBrokerFileBearers}), and that reference no longer resolves. The result holds no observed bearer,
+ * as written or decoded.
+ */
+export function maskReference(
+	reference: string,
+	aliases: AuthBrokerBearerAliases,
+	anchors: ReadonlyMap<string, string>,
+): string {
+	const pieces = referencePieces(reference);
+	const inPieces = observedAuthBrokerFileBearerRuns(reference).every(run =>
+		pieces.some(([start, end]) => start <= run.start && run.end <= end),
+	);
+	if (inPieces) {
+		const renamed = renamePieces(reference, aliases, anchors);
+		if (!referenceHoldsBearer(renamed)) return renamed;
+	}
+	return replaceAuthBrokerFileBearers(reference, aliases);
 }
 
 /** The `n`th anchor name alias (from 1): `mask1` to `mask999`, then `m` and `n` in base 36, all at most 7 characters. */

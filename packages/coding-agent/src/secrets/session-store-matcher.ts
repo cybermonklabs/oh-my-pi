@@ -12,14 +12,19 @@
  *    marker is never cut. A cut literal that holds no bracket is found by its runs alone: a marker
  *    opens and closes with a bracket, so each occurrence of it outside the markers is such a run;
  * 3. finds every non-empty match of every held regex in the text between those markers;
- * 4. replaces each maximal run of ranges that overlap or touch with one marker: that of the match
- *    that starts first, of the longer one when two start together, of a literal rather than a
- *    regex when both match the same text, and of the regex held first when two regexes do.
+ * 4. takes the ranges a caller found in the same text ({@link FoundRanges}), such as every form of a
+ *    held bearer, each with the whole of every marker it overlaps in part;
+ * 5. replaces each maximal run of ranges that overlap or touch with one marker: that of a held
+ *    match rather than a found range, and among those, of the match that starts first, of the
+ *    longer one when two start together, of a literal rather than a regex when both match the same
+ *    text, and of the regex held first when two regexes do.
  *
- * `mask` repeats the pass until the text no longer changes, so its result is a fixed point and
- * masking is idempotent. One changing pass is enough unless a regex depends on what surrounds its
- * match (an anchor, a lookaround) or a held literal holds marker text. With no regex and no literal
- * that holds a bracket, `mask` runs one pass only: its result is the fixed point.
+ * So every range of one pass is found in the same text and replaced once: no kind of match reads
+ * the output of another. `mask` repeats the pass until the text no longer changes, so its result is
+ * a fixed point and masking is idempotent. One changing pass is enough unless a regex depends on
+ * what surrounds its match (an anchor, a lookaround), a held literal holds marker text, or a found
+ * range forms across a marker. With no regex, no literal that holds a bracket and no found ranges,
+ * `mask` runs one pass only: its result is the fixed point.
  *
  * No pattern grows with the size of a held value: a literal is found with `indexOf`, starting only
  * within the reach of its key that the {@link LiteralIndex} of the held literals gives, and a cut
@@ -44,10 +49,19 @@ export interface MarkedRegex {
 	readonly marker: string;
 }
 
+/** Ranges a caller finds in a text itself, such as the encoded forms of a held bearer, and the marker they become. */
+export interface FoundRanges {
+	readonly marker: string;
+	find(text: string): ReadonlyArray<{ readonly start: number; readonly end: number }>;
+}
+
 /** Replaces held values in a text with their markers. */
 export interface SessionStoreMatcher {
-	/** `text` with every held value replaced by a marker. Throws rather than return text that may hold one. */
-	mask(text: string): string;
+	/**
+	 * `text` with every held value, and every range `found` finds, replaced by a marker, until no pass finds one.
+	 * Throws rather than return text that may hold one.
+	 */
+	mask(text: string, found?: FoundRanges): string;
 }
 
 interface Span {
@@ -64,6 +78,8 @@ interface MatchRange {
 	readonly start: number;
 	end: number;
 	readonly marker: string;
+	/** A range a caller found ({@link FoundRanges}): its marker names a run only when no held match is in it. */
+	readonly found?: true;
 }
 
 const NO_SPANS: readonly Span[] = [];
@@ -382,6 +398,29 @@ function addOccurrences(
 	}
 }
 
+/**
+ * Adds each of `spans`, ranges a caller found, to `ranges` as a range that `marker` replaces. A span that overlaps a
+ * marker in part takes the whole marker, so the marker is not cut; one that lies wholly inside a marker, such as a
+ * held bearer that is part of the marker's text, is replaced there.
+ */
+function addFoundRanges(
+	spans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+	marker: string,
+	markers: readonly Span[],
+	ranges: MatchRange[],
+): void {
+	for (const span of spans) {
+		let { start, end } = span;
+		const first = markerAt(markers, start);
+		const last = markerAt(markers, end - 1);
+		if (first === undefined || first !== last) {
+			start = first?.start ?? start;
+			end = last?.end ?? end;
+		}
+		ranges.push({ at: span.start, length: span.end - span.start, start, end, marker, found: true });
+	}
+}
+
 class UnionMatcher implements SessionStoreMatcher {
 	readonly #markers = new Set<string>();
 	readonly #longestMarker: number;
@@ -423,34 +462,41 @@ class UnionMatcher implements SessionStoreMatcher {
 		this.#onePass = regexes.length === 0 && !bracketed;
 	}
 
-	mask(text: string): string {
+	mask(text: string, found?: FoundRanges): string {
 		// A bracket-free literal, and so each window of one, cannot partly overlap a marker, so a match
 		// in the first pass's result lies wholly inside a marker, which is no value, or in text the pass
 		// left as it was, where the pass would have found it: with no regex, that result is the fixed point.
-		if (this.#onePass) return this.#pass(text);
+		if (this.#onePass && found === undefined) return this.#pass(text, undefined);
 		// A range is whole exact markers and characters outside them, and one marker replaces it. So a
 		// pass that changes the text leaves fewer characters outside the exact markers, or as many and
 		// fewer markers: the text settles within `text.length` changing passes. Should it not, the
 		// throw fails the write.
 		let current = text;
 		for (let pass = 0; pass <= text.length; pass++) {
-			const next = this.#pass(current);
+			const next = this.#pass(current, found);
 			if (next === current) return current;
 			current = next;
 		}
 		throw new Error("Session store masking did not settle");
 	}
 
-	#pass(text: string): string {
+	/**
+	 * One pass over `text` (see the module comment). The ranges `found` finds in `text` join the held matches, and a
+	 * run that holds a held match takes the marker of the first held match in it. With no key, gram or regex to run
+	 * and nothing found, `text` is returned as it is.
+	 */
+	#pass(text: string, found: FoundRanges | undefined): string {
 		const reaches = this.#literals.reachesIn(text);
 		const firstGram = this.#cuts.nextGramIn(text, 0);
+		const spans = found?.find(text) ?? NO_SPANS;
 		// The common case: no key of a held literal occurs, no gram of one does, and there is no regex to run.
-		if (reaches === undefined && firstGram === -1 && this.#regexes.length === 0) return text;
+		if (reaches === undefined && firstGram === -1 && this.#regexes.length === 0 && spans.length === 0) return text;
 		const markers = this.#markersIn(text);
 		const ranges: MatchRange[] = [];
 		if (reaches !== undefined) this.#addLiteralRanges(text, reaches, markers, ranges);
 		if (firstGram !== -1) this.#cuts.addRanges(text, firstGram, markers, ranges);
 		this.#addRegexRanges(text, markers, ranges);
+		if (found !== undefined) addFoundRanges(spans, found.marker, markers, ranges);
 		if (ranges.length === 0) return text;
 		// The match that starts first names a merged range, the longer one when two start together.
 		// The sort is stable: matches of one start and one length keep the order they were found in,
@@ -460,10 +506,12 @@ class UnionMatcher implements SessionStoreMatcher {
 		const parts: string[] = [];
 		let from = 0;
 		for (let index = 0; index < ranges.length;) {
-			const { start, marker } = ranges[index];
+			const { start } = ranges[index];
+			let { marker, found: unnamed } = ranges[index];
 			let end = ranges[index].end;
 			for (index++; index < ranges.length && ranges[index].start <= end; index++) {
 				end = Math.max(end, ranges[index].end);
+				if (unnamed && ranges[index].found !== true) ({ marker, found: unnamed } = ranges[index]);
 			}
 			parts.push(text.slice(from, start), marker);
 			from = end;

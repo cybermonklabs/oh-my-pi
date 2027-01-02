@@ -223,3 +223,48 @@ test("keeps the constants of a oneOf apart when one reads as the mask and others
 	expect(instances.map(instance => isJsonSchemaValueValid(sent, instance))).toEqual(expected);
 	expect([...leaksOf(sent, QUOTED), ...leaksOf(sent, CONSTANT)]).toEqual([]);
 });
+
+test("keeps no part of an old and a rotated bearer that overlap across a `/` of a $ref out of a registered provider's request", async () => {
+	const old = "refOverlapOldBearer01S";
+	const rotated = "S/refOverlapRotatedBearer0123456";
+	const rest = rotated.slice(2);
+	const encodedRest = `%${rest.charCodeAt(0).toString(16).toUpperCase()}${rest.slice(1)}`;
+	const windows = [old, rotated].flatMap(bearer =>
+		Array.from({ length: bearer.length - 7 }, (_, at) => bearer.slice(at, at + 8)),
+	);
+	const rotation = path.join(temp.path(), "rotation.json");
+	for (const token of [old, rotated]) {
+		await fs.writeFile(rotation, credentialFileText(token), { mode: 0o600 });
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: rotation }, () => {
+			redactAuthBrokerFileBearersInObject("observe");
+		});
+	}
+	const schema = {
+		type: "object",
+		properties: {
+			plain: { $ref: `#/$defs/${old}/${rest}` },
+			encoded: { $ref: `#/$defs/${old}/${encodedRest}` },
+			remote: { $ref: `https://schemas.example/${old}/${encodedRest}/tool.json` },
+			kind: { type: "string" },
+		},
+	};
+	const readings = (value: unknown): string[] =>
+		stringsIn(value).flatMap(text => [
+			...readingsOf(text),
+			...readingsOf(text.replaceAll("~1", "/").replaceAll("~0", "~")),
+		]);
+	expect(windows.filter(window => readings(schema).some(reading => reading.includes(window)))).toEqual(windows);
+	const dispatched = Promise.withResolvers<Context>();
+	registerCustomApi(CAPTURE_API, (_model, context) => {
+		dispatched.resolve(context);
+		return new AssistantMessageEventStream();
+	});
+	const capture: Model<Api> = { ...model, api: CAPTURE_API, compat: undefined };
+	const tool = { name: "deploy", description: "Deploys", parameters: schema } as unknown as Tool;
+	await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: rotation }, async () => {
+		void streamSimple(capture, { messages: [{ role: "user", content: "deploy", timestamp: 0 }], tools: [tool] });
+		const sent = (await dispatched.promise).tools?.[0]?.parameters;
+		expect(windows.filter(window => readings(sent).some(reading => reading.includes(window)))).toEqual([]);
+		expect(stringsIn(sent)).toContain("kind");
+	});
+});

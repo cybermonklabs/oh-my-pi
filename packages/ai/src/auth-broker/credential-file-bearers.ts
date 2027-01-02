@@ -244,67 +244,164 @@ class DecodedLayer implements DecodedView {
 	}
 }
 
-/**
- * Calls `visit` with each reading of `source`, the original text or `parent`'s reading of it, through one to `layers`
- * more layers of escapes, in every order of the kinds, until `visit` returns true; returns whether it did. A layer is
- * read only where its kind holds an escape that stands for a printable ASCII character, so plain text costs one
- * pattern test per kind.
- */
-function visitDecodedViews(
-	source: string,
-	parent: DecodedView | undefined,
-	layers: number,
-	visit: (view: DecodedView) => boolean,
-): boolean {
-	if (layers === 0) return false;
-	for (const kind of ESCAPE_KINDS) {
-		if (!kind.printable.test(source)) continue;
-		const view = new DecodedLayer(source, parent, kind);
-		if (visit(view) || visitDecodedViews(view.text, view, layers - 1, visit)) return true;
-	}
-	return false;
-}
+/** The characters that start an escape of some kind: a text without one reads as it is written. */
+const ESCAPE_STARTS = /[\\%~]/;
 
 /**
- * Each occurrence of `bearers` in `text` as `[start, end)`: as written, and in every reading of the text through up
- * to {@link ESCAPE_LAYERS} layers of JSON string escapes, percent escapes and JSON Pointer escapes, in any order, as
- * the text it is encoded as. So a bearer written in a JSON string (`JSON.stringify`), in a JSON document inside a JSON
- * string, percent-encoded by `encodeURIComponent` or `encodeURI` with upper or lower case hexadecimal digits, in a
- * JSON Pointer token, or with only some of its characters escaped, as `\/`, `\u0041` or `%41`, is found.
+ * Calls `visit` with each reading of `source` through one to {@link ESCAPE_LAYERS} layers of escapes, in every order
+ * of the kinds, until `visit` returns true; returns whether it did. A layer is read only where its kind holds an escape
+ * that stands for a printable ASCII character, so plain text costs one pattern test. A reading equal to one visited
+ * before with as many layers or more left to read, as the same escapes read in another order give, is not visited
+ * again: each bearer it holds, and each reading of it, was found there.
  */
-function bearerOccurrences(text: string, bearers: readonly string[]): Array<[start: number, end: number]> {
-	const occurrences: Array<[start: number, end: number]> = [];
-	for (const bearer of bearers) {
-		for (let at = text.indexOf(bearer); at !== -1; at = text.indexOf(bearer, at + 1)) {
-			occurrences.push([at, at + bearer.length]);
-		}
-	}
-	visitDecodedViews(text, undefined, ESCAPE_LAYERS, view => {
-		for (const bearer of bearers) {
-			for (let at = view.text.indexOf(bearer); at !== -1; at = view.text.indexOf(bearer, at + 1)) {
-				occurrences.push(view.rawRange(at, at + bearer.length));
-			}
+function visitDecodedViews(source: string, visit: (view: DecodedView) => boolean): boolean {
+	if (!ESCAPE_STARTS.test(source)) return false;
+	const seen = new Map<string, number>();
+	const visitLayers = (text: string, parent: DecodedView | undefined, layers: number): boolean => {
+		if (layers === 0) return false;
+		for (const kind of ESCAPE_KINDS) {
+			if (!kind.printable.test(text)) continue;
+			const view = new DecodedLayer(text, parent, kind);
+			const left = layers - 1;
+			if ((seen.get(view.text) ?? -1) >= left) continue;
+			seen.set(view.text, left);
+			if (visit(view) || visitLayers(view.text, view, left)) return true;
 		}
 		return false;
-	});
-	return occurrences;
+	};
+	return visitLayers(source, undefined, ESCAPE_LAYERS);
+}
+
+/** What a {@link SecretMatch} matches: a held bearer, as written or encoded, a configured literal, or a regex. */
+export type SecretMatchKind = "bearer" | "literal" | "regex";
+
+/** A configured secret a text is searched for besides the held bearers, and how a match of it is masked. */
+export interface SecretNeedle {
+	/** A literal, found as written, or a regex with the global flag, whose non-empty matches count. */
+	readonly pattern: string | RegExp;
+	/** Whether a match is masked one way, as a replace-mode secret is: a run that holds one is one-way too. */
+	readonly oneWay: boolean;
+	/** The text the configuration gives a match, if it gives one. */
+	readonly replacement?: string;
+}
+
+/** One match in the original text, `[start, end)`, and the bearer (`kind` "bearer") or needle at `index` it matches. */
+export interface SecretMatch {
+	readonly start: number;
+	readonly end: number;
+	readonly kind: SecretMatchKind;
+	readonly index: number;
+}
+
+/** A part of the original text that matches which overlap cover together, `[start, end)`, and those matches in order. */
+export interface SecretRun {
+	readonly start: number;
+	readonly end: number;
+	readonly matches: readonly SecretMatch[];
 }
 
 /**
- * Each occurrence of `bearers` in `text`, as written or encoded ({@link bearerOccurrences}), as `[start, end)`: for a
- * masker of its own, such as a terminal stream's, that masks these parts of the text too.
+ * Each occurrence of `bearers` in `text`: as written, and in every reading of the text through up to
+ * {@link ESCAPE_LAYERS} layers of JSON string escapes, percent escapes and JSON Pointer escapes, in any order, as the
+ * part of `text` it is encoded as. So a bearer written in a JSON string (`JSON.stringify`), in a JSON document inside a
+ * JSON string, percent-encoded by `encodeURIComponent` or `encodeURI` with upper or lower case hexadecimal digits, in a
+ * JSON Pointer token, or with only some of its characters escaped, as `\/`, `\u0041` or `%41`, is found. With no
+ * bearer held, no reading is made.
+ */
+function bearerMatches(text: string, bearers: readonly string[]): SecretMatch[] {
+	const matches: SecretMatch[] = [];
+	if (bearers.length === 0) return matches;
+	bearers.forEach((bearer, index) => {
+		for (let at = text.indexOf(bearer); at !== -1; at = text.indexOf(bearer, at + 1)) {
+			matches.push({ start: at, end: at + bearer.length, kind: "bearer", index });
+		}
+	});
+	visitDecodedViews(text, view => {
+		bearers.forEach((bearer, index) => {
+			for (let at = view.text.indexOf(bearer); at !== -1; at = view.text.indexOf(bearer, at + 1)) {
+				const [start, end] = view.rawRange(at, at + bearer.length);
+				matches.push({ start, end, kind: "bearer", index });
+			}
+		});
+		return false;
+	});
+	return matches;
+}
+
+/** The non-empty matches of each of `needles` in `text`, as written: a literal by `indexOf`, a regex by `matchAll`. */
+function needleMatches(text: string, needles: readonly SecretNeedle[]): SecretMatch[] {
+	const matches: SecretMatch[] = [];
+	needles.forEach(({ pattern }, index) => {
+		if (typeof pattern === "string") {
+			if (pattern.length === 0) return;
+			for (let at = text.indexOf(pattern); at !== -1; at = text.indexOf(pattern, at + 1)) {
+				matches.push({ start: at, end: at + pattern.length, kind: "literal", index });
+			}
+			return;
+		}
+		pattern.lastIndex = 0;
+		for (const match of text.matchAll(pattern)) {
+			if (match[0].length === 0) continue;
+			matches.push({ start: match.index, end: match.index + match[0].length, kind: "regex", index });
+		}
+		pattern.lastIndex = 0;
+	});
+	return matches;
+}
+
+/**
+ * The one range finder every masker of held bearers uses: each match in `text`, the original text, of `bearers`, as
+ * written and encoded ({@link bearerMatches}), and of `needles`, the configured literals and regexes, each as its
+ * configuration reads it, as parts of `text`. Matches that overlap, or where one holds another, make one run, from the
+ * start of the first to the end of the last, so a rotated bearer that begins with the end of the one before it, a
+ * regex match that takes the first character of an encoded bearer, or a literal inside an encoded bearer is in the
+ * same run as the other. Matches that only touch make separate runs. Runs are in text order, and a masker replaces each
+ * whole, once, in the original text: no part of a match stays in clear, and no masker reads another's output.
+ */
+export function findSecretRuns(
+	text: string,
+	bearers: readonly string[],
+	needles: readonly SecretNeedle[] = [],
+): SecretRun[] {
+	const matches = bearerMatches(text, bearers);
+	if (needles.length > 0) matches.push(...needleMatches(text, needles));
+	matches.sort((a, b) => a.start - b.start || b.end - a.end || a.kind.localeCompare(b.kind) || a.index - b.index);
+	const runs: Array<{ start: number; end: number; matches: SecretMatch[] }> = [];
+	for (const match of matches) {
+		const last = runs.at(-1);
+		if (last !== undefined && match.start < last.end) {
+			const previous = last.matches[last.matches.length - 1];
+			const repeated =
+				previous.start === match.start &&
+				previous.end === match.end &&
+				previous.kind === match.kind &&
+				previous.index === match.index;
+			if (repeated) continue;
+			last.end = Math.max(last.end, match.end);
+			last.matches.push(match);
+		} else {
+			runs.push({ start: match.start, end: match.end, matches: [match] });
+		}
+	}
+	return runs;
+}
+
+/**
+ * The parts of `text` that occurrences of `bearers`, as written or encoded, cover ({@link findSecretRuns}), as
+ * `[start, end)`: for a masker of its own, such as a terminal stream's, that masks these parts of the text too.
  */
 export function authBrokerBearerOccurrences(
 	text: string,
 	bearers: readonly string[],
 ): Array<[start: number, end: number]> {
-	return bearerOccurrences(text, bearers);
+	return findSecretRuns(text, bearers).map(({ start, end }): [number, number] => [start, end]);
 }
 
-/** Whether `text` holds one of `bearers`, as written or encoded ({@link bearerOccurrences}); stops at the first. */
-function holdsAny(text: string, bearers: readonly string[]): boolean {
+/** Whether `text` holds one of `bearers`, as written or encoded ({@link bearerMatches}); stops at the first. */
+export function holdsAuthBrokerBearer(text: string, bearers: readonly string[]): boolean {
+	if (bearers.length === 0) return false;
 	if (bearers.some(bearer => text.includes(bearer))) return true;
-	return visitDecodedViews(text, undefined, ESCAPE_LAYERS, view => bearers.some(bearer => view.text.includes(bearer)));
+	return visitDecodedViews(text, view => bearers.some(bearer => view.text.includes(bearer)));
 }
 
 /** The shortest text whose scan {@link holdsObservedAuthBrokerFileBearer} remembers. */
@@ -321,11 +418,16 @@ const cleanTexts = new LRUCache<string, readonly string[]>({
 
 /** Whether `text` holds a credential-file bearer this process has observed, as written or encoded. */
 export function holdsObservedAuthBrokerFileBearer(text: string): boolean {
-	if (text.length < CLEAN_TEXT_MIN_LENGTH) return holdsAny(text, redactionOrder);
+	if (text.length < CLEAN_TEXT_MIN_LENGTH) return holdsAuthBrokerBearer(text, redactionOrder);
 	if (cleanTexts.get(text) === redactionOrder) return false;
-	const holds = holdsAny(text, redactionOrder);
+	const holds = holdsAuthBrokerBearer(text, redactionOrder);
 	if (!holds) cleanTexts.set(text, redactionOrder);
 	return holds;
+}
+
+/** The parts of `text` that observed credential-file bearers cover, as written or encoded ({@link findSecretRuns}). */
+export function observedAuthBrokerFileBearerRuns(text: string): SecretRun[] {
+	return findSecretRuns(text, redactionOrder);
 }
 
 /**
@@ -337,23 +439,6 @@ export function holdsObservedAuthBrokerFileBearer(text: string): boolean {
  */
 export function authBrokerFileBearerAlias(n: number): string {
 	return n === 1 ? AUTH_BROKER_BEARER_REDACTION : `\u00abauth broker token masked ${n}\u00bb`;
-}
-
-/**
- * The parts of `text` that occurrences of `bearers`, as written or encoded ({@link bearerOccurrences}), cover, in text
- * order, as `[start, end)`. Occurrences that overlap make one part, from the start of the first to the end of the
- * last, so a bearer that begins inside another, such as a rotated bearer that begins with the end of the one before
- * it, is in the same part as that one. Occurrences that only touch make separate parts. So every character of every
- * occurrence is inside a part.
- */
-function bearerSpans(text: string, bearers: readonly string[]): Array<[start: number, end: number]> {
-	const spans: Array<[start: number, end: number]> = [];
-	for (const [start, end] of bearerOccurrences(text, bearers).sort((a, b) => a[0] - b[0])) {
-		const last = spans.at(-1);
-		if (last !== undefined && start < last[1]) last[1] = Math.max(last[1], end);
-		else spans.push([start, end]);
-	}
-	return spans;
 }
 
 /** `text` with each of `spans` replaced by `aliasOf` of the text it covers. */
@@ -373,7 +458,7 @@ function spliced(
 }
 
 /**
- * `text` with each part that occurrences of `bearers` cover ({@link bearerSpans}) replaced by `aliasOf(part)`, where
+ * `text` with each part that occurrences of `bearers` cover ({@link findSecretRuns}) replaced by `aliasOf(part)`, where
  * `part` is the covered text, until no occurrence is left: replacing a part can join the escapes beside it into a new
  * reading of the text, so the scan runs again on its own result. So no character of any occurrence stays, and no
  * reading of the result through escapes holds one of `bearers`.
@@ -386,7 +471,11 @@ function spliced(
  */
 function replaceBearers(text: string, bearers: readonly string[], aliasOf: (part: string) => string): string {
 	let current = text;
-	for (let spans = bearerSpans(current, bearers); spans.length > 0; spans = bearerSpans(current, bearers)) {
+	for (
+		let spans = authBrokerBearerOccurrences(current, bearers);
+		spans.length > 0;
+		spans = authBrokerBearerOccurrences(current, bearers)
+	) {
 		current = spliced(current, spans, aliasOf);
 	}
 	return current;
@@ -400,7 +489,7 @@ function replaceBearers(text: string, bearers: readonly string[], aliasOf: (part
  * {@link AUTH_BROKER_BEARER_REDACTION} does: then the result holds none of them in any form.
  */
 export function maskAuthBrokerBearers(text: string, bearers: readonly string[], mask: string): string {
-	return holdsAny(text, bearers) ? replaceBearers(text, bearers, () => mask) : text;
+	return holdsAuthBrokerBearer(text, bearers) ? replaceBearers(text, bearers, () => mask) : text;
 }
 
 /**
@@ -411,20 +500,20 @@ export function maskAuthBrokerBearers(text: string, bearers: readonly string[], 
  * that still holds one of `bearers` is returned empty: the result never holds one of `bearers` in any form.
  */
 export function redactAuthBrokerBearers(text: string, bearers: readonly string[]): string {
-	if (!holdsAny(text, bearers)) return text;
+	if (!holdsAuthBrokerBearer(text, bearers)) return text;
 	if (bearers.every(isAuthBrokerFileBearerShape)) {
 		return replaceBearers(text, bearers, () => AUTH_BROKER_BEARER_REDACTION);
 	}
 	let mask = "";
 	for (let n = 1; n <= CLIENT_MASK_CANDIDATES; n++) {
 		const candidate = authBrokerFileBearerAlias(n);
-		if (!holdsAny(candidate, bearers)) {
+		if (!holdsAuthBrokerBearer(candidate, bearers)) {
 			mask = candidate;
 			break;
 		}
 	}
-	const result = spliced(text, bearerSpans(text, bearers), () => mask);
-	return holdsAny(result, bearers) ? "" : result;
+	const result = spliced(text, authBrokerBearerOccurrences(text, bearers), () => mask);
+	return holdsAuthBrokerBearer(result, bearers) ? "" : result;
 }
 
 /**
@@ -440,7 +529,7 @@ export function redactObservedAuthBrokerFileBearers(text: string): string {
 /**
  * Masks a set of strings that name each other, such as a tool schema's property names and the `required` lists,
  * `$ref` pointers and `const` values that repeat them, with one alias for each part that observed bearers cover
- * ({@link bearerSpans}): one bearer as written, an encoded form of one, or bearers that overlap.
+ * ({@link findSecretRuns}): one bearer as written, an encoded form of one, or bearers that overlap.
  *
  * The parts of `texts` take aliases when the table is made: parts that are one bearer as written first, in the order
  * the bearers are held in (longest first, then first observed), then the other parts, in code unit order, whatever
@@ -489,7 +578,7 @@ export class AuthBrokerBearerAliases {
 }
 
 /**
- * `text` with each part that observed bearers cover, as written or encoded ({@link bearerSpans}), replaced by its alias
+ * `text` with each part that observed bearers cover, as written or encoded ({@link findSecretRuns}), replaced by its alias
  * in `aliases` ({@link AuthBrokerBearerAliases}), until none is left ({@link replaceBearers}): the result holds no
  * observed bearer in any form and no character of an occurrence of one.
  */

@@ -5,6 +5,7 @@ import {
 	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
 	AUTH_BROKER_TOKEN_FILE_ENV,
 	authBrokerFileBearer,
+	findSecretRuns,
 	maskAuthBrokerBearers,
 	observeAuthBrokerFileBearer,
 	observedAuthBrokerFileBearers,
@@ -35,6 +36,7 @@ import {
 } from "./secrets-file";
 import {
 	buildSessionStoreMatcher,
+	type FoundRanges,
 	MARKER_PREFIX,
 	MIN_CUT_CHARS,
 	type SessionStoreMatcher,
@@ -205,7 +207,7 @@ function cutLeaves(value: string): Array<[leaf: string, cuts: boolean]> {
 /**
  * The forms of `bearers` a write with `secrets.maskSessionStore` off marks with the file's marker: as written, and
  * JSON-escaped, as JSON text (a printed JSON document, a structured yield) holds a bearer with a quote or a backslash.
- * Each mask's last scan ({@link SessionStoreMask}) masks every other encoded form.
+ * Every other encoded form is a range the mask finds in the same pass ({@link SessionStoreMask}).
  */
 function bearerForms(bearers: Iterable<string>): string[] {
 	const forms = new Set<string>();
@@ -218,20 +220,24 @@ function bearerForms(bearers: Iterable<string>): string[] {
  * names its source. `maskText` replaces every held value with a marker and
  * returns text it has masked as it is, so masking is idempotent.
  *
- * The auth broker credential file's bearers, which every mask holds whatever `secrets.maskSessionStore` says, take
- * one more scan after the matcher ({@link maskAuthBrokerBearers}), as written and in every encoded form that scan
- * reads (JSON string escapes at one or more levels, percent-encoding, JSON Pointer escapes): a bearer that is part
- * of a marker's text, such as `REDACTED:file`, forms across a marker and the text beside it, or is written in a form
- * the matcher does not hold, becomes {@link AUTH_BROKER_BEARER_REDACTION}, which holds no run of printable ASCII
- * characters as long as a bearer a credential file may hold. So a stored text never holds one of those bearers in
- * any of those forms, and masking it never fails. A mask that holds such a bearer is never `empty`, so no writer
- * skips it.
+ * The auth broker credential file's bearers, which every mask holds whatever `secrets.maskSessionStore` says, are
+ * found by {@link findSecretRuns} in the text the matcher reads, as written and in every encoded form it reads (JSON
+ * string escapes at one or more levels, percent-encoding, JSON Pointer escapes), and the matcher replaces them in the
+ * same pass as its held values: a run of matches that overlap, such as an old bearer whose last character begins a
+ * rotated bearer written percent-encoded after it, becomes one marker, so no part of either stays. A form the matcher
+ * holds no literal for becomes {@link AUTH_BROKER_BEARER_REDACTION}, which holds no run of printable ASCII characters
+ * as long as a bearer a credential file may hold. The passes repeat until none finds a bearer, so a bearer that is
+ * part of a marker's text, such as `REDACTED:file`, or forms across a marker and the text beside it, is masked too;
+ * one more scan of a changed text ({@link maskAuthBrokerBearers}) is a safety net. So a stored text never holds one of
+ * those bearers in any of those forms, and masking it never fails. A mask that holds such a bearer is never `empty`,
+ * so no writer skips it.
  */
 export class SessionStoreMask {
 	readonly sources: readonly SessionStoreMaskSource[];
 	readonly empty: boolean;
 	readonly #matcher: SessionStoreMatcher;
 	readonly #brokerBearers: readonly string[];
+	readonly #bearerRanges: FoundRanges;
 
 	constructor(
 		matcher: SessionStoreMatcher,
@@ -241,14 +247,20 @@ export class SessionStoreMask {
 	) {
 		this.#matcher = matcher;
 		this.sources = sources;
-		this.#brokerBearers = [...new Set(brokerBearers)];
-		this.empty = empty && this.#brokerBearers.length === 0;
+		const bearers = [...new Set(brokerBearers)];
+		this.#brokerBearers = bearers;
+		this.#bearerRanges = {
+			marker: AUTH_BROKER_BEARER_REDACTION,
+			find: text => findSecretRuns(text, bearers).flatMap(run => run.matches),
+		};
+		this.empty = empty && bearers.length === 0;
 	}
 
 	/** Replace every held secret in `text` with a marker. Throws rather than return text that may hold one. */
 	maskText(text: string): string {
-		const masked = this.empty ? text : this.#matcher.mask(text);
-		return maskAuthBrokerBearers(masked, this.#brokerBearers, AUTH_BROKER_BEARER_REDACTION);
+		if (this.#brokerBearers.length === 0) return this.empty ? text : this.#matcher.mask(text);
+		const masked = this.#matcher.mask(text, this.#bearerRanges);
+		return masked === text ? text : maskAuthBrokerBearers(masked, this.#brokerBearers, AUTH_BROKER_BEARER_REDACTION);
 	}
 }
 
