@@ -230,7 +230,8 @@ describe("the send of the messages queued during compaction", () => {
 			await started.promise;
 			expect(flushes).toHaveLength(1);
 			await flushes[0];
-			expect(userTexts(h.session.messages)).toContain("QUEUED_MAIN");
+			await h.term.waitFor(() => userTexts(h.session.messages).includes("QUEUED_MAIN"));
+			expect(userTexts(h.session.messages)).toEqual(["QUEUED_MAIN"]);
 		} finally {
 			repaint.resolve();
 			await ended;
