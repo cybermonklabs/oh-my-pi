@@ -46,6 +46,7 @@ import {
 	type SessionClaimOptions,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
+	SessionPublishRefusedError,
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
@@ -76,6 +77,17 @@ export type SqlSessionStorageAdapter = "postgres" | "mysql" | "sqlite";
  * but this implementation intentionally uses `unsafe(query, values)` because
  * the table identifier is validated and then inlined while values remain bound
  * parameters.
+ *
+ * A guarded rewrite's `COMMIT` is handed over in the step that checks its
+ * guard ({@link handOff}): `unsafe()` must start the statement in that
+ * step, or return a query whose `execute()` starts it, as `Bun.SQL`'s does
+ * (the configured store passes `Bun.SQL` itself). Limit: a client that
+ * defers the start (its `unsafe()` awaits before it passes the statement
+ * on, or returns a promise around the driver's still-lazy query) starts that
+ * `COMMIT` one job or more after the check. On such a client the check still
+ * runs at the swap's admission, after every wait and statement of the swap,
+ * and a guard already false there still rolls the swap back; only a guard
+ * that turns false between the check and the deferred start does not stop it.
  */
 export interface SqlSessionStorageTransaction {
 	unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult>;
@@ -142,7 +154,8 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 * REPEATABLE READ whatever the level of the session or the server is. A
 	 * write whose statement needs more than a pooled connection opened before a
 	 * raise of `max_allowed_packet` holds runs on one whose own value holds it.
-	 * SQLite never calls it.
+	 * A guarded full rewrite runs on one too, so the store checks the guard in
+	 * the same step as it hands over the `COMMIT`. SQLite never calls it.
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
@@ -2314,7 +2327,7 @@ const MYSQL_STATEMENT_HEADROOM = 8 * 1024;
 /**
  * Connections a MySQL write that needs more than a connection opened before a raise of `max_allowed_packet` may hold
  * reserves at most, closing each that holds less, before it gives up (see
- * `SqlSessionStorageBackend.#onFittingConnection`). The pool hands out an idle connection before it dials one, and
+ * `SqlSessionStorageBackend.#fittingConnection`). The pool hands out an idle connection before it dials one, and
  * each closed one leaves it for good, so a pool runs out of short ones long before this.
  */
 const MYSQL_FITTING_CONNECTION_TRIES = 64;
@@ -5832,6 +5845,32 @@ class BlobsGoneError extends Error {
 }
 
 /**
+ * A {@link SqlSessionStorage} transaction's admission check (`admit`: a guarded rewrite's `mayPublish`) refused it
+ * right before the store would have handed its `COMMIT` to the connection; the store rolled it back, so nothing of it
+ * committed. A full write turns it into `SessionPublishRefusedError`.
+ */
+class AdmissionRefused extends Error {
+	constructor(readonly operation: string) {
+		super(`SqlSessionStorage: the ${operation} transaction was refused at its admission; nothing of it committed`);
+		this.name = "AdmissionRefused";
+	}
+}
+
+/**
+ * Hand `sql` to `connection` now: `Bun.SQL` builds a query lazily and starts it only when something calls `then()`
+ * or `execute()`, and an `await` calls `then()` one job later. Starting it here, in the caller's synchronous step,
+ * orders it before any JavaScript that runs after that step (an admission check, then this, with no `await` between).
+ * The bytes still leave at the next event-loop flush. A query with no `execute()` starts when its client says: a
+ * client that starts it in a later job sends it after the caller's check (see {@link SqlSessionStorageTransaction}).
+ */
+function handOff(connection: SqlSessionStorageTransaction, sql: string): Promise<SqlSessionStorageResult> {
+	const query = connection.unsafe(sql);
+	const execute = (query as { execute?: unknown }).execute;
+	if (typeof execute === "function") execute.call(query);
+	return query;
+}
+
+/**
  * MySQL and MariaDB: a lock of blob rows taken with no read before found no row for `hashes`, which another
  * transaction deleted after the caller read them. Thrown before any other statement, so the transaction rolls back
  * and ends the lock of the gap where each row was, and the caller runs it again without those keys (see
@@ -6080,7 +6119,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * pooled connection may hold less than the server's present `max_allowed_packet` (a connection keeps the value it
 	 * opened with): the value before a raise a read found, the value of a reading connection that held less, or less
 	 * than a statement a connection refused as too large. A write whose statement needs more runs on a connection
-	 * whose own value holds it (see {@link #onFittingConnection}).
+	 * whose own value holds it (see {@link #fittingConnection}).
 	 */
 	#packetBeforeRaise: number | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
@@ -7777,7 +7816,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
 	 * and its OS lock keeps every other claimant. `packet` is the most one of
 	 * the write's statements needs of MySQL's `max_allowed_packet`, when known
-	 * (see {@link #transaction}).
+	 * (see {@link #transaction}). `admit` as for {@link #transaction}.
 	 */
 	async #fencedTransaction(
 		operation: PgOperation,
@@ -7786,6 +7825,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		lane?: PgLane,
 		packet?: number,
 		journal?: JournalSteps,
+		admit?: () => boolean,
 	): Promise<void> {
 		const lease = this.#q.lease;
 		// A journal write's receipt gate runs first, before the fence, then the delete of released receipts (section
@@ -7800,7 +7840,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 				: inner;
 		if (!lease || this.#gate !== "row" || fences.length === 0)
-			return this.#transaction(operation, steps(work), lane, packet, journal?.hooks);
+			return this.#transaction(operation, steps(work), lane, packet, journal?.hooks, admit);
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
 		// The last lock refusal of the write's fences: it answers for its fence when time runs out before that fence's
 		// read, until a later read of that fence answers (see #runFences).
@@ -7816,6 +7856,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					lane,
 					packet,
 					journal?.hooks,
+					admit,
 				);
 				return;
 			} catch (err) {
@@ -8428,6 +8469,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *
 	 * Each attempt waits for its connection in `lane` (see
 	 * {@link pgTransactionLane} and `sql-session-postgres-lanes.ts`).
+	 *
+	 * `admit`, only with `work`, is a guarded rewrite's commit guard: each attempt calls it after `work`, in the same
+	 * synchronous step as it hands `COMMIT` to the connection; false rolls the block back and throws
+	 * {@link AdmissionRefused}.
 	 */
 	async #postgres<T>(
 		operation: PgOperation,
@@ -8440,7 +8485,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		lane: PgLane = pgTransactionLane(operation, mode),
 		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void,
 		hooks?: AttemptHooks,
+		admit?: () => boolean,
 	): Promise<T> {
+		if (admit && work === undefined) {
+			throw new Error("SqlSessionStorage: a one-shot transaction takes no admission check");
+		}
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		let endedOnce = false;
 		let idleOnce = false;
@@ -8508,13 +8557,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 					if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 					result = await work(reserved, answers);
+					// The admission checks and the `COMMIT`'s hand-off in one synchronous step, with no `await` between
+					// them: a guarded rewrite's `admit`, then a journal write's request check (`hooks.handOver()`). A
+					// refusal is thrown in the open block, so the catch below rolls it back.
+					if (admit && !admit()) throw new AdmissionRefused(operation);
 					if (hooks) {
 						hooks.handOver();
-						handedOver = reserved.unsafe("COMMIT");
+						handedOver = handOff(reserved, "COMMIT");
 						// Awaited below, outside this catch: a COMMIT handed over is never run again.
 						handedOver.catch(() => undefined);
 						committed = undefined as unknown as SqlSessionStorageResult;
-					} else committed = await reserved.unsafe("COMMIT");
+					} else committed = await handOff(reserved, "COMMIT");
 				}
 			} catch (err) {
 				// Each exit below ends the attempt: only a ROLLBACK the server answered ends it with a terminal answer.
@@ -8697,6 +8750,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * transaction the database aborts as a deadlock victim, or on MariaDB as a
 	 * write conflict, runs again; each one recomputes everything under its own
 	 * locks. A refused read-only default is no conflict and does not run again.
+	 *
+	 * `admit`, when given, is a guarded rewrite's commit guard (`mayPublish`): the transaction calls it after `work`,
+	 * in the same synchronous step as it hands its `COMMIT` to the database, before a journal write's
+	 * `hooks.handOver()`, and every attempt does. False rolls the transaction back and throws {@link AdmissionRefused},
+	 * so a guard that turns false while the write waited for its blobs, claims, fences or locks swaps nothing.
 	 */
 	#transaction(
 		operation: PgOperation,
@@ -8704,38 +8762,46 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		lane?: PgLane,
 		packet?: number,
 		hooks?: AttemptHooks,
+		admit?: () => boolean,
 	): Promise<void> {
 		if (this.#adapter === "postgres") {
 			return this.#retryConflicts(() =>
-				this.#postgres(operation, "write", work, undefined, undefined, lane, undefined, hooks),
+				this.#postgres(operation, "write", work, undefined, undefined, lane, undefined, hooks, admit),
 			);
 		}
-		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet, hooks);
+		if (this.#adapter === "mysql") return this.#mysqlTransaction(operation, work, packet, hooks, admit);
 		return this.#exclusive(async () => {
 			// SQLite runs in the store's process: every attempt ends with the call (CHAIN9 section 4b).
 			hooks?.started();
 			try {
-				await this.#sqliteTransaction(work, hooks);
+				await this.#sqliteTransaction(operation, work, hooks, admit);
 			} finally {
 				hooks?.ended(true);
 			}
 		});
 	}
 
-	/** {@link #transaction} on SQLite, inside the store's queue: `BEGIN IMMEDIATE`, `work`, then `COMMIT`. */
+	/**
+	 * {@link #transaction} on SQLite, inside the store's queue: `BEGIN IMMEDIATE`, `work`, then `admit`,
+	 * `hooks.handOver()` and the `COMMIT`'s hand-off in one synchronous step.
+	 */
 	async #sqliteTransaction(
+		operation: PgOperation,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		hooks: AttemptHooks | undefined,
+		admit: (() => boolean) | undefined,
 	): Promise<void> {
 		await this.#client.unsafe("BEGIN IMMEDIATE");
 		let handedOver = false;
 		try {
 			await work(this.#client);
+			// The admission checks and the COMMIT's hand-off in one synchronous step; a refusal is rolled back below.
+			if (admit && !admit()) throw new AdmissionRefused(operation);
 			if (hooks) {
 				hooks.handOver();
 				handedOver = true;
 			}
-			await this.#client.unsafe("COMMIT");
+			await handOff(this.#client, "COMMIT");
 		} catch (err) {
 			// A failed COMMIT (a reader in another process held the file past
 			// the busy timeout) leaves the transaction open, so roll back here.
@@ -8778,24 +8844,39 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * {@link #transaction} on MySQL and MariaDB: in the client's `transaction()`, or, for a write whose statement needs
-	 * more than a pooled connection may hold (`packet` above {@link #packetBeforeRaise}), on a connection whose own
-	 * value holds it ({@link #onFittingConnection}). A write that meets a packet too large or a closed connection
-	 * ({@link packetLimitInDoubt}) drops the value read, so the next write reads it again; after a packet too large,
-	 * a write that needs as much as this one runs on a fitting connection.
+	 * {@link #transaction} on MySQL and MariaDB. A journal write (`hooks`) runs on a reserved connection, its `COMMIT`
+	 * handed over by the store ({@link #mysqlJournalAttempt}, CHAIN9 section 4). Any other write runs in the client's
+	 * `transaction()`, or, for a write whose statement needs more than a pooled connection may hold (`packet` above
+	 * {@link #packetBeforeRaise}), on a connection whose own value holds it ({@link #fittingConnection}). A write that
+	 * meets a packet too large or a closed connection ({@link packetLimitInDoubt}) drops the value read, so the next
+	 * write reads it again; after a packet too large, a write that needs as much as this one runs on a fitting
+	 * connection.
+	 *
+	 * A write with `admit` (a guarded rewrite) runs on a reserved connection, with a `COMMIT` the store hands over
+	 * itself right after the check ({@link #mysqlJournalOn} for a journal write, else {@link #onReservedConnection}):
+	 * in `transaction()` the driver sends `COMMIT` after `work`'s promise settles, in a later job than any check `work`
+	 * could make. A client without `reserve()` is refused at start-up ({@link MYSQL_NO_RESERVE}).
 	 */
 	async #mysqlTransaction(
+		operation: PgOperation,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		packet: number | undefined,
 		hooks?: AttemptHooks,
+		admit?: () => boolean,
 	): Promise<void> {
 		try {
 			await this.#retryConflicts(() => {
 				const fits = this.#packetBeforeRaise;
 				const fitting = packet !== undefined && fits !== undefined && packet > fits;
 				// A journal write runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 section 4).
-				if (hooks) return this.#mysqlJournalAttempt(fitting ? packet : undefined, work, hooks);
-				return fitting ? this.#onFittingConnection(packet, work) : this.#client.transaction(work);
+				if (hooks) return this.#mysqlJournalAttempt(operation, fitting ? packet : undefined, work, hooks, admit);
+				// Another write that needs more than a pooled connection may hold runs on a fitting connection, and a
+				// guarded one on a reserved connection, its COMMIT handed over right after its check.
+				if (packet !== undefined && fitting) {
+					return this.#onReservedConnection(operation, () => this.#fittingConnection(packet), work, admit);
+				}
+				if (admit) return this.#onReservedConnection(operation, () => this.#reserveMysql(), work, admit);
+				return this.#client.transaction(work);
 			});
 		} catch (err) {
 			if (packetLimitInDoubt(err)) {
@@ -8809,19 +8890,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Run a MySQL write's `work` in one transaction on a connection whose own `max_allowed_packet` holds `packet`
-	 * ({@link #fittingConnection}). The transaction opens with `START TRANSACTION` and ends with `COMMIT`, or with
-	 * `ROLLBACK` when `work` throws; a connection whose `COMMIT` or `ROLLBACK` fails is closed, so no caller gets it
-	 * with the transaction open.
+	 * Run a MySQL write's `work` in one transaction on the connection `connect` reserves: one whose own
+	 * `max_allowed_packet` holds the write's statement ({@link #fittingConnection}), or any for a guarded write
+	 * ({@link #reserveMysql}). The transaction opens with `START TRANSACTION` and ends with `COMMIT`, or with
+	 * `ROLLBACK` when `work` throws or `admit` refuses; a connection whose `COMMIT` or `ROLLBACK` fails is closed, so
+	 * no caller gets it with the transaction open. `admit` is called after `work`, in the same synchronous step as
+	 * the `COMMIT`'s hand-off; false throws {@link AdmissionRefused}.
 	 */
-	async #onFittingConnection(
-		packet: number,
+	async #onReservedConnection(
+		operation: PgOperation,
+		connect: () => Promise<SqlSessionStorageReservedConnection>,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		admit?: () => boolean,
 	): Promise<void> {
-		const connection = await this.#fittingConnection(packet);
+		const connection = await connect();
+		let commit: Promise<SqlSessionStorageResult>;
 		try {
 			await connection.unsafe("START TRANSACTION");
 			await work(connection);
+			if (admit && !admit()) throw new AdmissionRefused(operation);
+			commit = handOff(connection, "COMMIT");
 		} catch (err) {
 			try {
 				await connection.unsafe("ROLLBACK");
@@ -8833,7 +8921,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			throw err;
 		}
 		try {
-			await connection.unsafe("COMMIT");
+			await commit;
 		} catch (err) {
 			await connection.close().catch(() => undefined);
 			throw err;
@@ -8844,18 +8932,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * One attempt of a MySQL or MariaDB journal write (CHAIN9 section 4): on a reserved connection (one whose own
 	 * `max_allowed_packet` holds `packet`, when given), `START TRANSACTION`, `work` (the receipt gate first), then
-	 * `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error before the hand-off rolls back
-	 * (`not sent`); a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}.
+	 * `admit` (a guarded rewrite's), `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error
+	 * before the hand-off rolls back (`not sent`); a `COMMIT` with no answer, or an error answer, is
+	 * {@link CommitAnswerLost}.
 	 */
 	async #mysqlJournalAttempt(
+		operation: PgOperation,
 		packet: number | undefined,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		hooks: AttemptHooks,
+		admit: (() => boolean) | undefined,
 	): Promise<void> {
 		const connection = packet !== undefined ? await this.#fittingConnection(packet) : await this.#reserveMysql();
 		const state = { broken: false };
 		try {
-			await this.#mysqlJournalOn(connection, work, hooks, state);
+			await this.#mysqlJournalOn(connection, work, hooks, state, admit && { operation, admit });
 		} catch (err) {
 			if (state.broken) await connection.close().catch(() => undefined);
 			else await connection.release();
@@ -8876,23 +8967,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * One MySQL or MariaDB transaction on `connection` that the store opens and ends itself: `START TRANSACTION`,
-	 * `work`, then `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error before the hand-off
-	 * rolls back; a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}. `state.broken` is set when
-	 * the caller must close the connection (a `ROLLBACK` or `COMMIT` that did not answer).
+	 * `work`, then `admission` (a guarded rewrite's check, when given), `hooks.handOver()` and the `COMMIT` hand-off in
+	 * one synchronous step. An error before the hand-off rolls back; a `COMMIT` with no answer, or an error answer, is
+	 * {@link CommitAnswerLost}. `state.broken` is set when the caller must close the connection (a `ROLLBACK` or
+	 * `COMMIT` that did not answer).
 	 */
 	async #mysqlJournalOn(
 		connection: SqlSessionStorageReservedConnection,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		hooks: AttemptHooks,
 		state: { broken: boolean },
+		admission?: { readonly operation: PgOperation; readonly admit: () => boolean },
 	): Promise<void> {
 		hooks.started();
 		let commit: Promise<SqlSessionStorageResult>;
 		try {
 			await connection.unsafe("START TRANSACTION");
 			await work(connection);
+			// The admission checks and the COMMIT's hand-off in one synchronous step; a refusal rolls back below.
+			if (admission && !admission.admit()) throw new AdmissionRefused(admission.operation);
 			hooks.handOver();
-			commit = connection.unsafe("COMMIT");
+			commit = handOff(connection, "COMMIT");
 			// Awaited below, outside this catch: a COMMIT handed over is never rolled back or run again.
 			commit.catch(() => undefined);
 		} catch (err) {
@@ -10560,6 +10655,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		sizeCheck?: number | null,
 		base?: JournalWriteBase,
+		mayPublish?: () => boolean,
 	): Promise<JournalOutcome | void> {
 		// A tagged base compares its size and tag under the row lock (#replaceRow), in place of the size check alone.
 		const expectedSize = rowBase(sizeCheck, base);
@@ -10584,28 +10680,36 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						),
 					);
 		// A write that creates the session is part of opening it (see pgTransactionLane).
-		return this.#journal(path, base, (journal, outcome) =>
-			this.#withBlobRefs(named, allowGone =>
-				this.#fencedTransaction(
-					"writeFull",
-					fences,
-					async transaction => {
-						this.#wrote(path);
-						await this.#expectRow(transaction, path, base, expectedSize === null);
-						await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-						// A created session also drops parts orphaned under its path.
-						await this.#replaceParts(transaction, path, bytes, kept);
-						await this.#setIdRow(transaction, path, sid);
-						// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-						await this.#addRefs(transaction, path, named, allowGone, true);
-						if (journal) outcome.result = await this.#leftResult(transaction, path);
-					},
-					expectedSize === null ? "interactive" : undefined,
-					packet,
-					journal,
+		try {
+			return await this.#journal(path, base, (journal, outcome) =>
+				this.#withBlobRefs(named, allowGone =>
+					this.#fencedTransaction(
+						"writeFull",
+						fences,
+						async transaction => {
+							this.#wrote(path);
+							await this.#expectRow(transaction, path, base, expectedSize === null);
+							await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+							// A created session also drops parts orphaned under its path.
+							await this.#replaceParts(transaction, path, bytes, kept);
+							await this.#setIdRow(transaction, path, sid);
+							// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+							await this.#addRefs(transaction, path, named, allowGone, true);
+							if (journal) outcome.result = await this.#leftResult(transaction, path);
+						},
+						expectedSize === null ? "interactive" : undefined,
+						packet,
+						journal,
+						// The guard again at the swap's admission: the caller's check came before the waits above.
+						mayPublish,
+					),
 				),
-			),
-		);
+			);
+		} catch (err) {
+			// The guard refused the swap at its admission: it rolled back, and the old content stays.
+			if (err instanceof AdmissionRefused) throw new SessionPublishRefusedError(path);
+			throw err;
+		}
 	}
 
 	/**
@@ -10641,6 +10745,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		sizeCheck?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
 		base?: JournalWriteBase,
+		mayPublish?: () => boolean,
 	): Promise<JournalOutcome | void> {
 		// As in writeFull: a tagged base is compared under the row lock (#replaceRow).
 		const expectedSize = rowBase(sizeCheck, base);
@@ -10657,10 +10762,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fenced = async (
 			work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 			journal?: JournalSteps,
+			admit?: () => boolean,
 		): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work, lane, packet, journal);
+			await this.#fencedTransaction("writeFullStream", fences, work, lane, packet, journal, admit);
 		};
+		// The swap alone is admitted by the guard: the staging batches before it change nothing a reader sees.
+		const swap = (work: (transaction: SqlSessionStorageTransaction) => Promise<void>, journal?: JournalSteps) =>
+			fenced(work, journal, mayPublish);
 		let landed = false;
 		try {
 			// PostgreSQL: the kept parts, and the SHA-256 of the body as the pass over `again` that found them read it.
@@ -10726,7 +10835,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let swapRan = false;
 			const answer = await this.#journal(path, base, (journal, outcome) =>
 				this.#withBlobRefs(named.hashes, allowGone =>
-					fenced(async transaction => {
+					swap(async transaction => {
 						swapRan = true;
 						this.#wrote(path);
 						await this.#expectRow(transaction, path, base, expectedSize === null);
@@ -10784,12 +10893,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// A swap whose outcome is unknown may have taken the set in: it stays for the path's next full write, which
 			// removes it once it is stale.
 			if (err instanceof SessionWriteOutcomeUnknownError) throw err;
+			let cleanupFailure: unknown;
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
 				// Another check would wait for the same lock. No other write names this staging path.
 				else if (landed) await this.#transaction("writeFullStream", removeStaged, lane);
-			} catch {
+			} catch (cleanupErr) {
 				// The write's own failure is the one to report; the path's next full write removes this set once it is stale.
+				cleanupFailure = cleanupErr;
+			}
+			if (err instanceof AdmissionRefused) {
+				// The guard refused the swap at its admission: it rolled back, and the old content stays. The staging set
+				// went above, in a transaction of its own. A removal that failed is a database failure the caller must
+				// hear, not a clean refusal: the set stays until the path's next full write finds it stale.
+				if (cleanupFailure !== undefined) throw cleanupFailure;
+				throw new SessionPublishRefusedError(path);
 			}
 			throw err;
 		}
