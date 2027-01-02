@@ -247,15 +247,13 @@ mod cli {
 	/// `text` as one JSON text, as jq's `jv_parse`, bound beside the `held`
 	/// bytes the arguments' values before it take ([`bind`]). The text's cost
 	/// as input ([`read::json_cost`]) is checked against the room left before
-	/// it is parsed, so the parse keeps no more than that room. The parse
-	/// builds no error text (`parse_one`): jq's message for an invalid text
-	/// holds none of it, and jaq's holds all of it.
+	/// it is parsed, so the parse keeps no more than that room.
 	fn json(text: &OsString, held: &mut usize, limit: usize) -> Result<Val, Refused> {
 		let text = text.to_string_lossy();
 		let room = limit.saturating_sub(*held);
 		held::check_limit(read::json_cost(text.as_bytes()), room)
 			.map_err(|_| Refused::TooLong(TooLong { limit }))?;
-		let value = jaq_json::read::parse_one(text.as_bytes()).map_err(|_| Refused::Invalid)?;
+		let value = jaq_json::read::parse_single(text.as_bytes()).map_err(|_| Refused::Invalid)?;
 		bind(held, read::bound_size(&value, limit), limit).map_err(Refused::TooLong)?;
 		Ok(value)
 	}
@@ -595,24 +593,16 @@ mod filter {
 		}
 
 		/// The array `[f]` made counts from now on while a value holds it
-		/// ([`read::Kept::collected`]). Its record can grow the record's
-		/// room, so the total is checked again: past the input limit the
-		/// array fails as [`Kind::collect`] fails.
-		fn collected<'a>(
-			data: &Self::Data<'a>,
-			held: read::Collected,
-			array: &Self::V<'a>,
-		) -> Result<(), CoreError<Self::V<'a>>> {
+		/// ([`read::Kept::collected`]).
+		fn collected<'a>(data: &Self::Data<'a>, held: read::Collected, array: &Self::V<'a>) {
 			data.session.input.kept.collected(array, held);
-			over_limit(data.session, 0)
 		}
 
 		/// An array that `+` makes of two (`reduce inputs as $x ([]; . +
 		/// [$x])`) counts before it is made ([`read::Kept::sum`]): past the
 		/// input limit the operation fails as [`Kind::collect`] fails, and
 		/// nothing is allocated for it. Then it counts while a value holds it
-		/// ([`read::Kept::summed`]), and its record can grow the record's
-		/// room: the total is checked again.
+		/// ([`read::Kept::summed`]).
 		fn math<'a>(
 			data: &Self::Data<'a>,
 			op: Math,
@@ -624,7 +614,6 @@ mod filter {
 			over_limit(data.session, sum.more())?;
 			let array = op.run(l, r)?;
 			kept.summed(sum, &array);
-			over_limit(data.session, 0)?;
 			Ok(array)
 		}
 	}
@@ -1249,7 +1238,6 @@ def tonumber: tonumber_;
 mod read {
 	use std::{
 		cell::{Cell, RefCell},
-		collections::HashSet,
 		io::{self, BufRead},
 		path::Path,
 		rc::{Rc, Weak},
@@ -1278,16 +1266,13 @@ mod read {
 
 	/// [`load_file`] while `beside` bytes of input are held (the slurp so
 	/// far, a value that goes on into the file): the file and those bytes
-	/// count together against `limit`. Past it already, the file is not
-	/// opened, since an open can wait (a FIFO with no writer, a provider that
-	/// has not answered).
+	/// count together against `limit`.
 	pub fn load_file_beside(
 		fs: &BlockingFs,
 		path: &Path,
 		beside: usize,
 		limit: usize,
 	) -> io::Result<Vec<u8>> {
-		held::check_limit(beside, limit)?;
 		let mut file = fs
 			.open(path)
 			.map_err(|e| directory_open_error(fs, path, e))?;
@@ -1296,9 +1281,7 @@ mod read {
 
 	/// All of `read`, while `beside` bytes of input are held: past `limit`
 	/// for both together the read fails ([`held::TooLong`]) at once, without
-	/// reading on to the end of `read` (a pipe that stays open). The bytes
-	/// come in a buffer of their own length: the room the last read reserved
-	/// is given back.
+	/// reading on to the end of `read` (a pipe that stays open).
 	pub fn read_beside(
 		read: &mut (impl io::Read + ?Sized),
 		beside: usize,
@@ -1307,9 +1290,7 @@ mod read {
 		let mut held = held::Held::with_limit(limit);
 		held.charge(beside)?;
 		held.read_to_end(read)?;
-		let mut bytes = held.into_vec();
-		bytes.shrink_to_fit();
-		Ok(bytes)
+		Ok(held.into_vec())
 	}
 
 	/// A whole text file (a module's source), held as [`load_file`] holds
@@ -1571,11 +1552,10 @@ mod read {
 		files: impl Iterator<Item = (Val, Loaded)> + 'a,
 		pos: &'a Position,
 	) -> Vals<'a> {
-		// Each operand's text is held whole beside the values read from it,
-		// and counts by the buffer that holds it.
+		// Each operand's text is held whole beside the values read from it.
 		let files = files.map(|(name, loaded)| {
 			let opened = loaded.map(|bytes| {
-				let text = bytes.capacity();
+				let text = bytes.len();
 				(Box::new(io::Cursor::new(bytes)) as Source<'a>, text)
 			});
 			(name, opened)
@@ -1607,11 +1587,8 @@ mod read {
 	/// words) and the allocations' headers, estimated.
 	const STRING_BYTES: usize = 64;
 
-	/// What a string takes for each byte: as it is parsed, each byte of its
-	/// text, the backslash of an escape too, goes into the parser's token,
-	/// whose buffer grows by doubling, up to twice its length; the string is
-	/// decoded in that buffer, not in a copy, and keeps no more than twice
-	/// its length (jaq-json's `found_string`).
+	/// What a string takes for each byte: its buffer grows by doubling while
+	/// the string is parsed and keeps its capacity, up to twice its length.
 	const STRING_BYTE: usize = 2;
 
 	/// What a number owns beside its `Val` when it is kept as its text (one
@@ -1654,8 +1631,7 @@ mod read {
 		/// and object) takes [`SLOT_BYTES`]; an array or object
 		/// [`CONTAINER_BYTES`] more and each object member (each `:`)
 		/// [`MEMBER_BYTES`]; a string [`STRING_BYTES`] and [`STRING_BYTE`]
-		/// for each byte of its text, escapes included, and for each byte
-		/// more that it decodes to ([`Scan::string_byte`]); a number or
+		/// for each byte it decodes to ([`Scan::string_byte`]); a number or
 		/// literal one byte for each of its bytes, and [`NUMBER_BYTES`] more
 		/// for a number kept as text or as a big integer. White space and the
 		/// other separators take none.
@@ -1674,7 +1650,7 @@ mod read {
 					STRING_BYTE
 				} else if byte == b'\\' {
 					self.escaped = true;
-					(self.cut_sequence() + 1) * STRING_BYTE
+					self.cut_sequence() * STRING_BYTE
 				} else if byte == b'"' {
 					self.in_string = false;
 					self.cut_sequence() * STRING_BYTE
@@ -1884,9 +1860,7 @@ mod read {
 	/// ([`Kept::prune`]): before a check refuses ([`Position::fits`]), and
 	/// when the record has doubled since it was last pruned. Until then a
 	/// string's clone keeps the string's buffer, and a weak reference the
-	/// header of its allocation. A string given in several values (the key
-	/// in the path of each `--stream` event) is recorded for each, and from
-	/// the next prune on counts once. The record's own room counts too.
+	/// header of its allocation. The record's own room counts too.
 	#[derive(Default)]
 	pub struct Kept {
 		parts: RefCell<Vec<Part>>,
@@ -2040,26 +2014,10 @@ mod read {
 
 		/// Drop the record of each part no value holds any more, and what it
 		/// took, and the room the record keeps past four times what is left
-		/// (all its room when nothing is left). A string recorded more than
-		/// once keeps its first record only: its clones kept one another from
-		/// being unique, and its one clone now tells whether a value holds
-		/// it. The prune keeps, while it runs, the address and length of each
-		/// string recorded (`strings`), which does not count.
+		/// (all its room when nothing is left).
 		pub fn prune(&self) {
 			let mut parts = self.parts.borrow_mut();
 			let mut freed = 0_usize;
-			let mut strings = HashSet::new();
-			parts.retain(|part| {
-				let first = match &part.of {
-					Of::Bytes(b) => strings.insert((b.as_ptr() as usize, b.len())),
-					_ => true,
-				};
-				if !first {
-					freed = freed.saturating_add(part.cost);
-				}
-				first
-			});
-			drop(strings);
 			parts.retain(|part| {
 				let held = part.of.held();
 				if !held {
@@ -2262,10 +2220,9 @@ mod read {
 		/// it: after each step of the parser, the bytes it took count
 		/// ([`Scan::cost`]), so a check comes at each value it yields and at
 		/// the end of each chunk, and input past the limit is refused at most
-		/// a chunk late; the value is checked again with its record when it
-		/// is given ([`give`]). Read one by one, a value counts from where the
-		/// one before it ended; a raw line (`-R`) counts the bytes it decodes
-		/// to, before they are kept.
+		/// a chunk late. Read one by one, a value counts from where the one
+		/// before it ended; a raw line (`-R`) counts the bytes it decodes to,
+		/// before they are kept.
 		fn next(&mut self) -> Option<Self::Item> {
 			let mut is_last = false;
 			let mut line: Option<Vec<u8>> = None;
@@ -2379,16 +2336,9 @@ mod read {
 
 	/// `value`, an input the reader gives the filter: from now on its parts
 	/// count while a value holds them ([`Kept::give`]), no longer as input
-	/// held ([`Position::held`]). Recorded, they can count more than the
-	/// parser counted, with the record's room, so the total is checked again:
-	/// past the limit the read fails with [`held::TooLong`], named after the
-	/// operand, and the run stops.
+	/// held ([`Position::held`]).
 	fn give(pos: &Position, value: Val) -> Option<io::Result<Val>> {
 		pos.kept.give(&value);
-		if let Err(too_long) = pos.fits(0) {
-			pos.over.set(Some(too_long));
-			return Some(Err(pos.too_long(too_long)));
-		}
 		Some(Ok(value))
 	}
 }
@@ -3991,8 +3941,7 @@ mod tests {
 	/// slurped (`-R -s`); a `--run-tests` file past it fails to load (jq's
 	/// `fopen:` message, status 1), and a line of `--run-tests` input past it
 	/// ends the tests, as a read error does. Short raw lines that together
-	/// pass a limit of 1 KiB pass it, one by one, and so does a short raw
-	/// input slurped.
+	/// pass the limit pass, one by one.
 	#[test]
 	fn whole_inputs_and_raw_lines_past_the_limit_fail_with_the_named_error() {
 		let dir = tempfile::tempdir().unwrap();
@@ -4027,14 +3976,11 @@ mod tests {
 			let (code, out, err) = run_jq_limited(".", args, stdin, 256);
 			assert_eq!((code, out.as_str(), err.as_str()), (2, "", want), "{args:?}");
 		}
-		// A line `ab` given with its record counts 260 bytes, past 256: its
-		// part, 68, and the record's first room, 4 slots of 48 bytes
-		// (`read::Kept`). So what passes runs at 1 KiB.
 		assert_eq!(
-			run_jq_limited(".", &["-R", "."], &short, 1 << 10),
+			run_jq_limited(".", &["-R", "."], &short, 256),
 			(0, "\"ab\"\n".repeat(100), String::new())
 		);
-		let (code, out, err) = run_jq_limited(".", &["-R", "-s", "."], &"ab\n".repeat(10), 1 << 10);
+		let (code, out, err) = run_jq_limited(".", &["-R", "-s", "."], &"ab\n".repeat(10), 256);
 		assert_eq!((code, out, err), (0, format!("\"{}\"\n", "ab\\n".repeat(10)), String::new()));
 
 		let meta = ["-n", "-L", ".", "\"m\" | modulemeta"];

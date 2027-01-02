@@ -198,7 +198,7 @@ fn n_flat<'a, D: DataT>(child: INode<'a, D>, mut f: impl FnMut(Item<'a, D>) -> I
 /// `[f]`: the values `child` outputs, as one array. With `data`
 /// ([`DataT::CHECK_COLLECT`]), each value goes to [`DataT::collect`] before the
 /// array keeps it, and its error ends the array; the array made goes to
-/// [`DataT::collected`] before it is yielded, and its error is yielded instead.
+/// [`DataT::collected`] before it is yielded.
 fn n_collect<'a,D:DataT>(child: INode<'a,D>, data: Option<D::Data<'a>>) -> INode<'a,D> {
     struct Array<'a,D:DataT> { child: Option<INode<'a,D>>, values: Vec<D::V<'a>>, done: bool, data: Option<D::Data<'a>>, held: D::Held }
     impl<'a,D:DataT> NodeT<'a,Item<'a,D>> for Array<'a,D> {
@@ -223,9 +223,7 @@ fn n_collect<'a,D:DataT>(child: INode<'a,D>, data: Option<D::Data<'a>>) -> INode
                     self.done = true;
                     let array: D::V<'a> = core::mem::take(&mut self.values).into_iter().collect();
                     if let Some(data) = &self.data {
-                        if let Err(e) = D::collected(data, core::mem::take(&mut self.held), &array) {
-                            return Action::Yield(Err(Exn::from(e)));
-                        }
+                        D::collected(data, core::mem::take(&mut self.held), &array);
                     }
                     Action::Yield(Ok(Payload::Val(array)))
                 },
