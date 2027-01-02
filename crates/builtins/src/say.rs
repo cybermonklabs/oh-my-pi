@@ -504,7 +504,7 @@ impl Say {
 
 #[cfg(test)]
 mod tests {
-	use std::{collections::HashMap, io::Read};
+	use std::io::Read;
 
 	use futures::future::BoxFuture;
 	use parking_lot::Mutex;
@@ -653,7 +653,7 @@ mod tests {
 			let error = tempfile::tempfile().expect("stderr file");
 			let argv = std::iter::once("say").chain(args.iter().copied()).map(OsString::from).collect();
 			let mut invocation = Invocation::new(argv, self.dir.path().to_path_buf(), self.fs.clone());
-			invocation.env = HashMap::from([("PATH".to_owned(), self.path.clone())]);
+			invocation.env = [("PATH".to_owned(), self.path.clone())].into_iter().collect();
 			invocation.stdio = [
 				Fd::File(input),
 				Fd::File(output.try_clone().expect("stdout")),

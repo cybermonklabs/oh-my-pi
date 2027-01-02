@@ -1127,6 +1127,7 @@ impl crate::bash::Host for PiHost {
 		let mut invocation = crate::extras::invocation(
 			inv.argv,
 			inv.env,
+			inv.names_program,
 			inv.cwd,
 			&inv.stdio,
 			inv.extra_fds,

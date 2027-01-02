@@ -247,6 +247,104 @@ async fn env_runs_its_command_through_the_shell() {
 	assert_eq!(out(&mut s, "echo piped | env cat").await, "piped\n");
 }
 
+/// The lines of `out` a row compares: an entry of one of the names `A`,
+/// `B`, `X`, `L` and `_`, or a line that is no entry, joined with `|`.
+fn entries_of_interest(out: &str) -> String {
+	out.lines()
+		.filter(|line| !line.is_empty())
+		.filter(|line| match line.split_once('=') {
+			Some((name, _)) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+				["A", "B", "X", "L", "_"].contains(&name)
+			},
+			_ => true,
+		})
+		.collect::<Vec<_>>()
+		.join("|")
+}
+
+/// Each row run in a session whose environment is `B=1 A=2
+/// PATH=/usr/bin:/bin`, as itself and as the command of `zsh -f -c`: the
+/// runs that differ from bash's or zsh's.
+async fn passed_env_mismatches(rows: &[(&str, &str, &str)]) -> Vec<String> {
+	let dir = tempfile::tempdir().unwrap();
+	let env = [("B", "1"), ("A", "2"), ("PATH", "/usr/bin:/bin")]
+		.map(|(name, value)| (BString::from(name), BString::from(value)))
+		.to_vec();
+	let mut s = session_with(dir.path(), env);
+	let mut bad = Vec::new();
+	for &(src, bash, zsh) in rows {
+		let quoted = format!("zsh -fc '{}'", src.replace('\'', "'\\''"));
+		for (command, want) in [(src.to_owned(), bash), (quoted, zsh)] {
+			let ran = run(&mut s, &command).await;
+			let got = (entries_of_interest(&ran.stdout), ran.status);
+			if got != (want.to_owned(), 0) {
+				bad.push(format!("{command:?}\n  want {want:?}\n  got  {got:?} {:?}", ran.stderr));
+			}
+		}
+	}
+	bad
+}
+
+/// A utility the shell runs (`env`, `printenv`) gets `_` as the file the
+/// shell found for it. A program that `env`, `xargs` or `find -exec` runs
+/// gets the utility's environment as the utility got it from the shell:
+/// in the shell's order,
+/// with `_` the file the shell found for the utility, which it passes on
+/// as it is (to a nested `env` and to `sh` too), and with `env`'s changes
+/// applied as `setenv` and `unsetenv` do: a new name last, one set again
+/// (`_` too) in its place, one taken out gone. Expected output from
+/// `bash -c` 5.3.0 and `zsh -f -c` 5.9 started by `env -i B=1 A=2
+/// PATH=/usr/bin:/bin` (GNU coreutils and findutils, `sh` dash), the same
+/// in 3 runs; the two differ only in the shell's own order (bash passes a
+/// function's locals and a command's temporary environment first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_utilitys_program_gets_the_utilitys_environment() {
+	let bad = passed_env_mismatches(&[
+		("env X=1 /usr/bin/env", "B=1|A=2|_=/usr/bin/env|X=1", "B=1|A=2|_=/usr/bin/env|X=1"),
+		("env sh -c 'echo \"sh:$_\"'", "sh:/usr/bin/env", "sh:/usr/bin/env"),
+		("env printenv _", "/usr/bin/env", "/usr/bin/env"),
+		("env -i X=1 /usr/bin/env", "X=1", "X=1"),
+		("env -u B /usr/bin/env", "A=2|_=/usr/bin/env", "A=2|_=/usr/bin/env"),
+		("env B=9 /usr/bin/env", "B=9|A=2|_=/usr/bin/env", "B=9|A=2|_=/usr/bin/env"),
+		("xargs /usr/bin/env </dev/null", "B=1|A=2|_=/usr/bin/xargs", "B=1|A=2|_=/usr/bin/xargs"),
+		(
+			"find . -maxdepth 0 -exec /usr/bin/env ';'",
+			"B=1|A=2|_=/usr/bin/find",
+			"B=1|A=2|_=/usr/bin/find",
+		),
+		("xargs sh -c 'echo \"sh:$_\"' </dev/null", "sh:/usr/bin/xargs", "sh:/usr/bin/xargs"),
+		(
+			"find . -maxdepth 0 -exec sh -c 'echo \"sh:$_\"' ';'",
+			"sh:/usr/bin/find",
+			"sh:/usr/bin/find",
+		),
+		(
+			"f(){ local -x L=1; env /usr/bin/env; }; f",
+			"L=1|B=1|A=2|_=/usr/bin/env",
+			"B=1|A=2|L=1|_=/usr/bin/env",
+		),
+		("X=5 env /usr/bin/env", "X=5|B=1|A=2|_=/usr/bin/env", "B=1|A=2|X=5|_=/usr/bin/env"),
+		("env _=x /usr/bin/env", "B=1|A=2|_=x", "B=1|A=2|_=x"),
+		("env env X=1 /usr/bin/env", "B=1|A=2|_=/usr/bin/env|X=1", "B=1|A=2|_=/usr/bin/env|X=1"),
+		("xargs printenv _ </dev/null", "/usr/bin/xargs", "/usr/bin/xargs"),
+		("find . -maxdepth 0 -exec printenv _ ';'", "/usr/bin/find", "/usr/bin/find"),
+		("echo x | xargs -I{} /usr/bin/env", "B=1|A=2|_=/usr/bin/xargs", "B=1|A=2|_=/usr/bin/xargs"),
+		("env", "B=1|A=2|_=/usr/bin/env", "B=1|A=2|_=/usr/bin/env"),
+		("printenv _", "/usr/bin/printenv", "/usr/bin/printenv"),
+		("env -u _ /usr/bin/env", "B=1|A=2", "B=1|A=2"),
+		("f(){ env; }; X=3 f", "X=3|B=1|A=2|_=/usr/bin/env", "B=1|A=2|X=3|_=/usr/bin/env"),
+	])
+	.await;
+	assert!(bad.is_empty(), "{} runs differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Control: a wrong expectation is reported, for bash and for zsh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_a_wrong_passed_environment_is_reported() {
+	let bad = passed_env_mismatches(&[("env X=1 /usr/bin/env", "X=1|B=1|A=2", "X=1|B=1|A=2")]).await;
+	assert_eq!(bad.len(), 2, "{bad:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn env_clear_and_unset_remove_inherited_non_shell_entries() {
 	// What a program spawned with an empty environment sees anyway: a test
