@@ -61,6 +61,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { compactOversizedFunctionCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
@@ -1263,13 +1264,18 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	await opts?.beforeDispatch?.();
-	assertModelCallAllowed(model);
-	const response = await fetchImpl(endpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
-		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+	// Sent in the same step as the last read of the hold: a hold that is only
+	// awaited answers while the gate is open and the request leaves a microtask
+	// later, by when `/pause` may have engaged. The model-call checkpoint is
+	// read there too, so a model held in that same moment sends nothing.
+	const response = await dispatchWhenOpen(opts?.beforeDispatch, signal, () => {
+		assertModelCallAllowed(model);
+		return fetchImpl(endpoint, {
+			method: "POST",
+			headers,
+			body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
+			signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+		});
 	});
 
 	if (!response.ok) {
@@ -1386,13 +1392,15 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	await opts?.beforeDispatch?.();
-	if (opts?.model) assertModelCallAllowed(opts.model);
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(body),
-		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+	// Sent in the same step as the last read of the hold, like the request above.
+	const response = await dispatchWhenOpen(opts?.beforeDispatch, signal, () => {
+		if (opts?.model) assertModelCallAllowed(opts.model);
+		return (opts?.fetch ?? fetch)(endpoint, {
+			method: "POST",
+			headers,
+			body: stringifyJson(body),
+			signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+		});
 	});
 
 	if (!response.ok) {
