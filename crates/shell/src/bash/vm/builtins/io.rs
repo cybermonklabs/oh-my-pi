@@ -709,7 +709,7 @@ fn read_line(
 		// what the drain discarded.
 		if st.over() && !eof {
 			let msg = match ctx.probe(input(part + 1, true))? {
-				ProbeResult::Bytes(Err(msg)) => msg,
+				ProbeResult::Bytes(Err(_)) => probe::limit_message(limit),
 				_ => probe::limit_message(limit),
 			};
 			ctx.err(Diag::Usage { msg: msg.to_string().into() });
