@@ -57,6 +57,44 @@ const MAX_METADATA_LINES = 64;
  * render thread when the Hub roster is built.
  */
 const MAX_ADVISOR_HISTORY_LINES = 200_000;
+/** Longest a roster walk holds the event loop before it gives the loop a turn: one frame. */
+const SCAN_YIELD_MS = 16;
+
+/**
+ * Lets a roster walk give the event loop a turn once it has held the loop {@link SCAN_YIELD_MS}. One for the whole
+ * walk, shared through recursion: a tree of many small directories still yields, and a directory of many registered
+ * transcripts, which cost no awaited read, yields only as often (a yield every 16 of them made a rescan of a large
+ * tree wait for hundreds of turns, each as long as the slowest task the loop runs). A turn the loop had meanwhile
+ * counts, as when an awaited read was real I/O; an awaited settled promise does not, since the loop does not run for
+ * it. A setImmediate callback tells them apart: it runs only when the loop turns.
+ */
+class ScanYieldClock {
+	#since = performance.now();
+	#turned = false;
+	readonly #mark = () => {
+		this.#turned = true;
+	};
+
+	constructor() {
+		setImmediate(this.#mark);
+	}
+
+	/** Whether the walk has held the loop long enough to yield. */
+	due(): boolean {
+		if (this.#turned) {
+			this.#turned = false;
+			this.#since = performance.now();
+			setImmediate(this.#mark);
+			return false;
+		}
+		return performance.now() - this.#since >= SCAN_YIELD_MS;
+	}
+
+	async pause(): Promise<void> {
+		await Bun.sleep(0);
+		this.#since = performance.now();
+	}
+}
 
 interface PersistedAgentMetadata {
 	activity?: string;
@@ -862,6 +900,7 @@ export async function scanPersistedSubagents(
 			sessionFile,
 			storage,
 			options.rootParentId !== undefined,
+			new ScanYieldClock(),
 			options.owned,
 			options.onCopiedRef,
 		);
@@ -956,6 +995,8 @@ async function registerPersistedSubagentsFromDir(
 	storage: SessionStorage | undefined,
 	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
 	scoped: boolean,
+	// One for the whole walk, shared through recursion.
+	clock: ScanYieldClock,
 	owned?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
@@ -986,13 +1027,9 @@ async function registerPersistedSubagentsFromDir(
 	const resolvedDir = storage ? path.resolve(dir) : dir;
 	const ownerId = parentId ?? MAIN_AGENT_ID;
 	const agentIdFor = scoped ? scopedPersistedAgentId : rosterPersistedAgentId;
-	let entriesSinceYield = 0;
 	for (const entry of entries) {
 		if (!shouldContinue()) return;
-		if (++entriesSinceYield >= 16) {
-			entriesSinceYield = 0;
-			await Bun.sleep(0);
-		}
+		if (clock.due()) await clock.pause();
 		if (!shouldContinue()) return;
 		const name =
 			typeof entry === "string" ? childKeyName(resolvedDir, entry, 1) : entry.isFile() ? entry.name : undefined;
@@ -1057,23 +1094,6 @@ async function registerPersistedSubagentsFromDir(
 		const existing = registry.get(id);
 		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
 		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(fsId)) continue;
-		let tombstoned = false;
-		try {
-			if (storage) {
-				tombstoned =
-					(await storage.exists(getAgentTombstonePath(sessionFile))) ||
-					localMarkerOfStoredAgent(sessionFile) !== undefined;
-			} else {
-				await fs.promises.access(getAgentTombstonePath(sessionFile));
-				tombstoned = true;
-			}
-		} catch (error) {
-			// A missing tombstone is the normal case. Any other fault (EACCES/
-			// EMFILE/EIO) is transient: surface it so the roster latch drops and
-			// the next call retries instead of silently skipping this transcript.
-			if (isFilesystemError(error)) throw error;
-		}
-		if (!shouldContinue()) return;
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
@@ -1120,6 +1140,25 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
+			// Probed only here, for a transcript this scan may register: the probe is an awaited call, and a
+			// registered ref needs no answer from it.
+			let tombstoned = false;
+			try {
+				if (storage) {
+					tombstoned =
+						(await storage.exists(getAgentTombstonePath(sessionFile))) ||
+						localMarkerOfStoredAgent(sessionFile) !== undefined;
+				} else {
+					await fs.promises.access(getAgentTombstonePath(sessionFile));
+					tombstoned = true;
+				}
+			} catch (error) {
+				// A missing tombstone is the normal case. Any other fault (EACCES/
+				// EMFILE/EIO) is transient: surface it so the roster latch drops and
+				// the next call retries instead of silently skipping this transcript.
+				if (isFilesystemError(error)) throw error;
+			}
+			if (!shouldContinue()) return;
 			const [metadata, rootId] = await Promise.all([
 				retryRacedRead(async () =>
 					readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
@@ -1181,6 +1220,7 @@ async function registerPersistedSubagentsFromDir(
 				rootSessionFile,
 				storage,
 				scoped,
+				clock,
 				owned,
 				onCopiedRef,
 			);

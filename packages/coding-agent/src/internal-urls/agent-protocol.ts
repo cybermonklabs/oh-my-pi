@@ -1036,20 +1036,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Scan every registered artifacts dir (in priority order) for `<id>.md`.
 	 * Returns the resolved path and its same-dir `.json` sidecar, plus the set
 	 * of available ids gathered from the scanned dirs for the not-found message.
+	 *
+	 * There is a dir for each registered agent, thousands in a large session
+	 * tree, and most do not exist. {@link listOutputDirs} lists them, and the
+	 * scan stops at the first dir with `<id>.md`: no later dir takes
+	 * precedence over it, and `availableIds` is read only when no dir has it.
 	 */
 	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
 		const byId = new Map<string, string>();
 		const jsonById = new Map<string, string>();
-		let anyDirExists = false;
-		for (const dir of dirs) {
-			let files: string[];
-			try {
-				files = await fs.readdir(dir);
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
-			}
-			anyDirExists = true;
+		const anyDirExists = await listOutputDirs(dirs, (dir, files) => {
 			for (const f of files) {
 				if (f.endsWith(".json")) {
 					const jsonId = f.slice(0, -5);
@@ -1057,10 +1053,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 					continue;
 				}
 				if (!f.endsWith(".md")) continue;
-				const id = f.slice(0, -3);
-				if (!byId.has(id)) byId.set(id, path.join(dir, f));
+				const fileId = f.slice(0, -3);
+				if (!byId.has(fileId)) byId.set(fileId, path.join(dir, f));
 			}
-		}
+			return byId.has(id);
+		});
 		const availableIds = new Set(byId.keys());
 		const foundPath = byId.get(id);
 		if (!foundPath) return { anyDirExists, availableIds };
@@ -1073,20 +1070,49 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		return { foundPath, jsonPath, anyDirExists, availableIds };
 	}
 
+	/** Ids with a published output, listed as {@link #findOutput} lists them. */
 	async complete(): Promise<UrlCompletion[]> {
 		const ids = new Set<string>();
-		for (const dir of artifactsDirsFromRegistry()) {
-			let files: string[];
-			try {
-				files = await fs.readdir(dir);
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
-			}
+		await listOutputDirs(artifactsDirsFromRegistry(), (_dir, files) => {
 			for (const f of files) {
 				if (f.endsWith(".md")) ids.add(f.slice(0, -3));
 			}
-		}
+			return false;
+		});
 		return [...ids].sort().map(value => ({ value }));
 	}
+}
+
+/** Listings an `agent://` lookup or completion keeps in flight ahead of the one it reads. */
+const OUTPUT_DIR_LISTINGS_AHEAD = 64;
+
+/**
+ * Lists `dirs` and hands each listing to `visit` in the order of `dirs`, skipping a dir that does not exist; stops
+ * once `visit` returns true. Resolves whether any dir it read exists; a listing fault other than a missing dir
+ * rejects. Up to {@link OUTPUT_DIR_LISTINGS_AHEAD} listings run at once: awaited one after another, each waited for a
+ * turn of the event loop, which in a busy process with thousands of agents took minutes. The listings stay off the
+ * loop, so a slow directory does not hold it.
+ */
+async function listOutputDirs(dirs: string[], visit: (dir: string, files: string[]) => boolean): Promise<boolean> {
+	const listings: (Promise<string[] | undefined> | undefined)[] = [];
+	let started = 0;
+	const startListing = () => {
+		const listing = fs.readdir(dirs[started]!).catch((err: unknown) => {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		});
+		// A listing started ahead and never read, once the walk stops, must not reject unhandled.
+		listing.catch(() => {});
+		listings[started++] = listing;
+	};
+	let anyDirExists = false;
+	for (let index = 0; index < dirs.length; index++) {
+		while (started < dirs.length && started <= index + OUTPUT_DIR_LISTINGS_AHEAD) startListing();
+		const files = await listings[index];
+		listings[index] = undefined;
+		if (!files) continue;
+		anyDirExists = true;
+		if (visit(dirs[index]!, files)) break;
+	}
+	return anyDirExists;
 }

@@ -58,10 +58,10 @@ export function artifactsDirsFromRegistry(options?: {
 	preferredDir?: string;
 	diskTranscriptsOnly?: boolean;
 }): string[] {
-	const dirs: string[] = [];
+	// A Set keeps the insertion order; an array scan per dir held the event loop about 100 ms for 4,000 agents.
+	const dirs = new Set<string>();
 	const addDir = (dir: string | null | undefined) => {
-		if (!dir) return;
-		if (!dirs.includes(dir)) dirs.push(dir);
+		if (dir) dirs.add(dir);
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
@@ -70,7 +70,7 @@ export function artifactsDirsFromRegistry(options?: {
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
 	for (const dir of extraArtifactsDirs) addDir(dir);
-	return dirs;
+	return [...dirs];
 }
 
 /**
