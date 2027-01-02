@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { renameNoReplaceSync } from "@oh-my-pi/pi-natives";
 import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 
 const RENAME_RETRY_BUDGET_MS = 2_000;
@@ -331,7 +332,7 @@ function putBack(aside: string, source: string): void {
 	try {
 		fs.linkSync(aside, source);
 	} catch (error) {
-		// A file system without hard links: a rename puts the file back while the name is still free.
+		// A file system without hard links: a rename that never replaces puts the file back while the name is free.
 		if (isEexist(error) || !renameIfFree(aside, source)) {
 			logger.warn("A file a move took off its name could not go back under it; it is kept under another name", {
 				source,
@@ -352,9 +353,59 @@ function putBack(aside: string, source: string): void {
 	}
 }
 
-/** Rename `from` to `to` where `to` names nothing; whether it did. */
+/**
+ * A rename of `from` to `to` that never replaces a file under `to`: whether it moved the file, or null where the
+ * platform or the file system refuses such a rename.
+ */
+export type NoReplaceRename = (from: string, to: string) => boolean | null;
+
+// The addon's export, which a test may wrap or stand in for. A current addon without it has none; a stale addon, which
+// a workspace tree or a PR run loads on purpose, has a stand-in that throws before it touches a file.
+let addonNoReplaceRename: NoReplaceRename | undefined = renameNoReplaceSync;
+
+/**
+ * Put `wrap(real)` in place of the addon's `renameNoReplaceSync`, so that a test reaches the moment just before it,
+ * refuses it, or stands in for an addon without it; returns the function that puts the real one back.
+ */
+export function setNoReplaceRenameForTests(wrap: (real: NoReplaceRename) => NoReplaceRename | undefined): () => void {
+	addonNoReplaceRename = wrap(renameNoReplaceSync);
+	return () => {
+		addonNoReplaceRename = renameNoReplaceSync;
+	};
+}
+
+/**
+ * How a stale addon's stand-in for the export begins its error (`missingNativeExportMessage` in pi-natives' loader).
+ * The call's own failures begin "Failed to rename", so a path that holds these words never reads as a stand-in.
+ */
+const MISSING_EXPORT = "@oh-my-pi/pi-natives export `renameNoReplaceSync` is missing";
+
+/**
+ * The addon's rename that never replaces: whether it moved the file, or null where it is refused. An addon without the
+ * export, or with a stale addon's stand-in for it, reads as a refusal too.
+ */
+function noReplaceRename(from: string, to: string): boolean | null {
+	const rename = addonNoReplaceRename;
+	if (typeof rename !== "function") return null;
+	try {
+		return rename(from, to);
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith(MISSING_EXPORT)) return null;
+		throw error;
+	}
+}
+
+/**
+ * Rename `from` to `to` where `to` names nothing; whether it did. The kernel looks at `to` and renames in one step
+ * (`renameNoReplaceSync`), so a file another hand puts under `to` meanwhile stays where it is.
+ *
+ * Limit: where the platform or the file system refuses that rename, or the addon lacks it, `to` is looked at first and
+ * renamed onto after, and a file another process puts under `to` between the look and the rename is replaced.
+ */
 function renameIfFree(from: string, to: string): boolean {
 	try {
+		const moved = noReplaceRename(from, to);
+		if (moved !== null) return moved;
 		if (lstatOrNull(to)) return false;
 		fs.renameSync(from, to);
 		return true;
