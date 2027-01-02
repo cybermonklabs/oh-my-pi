@@ -20,7 +20,7 @@ type SqlClient = InstanceType<typeof SQL>;
  * a power loss can lose it.
  *
  * Tests that exercise durability or recovery can set `durable` to keep SQLite's default synchronous setting.
- * Other adapters open as `new SQL(target)` opens them.
+ * Other adapters open as `new SQL(target)` opens them. `max`, when given, is the client's pool width.
  */
 export function openTestSqlClient(
 	target: string | { adapter: "sqlite"; filename: string },

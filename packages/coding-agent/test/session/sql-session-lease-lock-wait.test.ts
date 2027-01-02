@@ -1148,12 +1148,9 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 		const storage = await db.open({
 			lease: LEASE,
 			wrap: client => {
-				// Stopped before its one simple query, the heartbeat reaches the server only once the gate opens.
-				heartbeat = gatedClient(
-					client,
-					new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = `),
-					"before",
-				);
+				// The heartbeat is one message (its opening, lock bound, update, read and COMMIT): stopped before it, the
+				// beat is late and holds no transaction open.
+				heartbeat = gatedClient(client, /SET LOCAL lock_timeout = \d+; UPDATE \S+ SET heartbeat_at = /, "before");
 				return heartbeat.client;
 			},
 		});

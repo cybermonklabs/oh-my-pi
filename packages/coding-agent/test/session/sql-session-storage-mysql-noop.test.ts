@@ -27,6 +27,8 @@ interface FakeRow {
 	byteLen: number;
 	mtimeMs: number;
 	title: unknown[];
+	/** The row's write_id, as the last title update set it. */
+	writeId?: unknown;
 }
 
 function mysqlResult(affectedRows: number, rows: unknown[] = []): SqlSessionStorageResult {
@@ -72,6 +74,8 @@ function mysqlFake(): {
 					errno: 1142,
 				});
 			}
+			// The server's version, read once at start-up.
+			if (sql === "SELECT VERSION() AS version") return mysqlResult(0, [{ version: "8.4.0" }]);
 			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
 			// A fresh table: the column probe finds nothing, so the store adds every column.
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
@@ -83,6 +87,11 @@ function mysqlFake(): {
 					0,
 					String(values[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }],
 				);
+			}
+			// The server's max_allowed_packet, which every write's size is checked against: MySQL 8's default, for a
+			// new connection and for the reading one.
+			if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet")) {
+				return mysqlResult(0, [{ max_packet: 64 * 1024 * 1024, session_packet: 64 * 1024 * 1024 }]);
 			}
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
@@ -126,7 +135,7 @@ function mysqlFake(): {
 					staged.map(([, content]) => ({ len: Buffer.byteLength(content) })),
 				);
 			}
-			if (sql.startsWith("UPDATE omp_session_files_parts SET path")) {
+			if (/^UPDATE omp_session_files_parts (?:FORCE INDEX \(PRIMARY\) )?SET path/.test(sql)) {
 				const [dst, src] = values as [string, string];
 				const moved = parts.get(src);
 				parts.delete(src);
@@ -174,7 +183,8 @@ function mysqlFake(): {
 				const unchanged = JSON.stringify(existing) === JSON.stringify(next);
 				return mysqlResult(unchanged ? 0 : 2);
 			}
-			if (sql.startsWith("DELETE FROM omp_session_files_parts")) {
+			// A delete of a path's parts, with the parts' primary key forced (comments between DELETE and WHERE).
+			if (/^DELETE (?:.* )?FROM omp_session_files_parts\b/.test(sql)) {
 				parts.delete(values[0] as string);
 				return mysqlResult(1);
 			}
@@ -182,15 +192,22 @@ function mysqlFake(): {
 				return mysqlResult(rows.delete(values[0] as string) ? 1 : 0);
 			}
 			// A title update: MySQL counts only a row the update changed, so 0 when no row matches and 0 when the
-			// matched row already holds every value the update sets.
+			// matched row already holds every value the update sets, its write_id included.
 			if (
 				sql ===
-				"UPDATE omp_session_files SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ? WHERE path = ?"
+				"UPDATE omp_session_files SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ?, write_id = ? WHERE path = ?"
 			) {
-				const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+				const [title, source, updatedAt, mtimeMs, writeId, path] = values as [
+					unknown,
+					unknown,
+					unknown,
+					number,
+					unknown,
+					string,
+				];
 				const existing = rows.get(path);
 				if (!existing) return mysqlResult(0);
-				const next: FakeRow = { ...existing, mtimeMs, title: [title, source, updatedAt] };
+				const next: FakeRow = { ...existing, mtimeMs, title: [title, source, updatedAt], writeId };
 				rows.set(path, next);
 				return mysqlResult(JSON.stringify(existing) === JSON.stringify(next) ? 0 : 1);
 			}
@@ -294,13 +311,20 @@ describe("SqlSessionStorage (MySQL title update)", () => {
 		const { client, stored } = mysqlFake();
 		const clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
 		try {
-			const storage = await SqlSessionStorage.create({ client });
+			// Each title update sets a fresh write_id, so MySQL counts 0 for a row that exists only when the row
+			// already holds this very update: the same statement ran once before (its answer lost).
+			const storage = await SqlSessionStorage.create({
+				client: racingTitleUpdate(client, async update => {
+					await update();
+					return update();
+				}),
+			});
 			const peer = await SqlSessionStorage.create({ client });
 			await storage.writeText("/s/titled.jsonl", BODY);
 			await peer.refresh();
 
 			// A millisecond later each store, having seen only the write, stamps the clock's time, so the peer's
-			// title update leaves the row holding every value this store's then sets.
+			// title update leaves the row holding every value this store's then sets but its write_id.
 			clock.mockReturnValue(1_700_000_000_001);
 			await peer.updateSessionTitle("/s/titled.jsonl", TITLE);
 
@@ -344,7 +368,8 @@ describe("SqlSessionStorage (MySQL title update)", () => {
 			const storage = await SqlSessionStorage.create({
 				client: racingTitleUpdate(client, async (update, _query, values) => {
 					const result = await update();
-					const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+					const [title, source, updatedAt, mtimeMs] = values as [unknown, unknown, unknown, number];
+					const path = values.at(-1) as string;
 					created = row({ byteLen: 0, mtimeMs, title: [title, source, updatedAt] });
 					put(path, created);
 					return result;

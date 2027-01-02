@@ -14,6 +14,7 @@
  * "Access denied".
  */
 import * as path from "node:path";
+import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -141,10 +142,11 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
-	 * `leaseTable` names the fixture's lease table another way (its spelling).
-	 * A store loads no row when it opens; the store this gives has loaded
-	 * every row (`refresh()`), as the cases read and write paths
-	 * synchronously, unless `load` is false.
+	 * `leaseTable` names the fixture's lease table another way (its spelling);
+	 * `poolMax` caps how many connections the store's client may open
+	 * (the deployed {@link SESSION_SQL_POOL_MAX} otherwise). A store loads no row when it opens; the
+	 * store this gives has loaded every row (`refresh()`), as the cases read
+	 * and write paths synchronously, unless `load` is false.
 	 */
 	open(
 		options?: Partial<
@@ -153,6 +155,15 @@ export interface LeaseDb extends AsyncDisposable {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			load?: boolean;
+			/**
+			 * How many connections the store's client may open. Defaults to the deployed
+			 * {@link SESSION_SQL_POOL_MAX}, not Bun's default pool: a lease case run on a wider pool cannot see a
+			 * defect that only appears at the cap, such as a heartbeat's wait queueing behind the deployed two
+			 * connections (INFRA-9191). A case whose subject is not the store's own pool, and whose harness holds a
+			 * connection of that pool for its own purpose (a gated append, a recording proxy), widens it and says
+			 * why; such a case is not evidence about behaviour at the deployed width.
+			 */
+			poolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/**
@@ -241,8 +252,8 @@ export async function openLeaseDb(
 		isolation,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = openTestStoreClient(storeDsn ?? dsn, { durable });
+			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const client = openTestStoreClient(storeDsn ?? dsn, { durable, max: poolMax ?? SESSION_SQL_POOL_MAX });
 			liveClients.add(client);
 			let storage: SqlSessionStorage;
 			try {
@@ -360,6 +371,22 @@ export async function openLeaseDb(
 			}
 		},
 	};
+}
+
+/** Whether a statement of another connection on `table`'s blob rows waits for a row lock now, by the server. */
+export async function blobLockWaiting(db: LeaseDb): Promise<boolean> {
+	const like = `%${db.table}_blobs%`;
+	const rows =
+		db.adapter === "postgres"
+			? await db.sql(
+					"SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1 AND pid <> pg_backend_pid()",
+					[like],
+				)
+			: await db.sql(
+					"SELECT trx_mysql_thread_id FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE @1",
+					[like],
+				);
+	return rows.length > 0;
 }
 
 /** A current-version transcript of session `id`: its header and one user turn. */
@@ -723,11 +750,17 @@ function startupParameters(bytes: Uint8Array): Record<string, string> {
 
 /**
  * A TCP proxy in front of a database, so a store's connection can be frozen
- * (nothing passes either way) or its responses delayed while requests pass,
- * and what PostgreSQL clients send through it recorded.
+ * (nothing passes either way), its responses delayed while requests pass, or
+ * the database taken away and given back ({@link TcpProxy.cut}), and what
+ * PostgreSQL clients send through it recorded.
  */
 export class TcpProxy {
-	readonly #server: TCPSocketListener<ProxyPair>;
+	#server: TCPSocketListener<ProxyPair>;
+	/** The port the proxy listens on, kept through a {@link cut}. */
+	readonly #port: number;
+	/** False from {@link cut} to {@link restore}, and after {@link stop}: nothing listens on {@link #port}. */
+	#listening = true;
+	readonly #upstream: Upstream;
 	readonly #pairs = new Set<ProxyPair>();
 	#frozen = false;
 	#delayMs = 0;
@@ -736,9 +769,16 @@ export class TcpProxy {
 	readonly #upstreamPorts: number[] = [];
 
 	private constructor(upstream: Upstream) {
-		this.#server = Bun.listen<ProxyPair>({
+		this.#upstream = upstream;
+		this.#server = this.#listen(0);
+		this.#port = this.#server.port;
+	}
+
+	#listen(port: number): TCPSocketListener<ProxyPair> {
+		const upstream = this.#upstream;
+		return Bun.listen<ProxyPair>({
 			hostname: "127.0.0.1",
-			port: 0,
+			port,
 			socket: {
 				open: client => {
 					const pair: ProxyPair = {
@@ -827,7 +867,7 @@ export class TcpProxy {
 		parsed.searchParams.delete("host");
 		const directTls = parsed.searchParams.get("sslnegotiation") === "direct";
 		parsed.hostname = directTls ? "localhost" : "127.0.0.1";
-		parsed.port = String(this.#server.port);
+		parsed.port = String(this.#port);
 		return parsed.toString();
 	}
 
@@ -885,13 +925,38 @@ export class TcpProxy {
 		for (const pair of this.#pairs) this.#releaseDelayed(pair);
 	}
 
+	/**
+	 * Take the database away, as a server that goes down does: every connection through this proxy ends, the bytes a
+	 * frozen one queued never reach the database, and nothing listens on the proxy's port, so a new connection is
+	 * refused, until {@link restore}.
+	 */
+	cut(): void {
+		this.#endPairs();
+		if (this.#listening) this.#server.stop(true);
+		this.#listening = false;
+		this.#frozen = false;
+	}
+
+	/** Listen again on the port {@link cut} closed: connections through the proxy reach the database again. */
+	restore(): void {
+		if (this.#listening) return;
+		this.#server = this.#listen(this.#port);
+		this.#listening = true;
+	}
+
 	stop(): void {
+		this.#endPairs();
+		if (this.#listening) this.#server.stop(true);
+		this.#listening = false;
+	}
+
+	#endPairs(): void {
 		for (const pair of this.#pairs) {
 			clearTimeout(pair.timer);
 			pair.toClient.socket?.end();
 			pair.toUpstream.socket?.end();
 		}
-		this.#server.stop(true);
+		this.#pairs.clear();
 	}
 
 	#fromUpstream(pair: ProxyPair, data: Uint8Array): void {

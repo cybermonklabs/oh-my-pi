@@ -197,6 +197,52 @@ describe("IndexedSessionStorage.drain", () => {
 		await expect(storage.drain(a)).resolves.toBeUndefined();
 	});
 
+	// A refused session that the store queue sends again after another session's write landed, and that the store
+	// refuses again, fails on its own: no other path's drain hears it, however its write is queued. Before, the drain
+	// of every path reported a failure while no write had landed on the store since it, so the second refusal failed
+	// the other session's flush and reached its persistence-error observers.
+	for (const second of [
+		"sent again in the store queue's send",
+		"written outside that send",
+		"sent again in one batch with a line written outside that send",
+	] as const) {
+		it(`a path's write that fails again after another path's write landed (${second}) is reported to its own path's drain alone`, async () => {
+			const { backend, storage, a, b } = await storeWithRefusedAppend();
+			await storage.writeTextAtomic(b, "b, later\n");
+			backend.failing = a;
+			const writer = storage.openWriter(a);
+			if (second === "written outside that send") {
+				writer.appendSync?.("refused again\n");
+			} else {
+				// The send, as SessionManager's store queue runs it: its line is queued before its first await.
+				const send = (async () => {
+					writer.appendSync?.("refused again\n");
+				})();
+				// Queued before the send's batch starts, so it joins that batch.
+				if (second !== "sent again in the store queue's send") writer.appendSync?.("a live line\n");
+				await send;
+			}
+			await writer.flush().catch(() => undefined);
+			backend.failing = undefined;
+			expect(backend.refused).toBe(2);
+
+			await expect(storage.drain(b)).resolves.toBeUndefined();
+			await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
+
+			// The control: a failure on a path that no landed write showed failing is reported too, to its own path's
+			// drain, and still to no other path's.
+			const c = "/sessions/c.jsonl";
+			backend.failing = c;
+			// A queued publish, which a drain tracks; let it fail without any drain, which could take its failure.
+			storage.writeTextSync(c, "c\n");
+			await until(() => backend.refused === 3, "c's refused publish");
+			await nextTurn();
+			backend.failing = undefined;
+			await expect(storage.drain(b)).resolves.toBeUndefined();
+			await expect(storage.drain(c)).rejects.toThrow(`the store refused a write to ${c}`);
+		});
+	}
+
 	it("kept as before: a drain with no path reports the first failure of any path, once", async () => {
 		const { storage, a, b } = await storeWithRefusedAppend();
 		await storage.writeTextAtomic(b, "b, later\n");

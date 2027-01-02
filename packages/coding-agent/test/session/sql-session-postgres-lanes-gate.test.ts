@@ -343,6 +343,8 @@ describe("pgTransactionLane", () => {
 			"blob.reference",
 			"blob.sweep",
 			"blob.mark",
+			// The wait for a lost write's transaction (`#settleLostWrite`) can hold its connection most of its deadline.
+			"settle",
 		],
 	};
 	const reads: PgOperation[] = [

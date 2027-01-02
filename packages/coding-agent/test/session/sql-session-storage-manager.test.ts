@@ -383,9 +383,10 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			failures,
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
 			fullWrite: new RegExp(`^INSERT INTO ${tableSql} \\(path, content, mtime_ms, title,`),
-			// SQLite grows the session row with a plain upsert; PostgreSQL grows it inside its one append statement.
+			// SQLite grows the session row with a plain upsert, which sets the row's write_id too; PostgreSQL grows it
+			// inside its one append statement.
 			append: new RegExp(
-				`^(?:(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) VALUES|` +
+				`^(?:(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len(?:, write_id)?\\) VALUES|` +
 					`WITH size AS MATERIALIZED \\(SELECT byte_len FROM ${tableSql} WHERE path = .+? FOR UPDATE\\), ` +
 					`grown AS \\(INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) SELECT )`,
 			),

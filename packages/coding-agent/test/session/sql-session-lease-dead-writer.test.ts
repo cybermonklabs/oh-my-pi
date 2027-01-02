@@ -201,7 +201,8 @@ function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClie
 	const dying = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			if (dead) return hang();
-			const heartbeat = query.includes(" SET heartbeat_at = ");
+			// On PostgreSQL the heartbeat's update sits inside the one query that carries the whole beat.
+			const heartbeat = /(?:^|; )UPDATE \S+ SET heartbeat_at = /.test(query);
 			if (heartbeat && stopBeating) throw new Error("heartbeat stopped by the test");
 			const answer = executor.unsafe(query, values);
 			if (heartbeat) updates.add(answer);
@@ -403,6 +404,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			let observed: ObservedAppendAttempts | undefined;
 			const holder = await db.open({
 				lease,
+				// This harness freezes one of the store's own connections inside a paused append while the
+				// store must still beat and the fence must still run, so it needs connections beyond the
+				// deployed two: not a case about the pool width.
+				poolMax: 8,
 				wrap: client => {
 					gate = gatedClient(client, fence);
 					const watched = observeAppendAttempts(gate.client, fence);

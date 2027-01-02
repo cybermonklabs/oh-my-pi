@@ -167,6 +167,7 @@ const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
 const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
+<<<<<<< ours
 /** The heartbeat's lock bound, after the opening and the read-only check, in its one simple query. */
 const HEARTBEAT_BOUND = "SET LOCAL lock_timeout = 500";
 const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
@@ -179,14 +180,33 @@ const HEARTBEAT_WAITING =
 /** The heartbeat's read of the lease rows its holder has among its sessions, written in as its UPDATE's are. */
 const HELD_BY_LITERAL =
 	/^SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \('[0-9a-f-]{36}'\)$/;
+||||||| base
+/** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
+const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout = 500";
+const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
+=======
+/** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
+/** The heartbeat's lock bound, inside its one query; it sets no idle-in-transaction bound of its own. */
+const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500";
+/** The heartbeat's UPDATE, wherever it sits: on its own, or inside the one query that carries the whole transaction. */
+const HEARTBEAT = /UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id/;
+/**
+ * The whole heartbeat transaction as one simple query: the write opening, the read-only check, the lock bound,
+ * the update of the rows this holder still has (`FOR UPDATE SKIP LOCKED`), the read of the rows it holds, and
+ * `COMMIT`. Nothing of it waits for the client, so the server can never end it for idleness.
+ */
+const HEARTBEAT_ONE_SHOT =
+	/^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;[\s\S]*SET LOCAL lock_timeout = 500; UPDATE "public"\.omp_session_leases SET heartbeat_at = [\s\S]*FOR UPDATE SKIP LOCKED\)[\s\S]* RETURNING session_id; SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \([^)]*\); COMMIT$/;
+>>>>>>> theirs
 const INSERT_PART = /^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /;
 const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE path >= \$1 AND path < \$2 AND /;
 const STAGED_BYTES =
 	/^SELECT octet_length\(content\) AS len FROM "public"\.omp_session_files_parts WHERE path = \$1 FOR UPDATE$/;
 const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
-const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
+const CHUNKS_START = /^SELECT byte_len, octet_length\(convert_to\(content, 'UTF8'\)\) AS content_len, /;
+/** A page of parts: the parts from `next`, kept while the running count of the bytes the page returns is in its bound. */
 const CHUNKS_PAGE =
-	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+	/^SELECT start_offset, content, path FROM \(SELECT start_offset, content, path, sum\(.+ FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
@@ -310,6 +330,21 @@ interface FakeServer {
 	 * and a `once` one refuses only the first statement it matches.
 	 */
 	refuse: Array<{ match: RegExp; sqlstate: string; fatal?: true; once?: true }>;
+<<<<<<< ours
+||||||| base
+	/** Statements at which the server ends the connection (a FATAL), each once, on whichever connection runs it first. */
+	ends: RegExp[];
+=======
+	/** Statements at which the server ends the connection (a FATAL), each once, on whichever connection runs it first. */
+	ends: RegExp[];
+	/**
+	 * Messages the server runs to the end, `COMMIT` included, whose answer a pooler or the wire then replaces with a
+	 * nonfatal error (08007, `transaction_resolution_unknown`), each once: the connection stays open with no block.
+	 */
+	garbles: RegExp[];
+	/** How many heartbeat updates the server ran: in a one-shot each is committed with its message. */
+	renewals: number;
+>>>>>>> theirs
 }
 
 interface FakePostgres {
@@ -330,6 +365,16 @@ interface FakePostgres {
 
 function serverMessage(sqlstate: string, connection: number): string {
 	return `the fake server refused with ${sqlstate} on connection ${connection}`;
+}
+
+/**
+ * What a repair warning says of a client error: the error's codes alone. The client's own text, which here names the
+ * connection (as a server's names the table and the role), reaches no warning.
+ */
+function heldMessage(sqlstate: string): string {
+	return sqlstate === CONNECTION_CLOSED
+		? `SQL client error ${CONNECTION_CLOSED}`
+		: `SQL client error ERR_POSTGRES_SERVER_ERROR ${sqlstate}`;
 }
 
 /** A server's error, as Bun reports it. */
@@ -488,13 +533,35 @@ function answer(
 	// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns.
 	const untitled = { title: null, title_source: null, title_updated_at: null };
 	if (FULL_READ.test(sql)) {
-		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...untitled }]);
+		// The session's bytes are one part at offset 0, none in the row: the row's own size comes with it, the rows
+		// hold that many bytes between them, and each says the path it is stored under.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([
+			{ kind: 0, start_offset: 0, content: "", byte_len: size, ...untitled, path: session },
+			...(size > 0
+				? [{ kind: 1, start_offset: 0, content: "x".repeat(size), byte_len: null, ...untitled, path: session }]
+				: []),
+		]);
 	}
 	if (SLICES.test(sql)) {
 		return reply(
 			session === undefined
 				? []
-				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...untitled }],
+				: [
+						{
+							kind: 0,
+							start_offset: 0,
+							head: new Uint8Array(),
+							tail: new Uint8Array(),
+							// The row holds none of either window, as its empty projections say, of a file of its size.
+							head_want: 0,
+							tail_want: 0,
+							byte_len: server.sessions.get(session) ?? 0,
+							...untitled,
+							path: session,
+						},
+					],
 		);
 	}
 	if (WINDOW_READ.test(sql)) {
@@ -507,13 +574,27 @@ function answer(
 							start_offset: 0,
 							byte_len: server.sessions.get(session),
 							bytes: new Uint8Array(),
+							// The row holds none of the window, as its empty projection says.
+							want: 0,
 							...untitled,
+							path: session,
 						},
 					],
 		);
 	}
-	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`)) {
-		return reply(strings.filter(path => server.sessions.has(path)).map(path => ({ path })));
+	// A row lock: the rows of the paths it names and, with a directory's range, every row under that directory (its
+	// value that ends with the separator), as the scoped load above. A directory delete names no path under it.
+	if (
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`) ||
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE (`)
+	) {
+		const dir = sql.includes(' COLLATE "C" >= ') ? strings.find(value => value.endsWith("/")) : undefined;
+		return reply(
+			[...server.sessions.keys()]
+				.filter(path => strings.includes(path) || (dir !== undefined && path.startsWith(dir)))
+				.sort()
+				.map(path => ({ path })),
+		);
 	}
 	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path = `)) {
 		return reply(session === undefined ? [] : [{ path: session }]);
@@ -523,7 +604,8 @@ function answer(
 		return reply(size === undefined ? [] : [{ byte_len: size }]);
 	}
 	if (CHUNKS_START.test(sql)) {
-		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row.
+		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row. Its row, and
+		// beside it its first part's, each with its kind and its path, as the statement projects them.
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
@@ -533,13 +615,18 @@ function answer(
 				head: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
+				kind: 0,
+				path: session,
 			},
+			...(size > 0 ? [{ kind: 1, path: session }] : []),
 		]);
 	}
 	if (CHUNKS_PAGE.test(sql)) {
 		// A page from `next` (the second value): the session's one part when the page starts at it.
 		const size = server.sessions.get(first) ?? 0;
-		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
+		return reply(
+			size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size), path: first }] : [],
+		);
 	}
 	if (INSERT_PART.test(sql)) {
 		// Values path, offset, content.
@@ -643,9 +730,17 @@ function answer(
 	}
 	if (sql.startsWith(`UPDATE ${LEASES} SET heartbeat_at = `) || sql.startsWith(`SELECT session_id FROM ${LEASES} `)) {
 		if (!server.heartbeatFinds) return reply([]);
+		server.renewals++;
 		const refreshed = [...server.claimed].filter(id => sql.includes(id) || strings.includes(id));
 		const skipping = sql.includes(" SKIP LOCKED) ");
 		return reply(refreshed.filter(id => !skipping || !server.lockedRows.has(id)).map(session_id => ({ session_id })));
+	}
+	// The heartbeat's read beside its update: which of the ids it named this holder still has. A row the update
+	// skipped is still held, so only this read decides a lost claim.
+	if (sql.startsWith(`SELECT session_id FROM ${LEASES} `)) {
+		if (!server.heartbeatFinds) return reply([]);
+		const named = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : strings;
+		return reply([...server.claimed].filter(id => named.includes(id)).map(session_id => ({ session_id })));
 	}
 
 	if (sql.startsWith(`INSERT INTO ${BLOBS} `)) {
@@ -794,6 +889,14 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		refs: [],
 		partBytes: new Map(),
 		refuse: [],
+<<<<<<< ours
+||||||| base
+		ends: [],
+=======
+		ends: [],
+		garbles: [],
+		renewals: 0,
+>>>>>>> theirs
 		...server,
 	};
 	const connections: Connection[] = [];
@@ -836,13 +939,36 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 					ended = true;
 					throw connectionClosed();
 				}
+<<<<<<< ours
+||||||| base
+				const end = opening ? -1 : state.ends.findIndex(match => match.test(sql));
+				if (end >= 0) {
+					state.ends.splice(end, 1);
+					ended = true;
+					throw connectionClosed();
+				}
+=======
+				// A one-shot's query is its own opening, so an end matches there too; `script.opening` covers the rest.
+				const end = state.ends.findIndex(match => match.test(sql));
+				if (end >= 0) {
+					state.ends.splice(end, 1);
+					ended = true;
+					throw connectionClosed();
+				}
+>>>>>>> theirs
 				if (!opening && !statementRefused && script.statement?.match.test(sql)) {
 					statementRefused = true;
 					if (block.state === "open") block.state = "aborted";
 					throw serverError(script.statement.sqlstate, connection.number);
 				}
 				try {
-					return answerMessage(state, sql, values, connection.number, block);
+					const answered = answerMessage(state, sql, values, connection.number, block);
+					const garbled = state.garbles.findIndex(match => match.test(sql));
+					if (garbled >= 0) {
+						state.garbles.splice(garbled, 1);
+						throw serverError("08007", connection.number);
+					}
+					return answered;
 				} catch (err) {
 					// A FATAL ends the connection after its answer.
 					if (err instanceof Error && "severity" in err && err.severity === "FATAL") ended = true;
@@ -982,15 +1108,10 @@ async function openOnFake(server: Partial<FakeServer> = {}, options: Partial<Sql
 /**
  * A title update whose first connection fails as `script` says: that
  * connection received `sent` and was closed, with no ROLLBACK; one warning
- * names the failure as `sqlstate` and `message`; a second connection ran the
- * update.
+ * names the failure as `sqlstate`, by its codes alone ({@link heldMessage}); a
+ * second connection ran the update.
  */
-async function expectOneRepair(
-	script: ConnectionScript,
-	sent: string[],
-	sqlstate: string,
-	message: (connection: number) => string,
-): Promise<void> {
+async function expectOneRepair(script: ConnectionScript, sent: string[], sqlstate: string): Promise<void> {
 	const repairs = watchRepairs();
 	const { fake, storage, from } = await openOnFake();
 	fake.script(script);
@@ -1000,7 +1121,7 @@ async function expectOneRepair(
 	expect(sqls(repairless)).toEqual(sent);
 	expect(ends(repairless)).toEqual({ releases: 0, closes: 1 });
 	expect(repairs()).toEqual([
-		{ operation: "updateSessionTitle", sqlstate, message: message(repairless?.number ?? 0), attempt: 1 },
+		{ operation: "updateSessionTitle", sqlstate, message: heldMessage(sqlstate), attempt: 1 },
 	]);
 	expect(sqls(next)).toEqual(TITLE_TRANSACTION);
 	expect(ends(next)).toEqual({ releases: 1, closes: 0 });
@@ -1036,24 +1157,16 @@ describe("the transaction runner's state table", () => {
 	});
 
 	it("2. opening, the opening is refused with any SQLSTATE: no ROLLBACK, close(), one warning, a new reserve()", () =>
-		expectOneRepair({ opening: { sqlstate: "42704" } }, [WRITE_OPENING], "42704", connection =>
-			serverMessage("42704", connection),
-		));
+		expectOneRepair({ opening: { sqlstate: "42704" } }, [WRITE_OPENING], "42704"));
 
 	it("3. opening, the connection ends before the opening's answer: close(), one warning, a new reserve()", () =>
-		expectOneRepair(
-			{ opening: "ends before its answer" },
-			[WRITE_OPENING],
-			CONNECTION_CLOSED,
-			() => "Connection closed",
-		));
+		expectOneRepair({ opening: "ends before its answer" }, [WRITE_OPENING], CONNECTION_CLOSED));
 
 	it("4. working, a statement answers 25006: no ROLLBACK, close(), one warning, a new reserve()", () =>
 		expectOneRepair(
 			{ statement: { match: TITLE_UPDATE, sqlstate: "25006" } },
 			[WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE)],
 			"25006",
-			connection => serverMessage("25006", connection),
 		));
 
 	it("5. working, a statement answers 42501: no ROLLBACK, close(), one warning, a new reserve()", () =>
@@ -1061,7 +1174,6 @@ describe("the transaction runner's state table", () => {
 			{ statement: { match: TITLE_UPDATE, sqlstate: "42501" } },
 			[WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE)],
 			"42501",
-			connection => serverMessage("42501", connection),
 		));
 
 	it("6. working, a statement answers another SQLSTATE: ROLLBACK, release(), the error thrown to the loop outside", async () => {
@@ -1184,7 +1296,7 @@ describe("the transaction runner's state table", () => {
 			tried.map((connection, index) => ({
 				operation: "updateSessionTitle",
 				sqlstate: "42501",
-				message: serverMessage("42501", connection.number),
+				message: heldMessage("42501"),
 				attempt: index + 1,
 			})),
 		);
@@ -1210,7 +1322,7 @@ describe("the transaction runner's state table", () => {
 			tried.map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1248,7 +1360,7 @@ describe("the transaction runner's state table", () => {
 			tried().map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1316,7 +1428,7 @@ describe("the transaction runner's state table", () => {
 			lands.map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1356,8 +1468,8 @@ describe("the transaction runner's state table", () => {
 	it("14. probing: a probe whose opening is refused, or whose connection ends before the opening's answer, is repairless; one that ends after it is not", async () => {
 		const repairs = watchRepairs();
 		const repaired: Array<[ConnectionScript, string, string]> = [
-			[{ opening: { sqlstate: "42704" } }, "42704", serverMessage("42704", 1)],
-			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, "Connection closed"],
+			[{ opening: { sqlstate: "42704" } }, "42704", heldMessage("42704")],
+			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, heldMessage(CONNECTION_CLOSED)],
 		];
 		for (const [script, sqlstate, message] of repaired) {
 			const fake = fakePostgres();
@@ -1389,13 +1501,20 @@ describe("the transaction runner's state table", () => {
 		expect(fake.connections.map(ends)).toEqual(fake.connections.map(() => ({ releases: 1, closes: 0 })));
 	});
 
+<<<<<<< ours
 	it("16. heartbeat: one simple query of the write opening, the read-only check, its lock bound, the UPDATE that skips locked rows, the read of the held rows and COMMIT, the holder token and session ids written in; then release(); the refreshed sessions are the UPDATE's rows", async () => {
+||||||| base
+	it("16. heartbeat: the write opening, the read-only check, the heartbeat's bounds, the UPDATE with bound values, then COMMIT and release(); the refreshed sessions are the UPDATE's rows", async () => {
+=======
+	it("16. heartbeat: the whole transaction in one query, opening, read-only check, lock bound, update and held read with the values written in, and COMMIT, then release(); the refreshed sessions are the update's rows", async () => {
+>>>>>>> theirs
 		const { fake, storage, release } = await beating();
 		await until(() => finished(afterClaim(fake)[0]), STATE_WAIT_MS, {
 			what: "the first heartbeat",
 			pollMs: STATE_POLL_MS,
 		});
 		const [beat] = afterClaim(fake);
+<<<<<<< ours
 		const [first, ...rest] = sqls(beat);
 		const begun = `${HEARTBEAT_OPENING}; ${READ_ONLY_CHECK}; `;
 		expect(first?.startsWith(begun)).toBe(true);
@@ -1408,11 +1527,33 @@ describe("the transaction runner's state table", () => {
 		expect(first).toContain(`session_id IN ('${ID}')`);
 		expect(rest).toEqual([]);
 		expect(beat?.messages[0]?.values).toBeUndefined();
+||||||| base
+		expect(sqls(beat)).toEqual([
+			HEARTBEAT_OPENING,
+			READ_ONLY_SETTINGS,
+			HEARTBEAT_BOUNDS,
+			expect.stringMatching(HEARTBEAT),
+			"COMMIT",
+		]);
+		// The holder token and the session ids are bound parameters.
+		expect(beat?.messages[3]?.values).toContain(ID);
+		expect(beat?.messages[3]?.sql).not.toContain(ID);
+=======
+		expect(sqls(beat)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		// One round trip: the opening, the read-only check, the bound, the update, the held read and COMMIT.
+		expect(beat?.messages).toHaveLength(1);
+		// The holder token and the session ids are written in, so the query carries no bound value.
+		expect(beat?.messages[0]?.values ?? []).toEqual([]);
+		expect(beat?.messages[0]?.sql).toContain(ID);
+		expect(beat?.messages[0]?.sql).toContain(HEARTBEAT_OPENING);
+		expect(beat?.messages[0]?.sql).toContain(HEARTBEAT_BOUNDS);
+		expect(beat?.messages[0]?.sql).not.toContain("SET LOCAL idle_in_transaction_session_timeout = ");
+>>>>>>> theirs
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		expect(fake.bare).toEqual([]);
 		release?.();
-		// An UPDATE that refreshed no lease row: the claim is lost.
+		// A beat whose read finds no row of this holder: the claim is lost. A row the update merely skipped is not.
 		const lost = await beating({ heartbeatFinds: false });
 		await until(() => lost.storage.sessionClaimLost?.(ID) === true, STATE_WAIT_MS, {
 			what: "the claim to be lost",
@@ -1421,7 +1562,13 @@ describe("the transaction runner's state table", () => {
 		lost.release?.();
 	});
 
+<<<<<<< ours
 	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: the check's error skips the rest of its query, COMMIT ends the transaction it aborted, release(), no close()", async () => {
+||||||| base
+	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: ROLLBACK, release(), no close(), no UPDATE", async () => {
+=======
+	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: the check inside its one query, the COMMIT that ends the aborted block, release(), no close(), nothing refreshed", async () => {
+>>>>>>> theirs
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const { fake, release } = await beating();
 		fake.server.readOnly = { setting: "on", reset_val: "on" };
@@ -1431,8 +1578,15 @@ describe("the transaction runner's state table", () => {
 			pollMs: STATE_POLL_MS,
 		});
 		const beat = fake.connections[from];
+<<<<<<< ours
 		expect(sqls(beat)).toEqual([expect.stringMatching(/; COMMIT$/), "COMMIT"]);
 		expect(sqls(beat)[0]?.startsWith(`${HEARTBEAT_OPENING}; ${READ_ONLY_CHECK}; `)).toBe(true);
+||||||| base
+		expect(sqls(beat)).toEqual([HEARTBEAT_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
+=======
+		// The check refused inside the one query, so its UPDATE never ran; the store's COMMIT ends the aborted block.
+		expect(sqls(beat)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
+>>>>>>> theirs
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
 		expect(mentions(debug.mock.calls, READ_ONLY_REFUSAL)).toBe(true);
 		fake.server.readOnly = { setting: "off", reset_val: "off" };
@@ -1873,12 +2027,30 @@ describe("the lease", () => {
 		release?.();
 	});
 
+<<<<<<< ours
 	it("a heartbeat whose connection the server ends in its one query is a failed beat: close(), no warning, the claim kept, the next beat on a new connection", async () => {
+||||||| base
+	it("a heartbeat whose transaction the server ends after the opening is a failed beat: close(), no warning, the claim kept, the next beat on a new connection", async () => {
+=======
+	it("a heartbeat whose connection ends in its one round trip is a failed beat: close(), no warning, nothing run again in that beat, the claim kept, the next beat on a new connection", async () => {
+>>>>>>> theirs
 		const repairs = watchRepairs();
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const { fake, storage, release } = await beating();
+<<<<<<< ours
 		const refusal = { match: HEARTBEAT, sqlstate: "57P01", fatal: true, once: true } as const;
 		fake.server.refuse.push(refusal);
 		await until(() => !fake.server.refuse.includes(refusal), STATE_WAIT_MS, {
+||||||| base
+		// As the server's idle-in-transaction clock ends a stalled beat: its next message finds the connection gone.
+		fake.server.ends.push(HEARTBEAT);
+		await until(() => fake.server.ends.length === 0, STATE_WAIT_MS, {
+=======
+		// The connection ends while the heartbeat's own query is in flight. That query carried its COMMIT, so
+		// whether the rows were refreshed is unknown and the beat runs nothing again.
+		fake.server.ends.push(HEARTBEAT);
+		await until(() => fake.server.ends.length === 0, STATE_WAIT_MS, {
+>>>>>>> theirs
 			what: "the server to end a heartbeat",
 			pollMs: STATE_POLL_MS,
 		});
@@ -1886,16 +2058,99 @@ describe("the lease", () => {
 			/^BEGIN .*; SET LOCAL lock_timeout = 500; UPDATE .* RETURNING session_id; SELECT session_id FROM .*; COMMIT$/,
 		);
 		const ended = fake.connections.find(connection => connection.closes > 0);
+<<<<<<< ours
 		expect(sqls(ended)).toEqual([beat]);
+||||||| base
+		expect(sqls(ended)).toEqual([
+			HEARTBEAT_OPENING,
+			READ_ONLY_SETTINGS,
+			HEARTBEAT_BOUNDS,
+			expect.stringMatching(HEARTBEAT),
+		]);
+=======
+		expect(sqls(ended)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+>>>>>>> theirs
 		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
 		const after = ended ? fake.connections.indexOf(ended) + 1 : fake.connections.length;
 		await until(() => finished(fake.connections[after]), STATE_WAIT_MS, {
 			what: "the next heartbeat",
 			pollMs: STATE_POLL_MS,
 		});
+<<<<<<< ours
 		expect(sqls(fake.connections[after])).toEqual([beat]);
+||||||| base
+		expect(sqls(fake.connections[after])).toEqual([
+			HEARTBEAT_OPENING,
+			READ_ONLY_SETTINGS,
+			HEARTBEAT_BOUNDS,
+			expect.stringMatching(HEARTBEAT),
+			"COMMIT",
+		]);
+=======
+		// The next beat, on its own connection, on the store's own interval: not a run-again inside the failed one.
+		expect(sqls(fake.connections[after])).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+>>>>>>> theirs
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		expect(repairs()).toEqual([]);
+		// Nothing was run again inside the failed beat: the runner's run-again line never names the heartbeat.
+		expect(mentions(debug.mock.calls, "its connection ended in the first round trip")).toBe(false);
+		debug.mockRestore();
+		release?.();
+	});
+
+	it("a heartbeat whose one query a refusal the store repairs ends as a FATAL (42501 under exit_on_error) runs again on a new connection in that beat: close(), one warning, the claim kept", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		// A server error stops a simple query at its statement, so the refused query never ran its COMMIT: the
+		// beat is repaired as any first round trip refused so would be, though the FATAL ended the connection.
+		fake.server.refuse.push({ match: HEARTBEAT, sqlstate: "42501", fatal: true, once: true });
+		await until(() => repairs().length > 0, STATE_WAIT_MS, {
+			what: "the refused heartbeat's repair",
+			pollMs: STATE_POLL_MS,
+		});
+		const refused = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(refused)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(ends(refused)).toEqual({ releases: 0, closes: 1 });
+		expect(repairs()).toEqual([expect.objectContaining({ operation: "heartbeat", sqlstate: "42501", attempt: 1 })]);
+		const after = refused ? fake.connections.indexOf(refused) + 1 : fake.connections.length;
+		await until(() => finished(fake.connections[after]), STATE_WAIT_MS, {
+			what: "the heartbeat run again",
+			pollMs: STATE_POLL_MS,
+		});
+		expect(sqls(fake.connections[after])).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose answer the wire replaces with a nonfatal 08007, is a failed beat: the cleanup COMMIT finds no block, the outcome is unknown, close(), no warning, one renewal in that beat", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		// The renewals the server ran from the moment the reply is garbled to the moment that beat ends: the
+		// beat's own failure line, which only a beat that runs nothing again reaches with this error. Nothing
+		// awaits between this count and the garble below, so no other beat's renewal falls between them.
+		const from = fake.server.renewals;
+		let renewalsInThatBeat: number | undefined;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const sqlstate = (context as { sqlstate?: unknown } | undefined)?.sqlstate;
+			if (message === "SqlSessionStorage lease heartbeat failed" && sqlstate === "08007") {
+				renewalsInThatBeat ??= fake.server.renewals - from;
+			}
+		});
+		// The server runs the whole one-shot, its COMMIT included; only the answer is lost on the way back. The
+		// store's cleanup COMMIT then finds no block open and answers COMMIT, as it would for an error that
+		// answered the BEGIN: the two cannot be told apart, so the beat must not run again.
+		fake.server.garbles.push(HEARTBEAT);
+		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the garbled heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		const garbled = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
+		expect(ends(garbled)).toEqual({ releases: 0, closes: 1 });
+		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		debug.mockRestore();
 		release?.();
 	});
 
@@ -2537,6 +2792,15 @@ const OPERATIONS = {
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND substr\(/, "read"],
 		],
 	},
+	readStoredRevision: {
+		async drive(fake) {
+			// The row's size and tag (`xmin`) from one read-only statement.
+			await (await claiming(fake)).readStoredRevision?.(FILE);
+		},
+		sites: [
+			[/^SELECT byte_len, CAST\(xmin AS text\) AS tag FROM "public"\.omp_session_files WHERE path = \$1$/, "read"],
+		],
+	},
 	sweepExpiredLeases: {
 		async drive(fake) {
 			await (await claiming(fake)).sweepExpiredLeases();
@@ -2577,7 +2841,16 @@ function transactionProblems(fake: FakePostgres): string[] {
 		if (!first || !opened || first.values !== undefined) {
 			problems.push(`connection ${connection.number} opened with ${first?.sql}`);
 		}
+<<<<<<< ours
 		if (!last || !/(^|; )(COMMIT|ROLLBACK)$/.test(last.sql)) {
+||||||| base
+		if (!last || !(last.sql === "COMMIT" || last.sql === "ROLLBACK")) {
+=======
+		// A one-shot (the heartbeat) carries its own COMMIT as the last statement of its one query.
+		const ended =
+			last !== undefined && (last.sql === "COMMIT" || last.sql === "ROLLBACK" || last.sql.endsWith("; COMMIT"));
+		if (!ended) {
+>>>>>>> theirs
 			problems.push(`connection ${connection.number} ended with ${last?.sql}`);
 		}
 		if (connection.releases + connection.closes !== 1) {

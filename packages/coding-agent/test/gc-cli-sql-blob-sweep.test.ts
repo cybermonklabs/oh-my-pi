@@ -13,11 +13,15 @@ import * as path from "node:path";
 import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sessionStorageConfig from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { agedBlob, hashFor } from "./helpers/gc-blob-fixture";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./session/sql-session-lease-fixture";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, reserveWrapped } from "./session/sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./session/sql-statement-recorder";
 
 let root: string;
@@ -156,17 +160,18 @@ const REFS_MARK = { path: "#omp-refs-complete-3", sha256: "0".repeat(64) };
 
 /**
  * The store gc resolves for `session.storage: sql`, recording its statements in `sent`; with `loaded`, one that
- * has loaded only the sessions under that directory, where it otherwise has loaded every row.
+ * has loaded only the sessions under that directory, where it otherwise has loaded every row. `wrap` wraps its
+ * client beneath the recording.
  */
 async function gcStore(
 	db: LeaseDb,
 	sent: SentStatement[],
-	{ loaded }: { loaded?: string } = {},
+	{ loaded, wrap }: { loaded?: string; wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient } = {},
 ): Promise<SqlSessionStorage> {
 	const store = await db.open({
 		claims: false,
 		load: loaded === undefined,
-		wrap: client => recordingClient(client, sent),
+		wrap: client => recordingClient(wrap ? wrap(client) : client, sent),
 	});
 	if (loaded !== undefined) await store.refresh({ dirs: [loaded] });
 	resolveSpy?.mockRestore();
@@ -482,6 +487,118 @@ describe("omp gc --blobs under SQL session storage", () => {
 					row: await tableHashes(db),
 				}).toEqual({ image: true, orphan: false, row: [hash] });
 			},
+		);
+
+		// The sweep deletes its orphans 100 to a transaction, each batch's rows by their keys. On MySQL 8.4 and MariaDB
+		// 11.8 such a DELETE, planned without a hint, was a scan of the whole blob table once an earlier batch had
+		// deleted its rows, and so locked every blob row until its transaction committed: a write that names an
+		// unrelated blob, and holds that blob's row shared, waited for it. The second batch's transaction is held right
+		// after its DELETE, before its COMMIT, with every lock the DELETE took; the survivor's rewrite must finish
+		// meanwhile, and each DELETE, EXPLAINed on its connection just before it runs, must read the blob table by a
+		// range or a lookup of its primary key. The rewrite after the sweep is the control.
+		test.skipIf(!url || adapter !== "mysql")(
+			`gc's sweep deletes its blob rows by their key after its first 100, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// A DELETE of blob rows by their keys: not the store's privilege probe at its opening (`WHERE 1 = 0`).
+				const blobDelete = /^DELETE (?:.* )?FROM \S*_blobs\b.* WHERE sha256 IN \(/;
+				let armed = false;
+				const deletes: Array<{ keys: number; plan: Array<Record<string, unknown>> }> = [];
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const hold = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					async unsafe(query, values) {
+						if (!armed || !blobDelete.test(query)) return executor.unsafe(query, values);
+						const plan = (await executor.unsafe(`EXPLAIN ${query}`, values)) as Array<Record<string, unknown>>;
+						deletes.push({ keys: values?.length ?? 0, plan });
+						const result = await executor.unsafe(query, values);
+						if (deletes.length === 2) {
+							reached.resolve();
+							await release.promise;
+						}
+						return result;
+					},
+				});
+				await gcStore(db, [], {
+					wrap: client => ({
+						options: client.options,
+						unsafe: (query, values) => hold(client).unsafe(query, values),
+						transaction: callback => client.transaction(transaction => callback(hold(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, hold),
+					}),
+				});
+				// 200 orphans and the survivor's blob, three days old.
+				for (const label of [...Array.from({ length: 200 }, (_, index) => `orphan ${index}`), "survivor"])
+					await tableBlob(db, label);
+				const survivor = hashFor("survivor");
+				const rewriter = await db.open({ claims: false });
+				let rewrites = 0;
+				const rewrite = (): Promise<string> =>
+					rewriter
+						.writeText(sessionFile("survivor"), transcript("survivor", `blob:sha256:${survivor} ${++rewrites}`))
+						.then(
+							() => "committed",
+							error => String(error).slice(0, 160),
+						);
+				expect(await rewrite()).toBe("committed");
+				await rewriter.drain();
+				// A local orphan as well: gc sweeps the table only where it identifies the local blob directory.
+				const localOrphan = await localBlob("local orphan");
+				await db.sql(`ANALYZE TABLE ${db.table}_blobs`);
+				armed = true;
+				const sweeping = runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				let held = "";
+				let write = "not run";
+				let writing: Promise<string> | undefined;
+				try {
+					held = await Promise.race([reached.promise.then(() => "held"), sweeping.then(() => "finished")]);
+					if (held === "held") {
+						// Its own blob's row shared, as every write that names a blob holds it: within 3 s, or it waits.
+						writing = rewrite();
+						write = await Promise.race([writing, Bun.sleep(3000).then(() => "waits")]);
+					}
+				} finally {
+					release.resolve();
+				}
+				const result = await sweeping;
+				armed = false;
+				const ended = await writing;
+				// The control: the same rewrite once the sweep has committed.
+				const after = await rewrite();
+				const plans = deletes.map(({ plan }) => plan.map(row => `${row.table}:${row.type}:${row.key}`).join(" "));
+				console.log(
+					"GC_SWEEP_DELETE",
+					JSON.stringify({ held, write, ended, after, keys: deletes.map(({ keys }) => keys), plans }),
+				);
+				// Each DELETE read the blob table by a range or a lookup of its primary key: two plans, none of a scan.
+				const unbounded = deletes.filter(({ plan }) =>
+					plan.some(
+						row => row.table !== null && (row.key !== "PRIMARY" || ["ALL", "index"].includes(String(row.type))),
+					),
+				);
+				expect(result.blobs?.errors).toEqual([]);
+				expect({
+					held,
+					keys: deletes.map(({ keys }) => keys),
+					plans: plans.length,
+					unbounded: unbounded.length,
+					write,
+					after,
+				}).toEqual({
+					held: "held",
+					keys: [100, 100],
+					plans: 2,
+					unbounded: 0,
+					write: "committed",
+					after: "committed",
+				});
+				expect({ table: await tableHashes(db), localOrphan: await present(localOrphan) }).toEqual({
+					table: [survivor],
+					localOrphan: false,
+				});
+			},
+			60_000,
 		);
 	}
 });
