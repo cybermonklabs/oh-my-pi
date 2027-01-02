@@ -1055,7 +1055,8 @@ export class SessionTools {
 	#settingRemovals = new Map<string, readonly string[]>();
 	/**
 	 * The tools the latest request that went out declared ({@link markHeadSent}): its payload's list as the agent sent
-	 * it, tool commands a Cursor request adds included; the calls its reply makes were emitted against them, even after
+	 * it, tool commands a Cursor request adds included, and the withdrawn tools its provider re-declares that the
+	 * request before it declared (a carried removal); the calls its reply makes were emitted against them, even after
 	 * a carry replaced the head. Unset before this process's first request.
 	 */
 	#requestToolNames: readonly string[] | undefined;
@@ -3007,8 +3008,12 @@ export class SessionTools {
 	/**
 	 * The request that captured the head went out: from now on replacing it changes sent bytes. `declaredToolNames` are
 	 * the tools it declares, as the agent sent them: a call its reply makes to one taken out meanwhile is refused.
+	 * `carriedToolNames` are the withdrawn tools its provider re-declares beside them (Anthropic carries a removal after
+	 * the cached prefix and keeps the definition): the ones the request before it declared stay declared, so a call to
+	 * one is refused too, not answered as not found. Standby tools the provider declares were never enabled and stay
+	 * out.
 	 */
-	markHeadSent(declaredToolNames?: readonly string[]): void {
+	markHeadSent(declaredToolNames?: readonly string[], carriedToolNames?: readonly string[]): void {
 		const inFlight = this.#inFlightHead;
 		this.#inFlightHead = undefined;
 		const head = inFlight && this.#heads.get(inFlight.modelKey);
@@ -3022,7 +3027,10 @@ export class SessionTools {
 		if (sentHead && sentHead.promptHash === sent.promptHash && sentHead.foldedAtSeq === sent.foldedAtSeq) {
 			this.#sentPrompts.set(sent.modelKey, sent);
 		}
-		const declared = declaredToolNames ?? this.#inFlightToolNames;
+		const sentNames = declaredToolNames ?? this.#inFlightToolNames;
+		const previous = this.#requestToolNames;
+		const carried = carriedToolNames?.filter(name => previous?.includes(name) && !sentNames?.includes(name));
+		const declared = sentNames && carried?.length ? [...sentNames, ...carried] : sentNames;
 		if (declared) this.#requestToolNames = declared;
 		this.#inFlightToolNames = undefined;
 	}

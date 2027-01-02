@@ -1291,6 +1291,15 @@ export function extractIntent(
 }
 
 /**
+ * Whether `model`'s provider keeps a withdrawn tool declared ({@link Context.inactiveTools}) and carries its removal
+ * after the cached prefix: Anthropic mid-conversation tool controls, the one provider that reads that list.
+ */
+function redeclaresWithdrawnTools(model: Model): boolean {
+	const compat = model.compat as { supportsMidConversationToolChanges?: boolean } | undefined;
+	return compat?.supportsMidConversationToolChanges === true;
+}
+
+/**
  * Whether `args`, of a call to `name` the model wrote as text, lack the intent that was injected into the
  * tool's schema for this request (`sent`). False for a tool that was sent without the field or whose own
  * schema (`tools`) declares it: there its absence says nothing. A name that was not sent may still reach a
@@ -2735,7 +2744,13 @@ async function streamAssistantResponse(
 			}
 			onProviderStart?.();
 			const sentTools = promptToolWireTools ?? llmContext.tools;
-			config.onModelCallDispatch?.(llmContext, sentTools);
+			// A provider that keeps withdrawn tools declared re-declares these beside its native list, with their
+			// removal carried after the cached prefix: calls to them can still come back.
+			const carriedTools =
+				!promptToolWireTools && llmContext.tools?.length && redeclaresWithdrawnTools(model)
+					? llmContext.inactiveTools
+					: undefined;
+			config.onModelCallDispatch?.(llmContext, sentTools, carriedTools);
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
 				lacksInjectedIntent(name, args, sentTools, context.tools);
 			let response = await streamFunction(model, llmContext, {

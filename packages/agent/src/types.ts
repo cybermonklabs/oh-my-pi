@@ -662,9 +662,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
 	 * actually dispatched. `context` is the provider context the request is built from; `declaredTools`
 	 * are the tools it declares to the model: its native tool list, or the list an in-band dialect's prompt
-	 * renders, tools merged for Cursor included. Undefined when the request declares no tool list.
+	 * renders, tools merged for Cursor included. Undefined when the request declares no tool list. `carriedTools` are
+	 * the withdrawn tools a provider that keeps them declared (Anthropic mid-conversation tool controls) re-declares
+	 * beside that list ({@link Context.inactiveTools}); undefined for every other request.
 	 */
-	onModelCallDispatch?: (context: Context, declaredTools: readonly Tool[] | undefined) => void;
+	onModelCallDispatch?: (
+		context: Context,
+		declaredTools: readonly Tool[] | undefined,
+		carriedTools?: readonly Tool[],
+	) => void;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model

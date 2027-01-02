@@ -4966,15 +4966,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const model = this.agent.state.model;
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
-		// Past the before-model-call gate, cancellation and transform: the captured head goes out, declaring these tools.
-		this.agent.setOnModelCallDispatch(declaredToolNames => {
+		// Past the before-model-call gate, cancellation and transform: the captured head goes out, declaring these tools
+		// and re-declaring the withdrawn ones its provider keeps declared.
+		this.agent.setOnModelCallDispatch((declaredToolNames, carriedToolNames) => {
 			// An append-only model's fold is written as its payload goes out, with the leading run it sent.
 			const model = this.model;
 			if (!model || !isAppendOnlyModel(model) || this.#inFlightFold?.modelKey !== wireModelKey(model)) {
 				this.#persistFoldedHead();
 				this.#persistUnrecordedHead();
 			}
-			this.#tools.markHeadSent(declaredToolNames);
+			this.#tools.markHeadSent(declaredToolNames, carriedToolNames);
 		});
 		this.#secrets =
 			config.secrets ??

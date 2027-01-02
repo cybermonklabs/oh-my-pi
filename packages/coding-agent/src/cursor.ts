@@ -101,7 +101,8 @@ interface CursorExecBridgeOptions {
 	 * Why a call to the tool `name` must not run, or undefined when it may: a tool the session took out while the
 	 * request still declares it. Asked before any lookup, so the frame gets the reason and not "not available"; for a
 	 * native StrReplace or Write, as `edit` before its read and its write; for a frame that mutates files without a
-	 * registry tool, as `write` and `edit` once {@link allowDirectFileMutation} denies it; and before a native todo
+	 * registry tool, as `write` and `edit` once {@link allowDirectFileMutation} denies it; at Cursor's hosted fetch
+	 * permission query, as `web_fetch` and `read` once {@link allowHostedFetch} denies it; and before a native todo
 	 * completion is mirrored ({@link CursorExecHandlers.todoSync}).
 	 */
 	refuseToolCall?: (name: string) => string | undefined;
@@ -138,6 +139,12 @@ interface CursorExecBridgeOptions {
 	 * policy is resolved separately, per call.
 	 */
 	allowDirectFileMutation?: boolean | (() => boolean);
+	/**
+	 * Whether Cursor's hosted Fetch/WebFetch may run: the session still enables a tool that granted it (`read` or
+	 * `web_fetch`, the tools the provider advertises it for). Cursor runs an approved fetch on its side, so the
+	 * permission query asks this live ({@link CursorExecHandlers.refuseHostedFetch}). Defaults to allowed.
+	 */
+	allowHostedFetch?: () => boolean;
 	/**
 	 * Mirror Cursor's server-owned todo list into local session state and the
 	 * session branch. Cursor resolves `update_todos` / `read_todos` remotely and
@@ -805,10 +812,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async read(args: Parameters<NonNullable<ICursorExecHandlers["read"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		// The read behind a native StrReplace runs for its edit call: while the host refuses `edit`, it does not run.
-		const refusedEdit = frame?.editMaterialization
-			? buildRefusedToolResult(this.options, toolCallId, "edit")
-			: undefined;
-		if (refusedEdit) return refusedEdit;
+		// A refused `read` answers before the range is resolved: a negative offset opens and scans the file.
+		const refused =
+			(frame?.editMaterialization ? buildRefusedToolResult(this.options, toolCallId, "edit") : undefined) ??
+			buildRefusedToolResult(this.options, toolCallId, "read");
+		if (refused) return refused;
 		const composed = piReadPath(
 			args.path,
 			await resolveCursorReadOffset(this.options, args.path, args.offset),
@@ -893,6 +901,17 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			result: { content: sanitizedContent(result.content), details: result.details },
 			isError: result.isError,
 		});
+	}
+
+	/**
+	 * Why Cursor's hosted Fetch/WebFetch must not run, asked at its permission query: once
+	 * {@link CursorExecBridgeOptions.allowHostedFetch} denies it because the session took out the tools that granted
+	 * it, `web_fetch`'s refusal, else `read`'s. Undefined while a grant remains, or when the host refuses neither (the
+	 * session was never granted one).
+	 */
+	refuseHostedFetch(): string | undefined {
+		if (this.options.allowHostedFetch?.() !== false) return undefined;
+		return this.options.refuseToolCall?.("web_fetch") ?? this.options.refuseToolCall?.("read");
 	}
 
 	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0], frame?: CursorExecFrameContext) {
@@ -1032,6 +1051,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async piRead(call: Parameters<NonNullable<ICursorExecHandlers["piRead"]>>[0]) {
 		const { path: readPath, offset, limit } = call.args;
+		// A refused `read` answers before the range is resolved: a negative offset opens and scans the file.
+		const refused = buildRefusedToolResult(this.options, call.toolCallId, "read");
+		if (refused) return refused;
 		const composed = piReadPath(readPath, await resolveCursorReadOffset(this.options, readPath, offset), limit);
 		// A present `limit: 0` asks for zero lines. The reference slices an empty
 		// string for it; no `read` selector expresses that, so answer directly

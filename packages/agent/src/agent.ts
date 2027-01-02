@@ -463,6 +463,15 @@ interface AgentRunState {
 	route: Model | undefined;
 }
 
+/**
+ * Told as each model request goes out: the names of the tools it declares, and of the withdrawn tools its provider
+ * re-declares beside them ({@link AgentLoopConfig.onModelCallDispatch}).
+ */
+export type AgentModelCallDispatch = (
+	declaredToolNames: readonly string[] | undefined,
+	carriedToolNames?: readonly string[],
+) => void;
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -590,7 +599,7 @@ export class Agent {
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#systemPromptReplacedAt?: () => number | undefined;
-	#onModelCallDispatch?: (declaredToolNames: readonly string[] | undefined) => void;
+	#onModelCallDispatch?: AgentModelCallDispatch;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#routeHook?: AgentRouteHook;
@@ -1712,9 +1721,10 @@ export class Agent {
 
 	/**
 	 * Called right before each model request is handed to the stream function, once nothing can cancel it, with the
-	 * names of the tools the request declares ({@link AgentLoopConfig.onModelCallDispatch}).
+	 * names of the tools the request declares, and of the withdrawn ones its provider re-declares
+	 * ({@link AgentLoopConfig.onModelCallDispatch}).
 	 */
-	setOnModelCallDispatch(fn: ((declaredToolNames: readonly string[] | undefined) => void) | undefined): void {
+	setOnModelCallDispatch(fn: AgentModelCallDispatch | undefined): void {
 		this.#onModelCallDispatch = fn;
 	}
 
@@ -2828,9 +2838,12 @@ export class Agent {
 			refuseToolCall: this.#refuseToolCall,
 			intentDescription: this.#intentDescription,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			onModelCallDispatch: (context, declaredTools) => {
+			onModelCallDispatch: (context, declaredTools, carriedTools) => {
 				this.#noteDispatchedContext(context);
-				this.#onModelCallDispatch?.(declaredTools?.map(tool => tool.name));
+				this.#onModelCallDispatch?.(
+					declaredTools?.map(tool => tool.name),
+					carriedTools?.map(tool => tool.name),
+				);
 			},
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);

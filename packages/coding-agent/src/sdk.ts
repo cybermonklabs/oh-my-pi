@@ -5066,6 +5066,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				allowDirectFileMutation: () =>
 					(editWasGranted && toolSession.isToolActive?.("edit") === true) ||
 					(toolSession.isToolActive?.("write") === true && toolRegistry.has("write")),
+				// Cursor runs an approved hosted Fetch/WebFetch on its side; the provider advertised it for `read` or
+				// `web_fetch`, so its permission query is refused once the session enables neither.
+				allowHostedFetch: () =>
+					!hasSession || session.getEnabledToolNames().some(name => name === "read" || name === "web_fetch"),
 			});
 		};
 

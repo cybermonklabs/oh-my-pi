@@ -2139,7 +2139,7 @@ exports[`tool-removed / claude-opus-5-5 1`] = `
                 },
                 "content": [
                   {
-                    "text": "Tool lookup_record not found",
+                    "text": "\`lookup_record\` is disabled. Do not call it.",
                     "type": "text",
                   },
                 ],

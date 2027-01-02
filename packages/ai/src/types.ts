@@ -2452,6 +2452,12 @@ export interface CursorExecHandlers {
 	 * call, so nothing else ends the live card.
 	 */
 	editSettled?: (result: ToolResultMessage) => void;
+	/**
+	 * Why Cursor's hosted Fetch/WebFetch must not run now, asked when its permission query arrives: the host took
+	 * out the tools that granted it. Cursor runs an approved fetch on its side, so the query is the last point the
+	 * host can stop it. `undefined` approves.
+	 */
+	refuseHostedFetch?: () => string | undefined;
 	onToolResult?: CursorToolResultHandler;
 }
 

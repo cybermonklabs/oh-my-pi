@@ -7,29 +7,42 @@
  * still holds `todo` then), and the reason names only the change that took the tool out (`think`, which
  * `externalThinking` takes out, is not blamed on `todo.enabled`, and a host tool taken back in the same window is
  * blamed on no setting). Behind a gateway that carries tool changes, a call from the request sent before the removal
- * is refused too, though the committed head no longer lists `todo`. A call refused when prepared hears that its tool
- * is back only once a presentation enables it. A call to a tool the prompt never declared is still not found.
+ * is refused too, though the committed head no longer lists `todo`, and so is a call from the request sent after it,
+ * which still declares `todo` beside the removal it carries. A call refused when prepared hears that its tool is back
+ * only once a presentation enables it. A call to a tool the prompt never declared is still not found.
  * Cursor's exec bridge refuses the same tools: its frames run them outside the agent loop, a native todo update it
- * completes is not mirrored, a native edit neither reads nor writes while `edit` is refused, and a native delete or
- * resource download answers with the refusal once the tools that granted it are out. A Cursor request declares the
- * tool commands Cursor merges in, so a frame for one deselected while its reply streams is refused and does not run.
+ * completes is not mirrored, a native edit neither reads nor writes while `edit` is refused, a read frame opens no
+ * file while `read` is refused, and a native delete or resource download answers with the refusal once the tools that
+ * granted it are out. A Cursor request declares the tool commands Cursor merges in, so a frame for one deselected
+ * while its reply streams is refused and does not run, and Cursor's hosted fetch is rejected once the tool that
+ * granted it is out.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { promises as fsPromises } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentEvent, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import {
+	AgentClientMessageSchema,
+	AgentServerMessageSchema,
 	DeleteArgsSchema,
+	FetchArgsSchema,
+	InteractionQuerySchema,
+	type InteractionResponse,
+	PiReadExecArgsSchema,
 	ReadArgsSchema,
 	ShellArgsSchema,
+	WebFetchRequestQuerySchema,
 	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
-import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -370,7 +383,7 @@ it("refuses a todo call from a request sent before a carried removal, though the
 		syncDuring: "reply",
 		removed: "todo",
 		inspect: async session => {
-			// A later call refused at preparation: todo is still off, and no request since declares it.
+			// A later call refused at preparation: todo is still off, and the request since re-declares it.
 			afterCarry = session.heldToolRefusal("todo", true);
 		},
 	});
@@ -388,8 +401,34 @@ it("refuses a todo call from a request sent before a carried removal, though the
 	// The committed head no longer lists todo: the refusal does not say it stays listed.
 	expect(textOf(todo.content)).not.toContain("stays in your tool list");
 	expect(todoAfter).toEqual(todoBefore);
-	// Never word that todo is back while it is off; the loop then says only that the call did not run.
-	expect(afterCarry).toBeUndefined();
+	// The request after the carry still declares todo (its provider keeps a withdrawn tool declared): a later call
+	// refused at preparation hears the refusal, never that todo is back while it is off.
+	expect(declared(after)).toContain("todo");
+	expect(afterCarry).toContain("`todo.enabled`: `true` → `false`");
+	expect(afterCarry).not.toContain("is back");
+}, 60_000);
+
+it("refuses a todo call from the request sent after a carried removal, which still declares todo", async () => {
+	const { requests, results, todoBefore, todoAfter } = await runScenario({
+		carries: true,
+		synced: overlay(false, "default", true),
+		calls: [TODO_CALL],
+		syncDuring: "hold",
+		removed: "todo",
+	});
+	const [first, carried] = requests;
+	const todo = results.get("toolu_held");
+	if (!first || !carried || !todo) throw new Error("Expected two requests and the todo call's result");
+	// Precondition: the request whose reply made the call carries todo's removal, and its provider still declares todo.
+	expect(declared(first)).toContain("todo");
+	expect(removals(carried)).toContain("todo");
+	expect(declared(carried)).toContain("todo");
+	expect(todo.isError).toBe(true);
+	expect(textOf(todo.content)).toContain("`todo` is disabled by a settings change");
+	expect(textOf(todo.content)).toContain("`todo.enabled`: `true` → `false`");
+	// The committed head no longer lists todo: the refusal does not say it stays listed.
+	expect(textOf(todo.content)).not.toContain("stays in your tool list");
+	expect(todoAfter).toEqual(todoBefore);
 }, 60_000);
 
 it("says todo is back to a call refused at preparation only once a presentation enables it again", async () => {
@@ -642,10 +681,50 @@ describe("Cursor's exec bridge", () => {
 		expect(await Bun.file(path.join(root, "keep.txt")).text()).toBe("kept\n");
 		expect(await Bun.file(path.join(root, "out.txt")).exists()).toBe(false);
 	});
+
+	it("refuses a legacy and a Pi read frame while the session refuses `read`, before a negative offset opens the file", async () => {
+		await Bun.write(path.join(root, "lines.txt"), "one\ntwo\nthree\n");
+		const realOpen = fsPromises.open;
+		const open = vi
+			.spyOn(fsPromises, "open")
+			.mockImplementation(((...args: Parameters<typeof realOpen>) => realOpen(...args)) as typeof realOpen);
+		const opened = () => open.mock.calls.filter(([file]) => String(file).endsWith("lines.txt")).length;
+		const frames = async (refusal: string | undefined) => {
+			const { handlers, ran } = bridge(["read"], name => (name === "read" ? refusal : undefined));
+			const results = [
+				await handlers.read(create(ReadArgsSchema, { toolCallId: "r0", path: "lines.txt", offset: -1, limit: 0 })),
+				await handlers.read(create(ReadArgsSchema, { toolCallId: "r2", path: "lines.txt", offset: -1, limit: 2 })),
+				await handlers.piRead({
+					toolCallId: "p0",
+					args: create(PiReadExecArgsSchema, { path: "lines.txt", offset: -1, limit: 0 }),
+				}),
+				await handlers.piRead({
+					toolCallId: "p2",
+					args: create(PiReadExecArgsSchema, { path: "lines.txt", offset: -1, limit: 2 }),
+				}),
+			];
+			return { results, ran };
+		};
+		// Control: with `read` allowed, each negative offset opens the file to count its lines; an empty window answers
+		// without running the tool.
+		const allowed = await frames(undefined);
+		expect(opened()).toBe(4);
+		expect(allowed.results.map(result => result.isError)).toEqual([false, false, false, false]);
+		expect(allowed.ran).toEqual(["read", "read"]);
+		open.mockClear();
+		const refused = await frames(refusalOf("read"));
+		for (const result of refused.results) {
+			expect(result.isError).toBe(true);
+			expect(textOf(result.content)).toBe(refusalOf("read"));
+		}
+		expect(opened()).toBe(0);
+		expect(refused.ran).toEqual([]);
+	});
 });
 
 describe("a Cursor session", () => {
-	it("refuses an MCP frame for a tool command its request declared once a deselect took the command out, and does not run it", async () => {
+	/** A session on the bundled Cursor model, with `toolNames` when given; `close` disposes it. */
+	async function cursorSession(toolNames?: string[]) {
 		const overlayPath = path.join(root, "overlay.yml");
 		await Bun.write(overlayPath, "compaction:\n  enabled: false\nretry:\n  enabled: false\n");
 		await Bun.write(path.join(root, "models.yml"), modelsYml(false));
@@ -673,9 +752,59 @@ describe("a Cursor session", () => {
 			enableMCP: false,
 			enableLsp: false,
 			skipPythonPreflight: true,
+			...(toolNames ? { toolNames } : {}),
 			contextFiles: [],
 			skills: [],
 		});
+		const close = async () => {
+			await session.dispose();
+			authStorage.close();
+		};
+		return { session, close };
+	}
+
+	/** The bridge a Cursor request hands the provider. */
+	function execHandlersOf(options: unknown): CursorExecHandlers | undefined {
+		return (options as { cursorExecHandlers?: CursorExecHandlers } | undefined)?.cursorExecHandlers;
+	}
+
+	/** The answer to Cursor's hosted WebFetch permission query, through the provider's own dispatch. */
+	async function askHostedFetch(handlers: CursorExecHandlers | undefined): Promise<InteractionResponse> {
+		const written: Buffer[] = [];
+		const transport = {
+			write: (chunk: Buffer) => void written.push(chunk),
+		} as unknown as Parameters<typeof handleServerMessage>[5];
+		const query = create(InteractionQuerySchema, {
+			id: 7,
+			query: {
+				case: "webFetchRequestQuery",
+				value: create(WebFetchRequestQuerySchema, {
+					args: create(FetchArgsSchema, { url: "https://example.com", toolCallId: "f" }),
+				}),
+			},
+		});
+		// An interaction query touches no message, block or usage state.
+		await handleServerMessage(
+			create(AgentServerMessageSchema, { message: { case: "interactionQuery", value: query } }),
+			{} as Parameters<typeof handleServerMessage>[1],
+			new AssistantMessageEventStream(),
+			{} as Parameters<typeof handleServerMessage>[3],
+			new Map(),
+			transport,
+			handlers,
+			undefined,
+			{ sawTokenDelta: false },
+			[],
+		);
+		const [frame] = written;
+		if (!frame) throw new Error("Expected an interaction response");
+		const client = fromBinary(AgentClientMessageSchema, frame.subarray(5, 5 + frame.readUInt32BE(1)));
+		if (client.message.case !== "interactionResponse") throw new Error("Expected an interaction response");
+		return client.message.value;
+	}
+
+	it("refuses an MCP frame for a tool command its request declared once a deselect took the command out, and does not run it", async () => {
+		const { session, close } = await cursorSession();
 		const command = "ast_edit";
 		let declaredByRequest: string[] = [];
 		let enabledAtFrame: string[] = [];
@@ -693,9 +822,7 @@ describe("a Cursor session", () => {
 					// The reply streams: a deselect takes the command out, then Cursor's MCP frame for it arrives.
 					await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== command));
 					enabledAtFrame = session.getEnabledToolNames();
-					const handlers = (options as { cursorExecHandlers?: CursorExecHandlers } | undefined)
-						?.cursorExecHandlers;
-					frame = await handlers?.mcp({
+					frame = await execHandlersOf(options)?.mcp({
 						name: command,
 						toolName: command,
 						providerIdentifier: "pi-agent",
@@ -713,8 +840,41 @@ describe("a Cursor session", () => {
 			expect(textOf(frame?.content)).toContain(`\`${command}\` is disabled`);
 			expect(execute).not.toHaveBeenCalled();
 		} finally {
-			await session.dispose();
-			authStorage.close();
+			await close();
+		}
+	}, 60_000);
+
+	it("rejects Cursor's hosted fetch once a deselect took out `read`, the one tool that granted it, and approves it before", async () => {
+		const { session, close } = await cursorSession(["read", "todo"]);
+		let before: InteractionResponse | undefined;
+		let after: InteractionResponse | undefined;
+		try {
+			// Precondition: `read` is the only grant; `web_fetch` would grant the fetch too.
+			expect(session.getEnabledToolNames()).toContain("read");
+			expect(session.getEnabledToolNames()).not.toContain("web_fetch");
+			session.agent.streamFn = createMockModel({
+				handler: async (_context, options) => {
+					const handlers = execHandlersOf(options);
+					before = await askHostedFetch(handlers);
+					// The reply streams: a deselect takes `read` out, then Cursor asks to fetch.
+					await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== "read"));
+					after = await askHostedFetch(handlers);
+					return { content: ["done"] };
+				},
+			}).stream;
+			await session.prompt("fetch the page");
+			expect(before?.result).toMatchObject({
+				case: "webFetchRequestResponse",
+				value: { result: { case: "approved" } },
+			});
+			expect(after?.result).toMatchObject({
+				case: "webFetchRequestResponse",
+				value: { result: { case: "rejected" } },
+			});
+			const rejected = after?.result.case === "webFetchRequestResponse" ? after.result.value.result : undefined;
+			expect(rejected?.case === "rejected" ? rejected.value.reason : undefined).toContain("`read` is disabled");
+		} finally {
+			await close();
 		}
 	}, 60_000);
 });

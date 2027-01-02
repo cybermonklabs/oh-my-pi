@@ -2005,8 +2005,9 @@ export async function handleServerMessage(
 			}),
 		);
 	} else if (msgCase === "interactionQuery") {
-		// Cursor asks the client to approve native web search / Exa fetch / etc. before it will continue the turn.
-		handleInteractionQuery(msg.message.value, runTransport);
+		// Cursor asks the client to approve native web search / Exa fetch / etc. before it will continue the turn;
+		// a hosted fetch whose granting tools the host took out is rejected there.
+		handleInteractionQuery(msg.message.value, runTransport, execHandlers);
 	} else if (msgCase === "conversationCheckpointUpdate") {
 		handleConversationCheckpointUpdate(msg.message.value, output, onConversationCheckpoint);
 	}
