@@ -3458,6 +3458,17 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	let long = format!("printf '{}'", "hello\\n".repeat(200));
 	let hello = "hello\n".repeat(200);
 	let run = HashMap::from([("CI".to_owned(), "true".to_owned())]);
+	// The last row needs a session that never had the variable, but the session
+	// starts from the host's environment, and an agent's shell exports CI=true.
+	// Clear it in the session before the rows.
+	shell
+		.run(
+			ShellRunOptions { command: "unset CI".to_owned(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.expect("run");
 	for (env, command, expected) in [
 		(Some(&run), format!("unset CI && {long}; echo \"${{CI-unset}}\""), "unset\n"),
 		(Some(&run), format!("read -r CI </dev/null; {long}; echo \"[$CI]\""), "[]\n"),
