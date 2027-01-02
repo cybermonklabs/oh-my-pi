@@ -1674,10 +1674,10 @@ export class IndexedSessionStorage implements SessionStorage {
 			// unconfirmed with no entry (a create whose outcome it does not know) is in the range too (CHAIN9 section 5).
 			() =>
 				whole
-					? [...this.#index.keys(), ...this.#markedUnindexedKeys("")]
+					? [...this.#index.keys()]
 					: [
-							...dirs.flatMap(dir => this.#keysCoveredBy(artifactsKeyPrefix(dir))),
-							...prefixes.flatMap(prefix => this.#keysCoveredBy(prefix)),
+							...dirs.flatMap(dir => this.#keysWithPrefix(artifactsKeyPrefix(dir))),
+							...prefixes.flatMap(prefix => this.#keysWithPrefix(prefix)),
 							...paths,
 						],
 			() => {
