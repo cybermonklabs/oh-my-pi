@@ -304,6 +304,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 	setSessionCoordinationSink,
+	StaleWriterError,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -2961,6 +2962,8 @@ export class SessionManager {
 	 * `null` outside an active relocation.
 	 */
 	#sessionFileRelocating: SessionFileRelocation | null = null;
+	/** Where renames of another manager took the transcript at `file` since this one wrote ({@link #noteRenamed}). */
+	#movedBinding: { file: string; at: string } | undefined;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -3104,6 +3107,7 @@ export class SessionManager {
 		const ref = new WeakRef(this);
 		SessionManager.#local.add(ref);
 		SessionManager.#finalizer.register(this, ref);
+		SessionManager.#watchSessionDeletes(storage);
 
 		if (persist && sessionDir) {
 			try {
@@ -3138,6 +3142,77 @@ export class SessionManager {
 		const unmatched = [...ids].filter(id => !owned.has(id));
 		if (unmatched.length) throw new Error(`No cooperating journal owner for: ${unmatched.join(", ")}`);
 		return managers;
+	}
+
+	/**
+	 * A rename `mover` made landed: each other live manager of this thread whose transcript was at `from` notes that
+	 * it is at `to` now, and applies it at its next write ({@link #followMovedTranscript}). Only on a store with no
+	 * writer handles (main's own): on the storage thread the handle decides (#leaveStaleBinding).
+	 */
+	static #noteRenamed(mover: SessionManager, from: string, to: string): void {
+		for (const reference of SessionManager.#local) {
+			const manager = reference.deref();
+			if (!manager || manager === mover || manager.#storage.attachWriter) continue;
+			const file = manager.#sessionFile;
+			if (!file || manager.#released || !manager.#persist || manager.#sessionFileRelocating) continue;
+			const at = manager.#movedBinding?.file === file ? manager.#movedBinding.at : file;
+			if (sameSessionKey(manager.#storage, at, from)) manager.#movedBinding = { file, at: to };
+		}
+	}
+
+	/** The stores whose session deletes this process's managers hear of ({@link #watchSessionDeletes}). */
+	static readonly #deleteWatched = new WeakSet<SessionStorage>();
+
+	/** Hear of `storage`'s session deletes, once per store ({@link #endDeletedTranscripts}). */
+	static #watchSessionDeletes(storage: SessionStorage): void {
+		if (!storage.onSessionDeleted || SessionManager.#deleteWatched.has(storage)) return;
+		SessionManager.#deleteWatched.add(storage);
+		storage.onSessionDeleted(removed => SessionManager.#endDeletedTranscripts(storage, removed));
+	}
+
+	/**
+	 * A session delete of `storage` removed `removed`: each live manager of one of them ends its persistence, as its
+	 * own {@link dropSession} does, so that no later write makes the transcript again. Its own drop ends its own.
+	 */
+	static #endDeletedTranscripts(storage: SessionStorage, removed: readonly string[]): void {
+		for (const reference of SessionManager.#local) {
+			const manager = reference.deref();
+			if (!manager || manager.#released || !manager.#persist || manager.#storage !== storage) continue;
+			const file = manager.#sessionFile;
+			if (!file || manager.#sessionFileRelocating || manager.#pendingDropOfSessionFile()) continue;
+			if (!removed.some(key => sameSessionKey(storage, key, file))) continue;
+			logger.warn("A session delete removed a live session's transcript", { file });
+			manager.#endDroppedSessionFile(file);
+		}
+	}
+
+	/**
+	 * Apply the renames {@link SessionManager.#noteRenamed} noted: follow the transcript to where they left it. Renames
+	 * that brought it back end the binding this manager loaded, so it continues in a sibling, as a manager whose file
+	 * another writer replaced does, once it has something to save.
+	 */
+	#followMovedTranscript(): void {
+		const binding = this.#movedBinding;
+		const file = this.#sessionFile;
+		if (!binding || this.#sessionFileRelocating) return;
+		if (file && binding.file === file && sameSessionKey(this.#storage, binding.at, file)) {
+			if (!this.holdsUnsavedChange()) return;
+			this.#movedBinding = undefined;
+			this.#moveOffSessionFile("replaced");
+			return;
+		}
+		this.#movedBinding = undefined;
+		if (!file || binding.file !== file) return;
+		this.#closeWriterEventually();
+		this.#sessionFile = binding.at;
+		this.#parentLeaseRefusedFile = undefined;
+		this.#artifactManager = null;
+		this.#artifactManagerLocalRoot = null;
+		if (this.#sessionClaim?.release) {
+			this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, binding.at);
+			this.#sessionClaim.file = binding.at;
+		}
+		this.#notifySessionFileChanged(file);
 	}
 
 	async freezeProjectJournal(): Promise<void> {
@@ -4716,6 +4791,7 @@ export class SessionManager {
 	 * ({@link #recoverOwnFirstPublish}).
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
+		if (error instanceof StaleWriterError) return this.#leaveStaleBinding(error.path);
 		if (
 			queued &&
 			error instanceof SessionWriteConflictError &&
@@ -6157,12 +6233,19 @@ export class SessionManager {
 		const attached = this.#spoolWriter;
 		if (!handle || !attached) return;
 		const prefix = attached.prefixSent ? undefined : this.#titleSlotLine() + this.#lineFor(this.#header);
-		const kept = handle.accept(
-			file,
-			[{ id: entry.id, parentId: entry.parentId ?? null, line: this.#lineFor(entry) }],
-			prefix,
-			this.#shouldHaveSessionFile(),
-		);
+		let kept: boolean;
+		try {
+			kept = handle.accept(
+				file,
+				[{ id: entry.id, parentId: entry.parentId ?? null, line: this.#lineFor(entry) }],
+				prefix,
+				this.#shouldHaveSessionFile(),
+			);
+		} catch (error) {
+			if (!(error instanceof StaleWriterError)) throw error;
+			if (this.#leaveStaleBinding(file)) return;
+			kept = false;
+		}
 		if (kept) {
 			attached.prefixSent = true;
 			return;
@@ -6179,8 +6262,21 @@ export class SessionManager {
 		this.#notifyPersistenceErrorObservers(error);
 	}
 
+	/**
+	 * The storage thread refused this manager's writer handle of `file` as stale (`StaleWriterError`): moves of another
+	 * client took the transcript away from the binding this manager loaded or made. It attaches to no newer binding of
+	 * that file: it continues in a sibling, which keeps its entries, as a session whose file another writer replaced
+	 * does. Returns the sibling; `undefined` when `file` is not its file, its own drop runs, or the session stops
+	 * instead (`OMP_SESSION_EXCLUSIVE`).
+	 */
+	#leaveStaleBinding(file: string): string | undefined {
+		if (file !== this.#sessionFile || this.#pendingDropOfSessionFile()) return undefined;
+		return this.#moveOffSessionFile("replaced");
+	}
+
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		this.#followMovedTranscript();
 		this.#spoolEntry(entry, this.#sessionFile);
 		// The delete of this file is running: the entry stays past the frontier.
 		if (this.#pendingDropOfSessionFile()) return;
@@ -6231,6 +6327,7 @@ export class SessionManager {
 	 * that this queues instead, which can start later.
 	 */
 	#appendToCurrentSessionFile(wait?: LeaseLockWait): void {
+		this.#followMovedTranscript();
 		if (this.#pendingDropOfSessionFile()) return;
 		// Atomic replacement / move window: do not open a fresh append writer that
 		// a Windows EPERM replace could detach from the current JSONL path.
@@ -9312,6 +9409,7 @@ export class SessionManager {
 				});
 			}
 			landed = true;
+			SessionManager.#noteRenamed(this, from, to);
 			this.#expectFile(this.#expectedDiskSize, sessionFileIdentity(this.#storage, to));
 		} finally {
 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
@@ -9628,12 +9726,15 @@ export class SessionManager {
 							oldArtifactsDir,
 							newArtifactsDir,
 							this.#storage instanceof FileSessionStorage ? "*.jsonl" : "*",
+							(from, to) => SessionManager.#noteRenamed(this, from, to),
 						);
 					}
 				} catch (err) {
 					if (movedTranscripts.length > 0) {
 						try {
-							await restoreTranscripts(this.#storage, movedTranscripts);
+							await restoreTranscripts(this.#storage, movedTranscripts, (from, to) =>
+								SessionManager.#noteRenamed(this, from, to),
+							);
 						} catch (rollbackErr) {
 							throw new Error(
 								`Failed to move subagent transcripts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
@@ -9660,6 +9761,15 @@ export class SessionManager {
 							}
 						} catch (rollbackErr) {
 							if (relocating) relocating.phase = "dest";
+							// A refusing rename found the old path taken and changed neither path: the journal stays
+							// at the destination, where its claim already is, and this manager writes it there from
+							// now on. Any other failure leaves the outcome unknown, and the path as it was.
+							if (isEexist(rollbackErr)) {
+								this.#sessionFile = newSessionFile;
+								this.#parentLeaseRefusedFile = undefined;
+								this.#artifactManager = null;
+								this.#artifactManagerLocalRoot = null;
+							}
 							throw new Error(
 								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
 							);
@@ -10101,6 +10211,7 @@ export class SessionManager {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
+		this.#followMovedTranscript();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#exclusiveStop) return this.#rejectIfStopLeftEntriesUnsaved();
 		let waited = false;
@@ -10418,6 +10529,7 @@ export class SessionManager {
 		// A move admitted before this close renames the file before it adopts the new path: the close writes, and a
 		// refused close holds, the transcript where the move leaves it once it has landed or rolled back.
 		await this.#relocation;
+		this.#followMovedTranscript();
 		// A send chosen before the close (and the recovery it hands off) lands first, and none starts while the
 		// close runs: so nothing writes this session once its close has landed.
 		this.#runningCloses++;
@@ -14090,6 +14202,10 @@ export class SessionManager {
 				appendsAwaited: true,
 				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
 			});
+			// A verified open binds the writer handle to the transcript it loaded, not the first entry to what the key
+			// holds then: moves of another client that take the transcript away end this binding (#leaveStaleBinding).
+			const opened = manager.#sessionFile;
+			if (opened) manager.#writerHandle(opened, manager.#expectedDiskSize === null);
 		} catch (error) {
 			manager.#releaseHeldPaths();
 			throw error;
