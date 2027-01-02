@@ -9749,7 +9749,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 					.and_then(|s| s.pipeline.as_deref())
 					.is_some_and(|p| p.inline == Some(InlineStage::Exiting))
 		});
-		if marked {
+		if false && marked {
 			spend_zsh_exit_trap(&mut k.root, cx.store, vp);
 		}
 		unwind(&mut k.root, cx.store, vp, 0);
