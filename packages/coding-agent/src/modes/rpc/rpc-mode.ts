@@ -103,7 +103,7 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
+import { cfgBtwInject, cfgContinueShortcuts, cfgRecapEnabled, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { rpcBusyCode } from "./rpc-busy-code";
@@ -488,6 +488,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"abort_branch_summary",
 ]);
 
+const READ_AHEAD_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>(["abort"]);
+
 /**
  * Dispatch a single parsed frame from the RPC input stream.
  *
@@ -676,17 +678,23 @@ export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
 	readonly #deps: RpcInputFrameDeps;
+	readonly #beforeSerialCommand: ((command: RpcCommand) => Promise<void>) | undefined;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
 	readonly #acceptInput: ((command: RpcCommand) => void) | undefined;
+	readonly #actOnRead: ((command: RpcCommand) => void) | undefined;
 
 	constructor(options: {
 		deps: RpcInputFrameDeps;
+		beforeSerialCommand?: (command: RpcCommand) => Promise<void>;
 		afterSerialCommand?: () => Promise<void>;
 		acceptInput?: (command: RpcCommand) => void;
+		actOnRead?: (command: RpcCommand) => void;
 	}) {
 		this.#deps = options.deps;
+		this.#beforeSerialCommand = options.beforeSerialCommand;
 		this.#afterSerialCommand = options.afterSerialCommand;
 		this.#acceptInput = options.acceptInput;
+		this.#actOnRead = options.actOnRead;
 	}
 
 	/** Accept a parsed input frame without blocking the stdin reader. */
@@ -701,6 +709,13 @@ export class RpcInputDispatcher {
 			if (BACKGROUND_COMMANDS.has(command.type)) {
 				dispatchRpcInputFrame(command, this.#deps);
 				return;
+			}
+			if (READ_AHEAD_COMMANDS.has(command.type)) {
+				try {
+					this.#actOnRead?.(command);
+				} catch (err: unknown) {
+					logger.warn("RPC command failed to act as it was read", { command: command.type, error: String(err) });
+				}
 			}
 
 			const task = this.#tail.then(
@@ -727,6 +742,7 @@ export class RpcInputDispatcher {
 
 	async #dispatchSerialCommand(command: RpcCommand): Promise<void> {
 		try {
+			await this.#beforeSerialCommand?.(command);
 			const awaited = dispatchRpcInputFrame(command, this.#deps);
 			if (awaited) await awaited;
 		} catch (err: unknown) {
@@ -2595,6 +2611,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		builtinCommandAborts.clear();
 	};
 
+	const abortsOnRead = new WeakMap<RpcCommand, Promise<void>>();
+
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
@@ -2672,6 +2690,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await abortsOnRead.get(command);
+				abortsOnRead.delete(command);
 				// Answered by the rule of `abort_bash`: "stopped" only once the end of every bash run it stopped (manual
 				// commands and the turn's Bash tool calls) is confirmed.
 				const unconfirmed = session.unconfirmedBashRuns();
@@ -3694,8 +3714,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 	});
 
+	const framesInFlight = new WeakSet<object>();
+	let framesInFlightCount = 0;
+
 	const dispatchFrameDeps: RpcInputFrameDeps = {
-		handleCommand,
+		handleCommand: async command => {
+			try {
+				return await handleCommand(command);
+			} finally {
+				if (framesInFlight.delete(command)) {
+					framesInFlightCount--;
+					session.refreshIdleMaintenance();
+				}
+			}
+		},
 		output,
 		errorResponse: error,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
@@ -3705,14 +3737,40 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onHostUriResult: frame => hostUriBridge.handleResult(frame),
 	};
 
+	const interruptOnRead = (command: RpcCommand): void => {
+		goalController.stopForHostAbort();
+		loopController.stopForHostAbort();
+		abortBuiltinCommands("RPC command aborted by host");
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL }).catch((err: unknown) => {
+			logger.warn("RPC abort failed while acting on the running work", { error: String(err) });
+		});
+		abortsOnRead.set(command, aborted);
+	};
+
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
+		beforeSerialCommand: async command => {
+			const idlePassEnded = waitsForStartup(command) ? session.stopIdleCompaction() : undefined;
+			if (idlePassEnded) await idlePassEnded;
+		},
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
+		actOnRead: interruptOnRead,
 		acceptInput: command => {
 			inputGate.accept(command);
 			// A frame is untrusted input, and a WeakSet takes no primitive.
-			if (!startupComplete && isRecord(command)) framesReadDuringStartup.add(command);
+			if (!isRecord(command)) return;
+			if (!BACKGROUND_COMMANDS.has(command.type)) {
+				framesInFlight.add(command);
+				framesInFlightCount++;
+			}
+			if (!startupComplete) framesReadDuringStartup.add(command);
 		},
+	});
+
+	cfgRecapEnabled.override(session.settings, false);
+	session.enableIdleMaintenance({
+		isBlocked: () => !startupComplete || framesInFlightCount > 0 || shutdownState.requested,
+		scheduledTurn: () => goalController.continuationPending || loopController.iterationPending,
 	});
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame
@@ -3797,6 +3855,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await emitAvailableCommandsUpdate();
 	startupComplete = true;
 	startupSettled.resolve();
+	session.refreshIdleMaintenance();
 	// The coordinator drains only background tasks: checking before the serial queue has drained could exit without the
 	// answer of a held serial command.
 	void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());

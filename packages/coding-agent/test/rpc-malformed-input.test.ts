@@ -152,4 +152,33 @@ describe("RPC mode malformed stdin", () => {
 		expect(parseErrors[0]).toContain("line is over the 64-byte cap");
 		expect(frames).toEqual([probe]);
 	});
+
+	test("hands every frame of one chunk over before any of them can start", async () => {
+		const encoder = new TextEncoder();
+		const chunks = [
+			`${JSON.stringify({ type: "compact", id: "c" })}\n${JSON.stringify({ type: "abort", id: "a" })}\n{"type":"get_`,
+			`state","id":"g"}\n${JSON.stringify({ type: "get_messages", id: "tail" })}`,
+		];
+		const input = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+				controller.close();
+			},
+		});
+		const steps: string[] = [];
+
+		await readRpcInputFrames(
+			input,
+			frame => {
+				const id = typeof frame === "object" && frame !== null && "id" in frame ? String(frame.id) : "?";
+				steps.push(`read:${id}`);
+				queueMicrotask(() => steps.push(`start:${id}`));
+			},
+			() => {},
+		);
+		await Promise.resolve();
+
+		expect(steps.slice(0, 4)).toEqual(["read:c", "read:a", "start:c", "start:a"]);
+		expect(steps.slice(4)).toEqual(["read:g", "start:g", "read:tail", "start:tail"]);
+	});
 });

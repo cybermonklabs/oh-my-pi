@@ -3293,6 +3293,421 @@ describe("ExtensionRunner", () => {
 			expect(performance.now() - startedAt).toBeLessThan(1_000);
 			expect(asked).toBe(0);
 		});
+
+		const settledYet = (promise: Promise<unknown>): Promise<boolean> =>
+			Promise.race([promise.then(() => true), nextTurn().then(() => false)]);
+		const startEvent = (toolCallId = "call-1") =>
+			({ type: "tool_execution_start", toolCallId, toolName: "read", args: {} }) as const;
+		const endEvent = (toolCallId = "call-1") =>
+			({ type: "tool_execution_end", toolCallId, toolName: "read", result: {}, isError: false }) as const;
+		const compactionStart = { type: "auto_compaction_start", reason: "idle", action: "context-full" } as const;
+
+		it("an emit's signal ends the wait on a running handler, and no later handler gets the event", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("hung", {
+					agent_end: async () => {
+						seen.push("hung");
+						entered.resolve();
+						await held.promise;
+					},
+				}),
+				inlineExtension("later", { agent_end: () => seen.push("later") }),
+			]);
+			try {
+				const stop = new AbortController();
+				const emitted = runner.emit({ type: "agent_end", messages: [] }, { signal: stop.signal });
+				await entered.promise;
+				expect(await settledYet(emitted)).toBe(false);
+				stop.abort();
+				await emitted;
+				expect(seen).toEqual(["hung"]);
+
+				await runner.emit({ type: "agent_end", messages: [] }, { signal: stop.signal });
+				expect(seen).toEqual(["hung"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an emit's signal ends the wait for the extension's earlier delivery", async () => {
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("slow-start", {
+					tool_execution_start: async () => {
+						seen.push("slow:start");
+						await held.promise;
+					},
+					tool_execution_end: () => seen.push("slow:end"),
+				}),
+			]);
+			try {
+				const started = runner.emit(startEvent());
+				const stop = new AbortController();
+				const ended = runner.emit(endEvent(), { signal: stop.signal });
+				expect(await settledYet(ended)).toBe(false);
+				stop.abort();
+				await ended;
+				held.resolve();
+				await started;
+				expect(seen).toEqual(["slow:start"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event emitted with a signal that has already aborted waits for no earlier delivery and reaches no handler", async () => {
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("slow-start-aborted", {
+					tool_execution_start: async () => {
+						seen.push("slow:start");
+						await held.promise;
+					},
+					tool_execution_end: () => seen.push("slow:end"),
+				}),
+			]);
+			try {
+				const started = runner.emit(startEvent());
+				const ended = runner.emit(endEvent(), { signal: AbortSignal.abort() });
+				await ended;
+				held.resolve();
+				await started;
+				expect(seen).toEqual(["slow:start"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event whose wait an emit's signal ended still holds the extension's later events behind the earlier delivery", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("slow-start-held", {
+					tool_execution_start: async () => {
+						seen.push("slow:start");
+						entered.resolve();
+						await held.promise;
+						seen.push("slow:start-returned");
+					},
+					"session.compacting": () => seen.push("slow:compacting"),
+					tool_execution_end: () => seen.push("slow:end"),
+				}),
+			]);
+			try {
+				const started = runner.emit(startEvent());
+				await entered.promise;
+				const stop = new AbortController();
+				const compacting = runner.emit(
+					{ type: "session.compacting", sessionId: "held", messages: [] },
+					{ signal: stop.signal },
+				);
+				stop.abort();
+				await compacting;
+				const ended = runner.emit(endEvent());
+				expect(await settledYet(ended)).toBe(false);
+				expect(seen).toEqual(["slow:start"]);
+				held.resolve();
+				await Promise.all([started, ended]);
+				expect(seen).toEqual(["slow:start", "slow:start-returned", "slow:end"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event cut off by its own signal while it waits for an extension's earlier delivery does not let a later event overtake that delivery", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("slow-start-then-shutdown", {
+					tool_execution_start: async () => {
+						seen.push("start");
+						entered.resolve();
+						await held.promise;
+						seen.push("start-returned");
+					},
+					session_before_shutdown: () => seen.push("before-shutdown"),
+					tool_execution_end: () => seen.push("end"),
+				}),
+			]);
+			try {
+				const started = runner.emit(startEvent());
+				await entered.promise;
+				const stop = new AbortController();
+				const shutdown = runner.emit({ type: "session_before_shutdown", signal: stop.signal });
+				stop.abort();
+				await shutdown;
+				const ended = runner.emit(endEvent());
+				expect(await settledYet(ended)).toBe(false);
+				expect(seen).toEqual(["start"]);
+				held.resolve();
+				await Promise.all([started, ended]);
+				expect(seen).toEqual(["start", "start-returned", "end"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event delivered out of order after its budget that cancels does not hold the extension's next event behind the stalled earlier one", async () => {
+			testSetExtensionHandlerTimeoutMs(1_000);
+			const stall = Promise.withResolvers<void>();
+			try {
+				const seen: string[] = [];
+				const runner = bareRunner([
+					inlineExtension("stalled-then-cancels", {
+						tool_execution_start: async () => {
+							seen.push("start");
+							await stall.promise;
+						},
+						session_before_compact: () => {
+							seen.push("before_compact");
+							return { cancel: true };
+						},
+						tool_execution_end: () => seen.push("end"),
+					}),
+				]);
+				vi.useFakeTimers();
+				const starts = [runner.emit(startEvent("call-1")), runner.emit(startEvent("call-2"))];
+				let cancelled: unknown;
+				let settled = false;
+				void runner
+					.emit({
+						type: "session_before_compact",
+						preparation: {} as never,
+						branchEntries: [],
+						customInstructions: undefined,
+						signal: new AbortController().signal,
+					})
+					.then(result => {
+						cancelled = result;
+						settled = true;
+					});
+				while (!settled) {
+					await nextTurn();
+					vi.advanceTimersToNextTimer();
+				}
+				expect(cancelled).toMatchObject({ cancel: true });
+				expect(seen).toEqual(["start", "start", "before_compact"]);
+				const ended = runner.emit(endEvent("call-2"));
+				expect(await settledYet(ended)).toBe(true);
+				expect(seen).toEqual(["start", "start", "before_compact", "end"]);
+				stall.resolve();
+				await Promise.all(starts);
+			} finally {
+				stall.resolve();
+			}
+		});
+
+		it("without the option an emit waits for its handlers, even after the event's own signal aborts", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("hung-before-compact", {
+					session_before_compact: async () => {
+						seen.push("hung");
+						entered.resolve();
+						await held.promise;
+					},
+				}),
+				inlineExtension("later-before-compact", { session_before_compact: () => seen.push("later") }),
+			]);
+			try {
+				const eventSignal = new AbortController();
+				const emitted = runner.emit({
+					type: "session_before_compact",
+					preparation: {} as never,
+					branchEntries: [],
+					customInstructions: undefined,
+					signal: eventSignal.signal,
+				});
+				await entered.promise;
+				eventSignal.abort();
+				expect(await settledYet(emitted)).toBe(false);
+				held.resolve();
+				await emitted;
+				expect(seen).toEqual(["hung", "later"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("once an emit's releaseTurnOn aborts, no later event waits for a handler of it, in that extension or a later one, and every handler still gets it", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("holds-compaction-start", {
+					auto_compaction_start: async () => {
+						seen.push("holder:start");
+						entered.resolve();
+						await held.promise;
+						seen.push("holder:start-returned");
+					},
+					session_before_switch: () => seen.push("holder:switch"),
+				}),
+				inlineExtension("later-compaction-start", {
+					auto_compaction_start: () => seen.push("later:start"),
+					session_before_switch: () => seen.push("later:switch"),
+				}),
+			]);
+			try {
+				const stop = new AbortController();
+				const compactionStarted = runner.emit(compactionStart, { releaseTurnOn: stop.signal });
+				await entered.promise;
+				const switched = runner.emit({ type: "session_before_switch", reason: "new" });
+				expect(await settledYet(switched)).toBe(false);
+				expect(seen).toEqual(["holder:start"]);
+				stop.abort();
+				await switched;
+				expect(seen).toContain("holder:switch");
+				expect(seen.filter(entry => entry.startsWith("later:"))).toEqual(["later:start", "later:switch"]);
+				expect(seen).not.toContain("holder:start-returned");
+				await compactionStarted;
+				held.resolve();
+				await nextTurn();
+				expect(seen).toContain("holder:start-returned");
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event emitted with a releaseTurnOn that has already aborted reaches every handler and waits for none of them to return", async () => {
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("holds-compaction-end", {
+					auto_compaction_end: async () => {
+						seen.push("holder:end");
+						await held.promise;
+					},
+				}),
+				inlineExtension("later-compaction-end", { auto_compaction_end: () => seen.push("later:end") }),
+			]);
+			try {
+				const ended = runner.emit(
+					{
+						type: "auto_compaction_end",
+						action: "context-full",
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					},
+					{ releaseTurnOn: AbortSignal.abort() },
+				);
+				await ended;
+				expect(seen).toEqual(["holder:end", "later:end"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event whose releaseTurnOn has aborted still starts in each extension only after that extension's earlier deliveries, and holds the extension's later events until its handler is called", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("slow-start-then-compaction", {
+					tool_execution_start: async () => {
+						seen.push("start");
+						entered.resolve();
+						await held.promise;
+						seen.push("start-returned");
+					},
+					auto_compaction_start: () => seen.push("compaction-start"),
+					session_before_switch: () => seen.push("switch"),
+				}),
+			]);
+			try {
+				const started = runner.emit(startEvent());
+				await entered.promise;
+				const compactionStarted = runner.emit(compactionStart, { releaseTurnOn: AbortSignal.abort() });
+				const switched = runner.emit({ type: "session_before_switch", reason: "new" });
+				expect(await settledYet(Promise.race([compactionStarted, switched]))).toBe(false);
+				expect(seen).toEqual(["start"]);
+				held.resolve();
+				await Promise.all([started, compactionStarted, switched]);
+				expect(seen).toEqual(["start", "start-returned", "compaction-start", "switch"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event whose releaseTurnOn has aborted reaches a later extension while the one before it is still held by its own earlier delivery", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("busy-before-compaction-start", {
+					tool_execution_start: async () => {
+						seen.push("busy:start");
+						entered.resolve();
+						await held.promise;
+						seen.push("busy:start-returned");
+					},
+					auto_compaction_start: () => seen.push("busy:compaction-start"),
+				}),
+				inlineExtension("free-after-compaction-start", {
+					auto_compaction_start: () => seen.push("free:compaction-start"),
+				}),
+			]);
+			try {
+				const started = runner.emit(startEvent());
+				await entered.promise;
+				const compactionStarted = runner.emit(compactionStart, { releaseTurnOn: AbortSignal.abort() });
+				expect(await settledYet(compactionStarted)).toBe(false);
+				expect(seen).toEqual(["busy:start", "free:compaction-start"]);
+				held.resolve();
+				await Promise.all([started, compactionStarted]);
+				expect(seen).toEqual([
+					"busy:start",
+					"free:compaction-start",
+					"busy:start-returned",
+					"busy:compaction-start",
+				]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("once an emit's releaseTurnOn aborts, the remaining handlers of the extension that held one still get the event", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const runner = bareRunner([
+				inlineExtension("two-compaction-start-handlers", {
+					auto_compaction_start: [
+						async () => {
+							seen.push("first");
+							entered.resolve();
+							await held.promise;
+							seen.push("first-returned");
+						},
+						() => seen.push("second"),
+					],
+				}),
+			]);
+			try {
+				const stop = new AbortController();
+				const compactionStarted = runner.emit(compactionStart, { releaseTurnOn: stop.signal });
+				await entered.promise;
+				expect(seen).toEqual(["first"]);
+				stop.abort();
+				await compactionStarted;
+				expect(seen).toEqual(["first", "second"]);
+				held.resolve();
+				await nextTurn();
+				expect(seen).toEqual(["first", "second", "first-returned"]);
+			} finally {
+				held.resolve();
+			}
+		});
 	});
 
 	describe("credential_disabled and mcp_notification", () => {
