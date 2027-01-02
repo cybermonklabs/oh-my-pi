@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { configureCredentialRedaction, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	configureCredentialRedaction,
+	redactSensitiveInObject,
+	transformMessages,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -114,5 +118,14 @@ describe("transformMessages credential redaction", () => {
 	it("preserves credential-shaped prose that is not a plausible live token", () => {
 		const content = "The example key is sk-abcdefghijklmnopqrstuvwxyz.";
 		expect(transformMessages([user(content)], model)[0]).toMatchObject({ content });
+	});
+});
+
+describe("redactSensitiveInObject with no credential-file bearer observed", () => {
+	it("masks a credential in a field's value and leaves a field named like one as written", () => {
+		const token = `ghp_${"a1".repeat(18)}`;
+		const { result, changed } = redactSensitiveInObject({ [token]: token, plain: "value" });
+		expect(changed).toBe(true);
+		expect(result).toEqual({ [token]: "[github_token_redacted]", plain: "value" });
 	});
 });

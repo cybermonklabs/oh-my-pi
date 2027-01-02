@@ -980,9 +980,13 @@ function redactCredentialText(text: string, owner?: CredentialTextOwner): string
 	return output;
 }
 
+/**
+ * `val` with {@link redactSensitiveCredentials} applied to each string value. Field names are masked only for
+ * observed credential-file bearers: the credential-pattern policy leaves them as written.
+ */
 export function redactSensitiveInObject(val: unknown): { result: unknown; changed: boolean } {
 	if (!isOutboundRedactionActive()) return { result: val, changed: false };
-	return mapStrings(val, redactSensitiveCredentials);
+	return mapStrings(val, redactSensitiveCredentials, redactObservedAuthBrokerFileBearers);
 }
 
 /** One array or object {@link mapStrings} reached: its entries, what `redact` changed in it, and whether it is copied. */
@@ -1047,18 +1051,22 @@ function defineEntry(target: object, key: PropertyKey, value: unknown): void {
 }
 
 /**
- * `val` with `redact` applied to each string it holds, an object's field names included: a tool schema's property
- * names and a tool call's argument names are text the provider receives. Copy-on-write: history is re-redacted on
- * every request and almost never contains a credential, so unchanged subtrees are returned as-is. The walk keeps its
- * own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object is visited once, so
- * a tool result's cyclic or shared details cost one visit per node: a node that reaches a changed string, through
- * any path or cycle, becomes one copy, and every reference to it, a cycle's own included, points to that copy; a
- * node that reaches none is kept by reference. A sparse array stays sparse (`forEach` skips its holes). An object's
- * copy keeps its field order and its enumerable symbol keys, such as a schema library's markers; where redaction
- * makes two field names equal, the later one gets a numeric suffix ({@link redactedKeys}), and a JSON schema's
- * `required` list beside renamed `properties` names them by their new names ({@link alignRequiredNames}).
+ * `val` with `redact` applied to each string value it holds, and `redactKey` to each object field name: a tool
+ * schema's property names and a tool call's argument names are text the provider receives. Copy-on-write: history is
+ * re-redacted on every request and almost never contains a credential, so unchanged subtrees are returned as-is. The
+ * walk keeps its own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object is
+ * visited once, so a tool result's cyclic or shared details cost one visit per node: a node that reaches a changed
+ * string, through any path or cycle, becomes one copy, and every reference to it, a cycle's own included, points to
+ * that copy; a node that reaches none is kept by reference. A sparse array stays sparse (`forEach` skips its holes).
+ * An object's copy keeps its field order and its enumerable symbol keys, such as a schema library's markers; where
+ * redaction makes two field names equal, the later one gets a numeric suffix ({@link redactedKeys}), and a JSON
+ * schema's `required` list beside renamed `properties` names them by their new names ({@link alignRequiredNames}).
  */
-function mapStrings(val: unknown, redact: (text: string) => string): { result: unknown; changed: boolean } {
+function mapStrings(
+	val: unknown,
+	redact: (text: string) => string,
+	redactKey: (key: string) => string = redact,
+): { result: unknown; changed: boolean } {
 	if (typeof val === "string") {
 		const redacted = redact(val);
 		return { result: redacted, changed: redacted !== val };
@@ -1086,7 +1094,7 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 		for (let index = 0; index < walked.entries.length; index++) {
 			const [key, child] = walked.entries[index];
 			if (!Array.isArray(walked.node)) {
-				const redactedKey = redact(key);
+				const redactedKey = redactKey(key);
 				if (redactedKey !== key) (renamed ??= new Map()).set(index, redactedKey);
 			}
 			if (typeof child === "string") {
