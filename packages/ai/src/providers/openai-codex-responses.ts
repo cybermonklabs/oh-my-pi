@@ -67,7 +67,12 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
-import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
+import {
+	clearStreamingPartialJson,
+	kStreamingArgumentsDone,
+	kStreamingLastParseLen,
+	kStreamingPartialJson,
+} from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -393,7 +398,11 @@ type CodexEventItem =
 type CodexOutputBlock =
 	| ThinkingContent
 	| TextContent
-	| (ToolCall & { [kStreamingPartialJson]: string; [kStreamingLastParseLen]?: number });
+	| (ToolCall & {
+			[kStreamingPartialJson]: string;
+			[kStreamingLastParseLen]?: number;
+			[kStreamingArgumentsDone]?: boolean;
+	  });
 
 interface CodexResponseUsage {
 	input_tokens?: number;
@@ -810,7 +819,10 @@ interface CodexRequestContext {
 
 interface CodexRequestSetup {
 	requestSignal: AbortSignal;
-	wrapCodexSseStream: (source: AsyncGenerator<Record<string, unknown>>) => AsyncGenerator<Record<string, unknown>>;
+	wrapCodexSseStream: (
+		source: AsyncGenerator<Record<string, unknown>>,
+		firstItemSpentMs?: number,
+	) => AsyncGenerator<Record<string, unknown>>;
 	requestAbortController: AbortController;
 	firstEventTimeoutMs: number | undefined;
 	websocketIdleTimeoutMs: number | undefined;
@@ -1085,7 +1097,10 @@ class CodexStreamRuntime {
 		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
-		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
+		if (typeof args !== "string") return;
+		finalizeToolCallArgumentsDone(entry.block, args);
+		// The call's own `.done` proves it finished, as on the Responses path: a max-output cut still runs it.
+		entry.block[kStreamingArgumentsDone] = true;
 	}
 
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
@@ -1093,7 +1108,9 @@ class CodexStreamRuntime {
 		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
-		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input, tools);
+		if (typeof input !== "string") return;
+		finalizeCustomToolCallInputDone(entry.block, input, tools);
+		entry.block[kStreamingArgumentsDone] = true;
 	}
 }
 
@@ -1366,10 +1383,12 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const websocketFirstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS;
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
+		firstItemSpentMs = 0,
 	): AsyncGenerator<Record<string, unknown>> =>
 		iterateWithIdleTimeout(source, {
 			idleTimeoutMs,
 			firstItemTimeoutMs: firstEventTimeoutMs,
+			firstItemSpentMs,
 			firstItemErrorMessage: "OpenAI Codex SSE stream timed out while waiting for the first event",
 			errorMessage: "OpenAI Codex SSE stream stalled while waiting for the next event",
 			onIdle: () => requestAbortController.abort(),
@@ -2224,31 +2243,30 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
-				requestContext.url,
-				requestContext.requestHeaders,
-				requestContext.accountId,
-				requestContext.apiKey,
-				requestContext.transportSessionId,
-				wireBody,
-				state,
-				requestContext.turnState,
-				requestContext.responsesLite,
-				requestContext.codexClientVersion,
-				requestContext.requestMetadata,
-				requestSetup.requestSignal,
-				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts ?? options?.maxHttpAttempts,
-				codexRawEventObserver(options, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-				options?.onResponse
-					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-					: undefined,
-				retry => notifyProviderRetry(options, model, retry),
-				options?.beforeDispatch,
-			),
+		const { events, firstEventSpentMs } = await openCodexSseEventStream(
+			requestContext.url,
+			requestContext.requestHeaders,
+			requestContext.accountId,
+			requestContext.apiKey,
+			requestContext.transportSessionId,
+			wireBody,
+			state,
+			requestContext.turnState,
+			requestContext.responsesLite,
+			requestContext.codexClientVersion,
+			requestContext.requestMetadata,
+			requestSetup.requestSignal,
+			requestSetup.firstEventTimeoutMs,
+			options?.codexSseMaxAttempts ?? options?.maxHttpAttempts,
+			codexRawEventObserver(options, model),
+			wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+			options?.onResponse
+				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
+				: undefined,
+			retry => notifyProviderRetry(options, model, retry),
+			options?.beforeDispatch,
 		);
+		return requestSetup.wrapCodexSseStream(events, firstEventSpentMs);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
@@ -4595,7 +4613,7 @@ async function openCodexSseEventStream(
 	onResponse?: (response: Response) => Promise<void>,
 	onRetry?: (retry: FetchRetry) => void,
 	hold?: StreamOptions["beforeDispatch"],
-): Promise<AsyncGenerator<Record<string, unknown>>> {
+): Promise<{ events: AsyncGenerator<Record<string, unknown>>; firstEventSpentMs: number }> {
 	const headers = createCodexHeaders(
 		requestHeaders,
 		accountId,
@@ -4611,10 +4629,12 @@ async function openCodexSseEventStream(
 		body,
 	);
 	// `wrapCodexSseStream` arms the iterator-level idle watchdog only after this
-	// fetch resolves. Each transport attempt needs its own pre-response timer:
+	// fetch resolves, with what is left of the first-event budget. Each transport
+	// attempt needs its own pre-response timer:
 	// the retry loop's base signal remains reserved for caller cancellation, so
 	// an internal timeout stays retryable while an explicit abort fails fast.
-	let clearPreResponseTimeout: (() => void) | undefined;
+	let clearPreResponseTimeout: (() => number) | undefined;
+	let firstEventSpentMs = 0;
 	const fetchAttempt: FetchImpl = async (input, init) => {
 		let response: Response | undefined;
 		try {
@@ -4629,7 +4649,7 @@ async function openCodexSseEventStream(
 			// server that sends headers then stalls the body hangs the turn past every
 			// configured first-event/idle deadline (issue #12664).
 			if (!response || response.ok) {
-				clearPreResponseTimeout?.();
+				firstEventSpentMs = clearPreResponseTimeout?.() ?? 0;
 				clearPreResponseTimeout = undefined;
 			}
 		}
@@ -4697,11 +4717,14 @@ async function openCodexSseEventStream(
 	if (onResponse) await onResponse(response);
 	// Attach the observer only when a diagnostic listener exists: any observer
 	// turns on per-line raw capture in `readSseJson`.
-	return readSseJson<Record<string, unknown>>(
-		response.body,
-		signal,
-		onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
-	);
+	return {
+		events: readSseJson<Record<string, unknown>>(
+			response.body,
+			signal,
+			onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
+		),
+		firstEventSpentMs,
+	};
 }
 
 function createCodexHeaders(

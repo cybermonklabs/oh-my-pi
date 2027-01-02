@@ -1111,6 +1111,8 @@ const streamOpenAICompletionsOnce = (
 			const recoversPrefixMismatch = options?.anthropicPrefixMismatchBehavior !== "error";
 			let droppedThinking = recoversPrefixMismatch ? sessionDrops?.get(droppedThinkingScope) : undefined;
 			let prefixRejections = 0;
+			// The first-event budget the last send spent before its headers; the body gets the rest.
+			let firstEventSpentMs = 0;
 			const sendCompletionsRequest = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
@@ -1148,7 +1150,7 @@ const streamOpenAICompletionsOnce = (
 					headers: requestHeaders,
 					body: params,
 				};
-				let disarmRequestTimer: (() => void) | undefined;
+				let disarmRequestTimer: (() => number) | undefined;
 				if (requestTimeoutMs !== undefined) {
 					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
 						abortTracker.abortLocally(firstEventTimeoutAbortError),
@@ -1188,7 +1190,7 @@ const streamOpenAICompletionsOnce = (
 					responseHeaders = response.headers;
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
-					disarmRequestTimer?.();
+					firstEventSpentMs = disarmRequestTimer?.() ?? 0;
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
@@ -1646,6 +1648,7 @@ const streamOpenAICompletionsOnce = (
 			const timedOpenaiStream = iterateWithIdleTimeout(openaiStream, {
 				idleTimeoutMs,
 				firstItemTimeoutMs: firstEventTimeoutMs,
+				firstItemSpentMs: firstEventSpentMs,
 				firstItemErrorMessage: OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE,
 				errorMessage: "OpenAI completions stream stalled while waiting for the next event",
 				onIdle: () => requestAbortController.abort(),

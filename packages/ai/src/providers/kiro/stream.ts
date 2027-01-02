@@ -429,8 +429,8 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 						body,
 						signal: watchdog.signal ? AbortSignal.any([watchdog.signal, transport.signal]) : transport.signal,
 					});
-					// On success the idle iterator owns the deadline; an error body read keeps the watchdog.
-					if (response.ok) watchdog.clear();
+					// On success the idle iterator owns the rest of the deadline; an error body read keeps the watchdog.
+					const firstEventSpentMs = response.ok ? watchdog.clear() : 0;
 					const requestId = response.headers.get("x-amzn-requestid") ?? response.headers.get("x-amz-request-id");
 					await notifyProviderResponse(options, response, model, requestId);
 					if (!response.ok) throw await httpError(response, watchdog.signal);
@@ -439,6 +439,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 					const events = iterateWithIdleTimeout(kiroEvents(response.body), {
 						idleTimeoutMs,
 						firstItemTimeoutMs: firstEventTimeoutMs,
+						firstItemSpentMs: firstEventSpentMs,
 						errorMessage: IDLE_TIMEOUT_ERROR,
 						firstItemErrorMessage: FIRST_EVENT_TIMEOUT_ERROR,
 						onIdle: () => transport.abort(new AIError.StreamTimeoutError(IDLE_TIMEOUT_ERROR)),

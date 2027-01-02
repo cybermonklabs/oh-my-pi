@@ -150,8 +150,10 @@ const streamAzureOpenAIResponsesOnce = (
 			);
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let openaiStream: AsyncIterable<ResponseStreamEvent>;
+			// The first-event budget the last send spent before its headers; the body gets the rest.
+			let firstEventSpentMs = 0;
 			while (true) {
-				let disarmRequestTimer: (() => void) | undefined;
+				let disarmRequestTimer: (() => number) | undefined;
 				if (requestTimeoutMs !== undefined) {
 					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
 						abortTracker.abortLocally(firstEventTimeoutAbortError),
@@ -188,7 +190,7 @@ const streamAzureOpenAIResponsesOnce = (
 					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
 					rawRequestDump.body = params;
 				} finally {
-					disarmRequestTimer?.();
+					firstEventSpentMs = disarmRequestTimer?.() ?? 0;
 				}
 			}
 			stream.push({ type: "start", partial: output });
@@ -196,6 +198,7 @@ const streamAzureOpenAIResponsesOnce = (
 			const timedOpenaiStream = iterateWithIdleTimeout(openaiStream, {
 				idleTimeoutMs,
 				firstItemTimeoutMs: firstEventTimeoutMs,
+				firstItemSpentMs: firstEventSpentMs,
 				firstItemErrorMessage: AZURE_OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE,
 				errorMessage: "Azure OpenAI responses stream stalled while waiting for the next event",
 				onIdle: () => requestAbortController.abort(),

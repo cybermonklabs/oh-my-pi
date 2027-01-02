@@ -10,14 +10,18 @@ const PLEASE_RETRY_PATTERN = /Please retry in ([0-9.]+)(ms|s)/i;
 // JSON field: "retryDelay": "34.074824224s"
 const RETRY_DELAY_FIELD_PATTERN = /"retryDelay":\s*"([0-9.]+)(ms|s)"/i;
 // "try again in 250ms" / "try again in 12s" / "try again in 12sec" /
+// "try again in 45 secs" / "Try again in 90 seconds." /
 // "try again in 5 min" / "try again in ~158 min." / "try again in 2h" /
 // "try again in 90 minutes" / "try again in 1 hour"
-const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h)\b/i;
-// "Your limit will reset in 13 minutes" / "reset in 13 minutes" / "will reset in 2h"
+const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i;
+// Azure OpenAI: "Please retry after 20 seconds."
+const RETRY_AFTER_WAIT_PATTERN =
+	/retry after\s+~?\s*([0-9.]+)\s*(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i;
+// "Your limit will reset in 13 minutes" / "reset in 13 minutes" / "will reset in 2h" / "resets in 30 seconds"
 // OpenCode Go quota errors use "Resets in …" with day units and compound
 // remainders ("Resets in 3 days", "Resets in 2hr 15min", "Resets in 45min").
 const WILL_RESET_IN_PATTERN =
-	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
+	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
 // Compound hours-and-minutes remainder: OpenCode Go "Resets in 2hr 15min",
 // Devin "Your limit will reset in 9 hours 45 minutes" / "1 hour 1 minute"; likewise any
 // two or more units: OpenAI and Groq "try again in 6m50.832s", Gemini "Please retry in
@@ -84,7 +88,9 @@ export interface RetryHintOptions {
  *  - `Your quota will reset after 18h31m10s` / `10m15s` / `39s` / `Resets in 71h48m47s`
  *  - `Please retry in 250ms` / `Please retry in 12s`
  *  - `"retryDelay": "34.074824224s"` / `"quotaResetDelay": "17h48m25.5s"` (JSON error detail fields)
- *  - `try again in 250ms` / `try again in 12s` / `try again in 5 min` / `try again in ~158 min` / `try again in 6m50.832s`
+ *  - `try again in 250ms` / `try again in 12s` / `try again in 90 seconds` / `try again in 5 min` /
+ *    `try again in ~158 min` / `try again in 6m50.832s`
+ *  - `Please retry after 20 seconds` / `Resets in 30 seconds`
  *  - `retry-after-ms=98497000` / `retry-after-ms: 7200000` / `retry-after-ms = 7200000`
  *  - `Your limit will reset at 2026-09-01 09:44:51` / `rests until 2026-11-25T14:30:00Z` / `将在 2026-09-01 09:44:51 重置`
  *    (a provider offset makes a naive wall clock authoritative; otherwise it
@@ -235,7 +241,12 @@ export function extractRetryHint(
 		if (Number.isFinite(ms)) considerClamped(ms);
 	}
 
-	for (const pattern of [PLEASE_RETRY_PATTERN, RETRY_DELAY_FIELD_PATTERN, TRY_AGAIN_PATTERN]) {
+	for (const pattern of [
+		PLEASE_RETRY_PATTERN,
+		RETRY_DELAY_FIELD_PATTERN,
+		TRY_AGAIN_PATTERN,
+		RETRY_AFTER_WAIT_PATTERN,
+	]) {
 		const match = pattern.exec(body);
 		if (match?.[1]) {
 			const value = Number.parseFloat(match[1]);
@@ -320,6 +331,9 @@ function unitToMs(unit: string): number | undefined {
 			return 1;
 		case "s":
 		case "sec":
+		case "secs":
+		case "second":
+		case "seconds":
 			return 1000;
 		case "m":
 		case "min":

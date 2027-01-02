@@ -638,9 +638,11 @@ describe("images of a conversation on Anthropic's API", () => {
 			},
 			() => onRequest?.(),
 		);
-		// Only the refresh of the first request waits past four minutes and short of five: its cache entry's lifetime.
+		// Only the refresh of the first request waits past four minutes and leaves its cache entry's five-minute
+		// lifetime the ten-second expiry margin. A stream's first-event watchdog waits what is left of its five minutes
+		// after the headers, a few milliseconds short of them, so the margin tells the two apart.
 		const refresh = setTimer.mock.calls.findLast(
-			([, delay]) => delay! > 240_000 && delay! < 300_000,
+			([, delay]) => delay! > 240_000 && delay! <= 290_000,
 		)![0] as () => void;
 		const removeGate = session.agent.addBeforeModelCall(() => ({ stop: true }));
 		await session.sendUserMessage([{ type: "text", text: "one more" }, png(200, 16)]);
