@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, ASIDE_MESSAGE_DISCARD, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -721,6 +721,64 @@ describe("AgentSession queued messages fit the window", () => {
 		for (let index = 1; index < mock.calls.length; index++) {
 			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
 		}
+	});
+
+	it("puts the digest back in the queue when the step that stored the surplus ends before it sends it", async () => {
+		const ids = Array.from({ length: 60 }, (_, index) => index);
+		// The loop ends the step after the poll and before it inserts: each polled message gets its discard.
+		let discarded = 0;
+		const install = Agent.prototype.setAsideMessageProvider;
+		spyOn(Agent.prototype, "setAsideMessageProvider").mockImplementation(function (this: Agent, fn) {
+			if (!fn) return install.call(this, fn);
+			return install.call(this, async boundary => {
+				const polled = await fn(boundary);
+				const resolved = polled.map(entry => (typeof entry === "function" ? entry() : entry));
+				if (
+					discarded > 0 ||
+					!resolved.some(message => message?.role === "custom" && message.customType === "queued-digest")
+				)
+					return polled;
+				for (const message of resolved) {
+					if (!message) continue;
+					discarded++;
+					(message as { [ASIDE_MESSAGE_DISCARD]?: (error: Error) => void })[ASIDE_MESSAGE_DISCARD]?.(
+						new Error("ended"),
+					);
+				}
+				return [];
+			});
+		});
+		const { session, mock } = createSession({
+			during: async current => {
+				for (const index of ids)
+					await current.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" });
+			},
+		});
+		expect(await ends(session.prompt("go").then(() => session.waitForIdle()))).toBe(true);
+
+		expect(discarded).toBeGreaterThan(0);
+		const requests = mock.calls.map(call => call.context.messages.map(textOf).join("\n"));
+		const urls = new Set(
+			requests.flatMap(request => [...request.matchAll(new RegExp(READ_URL, "g"))].map(m => m[0])),
+		);
+		// The digest came back once, in a later request; the surplus is stored once, under one index.
+		expect(urls.size).toBe(1);
+		const entries = session.sessionManager.getEntries();
+		expect(entries.filter(entry => entry.type === "custom" && entry.customType === "queued-index")).toHaveLength(1);
+		for (let index = 1; index < mock.calls.length; index++) {
+			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
+		}
+		// Every stored event reads back through the digest that came back. (An event the ended step would have sent
+		// whole has no receipt to return it: the loop's discard drops such an aside, with or without this change.)
+		const document = await readQueued(session.sessionManager, tempDir.path(), [...urls][0]!);
+		const storedIds: string[] = [];
+		for (const entry of entries) {
+			if (entry.type !== "custom_message" || entry.excludeFromContext !== true) continue;
+			storedIds.push((entry.details as { event_id?: string } | undefined)?.event_id ?? "");
+		}
+		expect(storedIds.length).toBeGreaterThan(50);
+		const unread = storedIds.filter(id => !document.includes(`EVENT_${id.slice(3)}_START`));
+		expect(unread).toEqual([]);
 	});
 
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
