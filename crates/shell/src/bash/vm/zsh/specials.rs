@@ -1589,7 +1589,7 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 			let mut full = dir.clone();
 			// On Windows as the `$PATH` search joins (`probe::candidates`):
 			// no second separator after a drive root or a trailing one.
-			if !(windows && (full.ends_with(b"/") || full.ends_with(b"\\"))) {
+			if !(windows && (full.ends_with(b"//") || full.ends_with(b"\\"))) {
 				full.push(b'/');
 			}
 			full.extend_from_slice(&name);
