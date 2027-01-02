@@ -11911,10 +11911,8 @@ fn zsh_abandon(
 			if sets_status(key) {
 				vp.status = traperr;
 			}
-			if in_try_list(vp) {
-				let status = vp.status;
-				zsh_abandon(k, vp, cx, status, ErrFlags::ERROR, None);
-			}
+			// MUTANT: the error is not set again in a try-list.
+			let _ = in_try_list(vp);
 		}
 	} else if let Some(i) = run
 		&& ((!runs_c(cx, vp)
