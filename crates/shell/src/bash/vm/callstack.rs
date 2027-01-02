@@ -553,7 +553,7 @@ pub fn inherited(vp: &Vproc) -> Vec<Call> {
 		let (held, trapped) = before.get(i + 1).copied().unwrap_or(end);
 		if let Some(line) = held {
 			let kind = if trapped {
-				CallKind::Trap { line }
+				CallKind::Eval { line, numbered: false, lowered: 0, caller0: None }
 			} else {
 				CallKind::Eval { line, numbered: false, lowered: 0, caller0: None }
 			};
