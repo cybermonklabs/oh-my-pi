@@ -629,6 +629,11 @@ export interface QueuedInputAdmission {
 	readonly signal: AbortSignal;
 	/** Make this input withdrawable once it is preparing for a queue. */
 	track(): void;
+	/**
+	 * Report this input as taken until its message is queued: its effect is committed (a `/goal` that changed the
+	 * goal), so a withdrawal of its tag before then must not drop the message. A queued message withdraws as usual.
+	 */
+	markTaken(): void;
 	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
 	trackSkillRead(): () => void;
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
@@ -661,6 +666,13 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/**
+	 * False once the caller no longer wants the prompt sent, as when its host aborted after the prompt arrived.
+	 * Checked after the waits before admission (a plugin reload, startup-deferred extensions), and again when a prompt
+	 * sent behind a running turn is queued or published as an aside; a prompt that fails it is dropped as a prompt that
+	 * an abort overtakes is.
+	 */
+	isCurrent?: () => boolean;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */
@@ -718,6 +730,13 @@ export interface PromptOptions {
 	 * is queued as an aside.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/**
+	 * Called once when the input settles. `true` when it reaches the transcript or its own run is about to start;
+	 * `false` when it is refused before dispatch, dropped, removed from a queue by any means (tag, identity, text or
+	 * queue edit, held input included), discarded with the queues, or handled without reaching the transcript.
+	 * Passing it stages the input as tagged input is staged: its turn budget and user turn count from the transcript.
+	 */
+	onInputSettled?: (reached: boolean) => void;
 	/**
 	 * Called synchronously just before this prompt claims the agent for its own run, and again before each retry
 	 * when another run still holds the agent. A successful claim lets no other run start first, so the first

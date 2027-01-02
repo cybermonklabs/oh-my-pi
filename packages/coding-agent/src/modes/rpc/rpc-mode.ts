@@ -87,7 +87,7 @@ import { assertSessionsOnDisk, NO_SESSION_LEASE_REASON } from "../../session/ses
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
-import type { SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
+import type { GuidedGoalKickoff, SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
@@ -2374,6 +2374,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 		setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 		live: liveBridge,
+		...goalController.slashCommandHooks(),
 		notifyTitleChanged: async () => {
 			output({
 				type: "session_info_update",
@@ -2493,6 +2494,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Set when `/goal` holds goal continuation back for the first turn this prompt carries; released once
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
+			let goalCommandPrompt = false;
+			let guidedKickoff: GuidedGoalKickoff | undefined;
+			let kickoffSending = false;
 			try {
 				// The client's user is attending: peers this instance is talking to get a fresh wake budget.
 				if (text.trim() || images?.length) agentMesh()?.noteUserInput();
@@ -2557,15 +2561,24 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
-							runGoalCommand: args =>
-								goalController.runCommand(args, {
+							runGoalCommand: args => {
+								goalCommandPrompt = true;
+								return goalController.runCommand(args, {
 									queued: command.streamingBehavior !== undefined,
 									onFirstTurnReserved: release => {
 										releaseGoalFirstTurn = release;
 									},
-								}),
-							startGuidedGoal: initial =>
-								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
+								});
+							},
+							startGuidedGoal: initial => {
+								goalCommandPrompt = true;
+								return goalController.startGuided(initial, {
+									queued: command.streamingBehavior !== undefined,
+									onGuidedKickoff: kickoff => {
+										guidedKickoff = kickoff;
+									},
+								});
+							},
 							runCommandInBackground: task => {
 								backgroundedBuiltin = true;
 								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2598,8 +2611,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (typedText !== undefined) {
 						// A builtin that changed the transcript reported above; its prompt never lands in another one.
 						if (session.sessionManager.getSessionId() !== transcriptId) return "cancelled";
-						const outcome = await dispatchSkill();
-						if (outcome) return outcome;
+						if (!releaseGoalFirstTurn) {
+							const outcome = await dispatchSkill();
+							if (outcome) return outcome;
+						}
 					}
 				}
 				if (!(await isCurrent()) || session.sessionManager.getSessionId() !== transcriptId || !ticket) {
@@ -2610,20 +2625,41 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
 					// a prompt an extension or custom command handles locally is never repeated.
 					startPrompt: (onPromptAdmitted, onRunClaim) =>
-						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
-							session.prompt(text, {
+						loopController.capture(text, (onPromptReachedAgent, giveBack) => {
+							const kickoff = guidedKickoff;
+							const sending = session.prompt(text, {
 								images,
 								typedText,
+								...(releaseGoalFirstTurn ? { expandPromptTemplates: false } : {}),
+								...(goalCommandPrompt ? { isCurrent: () => inputGate.isCurrent(command) } : {}),
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 								onPromptAdmitted,
 								onPromptReachedAgent,
 								onRunClaim,
-								// A queued prompt the host takes back is no longer the loop prompt.
+								...(kickoff
+									? {
+											onInputSettled: (reached: boolean) => {
+												if (!reached) void kickoff.dropped();
+											},
+										}
+									: {}),
 								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
 								throwOnDrop: true,
 								origin: "outside",
-							}),
-						),
+							});
+							if (!kickoff) return sending;
+							kickoffSending = true;
+							return sending.then(
+								async sent => {
+									if (!sent) await kickoff.dropped();
+									return sent;
+								},
+								async (error: unknown) => {
+									await kickoff.dropped();
+									throw error;
+								},
+							);
+						}),
 					results: promptResults,
 					onError: onPromptError(command.id, command.type),
 					extensionUserMessageTracker,
@@ -2631,6 +2667,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return "admitted";
 			} finally {
 				releaseGoalFirstTurn?.();
+				if (!kickoffSending) await guidedKickoff?.dropped();
 			}
 		});
 	// Abort controllers for builtin commands whose work outlives the prompt

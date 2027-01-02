@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -108,6 +109,15 @@ const { session } = await createAgentSession({
 					session.setVibeModeState({ enabled: true });
 				},
 			});
+			pi.registerCommand("goaltest-send", {
+				description: "relay typed input through the extension API",
+				handler: async args => {
+					const answer = await pi
+						.sendUserInput(args, { tag: "goaltest-input", origin: "outside" })
+						.catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }));
+					await Bun.write(path.join(cwd, "goaltest-send.json"), JSON.stringify(answer));
+				},
+			});
 			pi.registerCommand("goaltest-await-stall", {
 				description: "answer once the slow script's first model call is stalled",
 				handler: async () => {
@@ -139,6 +149,49 @@ const { session } = await createAgentSession({
 				description: "reload the session from disk",
 				handler: async (_args, ctx) => {
 					await ctx.reload();
+				},
+			});
+			pi.registerCommand("goaltest-hold-reload", {
+				description:
+					"start a plugin reload that holds new input until the file goaltest-release-reload appears; the notice " +
+					"goaltest-reload-held reports the hold, and goaltest-prompt-waits the next prompt that waits for it",
+				handler: async () => {
+					const released = Promise.withResolvers<void>();
+					const watcher = fs.watch(cwd, (_event, filename) => {
+						if (filename !== "goaltest-release-reload") return;
+						watcher.close();
+						released.resolve();
+					});
+					const prompt = session.prompt.bind(session);
+					session.prompt = (text, options) => {
+						session.prompt = prompt;
+						session.emitNotice("info", "A prompt waits for the reload.", "goaltest-prompt-waits");
+						return prompt(text, options);
+					};
+					void session.reloadAll(async () => {
+						session.emitNotice("info", "The reload holds new input.", "goaltest-reload-held");
+						await released.promise;
+					});
+				},
+			});
+			pi.registerCommand("goaltest-hold-key", {
+				description:
+					"hold the next model key lookup until the file goaltest-release-key appears; the notice goaltest-key-held " +
+					"reports the hold",
+				handler: async () => {
+					const released = Promise.withResolvers<void>();
+					const watcher = fs.watch(cwd, (_event, filename) => {
+						if (filename !== "goaltest-release-key") return;
+						watcher.close();
+						released.resolve();
+					});
+					const lookup = modelRegistry.getApiKey.bind(modelRegistry);
+					modelRegistry.getApiKey = async (...args: Parameters<typeof lookup>) => {
+						modelRegistry.getApiKey = lookup;
+						session.emitNotice("info", "The model key lookup is held.", "goaltest-key-held");
+						await released.promise;
+						return lookup(...args);
+					};
 				},
 			});
 			pi.registerCommand("goaltest-release", {

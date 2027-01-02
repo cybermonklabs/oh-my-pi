@@ -115,6 +115,26 @@ describe("RPC goal command", () => {
 		return messages.filter(message => message.role === "custom" && message.customType === "goal-continuation").length;
 	}
 
+	async function sendRelayed(
+		rpc: RpcClient,
+		text: string,
+	): Promise<{ handled?: string; error?: string; output?: string }> {
+		await rpc.promptAndWait(`/goaltest-send ${text}`);
+		return await Bun.file(path.join(directory!, "goaltest-send.json")).json();
+	}
+
+	async function taggedUserInputs(rpc: RpcClient): Promise<{ text: string; tag?: string }[]> {
+		return (await rpc.getMessages())
+			.filter(message => message.role === "user")
+			.map(({ content, tag }) => ({
+				text:
+					typeof content === "string"
+						? content
+						: content.map(block => (block.type === "text" ? block.text : "")).join(""),
+				tag,
+			}));
+	}
+
 	/** Records every prompt_result by id; `statusOf` resolves once that prompt's result has arrived. */
 	function watchPromptResults(rpc: RpcClient) {
 		const results = new Map<string, string>();
@@ -672,6 +692,22 @@ describe("RPC goal command", () => {
 		expect(await userTexts(rpc)).toEqual(["first, stalls", "ship it"]);
 	}, 30_000);
 
+	test("a queued /guided-goal the client removes gives back the goal tool while the running turn goes on", async () => {
+		const rpc = await start({ continuation: false, script: "slow" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(toolsBefore).not.toContain("goal");
+		using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");
+		await rpc.prompt("first, stalls");
+		await withTimeout(stalled.promise, 10_000, "First run's model call never started");
+		await rpc.prompt("/guided-goal tighten the tests", undefined, "followUp");
+		expect(toolsOf(await rpc.getState())).toContain("goal");
+		expect((await rpc.removeQueuedMessage("/guided-goal tighten the tests", "followUp")).removed).toBe(true);
+		const toolsAfterRemoval = toolsOf(await rpc.getState());
+		await untilSettled(rpc, "Stalled turn", () => rpc.promptAndWait("/goaltest-release"));
+		expect(toolsAfterRemoval).toEqual(toolsBefore);
+		expect(await userTexts(rpc)).toEqual(["first, stalls"]);
+	}, 30_000);
+
 	test("a queued /goal is removed by the invocation the client sent", async () => {
 		const rpc = await start({ continuation: false, script: "slow" });
 		using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");
@@ -691,6 +727,158 @@ describe("RPC goal command", () => {
 		expect(state.goal).toBeNull();
 		expect(state.messageCount).toBe(0);
 		expect(toolsOf(state)).not.toContain("goal");
+	}, 30_000);
+
+	test("a relayed /goal <objective> creates the goal and runs its objective once", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(await sendRelayed(rpc, "/goal sort the colors")).toMatchObject({ handled: "prompt" });
+		const state = await rpc.getState();
+		expect(state.goal?.goal).toMatchObject({ objective: "sort the colors", status: "active" });
+		expect(toolsOf(state)).toContain("goal");
+		await rpc.waitForSettled(10_000);
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "sort the colors", tag: "goaltest-input" }]);
+		expect(await continuationCount(rpc)).toBe(0);
+		await rpc.promptAndWait("/goal drop");
+		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
+	}, 30_000);
+
+	test("relayed /goal subcommands report and manage the goal without starting a turn", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendRelayed(rpc, "/goal show")).toMatchObject({
+			handled: "command",
+			output: expect.stringMatching(/no goal/i),
+		});
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+
+		expect(await sendRelayed(rpc, "/goal sort the colors")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect(await sendRelayed(rpc, "/goal show")).toMatchObject({
+			handled: "command",
+			output: expect.stringContaining("sort the colors"),
+		});
+		expect(await sendRelayed(rpc, "/goal budget 5000")).toMatchObject({ handled: "command" });
+		expect((await rpc.goal("get")).goal).toMatchObject({ tokenBudget: 5000 });
+		expect(await sendRelayed(rpc, "/goal pause")).toMatchObject({ handled: "command" });
+		expect((await rpc.goal("get")).goal?.status).toBe("paused");
+		expect(await sendRelayed(rpc, "/goal group the shapes")).toEqual({
+			handled: "command",
+			output: "Resume the current goal first, or drop it before setting a new objective.",
+		});
+		expect(await sendRelayed(rpc, "/goal resume")).toMatchObject({ handled: "command" });
+		expect((await rpc.goal("get")).goal?.status).toBe("active");
+		expect(await sendRelayed(rpc, "/goal set group the shapes")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "group the shapes", status: "active" });
+		expect(await sendRelayed(rpc, "/goal drop")).toMatchObject({ handled: "command" });
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		expect((await taggedUserInputs(rpc)).map(input => input.text)).toEqual(["sort the colors", "group the shapes"]);
+	}, 30_000);
+
+	test("a relayed /guided-goal sends the interview kickoff and exposes the goal tool", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendRelayed(rpc, "/guided-goal tighten tests")).toMatchObject({ handled: "prompt" });
+		const state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(toolsOf(state)).toContain("goal");
+		const [kickoff] = await userTexts(rpc);
+		expect(kickoff).toContain("tighten tests");
+	}, 30_000);
+
+	test("with rpc continuation opted in, a relayed /goal runs its objective before any continuation", async () => {
+		const rpc = await start({ continuation: true });
+		expect(await sendRelayed(rpc, "/goal finish the task")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect((await rpc.getState()).goal).toBeNull();
+		const turns = (await rpc.getMessages()).filter(
+			message =>
+				message.role === "user" || (message.role === "custom" && message.customType === "goal-continuation"),
+		);
+		expect(turns.map(message => message.role)).toEqual(["user", "custom"]);
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "finish the task", tag: "goaltest-input" }]);
+	}, 30_000);
+
+	test("a typed /goal sends an objective that starts with a slash as the objective, without running it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		for (const objective of ["/goaltest-vibe", "/skill:goaltest"]) {
+			await rpc.promptAndWait(`/goal ${objective}`);
+			expect((await rpc.goal("get")).goal).toMatchObject({ objective, status: "active" });
+			await rpc.waitForSettled(10_000);
+			await rpc.promptAndWait("/goal drop");
+		}
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "/goaltest-vibe" }, { text: "/skill:goaltest" }]);
+	}, 30_000);
+
+	test("a relayed /goal sends an objective that starts with a slash as the objective, without running it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendRelayed(rpc, "/goal /goaltest-vibe")).toMatchObject({ handled: "prompt" });
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "/goaltest-vibe", status: "active" });
+		await rpc.waitForSettled(10_000);
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "/goaltest-vibe", tag: "goaltest-input" }]);
+	}, 30_000);
+
+	async function abortWhileReloadHolds(rpc: RpcClient, text: string): Promise<string> {
+		using prompts = watchPromptResults(rpc);
+		const reloadHeld = Promise.withResolvers<void>();
+		const promptWaits = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type !== "notice") return;
+			if (event.source === "goaltest-reload-held") reloadHeld.resolve();
+			if (event.source === "goaltest-prompt-waits") promptWaits.resolve();
+		});
+		try {
+			await rpc.promptAndWait("/goaltest-hold-reload");
+			await withTimeout(reloadHeld.promise, 10_000, "The reload never held new input");
+			const sending = rpc.prompt(text);
+			await withTimeout(promptWaits.promise, 10_000, "The prompt never waited for the reload");
+			await rpc.abort();
+			await Bun.write(path.join(directory!, "goaltest-release-reload"), "");
+			const sent = await withTimeout(sending, 10_000, "The prompt frame was never answered");
+			return await prompts.statusOf(sent);
+		} finally {
+			unsubscribe();
+		}
+	}
+
+	test("a typed /goal sends no objective when the host aborts while a plugin reload holds it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await abortWhileReloadHolds(rpc, "/goal sort the colors")).not.toBe("completed");
+		expect(await taggedUserInputs(rpc)).toEqual([]);
+		expect((await rpc.getMessages()).filter(message => message.role === "assistant")).toEqual([]);
+	}, 30_000);
+
+	test("a typed /guided-goal sends no kickoff and gives back the goal tool when the host aborts while a plugin reload holds it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(toolsBefore).not.toContain("goal");
+		expect(await abortWhileReloadHolds(rpc, "/guided-goal tighten the tests")).not.toBe("completed");
+		expect(await taggedUserInputs(rpc)).toEqual([]);
+		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
+	}, 30_000);
+
+	test("a typed /guided-goal gives back the goal tool when the host aborts while its turn looks up the model key", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(toolsBefore).not.toContain("goal");
+		using prompts = watchPromptResults(rpc);
+		const keyHeld = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type === "notice" && event.source === "goaltest-key-held") keyHeld.resolve();
+		});
+		try {
+			await rpc.promptAndWait("/goaltest-hold-key");
+			const sending = rpc.prompt("/guided-goal tighten the tests");
+			await withTimeout(keyHeld.promise, 10_000, "The kickoff never looked up the model key");
+			await withTimeout(rpc.abort(), 10_000, "The abort was never answered");
+			await Bun.write(path.join(directory!, "goaltest-release-key"), "");
+			const sent = await withTimeout(sending, 10_000, "The prompt frame was never answered");
+			expect(await prompts.statusOf(sent)).not.toBe("completed");
+		} finally {
+			unsubscribe();
+		}
+		const rows = (await rpc.getMessages()).filter(message => message.role === "user" || message.role === "assistant");
+		expect(rows).toEqual([]);
+		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
 	}, 30_000);
 
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
@@ -910,6 +1098,19 @@ describe("RpcGoalController continuation gate", () => {
 		};
 	}
 
+	test("a tool the host enables while a new goal is announced stays enabled beside the goal tool", async () => {
+		const { controller, session, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		const create = session.goalRuntime.createGoal;
+		session.goalRuntime.createGoal = async input => {
+			const created = await create(input);
+			await session.setActiveToolsByName([...session.getEnabledToolNames(), "late"]);
+			return created;
+		};
+		await controller.handle({ op: "create", objective: "keep the late tool" });
+		expect(tools()).toEqual(["read", "late", "goal"]);
+	});
+
 	test("a tool enabled during goal mode stays available after pause, resume and drop", async () => {
 		// The RPC client's get_state -> dumpTools path needs the native shellBuiltins export, so this reads
 		// the in-process controller's live tool roster directly.
@@ -1066,7 +1267,7 @@ describe("RpcGoalController continuation gate", () => {
 		await session.goalRuntime.pauseGoal();
 		const paused = session.getGoalModeState();
 		toolChange.resolve();
-		await result;
+		await expect(result).rejects.toThrow("The goal command was aborted.");
 		expect(session.getGoalModeState()).toBe(paused);
 		expect(paused?.goal.status).toBe("paused");
 
@@ -1296,6 +1497,24 @@ describe("RpcGoalController continuation gate", () => {
 			await expect(kickoff).rejects.toThrow(error);
 			expect(f.tools()).toEqual(["read"]);
 		}
+	});
+
+	test("a withdrawal landing while a relayed /guided-goal enables the tool takes the tool back", async () => {
+		const f = fakeSession();
+		f.session.setGoalModeState(undefined);
+		const releaseToolChange = holdNextToolChange(f.session);
+		let withdrawn = false;
+		const kickoff = f.controller.startGuided("tighten tests", {
+			queued: true,
+			assertCurrent: () => {
+				if (withdrawn) throw new Error("The goal command was withdrawn.");
+			},
+		});
+		await nextMacrotask();
+		withdrawn = true;
+		releaseToolChange();
+		await expect(kickoff).rejects.toThrow("withdrawn");
+		expect(f.tools()).toEqual(["read"]);
 	});
 
 	test("/goal budget leaves continuation alone once the session changed during its update", async () => {

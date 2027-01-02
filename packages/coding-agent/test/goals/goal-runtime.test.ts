@@ -309,4 +309,112 @@ describe("goal runtime", () => {
 			expect(h.getState()?.goal).toMatchObject({ objective: "Existing", tokenBudget: 100 });
 		}
 	});
+
+	it("reports each goal change to its caller once it is written, before the goal_updated handlers run", async () => {
+		for (const [label, mutate] of [
+			[
+				"createGoal",
+				(runtime: GoalRuntime, onCommitted: () => void) => runtime.createGoal({ objective: "First", onCommitted }),
+			],
+			[
+				"replaceGoal",
+				(runtime: GoalRuntime, onCommitted: () => void) =>
+					runtime.replaceGoal({ objective: "Second", onCommitted }),
+			],
+			["pauseGoal", (runtime: GoalRuntime, onCommitted: () => void) => runtime.pauseGoal({ onCommitted })],
+			["dropGoal", (runtime: GoalRuntime, onCommitted: () => void) => runtime.dropGoal({ onCommitted })],
+			[
+				"onBudgetMutated",
+				(runtime: GoalRuntime, onCommitted: () => void) => runtime.onBudgetMutated(500, { onCommitted }),
+			],
+		] as const) {
+			const h = createHarness(label === "createGoal" ? undefined : goalState({ objective: "Existing" }));
+			let reported: { objective?: string; events: number } | undefined;
+			await mutate(h.runtime, () => {
+				reported = { objective: h.getState()?.goal.objective, events: h.events.length };
+			});
+			expect([label, reported?.events]).toEqual([label, 0]);
+			const expected = label === "createGoal" ? "First" : label === "replaceGoal" ? "Second" : "Existing";
+			expect([label, reported?.objective]).toEqual([label, expected]);
+		}
+		const dropped = createHarness(goalState({ objective: "Existing" }));
+		await dropped.runtime.dropGoal({ onCommitted: () => {} });
+		expect(dropped.getState()).toBeUndefined();
+	});
+
+	it("resumeGoal reports its commit to the caller", async () => {
+		const h = createHarness(goalState({ status: "paused" }, false));
+		let reportedStatus: string | undefined;
+		await h.runtime.resumeGoal({
+			onCommitted: () => {
+				reportedStatus = h.getState()?.goal.status;
+			},
+		});
+		expect(reportedStatus).toBe("active");
+	});
+
+	it("writes nothing for a caller that may no longer change the goal", async () => {
+		const refuse = () => {
+			throw new Error("withdrawn");
+		};
+		for (const [label, initial, mutate] of [
+			[
+				"createGoal",
+				undefined,
+				(runtime: GoalRuntime) => runtime.createGoal({ objective: "First", assertMayWrite: refuse }),
+			],
+			[
+				"replaceGoal",
+				goalState({ objective: "Existing" }),
+				(runtime: GoalRuntime) => runtime.replaceGoal({ objective: "Second", assertMayWrite: refuse }),
+			],
+			[
+				"resumeGoal",
+				goalState({ objective: "Existing", status: "paused" }, false),
+				(runtime: GoalRuntime) => runtime.resumeGoal({ assertMayWrite: refuse }),
+			],
+			[
+				"pauseGoal",
+				goalState({ objective: "Existing" }),
+				(runtime: GoalRuntime) => runtime.pauseGoal({ assertMayWrite: refuse }),
+			],
+			[
+				"dropGoal",
+				goalState({ objective: "Existing" }),
+				(runtime: GoalRuntime) => runtime.dropGoal({ assertMayWrite: refuse }),
+			],
+			[
+				"onBudgetMutated",
+				goalState({ objective: "Existing" }),
+				(runtime: GoalRuntime) => runtime.onBudgetMutated(500, { assertMayWrite: refuse }),
+			],
+		] as const) {
+			const h = createHarness(initial);
+			await expect(mutate(h.runtime)).rejects.toThrow("withdrawn");
+			expect([label, h.getState(), h.persists, h.events]).toEqual([label, initial, [], []]);
+		}
+	});
+
+	it("clears a dropped goal even when its caller may no longer write once the drop is announced", async () => {
+		const h = createHarness(goalState({ objective: "Existing" }));
+		let announced = false;
+		const dropped = await h.runtime.dropGoal({
+			assertMayWrite: () => {
+				if (announced) throw new Error("aborted");
+			},
+			onCommitted: () => {
+				announced = true;
+			},
+		});
+		expect(dropped?.objective).toBe("Existing");
+		expect(h.getState()).toBeUndefined();
+	});
+
+	it("keeps a spent budget but sends no budget-limit steer when its caller may no longer steer", async () => {
+		const h = createHarness(goalState({ tokenBudget: 100, tokensUsed: 30 }));
+		const next = await h.runtime.onBudgetMutated(20, { canSteer: () => false });
+		expect(next?.goal).toMatchObject({ status: "budget-limited", tokenBudget: 20 });
+		expect(h.getState()?.goal).toMatchObject({ status: "budget-limited", tokenBudget: 20 });
+		expect(h.hiddenMessages).toEqual([]);
+	});
 });

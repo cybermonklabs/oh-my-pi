@@ -25,7 +25,7 @@ import { type AgentSession, PromptDroppedError } from "../../session/agent-sessi
 import type { PromptOptions } from "../../session/agent-session-types";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import type { SlashCommandHost } from "../../slash-commands/types";
+import type { GoalCommandOptions, GuidedGoalKickoff, SlashCommandHost } from "../../slash-commands/types";
 import type { SendUserInputOptions, SendUserInputResult } from "./types";
 
 const SESSION_CHANGED_ERROR = "The session changed while processing extension input.";
@@ -73,6 +73,7 @@ export function headlessSlashCommandHost(
 type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | "prepareInput" | "images"> & {
 	streamingBehavior: NonNullable<PromptOptions["streamingBehavior"]>;
 	assertInputCurrent: () => void;
+	goalAbortGeneration?: number;
 };
 
 /** Whether input sent now waits before it runs: behind a run, or for a plugin reload or a project move. */
@@ -134,6 +135,7 @@ export async function sendSessionUserInput(
 			inputAdmission: admission,
 			prepareInput,
 			assertInputCurrent,
+			goalAbortGeneration: host?.goalAbortGeneration?.(),
 		};
 		const result = await submitUserInput(session, text, route, host, inputIsCurrent);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
@@ -202,9 +204,38 @@ async function submitUserInput(
 		// not imported here because the action builders load this one while the registry initializes.
 		if (!builtin.handle) return { handled: "terminal-only" };
 		const commandHost = host ?? headlessSlashCommandHost(session);
-		// A built-in command can have side effects as soon as its handler begins.
-		route.inputAdmission?.finish();
-		route.inputAdmission = undefined;
+		const runGoalCommand = builtin.name === "goal" ? commandHost.runGoalCommand : undefined;
+		const startGuidedGoal = builtin.name === "guided-goal" ? commandHost.startGuidedGoal : undefined;
+		const goalInput: GoalCommandOptions | undefined =
+			runGoalCommand || startGuidedGoal
+				? {
+						abortGeneration: route.goalAbortGeneration,
+						assertCurrent: () => {
+							route.assertInputCurrent();
+							if (route.inputAdmission?.withdrawn) throw new Error("The goal command was withdrawn.");
+						},
+						onGoalCommitted: () => {
+							route.inputAdmission ??= route.prepareInput?.(false);
+							route.inputAdmission?.markTaken();
+						},
+					}
+				: undefined;
+		if (goalInput) {
+			trackLiveQueue(session, route);
+		} else {
+			// A built-in command can have side effects as soon as its handler begins.
+			route.inputAdmission?.finish();
+			route.inputAdmission = undefined;
+		}
+		let releaseGoalFirstTurn: (() => void) | undefined;
+		using _firstTurnReservation = { [Symbol.dispose]: () => releaseGoalFirstTurn?.() };
+		let guidedKickoff: GuidedGoalKickoff | undefined;
+		let kickoffSent = false;
+		await using _guidedKickoff = {
+			[Symbol.asyncDispose]: async () => {
+				if (!kickoffSent) await guidedKickoff?.dropped();
+			},
+		};
 		const printed: string[] = [];
 		const result = await builtin.handle(parsed, {
 			session,
@@ -212,6 +243,26 @@ async function submitUserInput(
 			settings: session.settings,
 			cwd: session.sessionManager.getCwd(),
 			...commandHost,
+			runGoalCommand: runGoalCommand
+				? (args, goalOptions) =>
+						runGoalCommand(args, {
+							...goalOptions,
+							...goalInput,
+							onFirstTurnReserved: release => {
+								releaseGoalFirstTurn = release;
+							},
+						})
+				: undefined,
+			startGuidedGoal: startGuidedGoal
+				? (initial, goalOptions) =>
+						startGuidedGoal(initial, {
+							...goalOptions,
+							...goalInput,
+							onGuidedKickoff: kickoff => {
+								guidedKickoff = kickoff;
+							},
+						})
+				: undefined,
 			// The caller's origin overrides the typed-input host's origin.
 			origin: route.origin,
 			output: (line, status) => {
@@ -234,8 +285,31 @@ async function submitUserInput(
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
 			trackLiveQueue(session, route);
+			const kickoff = guidedKickoff;
+			const sending = session.prompt(result.prompt, {
+				...route,
+				typedText: text,
+				throwOnDrop: true,
+				...(goalInput
+					? { isCurrent: () => commandHost.goalAbortGeneration?.() === route.goalAbortGeneration }
+					: {}),
+				...(releaseGoalFirstTurn ? { expandPromptTemplates: false, onPromptAdmitted: releaseGoalFirstTurn } : {}),
+				...(kickoff
+					? {
+							onInputSettled: (reached: boolean) => {
+								if (!reached) void kickoff.dropped();
+							},
+						}
+					: {}),
+			});
 			// An abort that drops the prompt still answers `prompt`, as a typed prompt that loses its turn does.
-			await sentToSession(session, session.prompt(result.prompt, { ...route, typedText: text, throwOnDrop: true }));
+			await sentToSession(
+				session,
+				sending.then(sent => {
+					kickoffSent = sent;
+					return sent;
+				}),
+			);
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.

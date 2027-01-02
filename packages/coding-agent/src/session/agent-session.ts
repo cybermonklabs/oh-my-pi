@@ -1504,6 +1504,7 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly queue: WithdrawnQueuedInput["queue"];
 	readonly controller: AbortController;
 	withdrawn: boolean;
+	taken?: boolean;
 	requiresCompetingRun?: boolean;
 }
 
@@ -1532,6 +1533,8 @@ type TaggedInputStage = {
 	state: "pending" | "applied" | "dropped";
 	/** A queued message carries the stage now; its emission or withdrawal settles it. */
 	owned?: boolean;
+	/** See {@link PromptOptions.onInputSettled}. */
+	readonly onSettled?: (reached: boolean) => void;
 };
 
 /** Effects a tagged input has only once it reaches the transcript, so a withdrawal leaves none. */
@@ -5368,7 +5371,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						display: false,
 						attribution: "agent",
 					},
-					{ deliverAs: message.deliverAs },
+					{ deliverAs: message.deliverAs, isCurrent: message.isCurrent },
 				);
 			},
 		});
@@ -15519,7 +15522,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async sendGoalModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
+	async sendGoalModeContext(options?: {
+		deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+		isCurrent?: () => boolean;
+	}): Promise<void> {
 		await this.#sendModeContextMessage(this.#buildGoalModeMessage(), options);
 	}
 
@@ -15530,7 +15536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Send a mode's context message with its attribution; nothing when the mode has none to send. */
 	async #sendModeContextMessage(
 		message: CustomMessage | null,
-		options: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" } | undefined,
+		options: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; isCurrent?: () => boolean } | undefined,
 	): Promise<void> {
 		if (!message) return;
 		await this.sendCustomMessage(
@@ -15541,7 +15547,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				details: message.details,
 				attribution: message.attribution,
 			},
-			options ? { deliverAs: options.deliverAs } : undefined,
+			options ? { deliverAs: options.deliverAs, isCurrent: options.isCurrent } : undefined,
 		);
 	}
 
@@ -15961,6 +15967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		else if (resume) this.#advisors.autoResumeSuppressed = false;
 		if (stage.mentions.size > 0) this.#modelMentions.authorize(stage.mentions);
 		for (const prelude of stage.preludes) this.#switchOnMentionedPrelude(prelude);
+		stage.onSettled?.(true);
 	}
 
 	#applyTaggedInputEffectsFor(messages: Iterable<AgentMessage>): void {
@@ -15978,6 +15985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		stage.state = "dropped";
 		this.#pendingTaggedStages.delete(stage);
 		if (stage.mentions.size > 0) this.#modelMentions.release(stage.mentions);
+		stage.onSettled?.(false);
 	}
 
 	/** `message` carries `effects` from now on: its emission applies them, its withdrawal drops them. */
@@ -16052,6 +16060,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		// A tagged input can be withdrawn until it reaches the transcript, so it stages its effects.
+		const stage: TaggedInputStage | undefined =
+			(options?.tag !== undefined && !options.synthetic) || options?.onInputSettled
+				? { mentions: new Set(), preludes: [], state: "pending", onSettled: options.onInputSettled }
+				: undefined;
+		try {
+			return await this.#promptStaged(text, options, stage);
+		} finally {
+			if (stage && !stage.owned) this.#dropTaggedInputStage(stage);
+		}
+	}
+
+	async #promptStaged(
+		text: string,
+		options: PromptOptions | undefined,
+		stage: TaggedInputStage | undefined,
+	): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		// A dispose under way rejects new work at once ({@link beginDispose}): a prompt made during it is dropped here,
 		// before any admission, as any dropped prompt is. A prompt admitted before the dispose began is not refused here;
@@ -16080,7 +16105,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await promise;
 				}
 			}
-			return this.#prompt(text, options, outcome);
+			return this.#prompt(text, options, outcome, stage);
 		}, outcome);
 	}
 
@@ -16184,7 +16209,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#fullContextHold.release("person");
 	}
 
-	async #prompt(text: string, options: PromptOptions | undefined, outcome: PromptDispatchOutcome): Promise<boolean> {
+	async #prompt(
+		text: string,
+		options: PromptOptions | undefined,
+		outcome: PromptDispatchOutcome,
+		stage: TaggedInputStage | undefined,
+	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
@@ -16212,9 +16242,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, stage);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, stage);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -16395,12 +16425,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		stage: TaggedInputStage | undefined,
 	): Promise<boolean> {
-		// A tagged input can be withdrawn until it reaches the transcript, so it stages its effects.
-		const stage: TaggedInputStage | undefined =
-			options?.tag !== undefined && !options.synthetic
-				? { mentions: new Set(), preludes: [], state: "pending" }
-				: undefined;
 		try {
 			return await this.#dispatchPromptStaged(text, options, submittedAt, outcome, followUps, stage);
 		} finally {
@@ -16526,7 +16552,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{ images: options?.images, audios: options?.audios, stage },
 		);
 		if (admission?.withdrawn) return false;
-		if (this.#promptGeneration !== preflightGeneration) {
+		if (this.#promptGeneration !== preflightGeneration || options?.isCurrent?.() === false) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -16595,6 +16621,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				inputAdmission: admission,
 				inputEffects,
 				turnEnd: this.#runningSubmissionTurnEnd(),
+				isCurrent: options?.isCurrent,
 			});
 			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
@@ -16687,6 +16714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				isCurrent: options?.isCurrent,
 				turnEnd: this.#runningSubmissionTurnEnd(),
 			});
 			if (admission?.withdrawn) return false;
@@ -18865,6 +18893,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * reached on its way is not queued, even once the dispose has ended, and goes back as on abort().
 			 */
 			turnEnd?: AbortSignal;
+			isCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		// On its way from here until it is queued or gives up: a move that requires an idle session refuses meanwhile,
@@ -18939,7 +18968,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) ||
-			options?.turnEnd?.aborted
+			options?.turnEnd?.aborted ||
+			options?.isCurrent?.() === false
 		) {
 			options?.inputAdmission?.finish();
 			return false;
@@ -18983,6 +19013,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
+			if (options?.isCurrent?.() === false) {
+				options?.inputAdmission?.finish();
+				return false;
+			}
 			options?.inputAdmission?.finish(true);
 			if (options?.inputEffects) this.#ownTaggedInputEffects(userMessage, options.inputEffects);
 			this.#irc.queueAside(records);
@@ -19601,6 +19635,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			refusalEndsRun?: boolean;
 			/** Called with the refusal stop that ended the run this message started. */
 			onRefused?: (stop: AgentRouteStop) => void;
+			isCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
@@ -19651,12 +19686,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			prepared = wake?.messages;
 			if (wake) giveBackPreparation = this.#holdUntilSent(wake.messages, wake.rollback);
-			if (inputAdmission?.withdrawn) return false;
+			if (inputAdmission?.withdrawn || options?.isCurrent?.() === false) return false;
 			// A transition stopped the preparation, or began during it.
 			if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 			// An aside that starts a turn only because the session was idle gets none once a dispose began.
 			if (!prepared || setupAbort.signal.aborted || (!turnRequested && this.#disposeInProgress())) {
-				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
+				await this.#keepUnstartedMessage(
+					message,
+					sessionGeneration,
+					turnRequested,
+					inputAdmission,
+					options?.isCurrent,
+				);
 				return false;
 			}
 			// A run that started during the preparation has the agent. The message goes to it, and has a turn of its own if
@@ -19675,7 +19716,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
 			// The observer is an outside callback and can withdraw the message: no run has it yet.
-			if (inputAdmission?.withdrawn) return false;
+			if (inputAdmission?.withdrawn || options?.isCurrent?.() === false) return false;
 			inputAdmission?.finish();
 			releaseOpener = this.#trackRunOpeners([message]);
 			claimed = true;
@@ -19696,7 +19737,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			if (inputAdmission?.withdrawn) return false;
 			turnError = error;
-			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
+			if (!claimed) {
+				await this.#keepUnstartedMessage(
+					message,
+					sessionGeneration,
+					turnRequested,
+					inputAdmission,
+					options?.isCurrent,
+				);
+			}
 			throw error;
 		} finally {
 			if (refusalWatch && this.#runRefusalWatch === refusalWatch) this.#runRefusalWatch = undefined;
@@ -19721,16 +19770,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Keeps a message whose turn did not start, exactly once: with the transition that has the agent disconnected, with
-	 * the run that started meanwhile, or in the transcript without a turn. Dropped when it was withdrawn or its session
-	 * is gone.
+	 * the run that started meanwhile, or in the transcript without a turn. Dropped when it was withdrawn, its session
+	 * is gone, or `isCurrent` says its sender no longer wants it.
 	 */
 	async #keepUnstartedMessage(
 		message: CustomMessage,
 		sessionGeneration: number,
 		triggerTurn: boolean,
 		inputAdmission: QueuedInputAdmission | undefined,
+		isCurrent: (() => boolean) | undefined,
 	): Promise<void> {
-		if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return;
+		if (
+			(await this.#sessionGenerationChanged(sessionGeneration)) ||
+			inputAdmission?.withdrawn ||
+			isCurrent?.() === false
+		) {
+			return;
+		}
 		inputAdmission?.finish();
 		if (this.#unsubscribeAgent === undefined && !this.#isDisposed) {
 			this.#parkAsideForSessionTransition(message, { triggerTurn, sessionGeneration });
@@ -19908,6 +19964,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onDropped?: () => void;
 			/** The admission of a message its host has held since the send; without one, a tagged message gets its own. */
 			inputAdmission?: QueuedInputAdmission;
+			/**
+			 * False once the sender no longer wants the message delivered, as when its host aborted after the send.
+			 * Checked after the waits before the message is queued or recorded, again when an aside is queued, when a
+			 * turn the message starts has been prepared, and before a message whose turn did not start is kept; a message
+			 * that fails it is not delivered. Once a session transition holds the message, or it waits for the client's
+			 * next turn or for a run that started meanwhile, a later check is not guaranteed.
+			 */
+			isCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		// A dispose under way rejects new work at once ({@link beginDispose}). A send that could start a turn is new
@@ -19975,6 +20039,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
 					onDropped?: () => void;
+					isCurrent?: () => boolean;
 			  }
 			| undefined,
 		admission: TurnRequestingAsideAdmission | undefined,
@@ -20023,6 +20088,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
 					onDropped?: () => void;
+					isCurrent?: () => boolean;
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -20085,7 +20151,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
-		if (inputAdmission?.withdrawn) return false;
+		if (inputAdmission?.withdrawn || options?.isCurrent?.() === false) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -20117,7 +20183,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
-				if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return false;
+				if (
+					(await this.#sessionGenerationChanged(sessionGeneration)) ||
+					inputAdmission?.withdrawn ||
+					options.isCurrent?.() === false
+				) {
+					return false;
+				}
 				inputAdmission?.finish();
 				// The record lands below, where the run check can see it: this send no longer holds the run open.
 				admission?.settle();
@@ -20156,13 +20228,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					onRefused: stop => {
 						outcome.usageRefusal = stop;
 					},
+					isCurrent: options.isCurrent,
 				});
 				return outcome.sessionClaimed;
 			}
 		}
 
 		if (options?.deliverAs === "aside") {
-			if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return false;
+			if (
+				(await this.#sessionGenerationChanged(sessionGeneration)) ||
+				inputAdmission?.withdrawn ||
+				options.isCurrent?.() === false
+			) {
+				return false;
+			}
 			inputAdmission?.finish();
 			if (this.#resetWindowDepth > 0) {
 				this.#dispatchInResetWindow(normalizedAppMessage, options, sessionGeneration);
@@ -20223,6 +20302,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onRefused: stop => {
 					outcome.usageRefusal = stop;
 				},
+				isCurrent: options.isCurrent,
 			});
 			return outcome.sessionClaimed;
 		}
@@ -20239,6 +20319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onRefused: stop => {
 					outcome.usageRefusal = stop;
 				},
+				isCurrent: options.isCurrent,
 			});
 			return outcome.sessionClaimed;
 		}
@@ -20413,6 +20494,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				admission.requiresCompetingRun = false;
 				this.#queuedInputAdmissions.add(admission);
 			},
+			markTaken: () => {
+				admission.taken = true;
+				admission.track();
+			},
 			trackSkillRead: () => {
 				admission.requiresCompetingRun = true;
 				this.#queuedInputAdmissions.add(admission);
@@ -20550,6 +20635,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let withdrawnAdmissions: ActiveQueuedInputAdmission[] | undefined;
 		for (const admission of this.#queuedInputAdmissions) {
 			if (!wanted.has(admission.tag) || (admission.requiresCompetingRun && !this.hasRunInProgress)) continue;
+			if (admission.taken) {
+				taken.add(admission.tag);
+				continue;
+			}
 			admission.withdrawn = true;
 			admission.finish();
 			(withdrawnAdmissions ??= []).push(admission);
@@ -20925,7 +21014,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
 		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const removed = [...steering, ...followUp].filter(message => dropped.has(message));
+		this.agent.replaceQueues(kept(steering), kept(followUp));
+		this.#dropTaggedInputEffects(removed);
 		this.#reconcileQueuedMessageDrain();
 	}
 
@@ -20941,6 +21034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const removed = selected[index];
 		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index));
+		this.#dropTaggedInputEffects([removed]);
 		this.#reconcileQueuedMessageDrain();
 		return toRestoredQueuedMessage(removed);
 	}
@@ -21017,6 +21111,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
 			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
+			this.#dropTaggedInputEffects([removed]);
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "steering" };
 		}
@@ -21024,6 +21119,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
 			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			this.#dropTaggedInputEffects([removed]);
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
 		}
@@ -21061,6 +21157,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (index >= 0) {
 			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index));
+			this.#dropTaggedInputEffects([message]);
 			this.#reconcileQueuedMessageDrain();
 			return true;
 		}
@@ -21085,6 +21182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#heldQueuedMessages.delete(message);
 		this.#heldQueuedMessageQueues.delete(message);
 		this.#withdrawnHeldMessages.add(message);
+		this.#dropTaggedInputEffects([message]);
 	}
 
 	/** End the hold on `messages`; returns those neither the editor nor an extension took back meanwhile. */
