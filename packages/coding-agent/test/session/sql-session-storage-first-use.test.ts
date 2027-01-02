@@ -133,9 +133,12 @@ describe("SqlSessionStorage resolved for first use on a MySQL server that refuse
 		using dir = TempDir.createSync("@omp-first-use-mysql-refused-");
 		const dsnFile = dir.join("dsn");
 		await Bun.write(dsnFile, "mysql://omp@127.0.0.1:1/sessions\n");
+		// The store this process opens itself (OMP_SESSION_STORAGE_THREAD=0): the blob write's read runs here. On the
+		// storage thread the same store opens on first use; session-storage-config.test.ts holds that store's first use
+		// to the start-up's refusal.
 		const storage = await resolveSessionStorage({
 			settings: Settings.isolated(),
-			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile, OMP_SESSION_STORAGE_THREAD: "0" },
 			openOnFirstUse: true,
 		});
 		if (!(storage instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");

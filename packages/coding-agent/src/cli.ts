@@ -55,6 +55,7 @@ import {
 	JUDGMENT_CACHE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SESSION_LEASE_WORKER_ARG,
+	SESSION_STORAGE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
@@ -295,6 +296,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./thread/subagent-worker-entry");
+		return true;
+	}
+	if (arg === SESSION_STORAGE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./session/storage-thread-entry");
 		return true;
 	}
 	if (arg === JS_EVAL_PROCESS_ARG) {
