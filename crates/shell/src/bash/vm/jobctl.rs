@@ -32,7 +32,9 @@ use bstr::BString;
 use super::{
 	Cx, Kernel, Shell,
 	exec::{self, Flow},
-	proc::{Frame, FrameKind, JobState, PendingWrite, Saved, Saves, Scratch, ScriptKind, Vproc},
+	proc::{
+		Frame, FrameKind, JobState, PendingWrite, Saved, SavedTrap, Saves, Scratch, ScriptKind, Vproc,
+	},
 	state, untrapped as rule,
 };
 use crate::bash::{
@@ -918,6 +920,20 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	}
 	job.stopped = true;
 	let mut children: Vec<Vpid> = Vec::new();
+	// The traps the frames above the base cleared as they started go with
+	// them, renumbered for the job's frames (its first stands for the
+	// base); the shell's copies come back as it pops the stand-ins.
+	let base32 = u32::try_from(base).unwrap_or(u32::MAX);
+	let saves: Vec<SavedTrap> = vp
+		.rare()
+		.saved_traps
+		.iter()
+		.filter(|s| s.depth > base32)
+		.map(|s| SavedTrap { depth: s.depth - base32, ..s.clone() })
+		.collect();
+	if !saves.is_empty() {
+		job.rare_mut().saved_traps = saves;
+	}
 	// Frames above the base move to the job; the shell pops stand-ins with
 	// the same kind and saved fds, so it returns from them as usual.
 	let mut moved: Vec<Frame> = Vec::new();
@@ -954,6 +970,8 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 		exec::restore(vp, saves);
 	}
 	let jf = &mut job.frames[0];
+	// The base frame's op goes on in the job: so does what its start saw.
+	jf.err_trapped = vp.frames[base].err_trapped;
 	jf.scratch = scratch;
 	jf.enters = enters;
 	jf.loops = loops;

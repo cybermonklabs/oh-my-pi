@@ -12,9 +12,7 @@ use crate::bash::{
 	event::{ASSIGN_PREVIEW_BYTES, AssignScope, EventData, EventKind, assign_preview},
 	ids::IntrinsicId,
 	ir::{self, FuncIr},
-	store::{
-		Attrs, Elem, Key, KeyBuf, MiscKey, OptId, OptKind, Record, StoreError, Table, VarValue,
-	},
+	store::{Attrs, Elem, Key, KeyBuf, OptId, OptKind, Record, StoreError, Table, VarValue},
 	text,
 	vm::{
 		Cx, Kernel,
@@ -1079,9 +1077,11 @@ fn set_value_plain(
 		k.fail(e);
 		return Err(Diag::StoreFailed);
 	}
-	if let Some(v) = dollar0 {
-		let rec = Some(Record::Misc(v));
-		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::Dollar0), rec);
+	if let Some(v) = dollar0
+		&& let Err(e) = crate::bash::vm::callstack::assign_argv0(k, cx.store, vp, v)
+	{
+		k.fail(e);
+		return Err(Diag::StoreFailed);
 	}
 	if is_posix_var(name) {
 		let set = match var_option(name) {
@@ -1297,6 +1297,23 @@ fn func_binds_local(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<bool, Need> {
 		Some(i) => state::scope_binds(ctx.cx.store, ctx.vp, i, name)?,
 		None => false,
 	})
+}
+
+/// bash's `show_localname_attributes` (`local -p NAME`): the variable
+/// `name` finds when the running function declared it itself. Not a prefix
+/// assignment of the function's call ([`Attrs::TEMP`]), and not a local a
+/// builtin's prefix assignment hides (`a=1 local -p a`): neither has bash's
+/// `local` attribute at the function's level.
+fn shown_local(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<Var>, Need> {
+	let Some(i) = state::func_scope(&ctx.k.root, ctx.cx.store, ctx.vp)? else {
+		return Ok(None);
+	};
+	if state::binding_scope(&ctx.k.root, ctx.cx.store, ctx.vp, name)? != Some(i) {
+		return Ok(None);
+	}
+	Ok(state::scope_var(ctx.cx.store, ctx.vp, i, name)?
+		.flatten()
+		.filter(|v| !v.attrs.contains(Attrs::TEMP)))
 }
 
 /// The special variable a declaration of `name` acts on through a whole
@@ -1948,12 +1965,15 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 		return declare_functions(ctx, &o, kind, on, off);
 	}
 	if o.rest.is_empty() && kind == DeclareKind::Local {
-		// `local` / `local -p`: the current function's own variables.
+		// `local` / `local -p`: the current function's own variables, not
+		// the prefix assignments of its call (bash keeps those in
+		// `temporary_env`, which has no `local` attribute).
 		let mut vars: Vec<(BString, Option<Var>)> =
 			match state::func_scope(&ctx.k.root, ctx.cx.store, ctx.vp)? {
 				Some(i) => state::scope_vars(ctx.cx.store, ctx.vp, i)?,
 				None => Vec::new(),
 			};
+		vars.retain(|(_, var)| !var.as_ref().is_some_and(|v| v.attrs.contains(Attrs::TEMP)));
 		vars.sort_by(|a, b| a.0.cmp(&b.0));
 		let mut out = Vec::new();
 		for (name, var) in &vars {
@@ -2029,9 +2049,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 	if print && !args.iter().any(|a| a.contains(&b'=')) {
 		let mut out = Vec::new();
 		for name in o.rest {
-			// `local -p NAME` reports the running function's own variable.
+			// `local -p NAME` reports the running function's own variable
+			// when it is the one the name finds.
 			let var = if kind == DeclareKind::Local {
-				func_local(ctx, name)?
+				shown_local(ctx, name)?
 			} else {
 				// bash's `declare -p` looks the name up (`find_variable`): a
 				// special `RANDOM` or `SECONDS`, or another dynamic variable,
@@ -2323,6 +2344,28 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				break;
 			}
 			continue;
+		}
+		// bash's `export` and `readonly` make a plain `name=value` argument's
+		// assignment with `do_assignment_no_expand`, which `set -x` shows
+		// (`+ name=value`) before it assigns; with `-a` or `-A` it goes
+		// through `declare`, which does not, and a compound word showed as it
+		// was assigned.
+		if bash
+			&& special
+			&& !compound_word
+			&& !o.has(b'f')
+			&& !on.contains(Attrs::INDEXED)
+			&& !on.contains(Attrs::ASSOC)
+			&& let Some(v) = value
+			&& crate::bash::vm::xtrace::on(ctx.k, ctx.cx, ctx.vp)
+		{
+			use crate::bash::vm::xtrace;
+			let utf8 = xtrace::utf8(ctx.k, ctx.cx, ctx.vp);
+			let mut body = Vec::new();
+			let v = AssignValue::Scalar(BString::from(v));
+			xtrace::push_assign(&mut body, name, None, append, &v, utf8);
+			let (fd, bytes) = xtrace::line_for(ctx.k, ctx.cx, ctx.vp, ctx.line, &body);
+			ctx.out_fd(fd, &bytes);
 		}
 		// The binding this declaration acts on: a new local shadows rather
 		// than follows an outer reference.
@@ -3995,7 +4038,8 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						ctx.err(Diag::Usage {
 							msg: format!("{}: invalid option name", name.as_bstr()).into(),
 						});
-						return done(1);
+						// bash's `set_minus_o_option`: `EX_USAGE`.
+						return done(2);
 					};
 					changes.push((opt, on));
 				} else {
