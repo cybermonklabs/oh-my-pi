@@ -14,9 +14,9 @@
  * that left nothing unsaved made them reject. A stop during a switch keeps the session that stopped, with its turns
  * and its claim, also through `AgentSession.switchSession`, a stopped session takes no lease of a switch's target, and
  * it refuses a work pool's append to a session it left. Last, a close after the session was sealed (a dispose) whose
- * own write the fence refuses reports that write's loss, and a sealed subagent transcript's close does as before this
- * change. SQLite always; PostgreSQL and MySQL (MySQL 8 or MariaDB) when `OMP_TEST_SQL_POSTGRES_URL` /
- * `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * own write the fence refuses reports that write's loss, and so does a sealed subagent transcript's close, which neither
+ * moves the transcript nor stops naming it. SQLite always; PostgreSQL and MySQL (MySQL 8 or MariaDB) when
+ * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -669,11 +669,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a sealed subagent transcript under a parent another holder took over (${adapter})`, () => {
 		for (const variable of [false, true]) {
 			const label = variable ? "with" : "without";
-			it(`closes as before this change: no move of its own, no stop line naming it (${label} OMP_SESSION_EXCLUSIVE=1)`, async () => {
-				// If this fails, the sealed-close latch takes a subagent transcript for a main session: it moves to
-				// siblings under the parent's stem and close rejects (without the variable), or it stops the process
-				// naming the subagent (with it). The parent's own loss is as before this change: the parent moves to a
-				// sibling of its own (without the variable) or stops (with it).
+			it(`reports its refused turn on close, with no move of its own and no stop line naming it (${label} OMP_SESSION_EXCLUSIVE=1)`, async () => {
+				// If this fails with the subagent moved or named, the sealed-close latch takes a subagent transcript for a
+				// main session: it moves to siblings under the parent's stem (without the variable), or it stops the
+				// process naming the subagent (with it). After the seal no follow starts, so nothing stores the late turn
+				// the parent's lease fence refused: close reports that refusal. The parent's own loss moves the parent to
+				// a sibling of its own (without the variable) or stops it (with it).
 				const before = process.env.OMP_SESSION_EXCLUSIVE;
 				if (variable) process.env.OMP_SESSION_EXCLUSIVE = "1";
 				else delete process.env.OMP_SESSION_EXCLUSIVE;
@@ -711,7 +712,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						underParentStem: (await db.paths()).filter(stored => stored.startsWith(`${stem}${path.sep}`)),
 						stopIds,
 					}).toEqual({
-						closed: "resolved",
+						closed: `Session ${ID} is held by another omp process now, so the write to ${child} was refused. Nothing was written.`,
 						notices: [],
 						subagentFile: child,
 						underParentStem: [child],

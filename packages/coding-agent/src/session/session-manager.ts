@@ -2063,6 +2063,18 @@ function durableFrontier(generation: number, count: number, size: number): Durab
 	};
 }
 
+/**
+ * What the close that follows a {@link SessionManager.seal} left, read as it ends (see `#sealedClose`): whether
+ * storage holds every entry (`held`), whether entries that belong in the file were not all handed to storage
+ * (`lacks`), what the close rejected with, and the failure latched then.
+ */
+interface SealedCloseOutcome {
+	held: boolean;
+	lacks: boolean;
+	failure: { error: unknown } | undefined;
+	latched: Error | undefined;
+}
+
 /** Entries another writer added to the session file, and where they sit in it (see `#foreignEntryScan`). */
 interface ForeignEntries {
 	foreign: SessionEntry[];
@@ -2773,11 +2785,19 @@ export class SessionManager {
 	#unansweredFirstPublishes: UnansweredFirstPublishes | undefined;
 	/**
 	 * A write owed after {@link seal}, which refuses it: a deferred publish's
-	 * confirmation found the transcript had outgrown the body it confirmed, or
+	 * confirmation found the transcript had outgrown the body it confirmed,
 	 * the scope load that unsaved entries waited for ({@link #startScopeLoad})
-	 * landed. {@link close} publishes the transcript once its drain settles.
+	 * landed, or a parent follow ({@link #followParentMove}) moved the
+	 * transcript. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
+	/**
+	 * Made by {@link seal}, and resolved by the first {@link close} that starts once sealed, when it ends, with what it
+	 * left stored: after the seal that close is the only writer of the entries. An {@link ensureOnDisk} that finds them
+	 * unstored once sealed waits for it. The end of the entries ({@link releaseRetainedEntries}) resolves it too, with
+	 * nothing stored, where no such close came first.
+	 */
+	#sealedClose: PromiseWithResolvers<SealedCloseOutcome> | undefined;
 	/**
 	 * The subagent transcript whose write the lease fence refused because its parent's lease is another holder's
 	 * (see #noteDiskFailure). Such a transcript neither moves off nor stops, so {@link close} publishes nothing of it.
@@ -2950,6 +2970,12 @@ export class SessionManager {
 	#parentMoveFollowFile: string | undefined;
 	/** The {@link #switchGeneration} {@link #parentMoveFollow} was started in. */
 	#parentMoveFollowGeneration: number | undefined;
+	/**
+	 * How many entries of which entry array (see {@link #entriesGeneration}) storage held when a parent follow of that
+	 * array found the parent's lease lost, the most of any such follow (see {@link #storedBeforeFollow}). Those entries
+	 * were stored while the lease was this process's: no follow owes them.
+	 */
+	#heldWhenFollowed: { generation: number; count: number } | undefined;
 	/**
 	 * Bumped where a switch ({@link setSessionFile}) sets the new file. A parent follow started before carries the old
 	 * value and moves nothing (see {@link #switchedSince}): after a switch away and back to the same path, its check of
@@ -3908,6 +3934,12 @@ export class SessionManager {
 		}
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
+		// What storage holds now was stored before this follow found the lease lost (see #heldWhenFollowed).
+		const held = this.#heldEntryCount();
+		const before = this.#heldWhenFollowed;
+		if (!before || before.generation !== this.#entriesGeneration || before.count < held) {
+			this.#heldWhenFollowed = { generation: this.#entriesGeneration, count: held };
+		}
 		const generation = this.#switchGeneration;
 		const follow: Promise<void> = this.#runParentMoveFollow(childFile, root.stem, recordLeft, generation).finally(
 			() => {
@@ -4090,6 +4122,46 @@ export class SessionManager {
 				stored.generation === this.#entriesGeneration &&
 				stored.count === this.#entries.length)
 		);
+	}
+
+	/**
+	 * Whether storage holds the first `count` entries of the entry array of `generation` (see
+	 * {@link #entriesGeneration}), by its last confirmed write or by the load: those a {@link flush} that read that
+	 * count waits for.
+	 */
+	#holdsEntriesOf(generation: number, count: number): boolean {
+		const stored = this.#storedEntries;
+		const durable = this.#durable;
+		return (
+			(durable?.generation === generation && durable.confirmed >= count) ||
+			(stored !== undefined &&
+				stored.file === this.#sessionFile &&
+				stored.generation === generation &&
+				stored.count >= count)
+		);
+	}
+
+	/** How many of the entries storage holds, by its last confirmed write or by the load (see {@link #holdsEntriesOf}). */
+	#heldEntryCount(): number {
+		const stored = this.#storedEntries;
+		const durable = this.#durable;
+		const generation = this.#entriesGeneration;
+		const confirmed = durable?.generation === generation ? durable.confirmed : 0;
+		const loaded =
+			stored !== undefined && stored.file === this.#sessionFile && stored.generation === generation
+				? stored.count
+				: 0;
+		return Math.max(confirmed, loaded);
+	}
+
+	/**
+	 * Whether storage held the first `count` entries of the entry array of `generation` when a parent follow found the
+	 * parent's lease lost (see {@link #heldWhenFollowed}): a follow, and the follows a refusal of its publish starts,
+	 * owe those nothing. Entries stored at the transcript's own key after that, under the lost lease, do not count.
+	 */
+	#storedBeforeFollow(generation: number, count: number): boolean {
+		const held = this.#heldWhenFollowed;
+		return held !== undefined && held.generation === generation && held.count >= count;
 	}
 
 	/** Whether entries that belong in the session file are not proven stored. */
@@ -9563,7 +9635,10 @@ export class SessionManager {
 	 * transcript on a store that claims it under its parent's lease resolves
 	 * only once its entries are durable where it or its follow of the parent
 	 * (see {@link #followParentMove}) wrote them, and rejects with the failure
-	 * when they did not land.
+	 * when they did not land. Once {@link seal}ed, only the close that follows
+	 * the seal writes them (a follow leaves its publish to that close, and the
+	 * seal drops a queued rewrite): it resolves or rejects as that close left
+	 * them (see {@link #sealedClose}).
 	 */
 	async ensureOnDisk(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
@@ -9601,11 +9676,40 @@ export class SessionManager {
 			await this.flush();
 			// flush accepts entries handed to the store; here they must be stored. A refusal after the seal, when no
 			// follow could start (see #noteDiskFailure), leaves them handed and stored nowhere.
-			if (!this.#holdsEveryEntry()) {
-				if (rewriteFailure) throw rewriteFailure.error;
-				if (this.#diskFailure) throw this.#diskFailure;
+			if (this.#holdsEveryEntry()) return;
+			// A follow that ends after the seal leaves its publish to the close (see #closeOwesPublish): that close
+			// decides, as it does where a rewrite failure stood only if the follow did not land them.
+			if (this.#released && !this.#entriesReleased) {
+				return await this.#awaitSealedClose(outcome => outcome.held, rewriteFailure?.error);
 			}
+			if (rewriteFailure) throw rewriteFailure.error;
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
 		}
+		// A seal before the rewrite ran dropped it (see #scheduleDiskWork): the close that follows writes the entries.
+		if (this.#released && !this.#entriesReleased && this.#lacksEntries()) {
+			await this.#awaitSealedClose(outcome => !outcome.lacks);
+		}
+	}
+
+	/**
+	 * Wait for the close that follows the seal ({@link #sealedClose}) and resolve when it left the entries stored by
+	 * `stored`; else reject with what that close rejected with, `earlier` (a failure the close could have settled),
+	 * the latched failure, or an error that says so. A session stopped under `OMP_SESSION_EXCLUSIVE=1` has no such
+	 * close: its stop reports it.
+	 */
+	async #awaitSealedClose(stored: (outcome: SealedCloseOutcome) => boolean, earlier?: unknown): Promise<void> {
+		if (this.#exclusiveStop) return await this.#rejectIfStopLeftEntriesUnsaved();
+		const sealed = this.#sealedClose;
+		if (!sealed) return;
+		const outcome = await sealed.promise;
+		if (stored(outcome)) return;
+		throw (
+			outcome.failure?.error ??
+			earlier ??
+			outcome.latched ??
+			new Error("The session was sealed before its entries were stored, and its close did not store them.")
+		);
 	}
 
 	/** Persist this session's transcript as a newly identified OMP session. */
@@ -9894,18 +9998,26 @@ export class SessionManager {
 	 * lease row keeps out are waited for until they are stored or their deadline
 	 * passes (see {@link LeaseLockWait}). Each drain waits for the writes
 	 * queued on the session file when it begins, not for later ones, so a
-	 * session that keeps writing does not keep its flush waiting.
+	 * session that keeps writing does not keep its flush waiting. Nor does a
+	 * parent follow, a conflict recovery or a lock wait that later entries
+	 * started, once the entries appended before this call were stored: when
+	 * this call began with no follow running, or before a follow found the
+	 * parent's lease lost (see {@link #storedBeforeFollow}). A follow that
+	 * found them unstored is waited for, with every follow it starts.
 	 *
 	 * A caller that leaves the session next, stops writing it, or lets another
 	 * reader open its file (a branch, a move, an exit, a fork into another
 	 * terminal, a /tan clone) passes `untilIdle`: each drain then waits for the
-	 * writes queued while it waits too, until none is queued on the file. An
+	 * writes queued while it waits too, until none is queued on the file, and
+	 * the flush waits for every follow, recovery and lock wait to settle. An
 	 * entry appended during the flush could otherwise be refused after it
 	 * returns, when nothing writes the session to store that entry again, or
 	 * still be queued when the other reader reads the file.
 	 */
 	async flush(options?: { untilIdle?: boolean }): Promise<void> {
 		const [generation, count] = [this.#entriesGeneration, this.#entries.length];
+		// Stored with no follow running: under the lease, so no follow owes them.
+		const storedAtCall = !this.#parentMoveFollow && this.#holdsEntriesOf(generation, count);
 		const drain = options?.untilIdle ? "all" : "queued";
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
@@ -9915,7 +10027,9 @@ export class SessionManager {
 		let waited = false;
 		// A refused write found while draining may move the session to a sibling, or
 		// start a parent follow (see #followParentMove); its publish there is flushed too,
-		// and so is the publish of every follow a refusal in that publish starts.
+		// and so is the publish of every follow a refusal in that publish starts, until the entries appended before
+		// this call were stored under the lease: a follow of later entries, and the follows it starts, settle without
+		// this call.
 		for (let pass = 0; ; pass++) {
 			const file: string | undefined = this.#sessionFile;
 			const sends = this.#lockWait?.sends;
@@ -9949,6 +10063,7 @@ export class SessionManager {
 				!this.#lockWait?.sends
 			)
 				break;
+			if (!options?.untilIdle && (storedAtCall || this.#storedBeforeFollow(generation, count))) break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 			// A sibling's publish waits until the store has loaded its key.
@@ -10211,7 +10326,22 @@ export class SessionManager {
 	 */
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		await this.#close();
+		// Only a close that starts once sealed writes what the seal left to it (see #sealedClose).
+		const sealed = this.#released ? this.#sealedClose : undefined;
+		let failure: { error: unknown } | undefined;
+		try {
+			await this.#close();
+		} catch (error) {
+			failure = { error };
+			throw error;
+		} finally {
+			sealed?.resolve(this.#sealedCloseOutcome(failure));
+		}
+	}
+
+	/** What storage holds of the entries now, for {@link #sealedClose}; `failure` is what the close rejected with. */
+	#sealedCloseOutcome(failure?: { error: unknown }): SealedCloseOutcome {
+		return { held: this.#holdsEveryEntry(), lacks: this.#lacksEntries(), failure, latched: this.#diskFailure };
 	}
 
 	/** A temporary appender returns its borrowed reference; an owning close still revokes its claims. */
@@ -10720,10 +10850,16 @@ export class SessionManager {
 			await this.#storage.drain(this.#closingPath());
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
-		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
+		// A parent follow publishes this transcript in the parent's sibling before the claim goes, and a refusal of that
+		// publish starts another follow: past four passes the close still waits for a follow unless storage held every
+		// entry before a follow found the lease lost (see #storedBeforeFollow), as flush does, so that it never returns
+		// while a follow still owes them (a publish tried meanwhile is refused for the follow, unlatched; see
+		// #noteDiskFailure).
 		for (
 			let pass = 0;
-			(this.#parentMoveFollow || this.#queuedConflictRecovery || this.#pendingWholeRewrite) && pass < 4;
+			pass < 4
+				? this.#parentMoveFollow || this.#queuedConflictRecovery || this.#pendingWholeRewrite
+				: this.#parentMoveFollow && !this.#storedBeforeFollow(this.#entriesGeneration, this.#entries.length);
 			pass++
 		) {
 			await this.#parentMoveFollow;
@@ -10842,6 +10978,7 @@ export class SessionManager {
 			this.#atomicRewriteFenceEpoch === this.#diskEpoch &&
 			this.#rewriteRequired;
 		this.#released = true;
+		this.#sealedClose = Promise.withResolvers<SealedCloseOutcome>();
 		this.#diskEpoch++;
 	}
 
@@ -10863,6 +11000,8 @@ export class SessionManager {
 	 */
 	releaseRetainedEntries(): void {
 		this.seal();
+		// No close writes the entries after this: a wait for the one that follows the seal ends here if none came first.
+		this.#sealedClose?.resolve(this.#sealedCloseOutcome());
 		this.#entries = [];
 		this.#entryIndexes = freshEntryIndexes(this.#entries);
 		this.#recooled = undefined;

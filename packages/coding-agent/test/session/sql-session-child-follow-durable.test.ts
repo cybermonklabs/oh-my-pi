@@ -11,18 +11,50 @@
  * child refused, both calls reject and no store key holds the entry. With the store taking every write while the child
  * follows, `ensureOnDisk()` resolves only once the follow has published; under the fence, the entry is stored where the
  * follow lands (under the parent's sibling when the parent moved off, or beside the parent) and nowhere under the lost
- * lease. The control loses nothing. SQLite always (its lease is an OS lock, which one process cannot contend, so the
- * fence rows skip there); PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a
- * database.
+ * lease. The control loses nothing.
+ *
+ * The rows after those take the follow through what a dispose and later writes do to it. A seal for the close while
+ * the follow waits for the parent leaves the follow's publish to that close: `ensureOnDisk()` stays pending while the
+ * close's write is held, and also, when the close starts only after the follow ended, until that close starts; it
+ * resolves when the store takes the close's write and rejects with the close's failure when the store refuses it. A
+ * `flush()` whose entries were stored before the loss resolves while a later entry's follow still runs.
+ * A `close()` waits for every follow a refused publish starts, the fifth and sixth too, and resolves only once the
+ * entry is stored.
+ *
+ * SQLite always (its lease is an OS lock, which one process cannot contend, so the fence rows skip there); PostgreSQL
+ * and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionLeaseId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { LEASE_BACKENDS, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
+import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	LEASE_BACKENDS,
+	type LeaseDb,
+	openLeaseDb,
+	STILL,
+	transcript,
+	until,
+	userTurn,
+} from "./sql-session-lease-fixture";
 
 const MARK = "the child's entry while its parent's lease is lost";
 const REFUSAL = "Cannot write the child's replacement transcript";
+const LATER = "the child's entry appended while a flush runs";
+/** How many follows one close waits through in a row: more than the four passes a close once stopped at. */
+const FOLLOWS = 6;
+/**
+ * How the rows that seal the child while its follow waits end: the store takes (`taken`) or refuses (`refused`) the
+ * close's write, and the close starts at once after the seal, as a dispose does, or only once the follow has ended
+ * (`late`), when nothing else writes the entry.
+ */
+const SEALED_CLOSES = [
+	{ terminal: "taken", late: false },
+	{ terminal: "refused", late: false },
+	{ terminal: "taken", late: true },
+	{ terminal: "refused", late: true },
+] as const;
 
 /**
  * How the child learns that its parent's lease is lost: `noticed`, it asks whether its transcript is owned elsewhere
@@ -186,5 +218,305 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}
 			});
 		}
+	});
+}
+
+/** `file`'s artifacts directory, under which its subagent transcripts are keyed. */
+function stemOf(file: string): string {
+	return file.slice(0, -".jsonl".length);
+}
+
+/** How `promise` has settled so far: "pending", "resolved", or the message it rejected with. */
+function watch(promise: Promise<unknown>): { readonly state: string } {
+	const watched = { state: "pending" };
+	promise.then(
+		() => {
+			watched.state = "resolved";
+		},
+		(error: unknown) => {
+			watched.state = error instanceof Error ? error.message : String(error);
+		},
+	);
+	return watched;
+}
+
+/**
+ * A parent session with one stored turn and its subagent transcript `<parent stem>/Worker.jsonl`, open and claimed, on
+ * one store. The store reports the lease of each session id in `lost` lost. Both close with `scope`.
+ */
+async function parentAndChild(db: LeaseDb, scope: AsyncDisposableStack) {
+	const storage = await db.open({ lease: STILL });
+	const cwd = db.dir.path();
+	const parent = SessionManager.create(cwd, db.dir.join("source"), storage, { suppressBreadcrumb: true });
+	scope.defer(async () => {
+		await parent.close().catch(() => undefined);
+	});
+	parent.appendMessage(userTurn("the parent's turn"));
+	await parent.ensureOnDisk();
+	const root = parent.getSessionFile();
+	if (!root) throw new Error("Expected the parent's journal");
+	const childFile = path.join(stemOf(root), "Worker.jsonl");
+	await storage.writeText(childFile, transcript("worker", "the child's earlier turn", cwd));
+	await storage.drain();
+	const child = await SessionManager.open(childFile, undefined, storage, {
+		suppressBreadcrumb: true,
+		throwIfMissing: true,
+	});
+	scope.defer(async () => {
+		await child.close().catch(() => undefined);
+	});
+	await child.claimOpenedSession();
+	const lost = new Set<string>();
+	const claimLost = storage.sessionClaimLost?.bind(storage);
+	const losses = spyOn(storage, "sessionClaimLost").mockImplementation(id => lost.has(id) || claimLost?.(id) === true);
+	scope.defer(() => losses.mockRestore());
+	/** The store keys whose transcript holds `text`, sorted. */
+	const storedAt = async (text: string) => {
+		const keys = await db.paths();
+		const rows = await Promise.all(keys.map(key => db.row(key)));
+		return keys.filter((_, index) => rows[index]?.content.includes(text)).sort();
+	};
+	return { storage, parent, root, rootId: parent.getSessionId(), childFile, child, lost, storedAt };
+}
+
+/**
+ * Another store of `db`, and a function with which it takes session `id` (at `file`) over once its lease aged past its
+ * expiry, as another process does: the fence refuses the first store's writes under it, and `lost` reports it lost.
+ */
+async function otherStore(db: LeaseDb, scope: AsyncDisposableStack, lost: Set<string>) {
+	const peer = await db.open({ lease: STILL });
+	return async (id: string, file: string): Promise<void> => {
+		await db.ageLease(id, STILL.expiryMs + 30_000);
+		const release = await peer.acquireSessionClaim?.(id, file);
+		if (!release) throw new Error(`Expected the other store to take ${file} over`);
+		scope.defer(release);
+		lost.add(id);
+	};
+}
+
+/**
+ * Append a turn to `parent`, whose lease at `from` another store took over, and wait until that write moved it off
+ * `from`; returns the sibling it went on in, which a follow of `parent` then finds.
+ */
+async function moveParentOff(parent: SessionManager, from: string, turn: string): Promise<string> {
+	parent.appendMessage(userTurn(turn));
+	await parent.flush().catch(() => undefined);
+	await until(() => parent.getSessionFile() !== from, 20_000, {
+		what: `the parent to move off ${path.basename(from)}`,
+	});
+	return parent.getSessionFile() ?? "";
+}
+
+/**
+ * Hold each parent follow's load of the child's key under a sibling of the parent (a `Worker.jsonl` other than
+ * `childFile`) until the row releases it; returns the held loads in the order the follows made them. The parent's copy
+ * of its artifacts to that sibling loads the key too, before it writes it there. A follow loads it only once that copy
+ * landed, so only a load of a key the store holds is a follow's.
+ */
+function holdFollowLoads(db: LeaseDb, storage: SqlSessionStorage, childFile: string, scope: AsyncDisposableStack) {
+	const held: Array<{ file: string; release: PromiseWithResolvers<void> }> = [];
+	const load = storage.load.bind(storage);
+	const loads = spyOn(storage, "load").mockImplementation(async scopeOfLoad => {
+		const next = scopeOfLoad.paths?.find(file => file !== childFile && path.basename(file) === "Worker.jsonl");
+		if (next && (await db.row(next)) !== undefined && !held.some(follow => follow.file === next)) {
+			const release = Promise.withResolvers<void>();
+			held.push({ file: next, release });
+			await release.promise;
+		}
+		await load(scopeOfLoad);
+	});
+	scope.defer(() => loads.mockRestore());
+	scope.defer(() => {
+		for (const follow of held) follow.release.resolve();
+	});
+	return held;
+}
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a subagent transcript while its follow runs (${adapter})`, () => {
+		for (const { terminal, late } of SEALED_CLOSES) {
+			const name = late
+				? `ensureOnDisk waits for a close that starts after the follow ended (${terminal})`
+				: `ensureOnDisk waits for the close's write when sealed during the follow (${terminal})`;
+			it(name, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using scope = new AsyncDisposableStack();
+				const { storage, root, rootId, childFile, child, lost, storedAt } = await parentAndChild(db, scope);
+				// The write of the transcript where the follow moved it waits until the row lets it go on.
+				const release = Promise.withResolvers<void>();
+				let held: string | undefined;
+				const writeAtomic = storage.writeLinesAtomic.bind(storage);
+				const atomicWrites = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
+					if (file !== root && file !== childFile && file.endsWith(".jsonl")) {
+						held ??= file;
+						await release.promise;
+						if (terminal === "refused") throw new Error(REFUSAL);
+					}
+					await writeAtomic(file, lines, options);
+				});
+				scope.defer(() => atomicWrites.mockRestore());
+				scope.defer(() => release.resolve());
+
+				// The store only reports the parent's lease lost here, so the child's own key can take the entry: that key
+				// is under the lost lease, and only where the follow lands counts.
+				const landed = async () => (await storedAt(MARK)).filter(key => key !== childFile);
+
+				// The child learns that its parent's lease is lost and follows the parent, which goes on in no sibling
+				// here: the follow waits for one, then forks beside the parent.
+				lost.add(rootId);
+				child.isOwnedElsewhere();
+				child.appendMessage(userTurn(MARK));
+				const ensuring = child.ensureOnDisk();
+				const ensured = watch(ensuring);
+				// As a dispose does, while the follow still waits: seal for the close, then close.
+				child.seal();
+				// A late close starts only once the follow has ended: it found no sibling of the parent and forked beside
+				// it, and, sealed, left its publish to the close. Until the close runs nothing writes the entry.
+				let beforeClose: { ensured: string; stored: string[] } | undefined;
+				if (late) {
+					await until(() => child.getSessionFile() !== childFile, 20_000, { what: "the follow to fork" });
+					// Time for a call that does not wait for the close to settle (real time, as below).
+					await Bun.sleep(250);
+					beforeClose = { ensured: ensured.state, stored: await landed() };
+				}
+				const closing = child.close();
+				const closed = watch(closing);
+				await until(() => held !== undefined, 20_000, { what: "the close's write of the followed transcript" });
+				// Time for a call that does not wait for that write to settle: nothing signals that a call stays pending,
+				// and what it would wait on instead is the store's round trips, so only real time can show it.
+				await Bun.sleep(250);
+				const whileHeld = { ensured: ensured.state, closed: closed.state, stored: await landed() };
+				release.resolve();
+				await Promise.allSettled([ensuring, closing]);
+				const fork = child.getSessionFile() ?? "";
+				const settled = (state: string) => (state === "resolved" ? state : "rejected");
+				// If `beforeClose.ensured` or `whileHeld.ensured` is "resolved", ensureOnDisk returned while the entry was
+				// not stored where the follow lands.
+				expect({
+					beforeClose,
+					whileHeld,
+					followed: fork !== childFile,
+					heldWrite: held,
+					ensured: settled(ensured.state),
+					closed: settled(closed.state),
+					sameOutcome: ensured.state === closed.state,
+					stored: await landed(),
+				}).toEqual({
+					beforeClose: late ? { ensured: "pending", stored: [] } : undefined,
+					whileHeld: { ensured: "pending", closed: "pending", stored: [] },
+					followed: true,
+					heldWrite: fork,
+					ensured: terminal === "taken" ? "resolved" : "rejected",
+					closed: terminal === "taken" ? "resolved" : "rejected",
+					sameOutcome: true,
+					stored: terminal === "taken" ? [fork] : [],
+				});
+			});
+		}
+
+		// Another store's lease needs a lease row: SQLite's lease is an OS lock, which one process cannot contend.
+		it.skipIf(adapter === "sqlite")(
+			"flush resolves once its entries are stored while a later entry's follow runs",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using scope = new AsyncDisposableStack();
+				const { storage, parent, root, rootId, childFile, child, lost, storedAt } = await parentAndChild(db, scope);
+				const takeOver = await otherStore(db, scope, lost);
+				child.appendMessage(userTurn(MARK));
+				await child.flush();
+				// The child's follow waits to load its key under the parent's sibling until the row lets it go on. Held
+				// from before the takeover: the store tells every holder of the parent's lease of its loss, so the child
+				// may start following while the parent moves off, before the flush below.
+				const follows = holdFollowLoads(db, storage, childFile, scope);
+				// Another store takes the parent over, and the parent's next write moves it off to a sibling.
+				await takeOver(rootId, root);
+				const sibling = await moveParentOff(parent, root, "the parent's turn after the takeover");
+
+				const flushing = child.flush();
+				const flushed = watch(flushing);
+				// An entry appended while that flush runs starts the follow, unless the loss started it already: either
+				// way the flush's entry was stored before the follow found the parent's lease lost.
+				child.isOwnedElsewhere();
+				child.appendMessage(userTurn(LATER));
+				await until(() => follows.length > 0, 20_000, { what: "the follow to load the child's key" });
+				await until(() => flushed.state !== "pending", 5_000).catch(() => undefined);
+				// If `flushed` is "pending" here, the later entry's follow kept a flush waiting whose entries were stored.
+				const whileFollowing = { flushed: flushed.state, file: child.getSessionFile() };
+				for (const follow of follows) follow.release.resolve();
+				await flushing.catch(() => undefined);
+				await child.flush();
+				const moved = path.join(stemOf(sibling), "Worker.jsonl");
+				expect({
+					whileFollowing,
+					held: follows.map(follow => follow.file),
+					file: child.getSessionFile(),
+					mark: await storedAt(MARK),
+					later: await storedAt(LATER),
+				}).toEqual({
+					whileFollowing: { flushed: "resolved", file: childFile },
+					held: [moved],
+					file: moved,
+					mark: [childFile, moved].sort(),
+					later: [moved],
+				});
+			},
+		);
+
+		it.skipIf(adapter === "sqlite")(
+			"close waits for every follow a refused publish starts, past the fourth",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using scope = new AsyncDisposableStack();
+				const { storage, parent, root, rootId, childFile, child, lost, storedAt } = await parentAndChild(db, scope);
+				const takeOver = await otherStore(db, scope, lost);
+				// Each follow waits to load the child's key under the parent's newest sibling until the row lets it go on.
+				const follows = holdFollowLoads(db, storage, childFile, scope);
+
+				// Another store takes the parent over, and the parent moves off; the child notices, and its entry waits
+				// for the follow.
+				await takeOver(rootId, root);
+				let sibling = await moveParentOff(parent, root, "the parent's turn 1");
+				child.isOwnedElsewhere();
+				child.appendMessage(userTurn(MARK));
+				const closing = child.close();
+				const closed = watch(closing);
+				const keys: string[] = [];
+				for (let follow = 1; follow <= FOLLOWS; follow++) {
+					keys.push(path.join(stemOf(sibling), "Worker.jsonl"));
+					await until(() => follows.length >= follow || closed.state !== "pending", 20_000, {
+						what: `follow ${follow} to load the child's key`,
+					});
+					// A close that settled here stopped waiting for the follows.
+					if (closed.state !== "pending" || follow === FOLLOWS) break;
+					// The other store takes that sibling over too, and the parent moves off it again: the child's publish
+					// there is refused, which starts the next follow, and that follow finds the parent's newest sibling.
+					await takeOver(parent.getSessionId(), sibling);
+					sibling = await moveParentOff(parent, sibling, `the parent's turn ${follow + 1}`);
+					follows[follow - 1]?.release.resolve();
+				}
+				// Time for a close that stops waiting for the last follow to settle (real time, as above: nothing
+				// signals that the close goes on waiting).
+				await until(() => closed.state !== "pending", 3_000).catch(() => undefined);
+				// If `whileLastFollows.closed` is "resolved", the close returned while a follow still owed the entry.
+				const whileLastFollows = { closed: closed.state, follows: follows.length };
+				for (const follow of follows) follow.release.resolve();
+				await closing.catch(() => undefined);
+				const last = keys.at(-1);
+				if (last === undefined) throw new Error("the row recorded no follow key");
+				expect({
+					whileLastFollows,
+					held: follows.map(follow => follow.file),
+					closed: closed.state,
+					file: child.getSessionFile(),
+					stored: await storedAt(MARK),
+				}).toEqual({
+					whileLastFollows: { closed: "pending", follows: FOLLOWS },
+					held: keys,
+					closed: "resolved",
+					file: last,
+					stored: [last],
+				});
+			},
+		);
 	});
 }
