@@ -3670,8 +3670,7 @@ fn stage_trap_forks(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		.zip(stages.iter().position(|s| s.entry == entry))
 		.filter(|&(_, at)| at + 1 < stages.len())
 	else {
-		top_frame(vp).debug_pc = Some(pc);
-		return true;
+		return false;
 	};
 	let lastpipe = info.kind == SpawnKind::Pipeline && last_stage_here(k, cx, vp, &unit);
 	for stage in &stages[at + 1..] {
