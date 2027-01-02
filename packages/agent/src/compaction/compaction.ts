@@ -260,13 +260,12 @@ export const MAX_HANDOFF_TOKENS = 64_000;
 
 /**
  * Output cap of one handoff request: the model's own output limit, at most
- * {@link MAX_HANDOFF_TOKENS} and the caller's `room`, and never more than the window leaves after
- * the prompt, so a small local model is not refused for asking too much.
+ * {@link MAX_HANDOFF_TOKENS}, and never more than the window leaves after the prompt,
+ * so a small local model is not refused for asking too much.
  */
-function handoffMaxTokens(model: Model, context: Context, tokenizer: Tokenizer, room: number | undefined): number {
+function handoffMaxTokens(model: Model, context: Context, tokenizer: Tokenizer): number {
 	const declared = model.maxTokens && model.maxTokens > 0 ? model.maxTokens : MAX_HANDOFF_TOKENS;
-	const bounded = room !== undefined && Number.isFinite(room) && room > 0 ? Math.floor(room) : MAX_HANDOFF_TOKENS;
-	const requested = Math.min(declared, MAX_HANDOFF_TOKENS, bounded);
+	const requested = Math.min(declared, MAX_HANDOFF_TOKENS);
 	return fitOutputTokensToContextWindow(model, context, requested, tokenizer).maxTokens ?? requested;
 }
 
@@ -1318,11 +1317,6 @@ export interface HandoffFromContextOptions {
 	liveSession?: boolean;
 	/** How a request that failed for a temporary reason is sent again; unused on the {@link liveSession}. */
 	retry?: OneshotRetryOptions;
-	/**
-	 * Most output the caller has room for, such as what the compacted context leaves under its
-	 * trigger; the request asks for no more. Unset leaves the model's limit and {@link MAX_HANDOFF_TOKENS}.
-	 */
-	maxTokens?: number;
 }
 
 /**
@@ -1359,7 +1353,7 @@ export async function generateHandoffFromContext(
 	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
 	// `none` keeps the model from calling them.
 	const toolFreeTurn = isAnthropicMessagesModel(model);
-	const maxTokens = handoffMaxTokens(model, context, tokenizer, options.maxTokens);
+	const maxTokens = handoffMaxTokens(model, context, tokenizer);
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document, but far above any real one: without an explicit cap a

@@ -344,28 +344,6 @@ describe("handoff helpers", () => {
 		expect(sent).toBeGreaterThan(MAX_SUMMARY_TOKENS);
 	});
 
-	test("generateHandoffFromContext asks for no more than the caller's room", async () => {
-		const completeImpl = documentNeeding(1);
-		const send = (maxTokens: number | undefined) =>
-			generateHandoffFromContext(
-				handoffContext(),
-				{ ...openai, maxTokens: 128_000, contextWindow: 1_000_000 },
-				{
-					streamOptions: { apiKey: "test-key" },
-					completeImpl,
-					maxTokens,
-				},
-			);
-		await send(20_000);
-		await send(500_000);
-		await send(undefined);
-		expect(completeImpl.mock.calls.map(call => call[2].maxTokens)).toEqual([
-			20_000,
-			MAX_HANDOFF_TOKENS,
-			MAX_HANDOFF_TOKENS,
-		]);
-	});
-
 	test("generateHandoffFromContext keeps a conversation-shaped request's reasoning", async () => {
 		const completeImpl = vi.fn(
 			async (_model: unknown, _context: unknown, _options: { maxTokens?: number; reasoning?: Effort }) =>
