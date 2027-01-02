@@ -273,6 +273,19 @@ async function collectGarbage(done: () => boolean, rounds = 20): Promise<void> {
 	}
 }
 
+/**
+ * Run full collections until `done` holds, with a timer turn between them, for at most `ms` of real time. Bun can keep
+ * an object nothing refers to alive for about a second after a process has opened a few sessions, however many
+ * zero-length turns {@link collectGarbage} yields, so a wait for such an object's finalizer is bounded by time.
+ */
+async function collectGarbageWithin(done: () => boolean, ms: number): Promise<void> {
+	const deadline = performance.now() + ms;
+	while (!done() && performance.now() < deadline) {
+		Bun.gc(true);
+		await Bun.sleep(10);
+	}
+}
+
 /** Text longer than a persisted line keeps: a full write cuts it. */
 const UNCUT_TEXT = "y".repeat(600_000);
 const TRUNCATION_NOTICE = "[Session persistence truncated large content]";
@@ -841,9 +854,10 @@ describe("cold entry store", () => {
 			const [fd, target] = await opened();
 
 			const stillOpen = () => coldStoreDescriptors().get(fd) === target;
-			await collectGarbage(() => !stillOpen());
+			await collectGarbageWithin(() => !stillOpen(), 10_000);
 			expect(stillOpen()).toBe(false);
 		},
+		30_000,
 	);
 
 	it.skipIf(!HAS_PROC_FD)(
