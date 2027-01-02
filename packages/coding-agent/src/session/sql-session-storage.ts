@@ -6610,7 +6610,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						}
 						continue;
 					}
-					if (!this.#holds(claim)) continue;
+					if (claim.state !== "held") continue;
 					// A row that spent a first, short attempt goes to the back of the queue for one more with its
 					// share of what is left, behind the rows that have had no attempt yet.
 					if ((await waitFor(claim)) && (attempts.get(claim) ?? 0) < 2 && performance.now() < budgetEndsAt) {
@@ -6743,7 +6743,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			async (_transaction, answers) => ((answers.at(-2) ?? []) as unknown as unknown[]).length > 0,
 			{
 				statements: () => {
-					if (this.#holds(claim)) {
+					if (true) {
 						sent = true;
 						sending();
 						return lease.heartbeatWaitingText?.(this.#holder, [sessionId], boundMs()) ?? [];
