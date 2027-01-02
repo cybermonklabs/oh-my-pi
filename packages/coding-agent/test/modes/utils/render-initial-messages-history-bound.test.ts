@@ -2096,6 +2096,69 @@ describe("UiHelpers with a bounded transcript window", () => {
 		expect(totals("KEPT_REPLY_END")).toMatchObject({ input: 10, output: 1 });
 	});
 
+	/**
+	 * A background task call far back, its job running or not, then ten runs that each open at `start` (an
+	 * agent's card or a person's prompt) and end in one reply, a kept turn and a compaction, replayed with a
+	 * window of two stored messages. Returns the replay, the call, and the drawn view of a run's reply.
+	 */
+	async function replayAfterOldCall(job: boolean, start: "card" | "prompt", settings: Record<string, unknown> = {}) {
+		await initSettings({ "display.historyReplayMessages": 2 });
+		const manager = SessionManager.inMemory();
+		const call = "background-call";
+		// The old reply read much from the cache; each run's reply reads little and writes much.
+		const old = { ...ZERO_USAGE, input: 700_000, output: 7, cacheRead: 200_000, totalTokens: 900_007 };
+		const step = { ...ZERO_USAGE, input: 10, output: 1, cacheRead: 1_000, cacheWrite: 50_000, totalTokens: 51_011 };
+		manager.appendMessage({ role: "user", content: "START_BACKGROUND_END", timestamp: Date.now() });
+		const launch = { type: "toolCall" as const, id: call, name: "task", arguments: {} };
+		manager.appendMessage(reply("", { content: [launch], stopReason: "toolUse", usage: old }));
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: call,
+			toolName: "task",
+			isError: false,
+			content: [{ type: "text", text: "STILL_RUNNING_END" }],
+			details: { async: { state: "running", jobId: "job-0" } },
+			timestamp: Date.now(),
+		});
+		manager.appendMessage(reply("IT_RUNS_END"));
+		for (let index = 0; index < 10; index++) {
+			if (start === "card") card(manager, `STEP_${index}`);
+			else manager.appendMessage({ role: "user", content: `STEP_${index}_PROMPT_END`, timestamp: Date.now() });
+			manager.appendMessage(reply(`STEP_${index}_DONE_END`, { usage: step }));
+		}
+		const kept = manager.appendMessage({ role: "user", content: "KEPT_PROMPT_END", timestamp: Date.now() });
+		manager.appendMessage(reply("KEPT_REPLY_END", { usage: step }));
+		manager.appendCompaction("The older turns.", "compacted", kept, 1000);
+		const chat = liveChat(manager, settings);
+		Object.assign(chat.ctx.viewSession, {
+			getAsyncJobSnapshot: () => ({ running: job ? [{ id: "job-0", toolCallId: call }] : [] }),
+			activeToolExecutionUpdates: () => [],
+		});
+		await chat.ctx.renderInitialMessages();
+		const messages = chat.passes.at(-1)!.messages;
+		const firstRun = messages.find(
+			message =>
+				message.role === "assistant" &&
+				message.content.some(part => part.type === "text" && /^STEP_\d_DONE_END$/.test(part.text)),
+		);
+		const block = firstRun && chat.ctx.transcriptBlocks.get(firstRun);
+		const entry = block && chat.ctx.transcriptEntry(block);
+		if (entry?.kind !== "assistant") throw new Error("no drawn reply of a run");
+		return { chat, call, firstRun: entry.view };
+	}
+
+	it.each([true, false])(
+		"counts none of a running job's old reply in the totals of a run the window opens in at a card (job: %p)",
+		async job => {
+			const { chat, call, firstRun } = await replayAfterOldCall(job, "card");
+
+			// The call is drawn ahead of the window, its card parked, only while its job runs.
+			expect(chat.ctx.pendingTools.has(call)).toBe(job);
+			// The run's own reply: its input and cache writes, and its output.
+			expect(firstRun.turnUsage.peek()).toMatchObject({ input: 50_010, output: 1 });
+		},
+	);
+
 	it("does not mark a window clipped that opens at a person's prompt", async () => {
 		await initSettings({ "display.historyReplayMessages": 2 });
 		const { manager } = shortHistory();
