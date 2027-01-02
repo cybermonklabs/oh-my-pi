@@ -299,6 +299,8 @@ interface FakeServer {
 	blobs: Map<string, { content: Uint8Array; byteLen: number; createdMs: number }>;
 	/** Reference rows. */
 	refs: Array<{ path: string; sha256: string }>;
+	/** Whether the session table's `path` column has a nondeterministic collation that ignores letter case. */
+	ndPath: boolean;
 	/**
 	 * The UTF-8 bytes of the parts a part insert put under each path (a streamed full write's staging parts, an
 	 * append batch's), moved by a parts rename: what a streamed full write's swap reads back. A session's own
@@ -462,6 +464,13 @@ function answer(
 	// The store's look at the id table before it would make it: this login may make nothing there.
 	if (sql.startsWith("SELECT pg_catalog.has_schema_privilege(")) {
 		return reply([{ can_create: false, owns: false, indexed: server.ids }]);
+	}
+	// The read of a `path` column's nondeterministic collation, and a rename's comparison of its paths under it.
+	if (sql.startsWith("SELECT n.nspname::text AS schema, c.collname::text AS name ")) {
+		return reply(server.ndPath && table === "omp_session_files" ? [{ schema: "public", name: "path_ci" }] : []);
+	}
+	if (sql.startsWith("SELECT COALESCE((SELECT c.path FROM ")) {
+		return reply([{ same0: first.toLowerCase() === String(bound[1]).toLowerCase() }]);
 	}
 
 	// The index load: each session's path, time and size.
@@ -794,6 +803,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		refs: [],
 		partBytes: new Map(),
 		refuse: [],
+		ndPath: false,
 		...server,
 	};
 	const connections: Connection[] = [];
@@ -2266,6 +2276,23 @@ const OPERATIONS = {
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2$/, "write"],
 			[INSERT_REF, "write"],
 			[/^SELECT path FROM "public"\.omp_session_files WHERE path = \$1$/, "read"],
+		],
+	},
+	refuseRename: {
+		async drive(fake) {
+			// The session table's path column ignores letter case: a case-only rename is refused, another runs.
+			fake.server.ndPath = true;
+			const storage = await claiming(fake);
+			await expect(storage.renameNoReplace(FILE, FILE.toUpperCase())).rejects.toMatchObject({
+				name: "SessionRenameCollationError",
+			});
+			await storage.rename(FILE, MOVED);
+		},
+		sites: [
+			[
+				/^SELECT COALESCE\(\(SELECT c\.path FROM "public"\.omp_session_files AS c WHERE false\), CAST\(\$1 AS text\)\) = CAST\(\$2 AS text\) AS same0$/,
+				"read",
+			],
 		],
 	},
 	store: {
