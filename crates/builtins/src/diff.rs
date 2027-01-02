@@ -503,7 +503,6 @@ fn normalize_line<'a>(
 				.filter(|ch| !ch.is_whitespace())
 				.map(char::len_utf8)
 				.sum();
-			crate::held::check_limit(held.saturating_add(kept), limit)?;
 			let mut key = new_copy(kept, held, limit);
 			key.extend(norm.chars().filter(|ch| !ch.is_whitespace()));
 			norm = Cow::Owned(key);
