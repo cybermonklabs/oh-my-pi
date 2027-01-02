@@ -70,6 +70,8 @@ type RequestState = "idle" | "waiting" | "answering" | "ended";
  */
 export class ProviderSilence {
 	readonly #settings: Settings;
+	/** Each request is sent once: neither its provider nor a loop of ours sends it again. */
+	readonly #oneAttempt: boolean;
 	readonly #ended = new AbortController();
 	#limitMs = DEFAULT_REQUEST_SILENCE_MS + NEXT_MODEL_MS;
 	#spentMs = 0;
@@ -86,8 +88,9 @@ export class ProviderSilence {
 	/** By `provider/id`, the timeout of each model that let a whole request pass in silence. */
 	readonly #silentModels = new Map<string, AIError.StreamTimeoutError>();
 
-	constructor(settings: Settings) {
+	constructor(settings: Settings, oneAttempt = false) {
 		this.#settings = settings;
+		this.#oneAttempt = oneAttempt;
 	}
 
 	/** Whether the limit passed: each request from here on fails without being sent. */
@@ -101,8 +104,9 @@ export class ProviderSilence {
 	}
 
 	/** What a loop that sends the pass's requests again reports to this limit, and learns from it. */
-	retryOptions(): Required<Pick<OneshotRetryOptions, "providerRetried" | "onRetry">> {
+	retryOptions(): Required<Pick<OneshotRetryOptions, "providerRetried" | "onRetry">> & OneshotRetryOptions {
 		return {
+			...(this.#oneAttempt && { maxAttempts: 1 }),
 			providerRetried: failure => this.#repeatedByProvider.has(failure),
 			onRetry: info => {
 				if (!info.fromRetryHint) this.countPause(info.delayMs);
@@ -182,6 +186,7 @@ export class ProviderSilence {
 			const message = await send(
 				{
 					...options,
+					...(this.#oneAttempt && { maxHttpAttempts: 1 }),
 					signal: options.signal ? AbortSignal.any([options.signal, gaveUp.signal]) : gaveUp.signal,
 					connectTimeoutMs: CONNECT_TIMEOUT_MS,
 					beforeDispatch: () => {
