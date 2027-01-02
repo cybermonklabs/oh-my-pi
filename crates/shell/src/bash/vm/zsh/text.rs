@@ -608,13 +608,12 @@ pub struct QuoteOpts {
 
 /// zsh `MB_METACHARLENCONV` then `WC_ISPRINT`: the length of the
 /// character at `s[u..]` and whether it prints (with `mb`, a UTF-8
-/// character that is no control character; without, a printable ASCII
-/// byte).
+/// character `iswprint` accepts; without, a printable ASCII byte).
 fn printable_at(s: &[u8], u: usize, mb: bool) -> (usize, bool) {
 	let (n, wc) = mb_metacharlenconv(s, u, mb);
 	let printable = match wc {
 		Some(w) if w < 0x80 => u8::try_from(w).is_ok_and(isprint),
-		Some(w) if mb => char::from_u32(w).is_some_and(|c| !c.is_control()),
+		Some(w) if mb => crate::bash::vm::wctype::iswprint(w),
 		_ => false,
 	};
 	(n.max(1), printable)
@@ -858,14 +857,20 @@ pub fn quotestring_comma(s: &[u8], how: Qt, o: QuoteOpts, comma: bool) -> Vec<u8
 	v
 }
 
-/// zsh `nicechar` (single byte, not quotable): how `${(V)x}` shows `c`.
-fn nicechar(c: u8, out: &mut Vec<u8>) {
+/// zsh `nicechar` (single byte, not quotable): how `${(V)x}` shows `c`;
+/// with `print_eight` (`PRINT_EIGHT_BIT`) a byte above 0x7f stays as it
+/// is.
+fn nicechar(c: u8, print_eight: bool, out: &mut Vec<u8>) {
 	let mut c = c;
 	if isprint(c) {
 		push_char(out, c);
 		return;
 	}
 	if c & 0x80 != 0 {
+		if print_eight {
+			push_char(out, c);
+			return;
+		}
 		out.extend_from_slice(b"\\M-");
 		c &= 0x7f;
 		if isprint(c) {
@@ -888,8 +893,9 @@ fn nicechar(c: u8, out: &mut Vec<u8>) {
 /// zsh `nicedupstring`: every character of `s` shown visibly
 /// (`${(V)x}`); with `mb` (zsh `mb_niceformat`) a printable UTF-8
 /// character stays as it is, another becomes `^X`, `\uXXXX` or
-/// `\UXXXXXXXX` (zsh `wcs_nicechar`).
-pub fn nicedupstring(s: &[u8], mb: bool) -> Vec<u8> {
+/// `\UXXXXXXXX` (zsh `wcs_nicechar`). With `print_eight`
+/// (`PRINT_EIGHT_BIT`) a character or byte above 0x7f stays as it is.
+pub fn nicedupstring(s: &[u8], mb: bool, print_eight: bool) -> Vec<u8> {
 	let mut out = Vec::with_capacity(s.len());
 	let mut i = 0;
 	while i < s.len() {
@@ -898,14 +904,14 @@ pub fn nicedupstring(s: &[u8], mb: bool) -> Vec<u8> {
 			&& let (n, Some(ch)) = mb_char_at(s, i, true)
 		{
 			let code = u32::from(ch);
-			if !ch.is_control() {
+			if crate::bash::vm::wctype::iswprint(code) || (code >= 0x80 && print_eight) {
 				out.extend_from_slice(span(s, i, i + n));
 			} else if code >= 0x10000 {
 				out.extend_from_slice(format!("\\U{code:08x}").as_bytes());
 			} else if code >= 0x100 {
 				out.extend_from_slice(format!("\\u{code:04x}").as_bytes());
 			} else {
-				nicechar(u8::try_from(code).unwrap_or(b'?'), &mut out);
+				nicechar(u8::try_from(code).unwrap_or(b'?'), print_eight, &mut out);
 			}
 			i += n;
 			continue;
@@ -915,7 +921,7 @@ pub fn nicedupstring(s: &[u8], mb: bool) -> Vec<u8> {
 		} else {
 			char_at(s, i)
 		};
-		nicechar(c, &mut out);
+		nicechar(c, print_eight, &mut out);
 		i += charlen(s, i, false);
 	}
 	out

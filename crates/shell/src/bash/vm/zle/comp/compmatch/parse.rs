@@ -3,12 +3,13 @@
 //! strings it builds (`mb_patmatchrange`, `mb_patmatchindex`,
 //! `pattern_range_to_string`).
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use bstr::BString;
 
 use super::{CHR_INVALID, PP_RANGE, class_env, mb_metacharlenconv};
 use crate::bash::{
+	diag::zchar,
 	pattern::zsh::{mb_class, metacharinc, pp_name, range_type},
 	syntax::zsh::tok::{self, META},
 	vm::zle::comp::types::{Cmatcher, Cpattern, cmatcher_flags as cmf},
@@ -26,6 +27,28 @@ const PP_FIRST: u8 = 1;
 /// zsh `PP_LAST`.
 const PP_LAST: u8 = 19;
 
+/// A message of [`parse_cmatcher`], as zsh's `zwarnnam` text (its
+/// `Display`; a `%c` through [`zchar`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warning {
+	/// Fixed text.
+	Text(&'static str),
+	/// The warning "unknown match specification character", with the character.
+	UnknownSpec(u8),
+	/// The warning "invalid pattern character", with the character.
+	BadPatternChar(u8),
+}
+
+impl fmt::Display for Warning {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match *self {
+			Self::Text(t) => f.write_str(t),
+			Self::UnknownSpec(c) => write!(f, "unknown match specification character `{}'", zchar(c)),
+			Self::BadPatternChar(c) => write!(f, "invalid pattern character `{}'", zchar(c)),
+		}
+	}
+}
+
 /// zsh `parse_cmatcher`: parse the matcher spec `s`. `Ok(None)` for an
 /// empty spec; `Err(())` is zsh's `pcm_err`. zsh prints its messages
 /// with `zwarnnam(name, …)`; they go to `warn` (without the name), which
@@ -34,7 +57,7 @@ const PP_LAST: u8 = 19;
 pub fn parse_cmatcher(
 	name: Option<&[u8]>,
 	s: &[u8],
-	warn: &mut dyn FnMut(&[u8]),
+	warn: &mut dyn FnMut(Warning),
 ) -> Result<Option<Arc<Cmatcher>>, ()> {
 	let mut out: Vec<Cmatcher> = Vec::new();
 	macro_rules! warnn {
@@ -90,27 +113,24 @@ pub fn parse_cmatcher(
 			b'M' => cmf::LINE,
 			b'x' => 0,
 			ch => {
-				let mut m = b"unknown match specification character `".to_vec();
-				m.push(ch);
-				m.push(b'\'');
-				warnn!(&m);
+				warnn!(Warning::UnknownSpec(ch));
 				return Err(());
 			},
 		};
 		if a(i + 1) != b':' {
-			warnn!(b"missing `:'");
+			warnn!(Warning::Text("missing `:'"));
 			return Err(());
 		}
 		if a(i) == b'x' {
 			if a(i + 2) != 0 && !inblank(a(i + 2)) {
-				warnn!(b"unexpected pattern following x: specification");
+				warnn!(Warning::Text("unexpected pattern following x: specification"));
 				return Err(());
 			}
 			return Ok(finish(out));
 		}
 		i += 2;
 		if a(i) == 0 {
-			warnn!(b"missing patterns");
+			warnn!(Warning::Text("missing patterns"));
 			return Err(());
 		}
 		let mut err = false;
@@ -128,11 +148,11 @@ pub fn parse_cmatcher(
 				a(i) == 0
 			};
 			if bad {
-				warnn!(if both {
-					b"missing right anchor"
+				warnn!(Warning::Text(if both {
+					"missing right anchor"
 				} else {
-					b"missing line pattern"
-				});
+					"missing line pattern"
+				}));
 				return Err(());
 			}
 		}
@@ -164,11 +184,11 @@ pub fn parse_cmatcher(
 				i += 1;
 				a(i) == 0
 			}) {
-			warnn!(b"missing right anchor");
+			warnn!(Warning::Text("missing right anchor"));
 			return Err(());
 		} else if fl & cmf::RIGHT == 0 || fl2 != 0 {
 			if a(i) == 0 {
-				warnn!(b"missing word pattern");
+				warnn!(Warning::Text("missing word pattern"));
 				return Err(());
 			}
 			i += 1;
@@ -185,7 +205,7 @@ pub fn parse_cmatcher(
 				return Err(());
 			}
 			if a(i) == 0 {
-				warnn!(b"missing word pattern");
+				warnn!(Warning::Text("missing word pattern"));
 				return Err(());
 			}
 			i += 1;
@@ -194,7 +214,7 @@ pub fn parse_cmatcher(
 		let mut wl = 0;
 		if a(i) == b'*' {
 			if fl & (cmf::LEFT | cmf::RIGHT) == 0 {
-				warnn!(b"need anchor for `*'");
+				warnn!(Warning::Text("need anchor for `*'"));
 				return Err(());
 			}
 			word = Vec::new();
@@ -208,7 +228,7 @@ pub fn parse_cmatcher(
 		} else {
 			word = parse_pattern(name, s, &mut i, &mut wl, 0, &mut err, warn);
 			if word.is_empty() && line.is_empty() && !err {
-				warnn!(b"need non-empty word or line pattern");
+				warnn!(Warning::Text("need non-empty word or line pattern"));
 				return Err(());
 			}
 		}
@@ -240,7 +260,7 @@ fn parse_pattern(
 	lp: &mut i32,
 	e: u8,
 	err: &mut bool,
-	warn: &mut dyn FnMut(&[u8]),
+	warn: &mut dyn FnMut(Warning),
 ) -> Vec<Cpattern> {
 	let a = |i: usize| tok::at(s, i);
 	let _ = name;
@@ -254,7 +274,7 @@ fn parse_pattern(
 			*i = end;
 			if a(*i) == 0 {
 				*err = true;
-				warn(b"unterminated character class");
+				warn(Warning::Text("unterminated character class"));
 				return Vec::new();
 			}
 			*i += 1;
@@ -264,10 +284,7 @@ fn parse_pattern(
 			*i += 1;
 		} else if matches!(ch, b'*' | b'(' | b')' | b'=') {
 			*err = true;
-			let mut m = b"invalid pattern character `".to_vec();
-			m.push(ch);
-			m.push(b'\'');
-			warn(&m);
+			warn(Warning::BadPatternChar(ch));
 			return Vec::new();
 		} else {
 			if ch == b'\\' && a(*i + 1) != 0 {

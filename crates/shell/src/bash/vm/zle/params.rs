@@ -6,13 +6,16 @@
 //! widget function it runs: they exist only while shell code runs for the
 //! line editor ([`visible`]); otherwise the names are ordinary parameters.
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Editor, Zle, from_line, modflags, thingy::Kind, to_line, wflags};
-use crate::bash::vm::{
-	expand::{Expander, Stop, X},
-	proc::Vproc,
-	zsh::params::{PValue, PmFlags, parse_int},
+use crate::bash::{
+	diag::{bformat, raw},
+	vm::{
+		expand::{Expander, Stop, X},
+		proc::Vproc,
+		zsh::params::{PValue, PmFlags, parse_int},
+	},
 };
 
 /// One ZLE special (zsh `zleparams[]`), plus zsh/zleparameter's two.
@@ -592,8 +595,8 @@ fn set_register(zle: &mut Zle, name: &[u8], value: &[u8]) -> X<()> {
 		[c @ b'a'..=b'z'] => usize::from(c - b'a'),
 		[c @ b'0'..=b'9'] => 26 + usize::from(c - b'0'),
 		_ => {
-			let msg = format!("invalid zle register: {}", name.as_bstr());
-			return Err(Stop::Fail(crate::bash::diag::Diag::Usage { msg: msg.into() }));
+			let msg = bformat!("invalid zle register: {}", raw(&name));
+			return Err(Stop::Fail(crate::bash::diag::Diag::Usage { msg }));
 		},
 	};
 	zle.vibuf[idx] =

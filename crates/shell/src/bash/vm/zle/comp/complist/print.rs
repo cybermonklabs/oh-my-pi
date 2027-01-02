@@ -280,10 +280,9 @@ fn zwcwidth(c: Option<u32>, multibyte: bool, print_eight: bool) -> i32 {
 	if w < 0 && print_eight { 1 } else { w }
 }
 
-/// zsh `WC_ISPRINT`.
+/// zsh `WC_ISPRINT` (`iswprint`).
 fn wc_isprint(c: char) -> bool {
-	let c = u32::from(c);
-	(0x20..0x7f).contains(&c) || c >= 0xa0
+	crate::bash::vm::wctype::iswprint(u32::from(c))
 }
 
 /// zsh `wcs_nicechar_sel(c, &width, &swide, 0)`: the visible form of
@@ -1847,8 +1846,14 @@ impl P<'_> {
 				}
 			}
 			if !self.dolist(ml) {
-				let cs =
-					Charset { utf8: self.e.utf8, print_eight: self.e.print_eight, ..Charset::default() };
+				// zsh `printfmt` steps by `MB_METACHARLENCONV`, which reads
+				// `MULTIBYTE`.
+				let cs = Charset {
+					utf8: self.e.multibyte,
+					locale_utf8: self.e.utf8,
+					print_eight: self.e.print_eight,
+					..Charset::default()
+				};
 				let n = compresult::printfmt_in(disp, 0, None, false, cols, cs);
 				self.l().mlprinted = n;
 				return Ok(0);

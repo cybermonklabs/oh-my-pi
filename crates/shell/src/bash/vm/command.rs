@@ -28,7 +28,7 @@ use super::{
 	xtrace,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::{EventData, NodeKind, RedirKind, ResolvedKind, WaitKey, assign_preview},
 	fd::{FdOrigin, FdRef},
 	fs::StatKind,
@@ -1520,7 +1520,7 @@ fn cat_stdin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Opti
 		Err(key) => return Some(Flow::Block(key)),
 		Ok(ProbeResult::Bytes(Ok(text))) => text,
 		Ok(ProbeResult::Bytes(Err(msg))) if probe::over_input_limit(k, &msg) => {
-			k.diag(cx, vp, line, Diag::Usage { msg: format!("{msg}").into() });
+			k.diag(cx, vp, line, Diag::Usage { msg: bformat!("{msg}", msg = raw(&msg)) });
 			let s = st(vp);
 			s.status = 1;
 			s.stage = Stage::Finish;
@@ -1852,21 +1852,24 @@ fn trace(
 		let append = assigns.get(i).is_some_and(|a| a.append);
 		// bash traces a compound value as the parser kept it: the
 		// elements as written, `$'…'` already single-quoted
-		// (`metas=(\| ' ' '<TAB>')`, `n=($@)`).
+		// (`metas=(\| ' ' '<TAB>')`, `n=($@)`), a CTLESC before each
+		// `\x01` and `\x7f` byte (`xtrace::ctlesc`).
 		if let Some(AssignVal::Array(elems)) = assigns.get(i).map(|a| &a.value) {
 			body.extend_from_slice(name);
 			body.extend_from_slice(if append { b"+=(" } else { b"=(" });
+			let mut text = Vec::new();
 			for (j, e) in elems.iter().enumerate() {
 				if j > 0 {
-					body.push(b' ');
+					text.push(b' ');
 				}
 				if let Some(key) = e.key {
-					body.push(b'[');
-					body.extend_from_slice(&parsed_source(exec::word_source(unit, key)));
-					body.extend_from_slice(if e.append { b"]+=" } else { b"]=" });
+					text.push(b'[');
+					text.extend_from_slice(&parsed_source(exec::word_source(unit, key)));
+					text.extend_from_slice(if e.append { b"]+=" } else { b"]=" });
 				}
-				body.extend_from_slice(&parsed_source(exec::word_source(unit, e.value)));
+				text.extend_from_slice(&parsed_source(exec::word_source(unit, e.value)));
 			}
+			body.extend_from_slice(&xtrace::ctlesc(&text));
 			body.push(b')');
 			lines.push(body);
 			continue;
@@ -2817,11 +2820,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				return None;
 			}
 			let (msg, status) = if dir {
-				(format!("{name}: cannot execute: Is a directory"), 126)
+				(bformat!("{}: cannot execute: Is a directory", raw(&name)), 126)
 			} else {
-				(format!("{name}: not found"), 127)
+				(bformat!("{}: not found", raw(&name)), 127)
 			};
-			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() }.by("exec"));
+			k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));
 			let s = st(vp);
 			s.status = status;
 			s.stage = Stage::Output;
@@ -3531,7 +3534,7 @@ fn zsh_restricted_external(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line
 	let Some(what) = what else {
 		return false;
 	};
-	let msg = format!("{what}: restricted").into();
+	let msg = bformat!("{}: restricted", raw(&what));
 	k.diag(cx, vp, line, Diag::Usage { msg });
 	let s = st(vp);
 	s.status = 1;
@@ -3663,9 +3666,10 @@ fn zsh_funcnest(
 	let msg = "maximum nested function level reached; increase FUNCNEST?";
 	let diag = Diag::Usage { msg: msg.into() };
 	let bytes = crate::bash::diag::render_zsh(&diag, crate::bash::diag::ZshSite {
-		prefix: name,
-		line:   zline,
-		utf8:   false,
+		prefix:      name,
+		line:        zline,
+		utf8:        false,
+		print_eight: false,
 	});
 	vp.out
 		.push_back(super::proc::PendingWrite::new(2, bytes.into()));
@@ -3714,7 +3718,9 @@ fn autoload(
 		Ok(missing) => {
 			let d = match missing {
 				FpFound::Dump(dump) => super::builtins::zsh_zcompile::word_code_only(&dump),
-				_ => Diag::Usage { msg: format!("{name}: function definition file not found").into() },
+				_ => Diag::Usage {
+					msg: bformat!("{name}: function definition file not found", name = raw(&name)),
+				},
 			};
 			k.diag(cx, vp, line, d);
 			let s = st(vp);
@@ -3799,8 +3805,8 @@ fn ksh_autoload(
 	});
 	let Some(body) = lowered else {
 		let what =
-			format!("ksh-style autoloaded definition of {} that cannot be lowered", BStr::new(name));
-		k.diag(cx, vp, line, Diag::Unsupported { what: what.into() });
+			bformat!("ksh-style autoloaded definition of {} that cannot be lowered", raw(name));
+		k.diag(cx, vp, line, Diag::Unsupported { what });
 		return fail(vp);
 	};
 	// The file's definition replaces the stub (a file that defines nothing
@@ -3886,7 +3892,12 @@ fn parse_autoload(
 					.chain([(e.line, e.bash_msg())])
 				{
 					let diag = Diag::Syntax { msg: msg.into() };
-					let site = crate::bash::diag::ZshSite { prefix: name, line, utf8: false };
+					let site = crate::bash::diag::ZshSite {
+						prefix: name,
+						line,
+						utf8: false,
+						print_eight: false,
+					};
 					bytes.extend_from_slice(&crate::bash::diag::render_zsh(&diag, site));
 				}
 				vp.out.push_back(PendingWrite::new(2, bytes.into()));
@@ -4146,9 +4157,9 @@ pub fn define_autoloaded(
 		ir::function_from_source_at(&src, mode, feat, 0)
 	});
 	let Some(f) = f else {
-		let what = format!("autoloaded definition of {} that cannot be lowered", BStr::new(name));
+		let what = bformat!("autoloaded definition of {} that cannot be lowered", raw(name));
 		let line = exec::current_line(vp);
-		k.diag(cx, vp, line, Diag::Unsupported { what: what.into() });
+		k.diag(cx, vp, line, Diag::Unsupported { what });
 		return false;
 	};
 	// A deferred body (no ops yet) is only persisted: `load_unit` lowers it
@@ -4598,8 +4609,8 @@ pub fn start_math_call(
 				(*unit, *mode, sticky.clone(), file.clone(), *attrs)
 			},
 			Ok(_) => {
-				let msg = format!("no such function: {name}");
-				k.diag(cx, vp, line, Diag::BadMathExpr { msg: msg.into() });
+				let msg = bformat!("no such function: {}", raw(&name));
+				k.diag(cx, vp, line, Diag::BadMathExpr { msg });
 				return Flow::Discard(1);
 			},
 			Err(err) => {
@@ -5086,6 +5097,50 @@ pub(super) fn builtin_zsh_stop(
 	flow
 }
 
+/// Why zsh's `exec` options stopped the command.
+enum ZshExecError {
+	/// zsh's message.
+	Text(&'static str),
+	/// `unknown exec flag -%c`.
+	Flag(u8),
+}
+
+/// zsh `execcmd_exec`'s `BINF_EXEC` loop: `exec`'s options in `argv`
+/// (`-a NAME`, `-aNAME`, `-c`, `-l`; `--` ends them) into `how`; the index
+/// of the first word after them. Every option word needs a word after it.
+fn zsh_exec_flags(argv: &[BString], how: &mut ExecAs) -> Result<usize, ZshExecError> {
+	const NO_COMMAND: ZshExecError = ZshExecError::Text("exec requires a command to execute");
+	let mut i = 1;
+	while let Some(a) = argv.get(i).filter(|a| a.len() >= 2 && a[0] == b'-') {
+		i += 1;
+		if i >= argv.len() {
+			return Err(NO_COMMAND);
+		}
+		if a.as_slice() == b"--" {
+			break;
+		}
+		for (j, &c) in a.iter().enumerate().skip(1) {
+			match c {
+				b'a' if j + 1 < a.len() => {
+					how.argv0 = Some(BString::from(&a[j + 1..]));
+					break;
+				},
+				b'a' => {
+					if i + 1 >= argv.len() {
+						return Err(ZshExecError::Text("exec flag -a requires a parameter"));
+					}
+					how.argv0 = Some(argv[i].clone());
+					i += 1;
+				},
+				b'c' => how.clear_env = true,
+				b'l' => how.login = true,
+				_ => return Err(ZshExecError::Flag(c)),
+			}
+		}
+	}
+	Ok(i)
+}
+
 /// `exec [-cl] [-a name] [command [arg …]]`: without a command its
 /// redirections stay in effect; with one, the command (an external, found
 /// on `PATH`) replaces the shell, which exits with its status.
@@ -5096,43 +5151,70 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 	let mut how = ExecAs::default();
 	let mut i = 1;
 	let mut bad = None;
-	'words: while let Some(a) = argv.get(i) {
-		if a.as_slice() == b"--" {
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	if zsh {
+		match zsh_exec_flags(&argv, &mut how) {
+			Ok(n) => i = n,
+			Err(e) => {
+				// zsh `zerr`: the command does not run (`errflag`).
+				let d = match e {
+					ZshExecError::Text(msg) => Diag::Usage { msg: msg.into() },
+					ZshExecError::Flag(c) => {
+						let (utf8, print_eight) = k.zsh_nice_mode(cx.store, vp);
+						let msg = crate::bash::diag::shown(
+							utf8,
+							print_eight,
+							format_args!("unknown exec flag -{}", crate::bash::diag::zchar_meta(c)),
+						);
+						Diag::ZshShown { msg }
+					},
+				};
+				k.diag(cx, vp, line, d);
+				let s = st(vp);
+				s.argv = argv;
+				s.status = 1;
+				return Some(Flow::Discard(1));
+			},
+		}
+	} else {
+		'words: while let Some(a) = argv.get(i) {
+			if a.as_slice() == b"--" {
+				i += 1;
+				break;
+			}
+			if a.len() < 2 || a[0] != b'-' {
+				break;
+			}
 			i += 1;
-			break;
-		}
-		if a.len() < 2 || a[0] != b'-' {
-			break;
-		}
-		i += 1;
-		for (j, &c) in a.iter().enumerate().skip(1) {
-			match c {
-				b'c' => how.clear_env = true,
-				b'l' => how.login = true,
-				b'a' => {
-					let name = if j + 1 < a.len() {
-						Some(BString::from(&a[j + 1..]))
-					} else {
-						let next = argv.get(i).cloned();
-						i += 1;
-						next
-					};
-					if name.is_none() {
-						bad = Some("-a: option requires an argument".to_owned());
+			for (j, &c) in a.iter().enumerate().skip(1) {
+				match c {
+					b'c' => how.clear_env = true,
+					b'l' => how.login = true,
+					b'a' => {
+						let name = if j + 1 < a.len() {
+							Some(BString::from(&a[j + 1..]))
+						} else {
+							let next = argv.get(i).cloned();
+							i += 1;
+							next
+						};
+						if name.is_none() {
+							bad = Some(BString::from("-a: option requires an argument"));
+							break 'words;
+						}
+						how.argv0 = name;
+						continue 'words;
+					},
+					_ => {
+						bad = Some(bformat!("-{}: invalid option", raw(&[c])));
 						break 'words;
-					}
-					how.argv0 = name;
-					continue 'words;
-				},
-				_ => {
-					bad = Some(format!("-{}: invalid option", char::from(c)));
-					break 'words;
-				},
+					},
+				}
 			}
 		}
 	}
 	if let Some(msg) = bad {
-		let text = k.render_diag(cx, vp, line, &Diag::Usage { msg: msg.into() }.by("exec"));
+		let text = k.render_diag(cx, vp, line, &Diag::Usage { msg }.by("exec"));
 		let s = st(vp);
 		s.argv = argv;
 		s.writes.push_back(PendingWrite::new(2, text.into()));
@@ -5152,9 +5234,8 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		s.stage = Stage::Output;
 		return None;
 	};
-	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	if zsh && state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false) {
-		let msg = format!("{name}: restricted").into();
+		let msg = bformat!("{}: restricted", raw(&name));
 		k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));
 		let s = st(vp);
 		s.argv = argv;
@@ -6396,7 +6477,9 @@ fn run_script_file(
 		Ok(ProbeResult::Bytes(Ok(head))) => head,
 		Ok(ProbeResult::Bytes(Err(msg))) => {
 			let name = st(vp).argv[0].clone();
-			k.diag(cx, vp, line, Diag::Usage { msg: format!("{name}: {msg}").into() });
+			k.diag(cx, vp, line, Diag::Usage {
+				msg: bformat!("{name}: {msg}", name = raw(&name), msg = raw(&msg)),
+			});
 			let s = st(vp);
 			s.status = 126;
 			s.stage = Stage::Finish;
@@ -6422,7 +6505,9 @@ fn run_script_file(
 			Ok(ProbeResult::Bytes(Ok(text))) => text,
 			Ok(ProbeResult::Bytes(Err(msg))) => {
 				let name = st(vp).argv[0].clone();
-				k.diag(cx, vp, line, Diag::Usage { msg: format!("{name}: {msg}").into() });
+				k.diag(cx, vp, line, Diag::Usage {
+					msg: bformat!("{name}: {msg}", name = raw(&name), msg = raw(&msg)),
+				});
 				let s = st(vp);
 				s.status = 126;
 				s.stage = Stage::Finish;
@@ -6857,19 +6942,24 @@ fn zsh_refused(
 		};
 		match interp {
 			Some(interp) => {
-				format!("{pth}: bad interpreter: {interp}: {}", super::redir::zsh_errno(&err))
+				bformat!(
+					"{}: bad interpreter: {}: {}",
+					raw(&pth),
+					raw(&interp),
+					super::redir::zsh_errno(&err)
+				)
 			},
-			None => format!("{}: {name}", super::redir::zsh_errno(&err)),
+			None => bformat!("{}: {}", super::redir::zsh_errno(&err), raw(&name)),
 		}
 	} else if enoexec {
 		st(vp).target = Some(Target::Script(path.clone()));
 		return None;
 	} else if names_path(k, &name) {
-		format!("{}: {name}", super::redir::zsh_errno(&err))
+		bformat!("{}: {}", super::redir::zsh_errno(&err), raw(&name))
 	} else {
-		format!("command not found: {name}")
+		bformat!("command not found: {}", raw(&name))
 	};
-	k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
+	k.diag(cx, vp, line, Diag::Usage { msg });
 	let s = st(vp);
 	s.status = status;
 	s.stage = Stage::Output;

@@ -26,7 +26,7 @@ mod generate;
 
 use std::collections::BTreeMap;
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 pub use generate::{CcRun, cleanup, compcall, compctlread, loaded, make};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,7 @@ use super::{
 	computil::{atoi, load, rembslash, save},
 };
 use crate::bash::{
+	diag::{self, bformat},
 	pattern::zsh::{haswilds, remnulargs, tokenize},
 	store::{KeyBuf, MiscKey},
 	syntax::zsh::tok::{self, at, metafy, unmetafy, untokenize},
@@ -421,7 +422,7 @@ fn flag_arg(
 		p.set(*a, ARGV_END);
 		Some(v)
 	} else if !p.has(*a + 1) {
-		ctx.usage(format!("{expected} after -{}", char::from(p.ch(*a, 0))));
+		ctx.usage(bformat!("{expected} after -{}", diag::raw(&[p.ch(*a, 0)])));
 		None
 	} else {
 		*a += 1;
@@ -472,6 +473,14 @@ fn get_compctl<'s>(
 			p.words[*a].off += 1;
 			p.ch(*a, 0) != 0
 		} {
+			// zsh reads a metafied letter as the byte it stands for.
+			if p.ch(*a, 0) == tok::META {
+				let w = &mut p.words[*a];
+				w.off += 1;
+				if let Some(b) = w.buf.get_mut(w.off) {
+					*b ^= 32;
+				}
+			}
 			let c = p.ch(*a, 0);
 			let m = &mut cct.cc;
 			match c {
@@ -511,7 +520,10 @@ fn get_compctl<'s>(
 						p.set(*a, ARGV_END);
 						v
 					} else if !p.has(*a + 1) {
-						ctx.usage(format!("retry specification expected after -{}", char::from(c)));
+						ctx.usage_shown(format_args!(
+							"retry specification expected after -{}",
+							diag::zchar(c)
+						));
 						return Err(());
 					} else {
 						*a += 1;
@@ -525,17 +537,17 @@ fn get_compctl<'s>(
 						b'-' => cc2::PATCONT,
 						b'x' => cc2::DEFCONT,
 						other => {
-							ctx.usage(format!(
+							ctx.usage_shown(format_args!(
 								"invalid retry specification character `{}'",
-								show(&[other])
+								diag::zchar(other)
 							));
 							return Err(());
 						},
 					};
 					if spec.len() > 1 {
-						ctx.usage(format!(
+						ctx.usage(bformat!(
 							"too many retry specification characters: `{}'",
-							show(&spec[1..])
+							diag::raw(&show(&spec[1..]))
 						));
 						return Err(());
 					}
@@ -594,11 +606,11 @@ fn get_compctl<'s>(
 						*a += 1;
 						cct.cc.hnum = atoi(&p.from(*a, 0)) as i32;
 					} else {
-						ctx.usage(format!("number expected after -{}", char::from(c)));
+						ctx.usage_shown(format_args!("number expected after -{}", diag::zchar(c)));
 						return Err(());
 					}
 					if !p.has(*a + 1) {
-						ctx.usage(format!("missing pattern after -{}", char::from(p.ch(*a, 0))));
+						ctx.usage(bformat!("missing pattern after -{}", diag::raw(&[p.ch(*a, 0)])));
 						return Err(());
 					}
 					*a += 1;
@@ -640,7 +652,7 @@ fn get_compctl<'s>(
 				},
 				b'x' => {
 					if !p.has(*a + 1) {
-						ctx.usage(format!("condition expected after -{}", char::from(c)));
+						ctx.usage_shown(format_args!("condition expected after -{}", diag::zchar(c)));
 						return Err(());
 					}
 					if first {
@@ -660,7 +672,7 @@ fn get_compctl<'s>(
 						*a -= 1;
 						ready = 1;
 					} else {
-						ctx.usage(format!("bad option: -{}", show(&[c])));
+						ctx.usage_shown(format_args!("bad option: -{}", diag::zchar(c)));
 						return Err(());
 					}
 				},
@@ -799,12 +811,15 @@ fn parse_cond(ctx: &mut Ctx<'_, '_>, word: Vec<u8>) -> Result<Vec<Vec<Cond>>, ()
 			b'R' => cct::RANGEPAT,
 			other => {
 				let code = if other == 0 { Vec::new() } else { vec![other] };
-				ctx.usage(format!("unknown condition code: {}", show(&code)));
+				ctx.usage(bformat!("unknown condition code: {}", diag::raw(&show(&code))));
 				return Err(());
 			},
 		};
 		if g(&s, t + 1) != b'[' {
-			ctx.usage(format!("expected condition after condition code: {}", show(&[g(&s, t)])));
+			ctx.usage(bformat!(
+				"expected condition after condition code: {}",
+				diag::raw(&show(&[g(&s, t)]))
+			));
 			return Err(());
 		}
 		t += 1;
@@ -1017,17 +1032,17 @@ fn cc_assign<'s>(
 
 /// zsh `parse_cmatcher(name, s) != pcm_err`, its warnings reported.
 fn valid_cmatcher(ctx: &mut Ctx<'_, '_>, s: &[u8]) -> bool {
-	let mut msgs: Vec<Vec<u8>> = Vec::new();
-	let ok = parse_cmatcher(Some(ctx.name.as_bytes()), s, &mut |m| msgs.push(m.to_vec())).is_ok();
+	let mut msgs = Vec::new();
+	let ok = parse_cmatcher(Some(ctx.name.as_bytes()), s, &mut |m| msgs.push(m)).is_ok();
 	for m in msgs {
-		ctx.usage(show(&m));
+		ctx.usage_shown(format_args!("{m}"));
 	}
 	ok
 }
 
 /// A message argument: raw bytes for the terminal.
-fn show(s: &[u8]) -> String {
-	unmetafy(s).to_str_lossy().into_owned()
+fn show(s: &[u8]) -> Vec<u8> {
+	unmetafy(s)
 }
 
 /// zsh `compctl_name_pat`: a command name argument is a pattern
@@ -1414,7 +1429,7 @@ fn bin_compctl(ctx: &mut Ctx<'_, '_>, st: &mut State, args: &[BString]) -> R {
 					},
 					Err(name) => name,
 				};
-				ctx.usage(format!("no compctl defined for {}", show(&shown)));
+				ctx.usage(bformat!("no compctl defined for {}", diag::raw(&show(&shown))));
 				ret = 1;
 			}
 		}

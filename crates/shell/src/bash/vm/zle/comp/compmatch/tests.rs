@@ -7,9 +7,7 @@ use crate::bash::vm::zle::comp::types::{Cmlist, cmatcher_flags as f};
 
 fn parse(s: &str) -> (Result<Option<Arc<Cmatcher>>, ()>, Vec<String>) {
 	let mut w = Vec::new();
-	let r = parse_cmatcher(Some(b"compadd"), s.as_bytes(), &mut |m: &[u8]| {
-		w.push(String::from_utf8_lossy(m).into_owned());
-	});
+	let r = parse_cmatcher(Some(b"compadd"), s.as_bytes(), &mut |m: Warning| w.push(m.to_string()));
 	(r, w)
 }
 

@@ -13,7 +13,7 @@ use super::{
 	zsh_args::{Ops, zerr, zx},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	vm::zsh::{math::Number, params},
 };
 
@@ -530,7 +530,7 @@ pub fn strftime(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	if let Some(s) = &scalar
 		&& !params::isident(s, params::wide_idents_ctx(ctx))
 	{
-		ctx.usage(format!("not an identifier: {}", s.as_bstr()));
+		ctx.usage(bformat!("not an identifier: {}", raw(&s)));
 		return done(1);
 	}
 	let Some(fmt) = args.first() else {
@@ -552,15 +552,15 @@ pub fn strftime(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		Some(a) => {
 			let secs = match strtoul(a) {
 				Strtoul::Invalid => {
-					ctx.usage(format!("{}: invalid argument", a.as_bstr()));
+					ctx.usage(bformat!("{}: invalid argument", raw(&a)));
 					return done(1);
 				},
 				Strtoul::Range => {
-					ctx.usage(format!("{}: result too large", a.as_bstr()));
+					ctx.usage(bformat!("{}: result too large", raw(&a)));
 					return done(1);
 				},
 				Strtoul::Ok(_, true) => {
-					ctx.usage(format!("{}: invalid decimal number", a.as_bstr()));
+					ctx.usage(bformat!("{}: invalid decimal number", raw(&a)));
 					return done(1);
 				},
 				Strtoul::Ok(v, false) => v as i64,
@@ -574,18 +574,18 @@ pub fn strftime(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 						.or_else(|| digits.strip_prefix(b"+"))
 						.unwrap_or(digits);
 					ctx.diag(Diag::Warning {
-						msg: format!("number truncated after {d} digits: {}", digits.as_bstr()).into(),
+						msg: bformat!("number truncated after {d} digits: {}", raw(&digits)),
 					});
 					// zsh then reports the `errno` the warning's output left.
-					ctx.usage(format!("{}: inappropriate ioctl for device", n.as_bstr()));
+					ctx.usage(bformat!("{}: inappropriate ioctl for device", raw(&n)));
 					return done(1);
 				}
 				if n.is_empty() || rest {
-					ctx.usage(format!("{}: invalid decimal number", n.as_bstr()));
+					ctx.usage(bformat!("{}: invalid decimal number", raw(&n)));
 					return done(1);
 				}
 				if !(0..=999_999_999).contains(&v) {
-					ctx.usage(format!("{}: invalid nanosecond value", n.as_bstr()));
+					ctx.usage(bformat!("{}: invalid nanosecond value", raw(&n)));
 					return done(1);
 				}
 				v
@@ -598,7 +598,7 @@ pub fn strftime(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let (off, abbr) = local_zone(ctx, tz, secs);
 	let Some(tm) = Tm::new(secs, off, abbr) else {
 		let a = args.get(1).map_or_else(BString::default, Clone::clone);
-		ctx.usage(format!("{}: unable to convert to time", a.as_bstr()));
+		ctx.usage(bformat!("{}: unable to convert to time", raw(&a)));
 		return done(1);
 	};
 	let locale = match zx(ctx, |ex| {
@@ -650,8 +650,7 @@ fn reverse(
 		match crate::sys::langinfo::strptime(&locale, fmt, input) {
 			None => {
 				ctx.diag(Diag::Unsupported {
-					what: format!("strftime -r in locale `{}' on this platform", locale.as_bstr())
-						.into(),
+					what: bformat!("strftime -r in locale `{}' on this platform", raw(&locale)),
 				});
 				return done(1);
 			},

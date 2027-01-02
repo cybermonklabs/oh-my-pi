@@ -4,10 +4,11 @@
 //! The record holds the stack top first, without the current directory:
 //! entry `i` is `DIRSTACK[i + 1]` and `~(i + 1)`.
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Ctx, R, dir, done, io::invalid_number, number};
 use crate::bash::{
+	diag::{bformat, raw},
 	store::{Key, KeyBuf, Record, StateStore, StoreError},
 	vm::{Kernel, proc::Vproc, state},
 };
@@ -124,7 +125,7 @@ fn stack_error(ctx: &mut Ctx<'_, '_>, len: usize, arg: &[u8]) {
 	if len == 0 {
 		ctx.usage("directory stack empty");
 	} else {
-		ctx.usage(format!("{}: directory stack index out of range", arg.as_bstr()));
+		ctx.usage(bformat!("{}: directory stack index out of range", raw(&arg)));
 	}
 }
 
@@ -139,7 +140,7 @@ fn index_arg(ctx: &mut Ctx<'_, '_>, word: &[u8], usage: &[u8]) -> Result<i64, i3
 
 /// An invalid option with the usage line.
 fn bad_option(ctx: &mut Ctx<'_, '_>, word: &[u8], usage: &[u8]) -> R {
-	ctx.usage(format!("{}: invalid option", word.as_bstr()));
+	ctx.usage(bformat!("{}: invalid option", raw(&word)));
 	ctx.out_fd(2, usage);
 	done(2)
 }
@@ -342,7 +343,7 @@ pub fn popd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			plus = word[0] == b'+';
 			which_word = word;
 		} else if !word.is_empty() {
-			ctx.usage(format!("{}: invalid argument", word.as_bstr()));
+			ctx.usage(bformat!("{}: invalid argument", raw(&word)));
 			ctx.out_fd(2, POPD_USAGE);
 			return done(2);
 		} else {

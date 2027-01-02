@@ -10,13 +10,16 @@
 //! ([`crate::bash::Resolved::SelfShell`]) the same way, so both start their
 //! shell from one description.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
-use bstr::{BStr, BString};
+use bstr::{BStr, BString, ByteSlice};
 
 use crate::bash::{
+	diag::raw,
 	ids::{Dialect, ModeId},
 	store::{OptId, OptKind},
+	syntax::zsh::tok,
+	vm::zsh_quote,
 	zshopt::ZshOpt,
 };
 
@@ -147,13 +150,13 @@ pub struct ShellArgs {
 #[derive(Debug, thiserror::Error)]
 pub enum InvocationError {
 	/// An unknown `--long` option (the usage follows).
-	#[error("{arg}: invalid option")]
+	#[error("{arg}: invalid option", arg = raw(.arg))]
 	InvalidLong {
 		/// The argument as given.
 		arg: BString,
 	},
 	/// An unknown option letter (the usage follows).
-	#[error("{}{}: invalid option", char::from(*.sign), char::from(*.letter))]
+	#[error("{}{}: invalid option", raw(std::slice::from_ref(.sign)), raw(std::slice::from_ref(.letter)))]
 	InvalidFlag {
 		/// `-` or `+`.
 		sign:   u8,
@@ -168,7 +171,7 @@ pub enum InvocationError {
 	},
 	/// `-o name` for an unknown `set -o` name (bash's builtin error, with
 	/// line 0 and the shell as the command).
-	#[error("line 0: {shell}: {name}: invalid option name")]
+	#[error("line 0: {shell}: {name}: invalid option name", shell = raw(.shell), name = raw(.name))]
 	InvalidSetName {
 		/// `argv[0]`.
 		shell: BString,
@@ -176,7 +179,7 @@ pub enum InvocationError {
 		name:  BString,
 	},
 	/// `-O name` for an unknown shopt name.
-	#[error("line 0: {name}: invalid shell option name")]
+	#[error("line 0: {name}: invalid shell option name", name = raw(.name))]
 	InvalidShoptName {
 		/// The name given.
 		name: BString,
@@ -193,8 +196,64 @@ pub enum InvocationError {
 	#[error("{msg}")]
 	Zsh {
 		/// zsh's message.
-		msg: String,
+		msg: ZshMsg,
 	},
+}
+
+/// zsh's message for a command line it rejects (`zerr` in `parseopts`):
+/// `head`, then `arg` as `%s` shows it (`nicezputs`: by the locale and
+/// `PRINT_EIGHT_BIT`), then `tail`.
+#[derive(Debug)]
+pub struct ZshMsg {
+	head:        BString,
+	arg:         Option<BString>,
+	tail:        &'static str,
+	print_eight: bool,
+}
+
+impl ZshMsg {
+	/// A message without an argument.
+	fn text(head: &'static str) -> Self {
+		Self { head: head.into(), arg: None, tail: "", print_eight: false }
+	}
+
+	/// `head`, argument `arg` (`%s`), `tail`.
+	fn arg(head: &'static str, arg: &[u8], tail: &'static str, print_eight: bool) -> Self {
+		Self { head: head.into(), arg: Some(arg.into()), tail, print_eight }
+	}
+
+	/// `bad option: -%c`: `%c` is `wcs_nicechar` of the byte as a C
+	/// `char`, whatever the locale. zsh metafies its arguments before it
+	/// reads them, so a byte it keeps as a token comes to the option loop as
+	/// `Meta`.
+	fn bad_letter(c: u8, print_eight: bool) -> Self {
+		let c = if tok::is_meta(c) { tok::META } else { c };
+		let mut head = BString::from("bad option: -");
+		zsh_quote::nicechar_signed(c, print_eight, &mut head);
+		Self { head, arg: None, tail: "", print_eight }
+	}
+
+	/// The message in a locale whose character set is UTF-8 (`utf8`) or
+	/// not.
+	pub fn render(&self, utf8: bool) -> Vec<u8> {
+		let mut out = self.head.to_vec();
+		if let Some(arg) = &self.arg {
+			let cs = zsh_quote::Charset {
+				locale_utf8: utf8,
+				print_eight: self.print_eight,
+				..Default::default()
+			};
+			out.extend_from_slice(&zsh_quote::niceformat(arg, false, cs));
+		}
+		out.extend_from_slice(self.tail.as_bytes());
+		out
+	}
+}
+
+impl fmt::Display for ZshMsg {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fmt::Display::fmt(self.render(true).as_bstr(), f)
+	}
 }
 
 impl InvocationError {
@@ -211,17 +270,29 @@ impl InvocationError {
 	}
 
 	/// The complete stderr text: `NAME: message`, plus the usage after an
-	/// invalid option.
-	pub fn render(&self, shell_name: &[u8]) -> Vec<u8> {
+	/// invalid option. bash writes the arguments' bytes as they are; zsh
+	/// shows them by the new shell's locale, UTF-8 (`utf8`) or not.
+	pub fn render(&self, shell_name: &[u8], utf8: bool) -> Vec<u8> {
 		let mut out = Vec::with_capacity(64);
 		out.extend_from_slice(shell_name);
 		out.extend_from_slice(b": ");
-		out.extend_from_slice(self.to_string().as_bytes());
+		match self {
+			Self::Zsh { msg } => out.extend_from_slice(&msg.render(utf8)),
+			_ => out.extend_from_slice(&crate::bash::diag::bytes_of(self)),
+		}
 		out.push(b'\n');
 		if matches!(self, Self::InvalidLong { .. } | Self::InvalidFlag { .. }) {
 			out.extend_from_slice(&usage(shell_name));
 		}
 		out
+	}
+
+	/// [`Self::render`] by the locale of the environment whose variables
+	/// `get` reads (`LC_ALL`, `LC_CTYPE`, `LANG`), as the new shell starts
+	/// with it.
+	pub fn render_env(&self, shell_name: &[u8], get: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
+		use crate::bash::vm::locale;
+		self.render(shell_name, locale::charset_env(get) == locale::Charset::Utf8)
 	}
 }
 
@@ -304,7 +375,9 @@ impl ShellArgs {
 			Some(b"--emulate") => Some((
 				argv
 					.get(2)
-					.ok_or_else(|| InvocationError::Zsh { msg: "--emulate: argument required".into() })?
+					.ok_or_else(|| InvocationError::Zsh {
+						msg: ZshMsg::text("--emulate: argument required"),
+					})?
 					.as_slice(),
 				3,
 			)),
@@ -499,6 +572,17 @@ impl ShellArgs {
 		Ok(a)
 	}
 
+	/// Whether the zsh options set so far turn `PRINT_EIGHT_BIT` on: zsh's
+	/// messages read it at once.
+	fn print_eight(&self) -> bool {
+		self
+			.zsh_options
+			.iter()
+			.rev()
+			.find(|(o, _)| *o == ZshOpt::Printeightbit)
+			.is_some_and(|&(_, on)| on)
+	}
+
 	/// zsh 5.9 `parseargs`/`parseopts` for a shell starting in zsh-dialect
 	/// `mode`; `argv[first..]` are the arguments after `--emulate`.
 	fn parse_zsh(
@@ -507,7 +591,7 @@ impl ShellArgs {
 		mode: ModeId,
 		first: usize,
 	) -> Result<Self, InvocationError> {
-		let zerr = |msg: String| InvocationError::Zsh { msg };
+		let zerr = |msg: ZshMsg| InvocationError::Zsh { msg };
 		let mut a = Self {
 			shell_name: argv0.clone(),
 			dollar0: argv0.clone(),
@@ -555,7 +639,7 @@ impl ShellArgs {
 						return Ok(a);
 					},
 					b"emulate" => {
-						return Err(zerr("--emulate: must precede other options".into()));
+						return Err(zerr(ZshMsg::text("--emulate: must precede other options")));
 					},
 					_ => {
 						let name: Vec<u8> = long
@@ -563,7 +647,7 @@ impl ShellArgs {
 							.map(|&ch| if ch == b'-' { b'_' } else { ch })
 							.collect();
 						let (opt, inv) = ZshOpt::lookup(&name).ok_or_else(|| {
-							zerr(format!("no such option: {}", String::from_utf8_lossy(&name)))
+							zerr(ZshMsg::arg("no such option: ", &name, "", a.print_eight()))
 						})?;
 						a.zsh_options.push((opt, on != inv));
 						i += 1;
@@ -589,29 +673,31 @@ impl ShellArgs {
 						} else {
 							let next_arg = argv
 								.get(next)
-								.ok_or_else(|| zerr("string expected after -o".into()))?
+								.ok_or_else(|| zerr(ZshMsg::text("string expected after -o")))?
 								.to_vec();
 							next += 1;
 							next_arg
 						};
 						let (opt, inv) = ZshOpt::lookup(&name).ok_or_else(|| {
-							zerr(format!("no such option: {}", String::from_utf8_lossy(&name)))
+							zerr(ZshMsg::arg("no such option: ", &name, "", a.print_eight()))
 						})?;
 						a.zsh_options.push((opt, on != inv));
 						break;
 					},
 					ch if ch.is_ascii_whitespace() => {
 						if !arg[at..].iter().all(u8::is_ascii_whitespace) {
-							return Err(zerr(format!(
-								"bad option string: '{}'",
-								String::from_utf8_lossy(arg)
+							return Err(zerr(ZshMsg::arg(
+								"bad option string: '",
+								arg,
+								"'",
+								a.print_eight(),
 							)));
 						}
 						break;
 					},
 					_ => {
 						let (opt, inv) = ZshOpt::letter(ch, mode)
-							.ok_or_else(|| zerr(format!("bad option: -{}", char::from(ch))))?;
+							.ok_or_else(|| zerr(ZshMsg::bad_letter(ch, a.print_eight())))?;
 						let value = on != inv;
 						match opt {
 							ZshOpt::Interactive => a.interactive = value,
@@ -630,7 +716,7 @@ impl ShellArgs {
 		if command {
 			let (cmd, rest) = rest
 				.split_first()
-				.ok_or_else(|| zerr("string expected after -c".into()))?;
+				.ok_or_else(|| zerr(ZshMsg::text("string expected after -c")))?;
 			a.input = Input::Command(cmd.clone());
 			if let Some((name, args)) = rest.split_first() {
 				a.dollar0 = name.clone();
@@ -1160,7 +1246,7 @@ mod tests {
 
 	fn err(words: &[&str]) -> String {
 		let e = ShellArgs::parse(&argv(words)).expect_err("rejected");
-		String::from_utf8(e.render(b"/x/bash")).expect("utf-8")
+		String::from_utf8(e.render(b"/x/bash", true)).expect("utf-8")
 	}
 
 	// bash 5.3.20: `bash -c 'echo $0' a b` → `$0` = a, `$1` = b.

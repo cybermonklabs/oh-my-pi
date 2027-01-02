@@ -17,7 +17,7 @@ use bstr::BString;
 
 use super::{Ctx, R, done, zsh_args::Ops};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	vm::proc::{Probe, ProbeResult},
 };
 
@@ -27,13 +27,13 @@ pub fn clone(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 	let tty = &args[0];
 	let exists = ctx.probe(Probe::Stat { path: tty.clone(), follow: true })?;
 	if !matches!(exists, ProbeResult::Stat(Some(_))) {
-		ctx.usage(format!("{tty}: no such file or directory"));
+		ctx.usage(bformat!("{tty}: no such file or directory", tty = raw(&tty)));
 		return done(1);
 	}
 	// zsh opens it `O_RDWR`.
 	let rw = ctx.probe(Probe::Access { path: tty.clone(), mode: 1 | 2 })?;
 	if !matches!(rw, ProbeResult::Ok(true)) {
-		ctx.usage(format!("{tty}: permission denied"));
+		ctx.usage(bformat!("{tty}: permission denied", tty = raw(&tty)));
 		return done(1);
 	}
 	ctx.diag(Diag::Unsupported {

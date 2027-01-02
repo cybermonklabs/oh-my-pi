@@ -15,6 +15,7 @@ use super::{
 };
 use crate::bash::{
 	ControlHandle, Platform,
+	diag::{bformat, raw},
 	signal::{SigTarget, Signal},
 	store::{JobOrigin, JobState},
 	vm::{
@@ -90,7 +91,7 @@ pub fn getjob(ctx: &mut Ctx<'_, '_>, word: &[u8], posix: bool) -> Option<u32> {
 				.and_then(|d| d.parse::<u32>().ok())
 				.filter(|&n| n > 0 && ctx.vp.jobs.get(n).is_some());
 			if found.is_none() && !posix {
-				ctx.usage(format!("%{}: no such job", s.as_bstr()));
+				ctx.usage(bformat!("%{}: no such job", raw(&s)));
 			}
 			found
 		},
@@ -104,7 +105,7 @@ pub fn getjob(ctx: &mut Ctx<'_, '_>, word: &[u8], posix: bool) -> Option<u32> {
 				.find(|j| j.text.find(needle).is_some())
 				.map(|j| j.number);
 			if found.is_none() && !posix {
-				ctx.usage(format!("job not found: {}", s.as_bstr()));
+				ctx.usage(bformat!("job not found: {}", raw(&s)));
 			}
 			found
 		},
@@ -116,7 +117,7 @@ pub fn getjob(ctx: &mut Ctx<'_, '_>, word: &[u8], posix: bool) -> Option<u32> {
 fn by_name(ctx: &mut Ctx<'_, '_>, name: &[u8], posix: bool) -> Option<u32> {
 	let found = findjobnam(ctx.vp, name);
 	if found.is_none() && !posix {
-		ctx.usage(format!("job not found: {}", name.as_bstr()));
+		ctx.usage(bformat!("job not found: {}", raw(&name)));
 	}
 	found
 }

@@ -1,10 +1,11 @@
 //! `compquote`: quote parameter values for the current quoting context
 //! (computil.c `bin_compquote`).
 
-use bstr::{BStr, BString};
+use bstr::BString;
 
 use super::{fin, gate, px, quote_opts};
 use crate::bash::{
+	diag::{bformat, raw},
 	syntax::zsh::tok::metafy,
 	vm::{
 		builtins::{Ctx, R, done, zsh_args::Ops},
@@ -52,7 +53,7 @@ pub fn compquote(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			continue;
 		};
 		let Some(mut v) = v else {
-			ctx.usage(format!("unknown parameter: {}", BStr::new(name)));
+			ctx.usage(bformat!("unknown parameter: {}", raw(name)));
 			continue;
 		};
 		match v.pm.flags.type_bits() {
@@ -74,7 +75,7 @@ pub fn compquote(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				let mut w = params::Value::of(v.pm.clone());
 				px(ctx, &mut failed, |ex| w.setarrvalue(ex, new))?;
 			},
-			_ => ctx.usage(format!("invalid parameter type: {}", BStr::new(name))),
+			_ => ctx.usage(bformat!("invalid parameter type: {}", raw(name))),
 		}
 	}
 	fin(0, failed)

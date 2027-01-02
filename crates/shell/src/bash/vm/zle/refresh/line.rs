@@ -6,8 +6,8 @@ use xutf::{Utf8Decoder, Utf8Step};
 
 use super::{
 	Cap, Elem, Line, N_SPECIAL_HIGHLIGHTS, R, TXT_ATTR_ON_MASK, TXT_MULTIWORD_MASK, WEOF, ZR_CR,
-	ZR_NL, ZR_SP, ZR_ZR, Zattr, at, ctrl_char, is_basechar, is_combining, iswcntrl, off_from_on,
-	put, wcwidth, zr_strlen, ztrlen,
+	ZR_NL, ZR_SP, ZR_ZR, Zattr, at, ctrl_char, is_basechar, is_combining, iswcntrl, iswprint,
+	off_from_on, put, wcwidth, zr_strlen, ztrlen,
 };
 use crate::bash::syntax::zsh::tok::{INPAR, META, OUTPAR, is_meta};
 
@@ -715,7 +715,7 @@ impl R<'_, '_> {
 			let c = tmpline[t0];
 			if c == '\t' {
 				vsiz = (vsiz | 7) + 2;
-			} else if wcwidth(c) > 0 {
+			} else if iswprint(c) && wcwidth(c) > 0 {
 				vsiz += wcwidth(c);
 				if self.i.combiningchars && is_basechar(c) {
 					while t0 + 1 < tmpll && is_combining(tmpline[t0 + 1]) {
@@ -757,7 +757,7 @@ impl R<'_, '_> {
 				put(&mut vbuf, vp, Elem { chr: u32::from(b'\\'), atr: all_on });
 				put(&mut vbuf, vp + 1, Elem { chr: u32::from(b'n'), atr: all_on | all_off });
 				vp += 2;
-			} else if wcwidth(c) > 0 {
+			} else if iswprint(c) && wcwidth(c) > 0 {
 				let mut width = wcwidth(c);
 				let mut ichars = 1;
 				if self.i.combiningchars && is_basechar(c) {

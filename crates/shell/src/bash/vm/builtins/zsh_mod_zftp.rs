@@ -31,7 +31,7 @@ use self::io::{Fail, SockInfo, XferSpec};
 pub use self::io::{ZftpAns, ZftpLive, ZftpOp};
 use super::{Control, Ctx, Need, Outcome, R, done, zsh_args::zx, zsh_mod_tcp as tcp};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw, zchar},
 	event::EventData,
 	store::{Attrs, KeyBuf, MiscKey, Record, Var, VarValue},
 	syntax::zsh::tok::metafy,
@@ -411,9 +411,19 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 	}
 
 	/// zsh `zwarnnam(name, msg)`.
-	fn warn(&mut self, name: &str, msg: impl Into<String>) -> Z<()> {
-		let msg: String = msg.into();
-		let d = Diag::Usage { msg: msg.into() }.by(name.to_owned());
+	fn warn(&mut self, name: &str, msg: impl Into<BString>) -> Z<()> {
+		self.warn_diag(name, Diag::Usage { msg: msg.into() })
+	}
+
+	/// zsh `zwarnnam(name, …)` of a message with a `%c`, as zsh writes it.
+	fn warn_shown(&mut self, name: &str, args: std::fmt::Arguments<'_>) -> Z<()> {
+		let msg = self.ctx.zsh_shown(args);
+		self.warn_diag(name, Diag::ZshShown { msg })
+	}
+
+	/// `NAME: <d>` on stderr, in order with the builtin's output.
+	fn warn_diag(&mut self, name: &str, d: Diag) -> Z<()> {
+		let d = d.by(name.to_owned());
 		let bytes = self
 			.ctx
 			.k
@@ -742,7 +752,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 			return Ok(6);
 		}
 		if self.st.lastcode == 120 {
-			let msg = format!("delay expected, waiting: {}", self.st.lastmsg.to_str_lossy());
+			let msg = bformat!("delay expected, waiting: {}", raw(&self.st.lastmsg));
 			self.warn("zftp", msg)?;
 			return self.getmsg();
 		}
@@ -822,7 +832,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 			let addr = match addr {
 				Ok(a) => a,
 				Err(what) => {
-					self.warn(name, format!("bad response to {what}: {}", msg.to_str_lossy()))?;
+					self.warn(name, bformat!("bad response to {what}: {}", raw(&msg)))?;
 					self.closedata()?;
 					return Ok(None);
 				},
@@ -1253,7 +1263,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 		let Some(&(cname, fun, min, max, flags)) =
 			CMDS.iter().find(|c| c.0.as_bytes() == cnam.as_slice())
 		else {
-			self.warn("zftp", format!("no such subcommand: {}", cnam.to_str_lossy()))?;
+			self.warn("zftp", bformat!("no such subcommand: {}", raw(&cnam)))?;
 			return Ok(1);
 		};
 		let n = args.len();
@@ -1306,8 +1316,8 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 					b'P' => {},
 					b'D' => self.st.prefs |= PF_DUMB,
 					_ => {
-						let msg = format!("preference {} not recognized", char::from(c));
-						self.warn("zftp", msg)?;
+						self
+							.warn_shown("zftp", format_args!("preference {} not recognized", zchar(c)))?;
 					},
 				}
 			}
@@ -1370,7 +1380,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 					(BString::from(&rest[..e]), BString::from(&rest[e + 1..]))
 				},
 				_ => {
-					self.warn(name, format!("Invalid host format: {}", rest.to_str_lossy()))?;
+					self.warn(name, bformat!("Invalid host format: {}", raw(&rest)))?;
 					return Ok(1);
 				},
 			}
@@ -1411,7 +1421,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 			},
 		};
 		let Some(tcp_port) = service else {
-			self.warn(name, format!("Can't find port for service `{}'", portnam.to_str_lossy()))?;
+			self.warn(name, bformat!("Can't find port for service `{}'", raw(&portnam)))?;
 			return Ok(1);
 		};
 		// No talking to the server yet.
@@ -1435,7 +1445,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 					if v6 {
 						continue;
 					}
-					self.warn(name, format!("host not found: {}", hostnam.to_str_lossy()))?;
+					self.warn(name, bformat!("host not found: {}", raw(&hostnam)))?;
 					return Ok(1);
 				},
 			};
@@ -1516,7 +1526,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 	fn open_timeout(&mut self, name: &str, socket: bool) -> Z<i32> {
 		match self.getsparam("ZFTP_HOST")? {
 			Some(h) if !h.is_empty() => {
-				self.warn(name, format!("timeout connecting to {}", h.to_str_lossy()))?;
+				self.warn(name, bformat!("timeout connecting to {}", raw(&h)))?;
 			},
 			_ => self.warn(name, "timeout on host name lookup")?,
 		}
@@ -1767,7 +1777,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 		} else if let Some(s) = args.first() {
 			let nt = s.first().copied().unwrap_or(0).to_ascii_uppercase();
 			if s.len() > 1 || !matches!(nt, b'A' | b'B' | b'I') {
-				self.warn(name, format!("transfer type {} not recognised", s.to_str_lossy()))?;
+				self.warn(name, bformat!("transfer type {} not recognised", raw(&s)))?;
 				return Ok(1);
 			}
 			if nt == b'B' { b'I' } else { nt }
@@ -1804,7 +1814,7 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 		}
 		let nt = s.first().copied().unwrap_or(0);
 		if s.len() > 1 || !matches!(nt, b'S' | b'B') {
-			self.warn(name, format!("transfer mode {} not recognised", s.to_str_lossy()))?;
+			self.warn(name, bformat!("transfer mode {} not recognised", raw(&s)))?;
 			return Ok(1);
 		}
 		let cmd = [b'M', b'O', b'D', b'E', b' ', nt, b'\r', b'\n'];

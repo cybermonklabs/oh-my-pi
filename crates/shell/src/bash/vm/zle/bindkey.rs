@@ -20,6 +20,7 @@ use super::{
 	keymap::{Bind, Keymap, Keymaps, MapOrigin, UnlinkError, default_main_vi},
 };
 use crate::bash::{
+	diag::{self, bformat},
 	store::Attrs,
 	syntax::zsh::tok,
 	vm::{
@@ -70,15 +71,15 @@ impl Fmt {
 	}
 
 	/// A `%s` of a zsh warning (`nicezputs`).
-	fn arg(self, s: &[u8]) -> String {
-		String::from_utf8_lossy(&self.nice(s)).into_owned()
+	fn arg(self, s: &[u8]) -> BString {
+		self.nice(s).into()
 	}
 }
 
 /// What `bindkey` printed and warned, in order.
 enum Ev {
 	Out(Vec<u8>),
-	Warn(String),
+	Warn(BString),
 }
 
 /// The output of one `bindkey` run.
@@ -104,8 +105,8 @@ impl Report {
 	}
 
 	/// zsh `zwarnnam(name, …)`.
-	fn warn(&mut self, msg: String) {
-		self.ev.push(Ev::Warn(msg));
+	fn warn(&mut self, msg: impl Into<BString>) {
+		self.ev.push(Ev::Warn(msg.into()));
 	}
 }
 
@@ -255,17 +256,17 @@ fn run(
 	if let Some(i) = op
 		&& OPNS[i + 1..].iter().any(|o| ops.isset(o.0))
 	{
-		rep.warn("incompatible operation selection options".into());
+		rep.warn("incompatible operation selection options");
 		return 1;
 	}
 	let (o, selp, min, max) = op.map_or((0, true, 0, None), |i| OPNS[i]);
 	let n = b"evaM".iter().filter(|&&c| ops.isset(c)).count();
 	if !selp && n != 0 {
-		rep.warn(format!("keymap cannot be selected with -{}", char::from(o)));
+		rep.warn(bformat!("keymap cannot be selected with -{}", diag::raw(&[o])));
 		return 1;
 	}
 	if n > 1 {
-		rep.warn("incompatible keymap selection options".into());
+		rep.warn("incompatible keymap selection options");
 		return 1;
 	}
 
@@ -283,7 +284,7 @@ fn run(
 			b"main"
 		};
 		let Some(id) = kms.open(kmname) else {
-			rep.warn(format!("no such keymap `{}'", fmt.arg(kmname)));
+			rep.warn(bformat!("no such keymap `{}'", diag::raw(&fmt.arg(kmname))));
 			return 1;
 		};
 		if ops.isset(b'e') || ops.isset(b'v') {
@@ -312,11 +313,11 @@ fn run(
 
 	// Check the number of arguments.
 	if args.len() < min {
-		rep.warn(format!("not enough arguments for -{}", char::from(o)));
+		rep.warn(bformat!("not enough arguments for -{}", diag::raw(&[o])));
 		return 1;
 	}
 	if max.is_some_and(|m| args.len() > m) {
-		rep.warn(format!("too many arguments for -{}", char::from(o)));
+		rep.warn(bformat!("too many arguments for -{}", diag::raw(&[o])));
 		return 1;
 	}
 
@@ -348,7 +349,7 @@ fn lsmaps(kms: &Keymaps, args: &[BString], long: bool, rep: &mut Report) -> i32 
 			if kms.exists(a) {
 				listmap(kms, a, long, rep);
 			} else {
-				rep.warn(format!("no such keymap: `{}'", rep.fmt.arg(a)));
+				rep.warn(bformat!("no such keymap: `{}'", diag::raw(&rep.fmt.arg(a))));
 				ret = 1;
 			}
 		}
@@ -394,11 +395,11 @@ fn del(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 		match Arc::make_mut(kms).unlink(a, false) {
 			Ok(()) => {},
 			Err(UnlinkError::Protected) => {
-				rep.warn(format!("keymap name `{}' is protected", rep.fmt.arg(a)));
+				rep.warn(bformat!("keymap name `{}' is protected", diag::raw(&rep.fmt.arg(a))));
 				ret = 1;
 			},
 			Err(UnlinkError::NoSuchKeymap) => {
-				rep.warn(format!("no such keymap `{}'", rep.fmt.arg(a)));
+				rep.warn(bformat!("no such keymap `{}'", diag::raw(&rep.fmt.arg(a))));
 				ret = 1;
 			},
 		}
@@ -410,11 +411,11 @@ fn del(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 fn link(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 	let (from, to) = (&args[0], &args[1]);
 	let Some(id) = kms.open(from) else {
-		rep.warn(format!("no such keymap `{}'", rep.fmt.arg(from)));
+		rep.warn(bformat!("no such keymap `{}'", diag::raw(&rep.fmt.arg(from))));
 		return 1;
 	};
 	if Arc::make_mut(kms).link(id, to, false).is_err() {
-		rep.warn(format!("keymap name `{}' is protected", rep.fmt.arg(to)));
+		rep.warn(bformat!("keymap name `{}' is protected", diag::raw(&rep.fmt.arg(to))));
 		return 1;
 	}
 	0
@@ -424,13 +425,13 @@ fn link(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 fn new(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 	let name = &args[0];
 	if kms.immortal(name) {
-		rep.warn(format!("keymap name `{}' is protected", rep.fmt.arg(name)));
+		rep.warn(bformat!("keymap name `{}' is protected", diag::raw(&rep.fmt.arg(name))));
 		return 1;
 	}
 	let copy = match args.get(1) {
 		Some(old) => {
 			let Some(id) = kms.open(old) else {
-				rep.warn(format!("no such keymap `{}'", rep.fmt.arg(old)));
+				rep.warn(bformat!("no such keymap `{}'", diag::raw(&rep.fmt.arg(old))));
 				return 1;
 			};
 			Some(id)
@@ -438,7 +439,7 @@ fn new(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 		None => None,
 	};
 	if Arc::make_mut(kms).create(name, copy, false).is_err() {
-		rep.warn(format!("keymap name `{}' is protected", rep.fmt.arg(name)));
+		rep.warn(bformat!("keymap name `{}' is protected", diag::raw(&rep.fmt.arg(name))));
 		return 1;
 	}
 	0
@@ -448,10 +449,10 @@ fn new(kms: &mut Arc<Keymaps>, args: &[BString], rep: &mut Report) -> i32 {
 /// are unbound or `self-insert`.
 fn meta(kms: &mut Arc<Keymaps>, kmname: &[u8], id: super::keymap::KmId, rep: &mut Report) -> i32 {
 	if kms.keymap(id).is_none_or(Keymap::immutable) {
-		rep.warn(format!("keymap `{}' is protected", rep.fmt.arg(kmname)));
+		rep.warn(bformat!("keymap `{}' is protected", diag::raw(&rep.fmt.arg(kmname))));
 		return 1;
 	}
-	rep.warn("warning: `bindkey -m' disables multibyte support".into());
+	rep.warn("warning: `bindkey -m' disables multibyte support");
 	let kms = Arc::make_mut(kms);
 	for (i, wid) in bindings::META.iter().enumerate() {
 		let (Some(wid), Ok(c)) = (*wid, u8::try_from(i + 128)) else {
@@ -483,11 +484,11 @@ fn bind(
 	rep: &mut Report,
 ) -> i32 {
 	if func != b'r' && !args.len().is_multiple_of(2) {
-		rep.warn("even number of arguments required".into());
+		rep.warn("even number of arguments required");
 		return 1;
 	}
 	if kms.keymap(id).is_none_or(Keymap::immutable) {
-		rep.warn(format!("keymap `{}' is protected", rep.fmt.arg(kmname)));
+		rep.warn(bformat!("keymap `{}' is protected", diag::raw(&rep.fmt.arg(kmname))));
 		return 1;
 	}
 	let kms = Arc::make_mut(kms);
@@ -529,7 +530,7 @@ fn bind(
 			let len = bseq.len();
 			let dash = usize::from(bseq.get(1) == Some(&b'-'));
 			if len < 2 || len > 2 + dash || bseq[0] > bseq[len - 1] {
-				rep.warn(format!("malformed key range `{}'", rep.fmt.arg(useq)));
+				rep.warn(bformat!("malformed key range `{}'", diag::raw(&rep.fmt.arg(useq))));
 				ret = 1;
 			} else {
 				for c in bseq[0]..=bseq[len - 1] {
@@ -538,7 +539,7 @@ fn bind(
 				}
 			}
 		} else if kms.bind(id, &bseq, b).is_err() {
-			rep.warn("cannot bind to an empty key sequence".into());
+			rep.warn("cannot bind to an empty key sequence");
 			ret = 1;
 		}
 		i += 1;
@@ -585,7 +586,7 @@ fn list(
 	// An empty prefix is no prefix.
 	let prefix = if pflag && args.first().is_none_or(|a| !a.is_empty()) {
 		let Some(a) = args.first() else {
-			rep.warn("option -p requires a prefix string".into());
+			rep.warn("option -p requires a prefix string");
 			return 1;
 		};
 		getkeys(a)
@@ -675,7 +676,7 @@ mod tests {
 
 	fn fmt() -> Fmt {
 		Fmt {
-			cs:  Charset { utf8: true, print_eight: false, ..Charset::default() },
+			cs:  Charset { utf8: true, locale_utf8: true, ..Charset::default() },
 			rc:  false,
 			csh: false,
 		}
@@ -695,7 +696,7 @@ mod tests {
 				Ev::Out(b) => s.extend_from_slice(&b),
 				Ev::Warn(w) => {
 					s.extend_from_slice(b"W:");
-					s.extend_from_slice(w.as_bytes());
+					s.extend_from_slice(&w);
 					s.push(b'\n');
 				},
 			}

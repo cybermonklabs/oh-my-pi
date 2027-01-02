@@ -24,7 +24,7 @@ use super::{
 	state::{self, Level, Root, Scope, Var, VarMap},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::{
 		CompiledUnit, Construct, EventData, NodeKind, NodeRef, Origin, WaitKey, assign_preview,
 	},
@@ -2319,7 +2319,7 @@ pub(crate) fn hend_output(
 	run: &mut bool,
 ) {
 	for m in out.msgs {
-		k.diag(cx, vp, 0, Diag::Usage { msg: m.to_str_lossy().into_owned().into() });
+		k.diag(cx, vp, 0, Diag::Usage { msg: m });
 	}
 	if let Some(mut line) = out.print {
 		line.push(b'\n');
@@ -2386,7 +2386,7 @@ fn read_script_line(
 		// A script line past `EngineConfig::input_limit`: reported, and the
 		// script ends there with status 1.
 		ProbeResult::Bytes(Err(msg)) => {
-			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
+			k.diag(cx, vp, 0, Diag::Usage { msg });
 			vp.status = 1;
 			if let FrameKind::Script { src, pos, aux, stdin, .. } = &mut top_frame(vp).kind {
 				// An input error is not EOF: don't let the parser finish a
@@ -3577,8 +3577,8 @@ pub fn stop_flow(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32, sto
 		// An expansion that cannot park (a glob qualifier's) met a math
 		// function.
 		Stop::MathCall(call) => {
-			let what = format!("a call of math function {} in this expansion", call.argzero);
-			k.diag(cx, vp, line, Diag::Unsupported { what: what.into() });
+			let what = bformat!("a call of math function {} in this expansion", raw(&call.argzero));
+			k.diag(cx, vp, line, Diag::Unsupported { what });
 			Flow::Discard(1)
 		},
 		// `$!` of a job still deciding on its pid: the op runs again (and
@@ -5069,7 +5069,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			let diag = if op.flags & Op::SYNTAX != 0 {
 				Diag::Syntax { msg }
 			} else {
-				Diag::Unsupported { what: String::from_utf8_lossy(&msg).into_owned().into() }
+				Diag::Unsupported { what: msg }
 			};
 			let in_eval = matches!(
 				vp.frames.last().map(|f| &f.kind),
@@ -5258,8 +5258,8 @@ fn bash_time_report(
 	match time_report(&format, times) {
 		Ok(text) => vp.out.push_back(PendingWrite::new(2, text.into())),
 		Err(c) => {
-			let msg = format!("TIMEFORMAT: `{}': invalid format character", char::from(c));
-			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
+			let msg = bformat!("TIMEFORMAT: `{}': invalid format character", raw(&[c]));
+			k.diag(cx, vp, line, Diag::Usage { msg });
 		},
 	}
 }
@@ -8161,7 +8161,7 @@ pub fn reap_coproc(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, waited: Vpid
 		if readonly {
 			let line = current_line(vp);
 			k.diag(cx, vp, line, Diag::Usage {
-				msg: format!("{}: cannot unset: readonly variable", var.as_bstr()).into(),
+				msg: bformat!("{}: cannot unset: readonly variable", raw(&var)),
 			});
 		} else {
 			state::store_var(&mut k.root, cx.store, vp, &var, None, Level::Dynamic);

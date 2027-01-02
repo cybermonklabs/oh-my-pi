@@ -24,7 +24,8 @@ use super::{
 	words::lex_words,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat, raw},
+	syntax::zsh::tok,
 	vm::zsh::{
 		modify::{chabspath, convamps},
 		text::{CaseMod, casemodify},
@@ -350,6 +351,9 @@ pub struct BangOpts {
 	pub bash:         bool,
 	/// `multibyte` in a UTF-8 locale (`:l`, `:u` case whole characters).
 	pub multibyte:    bool,
+	/// zsh: the locale is UTF-8, and `PRINT_EIGHT_BIT`, for the characters
+	/// its messages show ([`diag::shown`]).
+	pub shown:        (bool, bool),
 }
 
 /// A failed expansion: the message zsh prints (none for the silent
@@ -452,8 +456,8 @@ struct Marks {
 }
 
 /// zsh's error: the message, the event abandoned.
-fn fail<T>(msg: impl Into<String>) -> Result<T, Stop> {
-	Err(Stop::Error(BangError(Some(Diag::Usage { msg: msg.into().into() }), None)))
+fn fail<T>(msg: impl Into<BString>) -> Result<T, Stop> {
+	Err(Stop::Error(BangError(Some(Diag::Usage { msg: msg.into() }), None)))
 }
 
 /// A silent failure (`return -1` without a message).
@@ -463,17 +467,14 @@ const fn fail_quietly<T>() -> Result<T, Stop> {
 
 /// bash's message (readline `hist_error`) for zsh's `msg` about the
 /// reference `marks` locate in `line`, read up to `pos`.
-fn bash_message(msg: &str, line: &[u8], marks: Marks, pos: usize) -> BString {
+fn bash_message(msg: &[u8], line: &[u8], marks: Marks, pos: usize) -> BString {
 	let span =
 		|a: usize, b: usize| BString::from(line.get(a.min(b)..b.min(line.len())).unwrap_or_default());
-	let (spec, what) = if msg.starts_with("no such event") || msg.starts_with("event not found") {
+	let (spec, what) = if msg.starts_with(b"no such event") || msg.starts_with(b"event not found") {
 		(span(marks.b, marks.e), "event not found")
-	} else if msg.starts_with("illegal modifier: ") {
-		(
-			BString::from(&msg.as_bytes()["illegal modifier: ".len()..]),
-			"unrecognized history modifier",
-		)
-	} else if msg == "substitution failed" {
+	} else if let Some(rest) = msg.strip_prefix(b"illegal modifier: ") {
+		(BString::from(rest), "unrecognized history modifier")
+	} else if msg == b"substitution failed" {
 		let spec = if marks.hat {
 			let mut s = BString::from(":s");
 			s.extend_from_slice(&span(marks.b, pos));
@@ -482,7 +483,7 @@ fn bash_message(msg: &str, line: &[u8], marks: Marks, pos: usize) -> BString {
 			span(marks.m, pos)
 		};
 		(spec, "substitution failed")
-	} else if msg == "no previous substitution" {
+	} else if msg == b"no previous substitution" {
 		(span(marks.m, pos), "no previous substitution")
 	} else {
 		(span(marks.d, pos), "bad word specifier")
@@ -529,7 +530,7 @@ pub fn expand_line(
 	};
 	let mut res = run.line();
 	if let Err(Stop::Error(BangError(Some(d), bash))) = &mut res {
-		let msg = d.to_string();
+		let msg = diag::bytes_of(d);
 		let pos = run.err_pos.unwrap_or_else(|| run.inp.raw_pos());
 		*bash = Some(bash_message(&msg, line, run.marks, pos));
 	}
@@ -961,7 +962,7 @@ impl Run<'_, '_> {
 					mev = -1;
 					self.h.st.mev = mev;
 					self.herrflush();
-					return fail(format!("no such event: {}", buf.as_bstr()));
+					return fail(bformat!("no such event: {}", raw(&buf)));
 				}
 				evset = 0;
 				self.h.st.marg = marg;
@@ -1027,7 +1028,7 @@ impl Run<'_, '_> {
 					evset = 1;
 				} else {
 					self.herrflush();
-					return fail(format!("event not found: {}", buf.as_bstr()));
+					return fail(bformat!("event not found: {}", raw(&buf)));
 				}
 			}
 			// The event.
@@ -1121,8 +1122,7 @@ impl Run<'_, '_> {
 			}
 			if self.o.bash && matches!(c, Some(b'a' | b'A' | b'c' | b'P' | b'l' | b'u' | b'Q')) {
 				self.herrflush();
-				let shown = c.map_or_else(String::new, |c| char::from(c).to_string());
-				return fail(format!("illegal modifier: {shown}"));
+				return self.bad_modifier(c);
 			}
 			match c {
 				Some(b'p') => self.ls.done = HISTFLAG_DONE | HISTFLAG_NOEXEC,
@@ -1202,11 +1202,27 @@ impl Run<'_, '_> {
 				},
 				other => {
 					self.herrflush();
-					let shown = other.map_or_else(String::new, |c| char::from(c).to_string());
-					return fail(format!("illegal modifier: {shown}"));
+					return self.bad_modifier(other);
 				},
 			}
 		}
+	}
+
+	/// zsh `zerr("illegal modifier: %c", c)` for modifier `c` as the lexer
+	/// read it from the metafied line (`Meta` for a byte it escapes); bash
+	/// keeps the byte ([`bash_message`]).
+	fn bad_modifier<T>(&self, c: Option<u8>) -> Result<T, Stop> {
+		let Some(c) = c else {
+			return fail("illegal modifier: ");
+		};
+		if self.o.bash {
+			return fail(bformat!("illegal modifier: {}", raw(&[c])));
+		}
+		let c = if tok::is_meta(c) { tok::META } else { c };
+		let (utf8, print_eight) = self.o.shown;
+		let msg =
+			diag::shown(utf8, print_eight, format_args!("illegal modifier: {}", diag::ZWide(c)));
+		Err(Stop::Error(BangError(Some(Diag::ZshShown { msg }), None)))
 	}
 
 	/// zsh `chrealpath`: the longest prefix of the absolute `s` ending at a

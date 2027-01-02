@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 
 use super::{compstr, fin, gate, getaparam, px, quote_opts, rembslash, setaparam, warn};
 use crate::bash::{
+	diag::{self, bformat},
 	fs::{Stat, StatKind},
 	pattern::zsh::{PatFlags, haswilds, remnulargs, tokenize},
 	syntax::zsh::tok::{META, metafy, unmetafy},
@@ -271,9 +272,14 @@ fn cfp_matcher_range(ms: &[Option<Arc<Cmatcher>>], add: &[u8], utf8: bool) -> Ve
 /// zsh `cfp_matcher_pats`: `add` cut where the matcher spec `matcher`
 /// could match differently, as a pattern. Warnings parsing the spec go
 /// to `warns`.
-fn cfp_matcher_pats(matcher: &[u8], add: &[u8], utf8: bool, warns: &mut Vec<Vec<u8>>) -> Vec<u8> {
+fn cfp_matcher_pats(
+	matcher: &[u8],
+	add: &[u8],
+	utf8: bool,
+	warns: &mut Vec<compmatch::Warning>,
+) -> Vec<u8> {
 	let mut add = add.to_vec();
-	let parsed = compmatch::parse_cmatcher(None, matcher, &mut |m: &[u8]| warns.push(m.to_vec()));
+	let parsed = compmatch::parse_cmatcher(None, matcher, &mut |m| warns.push(m));
 	let Ok(Some(first)) = parsed else {
 		return add;
 	};
@@ -466,9 +472,8 @@ fn cfp_opt_pats(
 			let mut warns = Vec::new();
 			add = cfp_matcher_pats(matcher, &add, utf8, &mut warns);
 			for w in warns {
-				ctx.diag(crate::bash::diag::Diag::Usage {
-					msg: String::from_utf8_lossy(&w).into_owned().into(),
-				});
+				let msg = ctx.zsh_shown(format_args!("{w}"));
+				ctx.diag(crate::bash::diag::Diag::ZshShown { msg });
 			}
 		}
 		for p in pats.iter_mut() {
@@ -721,7 +726,7 @@ pub fn compfiles(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 	}
 	let a0 = args[0].as_slice();
 	if a0.first() != Some(&b'-') {
-		return warn(ctx, format!("missing option: {}", BStr::new(a0)));
+		return warn(ctx, bformat!("missing option: {}", diag::raw(a0)));
 	}
 	let mut failed = false;
 	let env = Env {
@@ -733,13 +738,13 @@ pub fn compfiles(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 	match a0.get(1) {
 		Some(&o @ (b'p' | b'P')) => {
 			if a0.len() > 2 && (a0[2] != b'-' || a0.len() > 3) {
-				return warn(ctx, format!("invalid option: {}", BStr::new(a0)));
+				return warn(ctx, bformat!("invalid option: {}", diag::raw(a0)));
 			}
 			if args.len() < 7 || (o == b'p' && args.len() < 8) {
 				return warn(ctx, "too few arguments");
 			}
 			let Some(tmp) = getaparam(ctx, &mut failed, &args[1])? else {
-				ctx.usage(format!("unknown parameter: {}", BStr::new(&args[1])));
+				ctx.usage(bformat!("unknown parameter: {}", diag::raw(&args[1])));
 				return done(0);
 			};
 			let names: Vec<Vec<u8>> = tmp
@@ -769,7 +774,7 @@ pub fn compfiles(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		},
 		Some(b'i') => {
 			if a0.len() > 2 {
-				return warn(ctx, format!("invalid option: {}", BStr::new(a0)));
+				return warn(ctx, bformat!("invalid option: {}", diag::raw(a0)));
 			}
 			if args.len() < 5 {
 				return warn(ctx, "too few arguments");
@@ -779,7 +784,7 @@ pub fn compfiles(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			}
 			let mut l = getaparam(ctx, &mut failed, &args[2])?.unwrap_or_default();
 			let Some(tmp) = getaparam(ctx, &mut failed, &args[1])? else {
-				ctx.usage(format!("unknown parameter: {}", BStr::new(&args[1])));
+				ctx.usage(bformat!("unknown parameter: {}", diag::raw(&args[1])));
 				return done(0);
 			};
 			cf_ignore(ctx, &env, &tmp, &mut l, &args[3], &args[4])?;
@@ -794,7 +799,7 @@ pub fn compfiles(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 				return warn(ctx, "too many arguments");
 			}
 			let Some(tmp) = getaparam(ctx, &mut failed, &args[1])? else {
-				ctx.usage(format!("unknown parameter: {}", BStr::new(&args[1])));
+				ctx.usage(bformat!("unknown parameter: {}", diag::raw(&args[1])));
 				return done(0);
 			};
 			let mut ret = 0;
@@ -803,7 +808,7 @@ pub fn compfiles(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			}
 			fin(ret, failed)
 		},
-		_ => warn(ctx, format!("invalid option: {}", BStr::new(a0))),
+		_ => warn(ctx, bformat!("invalid option: {}", diag::raw(a0))),
 	}
 }
 

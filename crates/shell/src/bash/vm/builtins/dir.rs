@@ -2,9 +2,9 @@
 
 use bstr::{BString, ByteSlice};
 
-use super::{Ctx, Need, Opts, R, done, opts};
+use super::{Ctx, Need, Opts, R, done, opts, zsh_args::Ops};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw, zchar_meta},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
 		locale,
@@ -194,7 +194,7 @@ pub fn cd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	// bash prints the directory through `printable_filename`.
 	let utf8 = locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
 	let name = quote::printable_filename(&target, utf8, false);
-	ctx.usage(format!("{}: {}", name.as_bstr(), msg.as_bstr()));
+	ctx.usage(bformat!("{}: {}", raw(&name), raw(&msg)));
 	done(1)
 }
 
@@ -269,7 +269,7 @@ pub fn umask(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			.and_then(|s| u32::from_str_radix(s, 8).ok())
 			.filter(|&v| v <= 0o7777 && m.iter().all(|c| (b'0'..=b'7').contains(c)));
 		let Some(v) = v else {
-			ctx.usage(format!("{}: octal number out of range", m.as_bstr()));
+			ctx.usage(bformat!("{}: octal number out of range", raw(&m)));
 			return done(1);
 		};
 		v
@@ -289,10 +289,120 @@ pub fn umask(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	done(0)
 }
 
+/// zsh `bin_umask`: `umask [-S] [mask]`, the mask octal or a subset of
+/// chmod's symbolic form (`[ugoa]*[+-=][rwx]*`, comma separated). Without
+/// a mask it prints the umask, as `-S` symbolically.
+pub fn zsh_umask(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
+	let mut um = match ctx.record(Key::Misc(MiscKey::Umask))? {
+		Some(Record::Misc(v)) => u32::from_str_radix(v.to_str().unwrap_or("22"), 8).unwrap_or(0o022),
+		_ => 0o022,
+	} & 0o777;
+	let Some(s) = args.first() else {
+		let text = if ops.isset(b'S') {
+			let mut text = String::new();
+			for (i, who) in ['u', 'g', 'o'].into_iter().enumerate() {
+				text.push(who);
+				text.push('=');
+				for what in ['r', 'w', 'x'] {
+					if um & 0o400 == 0 {
+						text.push(what);
+					}
+					um <<= 1;
+				}
+				text.push(if i < 2 { ',' } else { '\n' });
+			}
+			text
+		} else if um & 0o700 != 0 {
+			format!("0{um:03o}\n")
+		} else {
+			format!("{um:03o}\n")
+		};
+		ctx.out(text.as_bytes());
+		return done(0);
+	};
+	if s.first().is_some_and(u8::is_ascii_digit) {
+		// zsh `zstrtol(s, &s, 8)`, then nothing may follow.
+		let digits = s.iter().take_while(|c| (b'0'..=b'7').contains(c)).count();
+		if digits < s.len() {
+			ctx.usage("bad umask");
+			return done(1);
+		}
+		um = s
+			.iter()
+			.fold(0u32, |v, &c| v.wrapping_mul(8).wrapping_add(u32::from(c - b'0')));
+	} else {
+		let mut at = 0;
+		loop {
+			let mut who = 0;
+			while let Some(&c) = s.get(at) {
+				who |= match c {
+					b'u' => 0o700,
+					b'g' => 0o070,
+					b'o' => 0o007,
+					b'a' => 0o777,
+					_ => break,
+				};
+				at += 1;
+			}
+			if who == 0 {
+				who = 0o777;
+			}
+			// A NUL byte in the word is zsh's metafied Meta, not its end.
+			let op = s.get(at).copied();
+			let Some(op @ (b'+' | b'-' | b'=')) = op else {
+				match op {
+					None => ctx.usage("bad umask"),
+					Some(c) => {
+						ctx.usage_shown(format_args!("bad symbolic mode operator: {}", zchar_meta(c)));
+					},
+				}
+				return done(1);
+			};
+			let mut mask = 0;
+			at += 1;
+			while let Some(&c) = s.get(at).filter(|&&c| c != b',') {
+				mask |= who
+					& match c {
+						b'r' => 0o444,
+						b'w' => 0o222,
+						b'x' => 0o111,
+						_ => {
+							ctx.usage_shown(format_args!(
+								"bad symbolic mode permission: {}",
+								zchar_meta(c)
+							));
+							return done(1);
+						},
+					};
+				at += 1;
+			}
+			match op {
+				b'+' => um &= !mask,
+				b'-' => um |= mask,
+				_ => um = (um | who) & !mask,
+			}
+			if s.get(at) == Some(&b',') {
+				at += 1;
+			} else {
+				break;
+			}
+		}
+		if let Some(&c) = s.get(at) {
+			ctx.usage_shown(format_args!("bad character in symbolic mode: {}", zchar_meta(c)));
+			return done(1);
+		}
+	}
+	ctx.store_record(
+		KeyBuf::Misc(MiscKey::Umask),
+		Some(Record::Misc(format!("{:04o}", um & 0o777).into())),
+	);
+	done(0)
+}
+
 /// bash `parse_symbolic_mode` over the permission bits `initial` (the
 /// complement of the umask): `[ugoa]*[+-=][rwxXstugo]*`, comma separated;
 /// the bash diagnostic on error.
-fn symbolic_mode(mode: &[u8], initial: u32) -> Result<u32, String> {
+fn symbolic_mode(mode: &[u8], initial: u32) -> Result<u32, BString> {
 	const ALL: u32 = 0o777;
 	let copy = |shift: u32| {
 		let b = (initial >> shift) & 7;
@@ -319,7 +429,7 @@ fn symbolic_mode(mode: &[u8], initial: u32) -> Result<u32, String> {
 			let op = mode.get(at).copied().unwrap_or(0);
 			at += 1;
 			if !matches!(op, b'+' | b'-' | b'=') {
-				return Err(format!("`{}': invalid symbolic mode operator", char::from(op)));
+				return Err(bformat!("`{}': invalid symbolic mode operator", raw(&[op])));
 			}
 			let mut perm = 0;
 			while let Some(&c) = mode.get(at) {
@@ -351,7 +461,7 @@ fn symbolic_mode(mode: &[u8], initial: u32) -> Result<u32, String> {
 				},
 				Some(b'+' | b'-' | b'=') => {},
 				Some(&c) => {
-					return Err(format!("`{}': invalid symbolic mode character", char::from(c)));
+					return Err(bformat!("`{}': invalid symbolic mode character", raw(&[c])));
 				},
 			}
 		}

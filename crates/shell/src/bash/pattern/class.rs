@@ -1,6 +1,8 @@
 //! POSIX character classes and collating-symbol names shared by the glob
 //! matcher and the ERE engine.
 
+use crate::bash::vm::wctype;
+
 /// POSIX character classes, matched in the C locale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -78,25 +80,25 @@ impl Class {
 	}
 
 	/// Whether character `c` is in the class in a UTF-8 locale; ASCII as
-	/// [`Class::matches`], other characters by their Unicode properties
+	/// [`Class::matches`], other characters by the C library's classes
 	/// (`digit` and `xdigit` stay ASCII, as glibc's `iswdigit`).
 	pub fn matches_char(self, c: char) -> bool {
 		if c.is_ascii() {
 			return self.matches(c as u8);
 		}
+		let c = u32::from(c);
 		match self {
-			Self::Alnum => c.is_alphanumeric(),
-			Self::Alpha => c.is_alphabetic(),
-			Self::Blank => c.is_whitespace() && !matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'),
-			Self::Cntrl => c.is_control(),
+			Self::Alnum | Self::Word => wctype::iswalnum(c),
+			Self::Alpha => wctype::iswalpha(c),
+			Self::Blank => wctype::iswblank(c),
+			Self::Cntrl => wctype::iswcntrl(c),
 			Self::Ascii | Self::Digit | Self::Xdigit => false,
-			Self::Graph => !c.is_control() && !c.is_whitespace(),
-			Self::Print => !c.is_control(),
-			Self::Lower => c.is_lowercase(),
-			Self::Punct => !c.is_control() && !c.is_whitespace() && !c.is_alphanumeric(),
-			Self::Space => c.is_whitespace(),
-			Self::Upper => c.is_uppercase(),
-			Self::Word => c.is_alphanumeric(),
+			Self::Graph => wctype::iswgraph(c),
+			Self::Print => wctype::iswprint(c),
+			Self::Lower => wctype::iswlower(c),
+			Self::Punct => wctype::iswpunct(c),
+			Self::Space => wctype::iswspace(c),
+			Self::Upper => wctype::iswupper(c),
 		}
 	}
 }

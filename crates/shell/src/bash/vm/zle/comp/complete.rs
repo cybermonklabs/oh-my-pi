@@ -3,7 +3,7 @@
 //! `CURRENT`, `PREFIX`, …, `compstate`) and the `-prefix`, `-suffix`,
 //! `-after`, `-between` conditions.
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 use xutf::{Utf8Decoder, Utf8Step};
 
 use super::{
@@ -12,7 +12,7 @@ use super::{
 	with_taken,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	pattern::zsh::{PatFlags, Pattern, remnulargs, tokenize},
 	syntax::zsh::tok::{META, is_tok, metafy, unmetafy, untokenize},
 	vm::{
@@ -1262,7 +1262,7 @@ pub fn compset(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 			};
 		},
 		_ => {
-			ctx.usage(format!("bad option -{}", char::from(opt)));
+			ctx.usage_shown(format_args!("bad option -{}", diag::zchar_meta(opt)));
 			return done(1);
 		},
 	};
@@ -1270,7 +1270,7 @@ pub fn compset(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 		(&a0[2..], argv.get(1).map(|a| a.as_slice()), 2)
 	} else {
 		let Some(sa) = argv.get(1) else {
-			ctx.usage(format!("missing string for option -{}", char::from(opt)));
+			ctx.usage(bformat!("missing string for option -{}", diag::raw(&[opt])));
 			return done(1);
 		};
 		(sa.as_slice(), argv.get(2).map(|a| a.as_slice()), 3)
@@ -1336,9 +1336,9 @@ pub fn cond(ex: &mut Expander<'_, '_>, name: &[u8], args: &[BString]) -> X<bool>
 			let sb = if name == b"between" { arg(1) } else { None };
 			with_taken(ex, |ex, c| do_comp_vars(ex, c, Cvt::RangePat, 0, arg(0), 0, sb, false))
 		},
-		_ => Err(Stop::Fail(Diag::Usage {
-			msg: format!("unknown condition: -{}", name.as_bstr()).into(),
-		})),
+		_ => {
+			Err(Stop::Fail(Diag::Usage { msg: bformat!("unknown condition: -{}", diag::raw(&name)) }))
+		},
 	}
 }
 
@@ -1513,7 +1513,7 @@ pub fn compadd(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 						i += 1;
 						dat.dummies = atoi(n) as i32;
 					} else {
-						ctx.usage(format!("number expected after -{}", char::from(ch)));
+						ctx.usage(bformat!("number expected after -{}", diag::raw(&[ch])));
 						return done(1);
 					}
 					if dat.dummies < 0 {
@@ -1526,7 +1526,7 @@ pub fn compadd(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 					break 'opts;
 				},
 				_ => {
-					ctx.usage(format!("bad option: -{}", char::from(ch)));
+					ctx.usage_shown(format_args!("bad option: -{}", diag::zchar_meta(ch)));
 					return done(1);
 				},
 			}
@@ -1590,7 +1590,7 @@ pub fn compadd(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 						}
 					}
 				} else if order == 0 {
-					ctx.usage(format!("{e}{}", char::from(ch)));
+					ctx.usage(bformat!("{e}{}", diag::raw(&[ch])));
 					return done(1);
 				}
 				if let Some(m) = m {
@@ -1614,12 +1614,11 @@ pub fn compadd(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 		.map(|a| BString::from(metafy(a)))
 		.collect();
 	if let Some(ms) = &mstr {
-		let mut warns: Vec<Vec<u8>> = Vec::new();
-		let r = super::compmatch::parse_cmatcher(Some(ctx.name.as_bytes()), ms, &mut |w: &[u8]| {
-			warns.push(w.to_vec());
-		});
+		let mut warns = Vec::new();
+		let r =
+			super::compmatch::parse_cmatcher(Some(ctx.name.as_bytes()), ms, &mut |w| warns.push(w));
 		for w in warns {
-			ctx.usage(String::from_utf8_lossy(&w).into_owned());
+			ctx.usage_shown(format_args!("{w}"));
 		}
 		match r {
 			Ok(m) => dat.matcher = m,

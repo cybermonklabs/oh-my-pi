@@ -38,9 +38,12 @@ use hashbrown::HashMap;
 use parking_lot::Mutex;
 use xutf::{Utf8Decoder, Utf8Step};
 
-use crate::bash::syntax::zsh::{
-	tok,
-	tok::{at, head, tail},
+use crate::bash::{
+	diag::zchar,
+	syntax::zsh::{
+		tok,
+		tok::{at, head, tail},
+	},
 };
 
 /// A number (zsh `mnumber`): what an expression evaluates to, and what the
@@ -302,6 +305,11 @@ fn nice_ascii(f: &mut fmt::Formatter<'_>, c: u8) -> fmt::Result {
 
 impl fmt::Display for Nice {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		// A message's renderer shows the bytes by the locale and
+		// `PRINT_EIGHT_BIT` (zsh `nicezputs`).
+		if crate::bash::diag::collecting() {
+			return fmt::Display::fmt(&crate::bash::diag::Raw(&self.0), f);
+		}
 		for chunk in self.0.utf8_chunks() {
 			for ch in chunk.valid().chars() {
 				if ch.is_ascii() {
@@ -405,10 +413,11 @@ pub enum MathError {
 	#[error("bad math expression: out of integers")]
 	OutOfIntegers,
 	/// Text left after a complete expression.
-	#[error("bad math expression: illegal character: {c}")]
+	#[error("bad math expression: illegal character: {}", zchar(*.c))]
 	IllegalCharacter {
-		/// The first character left.
-		c: Nice,
+		/// The first character left: a byte of the expression's text (a
+		/// byte zsh escapes is `Meta`), shown as zsh's `%c`.
+		c: u8,
 	},
 	/// [`mathevalarg`] of an empty subscript.
 	#[error("bad math expression: empty string")]
@@ -540,6 +549,12 @@ pub trait Env {
 	fn last_status(&mut self) -> i64;
 	/// Report a warning (zsh `zwarn`, with the caller's prefix).
 	fn warn(&mut self, warning: Warning);
+	/// The error for character `c` left over or not allowed in an
+	/// expression ([`MathError::IllegalCharacter`]); a shell shows `c` as
+	/// zsh's `%c`.
+	fn illegal_character(&mut self, c: u8) -> Self::Error {
+		MathError::IllegalCharacter { c }.into()
+	}
 	/// The math function `name` (zsh `getmathfunc`, autoloading), `None`
 	/// for an unknown one.
 	fn math_func(&mut self, name: &[u8]) -> Option<MathFunc>;
@@ -2087,6 +2102,15 @@ fn mathevall<E: Env + ?Sized>(
 }
 
 /// zsh `matheval` at the inherited `noeval`.
+/// The byte at `i` of expression text `s` as zsh's `%c` gets it: as the
+/// text holds it (`Meta` for a byte zsh escapes), a token as the character
+/// it stands for.
+fn shown_byte(s: &[u8], i: usize) -> u8 {
+	let mut t = vec![at(s, i)];
+	tok::untokenize(&mut t);
+	t.first().copied().unwrap_or(0)
+}
+
 fn matheval_noeval<E: Env + ?Sized>(
 	env: &mut E,
 	text: &[u8],
@@ -2104,7 +2128,7 @@ fn matheval_noeval<E: Env + ?Sized>(
 	}
 	let (x, end, _) = mathevall(env, s, false, noeval)?;
 	if at(s, end) != 0 {
-		return Err(MathError::IllegalCharacter { c: Nice::of(tok::span(s, end, end + 1)) }.into());
+		return Err(env.illegal_character(shown_byte(s, end)));
 	}
 	Ok(x)
 }
@@ -2438,7 +2462,7 @@ impl<E: Env + ?Sized> Walk<'_, E> {
 			}
 		}
 		if at(a, 0) != 0 {
-			return Err(MathError::IllegalCharacter { c: Nice::of(head(a, 1)) }.into());
+			return Err(self.env.illegal_character(shown_byte(a, 0)));
 		}
 		if argc < f.min_args || f.max_args.is_some_and(|m| argc > m) {
 			return Err(MathError::WrongArguments { call: Nice::of(o) }.into());

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
 	bash::{
+		diag::{bformat, raw},
 		store::MiscKey,
 		vm::{
 			builtins::{
@@ -23,7 +24,7 @@ use crate::{
 				zsh_print::charset,
 				zsh_quote::{Charset, niceformat},
 			},
-			zsh::{params::collator_in, wcwidth::wcwidth},
+			zsh::params::collator_in,
 		},
 	},
 	sys::langinfo::Collator,
@@ -117,14 +118,11 @@ struct CdState {
 }
 
 /// zsh `ZMB_nicewidth`: the screen width of `s` shown with unprintable
-/// characters made visible.
+/// characters made visible (the locale's characters, as `mb_niceformat`
+/// decodes them).
 pub(super) fn nicewidth(s: &[u8], cs: Charset) -> i64 {
 	let shown = niceformat(s, false, cs);
-	if cs.utf8 {
-		shown.chars().map(|c| i64::from(wcwidth(c).max(0))).sum()
-	} else {
-		shown.len() as i64
-	}
+	i64::try_from(crate::bash::vm::builtins::zsh_quote::nice_width(&shown, cs)).unwrap_or(i64::MAX)
 }
 
 /// The length in bytes of the character at the start of `s`
@@ -538,7 +536,7 @@ fn cd_init(
 		st.sets
 			.push(Cdset { opts: Vec::new(), strs: None, count: 0, desc: 0 });
 		let Some(ap) = get_user_var(ctx, failed, a)? else {
-			return warn(ctx, format!("invalid argument: {}", BStr::new(a)));
+			return warn(ctx, bformat!("invalid argument: {}", raw(a)));
 		};
 		let mut prev: Option<usize> = None;
 		let first = st.strs.len();
@@ -579,7 +577,7 @@ fn cd_init(
 			&& !a.starts_with(b"-")
 		{
 			let Some(ap) = get_user_var(ctx, failed, a)? else {
-				return warn(ctx, format!("invalid argument: {}", BStr::new(a)));
+				return warn(ctx, bformat!("invalid argument: {}", raw(a)));
 			};
 			for (i, m) in (first..st.strs.len()).zip(ap) {
 				st.strs[i].mat = m;
@@ -740,7 +738,7 @@ pub fn compdescribe(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 	let n = args.len();
 	let a0 = args[0].as_slice();
 	if a0.len() != 2 {
-		return warn(ctx, format!("invalid argument: {}", BStr::new(a0)));
+		return warn(ctx, bformat!("invalid argument: {}", raw(a0)));
 	}
 	let mut failed = false;
 	match a0[1] {
@@ -755,7 +753,7 @@ pub fn compdescribe(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 				return warn(ctx, "not enough arguments");
 			}
 			let Some(opts) = getaparam(ctx, &mut failed, &args[4])? else {
-				return warn(ctx, format!("unknown parameter: {}", BStr::new(&args[4])));
+				return warn(ctx, bformat!("unknown parameter: {}", raw(&args[4])));
 			};
 			cd_init(
 				ctx,
@@ -784,6 +782,6 @@ pub fn compdescribe(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			},
 			None => warn(ctx, "no parsed state"),
 		},
-		_ => warn(ctx, format!("invalid option: {}", BStr::new(a0))),
+		_ => warn(ctx, bformat!("invalid option: {}", raw(a0))),
 	}
 }

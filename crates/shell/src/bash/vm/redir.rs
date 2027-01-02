@@ -35,7 +35,7 @@ use super::{
 	state::{self, Level},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::{EventData, NodeKind, NodeRef, RedirInfo, RedirKind, WaitKey},
 	fd::{FdOrigin, FdRef},
 	fs::{File, FileKind, FsOp, FsPoll, Mark, OpenFlags, SeekFrom, StatKind},
@@ -719,7 +719,7 @@ fn zsh_target(
 		super::zsh::zglob::expand_globs(k, vp, cx, &mut fields, &globs, line).map_err(Halt::Flow)?;
 	}
 	if r.op == RedirKind::DupIn && fields.len() != 1 {
-		return Err(fail(k, vp, cx, line, zsh_msg("file number expected".into())));
+		return Err(fail(k, vp, cx, line, zsh_msg("file number expected")));
 	}
 	Ok(fields)
 }
@@ -825,7 +825,7 @@ fn assign_fd_var(
 			(d, _) => d,
 		};
 		k.diag(cx, vp, line, d);
-		let msg = format!("{}: cannot assign fd to variable", name.as_bstr()).into();
+		let msg = bformat!("{}: cannot assign fd to variable", raw(&name));
 		return Err(fail(k, vp, cx, line, Diag::Usage { msg }));
 	}
 	if let Some(var) = before {
@@ -1429,7 +1429,7 @@ fn fail(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32, d: Diag) -> 
 }
 
 /// zsh's message for a redirection failure.
-fn zsh_msg(msg: String) -> Diag {
+fn zsh_msg(msg: impl Into<BString>) -> Diag {
 	Diag::Usage { msg: msg.into() }
 }
 
@@ -1533,9 +1533,9 @@ fn zsh_target_fd(
 				.flatten()
 				.is_some_and(|v| v.attrs.contains(crate::bash::store::Attrs::READONLY));
 			if readonly {
-				return Err(zsh_msg(format!(
+				return Err(zsh_msg(bformat!(
 					"can't allocate file descriptor to readonly parameter {}",
-					name.as_bstr()
+					raw(&name)
 				)));
 			}
 			let clobber =
@@ -1544,9 +1544,9 @@ fn zsh_target_fd(
 				&& let Some(old) = var_fd(k, vp, cx, name)
 				&& vp.fds.get(old).is_some_and(FdRef::is_open)
 			{
-				return Err(zsh_msg(format!(
+				return Err(zsh_msg(bformat!(
 					"can't clobber parameter {} containing file descriptor {old}",
-					name.as_bstr()
+					raw(&name)
 				)));
 			}
 			Ok(super::jobctl::lowest_free_fd(k, vp, 10))
@@ -1601,7 +1601,7 @@ fn zsh_flags(
 			&& st.kind == StatKind::File
 			&& !(empty_ok && st.size == 0)
 		{
-			let d = zsh_msg(format!("file exists: {}", target.as_bstr()));
+			let d = zsh_msg(bformat!("file exists: {}", raw(&target)));
 			return Err(fail(k, vp, cx, line, d));
 		}
 	}
@@ -1639,7 +1639,7 @@ fn zsh_open(
 			.cloned()
 			.filter(FdRef::is_open)
 			.ok_or_else(|| {
-				let d = zsh_msg(format!("{}: bad file descriptor", path.as_bstr()));
+				let d = zsh_msg(bformat!("{}: bad file descriptor", raw(&path)));
 				fail(k, vp, cx, line, d)
 			});
 	}
@@ -1667,7 +1667,7 @@ fn zsh_open(
 		},
 		Poll::Ready(Err(err)) => {
 			io(vp).redir.opening = None;
-			let d = zsh_msg(format!("{}: {}", zsh_errno(&err), path.as_bstr()));
+			let d = zsh_msg(bformat!("{}: {}", zsh_errno(&err), raw(&path)));
 			Err(fail(k, vp, cx, line, d))
 		},
 	}
@@ -1708,7 +1708,7 @@ fn zsh_install(
 			let src = if target.as_slice() == b"p" {
 				// The coprocess: `>&p` writes its input, `<&p` reads its output.
 				let Some(co) = vp.coprocs().last() else {
-					return Err(fail(k, vp, cx, line, zsh_msg("no coprocess".into())));
+					return Err(fail(k, vp, cx, line, zsh_msg("no coprocess")));
 				};
 				Some(if output { co.write } else { co.read })
 			} else if !target.is_empty() && target.iter().all(u8::is_ascii_digit) {
@@ -1727,8 +1727,8 @@ fn zsh_install(
 					place_on(k, vp, cx, 1, h.clone(), true)?;
 					return place_on(k, vp, cx, 2, h, true);
 				}
-				let d = zsh_msg(format!("file number expected: {}", target.as_bstr()));
-				return Err(fail(k, vp, cx, line, d));
+				// zsh `xpandredir`: the message does not name the word.
+				return Err(fail(k, vp, cx, line, zsh_msg("file number expected")));
 			};
 			let Some(h) = vp.fds.get(src).cloned().filter(FdRef::is_open) else {
 				return Err(fail(k, vp, cx, line, zsh_msg(format!("{src}: bad file descriptor"))));
@@ -1781,7 +1781,7 @@ fn restricted_write(
 	line: u32,
 ) -> Result<(), Halt> {
 	if state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false) {
-		let d = zsh_msg("writing redirection not allowed in restricted mode".into());
+		let d = zsh_msg("writing redirection not allowed in restricted mode");
 		return Err(fail(k, vp, cx, line, d));
 	}
 	Ok(())
@@ -1805,15 +1805,15 @@ fn zsh_close(
 				.flatten()
 				.is_some_and(|v| v.attrs.contains(crate::bash::store::Attrs::READONLY));
 			if readonly {
-				let d = zsh_msg(format!(
+				let d = zsh_msg(bformat!(
 					"can't close file descriptor from readonly parameter {}",
-					name.as_bstr()
+					raw(&name)
 				));
 				return Err(fail(k, vp, cx, line, d));
 			}
 			let Some(fd) = var_fd(k, vp, cx, name) else {
 				let d =
-					zsh_msg(format!("parameter {} does not contain a file descriptor", name.as_bstr()));
+					zsh_msg(bformat!("parameter {} does not contain a file descriptor", raw(&name)));
 				return Err(fail(k, vp, cx, line, d));
 			};
 			if !vp.fds.get(fd).is_some_and(FdRef::is_open) {

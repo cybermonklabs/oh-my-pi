@@ -13,6 +13,7 @@ use super::{
 	zsh_print::charset,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	ids::IntrinsicId,
 	vm::{
 		fsprobe::FsReq,
@@ -54,7 +55,7 @@ pub fn run(ctx: &mut Ctx<'_, '_>, id: IntrinsicId, ops: &Ops, args: &[BString]) 
 					done(0)
 				},
 				Err(e) => {
-					ctx.usage(format!("{}: {}", nice(cs, file), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(cs, file)), errmsg(&e)));
 					done(1)
 				},
 			}
@@ -65,7 +66,7 @@ pub fn run(ctx: &mut Ctx<'_, '_>, id: IntrinsicId, ops: &Ops, args: &[BString]) 
 			match q.op(req)? {
 				Ok(()) => done(0),
 				Err(e) => {
-					ctx.usage(format!("{}: {}", nice(cs, file), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(cs, file)), errmsg(&e)));
 					done(1)
 				},
 			}
@@ -75,7 +76,7 @@ pub fn run(ctx: &mut Ctx<'_, '_>, id: IntrinsicId, ops: &Ops, args: &[BString]) 
 			for name in &args[1..] {
 				let req = FsReq::RemoveXattr { path: path.clone(), name: name.clone(), follow };
 				if let Err(e) = q.op(req)? {
-					ctx.usage(format!("{}: {}", nice(cs, file), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(cs, file)), errmsg(&e)));
 					return done(1);
 				}
 			}
@@ -106,7 +107,7 @@ pub fn run(ctx: &mut Ctx<'_, '_>, id: IntrinsicId, ops: &Ops, args: &[BString]) 
 					done(0)
 				},
 				Err(e) => {
-					ctx.usage(format!("{}: {}", nice(cs, file), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(cs, file)), errmsg(&e)));
 					// zsh's `1 + (list_len > val_len || …)` with `list_len` still
 					// 0 and `val_len` -1.
 					done(2)

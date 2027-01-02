@@ -92,7 +92,7 @@ use super::{
 	state::{self, Level, Var},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::{IntrinsicId, Vpid},
 	store::{Key, KeyBuf, OptId, Record, StoreError},
 };
@@ -539,9 +539,24 @@ impl<'a, 'c> Ctx<'a, 'c> {
 		self.chunks.push(Chunk::Diag(d.by(self.name)));
 	}
 
-	/// Queue `NAME: msg` for stderr.
-	pub fn usage(&mut self, msg: impl Into<std::borrow::Cow<'static, str>>) {
+	/// Queue `NAME: msg` for stderr; `msg` is bytes (see
+	/// [`crate::bash::diag::bformat`] for text that names bytes).
+	pub fn usage(&mut self, msg: impl Into<BString>) {
 		self.err(Diag::Usage { msg: msg.into() });
+	}
+
+	/// Queue `NAME: msg` for stderr, a zsh message with a `%c`, as zsh
+	/// writes it ([`Diag::ZshShown`], [`crate::bash::diag::shown`]).
+	pub fn usage_shown(&mut self, args: std::fmt::Arguments<'_>) {
+		let msg = self.zsh_shown(args);
+		self.err(Diag::ZshShown { msg });
+	}
+
+	/// [`crate::bash::diag::shown`] of `args` by this vproc's locale and
+	/// `PRINT_EIGHT_BIT`.
+	pub fn zsh_shown(&mut self, args: std::fmt::Arguments<'_>) -> BString {
+		let (utf8, print_eight) = self.k.zsh_nice_mode(self.cx.store, self.vp);
+		crate::bash::diag::shown(utf8, print_eight, args)
 	}
 
 	/// Queue a diagnostic without the builtin prefix.
@@ -915,7 +930,7 @@ pub fn opts<'a>(
 					v.clone()
 				} else {
 					ctx.err(Diag::Usage {
-						msg: format!("-{}: option requires an argument", c as char).into(),
+						msg: bformat!("-{}: option requires an argument", raw(&[c])),
 					});
 					ctx.builtin_usage();
 					return Err(2);
@@ -925,7 +940,7 @@ pub fn opts<'a>(
 			}
 			if !allowed.contains(&c) {
 				let sign = if on { '-' } else { '+' };
-				ctx.err(Diag::Usage { msg: format!("{sign}{}: invalid option", c as char).into() });
+				ctx.err(Diag::Usage { msg: bformat!("{sign}{}: invalid option", raw(&[c])) });
 				ctx.builtin_usage();
 				return Err(2);
 			}

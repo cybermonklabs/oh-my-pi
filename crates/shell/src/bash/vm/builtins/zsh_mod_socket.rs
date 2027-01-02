@@ -9,7 +9,7 @@
 
 use std::io;
 
-use bstr::{BStr, BString};
+use bstr::BString;
 
 use super::{
 	Ctx, R, done,
@@ -17,6 +17,7 @@ use super::{
 	zsh_mod_system::{atoi, errmsg, fd_probe, set_errno, setiparam},
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	fd::{FdOrigin, FdRef},
 	socket::{ListenStage, SockAddr},
 	vm::{
@@ -51,7 +52,7 @@ pub fn zsocket(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	if let Some(d) = ops.arg(b'd').map(<[u8]>::to_vec) {
 		targetfd = atoi(&d);
 		if targetfd == 0 {
-			ctx.usage(format!("{} is an invalid argument to -d", BStr::new(&d)));
+			ctx.usage(bformat!("{} is an invalid argument to -d", raw(&d)));
 			return done(1);
 		}
 		if ctx.vp.fds.get(targetfd).is_some_and(FdRef::is_open) {
@@ -79,9 +80,9 @@ pub fn zsocket(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				let fe = FsErr::of(&e.error);
 				set_errno(ctx, &fe);
 				let msg = match e.stage {
-					ListenStage::Socket => format!("socket error: {} ", errmsg(&fe)),
-					ListenStage::Bind => format!("could not bind to {}: {}", shown, errmsg(&fe)),
-					ListenStage::Listen => format!("could not listen on socket: {}", errmsg(&fe)),
+					ListenStage::Socket => bformat!("socket error: {} ", errmsg(&fe)),
+					ListenStage::Bind => bformat!("could not bind to {}: {}", raw(&shown), errmsg(&fe)),
+					ListenStage::Listen => bformat!("could not listen on socket: {}", errmsg(&fe)),
 				};
 				ctx.usage(msg);
 				return done(1);
@@ -98,7 +99,7 @@ pub fn zsocket(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return zerr(ctx, d);
 		}
 		if verbose {
-			ctx.out(format!("{shown} listener is on fd {fd}\n").as_bytes());
+			ctx.out(&bformat!("{} listener is on fd {fd}\n", raw(&shown)));
 		}
 		return done(0);
 	}
@@ -137,7 +138,7 @@ pub fn zsocket(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				Some(SockAddr::Unix(p)) => p,
 				_ => BString::default(),
 			};
-			ctx.out(format!("new connection from {from} is on fd {fd}\n").as_bytes());
+			ctx.out(&bformat!("new connection from {} is on fd {fd}\n", raw(&from)));
 		}
 		return done(0);
 	}
@@ -165,7 +166,7 @@ pub fn zsocket(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		return zerr(ctx, d);
 	}
 	if verbose {
-		ctx.out(format!("{shown} is now on fd {fd}\n").as_bytes());
+		ctx.out(&bformat!("{} is now on fd {fd}\n", raw(&shown)));
 	}
 	done(0)
 }

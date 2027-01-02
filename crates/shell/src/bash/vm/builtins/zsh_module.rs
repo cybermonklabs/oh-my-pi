@@ -29,7 +29,7 @@ use super::{
 	zsh_quote::{Charset, niceformat, quotedzputs},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::IntrinsicId,
 	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	vm::{
@@ -1942,7 +1942,7 @@ pub fn call_math(
 		"zsh/system" => super::zsh_mod_system::math_call(ex, name, args),
 		"zsh/example" => super::zsh_mod_example::call_math(name, args),
 		_ => Err(crate::bash::vm::expand::Stop::Fail(Diag::BadMathExpr {
-			msg: format!("unknown function: {}", name.as_bstr()).into(),
+			msg: bformat!("unknown function: {}", raw(&name)),
 		})),
 	}
 }
@@ -2109,7 +2109,7 @@ pub fn zmodload(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	}
 	for c in *b"lP" {
 		if o(c) && !o(b'F') {
-			ctx.usage(format!("-{} is only allowed with -F", char::from(c)));
+			ctx.usage(bformat!("-{} is only allowed with -F", raw(&[c])));
 			return done(1);
 		}
 	}
@@ -2303,13 +2303,13 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			None => (a.as_slice(), None),
 		};
 		if !modname_ok(name) {
-			ctx.usage(format!("invalid module name `{}'", name.as_bstr()));
+			ctx.usage(bformat!("invalid module name `{}'", raw(&name)));
 			ret = 1;
 			break;
 		}
 		if ops.isset(b'R') {
 			if target.is_some() {
-				ctx.usage(format!("bad syntax for removing module alias: {}", name.as_bstr()));
+				ctx.usage(bformat!("bad syntax for removing module alias: {}", raw(&name)));
 				ret = 1;
 				break;
 			}
@@ -2318,19 +2318,19 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 					t.mods.remove(i);
 				},
 				Some(_) => {
-					ctx.usage(format!("module is not an alias: {}", name.as_bstr()));
+					ctx.usage(bformat!("module is not an alias: {}", raw(&name)));
 					ret = 1;
 					break;
 				},
 				None => {
-					ctx.usage(format!("no such module alias: {}", name.as_bstr()));
+					ctx.usage(bformat!("no such module alias: {}", raw(&name)));
 					ret = 1;
 					break;
 				},
 			}
 		} else if let Some(target) = target {
 			if !modname_ok(target) {
-				ctx.usage(format!("invalid module name `{}'", target.as_bstr()));
+				ctx.usage(bformat!("invalid module name `{}'", raw(&target)));
 				ret = 1;
 				break;
 			}
@@ -2347,14 +2347,14 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				}
 			}
 			if cyclic {
-				ctx.usage(format!("module alias would refer to itself: {}", name.as_bstr()));
+				ctx.usage(bformat!("module alias would refer to itself: {}", raw(&name)));
 				ret = 1;
 				break;
 			}
 			match t.node(name) {
 				Some(i) if t.mods[i].alias.is_some() => t.mods[i].alias = Some(target.into()),
 				Some(_) => {
-					ctx.usage(format!("module is not an alias: {}", name.as_bstr()));
+					ctx.usage(bformat!("module is not an alias: {}", raw(&name)));
 					ret = 1;
 					break;
 				},
@@ -2368,12 +2368,12 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			match t.node(name) {
 				Some(i) if t.mods[i].alias.is_some() => print_node(&t, i, flags, cs, &mut out),
 				Some(_) => {
-					ctx.usage(format!("module is not an alias: {}", name.as_bstr()));
+					ctx.usage(bformat!("module is not an alias: {}", raw(&name)));
 					ret = 1;
 					break;
 				},
 				None => {
-					ctx.usage(format!("no such module alias: {}", name.as_bstr()));
+					ctx.usage(bformat!("no such module alias: {}", raw(&name)));
 					ret = 1;
 					break;
 				},

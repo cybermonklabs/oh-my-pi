@@ -451,7 +451,7 @@ pub fn in_builtin<T>(
 /// Queue zsh's messages (`zerr`/`zwarn` texts) as diagnostics.
 fn report_k(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, r: Report) {
 	for m in r.msgs {
-		k.diag(cx, vp, 0, Diag::Usage { msg: m.to_str_lossy().into_owned().into() });
+		k.diag(cx, vp, 0, Diag::Usage { msg: m });
 	}
 }
 
@@ -597,6 +597,7 @@ fn bang_opts(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<BangOpts, St
 		bash:         false,
 		multibyte:    zopt(&mut k.root, cx.store, vp, ZshOpt::Multibyte)?
 			&& crate::bash::vm::locale::is_utf8(k, cx.store, vp),
+		shown:        k.zsh_nice_mode(cx.store, vp),
 	})
 }
 
@@ -899,7 +900,7 @@ pub fn exit_save_in_builtin(ctx: &mut Ctx<'_, '_>) -> Result<(), Need> {
 	h.save(&mut ctx.k.root, ctx.cx.store, ctx.vp);
 	super::zfc::stack_save(&stack, &mut ctx.k.root, ctx.cx.store, ctx.vp);
 	for m in r.msgs {
-		ctx.diag(Diag::Usage { msg: m.to_str_lossy().into_owned().into() });
+		ctx.diag(Diag::Usage { msg: m });
 	}
 	Ok(())
 }

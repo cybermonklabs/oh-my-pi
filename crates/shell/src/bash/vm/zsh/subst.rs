@@ -28,7 +28,7 @@ use super::{
 	subscript, text, zpattern,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	event::RedirKind,
 	ir::{Opcode, RedirFdIr, RedirTargetIr, Unit, WordKind},
 	pattern::zsh::{Captures, SubFlags},
@@ -470,13 +470,12 @@ fn read_subst(ex: &mut Expander<'_, '_>, unit: &Arc<Unit>, word: u32) -> X<Vec<u
 					ex.cursor -= usize::from(other.is_some());
 					let err = err.into_iter().next().unwrap_or_default();
 					let msg = if err.as_slice() == b"Is a directory" {
-						format!("error when reading {}: is a directory", name.as_bstr())
+						bformat!("error when reading {}: is a directory", diag::raw(&name))
 					} else {
-						format!("{}: {}", lower_first(&err.to_str_lossy()), name.as_bstr())
+						bformat!("{}: {}", lower_first(&err.to_str_lossy()), diag::raw(&name))
 					};
 					let line = ex.line;
-					ex.k
-						.diag(ex.cx, ex.vp, line, Diag::Usage { msg: msg.into() });
+					ex.k.diag(ex.cx, ex.vp, line, Diag::Usage { msg });
 					note(ex, || Atom::Done);
 				},
 			}
@@ -687,6 +686,8 @@ pub fn prefork(
 	}
 	let ignorebraces = opt(ex, ZshOpt::Ignorebraces)?;
 	let braceccl = opt(ex, ZshOpt::Braceccl)?;
+	// Read when a word first has braces.
+	let mut chars: Option<brace::Chars> = None;
 	let mut node = 0;
 	let mut keep = false;
 	let mut stop: Option<usize> = None;
@@ -714,13 +715,18 @@ pub fn prefork(
 			if !keep {
 				stop = Some(node + 1);
 			}
+			let chars = match chars {
+				Some(c) => c,
+				None if list.node(node).contains(&INBRACE) => *chars.insert(brace::chars(ex)?),
+				None => brace::Chars::default(),
+			};
 			while list
 				.nodes
 				.get_mut(node)
-				.is_some_and(|w| brace::hasbraces(w, braceccl))
+				.is_some_and(|w| brace::hasbraces(w, braceccl, chars))
 			{
 				keep = true;
-				let words = brace::xpandbraces(list.node(node), braceccl);
+				let words = brace::xpandbraces(list.node(node), braceccl, chars);
 				let added = words.len();
 				list.nodes.splice(node..=node, words);
 				if let Some(s) = stop.as_mut() {
@@ -1369,7 +1375,7 @@ pub fn filesubstr(ex: &mut Expander<'_, '_>, s: &mut Vec<u8>, assign: u32) -> X<
 			}
 			if opt(ex, ZshOpt::Nomatch)? && opt(ex, ZshOpt::Exec)? {
 				return Err(Stop::Fail(Diag::ZshFileExp {
-					msg: BString::from(format!("no directory expansion: ~[{}]", BStr::new(&arg))),
+					msg: bformat!("no directory expansion: ~[{}]", diag::raw(&arg)),
 				}));
 			}
 			return Ok(false);
@@ -1413,10 +1419,7 @@ pub fn filesubstr(ex: &mut Expander<'_, '_>, s: &mut Vec<u8>, assign: u32) -> X<
 			}
 			if opt(ex, ZshOpt::Nomatch)? && opt(ex, ZshOpt::Exec)? {
 				return Err(Stop::Fail(Diag::ZshFileExp {
-					msg: BString::from(format!(
-						"no such user or named directory: {}",
-						BStr::new(&unmetafy(&user))
-					)),
+					msg: bformat!("no such user or named directory: {}", diag::raw(&unmetafy(&user))),
 				}));
 			}
 			return Ok(false);
@@ -1545,9 +1548,9 @@ pub fn equalsubstr(
 			r.extend_from_slice(tail(s, end));
 			Ok(Some(r))
 		},
-		None if nomatch => Err(Stop::Fail(Diag::ZshFileExp {
-			msg: BString::from(format!("{} not found", BStr::new(&name))),
-		})),
+		None if nomatch => {
+			Err(Stop::Fail(Diag::ZshFileExp { msg: bformat!("{} not found", diag::raw(&name)) }))
+		},
 		None => Ok(None),
 	}
 }
@@ -3062,10 +3065,12 @@ fn paramsubst(
 			},
 			b'?' | QUEST => {
 				if ps.vunset != 0 && opt(ex, ZshOpt::Exec)? {
+					// zsh 5.9 prints the word as written, unexpanded
+					// (subst.c: `zerr("%s: %s", idbeg, s)`, no `singsub`).
 					let msg = if sbody.is_empty() {
 						BString::from("parameter not set")
 					} else {
-						let mut m = singsub(ex, sbody)?;
+						let mut m = sbody;
 						untokenize(&mut m);
 						BString::from(unmetafy(&m))
 					};
@@ -3375,7 +3380,7 @@ fn flagerr(d: &[u8], aptr: usize, s: usize) -> Stop {
 	let mut copy = tail(d, aptr + 1).to_vec();
 	untokenize(&mut copy);
 	let offset = s - aptr + 1;
-	zerr(format!("error in flags near position {offset} in '${}'", BStr::new(&unmetafy(&copy))))
+	zerr(bformat!("error in flags near position {offset} in '${}'", diag::raw(&unmetafy(&copy))))
 }
 
 /// What the no-operator branch of `paramsubst` needs.
@@ -3484,9 +3489,9 @@ fn finish_colon(
 		let mut offset_hack_argzero = false;
 		let mut next = sp + end1;
 		if next < expr.len() && at(expr, next) != b':' {
-			return Err(params::bad_subscript(format!(
+			return Err(params::bad_subscript(bformat!(
 				"invalid subscript: {}",
-				BStr::new(&unmetafy(&off_text))
+				diag::raw(&unmetafy(&off_text))
 			)));
 		}
 		let length_sub = if next < expr.len() {
@@ -3500,9 +3505,9 @@ fn finish_colon(
 		if let ColonSub::Offset(len_text, end2) = length_sub {
 			let e2 = next + 1 + end2;
 			if e2 < expr.len() && at(expr, e2) != b':' {
-				return Err(params::bad_subscript(format!(
+				return Err(params::bad_subscript(bformat!(
 					"invalid length: {}",
-					BStr::new(&unmetafy(&len_text))
+					diag::raw(&unmetafy(&len_text))
 				)));
 			}
 			length = arith::mathevali(ex, &len_text)?;
@@ -3647,7 +3652,12 @@ fn finish_colon(
 						&& pos + 1 < mods.len()
 						&& !crate::bash::syntax::zsh::tok::is_meta(at(mods, pos + 1))
 					{
-						zerr(format!("unrecognized modifier `{}'", char::from(at(mods, pos + 1))))
+						Stop::Fail(Diag::ZshShown {
+							msg: ex.zsh_shown(format_args!(
+								"unrecognized modifier `{}'",
+								diag::zchar(at(mods, pos + 1))
+							)),
+						})
 					} else {
 						zerr("unrecognized modifier")
 					},
@@ -3859,9 +3869,10 @@ fn finish(
 						untokenize(&mut raw);
 						let (bang, bang_special) =
 							params::bang_quoting(&mut ex.k.root, ex.cx.store, ex.vp);
+						let locale_utf8 = crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
 						let cs = zsh_quote::Charset {
-							utf8: opt(ex, ZshOpt::Multibyte)?
-								&& crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp),
+							utf8: locale_utf8 && opt(ex, ZshOpt::Multibyte)?,
+							locale_utf8,
 							print_eight: opt(ex, ZshOpt::Printeightbit)?,
 							bang,
 							bang_special,
@@ -3917,7 +3928,12 @@ fn finish(
 				s = substnamedir(ex, &s)?;
 			}
 			if p.mods & 2 != 0 {
-				s = text::nicedupstring(&s, p.mb);
+				// zsh `nicedupstring` (`mb_niceformat`) reads the locale's
+				// characters, whatever `MULTIBYTE` says, and
+				// `PRINT_EIGHT_BIT`.
+				let locale_utf8 = crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
+				let print_eight = opt(ex, ZshOpt::Printeightbit)?;
+				s = text::nicedupstring(&s, locale_utf8, print_eight);
 			}
 			Ok(s)
 		};

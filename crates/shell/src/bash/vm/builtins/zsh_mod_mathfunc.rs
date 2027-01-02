@@ -6,7 +6,7 @@
 use bstr::{BString, ByteSlice};
 
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	store::{Key, KeyBuf, MiscKey, Record},
 	vm::{
 		expand::{Expander, Stop, X},
@@ -114,7 +114,7 @@ pub fn call(ex: &mut Expander<'_, '_>, name: &[u8], args: FuncArgs<'_>) -> X<Num
 
 /// A call of a name this module does not define.
 fn unknown(name: &[u8]) -> Stop {
-	Stop::Fail(Diag::Unsupported { what: format!("math function `{}'", name.as_bstr()).into() })
+	Stop::Fail(Diag::Unsupported { what: bformat!("math function `{}'", raw(&name)) })
 }
 
 /// zsh's `signgam` as the last `lgamma` left it (0 before any).

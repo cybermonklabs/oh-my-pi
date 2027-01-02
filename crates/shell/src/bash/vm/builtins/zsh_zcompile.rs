@@ -19,11 +19,11 @@
 //! `check_dump_file`) and `Src/exec.c` (`getfpfunc`) (MIT-style licence,
 //! Copyright (c) 1992-1997 Paul Falstad and the zsh development group).
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::BString;
 
 use super::{Ctx, Need, R, done, zsh_args::Ops};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	fs::{Stat, StatKind},
 	store::Attrs,
 	syntax::{
@@ -120,18 +120,18 @@ fn list(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		// zsh opens a directory, then fails to read it.
 		ProbeResult::Bytes(Err(msg)) if msg.as_slice() == b"Is a directory" => None,
 		_ => {
-			ctx.usage(format!("can't open zwc file: {}", name.as_bstr()));
+			ctx.usage(bformat!("can't open zwc file: {}", raw(&name)));
 			return done(1);
 		},
 	};
 	let head = match data.as_ref().map(|d| DumpHeader::parse(d)) {
 		Some(Ok(h)) => h,
 		Some(Err(BadDump::Version(v))) => {
-			ctx.usage(format!("zwc file has wrong version (zsh-{}): {}", v.as_bstr(), name.as_bstr()));
+			ctx.usage(bformat!("zwc file has wrong version (zsh-{}): {}", raw(&v), raw(&name)));
 			return done(1);
 		},
 		Some(Err(BadDump::Invalid)) | None => {
-			ctx.usage(format!("invalid zwc file: {}", name.as_bstr()));
+			ctx.usage(bformat!("invalid zwc file: {}", raw(&name)));
 			return done(1);
 		},
 	};
@@ -190,9 +190,7 @@ fn compile(
 			None
 		},
 		Err(CompileError::Undefined(why)) => {
-			ctx.diag(Diag::Unsupported {
-				what: format!("zcompile of {} ({why})", what.as_bstr()).into(),
-			});
+			ctx.diag(Diag::Unsupported { what: bformat!("zcompile of {} ({why})", raw(&what)) });
 			None
 		},
 	}
@@ -218,7 +216,7 @@ fn finish(ctx: &mut Ctx<'_, '_>, mark: usize, dump: &[u8], data: Option<Vec<u8>>
 	let data = BString::from(data.unwrap_or_default());
 	if fs(ctx, 1, FsReq::MapWrite { path: path.clone(), data, mode: 0o444 })?.is_err() {
 		ctx.chunks.truncate(mark);
-		ctx.usage(format!("can't write zwc file: {}", BStr::new(dump)));
+		ctx.usage(bformat!("can't write zwc file: {}", raw(dump)));
 		return done(1);
 	}
 	if ok {
@@ -268,11 +266,11 @@ fn build_dump(
 			continue;
 		}
 		let Some(text) = read_file(ctx, file)? else {
-			ctx.usage(format!("can't open file: {}", file.as_bstr()));
+			ctx.usage(bformat!("can't open file: {}", raw(&file)));
 			return finish(ctx, mark, &dump, None);
 		};
 		let Some(prog) = compile(ctx, &setup, &text, noaliases, file) else {
-			ctx.usage(format!("can't read file: {}", file.as_bstr()));
+			ctx.usage(bformat!("can't read file: {}", raw(&file)));
 			return finish(ctx, mark, &dump, None);
 		};
 		// zsh stores the name as given (metafied).
@@ -326,7 +324,7 @@ fn build_cur_dump(
 			if let Some((name, _, attrs)) = funcs.iter().find(|(name, ..)| name == n) {
 				chosen.push((name.clone(), *attrs));
 			} else {
-				ctx.usage(format!("unknown function: {}", n.as_bstr()));
+				ctx.usage(bformat!("unknown function: {}", raw(&n)));
 				return finish(ctx, mark, &dump, None);
 			}
 		}
@@ -362,18 +360,18 @@ fn cur_add_func(
 ) -> Result<Option<Eprog>, Need> {
 	if !attrs.contains(Attrs::ZSH_UNDEFINED) {
 		if !loaded_ok {
-			ctx.usage(format!("function is already loaded: {}", name.as_bstr()));
+			ctx.usage(bformat!("function is already loaded: {}", raw(&name)));
 			return Ok(None);
 		}
 		// zsh dumps the word code it keeps for the function; the engine
 		// keeps none.
 		ctx.diag(Diag::Unsupported {
-			what: format!("zcompile -c of the loaded function `{}'", name.as_bstr()).into(),
+			what: bformat!("zcompile -c of the loaded function `{}'", raw(&name)),
 		});
 		return Ok(None);
 	}
 	if !undefined_ok {
-		ctx.usage(format!("function is not loaded: {}", name.as_bstr()));
+		ctx.usage(bformat!("function is not loaded: {}", raw(&name)));
 		return Ok(None);
 	}
 	let noaliases = attrs.contains(Attrs::ZSH_UNALIASED);
@@ -398,12 +396,12 @@ fn cur_add_func(
 		if let Some(text) = read_file(ctx, &file)? {
 			let prog = compile(ctx, setup, &text, noaliases, &file);
 			if prog.is_none() {
-				ctx.usage(format!("can't load function: {}", name.as_bstr()));
+				ctx.usage(bformat!("can't load function: {}", raw(&name)));
 			}
 			return Ok(prog);
 		}
 	}
-	ctx.usage(format!("can't load function: {}", name.as_bstr()));
+	ctx.usage(bformat!("can't load function: {}", raw(&name)));
 	Ok(None)
 }
 
@@ -556,7 +554,5 @@ pub fn source_dump<E>(ask: &mut Ask<'_, E>, cwd: &[u8], path: &[u8]) -> Result<O
 /// The unsupported-feature report for a definition or script zsh would
 /// run from the word code file `dump` alone.
 pub fn word_code_only(dump: &[u8]) -> Diag {
-	Diag::Unsupported {
-		what: format!("running the word code of `{}' (no source file)", BStr::new(dump)).into(),
-	}
+	Diag::Unsupported { what: bformat!("running the word code of `{}' (no source file)", raw(dump)) }
 }

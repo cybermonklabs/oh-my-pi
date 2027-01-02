@@ -6,9 +6,41 @@
 //! Falstad and the zsh development group).
 
 use super::text;
-use crate::bash::syntax::zsh::tok::{
-	COMMA, DASH, INBRACE, META, OUTBRACE, at, head, is_meta, is_tok, set_at, span, tok_char,
+use crate::bash::{
+	syntax::zsh::tok::{
+		COMMA, DASH, INBRACE, META, OUTBRACE, at, head, is_meta, is_tok, set_at, span, tok_char,
+	},
+	vm::{
+		builtins::zsh_quote,
+		expand::{Expander, X},
+	},
+	zshopt::ZshOpt,
 };
+
+/// How a character range (`{a..z}`) reads its ends and prints its
+/// characters (zsh `MB_METACHARLENCONV` and `wcs_nicechar`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Chars {
+	/// `MULTIBYTE`: an end is one character of the locale; a byte above
+	/// 0x7f that starts none ends no range.
+	pub multibyte:   bool,
+	/// The locale is UTF-8: characters print as UTF-8.
+	pub locale_utf8: bool,
+	/// `PRINT_EIGHT_BIT`.
+	pub print_eight: bool,
+}
+
+/// The expander's [`Chars`].
+///
+/// # Errors
+/// A store failure reading an option.
+pub fn chars(ex: &mut Expander<'_, '_>) -> X<Chars> {
+	Ok(Chars {
+		multibyte:   super::params::opt(ex, ZshOpt::Multibyte)?,
+		locale_utf8: crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp),
+		print_eight: super::params::opt(ex, ZshOpt::Printeightbit)?,
+	})
+}
 
 /// zsh `IS_DASH`.
 const fn is_dash(c: u8) -> bool {
@@ -18,7 +50,7 @@ const fn is_dash(c: u8) -> bool {
 /// zsh `hasbraces`: whether `s` (tokenized) holds a brace expression to
 /// expand. Braces that cannot expand are turned into literal characters in
 /// place, as zsh does.
-pub fn hasbraces(s: &mut [u8], braceccl: bool) -> bool {
+pub fn hasbraces(s: &mut [u8], braceccl: bool, ch: Chars) -> bool {
 	if braceccl {
 		let mut bc = 0;
 		let mut i = 0;
@@ -79,7 +111,7 @@ pub fn hasbraces(s: &mut [u8], braceccl: bool) -> bool {
 						comma = None;
 					}
 				} else {
-					if bracechardots(s, i - 1).is_some() {
+					if bracechardots(s, i - 1, ch).is_some() {
 						return true;
 					}
 					lbr = Some(i - 1);
@@ -167,7 +199,7 @@ pub fn hasbraces(s: &mut [u8], braceccl: bool) -> bool {
 
 /// zsh `bracechardots`: `{c1..c2}` at `s[at]` (an `Inbrace`): the two
 /// characters.
-fn bracechardots(s: &[u8], at: usize) -> Option<(u32, u32)> {
+fn bracechardots(s: &[u8], at: usize, ch: Chars) -> Option<(u32, u32)> {
 	let one = |i: usize| -> Option<(u32, usize)> {
 		let c = *s.get(i)?;
 		if is_tok(c) {
@@ -176,10 +208,29 @@ fn bracechardots(s: &[u8], at: usize) -> Option<(u32, u32)> {
 			}
 			return Some((u32::from(tok_char(c)?), i + 1));
 		}
-		if c == META {
-			return Some((u32::from(s.get(i + 1)? ^ 32), i + 2));
+		let (n, byte) = if c == META {
+			(2, s.get(i + 1)? ^ 32)
+		} else {
+			(1, c)
+		};
+		if !ch.multibyte || c <= 0x7f {
+			// zsh `mb_metacharlenconv` (utils.c:5522) converts the byte
+			// through a signed `char`: a byte above 0x7f is 0xffffff00 plus
+			// the byte, and 0xff is `WEOF`, which ends no range.
+			let wc = if byte > 0x7f {
+				0xffff_ff00 | u32::from(byte)
+			} else {
+				u32::from(byte)
+			};
+			return (wc != u32::MAX).then_some((wc, i + n));
 		}
-		Some((u32::from(c), i + 1))
+		// zsh `mbrtowc`: a UTF-8 sequence in a UTF-8 locale; outside one no
+		// byte above 0x7f converts (`WEOF`).
+		if !ch.locale_utf8 {
+			return None;
+		}
+		let (n, wc) = text::mb_metacharlenconv(s, i, true);
+		Some((wc?, i + n.max(1)))
 	};
 	let (c1, mut p) = one(at + 1)?;
 	if s.get(p) != Some(&b'.') || s.get(p + 1) != Some(&b'.') {
@@ -217,7 +268,7 @@ fn strtol(s: &[u8], at: usize) -> (i64, usize) {
 /// zsh `xpandbraces`: expand the first brace expression of `word`; the
 /// words it becomes, in order.
 #[expect(clippy::too_many_lines, reason = "a faithful port of one C function")]
-pub fn xpandbraces(word: &[u8], braceccl: bool) -> Vec<Vec<u8>> {
+pub fn xpandbraces(word: &[u8], braceccl: bool, ch: Chars) -> Vec<Vec<u8>> {
 	let Some(str_at) = word.iter().position(|&c| c == INBRACE) else {
 		return vec![word.to_vec()];
 	};
@@ -254,7 +305,7 @@ pub fn xpandbraces(word: &[u8], braceccl: bool) -> Vec<Vec<u8>> {
 		v
 	};
 	if comma == 0 && dotdot > 0 {
-		if let Some((mut cstart, mut cend)) = bracechardots(word, str_at) {
+		if let Some((mut cstart, mut cend)) = bracechardots(word, str_at, ch) {
 			let rev = if cend < cstart {
 				std::mem::swap(&mut cstart, &mut cend);
 				true
@@ -265,9 +316,7 @@ pub fn xpandbraces(word: &[u8], braceccl: bool) -> Vec<Vec<u8>> {
 			let mut c = cend;
 			loop {
 				let mut mid = Vec::new();
-				if let Ok(b) = u8::try_from(c) {
-					nicechar_into(b, &mut mid);
-				}
+				nicechar_into(c, ch, &mut mid);
 				out.push(cat(&mid));
 				if c <= cstart {
 					break;
@@ -421,10 +470,32 @@ pub fn xpandbraces(word: &[u8], braceccl: bool) -> Vec<Vec<u8>> {
 	out
 }
 
-/// zsh `nicechar` of a range character (`{a..z}` output).
-fn nicechar_into(c: u8, out: &mut Vec<u8>) {
-	// A single byte: a range character is never multibyte here.
-	out.extend_from_slice(&text::nicedupstring(&[c], false));
+/// zsh `wcs_nicechar` of a range character (`{a..z}` output), metafied:
+/// the character in the locale when it prints (or `PRINT_EIGHT_BIT` lets
+/// it through), else `^X`, `\M-x`, `\uXXXX` or `\UXXXXXXXX`.
+fn nicechar_into(c: u32, ch: Chars, out: &mut Vec<u8>) {
+	let mut shown = Vec::new();
+	let mut buf = [0; 4];
+	match char::from_u32(c) {
+		// A sign-extended byte (see `bracechardots`): a negative `wchar_t`.
+		None if c >= 0xffff_ff80 => {
+			zsh_quote::nicechar_signed(c.to_le_bytes()[0], ch.print_eight, &mut shown);
+		},
+		Some(wc) if ch.locale_utf8 || c < 0x80 => {
+			let src = wc.encode_utf8(&mut buf).as_bytes();
+			zsh_quote::wcs_nicechar(c, src, false, ch.print_eight, &mut shown);
+		},
+		// No UTF-8 locale: `wcrtomb` fails above 0x7f, and the byte
+		// shows by `nicechar`.
+		_ if c < 0x100 => {
+			zsh_quote::nicechar_sel(c.to_le_bytes()[0], false, ch.print_eight, &mut shown);
+		},
+		_ if c >= 0x1_0000 => shown.extend_from_slice(format!("\\U{c:08x}").as_bytes()),
+		_ => shown.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
+	}
+	for b in shown {
+		text::push_char(out, b);
+	}
 }
 
 #[cfg(test)]
@@ -450,34 +521,69 @@ mod tests {
 
 	#[test]
 	fn comma_lists_expand_in_order() {
-		assert_eq!(words(xpandbraces(&tok("a{b,c}d"), false)), ["abd", "acd"]);
+		assert_eq!(words(xpandbraces(&tok("a{b,c}d"), false, Chars::default())), ["abd", "acd"]);
 	}
 
 	#[test]
 	fn numeric_ranges_pad_and_step_like_zsh() {
 		// zsh: print {1..10..3} {05..3} {3..1}
-		assert_eq!(words(xpandbraces(&tok("{1..10..3}"), false)), ["1", "4", "7", "10"]);
-		assert_eq!(words(xpandbraces(&tok("{05..3}"), false)), ["05", "04", "03"]);
-		assert_eq!(words(xpandbraces(&tok("{3..1}"), false)), ["3", "2", "1"]);
+		assert_eq!(words(xpandbraces(&tok("{1..10..3}"), false, Chars::default())), [
+			"1", "4", "7", "10"
+		]);
+		assert_eq!(words(xpandbraces(&tok("{05..3}"), false, Chars::default())), ["05", "04", "03"]);
+		assert_eq!(words(xpandbraces(&tok("{3..1}"), false, Chars::default())), ["3", "2", "1"]);
 	}
 
 	#[test]
 	fn character_ranges_expand() {
-		assert_eq!(words(xpandbraces(&tok("x{a..c}"), false)), ["xa", "xb", "xc"]);
-		assert_eq!(words(xpandbraces(&tok("{c..a}"), false)), ["c", "b", "a"]);
+		assert_eq!(words(xpandbraces(&tok("x{a..c}"), false, Chars::default())), ["xa", "xb", "xc"]);
+		assert_eq!(words(xpandbraces(&tok("{c..a}"), false, Chars::default())), ["c", "b", "a"]);
+	}
+
+	// zsh 5.9: `print -r -- {é..ë}` in C.UTF-8 with and without
+	// MULTIBYTE, and `{$'\u0084'..$'\u0086'}` with PRINT_EIGHT_BIT.
+	#[test]
+	fn character_ranges_read_and_print_the_locale() {
+		use crate::bash::syntax::zsh::tok::{metafy, unmetafy};
+		let expand = |s: &str, ch| -> Vec<String> {
+			let w: Vec<u8> = metafy(s.as_bytes())
+				.into_iter()
+				.map(|c| match c {
+					b'{' => INBRACE,
+					b'}' => OUTBRACE,
+					c => c,
+				})
+				.collect();
+			let mut w = w;
+			if !hasbraces(&mut w, false, ch) {
+				return vec![String::from_utf8(unmetafy(&w)).unwrap()];
+			}
+			xpandbraces(&w, false, ch)
+				.into_iter()
+				.map(|w| String::from_utf8(unmetafy(&w)).unwrap())
+				.collect()
+		};
+		let mb = Chars { multibyte: true, locale_utf8: true, print_eight: false };
+		let nomb = Chars { multibyte: false, ..mb };
+		assert_eq!(expand("{é..ë}", mb), ["é", "ê", "ë"]);
+		assert_eq!(expand("{é..ë}", nomb), ["{é..ë}"]);
+		let c1 = "{\u{84}..\u{86}}";
+		assert_eq!(expand(c1, mb), ["\\M-^D", "\\M-^E", "\\M-^F"]);
+		assert_eq!(expand(c1, Chars { print_eight: true, ..mb }), ["\u{84}", "\u{85}", "\u{86}"]);
+		assert_eq!(expand("{\u{fdcf}..\u{fdd0}}", mb), ["\u{fdcf}", "\\ufdd0"]);
 	}
 
 	#[test]
 	fn braceccl_expands_characters_in_order() {
-		assert_eq!(words(xpandbraces(&tok("{ca-b}"), true)), ["a", "b", "c"]);
+		assert_eq!(words(xpandbraces(&tok("{ca-b}"), true, Chars::default())), ["a", "b", "c"]);
 	}
 
 	#[test]
 	fn hasbraces_needs_a_comma_or_range() {
 		let mut s = tok("{a}");
-		assert!(!hasbraces(&mut s, false));
+		assert!(!hasbraces(&mut s, false, Chars::default()));
 		assert_eq!(s, b"{a}");
 		let mut s = tok("{a,b}");
-		assert!(hasbraces(&mut s, false));
+		assert!(hasbraces(&mut s, false, Chars::default()));
 	}
 }

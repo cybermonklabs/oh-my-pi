@@ -13,7 +13,7 @@ use bstr::BString;
 
 use super::{Control, Ctx, Need, Outcome, R};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw, zchar},
 	ids::IntrinsicId,
 	pattern::zsh::{PatFlags, Pattern, tokenize},
 	syntax::zsh::{tok, tok::tail},
@@ -228,6 +228,7 @@ pub fn builtin(name: &str) -> Option<Builtin> {
 		"typeset" => {
 			b(TYPESET, 0, None, Func::None, Some(b"AE:%F:%HL:%R:%TUZ:%afghi:%klp:%rtuxmz"), b"")
 		},
+		"umask" => b(0, 0, Some(1), Func::None, Some(b"S"), b""),
 		"unalias" => b(0, 0, None, Func::Unalias, Some(b"ams"), b""),
 		"unfunction" => b(0, 1, None, Func::Unfunction, Some(b"m"), b"f"),
 		"unhash" => b(0, 1, None, Func::Unhash, Some(b"adfms"), b""),
@@ -380,7 +381,7 @@ pub fn pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, N
 	if let Ok(p) = r {
 		Ok(Some(p))
 	} else {
-		ctx.usage(format!("bad pattern: {}", bstr::BStr::new(text)));
+		ctx.usage(bformat!("bad pattern: {}", raw(text)));
 		Ok(None)
 	}
 }
@@ -535,6 +536,7 @@ pub fn run(id: IntrinsicId, ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> Option<R
 		I::Cd | I::Chdir | I::Pushd | I::Popd => super::zsh_dir::cd(ctx, &ops, rest, bn.func),
 		I::Dirs => super::zsh_dir::dirs(ctx, &ops, rest),
 		I::Pwd => super::zsh_dir::pwd(ctx, &ops),
+		I::Umask => super::dir::zsh_umask(ctx, &ops, rest),
 		I::Jobs => super::zsh_jobs::bin_fg(ctx, &ops, rest, super::zsh_jobs::JobFunc::Jobs),
 		I::Fg => super::zsh_jobs::bin_fg(ctx, &ops, rest, super::zsh_jobs::JobFunc::Fg),
 		I::Bg => super::zsh_jobs::bin_fg(ctx, &ops, rest, super::zsh_jobs::JobFunc::Bg),
@@ -671,7 +673,7 @@ pub fn execbuiltin<'a>(
 			while let Some(&c) = arg.get(q) {
 				let Some(pos) = optstr.iter().position(|&o| o == c) else {
 					let sign = if sense { '-' } else { '+' };
-					ctx.usage(format!("bad option: {sign}{}", char::from(c)));
+					ctx.usage_shown(format_args!("bad option: {sign}{}", zchar(c)));
 					return None;
 				};
 				ops.ind[usize::from(c & 0x7f)] = if sense { 1 } else { 2 };
@@ -702,7 +704,7 @@ pub fn execbuiltin<'a>(
 								i += 1;
 								Some(next.clone())
 							} else {
-								ctx.usage(format!("argument expected: -{}", char::from(c)));
+								ctx.usage(bformat!("argument expected: -{}", raw(&[c])));
 								return None;
 							}
 						},

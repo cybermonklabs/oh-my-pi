@@ -23,7 +23,7 @@
 //! Barton E. Schaefer; MIT-style licence as the rest of zsh, Copyright (c)
 //! 1992-1997 Paul Falstad and the zsh development group).
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 
 use super::{
 	Control, Ctx, Outcome, R, done,
@@ -31,7 +31,7 @@ use super::{
 	zsh_typeset::typeset,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	store::Attrs,
 	vm::{
 		expand::{Expander, X},
@@ -102,7 +102,7 @@ fn declare(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], base: usize) 
 		let plan = match zx(ctx, |ex| plan_for(ex, &pname, level, hide, readonly))? {
 			Ok(Ok(plan)) => plan,
 			Ok(Err(what)) => {
-				ctx.diag(Diag::Unsupported { what: what.into() });
+				ctx.diag(Diag::Unsupported { what });
 				return done(1);
 			},
 			Err(d) => {
@@ -163,12 +163,12 @@ fn declare(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], base: usize) 
 		return Ok(outcome);
 	}
 	if let Some(i) = stop {
-		ctx.usage(format!("{}: can't create local array elements", BStr::new(&plans[i].0)));
+		ctx.usage(bformat!("{}: can't create local array elements", raw(&plans[i].0)));
 		return Ok(Outcome { status: 1, control: Control::DiscardAll });
 	}
 	for (pname, plan) in &plans {
 		if matches!(plan, Plan::Refuse) {
-			ctx.usage(format!("can't change scope of existing param: {}", BStr::new(pname)));
+			ctx.usage(bformat!("can't change scope of existing param: {}", raw(pname)));
 			failed = true;
 		}
 	}
@@ -184,7 +184,7 @@ fn plan_for(
 	level: usize,
 	hide: bool,
 	readonly: bool,
-) -> X<Result<Plan, String>> {
+) -> X<Result<Plan, BString>> {
 	if let Some(open) = pname.find_byte(b'[') {
 		// `bin_typeset` reports the other cases itself.
 		let p = params::getparam(ex, &pname[..open])?;
@@ -218,9 +218,9 @@ fn plan_for(
 			return Ok(Ok(Plan::Keep));
 		}
 		// zsh makes a private copy of a removable (module) special.
-		return Ok(Err(format!(
+		return Ok(Err(bformat!(
 			"`private' of the module parameter `{}' (zsh/param/private)",
-			BStr::new(pname)
+			raw(pname)
 		)));
 	}
 	// zsh makes a new special local (`newspecial`), which `makeprivate`

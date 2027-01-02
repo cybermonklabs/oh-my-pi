@@ -13,7 +13,7 @@
 
 use std::io;
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 
 use super::{
 	Ctx, R, done,
@@ -21,7 +21,7 @@ use super::{
 	zsh_mod_util::zsh_errmsg,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	fd::FdFlags,
 	fs::{OpenFlags, SeekFrom},
 	ids::IntrinsicId,
@@ -145,7 +145,7 @@ fn getposint(ctx: &mut Ctx<'_, '_>, s: &[u8]) -> Option<i32> {
 	// zsh casts to `int` first.
 	let v = v as i32;
 	if !rest.is_empty() || v < 0 {
-		ctx.usage(format!("integer expected: {}", BStr::new(s)));
+		ctx.usage(bformat!("integer expected: {}", raw(s)));
 		return None;
 	}
 	Some(v)
@@ -156,7 +156,7 @@ fn ident_ok(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> bool {
 	if params::isident(name, params::wide_idents_ctx(ctx)) {
 		return true;
 	}
-	ctx.usage(format!("not an identifier: {}", BStr::new(name)));
+	ctx.usage(bformat!("not an identifier: {}", raw(name)));
 	false
 }
 
@@ -692,7 +692,7 @@ fn sysopen(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				n.as_bytes().eq_ignore_ascii_case(name)
 					&& (*n != "noatime" || cfg!(any(target_os = "linux", target_os = "android")))
 			}) else {
-				ctx.usage(format!("unsupported option: {}\n", BStr::new(name)));
+				ctx.usage(bformat!("unsupported option: {}\n", raw(name)));
 				return done(1);
 			};
 			match f {
@@ -705,7 +705,7 @@ fn sysopen(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let perms = if let Some(m) = ops.arg(b'm').map(<[u8]>::to_vec) {
 		let octal = m.iter().take_while(|c| (b'0'..=b'7').contains(c)).count();
 		if octal != m.len() || octal < 3 {
-			ctx.usage(format!("invalid mode {}", BStr::new(&m)));
+			ctx.usage(bformat!("invalid mode {}", raw(&m)));
 			return done(1);
 		}
 		m.iter()
@@ -725,11 +725,11 @@ fn sysopen(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		FdAnswer::Opened { fd, .. } => fd,
 		FdAnswer::Err(e) => {
 			set_errno(ctx, &e);
-			ctx.usage(format!("can't open file {}: {}", name.as_bstr(), errmsg(&e)));
+			ctx.usage(bformat!("can't open file {}: {}", raw(&name), errmsg(&e)));
 			return done(1);
 		},
 		_ => {
-			ctx.usage(format!("can't open file {}", name.as_bstr()));
+			ctx.usage(bformat!("can't open file {}", raw(&name)));
 			return done(1);
 		},
 	};
@@ -769,7 +769,7 @@ fn sysseek(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		} else if w.eq_ignore_ascii_case(b"start") || w == b"0" {
 			Whence::Set
 		} else {
-			ctx.usage(format!("unknown argument to -w: {}", BStr::new(&w)));
+			ctx.usage(bformat!("unknown argument to -w: {}", raw(&w)));
 			return done(1);
 		}
 	} else {
@@ -819,7 +819,7 @@ pub fn math_call(ex: &Expander<'_, '_>, name: &[u8], args: FuncArgs<'_>) -> X<Nu
 		FuncArgs::Numbers([Number::Float(d), ..]) if name == b"systell" => *d as i32,
 		_ => {
 			return Err(Stop::Fail(Diag::Unsupported {
-				what: format!("math function `{}'", name.as_bstr()).into(),
+				what: bformat!("math function `{}'", raw(&name)),
 			}));
 		},
 	};
@@ -843,7 +843,7 @@ fn zsystem(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Some(b"flock") => flock(ctx, &args[1..]),
 		Some(b"supports") => supports(ctx, &args[1..]),
 		other => {
-			ctx.usage(format!("unknown subcommand: {}", BStr::new(other.unwrap_or_default())));
+			ctx.usage(bformat!("unknown subcommand: {}", raw(other.unwrap_or_default())));
 			done(1)
 		},
 	}
@@ -934,14 +934,14 @@ fn flock(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					};
 					if opt == b't' {
 						if v > 1_073_741_823.0 {
-							ctx.usage(format!("flock: invalid timeout value: '{}'", BStr::new(&arg)));
+							ctx.usage(bformat!("flock: invalid timeout value: '{}'", raw(&arg)));
 							return done(1);
 						}
 						timeout = v;
 					} else {
 						let us = (v * 1e6).ceil();
 						if !(1.0..=0.999 * i64::MAX as f64).contains(&us) {
-							ctx.usage(format!("flock: invalid interval value: '{}'", BStr::new(&arg)));
+							ctx.usage(bformat!("flock: invalid interval value: '{}'", raw(&arg)));
 							return done(1);
 						}
 						interval_us = us as i64;
@@ -949,7 +949,10 @@ fn flock(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				},
 				b'u' => unlock = true,
 				_ => {
-					ctx.usage(format!("flock: unknown option: {}", char::from(opt)));
+					ctx.usage_shown(format_args!(
+						"flock: unknown option: {}",
+						crate::bash::diag::zchar_meta(opt)
+					));
 					return done(1);
 				},
 			}
@@ -1030,12 +1033,12 @@ fn flock(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		FdAnswer::Locked(None) => done(2),
 		FdAnswer::LockOpen(e) => {
 			set_errno(ctx, &e);
-			ctx.usage(format!("failed to open {} for writing: {}", file.as_bstr(), errmsg(&e)));
+			ctx.usage(bformat!("failed to open {} for writing: {}", raw(&file), errmsg(&e)));
 			done(1)
 		},
 		FdAnswer::Err(e) => {
 			set_errno(ctx, &e);
-			ctx.usage(format!("failed to lock file {}: {}", file.as_bstr(), errmsg(&e)));
+			ctx.usage(bformat!("failed to lock file {}: {}", raw(&file), errmsg(&e)));
 			done(1)
 		},
 		_ => done(1),
