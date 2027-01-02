@@ -44,6 +44,7 @@ import {
 	cfgComposerTokenRate,
 	cfgLoopMode,
 	cfgMarketplaceAutoUpdate,
+	cfgSpellingAutocomplete,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
 	cfgStartupQuiet,
@@ -888,6 +889,40 @@ describe("early Enter without a prepaint frame, as on --resume", () => {
 		await term.waitFor(() => mode.composer.text() === "alpha");
 		await term.settle();
 		expect(backend).not.toHaveBeenCalled();
+	});
+
+	it("asks no word predictor while a word is typed, also over settings the test passes in", async () => {
+		const backend = vi.spyOn(textPrediction, "textPredictionBackend");
+		h = await createModeHarness({ startTerminal: true, session: () => ({ settings: Settings.isolated() }) });
+		const { mode, term } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		term.type("alpha");
+		await term.waitFor(() => mode.composer.text() === "alpha");
+		await term.settle();
+		expect(backend).not.toHaveBeenCalled();
+	});
+
+	it("leaves settings the test passes in as they were", async () => {
+		const overridden = Settings.isolated();
+		cfgSpellingAutocomplete.override(overridden, "ngram");
+		const pinned = Settings.isolated();
+		cfgSpellingAutocomplete.pinDefault(pinned);
+		const unset = Settings.isolated({ "spelling.autocomplete": null });
+		for (const settings of [overridden, pinned, unset, Settings.isolated()]) {
+			const state = () => ({
+				own: settings.ownOverrideValue(cfgSpellingAutocomplete),
+				runtime: settings.hasRuntimeOverride(cfgSpellingAutocomplete),
+				value: cfgSpellingAutocomplete.get(settings),
+			});
+			const before = state();
+			h = await createModeHarness({ startTerminal: true, session: () => ({ settings }) });
+			await h.mode.init({ suppressWelcomeIntro: true });
+			expect(cfgSpellingAutocomplete.get(h.session.settings)).toBe("off");
+			expect(state()).toEqual(before);
+			await h.dispose();
+			h = undefined;
+			expect(state()).toEqual(before);
+		}
 	});
 
 	/**
