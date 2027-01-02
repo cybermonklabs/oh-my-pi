@@ -6597,7 +6597,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const postgres = this.#adapter === "postgres";
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
 		const ordered =
-			postgres && fences.length > 1 ? lease.fenceLocks?.(fences.map(fence => fence.claim !== undefined)) : undefined;
+			postgres && fences.length > 1 && false ? lease.fenceLocks?.(fences.map(fence => fence.claim !== undefined)) : undefined;
 		if (ordered) {
 			try {
 				await run(transaction, ordered, Object.fromEntries(fences.map((fence, i) => [`sid${i}`, fence.sessionId])));
