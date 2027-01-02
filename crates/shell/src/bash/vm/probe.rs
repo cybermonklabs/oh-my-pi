@@ -491,7 +491,7 @@ pub fn perform(
 				.walk
 				.take()
 				.unwrap_or_else(|| Box::new(Walk::new(pattern, &vp.cwd)));
-			match walk.poll(&mut tcx, cx, sc, *opts) {
+			match walk.poll(&mut tcx, cx, sc, platform(k), *opts) {
 				Ok(paths) => ProbeResult::Paths(paths),
 				Err(key) => {
 					sc.io().walk = Some(walk);
@@ -980,24 +980,24 @@ pub fn shown_candidate(path: &[u8], name: &[u8], idx: usize) -> Option<BString> 
 
 pub use crate::bash::fs::url_root_len;
 
-/// `name` made absolute against `cwd`: a name starting with `/` or a URL
-/// path ([`url_root_len`]) is already absolute. An empty name stays empty:
-/// it names no file (the kernel's `ENOENT`), not the working directory.
-pub fn absolute(cwd: &[u8], name: &[u8]) -> BString {
-	absolute_on(
-		cwd,
-		name,
-		if cfg!(windows) {
-			Platform::Windows
-		} else {
-			Platform::Linux
-		},
-	)
+/// The platform whose path rules the engine follows
+/// ([`EngineConfig::platform`](crate::bash::EngineConfig::platform)), not the
+/// host's: a Windows engine takes a drive name as absolute on any host.
+pub fn platform(k: &Kernel) -> Platform {
+	k.engine.config().platform
 }
 
-/// [`absolute`] for the configured shell platform: the Windows drive, UNC
-/// and MSYS drive-alias (`/c/x` → `C:/x`) rules stay testable on any host
-/// instead of compiling only on Windows.
+/// `name` made absolute against `cwd` by the engine's path rules
+/// ([`absolute_on`] for [`platform`]).
+pub fn absolute(k: &Kernel, cwd: &[u8], name: &[u8]) -> BString {
+	absolute_on(cwd, name, platform(k))
+}
+
+/// `name` made absolute against `cwd` on `platform`: a name starting with
+/// `/` or a URL path ([`url_root_len`]) is already absolute, and on Windows
+/// a drive or UNC path ([`is_windows_absolute`]) too, as is an MSYS drive
+/// alias (`/c/x` → `C:/x`). An empty name stays empty: it names no file
+/// (the kernel's `ENOENT`), not the working directory.
 pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	if platform == Platform::Windows
 		&& let Some(native) = msys_drive_path(name)
@@ -1130,6 +1130,77 @@ pub fn names_a_path(name: &[u8], platform: Platform) -> bool {
 pub const fn is_windows_absolute(name: &[u8]) -> bool {
 	matches!(name, [b'\\' | b'/', b'\\' | b'/', ..])
 		|| matches!(name, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Whether `name` is absolute on `platform` ([`absolute_on`] keeps it as
+/// it is): it starts with `/`, is a URL path, or on Windows is a drive or
+/// UNC path.
+pub fn is_absolute_on(name: &[u8], platform: Platform) -> bool {
+	name.first() == Some(&b'/')
+		|| url_root_len(name).is_some()
+		|| (platform == Platform::Windows && is_windows_absolute(name))
+}
+
+/// The Windows prefix of `p` as `p` spells it (`C:`, `\\srv\share`,
+/// `//srv/share`, `\\.\pipe`, `\\?\C:`, `\\?\UNC\srv\share`, `\\?\name`),
+/// whether it is verbatim (`\\?\`, after which only `\` separates), and the
+/// rest of `p`, as Rust's `Path` parses a prefix on Windows. `None` when
+/// `p` has none.
+pub(crate) fn windows_prefix(p: &[u8]) -> Option<(&[u8], bool, &[u8])> {
+	let sep = |c: u8| c == b'/' || c == b'\\';
+	// The length of the next component of `s`: up to a `\`, or for a
+	// path that is not verbatim any separator.
+	let next = |s: &[u8], verbatim: bool| {
+		s.iter()
+			.position(|&c| c == b'\\' || (!verbatim && c == b'/'))
+			.unwrap_or(s.len())
+	};
+	let verbatim = p.starts_with(br"\\?\");
+	let len = if verbatim {
+		let rest = &p[4..];
+		// Rust reads the first 8 bytes with `/` as `\`, so `UNC/` counts.
+		if let [b'U', b'N', b'C', b'\\' | b'/', unc @ ..] = rest {
+			let server = next(unc, true);
+			let share = unc.get(server + 1..).map_or(0, |s| next(s, true));
+			8 + server + if share > 0 { 1 + share } else { 0 }
+		} else {
+			// `\\?\C:` or any other verbatim name (`\\?\Volume{…}`).
+			4 + next(rest, true)
+		}
+	} else if let [a, b, rest @ ..] = p
+		&& sep(*a)
+		&& sep(*b)
+	{
+		if let [b'.', s, name @ ..] = rest
+			&& sep(*s)
+		{
+			// A device name (`\\.\pipe`).
+			4 + next(name, false)
+		} else {
+			let server = next(rest, false);
+			let share = rest.get(server + 1..).map_or(0, |s| next(s, false));
+			if server == 0 || share == 0 {
+				return None;
+			}
+			3 + server + share
+		}
+	} else if let [d, b':', ..] = p
+		&& d.is_ascii_alphabetic()
+	{
+		2
+	} else {
+		return None;
+	};
+	Some((&p[..len], verbatim, &p[len..]))
+}
+
+/// Whether drive `drive` (`C:`) is the drive of prefix `prefix` (`c:` or
+/// `\\?\C:`; a share or any other verbatim name is no drive).
+pub(crate) const fn same_drive(drive: &[u8], prefix: &[u8]) -> bool {
+	let ([letter, b':'] | [b'\\', b'\\', b'?', b'\\', letter, b':']) = prefix else {
+		return false;
+	};
+	letter.eq_ignore_ascii_case(&drive[0])
 }
 
 pub enum Search {
@@ -1413,6 +1484,37 @@ mod tests {
 		assert_eq!(absolute_on(b"/", b"/c/x", Platform::Linux), b"/c/x".as_slice());
 	}
 
+	/// A Windows prefix as spelled (drive, share, device, verbatim drive,
+	/// verbatim share also with `UNC/`, other verbatim name), whether it is
+	/// verbatim, and the rest; none for a root-relative name or a share
+	/// with no name. A drive matches a plain or verbatim drive in any case,
+	/// never a share.
+	#[test]
+	fn a_windows_prefix_is_read_as_spelled() {
+		type Prefix<'a> = Option<(&'a [u8], bool, &'a [u8])>;
+		let rows: [(&[u8], Prefix<'_>); 12] = [
+			(br"C:\wd", Some((b"C:", false, br"\wd"))),
+			(b"c:f", Some((b"c:", false, b"f"))),
+			(br"\\srv\share\wd", Some((br"\\srv\share", false, br"\wd"))),
+			(b"//srv/share/wd", Some((b"//srv/share", false, b"/wd"))),
+			(br"\\.\pipe\x", Some((br"\\.\pipe", false, br"\x"))),
+			(br"\\?\C:\wd", Some((br"\\?\C:", true, br"\wd"))),
+			(br"\\?\UNC\srv\share\wd", Some((br"\\?\UNC\srv\share", true, br"\wd"))),
+			(br"\\?\UNC/srv\share\wd", Some((br"\\?\UNC/srv\share", true, br"\wd"))),
+			(br"\\?\Volume{x}\wd", Some((br"\\?\Volume{x}", true, br"\wd"))),
+			(br"\top", None),
+			(b"//srv", None),
+			(b"wd", None),
+		];
+		for (path, want) in rows {
+			assert_eq!(windows_prefix(path), want, "{}", BStr::new(path));
+		}
+		assert!(same_drive(b"C:", br"\\?\c:"));
+		assert!(same_drive(b"c:", b"C:"));
+		assert!(!same_drive(b"D:", b"C:"));
+		assert!(!same_drive(b"C:", br"\\srv\share"));
+	}
+
 	#[test]
 	fn shown_candidate_keeps_relative_entries_like_bash() {
 		// bash 5.3: `PATH=:bin; type -p e f` prints `./e` and `bin/f`.
@@ -1424,8 +1526,8 @@ mod tests {
 
 	#[test]
 	fn absolute_keeps_absolute_names() {
-		assert_eq!(absolute(b"/x", b"/bin/sh"), "/bin/sh");
-		assert_eq!(absolute(b"/x/", b"./a"), "/x/./a");
+		assert_eq!(absolute_on(b"/x", b"/bin/sh", Platform::Linux), "/bin/sh");
+		assert_eq!(absolute_on(b"/x/", b"./a", Platform::Linux), "/x/./a");
 	}
 
 	/// An empty name names no file (`open("")` is `ENOENT`): under a URL
@@ -1433,7 +1535,7 @@ mod tests {
 	/// directory (the provider's or the drive's).
 	#[test]
 	fn an_empty_name_stays_empty_under_any_working_directory() {
-		assert_eq!(absolute(b"virtual://d", b""), "");
+		assert_eq!(absolute_on(b"virtual://d", b"", Platform::Linux), "");
 		assert_eq!(absolute_on(br"C:\project", b"", Platform::Windows), "");
 	}
 
@@ -1446,10 +1548,10 @@ mod tests {
 		assert_eq!(url_root_len(b"a:b"), None);
 		assert_eq!(url_root_len(b"1x://y"), None);
 		assert_eq!(url_root_len(b"/a/x://y"), None);
-		assert_eq!(absolute(b"/home/u", b"virtual://x"), "virtual://x");
-		assert_eq!(absolute(b"virtual://d", b"a.txt"), "virtual://d/a.txt");
-		assert_eq!(absolute(b"virtual://", b"a"), "virtual://a");
-		assert_eq!(absolute(b"virtual://d", b"/etc"), "/etc");
+		assert_eq!(absolute_on(b"/home/u", b"virtual://x", Platform::Linux), "virtual://x");
+		assert_eq!(absolute_on(b"virtual://d", b"a.txt", Platform::Linux), "virtual://d/a.txt");
+		assert_eq!(absolute_on(b"virtual://", b"a", Platform::Linux), "virtual://a");
+		assert_eq!(absolute_on(b"virtual://d", b"/etc", Platform::Linux), "/etc");
 	}
 
 	/// A cooked Windows console ends a typed line with `\r\n`; kept, the
