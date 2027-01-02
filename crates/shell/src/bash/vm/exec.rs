@@ -1204,7 +1204,7 @@ pub(super) fn exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status
 	if !in_exit_trap
 		&& vp.frames.iter().any(|f| match f.kind {
 			FrameKind::Function { .. } => true,
-			FrameKind::Script { what: ScriptKind::Source, .. } => direct,
+			FrameKind::Script { what: ScriptKind::Source, .. } => direct && false,
 			_ => false,
 		})
 		&& match vp.runs.front() {
