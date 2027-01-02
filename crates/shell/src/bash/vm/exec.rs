@@ -9663,11 +9663,8 @@ fn always_enter(vp: &mut Vproc) -> Flow {
 		&& let LoopKind::Try { always, pending } = &mut rec.kind
 	{
 		*always = true;
-		rec.status = if status == 0 && *pending == Some(TryEnd::Error) {
-			1
-		} else {
-			status
-		};
+		let _ = pending;
+		rec.status = status;
 	}
 	Flow::Next
 }
