@@ -15,6 +15,7 @@ import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
+import * as lspmux from "@oh-my-pi/pi-coding-agent/lsp/lspmux";
 import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import type { LinterCliLimits } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-process";
 import { SwiftLintClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/swiftlint-client";
@@ -627,6 +628,7 @@ describe("lsp regressions", () => {
 			args: ["--mode", "base"],
 			initOptions: { nested: { beta: 2, alpha: 1 } },
 			settings: { diagnostics: { enabled: true, severity: "warning" } },
+			env: { GOMEMLIMIT: "3GiB", GOGC: "50" },
 		};
 		fakeServer();
 		const baseClient = await startClient(base);
@@ -635,6 +637,7 @@ describe("lsp regressions", () => {
 			...base,
 			initOptions: { nested: { alpha: 1, beta: 2 } },
 			settings: { diagnostics: { severity: "warning", enabled: true } },
+			env: { GOGC: "50", GOMEMLIMIT: "3GiB" },
 		});
 		expect(equivalent).toBe(baseClient);
 
@@ -643,10 +646,24 @@ describe("lsp regressions", () => {
 			{ initOptions: { nested: { alpha: 99, beta: 2 } } },
 			{ settings: { diagnostics: { enabled: false, severity: "warning" } } },
 			{ languageId: "typescriptreact" },
+			{ env: { GOMEMLIMIT: "2GiB", GOGC: "50" } },
 		]) {
 			fakeServer();
 			expect(await startClient({ ...base, ...variant })).not.toBe(baseClient);
 		}
+	});
+
+	it("reload restarts a server whose lsp config changed only its env", async () => {
+		const oldServer = fakeServer();
+		await startClient({ env: { GOMEMLIMIT: "3GiB" } });
+		const newServer = fakeServer();
+		useServers({ "fake-lsp": { ...FAKE_TS, env: { GOMEMLIMIT: "2GiB" } } });
+
+		const output = await runLsp({ action: "reload", file: "*" });
+
+		expect(oldServer.messages("shutdown")).toHaveLength(1);
+		expect(newServer.messages("initialize")).toHaveLength(1);
+		expect(output).toContain("Reloaded fake-lsp");
 	});
 
 	it("uses a custom server languageId for disk and in-memory document opens", async () => {
@@ -3901,13 +3918,16 @@ const wait = setInterval(() => {
 		const references = (file: string, root = sessionRoot) =>
 			runLsp({ action: "references", file, line: 1, symbol: "target" }, root);
 
-		function interceptWrites(client: LspClient, intercept: (text: string) => Promise<number> | undefined) {
+		function interceptWrites(
+			client: LspClient,
+			intercept: (text: string, write: () => number | Promise<number>) => Promise<number> | undefined,
+		) {
 			const stdin = client.proc.stdin;
 			const write = stdin.write.bind(stdin);
-			vi.spyOn(stdin, "write").mockImplementation(
-				(chunk: string | Uint8Array) =>
-					intercept(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8")) ?? write(chunk),
-			);
+			vi.spyOn(stdin, "write").mockImplementation((chunk: string | Uint8Array) => {
+				const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+				return intercept(text, () => write(chunk)) ?? write(chunk);
+			});
 		}
 
 		it("adds the other checkout as a workspace folder before opening its file", async () => {
@@ -3986,6 +4006,187 @@ const wait = setInterval(() => {
 				await lspClient.ensureFileOpen(client, siblingFile);
 				await lspClient.ensureFileOpen(client, target(sessionRoot));
 				await opened(server, target(sessionRoot));
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+			});
+
+			/** Yield turns until the open under way closed `stalePath` as idle, and so ran the folder removal after it. */
+			async function untilIdleClosed(client: LspClient, stalePath: string): Promise<void> {
+				while (client.openFiles.has(fileToUri(stalePath))) {
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+				}
+			}
+
+			it("keeps a checkout while a request to the server is pending, and removes it at the next open after the answer", async () => {
+				let held: RpcMessage | undefined;
+				const { server, client } = await serverClient(message => {
+					if (message.method !== "test/held") return false;
+					held = message;
+					return true;
+				});
+				await lspClient.ensureWorkspaceFolders(client, [target(siblingRoot)], undefined, { canonical: true });
+				const answer = lspClient.sendRequest(client, "test/held", {});
+				await server.waitFor("test/held");
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+
+				if (!held) throw new Error("the held request never reached the server");
+				server.reply(held, null);
+				await answer;
+				const otherFile = path.join(sessionRoot, "src", "other.py");
+				await lspClient.syncContent(client, otherFile, PY_SOURCE);
+				await opened(server, otherFile);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot), folderRemoval(siblingRoot)]);
+			});
+
+			it("keeps the checkout of a document whose open is still under way", async () => {
+				const { server, client } = await serverClient();
+				const siblingFile = target(siblingRoot);
+				const stalePath = path.join(sessionRoot, "src", "stale.py");
+				await Bun.write(stalePath, PY_SOURCE);
+				await lspClient.ensureFileOpen(client, stalePath);
+				const siblingOpenWritten = Promise.withResolvers<void>();
+				const releaseSiblingOpen = Promise.withResolvers<void>();
+				interceptWrites(client, (text, write) => {
+					if (!text.includes("textDocument/didOpen") || !text.includes(fileToUri(siblingFile))) return;
+					siblingOpenWritten.resolve();
+					return releaseSiblingOpen.promise.then(write);
+				});
+				const siblingOpen = lspClient.ensureFileOpen(client, siblingFile);
+				await siblingOpenWritten.promise;
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				const sessionOpen = lspClient.ensureFileOpen(client, target(sessionRoot));
+				await untilIdleClosed(client, stalePath);
+				releaseSiblingOpen.resolve();
+				await Promise.all([siblingOpen, sessionOpen]);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+			});
+
+			it("keeps a checkout whose documents are open through a symlink to it", async () => {
+				const { server, client } = await serverClient();
+				const alias = path.join(cwd, "alias");
+				await fsp.symlink(siblingRoot, alias);
+				const aliasFile = target(alias);
+				const aliasOther = path.join(alias, "src", "other.py");
+				await lspClient.ensureFileOpen(client, aliasFile);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, aliasFile);
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				await lspClient.syncContent(client, aliasOther, PY_SOURCE);
+				await opened(server, aliasOther);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+			});
+
+			it("delivers a removal after the adds queued before it", async () => {
+				const { server, client } = await serverClient();
+				const stalePath = path.join(sessionRoot, "src", "stale.py");
+				await Bun.write(stalePath, PY_SOURCE);
+				await lspClient.ensureFileOpen(client, stalePath);
+				const siblingWritten = Promise.withResolvers<void>();
+				const releaseSibling = Promise.withResolvers<void>();
+				let stalled = false;
+				interceptWrites(client, (text, write) => {
+					if (stalled || !text.includes("workspace/didChangeWorkspaceFolders")) return;
+					stalled = true;
+					siblingWritten.resolve();
+					return releaseSibling.promise.then(write);
+				});
+				const home = path.join(cwd, "home");
+				await fsp.mkdir(home);
+				vi.spyOn(os, "homedir").mockReturnValue(home);
+				const thirdFound = Promise.withResolvers<void>();
+				let homeLookups = 0;
+				const realpath = fs.promises.realpath;
+				vi.spyOn(fs.promises, "realpath").mockImplementation((async (target: string) => {
+					const resolved = await realpath(target);
+					if (target === home && ++homeLookups === 2) setImmediate(thirdFound.resolve);
+					return resolved;
+				}) as typeof fs.promises.realpath);
+				const siblingCaller = new AbortController();
+				const thirdCaller = new AbortController();
+				const siblingAdded = rejectionOf(addFolder(client, siblingRoot, siblingCaller.signal));
+				await siblingWritten.promise;
+				const thirdAdded = rejectionOf(addFolder(client, thirdRoot, thirdCaller.signal));
+				await thirdFound.promise;
+				siblingCaller.abort();
+				thirdCaller.abort();
+				await Promise.all([siblingAdded, thirdAdded]);
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				const sessionOpen = lspClient.ensureFileOpen(client, target(sessionRoot));
+				await untilIdleClosed(client, stalePath);
+				releaseSibling.resolve();
+				await sessionOpen;
+				await server.waitFor(
+					message =>
+						message.method === "workspace/didChangeWorkspaceFolders" &&
+						JSON.stringify(message.params).includes('"added":[],'),
+				);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([
+					folderAdd(siblingRoot),
+					folderAdd(thirdRoot),
+					folderRemoval(siblingRoot, thirdRoot),
+				]);
+				expect(await workspaceFolders(server, 9111)).toEqual([folder(sessionRoot)]);
+			});
+
+			it("keeps a rename's checkouts while the rename waits for the server's project load", async () => {
+				const { server, serverConfig } = useServer(
+					FOLDER_CHANGES,
+					(message, srv) => {
+						if (message.method !== "workspace/didChangeWorkspaceFolders") return false;
+						progress(srv, "index", "begin");
+						return true;
+					},
+					{ isLinter: false },
+				);
+				const client = await lspClient.getOrCreateClient(serverConfig, sessionRoot);
+				const moved = path.join(thirdRoot, "src", "moved.py");
+				const rename = runLsp(
+					{ action: "rename_file", file: target(siblingRoot), new_name: moved, apply: false },
+					sessionRoot,
+				);
+				await server.waitFor("workspace/didChangeWorkspaceFolders");
+				await barrier(client);
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				progress(server, "index", "end");
+				await rename;
+				await barrier(client);
+				expect(server.messages("workspace/willRenameFiles")).toHaveLength(1);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot, thirdRoot)]);
+			});
+
+			it("leaves the workspace of a server that an external lspmux shares with other editors", async () => {
+				vi.spyOn(lspmux, "isLspmuxSupported").mockReturnValue(true);
+				vi.spyOn(lspmux, "getLspmuxCommand").mockImplementation(async (command, args) => ({
+					command: "lspmux",
+					args: ["client", "--", ...(args ?? [])],
+					env: { LSPMUX_SERVER: command },
+				}));
+				const { server, client } = await serverClient();
+				expect((piUtils.ptree.spawn as Mock<typeof piUtils.ptree.spawn>).mock.calls.at(-1)?.[0][0]).toBe("lspmux");
+				await lspClient.ensureFileOpen(client, target(siblingRoot));
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				await barrier(client);
 				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
 			});
 		});

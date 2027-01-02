@@ -24,11 +24,11 @@ import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
 	describeActiveProgress,
-	ensureWorkspaceFolders,
 	executeCommand,
 	getActiveClients,
 	getClientForFile,
 	getOrCreateClient,
+	holdWorkspaceFolders,
 	isRustAnalyzerClient,
 	lacksRustCrate,
 	type LspServerStatus,
@@ -1007,12 +1007,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				let client: LspClient;
 				// A server that never received the rename's checkouts answers without them.
 				let folderError: unknown;
+				let releaseFolders = () => {};
 				try {
 					client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
 					// Per renamed file, both sides, not per directory: a rename can span checkouts.
 					// One file per directory is enough, and one notification adds them all.
 					try {
-						await ensureWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
+						releaseFolders = await holdWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
 					} catch (err) {
 						if (err instanceof ToolAbortError || signal?.aborted) throw err;
 						folderError = err;
@@ -1021,6 +1022,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						await waitForProjectLoaded(client, signal);
 					}
 				} catch (err) {
+					releaseFolders();
 					if (err instanceof ToolAbortError || signal?.aborted) {
 						throw err;
 					}
@@ -1063,6 +1065,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						serverNotes.push(`  ${serverName}: ${msg}`);
 						hardFailures.push(serverName);
 					}
+				} finally {
+					releaseFolders();
 				}
 			}
 

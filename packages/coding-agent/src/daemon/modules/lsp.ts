@@ -363,14 +363,15 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void {
+		const reserved = channel !== undefined && reservations.get(this.#slot)?.token === channel;
 		releaseReservation(this.#slot, channel);
 		const session = new Session(tunnel);
-		if (this.#gone) {
+		if (this.#gone || (!reserved && this.#sessions.size > 0)) {
 			tunnel.start(
 				() => {},
 				() => {},
 			);
-			if (this.#exitFrame) tunnel.send(this.#exitFrame);
+			if (this.#gone && this.#exitFrame) tunnel.send(this.#exitFrame);
 			tunnel.close();
 			return;
 		}

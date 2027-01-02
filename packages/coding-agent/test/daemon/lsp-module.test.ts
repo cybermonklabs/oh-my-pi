@@ -232,6 +232,25 @@ describe("daemon lsp module", () => {
 		expect([a.initializeCount, b.initializeCount]).toEqual([1, 1]);
 	});
 
+	test("an attach reusing a spent reservation token never reaches the server another session holds", async () => {
+		const client = await daemon();
+		const server = serverParams();
+		const reservation = await acquire(client, server);
+		const first = await connect(client, server, { reservation });
+		await first.initialize();
+		const firstState = await first.state();
+
+		const intruder = await connect(client, server, { reservation });
+		expect(intruder.unitId).toBe(first.unitId);
+		const served = intruder.initialize().then(
+			() => "served",
+			() => "refused",
+		);
+		expect(await Promise.race([intruder.closed.then(() => "refused"), served])).toBe("refused");
+		expect(intruder.messages).toEqual([]);
+		expect((await first.state()).pid).toBe(firstState.pid);
+	});
+
 	test.each<{ name: string; a: Partial<LspServerParams>; b: Partial<LspServerParams> }>([
 		{ name: "env overlay", a: { env: { FAKE_LS_FLAVOR: "a" } }, b: { env: { FAKE_LS_FLAVOR: "b" } } },
 		{ name: "initializationOptions", a: { initializationOptions: { a: 1 } }, b: { initializationOptions: { b: 1 } } },

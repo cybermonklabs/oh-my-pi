@@ -873,16 +873,23 @@ interface WorkspaceFolderState {
 	 * `didChangeWorkspaceFolders` delivery. A failed delivery removes its entry.
 	 */
 	added: Map<string, Promise<void>>;
-	/** When an OMP operation last asked for each added checkout, by the same keys as `added`. */
+	/** When an OMP operation last used each added checkout, by the same keys as `added`. */
 	usedAt: Map<string, number>;
+	/** How many OMP operations still use each checkout ({@link holdWorkspaceFolders}), by the same keys. */
+	holds: Map<string, number>;
+	/** The checkout each document was opened in, by document URI as the caller spelled it. */
+	documentFolders: Map<string, string>;
 	/**
 	 * Folder-add notifications whose load has not begun: each progress `begin` after an
 	 * add starts one, and the project load stays pending while any is left.
 	 */
 	pendingLoads: number;
-	/** The last folder delivery; the next waits for it to settle. */
+	/** The last folder delivery, an add or a removal; the next waits for it to settle. */
 	lastDelivery: Promise<void>;
 }
+
+/** Clients whose server an external lspmux shares with other editors' clients. */
+const lspmuxClients = new WeakSet<LspClient>();
 
 const workspaceFolderStates = new WeakMap<LspClient, WorkspaceFolderState>();
 
@@ -1084,32 +1091,76 @@ export async function ensureWorkspaceFolders(
 	signal?: AbortSignal,
 	options?: { canonical?: boolean },
 ): Promise<void> {
-	const wanted = new Set<string>();
+	const release = await holdWorkspaceFolders(client, filePaths, signal, options);
+	release();
+}
+
+/**
+ * {@link ensureWorkspaceFolders}, keeping the checkouts in the workspace until the returned
+ * release runs: {@link removeIdleWorkspaceFolders} leaves a held checkout alone, and its idle
+ * window starts at the release. Hold them for the whole operation that needs them, from the
+ * add until the server answered.
+ */
+export async function holdWorkspaceFolders(
+	client: LspClient,
+	filePaths: readonly string[],
+	signal?: AbortSignal,
+	options?: { canonical?: boolean },
+): Promise<() => void> {
+	const documents = new Map<string, string>();
 	for (const filePath of filePaths) {
 		throwIfAborted(signal);
 		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
-		if (folder) wanted.add(folder);
+		if (folder) documents.set(fileToUri(filePath), folder);
 	}
-	if (wanted.size === 0) return;
+	if (documents.size === 0) return () => {};
 	throwIfAborted(signal);
 	let state = workspaceFolderStates.get(client);
 	if (!state) {
-		state = { added: new Map(), usedAt: new Map(), pendingLoads: 0, lastDelivery: Promise.resolve() };
+		state = {
+			added: new Map(),
+			usedAt: new Map(),
+			holds: new Map(),
+			documentFolders: new Map(),
+			pendingLoads: 0,
+			lastDelivery: Promise.resolve(),
+		};
 		workspaceFolderStates.set(client, state);
 	}
+	const current = state;
+	const wanted = [...new Set(documents.values())];
+	for (const [uri, folder] of documents) current.documentFolders.set(uri, folder);
+	for (const folder of wanted) current.holds.set(folder, (current.holds.get(folder) ?? 0) + 1);
+	let held = true;
+	const release = () => {
+		if (!held) return;
+		held = false;
+		const releasedAt = Date.now();
+		for (const folder of wanted) {
+			const holds = (current.holds.get(folder) ?? 1) - 1;
+			if (holds > 0) current.holds.set(folder, holds);
+			else current.holds.delete(folder);
+			if (current.added.has(folder)) current.usedAt.set(folder, releasedAt);
+		}
+	};
 	const usedAt = Date.now();
-	for (const folder of wanted) state.usedAt.set(folder, usedAt);
-	const folders = state.added;
-	const missing = [...wanted].filter(folder => !folders.has(folder));
+	for (const folder of wanted) current.usedAt.set(folder, usedAt);
+	const folders = current.added;
+	const missing = wanted.filter(folder => !folders.has(folder));
 	if (missing.length > 0) {
 		// One delivery at a time, so a failed write rolls back only its own add's load.
-		const current = state;
 		const delivery = current.lastDelivery.catch(() => {}).then(() => addWorkspaceFolders(client, missing, current));
 		delivery.catch(() => {});
 		current.lastDelivery = delivery;
 		for (const folder of missing) folders.set(folder, delivery);
 	}
-	await untilAborted(signal, Promise.all([...wanted].map(folder => folders.get(folder))));
+	try {
+		await untilAborted(signal, Promise.all(wanted.map(folder => folders.get(folder))));
+	} catch (err) {
+		release();
+		throw err;
+	}
+	return release;
 }
 
 /** {@link ensureWorkspaceFolders} for one file. */
@@ -1147,40 +1198,56 @@ async function addWorkspaceFolders(
 }
 
 /**
- * Remove the checkouts added to `client`'s workspace that no OMP operation asked for within
- * {@link OPEN_FILE_IDLE_MS} and that hold no open document, nor `openingPath`. A server keeps a
- * project loaded for each workspace folder (gopls one view per checkout), so without this every
- * checkout a long session touched stays loaded until the server stops. A later operation on a
- * file there adds its checkout again. The removal is queued like an idle close: written even if
- * the caller aborts first.
+ * Remove the checkouts added to `client`'s workspace that no OMP operation holds or used within
+ * {@link OPEN_FILE_IDLE_MS}, and that hold no open document nor the one at `openingUri`. A server
+ * keeps a project loaded for each workspace folder (gopls one view per checkout), so without this
+ * every checkout a long session touched stays loaded until the server stops. A later operation on
+ * a file there adds its checkout again. Nothing is removed while a request to the server is
+ * pending, or when an external lspmux shares the server with other editors. The removal is
+ * delivered after every earlier folder delivery, and a later add of the same checkout after it.
  */
-function removeIdleWorkspaceFolders(
-	client: LspClient,
-	idleBefore: number,
-	openingPath: string,
-	signal?: AbortSignal,
-): void {
+function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): void {
 	const state = workspaceFolderStates.get(client);
-	if (!state?.added.size) return;
-	const openPaths = [openingPath, ...[...client.openFiles.keys()].map(uri => uriToFile(uri))];
-	const removed: string[] = [];
-	for (const folder of state.added.keys()) {
-		if ((state.usedAt.get(folder) ?? 0) > idleBefore) continue;
-		if (openPaths.some(file => isPathInsideWorkspace(file, folder))) continue;
-		removed.push(folder);
+	if (!state?.added.size || lspmuxClients.has(client) || client.pendingRequests.size > 0) return;
+	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
+	const documents = [openingUri, ...client.openFiles.keys()];
+	const inUse = new Set<string>();
+	for (const uri of documents) {
+		const folder = state.documentFolders.get(uri);
+		if (folder) inUse.add(folder);
 	}
+	const documentPaths = documents.map(uri => uriToFile(uri));
+	const removed = [...state.added.keys()].filter(
+		folder =>
+			!state.holds.has(folder) &&
+			(state.usedAt.get(folder) ?? 0) <= idleBefore &&
+			!inUse.has(folder) &&
+			!documentPaths.some(file => isPathInsideWorkspace(file, folder)),
+	);
 	if (removed.length === 0) return;
+	const gone = new Set(removed);
 	for (const folder of removed) {
 		state.added.delete(folder);
 		state.usedAt.delete(folder);
 	}
-	const notification: LspJsonRpcNotification = {
-		jsonrpc: "2.0",
-		method: "workspace/didChangeWorkspaceFolders",
-		params: { event: { added: [], removed: removed.map(workspaceFolder) } },
-	};
-	void queueWriteMessage(client, notification, signal, true).catch(() => {});
-	void client.watchedFiles?.refresh();
+	for (const [uri, folder] of state.documentFolders) {
+		if (gone.has(folder)) state.documentFolders.delete(uri);
+	}
+	const delivery = state.lastDelivery
+		.catch(() => {})
+		.then(() =>
+			sendNotification(
+				client,
+				"workspace/didChangeWorkspaceFolders",
+				{ event: { added: [], removed: removed.map(workspaceFolder) } },
+				AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS),
+			),
+		)
+		.then(() => {
+			void client.watchedFiles?.refresh();
+		});
+	delivery.catch(() => {});
+	state.lastDelivery = delivery;
 }
 
 /** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
@@ -1819,6 +1886,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.env ?? null,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -2062,6 +2130,7 @@ export async function getOrCreateClient(
 			...projectLoad.signal,
 		};
 		projectLoadExtenders.set(client, projectLoad.extend);
+		if (command !== baseCommand) lspmuxClients.add(client);
 
 		// Register crash recovery - remove client on process exit
 		proc.exited.then(() => {
@@ -2244,11 +2313,9 @@ const OPEN_FILE_IDLE_MS = 5 * 60 * 1000;
  * before the caller's didOpen and is written even if the caller aborts first, so the
  * server always sees the close a later reopen assumes. Its drain is bounded by `signal`,
  * or by its own timeout once `signal` aborted before the write, so a server that stops
- * reading stdin is torn down as it would be for that didOpen. Then the checkouts left
- * with no open document leave the workspace ({@link removeIdleWorkspaceFolders}), except
- * the one holding `openingPath`, the document the caller is about to open.
+ * reading stdin is torn down as it would be for that didOpen.
  */
-function closeIdleFiles(client: LspClient, openingPath: string, signal?: AbortSignal): void {
+function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
 	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
 	for (const [uri, info] of client.openFiles) {
 		if (info.lastUsedAt > idleBefore) continue;
@@ -2266,7 +2333,6 @@ function closeIdleFiles(client: LspClient, openingPath: string, signal?: AbortSi
 		// A failed write means the client is torn down or its process is gone.
 		void queueWriteMessage(client, notification, signal, true).catch(() => {});
 	}
-	removeIdleWorkspaceFolders(client, idleBefore, openingPath, signal);
 }
 
 /** Sends `textDocument/didOpen` for `uri` (its version continuing past an idle close) and tracks it as open. */
@@ -2347,12 +2413,17 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 			if (isEnoent(err)) return;
 			throw err;
 		}
-		await ensureWorkspaceFolder(client, filePath, signal);
-		const languageId = client.config.languageId ?? detectLanguageId(filePath);
-		throwIfAborted(signal);
+		const release = await holdWorkspaceFolders(client, [filePath], signal);
+		try {
+			const languageId = client.config.languageId ?? detectLanguageId(filePath);
+			throwIfAborted(signal);
 
-		closeIdleFiles(client, filePath, signal);
-		await openTrackedDocument(client, uri, languageId, content, signal);
+			closeIdleFiles(client, signal);
+			removeIdleWorkspaceFolders(client, uri);
+			await openTrackedDocument(client, uri, languageId, content, signal);
+		} finally {
+			release();
+		}
 	})();
 
 	fileOperationLocks.set(lockKey, openPromise);
@@ -2608,11 +2679,16 @@ export async function syncContent(
 
 		if (!info) {
 			throwIfAborted(signal);
-			closeIdleFiles(client, filePath, signal);
+			closeIdleFiles(client, signal);
 			// Open file with provided content instead of reading from disk
-			await ensureWorkspaceFolder(client, filePath, signal);
-			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			await openTrackedDocument(client, uri, languageId, content, signal);
+			const release = await holdWorkspaceFolders(client, [filePath], signal);
+			try {
+				removeIdleWorkspaceFolders(client, uri);
+				const languageId = client.config.languageId ?? detectLanguageId(filePath);
+				await openTrackedDocument(client, uri, languageId, content, signal);
+			} finally {
+				release();
+			}
 			return;
 		}
 
