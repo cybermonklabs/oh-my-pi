@@ -290,5 +290,6 @@ fn interactive_history_expansion() {
 	let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
 	let err = String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned();
 	assert_eq!(out, "a\na\nst=0\nst=0\n");
-	assert_eq!(err, "echo a\nbash: !zz: event not found\nbash: :9: bad word specifier\n");
+	// bash's `handle_eof_input_unit` prints `exit` as interactive input ends.
+	assert_eq!(err, "echo a\nbash: !zz: event not found\nbash: :9: bad word specifier\nexit\n");
 }
