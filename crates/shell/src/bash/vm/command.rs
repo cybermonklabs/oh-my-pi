@@ -1249,9 +1249,6 @@ fn expand(
 		s.exec_as = None;
 	}
 	let assign_only = st(vp).argv.is_empty();
-	if zsh && assign_only && !redirs {
-		exec::zsh_stage_ran_nothing(vp);
-	}
 	// zsh under `noexec`: a command's own assignments are made only when it
 	// runs (exec.c:3997), so none is expanded; an assignment statement's
 	// come after its redirections are expanded and checked (exec.c:3641,
