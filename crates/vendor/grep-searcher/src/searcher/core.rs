@@ -157,15 +157,21 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         &mut self,
         buf: &[u8],
     ) -> Result<bool, S::Error> {
-        if self.is_line_by_line_fast() {
-            match self.match_by_line_fast(buf)? {
-                FastMatchResult::SwitchToSlow => self.match_by_line_slow(buf),
-                FastMatchResult::Continue => Ok(true),
-                FastMatchResult::Stop => Ok(false),
+        // The matcher and the sink see slices of `buf` only: record it so
+        // that a matcher can inspect it once (see `crate::region`).
+        crate::region::record(buf, || {
+            if self.is_line_by_line_fast() {
+                match self.match_by_line_fast(buf)? {
+                    FastMatchResult::SwitchToSlow => {
+                        self.match_by_line_slow(buf)
+                    }
+                    FastMatchResult::Continue => Ok(true),
+                    FastMatchResult::Stop => Ok(false),
+                }
+            } else {
+                self.match_by_line_slow(buf)
             }
-        } else {
-            self.match_by_line_slow(buf)
-        }
+        })
     }
 
     pub(crate) fn roll(&mut self, buf: &[u8]) -> usize {

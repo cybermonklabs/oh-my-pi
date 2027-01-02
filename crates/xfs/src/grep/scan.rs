@@ -13,7 +13,8 @@ use std::io;
 
 use grep_matcher::{LineMatchKind, Matcher};
 use grep_searcher::{
-	BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
+	BinaryDetection, LineLocator, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind,
+	SinkMatch,
 };
 
 use super::{
@@ -91,6 +92,13 @@ fn newlines(b: &[u8]) -> u64 {
 	b.iter().filter(|&&c| c == b'\n').count() as u64
 }
 
+#[cfg(test)]
+thread_local! {
+	/// The bytes the multiline scan on this thread last read to find the
+	/// lines of its matches (see [`LineLocator::bytes_read`]).
+	pub(super) static LINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How [`Blocks`] finds matches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Strategy {
@@ -115,6 +123,9 @@ struct Blocks<'a, M> {
 	from:     usize,
 	pending:  Option<(usize, usize)>,
 	done:     bool,
+	/// Multiline: the lines of the matches, found without reading a long
+	/// line again for each of its matches.
+	lines:    LineLocator,
 }
 
 impl<M: Matcher> Blocks<'_, M> {
@@ -179,12 +190,10 @@ impl<M: Matcher> Blocks<'_, M> {
 			};
 			let (s, e) = (found.start(), found.end());
 			self.from = if s == e { e + 1 } else { e };
-			let ls = line_start(buf, s);
-			let le = if e > ls && buf[e - 1] == b'\n' {
-				e
-			} else {
-				memchr::memchr(b'\n', &buf[e..]).map_or(buf.len(), |i| e + i + 1)
-			};
+			let line = self.lines.locate(buf, b'\n', found);
+			#[cfg(test)]
+			LINES_READ.set(self.lines.bytes_read());
+			let (ls, le) = (line.start(), line.end());
 			match self.pending {
 				Some((ps, pe)) if pe >= ls => self.pending = Some((ps, le)),
 				Some(out) => {
@@ -237,6 +246,23 @@ impl Scanner {
 		p: &ScanParams,
 		out: &mut Vec<Match>,
 	) -> Result<ScanOutcome, M::Error> {
+		// The matcher sees slices of `buf` only: record it so that the PCRE2
+		// matcher checks its UTF-8 once (see `grep_searcher::region`).
+		grep_searcher::region::record(buf, || {
+			self.scan_recorded(matcher, multiline, spans_lines, buf, p, out)
+		})
+	}
+
+	/// [`Self::scan`] inside the recording of `buf`.
+	fn scan_recorded<M: Matcher>(
+		&mut self,
+		matcher: &M,
+		multiline: bool,
+		spans_lines: bool,
+		buf: &[u8],
+		p: &ScanParams,
+		out: &mut Vec<Match>,
+	) -> Result<ScanOutcome, M::Error> {
 		let mut res = ScanOutcome::default();
 		let binary = !p.text && memchr::memchr(0, &buf[..buf.len().min(BINARY_WINDOW)]).is_some();
 		let multi = multiline && spans_lines;
@@ -250,7 +276,15 @@ impl Scanner {
 		} else {
 			Strategy::Confirm
 		};
-		let mut blocks = Blocks { matcher, buf, strategy, from: 0, pending: None, done: false };
+		let mut blocks = Blocks {
+			matcher,
+			buf,
+			strategy,
+			from: 0,
+			pending: None,
+			done: false,
+			lines: LineLocator::new(),
+		};
 		if binary {
 			// A binary input is not searched, only probed for a first match.
 			res.binary_match = blocks.next()?.is_some();

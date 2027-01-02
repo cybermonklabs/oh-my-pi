@@ -448,26 +448,45 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 -------------------------------------------------------------------------------
-PCRE2 10.46 — via pcre2-sys 0.2.10
+PCRE2 10.50 — via pcre2-sys 0.2.10 (vendored copy, crates/vendor/pcre2-sys)
 
-PCRE is a library of functions to support regular expressions whose syntax
+PCRE2 is a library of functions to support regular expressions whose syntax
 and semantics are as close as possible to those of the Perl 5 language.
 
-                       Written by Philip Hazel
-     Original API code Copyright (c) 1997-2012 University of Cambridge
-          New API code Copyright (c) 2016-2024 University of Cambridge
+The basic library functions:
+
+    Written by Philip Hazel
+    Copyright (c) 1997-2007 University of Cambridge
+    Copyright (c) 2007-2024 Philip Hazel
+    All rights reserved.
+
+PCRE2 Just-In-Time compilation support:
+
+    Written by Zoltan Herczeg
+    Copyright (c) 2010-2024 Zoltan Herczeg
+    All rights reserved.
+
+Stack-less Just-In-Time compiler:
+
+    Written by Zoltan Herczeg
+    Copyright (c) 2009-2024 Zoltan Herczeg
+    All rights reserved.
+
+The stack-less just-in-time compiler (deps/sljit) is licensed separately,
+under the 2-clause BSD licence in the sljit entry below. The rest of PCRE2
+is licensed as follows.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
 
-    * Redistributions of source code must retain the above copyright notice,
+    * Redistributions of source code must retain the above copyright notices,
       this list of conditions and the following disclaimer.
 
     * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in the
+      notices, this list of conditions and the following disclaimer in the
       documentation and/or other materials provided with the distribution.
 
-    * Neither the name of the University of Cambridge nor the names of its
+    * Neither the name of the University of Cambridge nor the names of any
       contributors may be used to endorse or promote products derived from
       this software without specific prior written permission.
 
@@ -488,6 +507,7 @@ sljit (PCRE2 JIT compiler) — via pcre2-sys 0.2.10
 
 Stack-less Just-In-Time compiler
 
+   Copyright (c) 2009-2024 Zoltan Herczeg
    Copyright Zoltan Herczeg (hzmester@freemail.hu). All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification, are

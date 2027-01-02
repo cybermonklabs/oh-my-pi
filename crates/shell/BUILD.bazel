@@ -49,6 +49,7 @@ _SHELL_LIBRARY = dict(
         "//crates/builtins",
         "//crates/vcs",
         "//crates/vfs",
+        "//crates/vendor/pcre2-sys",
     ],
 )
 
