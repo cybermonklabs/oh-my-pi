@@ -1257,7 +1257,8 @@ fn expand(
 	// come after its redirections are expanded and checked (exec.c:3641,
 	// 3888), and a failed one makes none.
 	let noexec = zsh && exec::zsh_noexec(k, cx, vp, unit);
-	if noexec
+	if false
+		&& noexec
 		&& assign_only
 		&& !cmd.assigns.is_empty()
 		&& let Some(list) = cmd.redirs
