@@ -7,11 +7,11 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-		Budget, Cx, Engine, EngineConfig, MemStore, RestoreOpts, Script, Shell, SigSet, Signal,
-		SpawnSpec,
+		Budget, Cx, Engine, EngineConfig, MemStore, ModeId, RestoreOpts, Script, Shell, ShellInit,
+		SigSet, Signal, SpawnSpec,
 	},
 	testkit::{
-		FakeHost, Fault,
+		FakeHost, Fault, Rig,
 		fault::skeleton_init,
 		run::{Stop, advance},
 		run_script,
@@ -284,4 +284,41 @@ fn a_vprocs_rare_state_survives_a_snapshot() {
 		  none';; esac; }; f; case $- in *u*) echo 'out: u';; *) echo 'out: none';; esac",
 	);
 	assert_eq!(out, b"in: u\nout: none\n");
+}
+
+/// zsh's own descriptors survive a snapshot: the restored shell still holds
+/// its `SHIN` at 10, refuses `{var}>&-` on it, gives the next `{var}` 11, and
+/// a builtin it forks (`print` in a pipeline) has no fd 10. zsh 5.9 prints
+/// the same for `zsh -f -c`. Control: the run without snapshots.
+#[test]
+fn zsh_own_fds_survive_a_snapshot() {
+	let src = b"f=10; { exec {f}>&- } 2>&1; print r=$?
+exec {g}>&1; print g=$g
+print -u 10 x 2>&1 | while read -r l; do print -r -- $l; done
+";
+	let run = |fault| {
+		let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new(), init);
+		let status = rig.run(Script::command(src.to_vec()), fault);
+		let out = (rig.host.stdout.bytes(), rig.host.stderr.bytes(), status, rig.snapshots);
+		let (shell, host, store) = rig.parts();
+		host.assert_no_leaks(shell, store);
+		out
+	};
+	let (stdout, stderr, status, _) = run(Fault::None);
+	assert_eq!(
+		(String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr), status),
+		(
+			"zsh:1: file descriptor 10 used by shell, not closed\nr=1\ng=11\nzsh:print:3: bad file \
+			 number: 10\n"
+				.into(),
+			"".into(),
+			0
+		)
+	);
+	for every in [1, 3] {
+		let hit = run(Fault::Snapshot { every });
+		assert!(hit.3 > 0, "no snapshot landed (every {every})");
+		assert_eq!((&hit.0, &hit.1, hit.2), (&stdout, &stderr, status), "restore every {every} ops");
+	}
 }
