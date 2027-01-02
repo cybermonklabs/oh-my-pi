@@ -480,9 +480,10 @@ pub(crate) fn collation_locale_failed(host: &Host) -> bool {
 /// With glibc, a name that loads from the system's locales is loaded once
 /// and kept ([`locale_object`]) while the files it was loaded from are
 /// unchanged, so the answer is the one a fresh load gives
-/// ([`SystemFiles`]). A name that does not load, and one read through
-/// `LOCPATH`, `PATH_LOCALE` or a relative entry ([`LoadKey::here`]), is
-/// asked of libc again each time.
+/// ([`SystemFiles`]); so is a name that does not load, while the files a
+/// load of it reads are unchanged. One read through `LOCPATH`,
+/// `PATH_LOCALE` or a relative entry ([`LoadKey::here`]) is asked of libc
+/// again each time.
 #[cfg(unix)]
 pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 	// `newlocale` reads a name with `;` as `CATEGORY=name` pairs, copying it
@@ -697,6 +698,13 @@ impl SystemFiles {
 	/// whose data comes from somewhere else. The empty name stands for the
 	/// name each category's variable gives, or `C`.
 	fn read(name: &std::ffi::CStr, mask: libc::c_int) -> Option<Self> {
+		Self::stamp(name, mask).and_then(|(files, found)| found.then_some(files))
+	}
+
+	/// The files [`Self::read`] names for `name` and `mask`, and whether an
+	/// archive or a directory here holds each name: a name none holds does
+	/// not load from these files, and does once one of them changes.
+	fn stamp(name: &std::ffi::CStr, mask: libc::c_int) -> Option<(Self, bool)> {
 		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::Path};
 
 		let names: Vec<Vec<u8>> = match name.to_bytes() {
@@ -712,7 +720,7 @@ impl SystemFiles {
 		};
 		let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).filter(|name| !matches!(*name, b"C" | b"POSIX")).collect();
 		if names.is_empty() {
-			return Some(Self(Vec::new()));
+			return Some((Self(Vec::new()), true));
 		}
 		if names.iter().any(|name| name.contains(&b'/') || name.contains(&b';')) {
 			return None;
@@ -726,6 +734,7 @@ impl SystemFiles {
 		// A NixOS glibc reads the archive this names instead.
 		archives.extend(std::env::var_os("LOCALE_ARCHIVE").filter(|path| !path.is_empty()).map(Into::into));
 		let mut held = false;
+		let mut found_all = true;
 		for archive in archives {
 			let file = stamped(archive);
 			held |= file.1.is_some();
@@ -764,11 +773,9 @@ impl SystemFiles {
 					}
 				}
 			}
-			if !found {
-				return None;
-			}
+			found_all &= found;
 		}
-		Some(Self(files))
+		Some((Self(files), found_all))
 	}
 
 	/// Whether every file has the stamp it had when this was read.
@@ -835,22 +842,25 @@ fn normalize_codeset(codeset: &[u8]) -> Vec<u8> {
 	}
 }
 
-/// A kept object and the files whose stamps it was made under.
+/// A kept answer and the files whose stamps it was made under: the object,
+/// or `None` for a name that did not load.
 #[cfg(unix)]
 struct Kept {
-	object: LocaleObject,
+	object: Option<LocaleObject>,
 	files:  Arc<SystemFiles>,
 }
 
-/// The most objects [`locale_object`] keeps. glibc loads a name with any
-/// modifier as the name without it (`C.UTF-8@anything` loads), so the
-/// names a shell can ask for are not bounded by the locales installed, and
-/// each kept object holds some of libc's memory. Past this many, a name
-/// that loads is loaded and freed on each call, as one that is not kept.
+/// The most objects [`locale_object`] keeps, and the most names that did
+/// not load it keeps, each counted alone so that misses never take an
+/// object's place. glibc loads a name with any modifier as the name
+/// without it (`C.UTF-8@anything` loads), so the names a shell can ask for
+/// are not bounded by the locales installed, and each kept object holds
+/// some of libc's memory. Past this many, a name is loaded, and an object
+/// freed, on each call, as one that is not kept.
 #[cfg(unix)]
 const KEPT_LOCALES_MAX: usize = 64;
 
-/// The locale objects that loaded, by what made them ([`LoadKey`]).
+/// The answers of the names asked for, by what made them ([`LoadKey`]).
 #[cfg(unix)]
 static KEPT_LOCALES: LazyLock<Mutex<HashMap<LoadKey, Kept>>> = LazyLock::new(Default::default);
 
@@ -924,15 +934,17 @@ pub fn newlocale_calls() -> usize {
 /// read from a locale directory when the last object that uses it is freed
 /// (`_nl_remove_locale`, `locale/findlocale.c`), so a probe that freed its
 /// object read every category's file again on the next call, on the thread
-/// that runs the shell's commands. A name that does not load is never kept,
-/// so the next call asks libc again; nor is one [`LoadKey::here`] gives no
-/// key, one whose files [`SystemFiles::read`] cannot name, nor one past
-/// [`KEPT_LOCALES_MAX`]: those are the caller's alone, freed when it drops
-/// them.
+/// that runs the shell's commands. A name that does not load is kept as
+/// such with the stamps of the files a load of it reads
+/// ([`SystemFiles::stamp`]), and answers `None` without a load while they
+/// are unchanged. Nothing is kept for a name [`LoadKey::here`] gives no key,
+/// one whose files [`SystemFiles::read`] cannot name, nor one past
+/// [`KEPT_LOCALES_MAX`]: an object of those is the caller's alone, freed
+/// when it drops it.
 ///
-/// The contract: a kept object answers as a fresh load of the same files; a
-/// change to any file glibc reads for it (by stat) makes omp ask libc
-/// again. So, before each `newlocale`, every kept object whose files
+/// The contract: a kept answer is the one a fresh load of the same files
+/// gives; a change to any file glibc reads for it (by stat) makes omp ask
+/// libc again. So, before each `newlocale`, every kept answer whose files
 /// changed is let go ([`let_go_of_changed`]), and libc reads those files
 /// again, as it did when no object was kept. glibc answers a load from the
 /// data any live object read from the same file, so a load is kept only
@@ -970,12 +982,12 @@ pub fn locale_object(name: &std::ffi::CStr, mask: libc::c_int) -> Option<LocaleO
 		if let Some((object, files)) = kept
 			&& files.unchanged()
 		{
-			return Some(object);
+			return object;
 		}
 	}
 	// Read before what changed is let go and before the load: a change after
 	// this shows on the next call, and one before it is let go now.
-	let files = key.as_ref().and_then(|_| SystemFiles::read(name, mask));
+	let stamped = key.as_ref().and_then(|_| SystemFiles::stamp(name, mask));
 	let swept = let_go_of_changed();
 	#[cfg(test)]
 	paused(Pause::AfterSweep);
@@ -984,7 +996,8 @@ pub fn locale_object(name: &std::ffi::CStr, mask: libc::c_int) -> Option<LocaleO
 	LOCALE_OBJECTS.fetch_add(1, SeqCst);
 	let alone = {
 		let kept = KEPT_LOCALES.lock();
-		LOCALE_OBJECTS.load(SeqCst) == kept.len() + 1 && KEPT_SO_FAR.load(SeqCst) == swept
+		let objects = kept.values().filter(|kept| kept.object.is_some()).count();
+		LOCALE_OBJECTS.load(SeqCst) == objects + 1 && KEPT_SO_FAR.load(SeqCst) == swept
 	};
 	NEWLOCALE_CALLS.with(|calls| calls.set(calls.get() + 1));
 	// SAFETY: `name` is a valid NUL-terminated string and the base is null,
@@ -992,10 +1005,17 @@ pub fn locale_object(name: &std::ffi::CStr, mask: libc::c_int) -> Option<LocaleO
 	let made = unsafe { libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut()) };
 	if made.is_null() {
 		LOCALE_OBJECTS.fetch_sub(1, SeqCst);
+		if let (Some(key), Some((files, _)), true) = (key, stamped, alone) {
+			let mut kept = KEPT_LOCALES.lock();
+			let misses = kept.values().filter(|kept| kept.object.is_none()).count();
+			if !kept.contains_key(&key) && misses < KEPT_LOCALES_MAX {
+				kept.insert(key, Kept { object: None, files: Arc::new(files) });
+			}
+		}
 		return None;
 	}
 	let made = LocaleObject { made: Arc::new(MadeLocale(made)), kept: false };
-	let (Some(key), Some(files), true) = (key, files, alone) else {
+	let (Some(key), Some((files, true)), true) = (key, stamped, alone) else {
 		return Some(made);
 	};
 	#[cfg(test)]
@@ -1004,23 +1024,24 @@ pub fn locale_object(name: &std::ffi::CStr, mask: libc::c_int) -> Option<LocaleO
 	match kept.get(&key) {
 		// Another thread kept one first: that one answers, and ours is freed
 		// once the lock is let go.
-		Some(other) => {
-			let other = other.object.clone();
+		Some(Kept { object: Some(other), .. }) => {
+			let other = other.clone();
 			drop(kept);
 			drop(made);
 			Some(other)
 		},
-		None if kept.len() >= KEPT_LOCALES_MAX => Some(made),
+		Some(Kept { object: None, .. }) => Some(made),
+		None if kept.values().filter(|kept| kept.object.is_some()).count() >= KEPT_LOCALES_MAX => Some(made),
 		None => {
 			let object = LocaleObject { made: made.made, kept: true };
-			kept.insert(key, Kept { object: object.clone(), files: Arc::new(files) });
+			kept.insert(key, Kept { object: Some(object.clone()), files: Arc::new(files) });
 			KEPT_SO_FAR.fetch_add(1, SeqCst);
 			Some(object)
 		},
 	}
 }
 
-/// Lets go of every kept object whose files changed since it was kept, and
+/// Lets go of every kept answer whose files changed since it was kept, and
 /// gives [`KEPT_SO_FAR`] as it was when it looked. One whose files did not
 /// change holds none of the data that did. glibc shares what it read from
 /// one file among every object that uses it, so a kept object left holding
@@ -1028,25 +1049,22 @@ pub fn locale_object(name: &std::ffi::CStr, mask: libc::c_int) -> Option<LocaleO
 /// load reads the file again: with glibc 2.41, a kept `LC_CTYPE` object of a
 /// name whose `LC_CTYPE` was then removed, and a first load of every
 /// category of that name, which still loaded. Each object is freed once its
-/// last holder lets it go, outside the lock; one that another thread has
-/// already replaced stays.
+/// last holder lets it go, outside the lock; an answer that another thread
+/// has already replaced stays.
 #[cfg(unix)]
 fn let_go_of_changed() -> u64 {
-	let (snapshot, kept_so_far): (Vec<(LoadKey, Arc<MadeLocale>, Arc<SystemFiles>)>, u64) = {
+	let (snapshot, kept_so_far): (Vec<(LoadKey, Arc<SystemFiles>)>, u64) = {
 		let kept = KEPT_LOCALES.lock();
-		let snapshot = kept
-			.iter()
-			.map(|(key, kept)| (key.clone(), Arc::clone(&kept.object.made), Arc::clone(&kept.files)))
-			.collect();
+		let snapshot = kept.iter().map(|(key, kept)| (key.clone(), Arc::clone(&kept.files))).collect();
 		(snapshot, KEPT_SO_FAR.load(std::sync::atomic::Ordering::SeqCst))
 	};
-	let changed: Vec<_> = snapshot.into_iter().filter(|(_, _, files)| !files.unchanged()).collect();
+	let changed: Vec<_> = snapshot.into_iter().filter(|(_, files)| !files.unchanged()).collect();
 	let stale: Vec<Kept> = {
 		let mut kept = KEPT_LOCALES.lock();
 		changed
 			.iter()
-			.filter_map(|(key, made, _)| match kept.get(key) {
-				Some(entry) if Arc::ptr_eq(&entry.object.made, made) => kept.remove(key),
+			.filter_map(|(key, files)| match kept.get(key) {
+				Some(entry) if Arc::ptr_eq(&entry.files, files) => kept.remove(key),
 				_ => None,
 			})
 			.collect()

@@ -559,7 +559,7 @@ mod tests {
 		}
 		let collated = Collator::new(b"en_US.UTF-8").is_some();
 		if !collated {
-			eprintln!("note: no en_US.UTF-8, so no collator is asked for");
+			eprintln!("note: no en_US.UTF-8, so each round asks for a collator that does not load");
 		}
 		let round = || {
 			let tm = Tm { year: 124, mon: 0, mday: 2, wday: 2, ..Tm::default() };
@@ -595,5 +595,44 @@ mod tests {
 		assert_eq!(first.2.as_deref(), Some(&b"Tuesday January"[..]));
 		assert_eq!(first.3, Some((2, 5)));
 		assert_eq!(first.4, collated.then_some(true), "en_US.UTF-8 collates a before B");
+	}
+
+	/// A collator and `langinfo` for a locale no system has ask libc for it
+	/// once: a later ask, while the files a load of it reads are unchanged,
+	/// loads nothing and answers as the first did, `langinfo` from the C
+	/// locale. A miss is not kept while another test's locale object is
+	/// alive outside the map, so a few asks may load before one does not.
+	/// Failure mode: a `newlocale` on every ask for a user whose `LC_*`
+	/// names a locale the system lacks, which read the locale search's files
+	/// on the thread that runs the shell's commands.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[test]
+	fn a_locale_the_system_lacks_is_not_loaded_on_every_ask() {
+		use omp_builtins::extras::newlocale_calls;
+
+		use super::{Category, Collator, langinfo};
+
+		const MISSING: &[u8] = b"xx_XX.UTF-8";
+		let search = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+			.into_iter()
+			.find(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty()));
+		if let Some(var) = search {
+			eprintln!("skipped: {var} is set, and may stop locale objects being kept");
+			return;
+		}
+		let ask = || (Collator::new(MISSING).is_none(), langinfo(MISSING, Category::Time, "D_T_FMT"));
+		let first = ask();
+		assert_eq!(first, (true, Some(b"%a %b %e %H:%M:%S %Y".to_vec())), "{MISSING:?} answers as C");
+		let mut loads = Vec::new();
+		for _ in 0..20 {
+			let before = newlocale_calls();
+			assert_eq!(ask(), first, "a later ask answered differently");
+			loads.push(newlocale_calls() - before);
+			if loads.last() == Some(&0) {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		assert_eq!(loads.last(), Some(&0), "every later ask loaded: {loads:?}");
 	}
 }

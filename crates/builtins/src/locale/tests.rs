@@ -144,16 +144,23 @@ fn a_locale_that_loads_is_loaded_once_for_its_environment() {
 	assert_eq!(calls(&c), 0, "C as first asked, again");
 }
 
-/// A name that does not load is asked of libc again on every call, for
-/// whether it loads and for its codeset alike: a miss is never kept.
-/// Failure mode: a kept miss, which would stop asking libc, so the answer
-/// could no longer follow what libc finds.
-#[cfg(unix)]
+/// A name that does not load is asked of libc once while the files a load
+/// of it reads are unchanged, for whether it loads and for its codeset
+/// alike, and asked again once one of them changes: here the archive
+/// `LOCALE_ARCHIVE` names, which appears. Failure mode: a `newlocale` on
+/// every call for a missing locale, so a user whose `LC_*` names one has
+/// each command load it on the thread that runs the shell's commands; or a
+/// kept miss that no longer follows what libc finds once the files change.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_locale_that_does_not_load_is_asked_again() {
-	use super::{Codeset, loaded_codeset_here, locale_loadable, newlocale_calls};
+fn a_locale_that_does_not_load_is_asked_again_once_its_files_change() {
+	use super::{Codeset, keep_system_locales, loaded_codeset_here, locale_loadable, newlocale_calls};
 
 	const MISSING: &str = "xx_YY.UTF-8";
+	if !crate::own_process::own_process() {
+		return;
+	}
+	keep_system_locales();
 	// Asked of libc directly, so that a wrong answer here fails below
 	// rather than skipping.
 	// SAFETY: a valid NUL-terminated name and a null base; a locale object
@@ -169,16 +176,26 @@ fn a_locale_that_does_not_load_is_asked_again() {
 		eprintln!("skipping: needs a C library that refuses {MISSING}");
 		return;
 	}
-	let before = newlocale_calls();
-	for run in 0..3 {
-		assert!(!locale_loadable(MISSING, libc::LC_COLLATE_MASK), "run {run}");
-	}
-	assert_eq!(newlocale_calls() - before, 3, "whether {MISSING} loads");
-	let before = newlocale_calls();
-	for run in 0..3 {
-		assert!(matches!(loaded_codeset_here(MISSING), Codeset::Unloadable), "run {run}");
-	}
-	assert_eq!(newlocale_calls() - before, 3, "the codeset of {MISSING}");
+	let dir = tempfile::tempdir().unwrap();
+	let archive = dir.path().join("locale-archive");
+	set_own_env("LOCALE_ARCHIVE", Some(archive.as_os_str()));
+	// The `newlocale` calls that 3 runs of `probe` make, each of which has
+	// to answer `true`.
+	let calls = |probe: &dyn Fn() -> bool| {
+		let before = newlocale_calls();
+		for run in 0..3 {
+			assert!(probe(), "run {run}");
+		}
+		newlocale_calls() - before
+	};
+	let refused = || !locale_loadable(MISSING, libc::LC_COLLATE_MASK);
+	let unloadable = || matches!(loaded_codeset_here(MISSING), Codeset::Unloadable);
+	assert_eq!(calls(&refused), 1, "whether {MISSING} loads");
+	assert_eq!(calls(&unloadable), 1, "the codeset of {MISSING}");
+	fs::write(&archive, b"").unwrap();
+	assert_eq!(calls(&refused), 1, "whether {MISSING} loads, once the archive appeared");
+	assert_eq!(calls(&unloadable), 1, "the codeset of {MISSING}, once the archive appeared");
+	assert_eq!(calls(&refused), 0, "whether {MISSING} loads, the archive unchanged since");
 }
 
 /// A locale in a directory this process names in `LOCPATH` is read from its
