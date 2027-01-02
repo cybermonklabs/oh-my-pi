@@ -804,6 +804,35 @@ describe("RPC idle compaction", () => {
 		expect(frames.some(frame => frame.type === "auto_compaction_end" && frame.result !== undefined)).toBe(false);
 	}, 30_000);
 
+	test.each([
+		["no command", false],
+		["a get_state answered", true],
+	] as const)(
+		"stdin EOF during a pass whose handler requested shutdown ends the pass and exits 0, with %s before the EOF",
+		async (_name, sendsCommand) => {
+			const agent = await spawnAgent({
+				IDLE_COMPACTION: "on",
+				HOLD_SUMMARY: "1",
+				SHUTDOWN_HOOK: "auto_compaction_start",
+			});
+			agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+			await agent.until(() => agent.file("summary-held").exists());
+			expect(await agent.file("shutdown-requested").exists()).toBe(true);
+			if (sendsCommand) {
+				agent.send({ type: "get_state", id: "state" });
+				await agent.until(() => agent.response("state") !== undefined);
+			}
+
+			agent.proc.stdin.end();
+			expect(await Promise.race([agent.proc.exited, Bun.sleep(5_000).then(() => "still running")])).toBe(0);
+			expect(await agent.file("summary-aborted").exists()).toBe(true);
+			expect(agent.frames.some(frame => frame.type === "auto_compaction_end" && frame.result !== undefined)).toBe(
+				false,
+			);
+		},
+		30_000,
+	);
+
 	test("a shutdown that an idle pass's handler requests ends the process once the pass ends, with no further command", async () => {
 		const agent = await spawnAgent({ IDLE_COMPACTION: "on", SHUTDOWN_HOOK: "auto_compaction_end" });
 		agent.send({ type: "prompt", id: "source", message: "Read the parser." });

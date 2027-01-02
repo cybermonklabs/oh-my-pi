@@ -254,8 +254,11 @@ entry is due for a refresh. The pass sends `auto_compaction_start` (with
 - The stop does not abort a threshold, overflow or manual compaction, including
   a manual one that an extension starts during the idle pass; an `abort` reaches
   such a compaction at once.
-- When stdin closes during a pass, the normal teardown disposes the session, and
-  that aborts the pass.
+- When stdin closes during a pass, the pass stops at once, as a stop from a
+  frame stops it, before the teardown waits for the commands still running;
+  the teardown then disposes the session. This holds whether or not an
+  extension requested shutdown and whether or not a command was answered
+  before the close.
 - A shutdown that an extension requests while a pass runs, for example from a
   handler of the pass, lets the pass finish as it would: it commits, or ends as
   stopped if a frame stopped it, and the process exits after it, whether or not

@@ -3892,6 +3892,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
 
 	await inputRead;
+	void session.stopIdleCompaction();
 
 	// Cancel current native requests without invalidating accepted-input reports.
 	// Final session disposal below still owns permanent report invalidation.
