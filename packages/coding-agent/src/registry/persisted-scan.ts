@@ -67,8 +67,9 @@ const SCAN_YIELD_MS = 16;
 const TRANSCRIPT_READS_AHEAD = 32;
 /**
  * Heads a roster walk asks a store that reads many in one query (SQL, Redis: `readTextHeads`) for at once: one SQL
- * statement's worth. The walk reads one batch at a time, with a turn of the event loop between two, so it holds one of
- * the store's few connections (the CLI opens two) and a save waits for at most one batch.
+ * statement's worth. The walk reads one batch at a time over all its directories ({@link ScanYieldClock.afterLastHeads}),
+ * with a turn of the event loop between two, so it holds one of the store's few connections (the CLI opens two) and a
+ * save waits for at most one batch.
  */
 const STORED_HEADS_PER_READ = 100;
 
@@ -83,12 +84,24 @@ const STORED_HEADS_PER_READ = 100;
 class ScanYieldClock {
 	#since = performance.now();
 	#turned = false;
+	/** The walk's last query for a batch of stored heads, settled or not. */
+	#lastHeads: Promise<unknown> | undefined;
 	readonly #mark = () => {
 		this.#turned = true;
 	};
 
 	constructor() {
 		setImmediate(this.#mark);
+	}
+
+	/**
+	 * Run the walk's query `read` for a batch of stored heads once its last one settled and the loop had a turn: one
+	 * query of the walk at a time, over its nested directories too.
+	 */
+	afterLastHeads<T>(read: () => Promise<T>): Promise<T> {
+		const next = (this.#lastHeads ? this.#lastHeads.then(() => Bun.sleep(0)) : Promise.resolve()).then(read);
+		this.#lastHeads = next.catch(() => {});
+		return next;
 	}
 
 	/** Whether the walk has held the loop long enough to yield. */
@@ -1179,7 +1192,7 @@ async function registerPersistedSubagentsFromDir(
 		);
 	// The reads of the transcripts this walk may register, started at most two steps ahead of the one it registers: a
 	// step is a half of TRANSCRIPT_READS_AHEAD reads, or in a store that reads many heads in one query the heads of
-	// STORED_HEADS_PER_READ entries, one query after another with a turn of the loop between two. A transcript the
+	// STORED_HEADS_PER_READ entries, one query of the walk after another with a turn of the loop between two. A transcript the
 	// registry already holds under its id needs no read (see the branch below). Each read is taken at its own entry's
 	// turn, in the listing's order, which stays the order of registration; a walk that stops leaves the rest to settle
 	// unread.
@@ -1187,7 +1200,6 @@ async function registerPersistedSubagentsFromDir(
 	const step = readHeads ? STORED_HEADS_PER_READ : TRANSCRIPT_READS_AHEAD / 2;
 	const readsAhead = new Map<number, Promise<TranscriptRead>>();
 	let readsAheadEnd = 0;
-	let lastHeads: Promise<unknown> | undefined;
 	const readAhead = (index: number): void => {
 		if (readsAheadEnd - index > step) return;
 		const batch: Array<{ at: number; name: string; sessionFile: string }> = [];
@@ -1195,7 +1207,7 @@ async function registerPersistedSubagentsFromDir(
 			const transcript = transcriptAt(readsAheadEnd);
 			if (!transcript || isAdvisorTranscriptName(transcript.name)) continue;
 			const fsId = transcript.name.slice(0, -".jsonl".length);
-			const existing = registry.get(rosterPersistedAgentId(registry, ownerId, fsId, transcript.sessionFile));
+			const existing = registry.get(agentIdFor(registry, ownerId, fsId, transcript.sessionFile));
 			if (existing && !replaceableByScan(existing, storage, rootSessionFile)) continue;
 			batch.push({ at: readsAheadEnd, ...transcript });
 		}
@@ -1203,12 +1215,11 @@ async function registerPersistedSubagentsFromDir(
 		let heads: Promise<{ read: Map<string, string>; mtimes: Map<string, number | undefined> }> | undefined;
 		if (readHeads && storage) {
 			const files = batch.map(transcript => transcript.sessionFile);
-			heads = (lastHeads ? lastHeads.then(() => Bun.sleep(0)) : Promise.resolve()).then(async () => {
+			heads = clock.afterLastHeads(async () => {
 				// Taken before the query: a write after it leaves the store a later time than the head's.
 				const mtimes = new Map(files.map(file => [file, storedMtime(storage, file)]));
 				return { read: await readHeads(files, METADATA_HEAD_BYTES), mtimes };
 			});
-			lastHeads = heads.catch(() => {});
 		}
 		for (const { at, name, sessionFile } of batch) {
 			// A head the batch did not read, or a batch that failed as a whole, leaves the transcript to its own read.
@@ -1340,7 +1351,9 @@ async function registerPersistedSubagentsFromDir(
 			if (read.metadata.status === "rejected") throw read.metadata.reason;
 			let metadata = read.metadata.value;
 			// A stored transcript written or removed since its head was read is read again, as a read at its turn would
-			// see it.
+			// see it. A write by another process that this process's store index has not seen yet, and on disk any
+			// rewrite within the read-ahead, is not: until the next scan, the ref keeps the task and model of the first
+			// records as they were read, a moment before its turn (appends do not change them).
 			if (storage && metadata !== undefined) {
 				const mtime = storedMtime(storage, sessionFile);
 				if (mtime === undefined || mtime !== read.headMtime) metadata = undefined;
