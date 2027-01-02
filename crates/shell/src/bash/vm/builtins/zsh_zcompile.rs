@@ -536,7 +536,9 @@ fn fpath_file(dir: &[u8], name: &[u8], platform: Platform) -> BString {
 	let mut file = BString::from(dir);
 	if platform == Platform::Windows && dir.starts_with(br"\\?\") {
 		file.push(b'\\');
-	} else if !dir.is_empty() {
+	} else if !dir.is_empty()
+		&& !(platform == Platform::Windows && matches!(dir, [d, b':'] if d.is_ascii_alphabetic()))
+	{
 		file.push(b'/');
 	}
 	file.extend_from_slice(name);
