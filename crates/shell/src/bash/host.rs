@@ -60,10 +60,14 @@ pub trait Host {
 	fn resolve(&mut self, name: &BStr, mode: ModeId, why: ResolveCtx) -> Resolved;
 	/// Start a native command (Rust callout or device) as a [`Task`].
 	fn start(&mut self, cmd: &NativeRef, inv: Invocation<'_>) -> io::Result<Box<dyn Task>>;
-	/// A command `PATH` search did not find, run natively instead
-	/// ([`Host::start`]): a host's own stand-ins for tools the system lacks.
-	/// Asked after the search, so a program on `PATH` always wins. `None` (the
-	/// default): the command is not found.
+	/// A command the `PATH` search did not find, run natively instead
+	/// ([`Host::start`]): the host's own stand-in for that tool. Asked only
+	/// after the search finds no program of that name, so a program on `PATH`
+	/// always wins. The search alone decides: an unset or empty `PATH`, or one
+	/// that leaves out the directory of the system's program, reaches the
+	/// stand-in also where the system has the tool. `exec` and a defined
+	/// not-found handler do not ask. `None` (the default): the command is not
+	/// found.
 	fn fallback(&mut self, _name: &BStr) -> Option<NativeRef> {
 		None
 	}
