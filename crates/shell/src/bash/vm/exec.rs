@@ -3017,7 +3017,7 @@ fn bash_loop_passes(vp: &Vproc, i: usize) -> bool {
 pub fn bash_loop_count(vp: &Vproc) -> u32 {
 	let mut n = 0u32;
 	for (i, f) in vp.frames.iter().enumerate().rev() {
-		let own = f.loops.len() + usize::from(arith_for_first(f));
+		let own = f.loops.len() + usize::from(arith_for_first(f) && false);
 		n = n.saturating_add(u32::try_from(own).unwrap_or(u32::MAX));
 		if i == 0 {
 			return n.saturating_add(u32::from(vp.outer_loops));
