@@ -1020,7 +1020,7 @@ fn drain(
 ) -> Result<Discarded, WaitKey> {
 	// A terminal by the stream, not by its hold: one that could not be
 	// duplicated has no flush, and keeps its bounds.
-	let tty = handle.kind() == Some(FileKind::Tty);
+	let tty = handle.kind() == Some(FileKind::Tty) && handle.os_handle().is_some();
 	// What the refusal names: a terminal's drain that flushed, or that was
 	// cut (its hold flushes the terminal as it is cut).
 	let end = |sc: &mut Scratch, finished: bool| {
