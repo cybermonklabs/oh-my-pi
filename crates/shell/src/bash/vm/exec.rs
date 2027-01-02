@@ -906,7 +906,7 @@ pub(super) fn exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status
 	// trap's action as at its end ([`zsh_break`]). The frames go; the count
 	// stays, as a forking shell's loops do.
 	if vp.mode.dialect() == Dialect::Zsh {
-		vp.outer_loops = u16::try_from(zsh_loop_count(vp)).unwrap_or(u16::MAX);
+		let _ = zsh_loop_count(vp);
 	}
 	let in_exit_trap = vp.frames.iter().any(|f| {
 		matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { key: TrapKey::Exit, .. }, .. })
