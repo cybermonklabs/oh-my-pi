@@ -68,6 +68,7 @@ export type RpcGoalSession = Pick<
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
 	| "queuedMessageCount"
+	| "fullContextHoldActive"
 >;
 
 export class RpcGoalController {
@@ -748,8 +749,8 @@ export class RpcGoalController {
 	}
 
 	/**
-	 * The driver that blocked continuation (an active loop) let go: its last yield found continuation blocked, and
-	 * no later yield would ask again.
+	 * What blocked continuation let go: an active loop whose last yield found continuation blocked, with no later
+	 * yield to ask again, or the end of the wait after repeated full-context dead ends.
 	 */
 	continuationUnblocked(): void {
 		this.#scheduleContinuation();
@@ -765,6 +766,8 @@ export class RpcGoalController {
 		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed) return false;
 		// Another driver (an active loop) owns the next turn, as in the TUI.
 		if (this.#continuationBlocked?.()) return false;
+		// After repeated full-context dead ends automatic turns wait; the wait's end asks again (continuationUnblocked).
+		if (session.fullContextHoldActive === true) return false;
 		// A goal's first turn is on its way through a host prompt; holds taken in another transcript do not apply.
 		if (this.#firstTurnReservations.includes(session.sessionManager.getSessionId())) return false;
 		if (session.getPlanModeState()?.enabled) return false;

@@ -644,6 +644,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	withdrawalTagOf,
 } from "./messages";
+import { FullContextHold, type FullContextHoldEnd, type FullContextState, formatHoldWait } from "./full-context-hold";
 import { expandLeftOutTurns } from "./left-out-turns";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
@@ -774,6 +775,7 @@ import { spotlightSessionAccess } from "../spotlight/access";
 import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
+	type CompactionCheckResult,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
@@ -1432,6 +1434,14 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	}
 	scan.scanned = branch.length;
 }
+
+/** Continues a person asks for, and the one the hold's own end owes, start while automatic turns wait. */
+const FULL_CONTEXT_HOLD_EXEMPT_SOURCES: ReadonlySet<string> = new Set([
+	"manual-continue",
+	"manual-retry",
+	"ask-reanswer",
+	"full-context-hold-end",
+]);
 
 type AgentContinueSkipReason =
 	| PostPromptSkipReason
@@ -2633,6 +2643,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandAbortControllers = new Set<AbortController>();
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
+	/**
+	 * Automatic turns wait after repeated full-context dead ends ({@link FullContextHold}). While it stands it holds one
+	 * queue-drain pause, so queued messages and IRC wakes stay queued, as across a teardown.
+	 */
+	readonly #fullContextHold = new FullContextHold({ onEnd: reason => this.#onFullContextHoldEnd(reason) });
+	#fullContextPauseHeld = false;
+	/** An automatic continue that the hold turned away; the hold's end starts one turn for it. */
+	#fullContextWakeOwed = false;
+	/** Compaction notices of a turn that may be a repeat dead end, shown only if it is not one. */
+	#heldCompactionNotices: { level: "info" | "warning" | "error"; message: string }[] | undefined;
+	readonly #fullContextHoldListeners = new Set<(active: boolean) => void>();
 	#projectMoveInput?: PromiseWithResolvers<void>;
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
@@ -4756,12 +4777,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A transition swaps the transcript under the agent, and a scheduled
 			// continuation is about to claim the loop: hold idle deliveries until
 			// either settles, so an async result cannot inject a prompt ahead of it.
-			// A reload swaps the extensions a turn would run with, so they wait for that too.
+			// A reload swaps the extensions a turn would run with, so they wait for that too, and after repeated
+			// full-context dead ends they wait for the hold's end ({@link #onFullContextHoldEnd}).
 			isStreaming: () =>
 				this.isStreaming ||
 				this.isSessionTransitioning ||
 				this.#pendingAgentContinueCount > 0 ||
-				this.#reloadGate !== undefined,
+				this.#reloadGate !== undefined ||
+				this.#fullContextHold.active,
 			injectIdle: async delivered => {
 				const first = delivered[0];
 				if (!first) return;
@@ -7801,7 +7824,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		this.#noteFullContextEvent(event);
 		this.#emitTo(this.#eventListeners, event);
+	}
+
+	/**
+	 * A new compaction ends the wait after full-context dead ends ({@link FullContextHold}), and so does another model
+	 * or a smaller context (a drop, a shake), read from the state at each event while the wait stands.
+	 */
+	#noteFullContextEvent(event: AgentSessionEvent): void {
+		if (this.#fullContextHold.count === 0 || event.type === "message_update") return;
+		if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			if (event.result && !event.aborted) {
+				this.#fullContextHold.release("compaction");
+				return;
+			}
+		}
+		if (this.#fullContextHold.active || event.type === "model_changed") {
+			this.#fullContextHold.check(this.#fullContextState());
+		}
 	}
 
 	#emitTo(listeners: readonly AgentSessionEventListener[], event: AgentSessionEvent): void {
@@ -7864,6 +7905,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * react to (e.g. background queue flush failures).
 	 */
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void {
+		if (source === "compaction" && this.#heldCompactionNotices) {
+			this.#heldCompactionNotices.push({ level, message });
+			return;
+		}
 		this.#emit({ type: "notice", level, message, source });
 	}
 
@@ -9478,6 +9523,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
+			// A turn that did not fail for a full context ends a streak of full-context dead ends.
+			if (!this.#isFullContextFailure(msg)) this.#fullContextHold.recordOtherEnd();
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
@@ -9661,9 +9708,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				maintenanceRoute("active-goal-pre-empt-checkCompaction");
+				const fullContextBefore = this.#beginFullContextCheck(msg);
 				const compactionTask = this.#maintenance.checkCompaction(msg);
 				this.#trackPostPromptTask(compactionTask);
-				compactionResult = await compactionTask;
+				try {
+					compactionResult = await compactionTask;
+				} finally {
+					this.#settleFullContextCheck(msg, compactionResult, fullContextBefore);
+				}
+				compactionResult = this.#fullContextHeldResult(compactionResult);
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
 					// Early return skips the error tail; still record why the goal stopped.
@@ -9685,9 +9738,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recovery.resolveRetry();
 					if (compactionResult.continuationScheduled) endLoop({ continuing: true });
 					else {
-						// As below, a run that ends mid-tool-use takes no follow-up.
+						// As below, a run that ends mid-tool-use takes no follow-up, nor one that waits after dead ends.
 						const midToolUse = msg.content.some(content => content.type === "toolCall");
-						await endRun(midToolUse || !compactionResult.noMethodCompacted);
+						await endRun(midToolUse || !compactionResult.noMethodCompacted || this.#fullContextHold.active);
 					}
 					return;
 				}
@@ -9817,9 +9870,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
+				const fullContextBefore = this.#beginFullContextCheck(msg);
 				const compactionTask = this.#maintenance.checkCompaction(msg);
 				this.#trackPostPromptTask(compactionTask);
-				compactionResult = await compactionTask;
+				try {
+					compactionResult = await compactionTask;
+				} finally {
+					this.#settleFullContextCheck(msg, compactionResult, fullContextBefore);
+				}
+				compactionResult = this.#fullContextHeldResult(compactionResult);
 			}
 			if (
 				compactionResult.automaticContinuationBlocked &&
@@ -9846,9 +9905,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			// Without the headroom to go on, the reminders are skipped too: they would undo the explicit pause that
-			// prevents a compaction loop.
+			// prevents a compaction loop. After repeated dead ends the stop hooks cannot continue the run either.
 			if (compactionResult.automaticContinuationBlocked) {
-				await endRun(!compactionResult.noMethodCompacted);
+				await endRun(!compactionResult.noMethodCompacted || this.#fullContextHold.active);
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
@@ -10167,6 +10226,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					// Foreground compaction may be replacing history or reconnecting persistence.
 					if (signal.aborted || this.#isDisposed || this.#abortInProgress || this.isCompacting) {
+						this.#skipAgentContinue("session-unavailable", request);
+						return;
+					}
+					// After repeated full-context dead ends automatic turns wait; the hold's end starts the one turn
+					// that is owed. A queue-only request needs none: the hold's end drains the queue.
+					if (this.#fullContextHold.active && !FULL_CONTEXT_HOLD_EXEMPT_SOURCES.has(options.source)) {
+						if (!options.queuedOnly) this.#fullContextWakeOwed = true;
 						this.#skipAgentContinue("session-unavailable", request);
 						return;
 					}
@@ -13056,6 +13122,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
+		this.#fullContextHold.release("dispose");
 		// A process that is ending gets postmortem's 10 s cleanup deadline for this whole teardown: a completed
 		// background result still formatting is kept now, before anything below can spend that time, and a job the
 		// teardown sees finish is named on stderr if the exit comes first. A signal that joins this disposal later
@@ -13462,6 +13529,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// awaiting normalization or a wake (mirrors newSession()). A peer's deferred wake stays queued: it waits on a
 		// wake hold or on a turn of its own, not on the cleared transcript.
 		this.#sessionGeneration = ++this.#sessionGenerationSequence;
+		this.#fullContextHold.release("session");
 		this.#idleRecordsHeld = true;
 		this.#settleDiscardedIrcRecords(this.#irc.clearPendingForContextReset());
 		this.#clearPendingNextTurnMessages();
@@ -15950,6 +16018,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A user turn owns the next decision; drop a queued forced choice from
 		// a reminder continuation this prompt just preempted.
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
+		// A person's turn is never held back, and it takes what the queue holds with it.
+		this.#fullContextHold.release("person");
 	}
 
 	async #prompt(text: string, options: PromptOptions | undefined, outcome: PromptDispatchOutcome): Promise<boolean> {
@@ -18382,6 +18452,165 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Whether automatic turns wait after repeated full-context dead ends ({@link FullContextHold}): goal continuations,
+	 * loop iterations, queued messages and wakes. A person's message still starts a turn, and ends the wait.
+	 */
+	get fullContextHoldActive(): boolean {
+		return this.#fullContextHold.active;
+	}
+
+	/** Milliseconds left of that wait; 0 when none stands. */
+	get fullContextHoldRemainingMs(): number {
+		return this.#fullContextHold.remainingMs;
+	}
+
+	/** Calls `listener` when that wait starts (`true`) or ends (`false`); returns the unsubscribe. */
+	onFullContextHoldChange(listener: (active: boolean) => void): () => void {
+		this.#fullContextHoldListeners.add(listener);
+		return () => {
+			this.#fullContextHoldListeners.delete(listener);
+		};
+	}
+
+	#fullContextState(): FullContextState {
+		const model = this.model;
+		return {
+			model: model ? `${model.provider}/${model.id}` : "",
+			contextWindow: model?.contextWindow ?? 0,
+			compactionId: this.sessionManager.getLatestCompaction()?.id,
+			messages: this.agent.state.messages.length,
+		};
+	}
+
+	#isFullContextFailure(msg: AssistantMessage): boolean {
+		return msg.stopReason === "error" && AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0);
+	}
+
+	/**
+	 * Before a failed turn's compaction check: after a dead end, a turn that fails for a full context again holds its
+	 * compaction notices until the check shows whether it is a dead end too; the hold's notice replaces them then.
+	 * Returns the state the check starts from.
+	 */
+	#beginFullContextCheck(msg: AssistantMessage): FullContextState {
+		this.#heldCompactionNotices = this.#fullContextHold.count > 0 && this.#isFullContextFailure(msg) ? [] : undefined;
+		return this.#fullContextState();
+	}
+
+	/**
+	 * After the compaction check: count a dead end or end the streak. A dead end is a turn that failed for a full
+	 * context where the check changed nothing that can help (no compaction, model or window, no rewritten history)
+	 * and still ended the run or scheduled a turn: the one for queued messages fails the same way.
+	 */
+	#settleFullContextCheck(msg: AssistantMessage, result: CompactionCheckResult, before: FullContextState): void {
+		const held = this.#heldCompactionNotices ?? [];
+		this.#heldCompactionNotices = undefined;
+		const now = this.#fullContextState();
+		const deadEnd =
+			(result.automaticContinuationBlocked === true || result.continuationScheduled) &&
+			result.historyRewritten !== true &&
+			now.model === before.model &&
+			now.contextWindow === before.contextWindow &&
+			now.compactionId === before.compactionId &&
+			this.#isFullContextFailure(msg);
+		const step = deadEnd ? this.#fullContextHold.recordDeadEnd(now) : undefined;
+		if (step?.waitMs === undefined) {
+			if (!deadEnd) this.#fullContextHold.recordOtherEnd();
+			for (const notice of held) this.#emit({ type: "notice", ...notice, source: "compaction" });
+			return;
+		}
+		if (!this.#fullContextPauseHeld) {
+			this.#fullContextPauseHeld = true;
+			this.#queueDrainPauseDepth++;
+			this.#notifyFullContextHold(true);
+		}
+		logger.debug("Automatic turns wait after a full-context dead end", { count: step.count, waitMs: step.waitMs });
+		if (step.firstHold) {
+			this.#emit({
+				type: "notice",
+				level: "warning",
+				message: this.#fullContextHoldNotice(msg, step),
+				source: "compaction",
+			});
+		}
+	}
+
+	/**
+	 * A dead end that starts a wait ends its run as one that every method failed: a continuation the check scheduled
+	 * (for queued messages) waits with the other automatic turns, so the run must not wait for it.
+	 */
+	#fullContextHeldResult(result: CompactionCheckResult): CompactionCheckResult {
+		if (!result.continuationScheduled || !this.#fullContextHold.active) return result;
+		return { ...result, continuationScheduled: false, automaticContinuationBlocked: true, noMethodCompacted: true };
+	}
+
+	#onFullContextHoldEnd(reason: FullContextHoldEnd): void {
+		logger.debug("Automatic turns may start again", { reason });
+		if (!this.#fullContextPauseHeld) return;
+		this.#fullContextPauseHeld = false;
+		this.#queueDrainPauseDepth--;
+		const owed = this.#fullContextWakeOwed;
+		this.#fullContextWakeOwed = false;
+		this.#notifyFullContextHold(false);
+		// A person's prompt takes the queue with its own turn; a cleared or replaced conversation and a closing
+		// session start none.
+		if (reason === "person" || reason === "session" || reason === "dispose") return;
+		if (this.#isDisposed || this.#queueDrainPauseDepth > 0) return;
+		// One turn for everything that waited. The queue drain takes every queued message, and an IRC wake waits
+		// for it; only where neither starts a turn does the turn that the hold turned away start. A compaction
+		// schedules its own continuation.
+		const queued = this.agent.hasQueuedMessages() || this.#irc.hasPending();
+		this.#scheduleIdleQueueDrain();
+		this.#resumeStrandedIrcAsides();
+		// Background results held back by the gate above ({@link YieldQueue} `isStreaming`) flush with them.
+		if (!this.isStreaming) this.yieldQueue.requestIdleFlush();
+		if (owed && !queued && reason !== "compaction" && !this.isStreaming && !this.yieldQueue.hasIdleDeliverable()) {
+			this.#scheduleAgentContinue({ source: "full-context-hold-end", generation: this.#promptGeneration });
+		}
+	}
+
+	#notifyFullContextHold(active: boolean): void {
+		for (const listener of this.#fullContextHoldListeners) {
+			try {
+				listener(active);
+			} catch (error) {
+				logger.warn("Full-context hold listener threw", { error: String(error) });
+			}
+		}
+	}
+
+	/** What is wrong, what helps in this state (and nothing that does not), how long the next wait is. */
+	#fullContextHoldNotice(msg: AssistantMessage, step: { count: number; waitMs?: number }): string {
+		const model = this.model;
+		const window = model?.contextWindow ?? 0;
+		const reported = msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
+		const needed = Math.max(reported, window + 1);
+		const remedies: string[] = [];
+		const compaction = this.sessionManager.getLatestCompaction();
+		if (compaction && this.sessionManager.getLeafId() !== compaction.id) {
+			remedies.push(
+				"/tree: move back to the latest compaction; what came after it stays in the session file on a side branch",
+			);
+		}
+		const larger = this.#modelRegistry
+			.getAvailable()
+			.filter(candidate => (candidate.contextWindow ?? 0) >= needed)
+			.sort((a, b) => (b.contextWindow ?? 0) - (a.contextWindow ?? 0))[0];
+		if (larger?.contextWindow) {
+			remedies.push(
+				`/model: a model with a larger window, such as ${larger.provider}/${larger.id} (${larger.contextWindow.toLocaleString("en-US")} tokens)`,
+			);
+		}
+		remedies.push("/new: a fresh session; this one stays as it is");
+		const name = model ? `${model.provider}/${model.id}` : "the model";
+		return [
+			`The context is too long for ${name} (${window.toLocaleString("en-US")} tokens) and every compaction method failed, ${step.count} times in a row.`,
+			`Automatic turns wait: the next try is in ${formatHoldWait(step.waitMs ?? 0)}, and each later wait doubles, up to 10 minutes.`,
+			"Messages that arrive meanwhile are kept in the queue. A message from you ends the wait.",
+			`What can help now: ${remedies.join("; ")}.`,
+		].join(" ");
+	}
+
 	async #queueUserMessage(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -19188,6 +19417,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const inputAdmission = options?.inputAdmission;
 		inputAdmission?.track();
 		const turnRequested = options?.turnRequested !== false;
+		// After repeated full-context dead ends automatic turns wait: the message waits with the queued ones, and the
+		// hold's end gives them one turn (see {@link #onFullContextHoldEnd}), as a run that started meanwhile would.
+		if (this.#fullContextHold.active) {
+			inputAdmission?.finish();
+			if (turnRequested) this.#turnRequestingAsides.add(message);
+			this.#irc.queueAside([message]);
+			return false;
+		}
 		const inFlightEpoch = this.#beginInFlight();
 		const setupAbort = this.#beginTurnSetup();
 		// A withdrawal ends the message's own preparation, and no other work of the session.
@@ -21310,6 +21547,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#keepWaitingWakeResults();
 			this.#keepIrcResults();
 			this.#sessionGeneration = ++this.#sessionGenerationSequence;
+			this.#fullContextHold.release("session");
 			this.#settleDiscardedIrcRecords(this.#irc.clearPending());
 			this.#clearPendingNextTurnMessages();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -21829,6 +22067,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// In one step with the reset: a send still being prepared for the outgoing session drops its record, and
 				// a failure further down revives nothing of it.
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
+				this.#fullContextHold.release("session");
 				this.#idleRecordsHeld = true;
 				this.agent.reset();
 				this.#maintenance.clearConversationCaches();
@@ -26506,6 +26745,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				model: this.model,
 				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 			});
+			this.#fullContextHold.release("tree");
 			return {
 				editorText,
 				editorRichText,
@@ -26516,6 +26756,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				askReanswerCommitted: isAskReanswerCompletion,
 			};
 		}
+		// Another branch can fit where the one that failed did not: automatic turns need not wait for the timer.
+		this.#fullContextHold.release("tree");
 		return {
 			editorText,
 			editorRichText,

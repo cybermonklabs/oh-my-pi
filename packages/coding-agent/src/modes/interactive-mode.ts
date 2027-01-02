@@ -2822,6 +2822,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.subscribeRunState(state => {
 				if (state === "running") this.#btwController.beginWorkingRun();
 			}),
+			// After repeated full-context dead ends automatic submissions wait (see #isAutoSubmitBlocked); no
+			// `agent_end` comes while they wait, so the wait's end re-arms them.
+			this.session.onFullContextHoldChange(active => {
+				if (active || !this.onInputCallback) return;
+				this.#scheduleLoopAutoSubmit();
+				this.#scheduleGoalContinuation();
+			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -3208,13 +3215,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Loop iterations and goal continuations hold off; an open (even paused) run counts, its `agent_end` re-arms them. */
+	/**
+	 * Loop iterations and goal continuations hold off; an open (even paused) run counts, its `agent_end` re-arms them.
+	 * So does the wait after repeated full-context dead ends; its end re-arms them.
+	 */
 	#isAutoSubmitBlocked(): boolean {
 		return (
 			this.session.isStreaming ||
 			this.session.isCompacting ||
 			this.session.hasPostPromptWork ||
-			this.session.isRunActive
+			this.session.isRunActive ||
+			this.session.fullContextHoldActive
 		);
 	}
 
