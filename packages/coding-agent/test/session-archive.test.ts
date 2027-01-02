@@ -249,16 +249,11 @@ async function killRestoreAtBoundary(
 			blocked.resolve({ pid: message.pid, destination: message.destination });
 		}
 	};
-	const fixture = /^(rewrite|move|location)-/.test(boundary) ? "archive-mutation-crash.ts" : "archive-restore-crash.ts";
+	const fixture = /^(rewrite|move|location)-/.test(boundary)
+		? "archive-mutation-crash.ts"
+		: "archive-restore-crash.ts";
 	const child = Bun.spawn(
-		[
-			process.execPath,
-			path.join(import.meta.dir, "fixtures", fixture),
-			archiveFile,
-			root,
-			trigger,
-			boundary,
-		],
+		[process.execPath, path.join(import.meta.dir, "fixtures", fixture), archiveFile, root, trigger, boundary],
 		{
 			stdin: "ignore",
 			stdout: "pipe",
