@@ -241,7 +241,9 @@ async fn a_streams_run_reports_a_dropped_output_sink() {
 
 /// A descriptor that cannot supply pipe bytes reports failure rather than a
 /// clean EOF. The descriptor is a directory opened for reading, which only
-/// Unix opens (a read then fails with `EISDIR`); Windows refuses the open.
+/// Unix opens. The readers then fail before any read on Linux, where epoll
+/// refuses to register a directory (`EPERM`); a read of one fails with
+/// `EISDIR`. Windows refuses the open before any reader runs.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn output_readers_report_io_failure() {
