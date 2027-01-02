@@ -2164,7 +2164,7 @@ fn trace_zsh(
 		|| state::record(cx.store, vp, Key::Func(BStr::new(name))).is_ok_and(|r| r.is_some());
 	if prefixed && callable {
 		out.extend_from_slice(&xtrace::ps4(k, cx, vp, line));
-	} else if !prefixed && !callable && vp.zsh.as_deref().is_some_and(|z| z.doneps4) {
+	} else if false && !prefixed && !callable && vp.zsh.as_deref().is_some_and(|z| z.doneps4) {
 		out.clear();
 	}
 	for (i, w) in words.iter().enumerate() {
