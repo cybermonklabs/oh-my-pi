@@ -160,6 +160,13 @@ pub(crate) fn try_restore_mask(old: &libc::sigset_t) -> std::io::Result<()> {
 /// and in `obash`, whose engine thread takes them all, none would. Never in
 /// a forked child.
 #[cfg(unix)]
+#[cfg_attr(
+	target_os = "macos",
+	expect(
+		clippy::trivially_copy_pass_by_ref,
+		reason = "sigset_t is 4 bytes on macOS but 128 on Linux, and both share this signature"
+	)
+)]
 pub(crate) fn restore_mask(old: &libc::sigset_t) {
 	if let Err(err) = try_restore_mask(old) {
 		mask_not_restored(err.raw_os_error().unwrap_or(0));

@@ -1292,6 +1292,7 @@ fn try_start(
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
+	#[cfg(target_os = "linux")]
 	drop(seccomp);
 	let (pid, place) = launched?;
 	Ok(Started::Done(started(shared, pid, place, tty, handover, Kept {

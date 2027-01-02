@@ -2173,8 +2173,11 @@ mod tests {
 				match ended.recv_timeout(Duration::from_secs(10)) {
 					Ok(Ok(0)) => {},
 					Ok(other) => panic!("round {round}: child {child} read {other:?}"),
-					Err(_) => {
-						panic!("round {round}: {} of {CHILDREN} children sleep on", CHILDREN - child + 1)
+					Err(err) => {
+						panic!(
+							"round {round}: {} of {CHILDREN} children sleep on ({err})",
+							CHILDREN - child + 1
+						)
 					},
 				}
 			}

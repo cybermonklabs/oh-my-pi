@@ -489,7 +489,11 @@ mod imp {
 
 		#[cfg_attr(
 			not(any(target_os = "linux", target_os = "android")),
-			allow(unused_mut, reason = "only a Linux end writes from a thread")
+			allow(unused_mut, reason = "only a Linux end writes from a thread"),
+			expect(
+				clippy::missing_const_for_fn,
+				reason = "only a Linux end opens its reader here; elsewhere this only builds it"
+			)
 		)]
 		fn over(
 			mut pipe: OsPipe,

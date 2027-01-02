@@ -1058,6 +1058,10 @@ const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
 /// at 56 bytes); the libc crate has none.
 #[cfg(target_os = "macos")]
 #[repr(C)]
+#[expect(
+	clippy::struct_field_names,
+	reason = "the fields keep the names of XNU's proc_uniqidentifierinfo"
+)]
 struct UniqIdentifierInfo {
 	p_uuid:             [u8; 16],
 	p_uniqueid:         u64,
