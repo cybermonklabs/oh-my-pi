@@ -6,7 +6,7 @@
  * (the SDK request timeout, or the request's `X-Stainless-Timeout` header), or
  * runs a fake clock past it, so no row waits for a real deadline.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessagesClient } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
@@ -128,30 +128,40 @@ const hookNeverReturning = (): Promise<void> => Promise.withResolvers<void>().pr
 interface LateHeadersServer {
 	/** When the server sends its response headers, in ms after the request. */
 	headersAtMs: number;
-	/** What it sends at `eventsAtMs`, then it ends the body; without events the body stays open and silent. */
+	/**
+	 * What it sends at `eventsAtMs` (with the headers when not later), then it ends the body; without events the body
+	 * stays open and silent.
+	 */
 	events?: readonly Record<string, unknown>[];
 	eventsAtMs?: number;
 }
 
 /**
- * Sends one request (no provider retry) through the real client to a server that answers as `server` says, on a fake
- * clock. `headers()` moves the clock to the headers and waits until the stream reads the body, or until it calls
- * `onResponse`; `at(ms)` moves it to `ms` after the request and returns the stream result once it has settled;
- * `cancel()` aborts as the caller; `end()` aborts and returns the result.
+ * Sends a request (no provider retry unless `attempts` allows it) through the real client to a server that answers
+ * each attempt as `server` says, on a fake clock. `headers()` moves the clock to the headers and waits until the stream
+ * reads the body, or until it calls `onResponse`; `at(ms)` moves it to `ms` after the request and returns the stream
+ * result once it has settled; `cancel()` aborts as the caller; `end()` aborts and returns the result. `bodyCancelled`
+ * says whether the client side cancelled each attempt's body; `earlierBodiesCancelled`, at each fetch after the first,
+ * whether every earlier body was cancelled by then.
  */
 async function lateHeadersRequest(
 	testModel: Model<"anthropic-messages">,
 	server: LateHeadersServer,
 	onResponse?: () => Promise<void>,
+	attempts = 1,
 ) {
 	vi.useFakeTimers();
 	const controller = new AbortController();
 	let fetches = 0;
 	let bodyRead = false;
 	let responded = false;
+	const bodyCancelled: boolean[] = [];
+	const earlierBodiesCancelled: boolean[] = [];
 	const abortError = () => new DOMException("The operation was aborted.", "AbortError");
 	const fetch: FetchImpl = (_input, init) => {
-		fetches++;
+		const attempt = fetches++;
+		if (attempt > 0) earlierBodiesCancelled.push(bodyCancelled.slice(0, attempt).every(Boolean));
+		bodyCancelled[attempt] = false;
 		const signal = init?.signal ?? undefined;
 		const { promise, resolve, reject } = Promise.withResolvers<Response>();
 		signal?.addEventListener("abort", () => reject(abortError()), { once: true });
@@ -161,13 +171,18 @@ async function lateHeadersRequest(
 					start(stream) {
 						const { events, eventsAtMs } = server;
 						if (!events || eventsAtMs === undefined) return;
-						setTimeout(() => {
+						const send = () => {
 							stream.enqueue(sseBytes(events));
 							stream.close();
-						}, eventsAtMs - server.headersAtMs);
+						};
+						if (eventsAtMs <= server.headersAtMs) send();
+						else setTimeout(send, eventsAtMs - server.headersAtMs);
 					},
 					pull() {
 						bodyRead = true;
+					},
+					cancel() {
+						bodyCancelled[attempt] = true;
 					},
 				},
 				{ highWaterMark: 0 },
@@ -182,7 +197,8 @@ async function lateHeadersRequest(
 	const resultPromise = streamAnthropic(testModel, context, {
 		client,
 		signal: controller.signal,
-		maxHttpAttempts: 1,
+		maxHttpAttempts: attempts,
+		providerRetryWait: async () => {},
 		...(onResponse
 			? {
 					onResponse: async () => {
@@ -204,6 +220,11 @@ async function lateHeadersRequest(
 		clockMs = ms;
 	};
 	return {
+		bodyCancelled,
+		earlierBodiesCancelled,
+		get fetches() {
+			return fetches;
+		},
 		async headers(): Promise<void> {
 			advanceTo(server.headersAtMs);
 			for (let i = 0; i < 10_000 && !bodyRead && !responded; i++) await Promise.resolve();
@@ -340,6 +361,8 @@ describe("anthropic first-event budget across late response headers", () => {
 		const result = await request.at(120_000);
 		expect(result?.stopReason).toBe("error");
 		expect(result?.errorMessage).toBe(FIRST_EVENT_TIMEOUT);
+		// No reader ever took the body, so the attempt itself must release it.
+		expect(request.bodyCancelled).toEqual([true]);
 	});
 
 	it("ends an attempt the caller cancels while the response hook runs", async () => {
@@ -347,6 +370,44 @@ describe("anthropic first-event budget across late response headers", () => {
 		await request.headers();
 		request.cancel();
 		expect((await request.at(1_000))?.stopReason).toBe("aborted");
+		expect(request.bodyCancelled).toEqual([true]);
+	});
+
+	it("releases the body of an attempt that timed out in the response hook before it retries", async () => {
+		const request = await lateHeadersRequest(
+			configuredAnthropic(compat),
+			{ headersAtMs: 119_999 },
+			hookNeverReturning,
+			2,
+		);
+		await request.headers();
+		expect(await request.at(120_000)).toBeUndefined();
+		expect(request.fetches).toBe(2);
+		expect(request.earlierBodiesCancelled).toEqual([true]);
+		expect((await request.end()).stopReason).toBe("aborted");
+	});
+
+	// A hook that holds the thread (synchronous work) can run past the deadline before the timer gets to fire.
+	it("ends an attempt whose response hook ran past the bound, though the server already sent its answer", async () => {
+		let clock: { mockRestore(): void } | undefined;
+		try {
+			const request = await lateHeadersRequest(
+				configuredAnthropic(compat),
+				{ headersAtMs: 60_000, events: textEvents("too late"), eventsAtMs: 60_000 },
+				async () => {
+					// The clock moves 100 s on; the fake timer queue, as a busy thread's, does not run.
+					const now = Date.now();
+					clock = spyOn(Date, "now").mockImplementation(() => now + 100_000);
+				},
+			);
+			await request.headers();
+			const result = await request.at(60_000);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toBe(FIRST_EVENT_TIMEOUT);
+			expect(request.bodyCancelled).toEqual([true]);
+		} finally {
+			clock?.mockRestore();
+		}
 	});
 
 	// Control: what the headers and the hook leave of the budget still covers a first event inside the bound.

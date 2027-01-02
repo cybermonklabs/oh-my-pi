@@ -1076,6 +1076,11 @@ async function getAnthropicStreamResponse(
 	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a stream response");
 }
 
+/** Releases a response body nothing has started to read; a body a reader holds is that reader's to release. */
+function cancelUnreadBody(response: Response): void {
+	if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
+}
+
 async function* observeDecodedAnthropicEvents(
 	events: AsyncIterable<AnthropicStreamEvent>,
 	requestId: string | null,
@@ -2612,18 +2617,26 @@ const streamAnthropicOnce = (
 						}
 					}
 					output.requestId = requestId ?? undefined;
-					// The budget runs on through the caller's hook, and its end (or the caller's abort) ends the wait.
-					await raceWithSignal(
-						notifyProviderResponse(options, response, sourceModel, requestId),
-						activeAbortTracker.requestSignal,
-					);
-					if (slowMode) {
-						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
-						if (slowSignal) slowMode.observe(slowSignal, slowLane);
+					try {
+						// The budget runs on through the caller's hook, and its end (or the caller's abort) ends the wait.
+						await raceWithSignal(
+							notifyProviderResponse(options, response, sourceModel, requestId),
+							activeAbortTracker.requestSignal,
+						);
+						if (slowMode) {
+							const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
+							if (slowSignal) slowMode.observe(slowSignal, slowLane);
+						}
+						const leftMs = disarmRequestTimer?.();
+						// A budget the hook used up ends the attempt here, as the timer would have: a last tick for the
+						// iterator (which reads 0 as no deadline) would let events the server sent meanwhile win.
+						if (leftMs === 0) throw activeAbortTracker.abortLocally(firstEventTimeoutAbortError);
+						if (leftMs !== undefined) firstEventBudgetMs = leftMs;
+					} catch (error) {
+						// Nothing reads the body yet, and the client let go of it at the headers: release it here.
+						cancelUnreadBody(response);
+						throw error;
 					}
-					const leftMs = disarmRequestTimer?.();
-					// Never 0, which the iterator reads as no deadline: a spent budget ends the wait at the next tick.
-					if (leftMs !== undefined) firstEventBudgetMs = Math.max(1, leftMs);
 					let sawEvent = false;
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;

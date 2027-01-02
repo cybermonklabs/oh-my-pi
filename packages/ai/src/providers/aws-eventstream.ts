@@ -207,9 +207,16 @@ function bigIntFromBytes(b: Uint8Array): bigint {
  * is copied at most once. Yielded payloads are never overwritten afterwards.
  * A body that ends inside a frame raises `EventStreamFrameError` with
  * `kind: "truncated"`.
+ *
+ * An abort of `signal` rejects a pending read with the signal's reason and
+ * cancels the body, also for a body that does not follow the request's signal.
  */
-export async function* decodeEventStream(source: ReadableStream<Uint8Array>): AsyncGenerator<EventStreamMessage> {
+export async function* decodeEventStream(
+	source: ReadableStream<Uint8Array>,
+	signal?: AbortSignal,
+): AsyncGenerator<EventStreamMessage> {
 	const reader = source.getReader();
+	const aborted = signal === undefined ? undefined : abortRejection(signal);
 	// The 12-byte prelude of a message whose prelude spans chunks.
 	const prelude = new Uint8Array(HEADER_BLOCK_OFFSET);
 	let preludeFilled = 0;
@@ -219,7 +226,9 @@ export async function* decodeEventStream(source: ReadableStream<Uint8Array>): As
 	let completed = false;
 	try {
 		while (true) {
-			const { value: chunk, done } = await reader.read();
+			const { value: chunk, done } = await (aborted
+				? Promise.race([reader.read(), aborted.promise])
+				: reader.read());
 			if (done) break;
 			let offset = 0;
 			while (offset < chunk.length) {
@@ -262,9 +271,21 @@ export async function* decodeEventStream(source: ReadableStream<Uint8Array>): As
 			throw new AIError.EventStreamFrameError("truncated message at end of stream", "truncated");
 		completed = true;
 	} finally {
+		aborted?.dispose();
 		// On abnormal exit (consumer threw/broke, decode error) cancel the body so the
 		// HTTP connection is released instead of draining until GC.
 		if (!completed) await reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
+}
+
+/** A promise that rejects with `signal`'s reason once it aborts; `dispose` stops listening. */
+function abortRejection(signal: AbortSignal): { promise: Promise<never>; dispose: () => void } {
+	const { promise, reject } = Promise.withResolvers<never>();
+	// Observed here: a read that wins the race leaves the rejection unawaited.
+	promise.catch(() => {});
+	const onAbort = () => reject(signal.reason ?? new AIError.AbortError());
+	if (signal.aborted) onAbort();
+	else signal.addEventListener("abort", onAbort, { once: true });
+	return { promise, dispose: () => signal.removeEventListener("abort", onAbort) };
 }

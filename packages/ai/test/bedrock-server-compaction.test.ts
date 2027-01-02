@@ -122,13 +122,15 @@ function gatedFetch(chunks: Uint8Array[] = [], { status = 200, respond = true, a
 }
 
 /**
- * Fetch whose response body the test feeds: the headers come at once, `send` enqueues frames when the test says, and
- * the request's abort errors the body. `reading` settles once the provider waits on the body.
+ * Fetch whose response body the test feeds: the headers (with `status`) come at once, `send` enqueues frames when the
+ * test says, and the request's abort errors the body unless `followsSignal` is off, as a custom fetch's body may not.
+ * `reading` settles once the provider waits on the body; `cancelled` says whether the provider cancelled it.
  */
-function drivenFetch() {
+function drivenFetch({ status = 200, followsSignal = true } = {}) {
 	const requestSignal = Promise.withResolvers<AbortSignal>();
 	const reading = Promise.withResolvers<void>();
 	let body: ReadableStreamDefaultController<Uint8Array> | undefined;
+	let cancelled = false;
 	const fetch = withPreconnect(async (_input, init) => {
 		const signal = init?.signal;
 		if (!signal) throw new Error("Expected Bedrock request signal");
@@ -137,20 +139,28 @@ function drivenFetch() {
 			{
 				start(controller) {
 					body = controller;
-					signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+					if (followsSignal) {
+						signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+					}
 				},
 				pull() {
 					reading.resolve();
 				},
+				cancel() {
+					cancelled = true;
+				},
 			},
 			{ highWaterMark: 0 },
 		);
-		return new Response(stream, { headers: EVENTSTREAM_HEADERS });
+		return new Response(stream, status === 200 ? { headers: EVENTSTREAM_HEADERS } : { status });
 	});
 	return {
 		fetch,
 		requestSignal: requestSignal.promise,
 		reading: reading.promise,
+		get cancelled() {
+			return cancelled;
+		},
 		send(...frames: Uint8Array[]): void {
 			for (const frame of frames) body?.enqueue(frame);
 		},
@@ -163,6 +173,21 @@ function drivenFetch() {
 /** Lets the stream's pending reads and pushes run. */
 async function drain(): Promise<void> {
 	for (let i = 0; i < 1000; i++) await Promise.resolve();
+}
+
+/** A Bedrock model, able to compact, whose compat bounds the first event at 120 s and idle gaps at 60 s. */
+const boundedModel = () =>
+	bedrockTestModel({
+		compat: { supportsServerCompaction: true, streamFirstEventTimeoutMs: 120_000, streamIdleTimeoutMs: 60_000 },
+	});
+
+/** Reads the stream's result, once it settled, without waiting for it. */
+function settledResult(stream: { result(): Promise<AssistantMessage> }): () => AssistantMessage | undefined {
+	let settled: AssistantMessage | undefined;
+	void stream.result().then(message => {
+		settled = message;
+	});
+	return () => settled;
 }
 
 const SIGNED_TOOL_CHANGES: Body[] = [
@@ -771,6 +796,95 @@ describe("Bedrock native compaction transport", () => {
 			await stalled.idleRead;
 			expectAbortsAfter(signal, 120_000);
 			expect((await pending.result()).stopReason).toBe("error");
+		}));
+
+	it("ends a direct Converse turn at the model's first-event compat when its body does not follow the signal", () =>
+		withFakeTimers(async () => {
+			const server = drivenFetch({ followsSignal: false });
+			const pending = streamBedrock(boundedModel(), BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: server.fetch,
+			});
+			const settled = settledResult(pending);
+			const signal = await server.requestSignal;
+			await server.reading;
+			vi.advanceTimersByTime(119_999);
+			await drain();
+			expect(settled()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			await drain();
+			expect(signal.aborted).toBe(true);
+			expect(settled()?.stopReason).toBe("error");
+			expect(server.cancelled).toBe(true);
+		}));
+
+	it("ends a direct Converse turn at the model's first-event compat while a non-success body stays silent", () =>
+		withFakeTimers(async () => {
+			const server = drivenFetch({ status: 400 });
+			const pending = streamBedrock(boundedModel(), BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: server.fetch,
+			});
+			const settled = settledResult(pending);
+			const signal = await server.requestSignal;
+			await server.reading;
+			vi.advanceTimersByTime(119_999);
+			await drain();
+			expect(settled()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			await drain();
+			expect(signal.aborted).toBe(true);
+			expect(settled()?.stopReason).toBe("error");
+		}));
+
+	// Built-in compaction shows the registered wrapper nothing between its early `start` and the result: only the
+	// Anthropic Messages consumer, which sees the wire events, can tell a healthy compaction from a silent one.
+	it("finishes a registered compaction whose first wire event comes inside the bound and whose next gap is short", () =>
+		withFakeTimers(async () => {
+			const server = drivenFetch();
+			const pending = streamBedrockWatched(boundedModel(), BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: server.fetch,
+				anthropicCompaction: {},
+			});
+			const settled = settledResult(pending);
+			await server.reading;
+			const [messageStart, ...rest] = compactionEvents().map(bedrockAnthropicChunkEvent);
+			vi.advanceTimersByTime(119_999);
+			await drain();
+			server.send(messageStart!);
+			await drain();
+			// 30 s after the first event: past the first-event bound, inside the 60 s idle timeout.
+			vi.advanceTimersByTime(30_000);
+			await drain();
+			expect(settled()).toBeUndefined();
+			server.send(...rest);
+			server.close();
+			for (let i = 0; i < 10 && settled() === undefined; i++) {
+				vi.advanceTimersByTime(1_000);
+				await drain();
+			}
+			expect(settled()?.errorMessage).toBeUndefined();
+			expect(settled()?.stopDetails).toEqual({ type: "compaction" });
+		}));
+
+	// Control: the Anthropic Messages consumer still ends a registered compaction that the server leaves silent.
+	it("ends a registered compaction whose body stays silent at the model's first-event compat", () =>
+		withFakeTimers(async () => {
+			const server = drivenFetch();
+			const pending = streamBedrockWatched(boundedModel(), BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: server.fetch,
+				anthropicCompaction: {},
+			});
+			const settled = settledResult(pending);
+			await server.reading;
+			vi.advanceTimersByTime(119_999);
+			await drain();
+			expect(settled()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			await drain();
+			expect(settled()?.stopReason).toBe("error");
 		}));
 
 	it.each([

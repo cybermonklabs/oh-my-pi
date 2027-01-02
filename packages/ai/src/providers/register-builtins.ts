@@ -242,11 +242,12 @@ function createProviderStreamError<TApi extends Api>(
  * `load` MUST call `import` with a string literal: `Bun.build` bundles only
  * literal specifiers, so a forwarded module name fails in compiled binaries.
  * A failed load or a throwing provider surfaces as the stream's `error` event.
+ * `limits` may be decided per call, from the loaded module, the model and the options.
  */
 function createLazyProviderStream<TModule, TApi extends Api>(
 	load: () => Promise<TModule>,
 	pick: (mod: TModule) => ProviderStream<TApi>,
-	limits?: StreamLimits,
+	limits?: StreamLimits | ((mod: TModule, model: Model<TApi>, options: OptionsForApi<TApi>) => StreamLimits),
 ): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
 	return (model, context, options) => {
 		const outer = new EventStreamImpl();
@@ -258,8 +259,9 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 				const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
 				// The shared watchdog bounds the provider's silence: a request kept back at a dispatch hold is our own wait.
 				onRequestHeld(abortTracker.requestSignal, wait => void outer.trackLocalWork(wait).catch(() => {}));
+				const callLimits = typeof limits === "function" ? limits(mod, model, streamOptions) : limits;
 				const inner = pick(mod)(model, context, providerOptions);
-				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
+				forwardStream(outer, inner, model, streamOptions, abortTracker, callLimits);
 			})
 			.catch(error => {
 				const message = createProviderStreamError(model, error);
@@ -375,5 +377,11 @@ export const streamBedrock = createLazyProviderStream(
 	(builtin): ProviderStream<"bedrock-converse-stream"> =>
 		(model, context, options) =>
 			(bedrockStreamOverride ?? builtin.streamBedrock)(model, context, options),
-	BEDROCK_STREAM_LIMITS,
+	// Built-in compaction runs the Anthropic Messages consumer, which bounds its own first event and idle gaps and
+	// shows this wrapper no event between its early `start` and the result: a second watchdog here would end a
+	// healthy compaction at the first-event bound however the server streamed.
+	(builtin, model, options) =>
+		bedrockStreamOverride === undefined && builtin.routesBedrockAnthropicCompaction(model, options)
+			? PROVIDER_HANDLED_STREAM_TIMEOUTS
+			: BEDROCK_STREAM_LIMITS,
 );

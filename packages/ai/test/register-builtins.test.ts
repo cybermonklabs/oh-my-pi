@@ -22,7 +22,10 @@ async function drainMicrotasksUntil(predicate: () => boolean, errorMessage: stri
 }
 
 function createModel(
-	overrides: { reasoning?: boolean; compat?: { streamIdleTimeoutMs?: number } } = {},
+	overrides: {
+		reasoning?: boolean;
+		compat?: { streamIdleTimeoutMs?: number; streamFirstEventTimeoutMs?: number };
+	} = {},
 ): Model<"bedrock-converse-stream"> {
 	return buildModel({
 		id: "mock-bedrock",
@@ -196,6 +199,23 @@ describe("register-builtins lazy streams", () => {
 		}).result();
 		await provider.parked;
 		vi.advanceTimersByTime(999);
+		for (let i = 0; i < 100; i++) await Promise.resolve();
+		expect(provider.signal?.aborted).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(await result).toMatchObject({
+			stopReason: "error",
+			errorMessage: "Provider stream timed out while waiting for the first event",
+		});
+	});
+
+	// A host transport with no timer of its own: only the shared watchdog can apply the model's first-event compat.
+	it("ends a silent Bedrock stream at the model's first-event compat through the shared watchdog alone", async () => {
+		vi.useFakeTimers();
+		const provider = stalledProvider(false);
+		const model = createModel({ compat: { streamFirstEventTimeoutMs: 120_000, streamIdleTimeoutMs: 60_000 } });
+		const result = streamBedrock(model, baseContext, {}).result();
+		await provider.parked;
+		vi.advanceTimersByTime(119_999);
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 		expect(provider.signal?.aborted).toBe(false);
 		vi.advanceTimersByTime(1);

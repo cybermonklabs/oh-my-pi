@@ -280,10 +280,13 @@ caller's `onResponse` hook and gives what is left to the event iterator, so the
 response headers, the hook and the first event share one first-event bound; the
 iterator drops it at the first progress event. A Bedrock Converse turn keeps a
 timer with the shared watchdog's first-event bound until the server's first
-frame, so a caller of the provider export does not wait forever on headers and
-a silent body. The shared watchdog does not count the `start` event a provider
-pushes before its request; Converse pushes its `start` on the server's
-`messageStart` and marks it (`markUpstreamStart`), and that one counts.
+frame (or through a non-success body), so a caller of the provider export does
+not wait forever on headers and a silent body. The shared watchdog does not
+count the `start` event a provider pushes before its request; Converse pushes
+its `start` on the server's `messageStart` and marks it (`markUpstreamStart`),
+and that one counts. Built-in Bedrock compaction runs the Anthropic Messages
+consumer, which bounds its own first event and idle gaps and shows the shared
+watchdog no event before its result, so the watchdog stands aside for it.
 
 ## Backpressure boundaries
 

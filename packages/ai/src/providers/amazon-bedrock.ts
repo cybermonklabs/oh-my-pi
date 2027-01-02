@@ -40,6 +40,7 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { isRecord, normalizeSystemPrompts, normalizeToolCallId, resolveCacheRetention } from "../utils";
+import { raceWithSignal } from "../utils/abort";
 import { resolveAwsAmbientRegion } from "../utils/aws-profile";
 import {
 	clearStreamingPartialJson,
@@ -875,12 +876,20 @@ function isOpaqueModelValidationError(error: unknown): boolean {
 	return AIError.parseJsonBody(error.message)?.message === OPAQUE_MODEL_VALIDATION_MESSAGE;
 }
 
+/** Whether `streamBedrock` sends this call as native compaction through the Anthropic Messages consumer. */
+export function routesBedrockAnthropicCompaction(
+	model: Model<"bedrock-converse-stream">,
+	options: BedrockOptions,
+): boolean {
+	return options.anthropicCompaction !== undefined && supportsBedrockConverseCompaction(model);
+}
+
 export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 	model: Model<"bedrock-converse-stream">,
 	context: Context,
 	options: BedrockOptions,
 ): AssistantMessageEventStream => {
-	if (options.anthropicCompaction !== undefined && supportsBedrockConverseCompaction(model)) {
+	if (routesBedrockAnthropicCompaction(model, options)) {
 		let requestLocation: { region: string; base: URL } | undefined;
 		const getRequestLocation = (): { region: string; base: URL } => {
 			if (!requestLocation) {
@@ -1037,13 +1046,19 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					firstEventWatch.signal,
 				));
 				if (response.ok) break;
-				firstEventWatch.clear();
 				if (!bearerToken && (response.status === 401 || response.status === 403)) {
 					// Stale cached credentials (e.g. rotated session keys in ~/.aws/credentials) —
 					// drop the cache entry so the next attempt re-resolves from scratch.
 					invalidateAwsCredentialCache({ profile: options.profile, region });
 				}
-				const errBody = await response.text().catch(() => "");
+				// The attempt's watch still bounds the error body: a silent one must not hold the turn, and its end
+				// or the caller's abort ends the read whether or not the body follows the request's signal.
+				const watchSignal = firstEventWatch.signal;
+				const errBody = await raceWithSignal(response.text(), watchSignal).catch(error => {
+					if (watchSignal?.aborted) throw error;
+					return "";
+				});
+				firstEventWatch.clear();
 				const errorMessage = `Bedrock HTTP ${response.status}: ${errBody.slice(0, 1000)}`;
 				if (
 					!prefixBindingRetryAttempted &&
@@ -1070,7 +1085,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			let sawMessageStop = false;
 			// Track first event for the abort/diagnostic path (currently informational).
-			for await (const message of decodeEventStream(response.body)) {
+			// The watch's signal ends a pending read even when the body does not follow the request's signal.
+			for await (const message of decodeEventStream(response.body, firstEventWatch?.signal)) {
 				// The server's first frame ends the first-event wait; later gaps are the shared stream watchdog's.
 				firstEventWatch?.clear();
 				const messageType = message.headers[":message-type"];
