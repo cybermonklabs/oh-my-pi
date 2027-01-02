@@ -4943,6 +4943,44 @@ fn a_subshell_starts_without_the_exit_trap() {
 			"",
 			0,
 		),
+		(
+			"setopt posixtraps; (trap '' EXIT; x=$(trap); print -r -- \"<$x>\"); :",
+			"<trap -- '' EXIT>\n",
+			"",
+			0,
+		),
+		(
+			"setopt posixtraps; trap '' EXIT; x=$(trap); print -r -- \"<$x>\"",
+			"<trap -- '' EXIT>\n",
+			"",
+			0,
+		),
+		("(trap '' EXIT; x=$(trap); print -r -- \"<$x>\"); :", "<>\n", "", 0),
+		(
+			"setopt posixtraps; TRAPEXIT(){ print T; }; (trap '' EXIT; x=$(trap); print -r -- \
+			 \"<$x>\"); print end",
+			"<trap -- '' EXIT>\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"setopt posixtraps; (trap 'print S' EXIT; x=$(trap); print -r -- \"<$x>\"); :",
+			"<>\nS\n",
+			"",
+			0,
+		),
+		(
+			"setopt posixtraps; (trap '' EXIT; x=$(print -r -- \"$(trap)\"); print -r -- \"<$x>\"); :",
+			"<trap -- '' EXIT>\n",
+			"",
+			0,
+		),
+		(
+			"setopt posixtraps; (trap '' EXIT; trap - EXIT; x=$(trap); print -r -- \"<$x>\"); :",
+			"<>\n",
+			"",
+			0,
+		),
 	] {
 		let (o, e, s) = zsh(src);
 		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
@@ -5218,6 +5256,117 @@ fn a_substitution_runs_the_exit_trap_function() {
 			"",
 			0,
 		),
+		(
+			"TRAPEXIT(){ if [[ $inside = 1 ]]; then print leaked; else inside=1; print -r -- \
+			 \"$(print -r -- \"$(print body; exit 4)\")\"; fi; }; :",
+			"body\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ if [[ $inside = 1 ]]; then print leaked; else inside=1; print -r -- \
+			 \"$(print -r -- \"$(print body; exit 4)\")\"; fi; }; exit 9",
+			"body\n",
+			"",
+			9,
+		),
+		(
+			"TRAPEXIT(){ if [[ $inside = 1 ]]; then print leaked; else inside=1; print -r -- \
+			 \"$(print body; exit 4)\"; fi; }; :",
+			"body\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ if [[ $inside = 1 ]]; then print leaked; else inside=1; print -r -- \
+			 \"$(print -r -- \"$(print body)\")\"; fi; }; :",
+			"body\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; print -r -- \"$(print -r -- \"$(print body; exit 4)\")\"; print \
+			 end",
+			"body\nT\nT\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; print -r -- \"$(print -r -- \"$(print -r -- \"$(print \
+			 body)\")\")\"; print end",
+			"body\nT\nT\nT\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; : | { print -r -- \"$(print a; exit 1)\"; }; print end",
+			"a\nT\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; f(){ print -r -- \"$(print a; exit 1)\"; }; f; print end",
+			"a\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; x=$(print -r -- \"$(print a)\"); print -r -- \"<$x>\"",
+			"<a\nT\nT>\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; (print -r -- \"$(print a; exit 1)\"); print end",
+			"a\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; print -r -- \"$(TRAPEXIT(){ print U; }; print -r -- \"$(print \
+			 a; exit 1)\")\"; print end",
+			"a\nU\nU\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; eval 'print -r -- \"$(print a; exit 1)\"'; print end",
+			"a\nT\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; print -r -- \"$(print -r -- \"$(exit 1)\"; print b)\"",
+			"T\nb\nT\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; print -r -- \"$(read -r l < <(print a; exit 1); print $l)\"",
+			"a\nT\nT\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; { print -r -- \"$(print a; exit 1)\"; } | { read -r l; read -r \
+			 m; print $l$m; }; print end",
+			"a\nend\nT\n",
+			"",
+			0,
+		),
+		(
+			"trap 'print S' EXIT; print -r -- \"$(print -r -- \"$(print a; exit 1)\")\"; print end",
+			"a\nend\nS\n",
+			"",
+			0,
+		),
+		(
+			"TRAPEXIT(){ print T; }; trap 'x=$(print -r -- \"$(print a; exit 1)\"); print -r -- \
+			 \"<$x>\"' USR1; kill -USR1 $$; print end",
+			"<a\nT>\nend\nT\n",
+			"",
+			0,
+		),
 	] {
 		let (o, e, s) = zsh_bounded(src);
 		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
@@ -5320,6 +5469,355 @@ fn a_fork_made_in_a_trap_runs_no_debug_or_exit_trap() {
 			1,
 		),
 		("trap 'print Z' ZERR; ( false; print S:$? ); print X:$?", "Z\nS:1\nX:0\n", "", 0),
+	] {
+		let (o, e, s) = zsh_bounded(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// zsh parses `< <(…)` as `REDIR_INPIPE` (parse.c:2297-2300), not as a
+/// `< file`: `$(< <(…))` is no `$(< file)` read in the shell
+/// (`getoutput` takes a lone `REDIR_READ` only), so the substitution
+/// forks and runs `$NULLCMD` on the pipe, and a lone `< <(…)` takes
+/// `$NULLCMD`, not `$READNULLCMD`. `$NULLCMD` is a function here: the
+/// testkit has no `cat`.
+#[test]
+fn a_read_from_a_process_substitution_is_a_pipe() {
+	for (src, out, err, st) in [
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \"$(< \
+			 <( print sub:$ZSH_SUBSHELL ))\"",
+			"sub:2\n",
+			"",
+			0,
+		),
+		(
+			"NULLCMD=; print -r -- \"$(< <( print in ))\"; print st:$?",
+			"\nst:0\n",
+			"zsh:1: redirection with no command\n",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; READNULLCMD=false; \
+			 < <( print in ); print st:$?",
+			"in\nst:0\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; READNULLCMD=false; \
+			 print -r -- \"$(< <( print in ))\"; print st:$?",
+			"in\nst:0\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ print -r -- m:$ZSH_SUBSHELL; while read -r l; do print -r -- \"$l\"; done }; \
+			 NULLCMD=myc; x=$(< <(print a b)); print -r -- $x",
+			"m:1\na b\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \"$(0< \
+			 <( print in ))\"",
+			"in\n",
+			"",
+			0,
+		),
+		(
+			"print -r -- \"$(< \"<(x)\" )\"; print st:$?",
+			"\nst:0\n",
+			"zsh:1: no such file or directory: <(x)\n",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \
+			 \"$(<<(print in))\"",
+			"in\n",
+			"",
+			0,
+		),
+		(
+			"NULLCMD=; READNULLCMD=false; < <( print in ); print st:$?",
+			"",
+			"zsh:1: redirection with no command\n",
+			1,
+		),
+		(
+			"myc(){ print -r -- f:$funcstack[1]; while read -r l; do print -r -- \"$l\"; done }; \
+			 NULLCMD=myc READNULLCMD=false; < <( print in )",
+			"f:myc\nin\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \"$(< \
+			 <( print in ) < <( print two ))\"",
+			"in\ntwo\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; setopt shnullcmd; \
+			 print -r -- \"$(< <( print in ))\"; print st:$?",
+			"\nst:0\n",
+			"",
+			0,
+		),
+	] {
+		let (o, e, s) = zsh_bounded(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// zsh `execlist` checks the status its last pipeline left after the
+/// list's DEBUG trap (exec.c:1530-1578): also the status of a try command
+/// that ends the list (`exectry` returns first), and that of a `( … )`
+/// that ends a pipeline, whose fork runs the list, outside the stage's
+/// redirections. `ERR_RETURN` still returns once the ZERR trap ran. A
+/// failed command of an always-list whose error is set is checked before
+/// `exectry` puts the try-list's error back (loop.c:774-791): no ZERR trap
+/// runs (`dotrap` returns while `errflag` is set) but it counts as run,
+/// `set -e` leaves at once with no `EXIT` trap, and `ERR_RETURN` returns
+/// with the try-list's status.
+#[test]
+fn a_list_checks_a_failure_after_its_debug_trap_and_error() {
+	for (src, out, err, st) in [
+		(
+			"unsetopt debugbeforecmd; trap 'print -u2 D:$?' DEBUG; trap 'print -u2 Z:$?' ZERR; { \
+			 (exit 7); } always { :; }; print end",
+			"end\n",
+			"D:0\nD:0\nD:7\nZ:7\nD:0\nD:7\nZ:7\nD:0\n",
+			0,
+		),
+		(
+			"unsetopt debugbeforecmd; trap 'print -u2 D:$?' DEBUG; trap 'print -u2 Z:$?' ZERR; { \
+			 (exit 7); } always { :; : $((3/0)); }; print end",
+			"end\n",
+			"D:0\nD:0\nD:7\nZ:7\nD:0\nzsh:1: division by zero\nD:7\nD:0\n",
+			0,
+		),
+		(
+			"trap 'print Z:$?' ZERR; { (exit 7); } always { : $((1/0)); }; print after:$?",
+			"Z:7\nafter:7\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"trap 'print Z:$?' ZERR; { (exit 7); } always { :; }; print after:$?",
+			"Z:7\nZ:7\nafter:7\n",
+			"",
+			0,
+		),
+		(
+			"set -e; trap 'print Z:$?' ZERR; { (exit 7); } always { print A; }; print no",
+			"Z:7\n",
+			"",
+			7,
+		),
+		(
+			"setopt errreturn; trap 'print Z:$?' ZERR; f(){ { (exit 3); } always { print A; }; print \
+			 no; }; f; print after:$?",
+			"Z:3\nA\nZ:3\nafter:3\n",
+			"",
+			0,
+		),
+		(
+			"unsetopt debugbeforecmd; trap 'print -u2 D:$?' DEBUG; trap 'print -u2 Z:$?' ZERR; { \
+			 (exit 7); } always { :; } 2>/dev/null; print end",
+			"end\n",
+			"D:0\nD:0\nD:7\nZ:7\nD:0\n",
+			0,
+		),
+		(
+			"trap 'print Z:$?' ZERR; { (exit 7); } always { :; } && print and; print after:$?",
+			"after:7\n",
+			"",
+			0,
+		),
+		(
+			"trap 'print -u2 Z:$?' ZERR; : | (exit 4) 2>/dev/null; print after:$?",
+			"after:4\n",
+			"Z:4\n",
+			0,
+		),
+		(
+			"unsetopt debugbeforecmd; trap 'print -u2 D:$?' DEBUG; trap 'print -u2 Z:$?' ZERR; : | \
+			 (exit 4) 2>/dev/null; print after:$?",
+			"after:4\n",
+			"D:0\nD:0\nD:4\nZ:4\nD:0\n",
+			0,
+		),
+		(
+			"set -e; unsetopt debugbeforecmd; trap 'print -u2 D:$?' DEBUG; trap 'print -u2 Z:$?' \
+			 ZERR; : | (exit 4) 2>/dev/null; print after:$?",
+			"",
+			"D:0\nD:0\nD:4\nZ:4\n",
+			4,
+		),
+		("trap 'print -u2 Z:$?' ZERR; (exit 4) 2>/dev/null; print after:$?", "after:4\n", "Z:4\n", 0),
+		(
+			"trap 'print -u2 Z:$?' ZERR; : | ((0)) 2>/dev/null; print after:$?",
+			"after:1\n",
+			"Z:1\n",
+			0,
+		),
+		(
+			"unsetopt debugbeforecmd; trap 'print -u2 D:$?' DEBUG; trap 'print -u2 Z:$?' ZERR; : | \
+			 (exit 4); print after:$?",
+			"after:4\n",
+			"D:0\nD:0\nD:4\nZ:4\nD:0\n",
+			0,
+		),
+		(
+			"setopt errreturn; trap 'print Z:$?' ZERR; f(){ false; print continued; }; f; print \
+			 after:$?",
+			"Z:1\nafter:1\n",
+			"",
+			0,
+		),
+		(
+			"setopt errreturn; unsetopt debugbeforecmd; trap 'print D:$?' DEBUG; trap 'print Z:$?' \
+			 ZERR; f(){ false 2>/dev/null; print continued; }; f; print after:$?",
+			"D:0\nD:0\nD:0\nD:1\nZ:1\nD:1\nafter:1\nD:0\n",
+			"",
+			0,
+		),
+		("setopt errreturn; f(){ false; print continued; }; f; print after:$?", "", "", 1),
+		(
+			"setopt errreturn; TRAPZERR(){ print Z:$?; }; f(){ false; print continued; }; f; print \
+			 after:$?",
+			"Z:1\nafter:1\n",
+			"",
+			0,
+		),
+		(
+			"setopt errreturn; trap 'print Z:$?' ZERR; g(){ false; print g-no; }; f(){ g; print \
+			 f:$?; }; f; print after:$?",
+			"Z:1\nf:1\nafter:0\n",
+			"",
+			0,
+		),
+		(
+			"setopt errreturn; trap 'print Z:$?; return 5' ZERR; f(){ false; print continued; }; f; \
+			 print after:$?",
+			"Z:1\nafter:5\n",
+			"",
+			0,
+		),
+		(
+			"set -e; { :; } always { : $((1/0)); }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"setopt errreturn; f(){ { :; } always { : $((1/0)); }; print continued; }; f; print \
+			 after:$?",
+			"after:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"{ :; } always { : $((1/0)); }; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"set -e; { :; } always { : $((1/0)); } || :; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"set -e; trap 'print T' EXIT; { :; } always { : $((1/0)); }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"setopt errreturn; f(){ { return 3; } always { : $((1/0)); }; print continued; }; f; \
+			 print after:$?",
+			"",
+			"f: division by zero\n",
+			3,
+		),
+		(
+			"set -e; trap 'print Z:$?' ZERR; { :; } always { : $((1/0)); }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"setopt errreturn; f(){ { (exit 2); } always { : $((1/0)); }; print continued; }; f; \
+			 print after:$?",
+			"",
+			"f: division by zero\n",
+			2,
+		),
+		(
+			"set -e; { :; } always { : $((1/0)) || :; }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"set -e; { :; } always { if : $((1/0)); then :; fi; }; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"set -e; { :; } always { ! : $((1/0)); }; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"set -e; { :; } always { while : $((1/0)); do break; done; }; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"set -e; { :; } always { { : $((1/0)); } || :; }; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"set -e; { :; } always { : && : $((1/0)); }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"set -e; { :; } always { if :; then : $((1/0)); fi; }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"setopt errreturn; f(){ { :; } always { : $((1/0)) || :; }; print continued; }; f; print \
+			 after:$?",
+			"after:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"set -e; trap 'print Z:$?' ZERR; { :; } always { : $((1/0)) || :; }; print continued",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"set -e; { :; } always { : $((1/0)) && :; }; print continued",
+			"continued\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
 	] {
 		let (o, e, s) = zsh_bounded(src);
 		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");

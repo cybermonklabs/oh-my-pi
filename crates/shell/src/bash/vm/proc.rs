@@ -2507,7 +2507,8 @@ impl FrameFlags {
 /// clears it again. `xtrerr_closed`, on a child's base frame only: zsh's
 /// trace output is closed in the process. The owed checks ([`Owed`]):
 /// those of a zsh list's last pipeline, which wait for the list's DEBUG
-/// trap at its end marker.
+/// trap at its end marker. `return_after`, on a ZERR trap action's frame:
+/// zsh's `ERR_RETURN` returns once the trap ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrFlags(u8);
 
@@ -2521,6 +2522,7 @@ impl ErrFlags {
 	const OWED_ERR: u8 = 16;
 	const OWED_EXIT: u8 = 32;
 	const OWED_RETURN: u8 = 64;
+	const RETURN_AFTER: u8 = 128;
 	const XTRERR_CLOSED: u8 = 8;
 
 	/// bash's ERR trap ran; zsh's `donetrap`.
@@ -2556,6 +2558,19 @@ impl ErrFlags {
 	#[must_use]
 	pub const fn xtrerr_closed(self) -> bool {
 		self.0 & Self::XTRERR_CLOSED != 0
+	}
+
+	/// On a ZERR trap action's frame: zsh's `ERR_RETURN` returns from the
+	/// function once the trap is over (`execlist` sets `retflag` after
+	/// `dotrap(SIGZERR)`, exec.c:1556-1576).
+	#[must_use]
+	pub const fn return_after(self) -> bool {
+		self.0 & Self::RETURN_AFTER != 0
+	}
+
+	/// Sets [`Self::return_after`].
+	pub const fn set_return_after(&mut self, on: bool) {
+		self.set(Self::RETURN_AFTER, on);
 	}
 
 	/// Sets [`Self::done`].
