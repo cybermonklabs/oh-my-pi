@@ -20,6 +20,18 @@ export const cfgSessionStorage = register({
 	env: "OMP_SESSION_STORAGE",
 });
 
+// Whether a PostgreSQL or MySQL/MariaDB store lives on the session storage thread
+// (`storage-thread-host.ts`), which lets subagents run on worker threads and keeps the store's
+// lease heartbeat and writes off a busy main thread. `false` keeps the store on the main thread,
+// as `OMP_SESSION_STORAGE_THREAD=0` does; subagents then run on main. SQLite is never on the
+// storage thread.
+export const cfgSessionSqlStorageThread = register({
+	id: "session.sql.storageThread",
+	type: "boolean",
+	default: true,
+	env: "OMP_SESSION_STORAGE_THREAD",
+});
+
 export const cfgSessionSqlDsnFile = register({
 	id: "session.sql.dsnFile",
 	type: "string",
