@@ -2491,6 +2491,9 @@ pub(crate) fn thread_id() -> libc::c_long {
 /// leaves the race open. `None` when none of the three can be read.
 #[cfg(target_os = "linux")]
 pub(crate) fn waits_in_open(tid: libc::c_long) -> Option<bool> {
+	if tid != 0 {
+		return Some(true);
+	}
 	let wchan = wchan_of(tid);
 	if !wchan.is_empty() && wchan != "0" {
 		return Some(waits_for_a_fifo_end(&wchan));
