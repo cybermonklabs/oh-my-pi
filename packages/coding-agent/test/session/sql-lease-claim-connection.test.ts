@@ -1,9 +1,10 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { logger } from "@oh-my-pi/pi-utils";
 import { FILE, HEADER, ID, mustObserve } from "./sql-lease-commit-gate";
 import { ROW_LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 
@@ -13,9 +14,10 @@ const otherFile = `/sessions/probe/2026-01-01T00-00-00-000Z_${otherId}.jsonl`;
 
 // A claim whose COMMIT reply never comes: the MySQL claim runs on a connection the store reserved, so the
 // reply bound closes that connection instead of leaving the attempt on it, as the PostgreSQL claim does. The
-// pool serves the next write from another connection, and a drain does not wait for the stalled attempt.
+// pool serves the next write from another connection, and the delete the stalled attempt still holds up is
+// reported by the session it belongs to.
 it.skipIf(!mysql?.url)(
-	"mysql: the reply bound closes the claim's own connection, and the next write and a drain do not wait for it",
+	"mysql: the reply bound closes the claim's own connection and says which session it left",
 	async () => {
 		await using db = await openLeaseDb("mysql", mysql?.url ?? "");
 		const committed = Promise.withResolvers<void>();
@@ -64,6 +66,7 @@ it.skipIf(!mysql?.url)(
 			() => "written",
 			(err: Error) => err.message,
 		);
+		const warnings = spyOn(logger, "warn");
 		try {
 			await mustObserve(committed.promise, "server COMMIT");
 			expect((await db.leases(ID)).length).toBe(1);
@@ -83,15 +86,22 @@ it.skipIf(!mysql?.url)(
 				),
 				Bun.sleep(6_000).then(() => "still waiting"),
 			]);
-			expect({ closedByTheBound, next, drained }).toEqual({
+			const saidWhichSession = warnings.mock.calls.some(
+				([message, fields]) =>
+					String(message).includes("drained with a session lease") &&
+					(fields as { sessionId?: string } | undefined)?.sessionId === ID,
+			);
+			expect({ closedByTheBound, next, drained, saidWhichSession }).toEqual({
 				closedByTheBound: true,
 				next: "written",
 				drained: "returned",
+				saidWhichSession: true,
 			});
 		} finally {
 			deliver.resolve();
 			release();
 			await write;
+			warnings.mockRestore();
 			await storage.drain().catch(() => undefined);
 		}
 	},

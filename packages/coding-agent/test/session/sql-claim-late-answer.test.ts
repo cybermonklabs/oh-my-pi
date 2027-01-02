@@ -30,10 +30,11 @@
 import { expect, it } from "bun:test";
 import { SQL } from "bun";
 import * as path from "node:path";
-import type {
-	SqlSessionStorage,
-	SqlSessionStorageClient,
-	SqlSessionStorageTransaction,
+import {
+	LEASE_REPLY_BOUND_MS,
+	type SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -362,10 +363,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 /**
  * PostgreSQL's confirmation of a late-answered claim. "late reply": the confirmation's `COMMIT` lands, and its answer is
- * held on this side until B took the session over after the renewed row expired (B asks `B_ASK_AFTER_MS` after that
- * `COMMIT`, so that its next look at the lease, a poll later, finds the row expired), within the confirmation's strict
- * bound (3 s). "busy lock": a transaction of another connection holds the session's advisory lock shared (as a write
- * without a claim does) from A's claim's `COMMIT` on, so the confirmation finds it busy until its bound ends.
+ * held on this side until B took the session over after the renewed row expired, within the confirmation's strict
+ * bound (3 s from after A's stall). A and B hold {@link CONFIRMATION_LEASE}, so that row expires 1 s after the
+ * `COMMIT`, and B asks just after that: its first look at the lease finds the row expired and takes it over at once.
+ * "busy lock": a transaction of another connection holds the session's advisory lock shared (as a write without a
+ * claim does) from A's claim's `COMMIT` on, so the confirmation finds it busy until its bound ends.
  */
 const CONFIRMATION = {
 	"late reply":
@@ -373,8 +375,15 @@ const CONFIRMATION = {
 	"busy lock":
 		"refuses a claim whose confirmation of its late answer found the session's lock busy, and hands over no claim",
 } as const;
-/** How long after the confirmation's `COMMIT` answered B asks for the session. */
-const B_ASK_AFTER_MS = 1_200;
+/**
+ * A's and B's lease in the "late reply" row: the renewed row expires 1 s after the confirmation's `COMMIT`, and the
+ * validity it renews ends 0.75 s after. B's takeover then has from {@link B_ASK_AFTER_MS} to
+ * {@link CONFIRMATION_REPLY_CAP_MS} (1.6 s) to settle. With {@link LEASE} it had from its second look at the lease,
+ * a poll (1 s) after it asked at 1.2 s, to that cap: 0.5 s, and a loaded runner's B settled 0.6 s too late.
+ */
+const CONFIRMATION_LEASE = { expiryMs: 1_000, heartbeatMs: 250 };
+/** How long after the confirmation's `COMMIT` answered B asks for the session: once the renewed row expired. */
+const B_ASK_AFTER_MS = CONFIRMATION_LEASE.expiryMs + 100;
 /** How long after the confirmation's `COMMIT` answered A reads that answer at the latest, B's takeover or not. */
 const CONFIRMATION_REPLY_CAP_MS = 2_700;
 
@@ -394,10 +403,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				cleanup.defer(() => home.removeSync());
 				const sessionId = crypto.randomUUID();
 				const file = path.join(db.dir.path(), "sessions", "-late-", `2026-12-31T00-00-00-000Z_${sessionId}.jsonl`);
+				const lease = kind === "late reply" ? CONFIRMATION_LEASE : LEASE;
 				let b: LeaseProcess | undefined;
 				if (kind === "late reply") {
 					b = await LeaseProcess.start(
-						{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: LEASE },
+						{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease },
 						home.path(),
 					);
 					cleanup.defer(async () => {
@@ -435,7 +445,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						await Promise.race([bClaim, Bun.sleep(CONFIRMATION_REPLY_CAP_MS - B_ASK_AFTER_MS)]);
 					};
 				}
-				const a: SqlSessionStorage = await db.open({ lease: LEASE, wrap: client => plant.wrap(client) });
+				const a: SqlSessionStorage = await db.open({ lease, wrap: client => plant.wrap(client) });
 				const drop = await plantCommitDelay(db);
 				cleanup.defer(() => drop().catch(() => undefined));
 				plant.armed = true;
@@ -446,7 +456,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const bAnswer = await bClaim;
 				await a.drain();
 				const afterA = await leaseRow(db, sessionId);
-				await Bun.sleep(2 * LEASE.heartbeatMs);
+				await Bun.sleep(2 * lease.heartbeatMs);
 				const later = await leaseRow(db, sessionId);
 
 				const stalled = plant.stalled;
@@ -487,8 +497,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				if (bSettledAt === undefined || bSettledAt > confirmation.readAt) {
 					throw new Error("UNKNOWN: B took the session over only after A read its confirmation's answer");
 				}
-				if (confirmation.readAt - confirmation.committedAt < LEASE.expiryMs - LEASE.heartbeatMs) {
+				if (confirmation.readAt - confirmation.committedAt < lease.expiryMs - lease.heartbeatMs) {
 					throw new Error("UNKNOWN: A read its confirmation's answer within the validity it renewed");
+				}
+				// The confirmation's bound started after A's stall: an answer read before that bound could end makes the
+				// refusal the renewed validity's, not the bound's give-up.
+				if (confirmation.readAt >= stalled.to + LEASE_REPLY_BOUND_MS) {
+					throw new Error("UNKNOWN: A read its confirmation's answer only once its bound could have ended");
 				}
 				expect({
 					a: release ? "held" : "refused",

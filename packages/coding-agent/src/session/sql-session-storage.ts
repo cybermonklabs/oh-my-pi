@@ -1009,12 +1009,17 @@ function mysqlSkipsLocked(version: string): boolean {
 
 /**
  * Statements on the lease table: one row per claimed session (`session_id`,
- * `holder`, `host`, `pid`, `acquired_at`, `heartbeat_at`), every time in
- * milliseconds since the epoch on the database clock, read in the statement
- * that writes or compares it.
+ * `holder`, `host`, `pid`, `acquired_at`, `heartbeat_at`, `claim_token`),
+ * every time in milliseconds since the epoch on the database clock, read in
+ * the statement that writes or compares it. `claim_token` names the claim
+ * that wrote the row (`@claim`, see {@link LeaseClaim.incarnation}): every
+ * claim of one store names one `holder`, so the release deletes the row only
+ * where it still names the claim the release frees.
  */
 interface LeaseQueries {
 	createTable: string;
+	/** The `claim_token` column, added to a lease table made before it existed; run only when the column is missing. */
+	addColumn: { column: string; ddl: string };
 	/**
 	 * PostgreSQL's index on `holder`, made only when the lease table has none
 	 * (see {@link PG_HOLDER_INDEXES}); MySQL declares it in `createTable`.
@@ -1062,6 +1067,7 @@ interface LeaseQueries {
 	 */
 	heartbeatWaiting(count: number): Statement;
 	heldBy(count: number): Statement;
+	/** Delete `@holder`'s row of `@sid` while it names the claim token `@claim`. */
 	release: Statement;
 	/**
 	 * PostgreSQL's session lock beside the lease row, keyed by the lease
@@ -1136,7 +1142,7 @@ interface LeaseQueries {
 	 * start-up: the claim's `lock` of the row, the fences' `held` and
 	 * `foreign` (share-locked: a plain read would fix the transaction's
 	 * snapshot before the session row lock), and a lock of this store's row
-	 * before the release deletes it. Each refuses at once (`NOWAIT`: errno
+	 * of the claim `@claim` before the release deletes it. Each refuses at once (`NOWAIT`: errno
 	 * 3572 on MySQL 8, 1205 on MariaDB) instead of waiting for another
 	 * transaction's lock, and the store throws that transaction away and runs
 	 * it again within its bound (see {@link retryLockRefusals}): the one
@@ -1623,6 +1629,13 @@ const LEASE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,55}$/;
 const LEASE_RELEASE_BOUND_MS = 2000;
 /** How much longer than {@link LEASE_RELEASE_BOUND_MS} a release waits for a database that does not answer at all. */
 const LEASE_RELEASE_GRACE_MS = 250;
+/**
+ * How much longer than its own bound the exit release is given before postmortem stops waiting for it. Without
+ * it the two deadlines are equal, and the exit release's report of a lease it could not give back survives only
+ * because `releaseHeld` arms its timer before postmortem arms its own: one `await` added ahead of that bound
+ * would flip the order and lose the report.
+ */
+const LEASE_EXIT_RELEASE_MARGIN_MS = 500;
 /**
  * A lease row whose heartbeat is this old or more, on the database clock, is deleted by the sweep of
  * expired leases (see `SqlSessionStorageBackend.sweepExpiredLeases`): a holder that lapsed for less, and
@@ -2482,6 +2495,40 @@ const PG_LOCAL_STATEMENT_TIMEOUT = statement(
 	"postgres",
 	"SELECT pg_catalog.set_config('statement_timeout', @ms, true)",
 );
+/**
+ * One claim release in flight: the session it frees and the paths that lease held, read as the release starts.
+ * A drain of one of those paths waits for this release; a drain of any other path does not, unless the lease
+ * fences that path by its key alone (a subagent transcript under the session's artifacts directory).
+ */
+interface LeaseReleaseRecord {
+	readonly sessionId: string;
+	/** The release as a drain and the exit release wait for it: its `DELETE` within the release bound. */
+	readonly settled: Promise<void>;
+	readonly paths: ReadonlySet<string>;
+	/** The delete of a row a claim attempt the reply bound gave up on may have committed ({@link #lateDeletes}). */
+	readonly late: boolean;
+	/**
+	 * The release's wait for the writes its lease fences, while it runs (`writes`): they commit under the lease, so a
+	 * drain waits for them as for its own path's writes, with no bound, and bounds only the rest of the release. Until
+	 * the release begins, behind an earlier release of its session, `queuedFences` tells the queued write keys it will
+	 * wait for then, so a drain waits for those writes too, and not for the earlier release's lease work.
+	 */
+	readonly fencing: { writes?: Promise<void>; queuedFences?: (key: string) => boolean };
+}
+/** A claim attempt this store's reply bound gave up on, which may still run on the server (see `#abandonedClaims`). */
+interface AbandonedAttempt {
+	/** Once the attempt ended on the server, answered or failed: it holds no lock of the lease row from then. */
+	readonly ended: Promise<void>;
+	/** The error the attempt's claim failed with; a claim of the session made while the attempt runs fails with it. */
+	readonly error: unknown;
+	/** The token the attempt wrote, its claim's, which a row it committed names ({@link LeaseClaim.incarnation}). */
+	readonly incarnation: string;
+	/**
+	 * Whether the attempt's late delete found its own claim holding the session again once it ended, and left the row
+	 * to that claim's release instead of sending a `DELETE` (see #deleteAbandonedRow).
+	 */
+	leftToClaim: boolean;
+}
 /** Bytes of a session's head a claim reads to check that the path still holds that session. */
 const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
 /** How often a claim waiting for another holder's lease reads that lease again. */
@@ -3491,7 +3538,9 @@ interface HolderIndexNameRow {
  * The columns of one of the store's PostgreSQL tables, as {@link SqlSessionStorageBackend}'s table check reads
  * them: each column's type by its OID and modifier, beside the OID this server gives each declared type (see
  * {@link PG_DECLARED_COLUMNS}), so the check compares numbers and answers the same whatever
- * `quote_all_identifiers` is. `type`, the type's name, is for a refusal's text only.
+ * `quote_all_identifiers` is. `type`, the type's name, is for a refusal's text only. No row when no relation has
+ * the name; a relation with no column (PostgreSQL allows a table of none) answers one row whose `name` is null, so
+ * the check tells it from a table that does not exist.
  */
 const PG_TABLE_COLUMNS = statement(
 	"postgres",
@@ -3501,8 +3550,8 @@ const PG_TABLE_COLUMNS = statement(
 		"'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid::text AS text_oid, " +
 		"'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid::text AS bigint_oid, " +
 		"'pg_catalog.bytea'::pg_catalog.regtype::pg_catalog.oid::text AS bytea_oid " +
-		"FROM pg_catalog.pg_attribute a WHERE a.attrelid = pg_catalog.to_regclass(@table) AND a.attnum > 0 " +
-		"AND NOT a.attisdropped",
+		"FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 " +
+		"AND NOT a.attisdropped WHERE c.oid = pg_catalog.to_regclass(@table)",
 );
 /**
  * Everything on one of the store's PostgreSQL tables, or above it, that runs
@@ -3631,6 +3680,7 @@ const PG_DECLARED_COLUMNS = {
 		pid: "bigint",
 		acquired_at: "bigint",
 		heartbeat_at: "bigint",
+		claim_token: "text",
 	},
 } satisfies Record<string, Record<string, PgDeclaredType>>;
 
@@ -4759,6 +4809,12 @@ function buildLeaseQueries(
 	const stale = (column: string) => `(${column} < ${expired} OR ${column} > ${future})`;
 	const columns = "session_id, holder, host, pid, acquired_at, heartbeat_at";
 	const values = `@sid, @holder, @host, @pid, ${now}, ${now}`;
+	// A claim's row also names the claim that wrote it (`@claim`); the PostgreSQL sweep's marker names none.
+	const claimColumns = `${columns}, claim_token`;
+	const claimValues = `${values}, @claim`;
+	const claimTokenColumn = mysql
+		? "claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL"
+		: "claim_token TEXT";
 	const sessions = (count: number): string => Array.from({ length: count }, (_, index) => `@sid${index}`).join(", ");
 	// The lock is per lease table: its qualified name as PostgreSQL resolves it, as a literal, goes before the session
 	// id, so two spellings of one table take one lock.
@@ -4806,6 +4862,7 @@ function buildLeaseQueries(
 				`pid BIGINT NOT NULL, ` +
 				`acquired_at BIGINT NOT NULL, ` +
 				`heartbeat_at BIGINT NOT NULL, ` +
+				`${claimTokenColumn}, ` +
 				// The heartbeat updates one holder's rows; without this index
 				// MySQL's UPDATE would lock every lease row it scans.
 				`INDEX ${leaseName}_holder (holder)` +
@@ -4816,19 +4873,23 @@ function buildLeaseQueries(
 				`host TEXT NOT NULL, ` +
 				`pid BIGINT NOT NULL, ` +
 				`acquired_at BIGINT NOT NULL, ` +
-				`heartbeat_at BIGINT NOT NULL)`,
+				`heartbeat_at BIGINT NOT NULL, ` +
+				`${claimTokenColumn})`,
+		addColumn: { column: "claim_token", ddl: `ALTER TABLE ${leases} ADD COLUMN ${claimTokenColumn}` },
 		createIndex: mysql ? undefined : `CREATE INDEX IF NOT EXISTS ${leaseName}_holder ON ${leases} (holder)`,
 		claim: sql(
-			`INSERT INTO ${leases} (${columns}) VALUES (${values}) ` +
+			`INSERT INTO ${leases} (${claimColumns}) VALUES (${claimValues}) ` +
 				"ON CONFLICT (session_id) DO UPDATE SET holder = excluded.holder, host = excluded.host, pid = excluded.pid, " +
 				`acquired_at = CASE WHEN ${leases}.holder = excluded.holder THEN ${leases}.acquired_at ` +
-				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at " +
+				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at, " +
+				"claim_token = excluded.claim_token " +
 				`WHERE ${stale(`${leases}.heartbeat_at`)} OR ${leases}.holder = excluded.holder RETURNING holder`,
 		),
-		insert: sql(`INSERT INTO ${leases} (${columns}) VALUES (${values})`),
+		insert: sql(`INSERT INTO ${leases} (${claimColumns}) VALUES (${claimValues})`),
 		take: sql(
 			`UPDATE ${leases} SET acquired_at = CASE WHEN holder = @holder THEN acquired_at ELSE ${now} END, ` +
-				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now} WHERE session_id = @sid`,
+				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now}, claim_token = @claim ` +
+				"WHERE session_id = @sid",
 		),
 		heartbeat: count =>
 			sql(
@@ -4838,7 +4899,7 @@ function buildLeaseQueries(
 		heartbeatSkipping: mysql ? undefined : count => sql(heartbeatSkippingUpdate(sessions(count), "@holder")),
 		heartbeatWaiting: count => sql(heartbeatWaitingUpdate(sessions(count), "@holder")),
 		heldBy: count => sql(heldByRows(sessions(count), "@holder")),
-		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
+		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder AND claim_token = @claim`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
 		held: sql(heldFence),
@@ -4881,13 +4942,13 @@ function buildLeaseQueries(
 						lock: sql(`${lockRow} FOR UPDATE NOWAIT`),
 						held: sql(`${heldRow} FOR SHARE NOWAIT`),
 						foreign: sql(`${foreignRow} FOR SHARE NOWAIT`),
-						releaseLock: sql(`${heldRow} FOR UPDATE NOWAIT`),
+						releaseLock: sql(`${heldRow} AND claim_token = @claim FOR UPDATE NOWAIT`),
 					},
 					mariadb: {
 						lock: sql(`${lockRow} FOR UPDATE NOWAIT`),
 						held: sql(`${heldRow} LOCK IN SHARE MODE NOWAIT`),
 						foreign: sql(`${foreignRow} LOCK IN SHARE MODE NOWAIT`),
-						releaseLock: sql(`${heldRow} FOR UPDATE NOWAIT`),
+						releaseLock: sql(`${heldRow} AND claim_token = @claim FOR UPDATE NOWAIT`),
 					},
 				}
 			: undefined,
@@ -4895,7 +4956,7 @@ function buildLeaseQueries(
 			? seconds =>
 					sql(
 						`SET STATEMENT innodb_lock_wait_timeout = ${Math.max(1, Math.ceil(seconds))} FOR ` +
-							`INSERT INTO ${leases} (${columns}) VALUES (${values})`,
+							`INSERT INTO ${leases} (${claimColumns}) VALUES (${claimValues})`,
 					)
 			: undefined,
 		probe: sql(
@@ -5836,9 +5897,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			const slot = writers.get(sessionId);
 			if (slot && slot.count > 0) slot.path = file;
 		};
-		this.releaseHeldClaims = async () => {
-			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
-		};
+		// The release bounds its own wait and says each lease it stopped waiting for (see releaseHeld).
+		this.releaseHeldClaims = () => backend.releaseHeld();
 	}
 
 	/**
@@ -5897,44 +5957,94 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	}
 
 	/**
-	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
-	 * then the claim releases in flight, so a closed session's lease is gone.
-	 * With `path`, no blob write and only the releases of claims that fenced
-	 * `path`: each write of `path` landed the blobs its content names before
-	 * it committed, and another session's queued image or release, which more
-	 * sessions writing images or closing can keep in flight, is not waited for.
-	 * Each wait says so while it lasts (see {@link waitSaying}).
+	 * {@link IndexedSessionStorage.queueKey}: the key the server compares a path by (MySQL's and MariaDB's
+	 * PAD SPACE ignores trailing spaces, see `SqlSessionStorageBackend.pathKey`), so two spellings of one
+	 * row queue in one order and a drain of either waits for the writes of both.
+	 */
+	protected override queueKey(path: string): string {
+		return this.#backend.pathKey(path);
+	}
+
+	/**
+	 * {@link IndexedSessionStorage.drain} (the writes queued on `path`, or on
+	 * every path where it names none), then, without `path`, the blob writes
+	 * queued so far, then the claim releases in flight, so a closed session's
+	 * lease is gone: those of the lease that fenced `path` where it names one.
+	 * The writes such a release waits for commit under its lease (a subagent
+	 * transcript under the session's artifacts directory, too), and the drain
+	 * waits for them with no bound, as for its own path's, also while the
+	 * release still waits for an earlier one of its session; the rest of the
+	 * releases is bounded (see `drainSettled`). With `path`, no blob write:
+	 * each write of `path` landed the blobs its content names before it
+	 * committed, and another session's queued image, which more sessions
+	 * writing images can keep in flight, is not waited for. A write queued on
+	 * `path` while the releases ran is drained too, until none is queued or
+	 * running once they settled, and one that already failed by then (a
+	 * synchronous write, whose failure only a drain reports) is reported: the
+	 * drain never returns success past it. Where this store claimed the
+	 * path's session again after the drain began, a write queued since is
+	 * that claim's, and the drain does not wait for it; a write under a claim
+	 * held since before is waited for. The first failure is the one
+	 * reported. A drain of one path waits for no other session's write or
+	 * lease. Each wait says so while it lasts (see {@link waitSaying}).
 	 */
 	override async drain(path?: string): Promise<void> {
-		try {
-			await super.drain(path);
-			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
-			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
-			// stays queued, and the drain does not reject for it. The land is one pass over the blobs queued so far,
-			// any session's: blobs land in the order they were queued.
-			if (path === undefined && this.#backend.blobs.queued > 0) {
-				let land: Promise<void> | undefined = this.#backend.blobs.land().catch(() => undefined);
-				await this.waitSaying({ path }, "the blob writes queued so far, any session's", () => {
-					const pass = land;
-					land = undefined;
+		// Read before anything awaits: a claim taken after this is one the drain began before (see claimedSince).
+		const claimsBefore = this.#backend.claimsTaken;
+		let failure: { error: unknown } | undefined;
+		// One wait for the releases, from the first time this drain waits for them past their fenced writes, however
+		// often a write queued meanwhile sends the drain round again: a session that writes on while its release
+		// stalls never holds the drain past the release bound.
+		let releasesUntil: number | undefined;
+		const said = new Set<string>();
+		do {
+			try {
+				await super.drain(path);
+				// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
+				// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
+				// stays queued, and the drain does not reject for it. The land is one pass over the blobs queued so far,
+				// any session's: blobs land in the order they were queued.
+				if (path === undefined && this.#backend.blobs.queued > 0) {
+					let land: Promise<void> | undefined = this.#backend.blobs.land().catch(() => undefined);
+					await this.waitSaying({ path }, "the blob writes queued so far, any session's", () => {
+						const pass = land;
+						land = undefined;
+						return pass ? [pass] : [];
+					});
+				}
+			} catch (err) {
+				failure ??= { error: err };
+			}
+			if (this.#backend.owesRelease(path)) {
+				let fenced: Promise<void> | undefined = this.#backend.fencedWritesSettled(path);
+				await this.waitSaying({ path }, "the writes a lease being released fences", () => {
+					const pass = fenced;
+					fenced = undefined;
 					return pass ? [pass] : [];
 				});
+				releasesUntil ??= performance.now() + LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS;
+				let settling: Promise<void> | undefined = this.#backend.drainSettled(path, releasesUntil, said);
+				await this.waitSaying(
+					{ path },
+					path === undefined ? "every lease release of the store" : "the lease release that covers this path",
+					() => {
+						const pass = settling;
+						settling = undefined;
+						return pass ? [pass] : [];
+					},
+				);
 			}
-		} finally {
-			if (path === undefined)
-				await this.waitSaying({ path }, "every lease release of the store", () => this.#backend.releasesInFlight());
-			else
-				await this.waitSaying({ path }, "the lease release that covers this path", () => {
-					const release = this.#backend.releaseInFlight(path);
-					return release ? [release] : [];
-				});
-		}
+		} while (
+			this.#backend.fencesWrites(path, this._pathsWithQueuedWrites()) ||
+			((path === undefined || !this.#backend.claimedSince(path, claimsBefore)) &&
+				(this.hasQueued(path) || (failure === undefined && this.hasUnreportedFailure(path))))
+		);
+		if (failure) throw failure.error;
 	}
 
 	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
 	protected override _openWork(files: readonly string[]): Promise<void>[] {
-		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
-		return [...super._openWork(files), ...releases];
+		return [...super._openWork(files), ...files.flatMap(file => this.#backend.releasesCovering(file))];
 	}
 }
 
@@ -6285,14 +6395,16 @@ class BlobRowGone extends Error {
 }
 
 /**
- * The values of a claim's lease statements: the session, this store's holder token, and this process. A type alias,
- * not an interface, so it passes where {@link StatementValues} is asked.
+ * The values of a claim's lease statements: the session, this store's holder token, this process, and the claim's
+ * own token (see {@link LeaseClaim.incarnation}). A type alias, not an interface, so it passes where
+ * {@link StatementValues} is asked.
  */
 type ClaimValues = {
 	sid: string;
 	holder: string;
 	host: string;
 	pid: number;
+	claim: string;
 };
 
 /**
@@ -6327,6 +6439,25 @@ interface LeaseClaim {
 	lockedOut: boolean;
 	/** The claim statement in flight, or the one that answered. */
 	attempt: Promise<boolean> | undefined;
+	/**
+	 * The token each claim attempt of this claim writes to the lease row's `claim_token`, made as the first attempt
+	 * starts, and empty before; a new claim of the session makes a new one. Every claim of this store names one holder
+	 * token, so a release names this as well: its `DELETE`, should it reach the server after this store claimed the
+	 * session again, leaves the new claim's row, and it frees the row whichever attempt of the claim wrote it last.
+	 */
+	incarnation: string;
+	/**
+	 * Whether the delete of a row an attempt of this claim may have committed, which the reply bound gave up on, was
+	 * left to this claim because it still held the session once that attempt ended (see #deleteAbandonedRow): its
+	 * release deletes the row whatever the claim's outcome, also where it ends lost.
+	 */
+	owesAbandonedRow: boolean;
+	/**
+	 * When this store last took the claim from no reference ({@link SqlSessionStorageBackend.claimsTaken} then): a new
+	 * claim, or one taken again while its release had yet to remove it. A drain reads it
+	 * ({@link SqlSessionStorageBackend.claimedSince}).
+	 */
+	takenSeq: number;
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
 	heldRound: number;
 	/**
@@ -6463,10 +6594,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * references to the claim remain; the claim's last release removes the rest once its queued writes settle.
 	 */
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
-	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
-	readonly #releases = new Map<string, Promise<void>>();
-	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releaseInFlight}). */
-	readonly #releasesByPath = new Map<string, Promise<void>>();
+	/**
+	 * Every claim release in flight, one record each: a session released at one path while its earlier release
+	 * of another path is still running has both here, so a drain of either path waits for the release that
+	 * covers it (see {@link #owedFor}).
+	 */
+	readonly #releases = new Set<LeaseReleaseRecord>();
+	/**
+	 * The newest release of each session, until it settled: a new claim of the session, the next release and a late
+	 * delete wait for that. Its `DELETE` may still reach the server later; it names the claim it frees
+	 * ({@link LeaseClaim.incarnation}), so it never removes a row claimed after it.
+	 */
+	readonly #latestRelease = new Map<string, LeaseReleaseRecord>();
+	/**
+	 * The deletes that wait for a claim attempt this store's reply bound gave up on, by the session they free and
+	 * the paths that lease held. They are not in {@link #releases} while they wait: nothing may be sent while such an
+	 * attempt still holds its row's lock, and a caller waiting for the release must not wait for an attempt its own
+	 * bound already gave up on. The delete runs once that attempt ended. A drain of one path waits only for the
+	 * deletes of the lease that held it, and no drain waits past the release bound; the exit release waits for all of
+	 * them, under its own bound (see {@link drainSettled} and {@link releasesSettled}).
+	 */
+	readonly #lateDeletes = new Map<Promise<void>, { sessionId: string; paths: ReadonlySet<string> }>();
+	/** The late step of each attempt the reply bound gave up on: one wait and one `DELETE` however many releases wait for it. */
+	readonly #abandonedDeletes = new WeakMap<AbandonedAttempt, Promise<void>>();
+	/** How many times this store took a claim from no reference ({@link LeaseClaim.takenSeq}). */
+	#claimsTaken = 0;
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
@@ -6737,16 +6889,38 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// table, under it would leave the lease table without one. #checkTables
 			// then refuses whatever holds the name.
 			const createIndex = indexMade ? undefined : lease?.createIndex;
-			const { columns, holder } = await this.#read("open", async executor => ({
-				columns: new Set(
-					((await run(executor, this.#q.columns, { table: this.#relation(this.#table) })) as ColumnRow[]).map(
-						row => row.column_name.toLowerCase(),
-					),
-				),
-				holder: createIndex ? await this.#holderIndex(executor) : undefined,
-			}));
-			for (const { column, ddl } of this.#q.addColumns) {
-				if (columns.has(column)) continue;
+			const { columns, leaseNames, holder } = await this.#read("open", async executor => {
+				const namesOf = async (table: string): Promise<string[]> =>
+					((await run(executor, this.#q.columns, { table: this.#relation(table) })) as ColumnRow[]).map(
+						row => row.column_name,
+					);
+				return {
+					columns: new Set((await namesOf(this.#table)).map(name => name.toLowerCase())),
+					leaseNames: lease ? await namesOf(this.#leaseTable) : undefined,
+					holder: createIndex ? await this.#holderIndex(executor) : undefined,
+				};
+			});
+			const added = this.#q.addColumns.filter(({ column }) => !columns.has(column));
+			// The lease table's claim token, which a release's delete names (see LeaseQueries): added only by a store
+			// that claims sessions. One that claims nothing reads no lease row, and opens on an older lease table as
+			// before, also where its login may not alter that table (#checkTables accepts the table without it). Only
+			// a lease table made before the token, one with the lease's `holder` as the store's statements name it
+			// (#namesHolder), is altered: a table without it is no lease table (as a lease table name that names the
+			// session table), and start-up changes nothing on it. On PostgreSQL the holder index's creation or
+			// #checkTables refuses it; on MySQL, whose start-up reads no other lease column, it is refused here,
+			// before a lock probe on it (#checkLockSyntax) could pass it by a lock refusal.
+			const claimsRows = this.#gate === "row";
+			const leaseColumns = new Set(leaseNames?.map(name => name.toLowerCase()));
+			const leaseHolder = this.#namesHolder(leaseNames ?? []);
+			if (claimsRows && lease && this.#adapter === "mysql" && leaseColumns.size > 0 && !leaseHolder) {
+				throw new Error(
+					`SqlSessionStorage: the lease table ${this.#leaseTable} has no column holder, so it is no lease table as ${SCHEMA_DOCS} gives it. Name a lease table this store may make, or one with the lease's columns.`,
+				);
+			}
+			if (claimsRows && lease && leaseHolder && !leaseColumns.has(lease.addColumn.column)) {
+				added.push(lease.addColumn);
+			}
+			for (const { ddl } of added) {
 				try {
 					await this.#setup(ddl);
 				} catch (err) {
@@ -6799,6 +6973,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refused: false,
 				lockedOut: false,
 				attempt: undefined,
+				incarnation: "",
+				owesAbandonedRow: false,
+				takenSeq: 0,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
 				lapsed: false,
@@ -6807,7 +6984,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lookupBy,
 				lock,
-				after: this.#releases.get(leaseId),
+				after: this.#latestRelease.get(leaseId)?.settled,
 				listeners: new Set(),
 			};
 			this.#leases.set(leaseId, claim);
@@ -6827,6 +7004,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.paths.set(file, (claim.paths.get(file) ?? 0) + 1);
 		claim.headers.set(file, sessionId);
 		this.#leasedPaths.set(file, claim);
+		// A take from no reference, as a drain tells a claim taken since it began (claimedSince); a further reference
+		// to a claim held already is the same take.
+		if (claim.refs === 0) claim.takenSeq = ++this.#claimsTaken;
 		claim.refs++;
 		if (onLost) {
 			claim.listeners.add(onLost);
@@ -6966,10 +7146,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			lockedOut = cut ? cut.lockedOut : claim.lockedOut;
 			this.release(claim, file, options.onLost, settle);
 			// A cut acquire refuses at once. Its release, the last when the caller that started a joined claim let it go,
-			// waits for the claim's answer; it goes on tracked (#releases), so a later claim of the id and drain() wait
-			// for it to delete a row the claim took.
+			// waits for the claim's answer; it goes on tracked (#latestRelease), so a later claim of the id and drain()
+			// wait for it to delete a row the claim took.
 			if (cut) return refuse();
-			await this.#releases.get(claim.sessionId);
+			await this.#latestRelease.get(claim.sessionId)?.settled;
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return refuse();
 			// The holder lookup is part of the wait: none once the wait is over, none once it ended while the lookup
 			// waited for a connection, and the server ends one that is still waiting (behind a lock on the lease
@@ -7036,35 +7216,52 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return;
 		}
 		const { sessionId } = claim;
-		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
+		// The attempts of the session this store's reply bound gave up on whose rows this release leaves to a late
+		// delete (#lateDeletes): one in flight now, and one the bound gives up on while this release waits for the
+		// claim's writes, read again at the delete.
+		const abandoned = new Set<AbandonedAttempt>();
+		const inFlight = this.#abandonedClaims.get(sessionId);
+		if (inFlight) abandoned.add(inFlight);
+		// Whether this release registers a late delete (#lateDeletes): an attempt given up on already, or a claim
+		// whose statement has not answered, which the bound can still give up on. An answered claim's release is an
+		// ordinary one.
+		const mayGoLate = inFlight !== undefined || (claim.state === "pending" && !claim.lock);
+		const previous = this.#latestRelease.get(sessionId)?.settled ?? Promise.resolve();
+		// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
+		const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
+		// The queued writes the release waits for: on the claim's paths, which stay fenced while their writes settle,
+		// and on every key the lease fences by its name alone (#fencesOf): a write queued there commits under this
+		// lease. Under a refused claim none commits, and its acquire waits for this release, so such a write must not
+		// hold it. The queues are named by the key the server compares a path by (pathKey), so the claim's paths are
+		// too. Read at each scan, as the claim's paths are.
+		const fences = (queued: string): boolean =>
+			!revived() &&
+			(this.#holdsKey([file, ...claim.paths.keys()], queued) ||
+				(!claim.refused && (this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId));
+		// The wait for the writes this lease fences while it runs, and before that the writes it will wait for once it
+		// begins: a drain waits for them with no bound (see #owedFor).
+		const fencing: LeaseReleaseRecord["fencing"] = { queuedFences: fences };
 		const released = previous
 			.then(async () => {
-				// The claim's paths stay fenced while their queued writes settle, and so does every key the lease
-				// fences by its name alone (#fencesOf): a write queued there commits under this lease. Under a refused
-				// claim none commits, and its acquire waits for this release, so such a write must not hold it.
-				const names = new Set([file, ...claim.paths.keys()]);
-				// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
-				const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
+				const names = new Set([file, ...claim.paths.keys()].map(name => this.pathKey(name)));
 				let removed = false;
-				await settle(
-					[...names],
-					queued =>
-						!revived() &&
-						(names.has(queued) ||
-							(!claim.refused &&
-								(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId)),
-					() => {
-						if (revived()) return;
-						this.#leases.delete(sessionId);
-						for (const [leased, owner] of this.#leasedPaths) {
-							if (owner === claim) {
-								this.#leasedPaths.delete(leased);
-								this.#pathUnclaimed?.(leased);
-							}
+				fencing.queuedFences = undefined;
+				fencing.writes = settle([...names], fences, () => {
+					if (revived()) return;
+					this.#leases.delete(sessionId);
+					for (const [leased, owner] of this.#leasedPaths) {
+						if (owner === claim) {
+							this.#leasedPaths.delete(leased);
+							this.#pathUnclaimed?.(leased);
 						}
-						removed = true;
-					},
-				);
+					}
+					removed = true;
+				});
+				try {
+					await fencing.writes;
+				} finally {
+					fencing.writes = undefined;
+				}
 				if (!removed) return;
 				this.#stopHeartbeatIfIdle();
 				if (claim.lock) {
@@ -7073,23 +7270,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				// Whatever the claim attempt reported, the server may have committed the row: a `COMMIT` reply the
 				// bound gave up on leaves a lease row this store owns, which no other store can claim until it
-				// expires. The delete names this store's lease token, so where the row belongs to another holder, or
-				// there is no row, it changes nothing.
+				// expires. The delete names this store's lease token and the claim's token, so where the row belongs
+				// to another holder, or another claim of this store wrote it last, or there is no row, it changes
+				// nothing.
 				await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
 				const lease = this.#q.lease;
-				if (claim.state === "lost" || !lease) return;
-				// The database gives the delete up after 2 s (see #deleteLease); this
-				// stops waiting shortly after, should the database not answer at all.
-				// Either way the unrefreshed row expires on its own.
-				const outcome = await withinBound(
-					this.#deleteLease(lease, sessionId),
-					LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
-				);
-				if (outcome === "timeout") {
-					logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
-						sessionId,
-					});
+				// A claim found lost has no row of this store's to delete, unless an earlier attempt's row was left to it.
+				if ((claim.state === "lost" && !claim.owesAbandonedRow) || !lease) return;
+				// An attempt the bound gave up on may still hold the row it may commit. A delete sent now would queue
+				// behind its lock, and a release that waited for it would make its caller wait for an attempt that
+				// already failed, so the delete of that attempt's row runs once it ended (see #lateDeletes).
+				const unended = mayGoLate ? this.#abandonedClaims.get(sessionId) : undefined;
+				if (unended) abandoned.add(unended);
+				// A claim with no token wrote no row: none of its attempts got as far as its statements (each was refused
+				// at once for an attempt given up on). Where an attempt given up on is this claim's own, and its late
+				// delete still goes out, that delete frees the claim's row, as both name the claim's token, once the
+				// attempt ended: a delete sent now would queue behind the attempt's lock. An attempt whose late delete
+				// found this claim holding the session left the row to the claim (leftToClaim), and then this delete is
+				// the row's only one.
+				if (claim.incarnation === "") return;
+				if ([...abandoned].some(attempt => attempt.incarnation === claim.incarnation && !attempt.leftToClaim)) {
+					return;
 				}
+				await this.#deleteWithinBound(lease, sessionId, claim.incarnation);
 			})
 			.catch(err => {
 				// The row expires on its own once its heartbeat stops.
@@ -7098,19 +7301,128 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					error: toError(err).message,
 				});
 			});
-		this.#releases.set(sessionId, released);
-		const fencedPaths = new Set([file, ...claim.paths.keys()]);
-		for (const fenced of fencedPaths) this.#releasesByPath.set(fenced, released);
-		void released.finally(() => {
-			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
-			for (const fenced of fencedPaths) {
-				if (this.#releasesByPath.get(fenced) === released) this.#releasesByPath.delete(fenced);
+		// The paths this lease held, read before the release clears them: a drain of one of them waits for this
+		// release, and a drain of any other path does not, unless the lease fences it by its key alone (#owedFor).
+		const paths: ReadonlySet<string> = new Set([file, ...claim.paths.keys()]);
+		this.#recordRelease({ sessionId, settled: released, paths, late: false, fencing });
+		// Registered with the release itself, before anything awaits, so a drain that starts the moment this returns
+		// still waits for the delete. Whether the attempt was given up on is read inside, once the release settled:
+		// the bound may give up on it while this release waits for the claim's writes, which it can only while the
+		// claim's statement has not answered (`pending`).
+		if (mayGoLate) {
+			const late = released.then(async () => {
+				await Promise.all([...abandoned].map(attempt => this.#afterAbandoned(sessionId, attempt, paths)));
+			});
+			this.#lateDeletes.set(late, { sessionId, paths });
+			void late.finally(() => {
+				this.#lateDeletes.delete(late);
+				this.#disarmExitReleaseIfIdle();
+			});
+		}
+	}
+
+	/**
+	 * Send the `DELETE` of this store's lease row of `sessionId` written with the claim token `incarnation`, and wait
+	 * for it within the release bound. The database gives the delete up after 2 s (see #deleteLease); this stops
+	 * waiting shortly after, should the database not answer at all, and says so, as it says a delete that failed:
+	 * either way the unrefreshed row expires on its own. The statement itself may still run after that: it names the
+	 * token, so it never removes a row a later claim wrote.
+	 */
+	async #deleteWithinBound(lease: LeaseQueries, sessionId: string, incarnation: string): Promise<void> {
+		try {
+			const outcome = await withinBound(
+				this.#deleteLease(lease, sessionId, incarnation),
+				LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
+			);
+			if (outcome === "timeout") {
+				logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
+					sessionId,
+				});
 			}
-			if (this.#leases.size === 0 && this.#releases.size === 0) {
-				this.#cancelExitRelease?.();
-				this.#cancelExitRelease = undefined;
-			}
+		} catch (err) {
+			logger.warn("SqlSessionStorage could not release a session lease", {
+				sessionId,
+				error: toError(err).message,
+			});
+		}
+	}
+
+	/**
+	 * Track `record`, a release of its session's lease: a drain of one of the paths it held, and the next claim of
+	 * the session, wait for it until it `settled` ({@link #latestRelease}).
+	 */
+	#recordRelease(record: LeaseReleaseRecord): void {
+		const { sessionId } = record;
+		this.#releases.add(record);
+		this.#latestRelease.set(sessionId, record);
+		void record.settled.finally(() => {
+			this.#releases.delete(record);
+			if (this.#latestRelease.get(sessionId) === record) this.#latestRelease.delete(sessionId);
+			this.#disarmExitReleaseIfIdle();
 		});
+	}
+
+	/**
+	 * Once the attempt `abandoned` ended, delete the row it may have committed ({@link #deleteAbandonedRow}), once
+	 * per attempt however many releases wait for it (a claim registered again before its release ran is released
+	 * again on the same attempt; see {@link #abandonedDeletes}). The step ends once the `DELETE` is recorded as the
+	 * session's release, in the same turn: a drain and the exit release then wait for it as for any release in flight.
+	 */
+	#afterAbandoned(sessionId: string, abandoned: AbandonedAttempt, paths: ReadonlySet<string>): Promise<void> {
+		const known = this.#abandonedDeletes.get(abandoned);
+		if (known) return known;
+		const step = (async () => {
+			// An attempt can stay in flight for as long as its connection does: a reply that never comes, a driver
+			// that holds the call open. The row it may have committed is this store's only until it expires, and
+			// from then another store claims the session over it, so the wait ends there and says whose row was left.
+			if ((await withinBound(abandoned.ended, this.#expiryMs)) === "timeout") {
+				logger.warn("SqlSessionStorage left a session lease of a claim attempt that has not ended", {
+					sessionId,
+					waitedMs: this.#expiryMs,
+				});
+				return;
+			}
+			void this.#deleteAbandonedRow(sessionId, abandoned, paths);
+		})();
+		this.#abandonedDeletes.set(abandoned, step);
+		return step;
+	}
+
+	/**
+	 * Delete the lease row that a claim attempt which this store's reply bound gave up on may have committed, written
+	 * with its claim's token, once that attempt ended and holds its lock no longer. Where that claim still holds the
+	 * session (taken again before its release removed it, or its release still waiting for its writes), the row is
+	 * the claim's: nothing is sent now, and the claim's release deletes the row, also where it ends lost
+	 * ({@link AbandonedAttempt.leftToClaim}, {@link LeaseClaim.owesAbandonedRow}). Otherwise the delete names this
+	 * store's lease token and the attempt's token, so a row of another holder, a row a later claim of this store
+	 * wrote (every claim writes a token of its own), or no row at all, leaves it changing nothing. The delete counts
+	 * as a release of the session from the moment it is decided, in the same turn: a drain waits for it.
+	 */
+	#deleteAbandonedRow(sessionId: string, abandoned: AbandonedAttempt, paths: ReadonlySet<string>): Promise<void> {
+		const lease = this.#q.lease;
+		if (!lease) return Promise.resolve();
+		const { incarnation } = abandoned;
+		const holder = this.#leases.get(sessionId);
+		if (holder?.incarnation === incarnation) {
+			abandoned.leftToClaim = true;
+			holder.owesAbandonedRow = true;
+			return Promise.resolve();
+		}
+		const previous = this.#latestRelease.get(sessionId)?.settled ?? Promise.resolve();
+		const settled = previous.then(() => this.#deleteWithinBound(lease, sessionId, incarnation));
+		this.#recordRelease({ sessionId, settled, paths, late: true, fencing: {} });
+		return settled;
+	}
+
+	/**
+	 * Drop the exit release once this store holds nothing and owes nothing: no claim, no release in flight, and no
+	 * delete waiting for an attempt the bound gave up on. A pending late delete keeps the hook armed, since the row
+	 * it frees outlives the release that registered it.
+	 */
+	#disarmExitReleaseIfIdle(): void {
+		if (this.#leases.size > 0 || this.#releases.size > 0 || this.#lateDeletes.size > 0) return;
+		this.#cancelExitRelease?.();
+		this.#cancelExitRelease = undefined;
 	}
 
 	/** {@link SessionStorageBackend.claimsPath}: whether a claim of this store still holds `file`, by its key as the claim names it. */
@@ -7151,15 +7463,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that long for it once the others settle, also past postmortem's 10 s deadline when another callback's
 	 * `deadlineMs` held the pass open that long. When another callback never settles, it does not start: a release
 	 * before that callback (a mode's dispose) settled would let it write after the release, so the row stays and
-	 * expires. `exitOnly`: a keep-alive cleanup releases nothing.
+	 * expires, and each lease it leaves is said by session and path ({@link #reportExitReleaseNotStarted}), as it is
+	 * where an exit ends the process during a keep-alive cleanup, which runs no exit-only callback.
+	 * `exitOnly`: a keep-alive cleanup releases nothing.
 	 */
 	#armExitRelease(): void {
 		if (this.#cancelExitRelease) return;
 		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(true), {
 			exitOnly: true,
 			afterOthers: true,
-			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
+			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS + LEASE_EXIT_RELEASE_MARGIN_MS,
+			onNotStarted: () => this.#reportExitReleaseNotStarted(),
 		});
+	}
+
+	/**
+	 * The process ends before the exit release started (another callback of the exit's cleanup never settled, or
+	 * the exit came during a keep-alive cleanup), so nothing gives back what this store still holds: each lease row
+	 * is said here, once, with the session and every path its claim and its releases in flight hold (a path the
+	 * claim's last reference let go is only in its release). A row left this way expires on its own.
+	 */
+	#reportExitReleaseNotStarted(): void {
+		const left = new Map<string, Set<string>>();
+		const add = (sessionId: string, paths: Iterable<string>): void => {
+			const known = left.get(sessionId) ?? new Set<string>();
+			for (const path of paths) known.add(path);
+			left.set(sessionId, known);
+		};
+		for (const claim of this.#leases.values()) {
+			if (!claim.lock && claim.state !== "lost") add(claim.sessionId, claim.paths.keys());
+		}
+		for (const { sessionId, paths } of this.#owedFor(undefined)) add(sessionId, paths);
+		for (const [sessionId, paths] of left) {
+			logger.warn("SqlSessionStorage left a session lease: the process ended before its exit release started", {
+				sessionId,
+				paths: [...paths],
+			});
+		}
 	}
 
 	/**
@@ -7167,14 +7507,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * callback {@link #armExitRelease} registers), and before an exclusive stop's `process.exit` (the facade's
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
 	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
-	 * own). Entries a session manager holds but never handed to the store are not written.
+	 * own). Entries a session manager holds but never handed to the store are not written. This waits for the
+	 * releases within that same bound and says each session whose release it stopped waiting for, so an exit that
+	 * ends the process at its deadline never leaves a lease row unsaid.
 	 *
 	 * `atExit`, from the exit callback alone: a release waits for those writes only until the exit stops waiting for
 	 * queued writes ({@link exitWritesDeadline}, by which the store's exit wait has named each such write's file). A
 	 * claim whose writes settled by then is given up as before. One with a write still queued keeps its claim and its
 	 * lease row, which expires on its own once the process ends: that write can still land before the process ends,
 	 * and no other process takes the session while it can. The release itself stops waiting, so the exit ends
-	 * within postmortem's pass. A release already in flight when the exit starts keeps its own wait.
+	 * within postmortem's pass, and that row is said too, with its session and paths. A release already in flight
+	 * when the exit starts keeps its own wait.
 	 */
 	async releaseHeld(atExit = false): Promise<void> {
 		const waitForWrites = this.#exitSettle ?? (async () => {});
@@ -7191,6 +7534,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					inBound = false;
 				}
 			: waitForWrites;
+		const given: Array<{ claim: LeaseClaim; paths: string[] }> = [];
 		for (const claim of this.#leases.values()) {
 			// A claim whose last reference is gone is releasing already.
 			if (claim.refs <= 0) continue;
@@ -7198,13 +7542,39 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (file === undefined) continue;
 			claim.listeners.clear();
 			claim.refs = 1;
+			given.push({ claim, paths: [...claim.paths.keys()] });
 			this.release(claim, file, undefined, settle);
 		}
-		await this.releasesSettled();
+		const said = new Set<string>();
+		if ((await withinBound(this.releasesSettled(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS)) === "timeout") {
+			// A delete still waiting for an attempt the bound gave up on is said first, as what it is; a release whose
+			// delete the exit budget did not cover is said as well: its row may still be in the table.
+			const owed = this.#owedFor(undefined).sort((a, b) => Number(b.waiting) - Number(a.waiting));
+			for (const { sessionId, paths, waiting } of owed) {
+				if (said.has(sessionId)) continue;
+				said.add(sessionId);
+				logger.warn(
+					waiting
+						? "SqlSessionStorage left a session lease for a claim attempt that outlasted the exit"
+						: "SqlSessionStorage left a session lease whose release outlasted the exit",
+					{ sessionId, paths: [...paths] },
+				);
+			}
+		}
+		// A claim the release kept, since a write of it was still queued when the exit stopped waiting (`atExit`),
+		// keeps its row until the row expires: said too, so no row this exit leaves goes unsaid.
+		for (const { claim, paths } of given) {
+			const { sessionId } = claim;
+			if (said.has(sessionId) || this.#leases.get(sessionId) !== claim || claim.refs > 0) continue;
+			if (claim.lock || claim.state === "lost") continue;
+			said.add(sessionId);
+			logger.warn("SqlSessionStorage left a session lease whose writes outlasted the exit", { sessionId, paths });
+		}
 	}
 
 	/**
-	 * Delete this store's lease row of `sessionId`, which the database gives up
+	 * Delete this store's lease row of `sessionId` while it names the claim
+	 * token `incarnation`, which the database gives up
 	 * after {@link LEASE_RELEASE_BOUND_MS} (waiting on another transaction's
 	 * lock of the row, a stalled server): PostgreSQL's `statement_timeout` set
 	 * for this transaction alone; on MySQL and MariaDB a `NOWAIT` lock of the
@@ -7212,8 +7582,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * lock is refused within the bound (see {@link retryLockRefusals}), so the
 	 * delete itself never waits. A delete given up rolls back and rejects.
 	 */
-	async #deleteLease(lease: LeaseQueries, sessionId: string): Promise<void> {
-		const values = { sid: sessionId, holder: this.#holder };
+	async #deleteLease(lease: LeaseQueries, sessionId: string, incarnation: string): Promise<void> {
+		const values = { sid: sessionId, holder: this.#holder, claim: incarnation };
 		if (this.#adapter === "postgres") {
 			await this.#postgres("release", "write", async transaction => {
 				await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
@@ -7230,23 +7600,173 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	/** Resolve once every claim release in flight has finished. */
-	async releasesSettled(): Promise<void> {
-		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
+	/**
+	 * Resolve once everything a drain of `path` waits for has finished ({@link #owedFor}), or everything where it
+	 * names none, as the exit release does: each claim release in flight, and each delete waiting for a claim attempt
+	 * the reply bound gave up on. This waits as long as they take; {@link drainSettled} is what a drain waits on.
+	 */
+	async releasesSettled(path?: string): Promise<void> {
+		for (;;) {
+			const owed = this.#owedFor(path);
+			if (owed.length === 0) return;
+			await Promise.allSettled(owed.map(release => release.settled));
+		}
 	}
 
-	/** The claim releases in flight; a drain of the whole store waits until none is left. */
-	releasesInFlight(): Promise<void>[] {
-		return [...this.#releases.values()];
+	/** Whether a drain of `path` (of the whole store, where it names none) has a release to wait for ({@link #owedFor}). */
+	owesRelease(path?: string): boolean {
+		return this.#owedFor(path).length > 0;
 	}
 
 	/**
-	 * A claim release in flight that fences `path`: one that named it, or the release of the lease that fences it by
-	 * its key alone, as #fencesOf finds it (a subagent transcript under the session's artifacts directory).
+	 * Resolve once no release a drain of `path` waits for ({@link #owedFor}) still waits for a write its lease fences:
+	 * those writes commit under the lease, so a drain waits for them with no bound, as for its own path's. The release
+	 * bound covers the rest of each release ({@link drainSettled}). A release still waiting for an earlier one of its
+	 * session has yet to begin that wait: the writes queued now that it will wait for once it begins are waited for
+	 * here as they are, and not the earlier release's lease work. A write it fences that is queued after this returns
+	 * sends the drain round again ({@link fencesWrites}).
 	 */
-	releaseInFlight(path: string): Promise<void> | undefined {
+	async fencedWritesSettled(path?: string): Promise<void> {
+		const seen = new Set<Promise<void> | ((key: string) => boolean)>();
+		const settle = this.#exitSettle;
+		for (;;) {
+			const waits = this.#owedFor(path).flatMap(({ writes, queuedFences }): Promise<void>[] => {
+				if (writes) {
+					if (seen.has(writes)) return [];
+					seen.add(writes);
+					return [writes];
+				}
+				if (!queuedFences || !settle || seen.has(queuedFences)) return [];
+				seen.add(queuedFences);
+				return [settle([], queuedFences)];
+			});
+			if (waits.length === 0) return;
+			await Promise.allSettled(waits);
+		}
+	}
+
+	/**
+	 * Whether a release a drain of `path` waits for ({@link #owedFor}) waits for a write its lease fences now, or will
+	 * once it begins, behind an earlier release of its session, for one of the write keys `queued` (queued now).
+	 */
+	fencesWrites(path: string | undefined, queued: readonly string[]): boolean {
+		return this.#owedFor(path).some(
+			({ writes, queuedFences }) =>
+				writes !== undefined || (queuedFences !== undefined && queued.some(queuedFences)),
+		);
+	}
+
+	/**
+	 * How many times this store took a claim from no reference so far: a drain reads it as it begins
+	 * ({@link claimedSince}).
+	 */
+	get claimsTaken(): number {
+		return this.#claimsTaken;
+	}
+
+	/**
+	 * Whether a claim this store holds now fences `path`, the claim that holds it or its session's lease by key
+	 * ({@link sessionLeaseId}), and was taken after this store had taken `since` claims ({@link claimsTaken}): a
+	 * write queued on such a path is that claim's, which its own release waits for. A write under a claim held from
+	 * before is not.
+	 */
+	claimedSince(path: string, since: number): boolean {
 		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
-		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+		const claim = leaseId === undefined ? undefined : this.#leases.get(leaseId);
+		return claim !== undefined && claim.takenSeq > since;
+	}
+
+	/**
+	 * The releases in flight ({@link #releases}) and the late deletes ({@link #lateDeletes}) a drain of `path` waits
+	 * for, or all of them for no path: each of a lease that held `path` when its release began, by the key the
+	 * server compares it by ({@link pathKey}), and each of the lease that fences `path` by its key alone, as #fencesOf
+	 * finds it (a subagent transcript under the session's artifacts directory). Another lease's is not waited for: a
+	 * session's close drains its own path, and another session's stalled attempt blocks nobody but the session it
+	 * names. `late` marks a delete of a row an attempt the reply bound gave up on may have committed, `waiting` one
+	 * whose session has such an attempt still in flight. A late delete registered for a claim whose statement then
+	 * answered waits for nothing: its release's own delete is what is still running, and is said as that. `writes`
+	 * is a release's wait for the writes its lease fences, once it began, and `queuedFences` the write keys it will
+	 * wait for once it begins, until then ({@link LeaseReleaseRecord.fencing}).
+	 */
+	#owedFor(path: string | undefined): Array<{
+		sessionId: string;
+		settled: Promise<void>;
+		paths: ReadonlySet<string>;
+		late: boolean;
+		waiting: boolean;
+		writes?: Promise<void>;
+		queuedFences?: (key: string) => boolean;
+	}> {
+		const owed = [
+			...[...this.#releases].map(({ sessionId, settled, paths, late, fencing }) => ({
+				sessionId,
+				settled,
+				paths,
+				late,
+				waiting: false,
+				writes: fencing.writes,
+				queuedFences: fencing.queuedFences,
+			})),
+			...[...this.#lateDeletes].map(([settled, held]) => ({
+				...held,
+				settled,
+				late: true,
+				waiting: this.#abandonedClaims.has(held.sessionId),
+			})),
+		];
+		if (path === undefined) return owed;
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		return owed.filter(release => release.sessionId === leaseId || this.#holdsKey(release.paths, path));
+	}
+
+	/**
+	 * The settling of each claim release in flight a drain of `path` waits for ({@link #owedFor}), without the late
+	 * deletes: a session's close waits for these with no bound, and a late delete may wait for an attempt as long as
+	 * the lease's expiry. Its bounded drain of each path waits for those ({@link drainSettled}).
+	 */
+	releasesCovering(path: string): Promise<void>[] {
+		return this.#owedFor(path)
+			.filter(release => !release.late)
+			.map(release => release.settled);
+	}
+
+	/**
+	 * The key the server compares `path` by, as a primary key of the session table: on MySQL and MariaDB
+	 * `utf8mb4_bin` is PAD SPACE, so trailing spaces do not count and `"x "` names the row `"x"` names. Both
+	 * other dialects compare a key exactly.
+	 */
+	pathKey(path: string): string {
+		return this.#adapter === "mysql" ? path.replace(/ +$/u, "") : path;
+	}
+
+	/** Whether `paths` holds `path` by the key the server compares it by ({@link pathKey}). */
+	#holdsKey(paths: Iterable<string>, path: string): boolean {
+		const key = this.pathKey(path);
+		for (const held of paths) if (this.pathKey(held) === key) return true;
+		return false;
+	}
+
+	/**
+	 * What {@link SqlSessionStorage.drain} waits for: the same releases and late deletes ({@link releasesSettled}),
+	 * until `until`, one bound for the whole drain however many rounds it makes. A delete still waiting for an
+	 * attempt the reply bound gave up on runs on after this returns, and the exit release covers it, so one stalled
+	 * reply stops no later work of the session that drained. Each session whose release or delete is still running
+	 * then is said here, once per drain (`said`), so a wait this did not finish is never silent.
+	 */
+	async drainSettled(path: string | undefined, until: number, said: Set<string>): Promise<void> {
+		const leftMs = until - performance.now();
+		if (leftMs > 0 && (await withinBound(this.releasesSettled(path), leftMs)) !== "timeout") return;
+		const owed = this.#owedFor(path).sort((a, b) => Number(b.waiting) - Number(a.waiting));
+		for (const { sessionId, waiting } of owed) {
+			if (said.has(sessionId)) continue;
+			said.add(sessionId);
+			logger.warn(
+				waiting
+					? "SqlSessionStorage drained with a session lease of a claim attempt that has not ended"
+					: "SqlSessionStorage drained with a session lease whose release has not finished",
+				{ sessionId, boundMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS },
+			);
+		}
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
@@ -7325,7 +7845,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * failed with (see #runClaim). Keyed by the session, not by the claim: a claim made anew for the session (one
 	 * released and claimed again, a retry with a claim of its own) would wait behind the same locks.
 	 */
-	readonly #abandonedClaims = new Map<string, { ended: Promise<void>; error: unknown }>();
+	readonly #abandonedClaims = new Map<string, AbandonedAttempt>();
 
 	/**
 	 * Run `claim`'s statement: `false` when one of its paths holds another
@@ -7383,7 +7903,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lease = this.#q.lease;
 		// SQLite's claim holds its OS lock already and writes no lease row: it reads the headers alone, as any read.
 		if (!lease) return this.#claimHeads(claim, undefined);
-		const values: ClaimValues = { sid: claim.sessionId, holder: this.#holder, host: os.hostname(), pid: process.pid };
+		// The claim names itself in the row each of its attempts writes: a release deletes only a row of its claim,
+		// whichever attempt wrote it last, and the late delete of an attempt given up on only a row its claim wrote
+		// (see LeaseClaim.incarnation).
+		claim.incarnation ||= randomBytes(16).toString("hex");
+		const values: ClaimValues = {
+			sid: claim.sessionId,
+			holder: this.#holder,
+			host: os.hostname(),
+			pid: process.pid,
+			claim: claim.incarnation,
+		};
 		// The release of the session's previous claim, the header reads, the lease statements and the COMMIT: all of
 		// them under the claim's one bound, from the later of the lock deadline and the attempt's start. A bound from
 		// the deadline alone would give an attempt started near `until` less than the reply's grace for all its round
@@ -7411,12 +7941,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw new LeaseReplyTimeout("the session claim did not answer within its bound");
 			}
 			if (bound.abandoned) {
-				const entry = {
+				const entry: AbandonedAttempt = {
 					ended: work.then(
 						() => undefined,
 						() => undefined,
 					),
 					error: err,
+					incarnation: values.claim,
+					leftToClaim: false,
 				};
 				this.#abandonedClaims.set(claim.sessionId, entry);
 				void entry.ended.then(() => {
@@ -8324,6 +8856,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			holder: this.#holder,
 			host: os.hostname(),
 			pid: process.pid,
+			// The marker is no claim's row: on MySQL and MariaDB `insert` and `take` write it with no claim token.
+			claim: null,
 		};
 		let retryingSweepTransaction = false;
 		try {
@@ -8890,6 +9424,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * and so does a claim that lapsed while the fences waited (see {@link #refuseLapsed}).
 	 * An answer that reaches `bound`'s give-up time, a refused lock read too, is no
 	 * answer: it neither refuses the write nor loses the claim (see {@link LeaseReplyBound}).
+	 * No fence statement goes out once that time passed: `bound` is read right before
+	 * each one, the first (which follows the opening's answer) and the reset of the
+	 * lock bound included, and after each answer, so a stall of this process past the
+	 * give-up time sends nothing more.
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -8899,8 +9437,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		bound: LeaseReplyBound,
 	): Promise<void> {
 		const postgres = this.#adapter === "postgres";
+		bound.check();
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
 		for (const fence of fences) {
+			bound.check();
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
 			try {
@@ -8909,7 +9449,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					bound.check();
 					if (held) continue;
 				} else {
-					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
+					if (lease.fenceLock) {
+						await run(transaction, lease.fenceLock, values);
+						bound.check();
+					}
 					const foreign = (await this.#lockingRead(transaction, "foreign", values)).length > 0;
 					bound.check();
 					if (!foreign) continue;
@@ -8925,6 +9468,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			throw this.#fenceRefusal(fence);
 		}
 		this.#refuseLapsed(fences);
+		bound.check();
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
 	}
 
@@ -10080,9 +10624,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const receipts = this.#q.receipts;
 		if ((await this.#columns(receipts.name)).size === 0)
 			missing.push(`table ${receipts.name} (run: ${receipts.create})`);
-		// Only a store that claims reads the lease table; one that does not, as before, needs none.
-		if (this.#gate === "row" && (await this.#columns(this.#leaseTable)).size === 0) {
-			missing.push(`table ${this.#leaseTable}`);
+		// Only a store that claims reads the lease table; one that does not, as before, needs none. One that claims
+		// needs its claim token, which a release's delete names (see LeaseQueries); the DDL to run is named for a
+		// lease table made before the token, one with the lease's `holder` as the store's statements name it
+		// (#namesHolder). A table without it is no lease table (as a lease table name that names the session table),
+		// and the DDL would not make it one: on PostgreSQL #checkTables names what it lacks; on MySQL, whose start-up
+		// reads no other lease column, its `holder` is named here, before a lock probe on the table
+		// (#checkLockSyntax) could pass it by a lock refusal. A PostgreSQL table can have no column (MySQL and MariaDB
+		// make none): that table is there, and #checkTables names the columns it lacks; only no relation is a missing
+		// table.
+		if (this.#gate === "row") {
+			const leaseNames = await this.#columnNames(this.#leaseTable);
+			const leaseColumns = new Set(leaseNames.map(name => name.toLowerCase()));
+			const holder = this.#namesHolder(leaseNames);
+			const claimToken = this.#q.lease?.addColumn;
+			if (leaseColumns.size === 0) {
+				const there =
+					this.#adapter === "postgres" &&
+					(
+						(await this.#read("open", executor =>
+							run(executor, PG_TABLE_COLUMNS, { table: this.#relation(this.#leaseTable) }),
+						)) as unknown[]
+					).length > 0;
+				if (!there) missing.push(`table ${this.#leaseTable}`);
+			} else if (!holder && this.#adapter === "mysql") missing.push(`column ${this.#leaseTable}.holder`);
+			else if (claimToken && holder && !leaseColumns.has(claimToken.column)) {
+				missing.push(`column ${this.#leaseTable}.${claimToken.column} (run: ${claimToken.ddl})`);
+			}
 		}
 		if (missing.length === 0) return;
 		throw new Error(
@@ -10091,11 +10659,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	async #columns(table: string): Promise<Set<string>> {
+	/** The column names of `table` as the catalog gives them; none when it does not exist. */
+	async #columnNames(table: string): Promise<string[]> {
 		const rows = (await this.#read("open", executor =>
 			run(executor, this.#q.columns, { table: this.#relation(table) }),
 		)) as ColumnRow[];
-		return new Set(rows.map(row => row.column_name.toLowerCase()));
+		return rows.map(row => row.column_name);
+	}
+
+	async #columns(table: string): Promise<Set<string>> {
+		return new Set((await this.#columnNames(table)).map(name => name.toLowerCase()));
+	}
+
+	/**
+	 * Whether a lease table's column names, as the catalog gives them, hold the lease's `holder` as the store's
+	 * statements name it, unquoted: on PostgreSQL that is `holder` exactly, since a quoted "HOLDER" is another column,
+	 * which no statement of the store reaches (#checkTables refuses a table with it); MySQL matches a column name in
+	 * any case.
+	 */
+	#namesHolder(names: readonly string[]): boolean {
+		return names.some(name => (this.#adapter === "postgres" ? name : name.toLowerCase()) === "holder");
 	}
 
 	/** `name` as the store's statements spell it: with its schema on PostgreSQL once start-up read it. */
@@ -10239,13 +10822,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			pathIndexed = cpath?.indexed === true;
 			for (const [name, declared] of tables) {
 				const relation = this.#relation(name);
-				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
-				if (columns.length === 0) continue;
+				const rows = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as Array<
+					TableColumnRow | { name: null }
+				>;
+				// No row: no relation of that name (#assertSchema's to report, or a table the store never reads). A
+				// relation with no column answers one row with no name: it lacks every declared column.
+				if (rows.length === 0) continue;
+				const columns = rows.filter((row): row is TableColumnRow => row.name !== null);
 				const found: string[] = [];
 				for (const [column, type] of Object.entries(declared)) {
 					const row = columns.find(candidate => candidate.name === column);
-					if (!row) found.push(`no column ${column}`);
-					else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
+					if (!row) {
+						// A store that claims nothing never writes or reads the lease row's claim token.
+						const unread =
+							this.#gate !== "row" && declared === PG_DECLARED_COLUMNS.lease && column === "claim_token";
+						if (!unread) found.push(`no column ${column}`);
+					} else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
 						found.push(`column ${column} of type ${row.type}, not ${type}`);
 					}
 				}

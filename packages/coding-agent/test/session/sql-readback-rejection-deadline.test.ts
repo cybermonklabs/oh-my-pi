@@ -1,6 +1,9 @@
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	SessionWriteOutcomeUnknownError,
 	setReadBackDeadline,
@@ -179,6 +182,8 @@ it("a batch whose opening write's outcome is unknown, after an earlier one latch
  * - the settle cannot run: the batch fails as indeterminate, sends no repair, reads no transcript;
  * - the settle is held past the store's deadline: the batch fails as indeterminate by the deadline, and reads nothing
  *   and sends nothing once the hold ends.
+ * Where the batch fails, the failure says that no repair was attempted (repairAttempted), and an observer wired after
+ * the failure hears it with the batch's record, which says that the batch was rolled back.
  * Each on SQLite, PostgreSQL and MySQL (MariaDB where the MySQL URL names it).
  */
 /** The store's wait for a lost write (`LEASE_CLAIM_LOCK_BOUND_MS`), and slack for the batch to settle. */
@@ -273,11 +278,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				fault.armed = true;
 				const startedAt = performance.now();
 				try {
+					let failure: unknown;
 					const outcome = await manager
 						.appendEntriesAtomically(() => manager.appendCustomEntry(marker, {}))
 						.then(
 							() => "resolved",
-							(error: unknown) => (error instanceof Error ? error.name : String(error)),
+							(error: unknown) => {
+								failure = error;
+								return error instanceof Error ? error.name : String(error);
+							},
 						);
 					const byDeadline = performance.now() - startedAt <= SETTLE_BY_MS;
 					if (fault.lost !== 1) throw new Error(`UNKNOWN: the batch's COMMIT answer was not lost (${fault.lost})`);
@@ -298,8 +307,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							({ query, values }) =>
 								/^\s*SELECT\b/i.test(query) && /\bcontent\b/i.test(query) && values.includes(file),
 						).length;
+					// If this regresses, the failure latched by the deadline has lost its batch: a surface wired later says
+					// the batch's entries stay in memory and are retried, while the batch was rolled back.
+					let lateRecordRolledBack: boolean | undefined;
+					manager.onPersistenceError((_, record) => {
+						lateRecordRolledBack = record?.rolledBack;
+					})();
 					expect({
 						outcome,
+						repairAttempted:
+							failure instanceof SessionPersistenceIndeterminateError ? failure.repairAttempted : null,
+						lateRecordRolledBack,
 						byDeadline,
 						rowWritesSent,
 						transcriptReads: reads,
@@ -308,6 +326,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						stored,
 					}).toEqual({
 						outcome: settle === "runs" ? "resolved" : "SessionPersistenceIndeterminateError",
+						repairAttempted: settle === "runs" ? null : false,
+						lateRecordRolledBack: settle === "runs" ? undefined : true,
 						byDeadline: true,
 						rowWritesSent: 1,
 						transcriptReads: 0,
