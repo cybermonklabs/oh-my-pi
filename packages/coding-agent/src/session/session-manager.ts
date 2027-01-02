@@ -2797,6 +2797,8 @@ export class SessionManager {
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
+	/** Settles at the next {@link #notifyStoredEntries}; made only while a confirm waits for one ({@link #untilEntriesConfirmed}). */
+	#storedEntriesSignal: PromiseWithResolvers<void> | undefined;
 	/** Only a whole rewrite makes the file hold the entries as they are: one was edited in place since the last rewrite. */
 	#editsUnpublished = false;
 	#journal: Journal = {};
@@ -5321,8 +5323,14 @@ export class SessionManager {
 		}
 	}
 
-	/** Announce the withheld entries that storage has confirmed. An open atomic batch announces them itself, at its end. */
+	/**
+	 * Announce the withheld entries that storage has confirmed. An open atomic batch announces them itself, at its end.
+	 * Also wakes a confirm that waits for storage to confirm entries ({@link #untilEntriesConfirmed}).
+	 */
 	#notifyStoredEntries(): void {
+		const signal = this.#storedEntriesSignal;
+		this.#storedEntriesSignal = undefined;
+		signal?.resolve();
 		const withheld = this.#pendingDurabilityNotifications;
 		if (withheld.length === 0 || this.#atomicEntryBatch) return;
 		const durable = this.#durable;
@@ -5673,6 +5681,16 @@ export class SessionManager {
 	/** Whether entries that belong in the session file have not all been handed to storage. */
 	#hasUnsavedEntries(): boolean {
 		return !this.#allEntriesHandedToStorage() && this.#shouldHaveSessionFile();
+	}
+
+	/**
+	 * {@link #hasUnsavedEntries} for the first `count` entries of the entry array of `generation`, not for an entry
+	 * recorded after them; once that array was replaced, for every entry of the live one.
+	 */
+	#hasUnsavedEntriesOf(generation: number, count: number): boolean {
+		if (generation !== this.#entriesGeneration) return this.#hasUnsavedEntries();
+		const durable = this.#durable;
+		return !(durable?.generation === generation && durable.issued >= count) && this.#shouldHaveSessionFile();
 	}
 
 	/**
@@ -10193,8 +10211,8 @@ export class SessionManager {
 	 * session that keeps writing does not keep its flush waiting.
 	 *
 	 * A caller that leaves the session next, stops writing it, or lets another
-	 * reader open its file (a branch, a move, an exit, a fork into another
-	 * terminal, a /tan clone) passes `untilIdle`: each drain then waits for the
+	 * reader open its file (a branch, a move, a fork into another terminal, a
+	 * /tan clone) passes `untilIdle`: each drain then waits for the
 	 * writes queued while it waits too, until none is queued on the file. An
 	 * entry appended during the flush could otherwise be refused after it
 	 * returns, when nothing writes the session to store that entry again, or
@@ -10362,11 +10380,34 @@ export class SessionManager {
 	}
 
 	/**
+	 * Settle once storage confirmed the first `count` entries of the entry array of `generation`, by an append or by a
+	 * whole write ({@link #notifyStoredEntries}), or once `flushed` settles, whichever comes first: a write queued after
+	 * those entries is not waited for. Rejects when `flushed` rejects first. Once the entries are confirmed, a later
+	 * rejection of `flushed` is about a later write, which the persistence log reports.
+	 */
+	async #untilEntriesConfirmed(flushed: Promise<void>, generation: number, count: number): Promise<void> {
+		const settled = flushed.then(() => true);
+		for (;;) {
+			const durable = this.#durable;
+			if (durable?.generation === generation && durable.confirmed >= count) {
+				settled.catch(() => undefined);
+				return;
+			}
+			this.#storedEntriesSignal ??= Promise.withResolvers<void>();
+			if (await Promise.race([settled, this.#storedEntriesSignal.promise])) return;
+		}
+	}
+
+	/**
 	 * {@link flushSync}, then, on a storage that only queues the publish
 	 * (indexed backends such as SQL), the wait for that publish: the promise
-	 * settles once {@link flush} has seen the store take every queued write, and
-	 * rejects when one failed. `undefined` when the synchronous flush alone made
-	 * the session durable (file and memory storage).
+	 * settles once storage confirmed the entries the session had when this is
+	 * called, or once {@link flush} has settled, and rejects when one of those
+	 * entries failed. A write queued after the call is not waited for, so a
+	 * session that keeps writing (a running turn, its subagents' reports) does
+	 * not keep the wait going; at exit the store's own exit wait takes those
+	 * writes. `undefined` when the synchronous flush alone made the session
+	 * durable (file and memory storage).
 	 *
 	 * On such a storage a rewrite queued while this manager's own earlier
 	 * publish is unconfirmed fails the store's size check. That publish's
@@ -10382,40 +10423,42 @@ export class SessionManager {
 	 * refused entries, or under `OMP_SESSION_EXCLUSIVE=1` stops the session,
 	 * which writes them nowhere. A PostgreSQL fence timeout instead latches a
 	 * temporary store refusal and keeps the session ID. So the promise also
-	 * rejects when the session stopped, or when storage still lacks an entry
-	 * once the flush has settled.
+	 * rejects when the session stopped, or when storage still lacks an entry the
+	 * session had when this was called, once the flush has settled.
 	 *
 	 * A session with a whole rewrite queued ({@link #pendingWholeRewrite}) is
 	 * not made durable synchronously: on any storage the promise is then
 	 * {@link flush}'s, which waits for it.
 	 */
 	flushSyncThenConfirm(): Promise<void> | undefined {
+		const [generation, count] = [this.#entriesGeneration, this.#entries.length];
 		if (!this.#storage.defersSyncPublish) {
 			this.flushSync();
-			return this.#pendingWholeRewrite ? this.flush({ untilIdle: true }) : undefined;
+			return this.#pendingWholeRewrite ? this.flush() : undefined;
 		}
 		let flushed: Promise<void>;
 		try {
 			this.flushSync();
-			flushed = this.flush({ untilIdle: true });
+			flushed = this.flush();
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
 			// The drain hands back (and clears) the first failure of this manager's
 			// own writes, and the conflict latched first keeps that failure out of the
 			// persistence log: report it in place of the conflict when the flush fails too.
-			flushed = this.#drainOwnWrites().then(
-				() => this.flush({ untilIdle: true }),
+			flushed = this.#drainOwnWrites("queued").then(
+				() => this.flush(),
 				drainError =>
-					this.flush({ untilIdle: true }).catch(() => {
+					this.flush().catch(() => {
 						throw drainError;
 					}),
 			);
 		}
-		return flushed.then(() => {
+		return this.#untilEntriesConfirmed(flushed, generation, count).then(() => {
 			if (this.#exclusiveStop) {
 				throw new Error("The session stopped under OMP_SESSION_EXCLUSIVE=1 before storage held its last entries.");
 			}
-			if (this.#hasUnsavedEntries()) throw new Error("Storage does not hold every entry of the session.");
+			if (this.#hasUnsavedEntriesOf(generation, count))
+				throw new Error("Storage does not hold every entry of the session.");
 		});
 	}
 
