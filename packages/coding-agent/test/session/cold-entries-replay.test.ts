@@ -748,3 +748,36 @@ describe("load-time replay of cold entries", () => {
 		TEST_TIMEOUT,
 	);
 });
+
+it("keeps an edit of a replayed cold entry when another writer changes a different entry", async () => {
+	const file = await writeSession([
+		message("other", user("original other text")),
+		message("edited", user("original text")),
+		...turns(129, "pad-", id => user(body(id))),
+		...cutAndTail(),
+		patchRecord("patch", [{ entryId: "edited", message: { content: "replayed text" } }]),
+	]);
+	const manager = await open(file);
+	const edited = entryOf(manager, "edited");
+	expect(coldEntries.isColdEntry(edited)).toBe(true);
+	manager.branch(edited.id);
+	manager.buildSessionContext();
+	expect(coldEntries.isColdEntry(edited)).toBe(false);
+	expect(coldEntries.isColdEntry(entryOf(manager, "other"))).toBe(false);
+	const turn = messageOf(manager, edited.id);
+	if (turn.role !== "user") throw new Error("Expected the replayed user turn");
+	expect(turn.content).toBe("replayed text");
+	Object.assign(turn, { content: "local edit after replay" });
+
+	const other = new FileSessionStorage();
+	const stored = await other.readText(file);
+	const revised = stored.replace('"content":"original other text"', '"content":"another writer changed this"');
+	expect(revised).not.toBe(stored);
+	await other.writeText(file, revised);
+	await other.drain();
+
+	await manager.rewriteEntries();
+	const reopened = await open(file, false);
+	expect(contentOf(reopened, edited.id)).toBe("local edit after replay");
+	expect(contentOf(reopened, "other")).toBe("another writer changed this");
+});

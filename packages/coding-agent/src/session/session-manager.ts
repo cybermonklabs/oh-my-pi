@@ -9558,6 +9558,8 @@ export class SessionManager {
 				}
 				applyTargetReplay(readReplayRecord, target, replay);
 				if (!target) continue;
+				// Replay changed this entry from its stored form, even if it goes cold again here.
+				this.#storedBases.delete(target);
 				if (intake.unsanitized.delete(target) && SessionManager.#sanitizeLoadedEntry(target)) sanitized = true;
 				const position = facts?.positions.get(id);
 				const onPath = position !== undefined && path[position] === target ? position : undefined;
@@ -9572,13 +9574,12 @@ export class SessionManager {
 				const wasCold = hydrateColdEntry(entry, { resolveBlobs: false });
 				if (SessionManager.#sanitizeLoadedEntry(entry)) {
 					sanitized = true;
+					this.#storedBases.delete(entry);
 					noteChanged(indexes, [entry]);
 				}
 				if (wasCold) convertToColdEntry(entry, openStore, coldWrite);
 			}
 			noteChanged(indexes, replayed);
-			// A replayed patch or prune and a repair changed them from their lines: no base until this manager writes them.
-			for (const entry of replayed) this.#storedBases.delete(entry);
 			// Put in the store every entry the boundary leaves cold that the load
 			// holds whole: one the stream kept whole after the newest compaction's
 			// kept start that the leaf's path leaves, and one a load-time pass
