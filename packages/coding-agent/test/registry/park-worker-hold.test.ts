@@ -939,6 +939,57 @@ describe("a park of a session homed on another thread", () => {
 		});
 	});
 
+	it("keeps a message it sends itself after its quiet answer when a manual compaction takes the session's listener before the dispose", async () => {
+		const hookEntered = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
+		roundTrips.push(hookGate.resolve);
+		const { session, mock, turnStarted, sessionFile } = await createHome({}, undefined, pi => {
+			pi.on("session_before_compact", async () => {
+				hookEntered.resolve();
+				await hookGate.promise;
+				return { cancel: true };
+			});
+		});
+		// A home without the hold (release 5) answers the park's ask and starts the message's turn at once.
+		const holds = typeof Reflect.get(session, "holdForPark") === "function";
+		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", session);
+		await disposeSent;
+
+		// The message passes the check for a compaction before one starts, then waits for the park to end.
+		let sendSettled = false;
+		const sending = session
+			.sendCustomMessage(
+				{ customType: "test-note", content: "ADVISOR NOTE", display: false, attribution: "agent" },
+				{ triggerTurn: true },
+			)
+			.catch(() => false)
+			.finally(() => {
+				sendSettled = true;
+			});
+		const started = await startsWithinWatch(turnStarted);
+		const sendWaits = !sendSettled;
+		// A manual compaction takes the agent's listener at its start and waits in its hook while the dispose begins.
+		const compacting = session.compact().then(
+			() => "compacted",
+			(error: unknown) => (error instanceof Error ? error.constructor.name : String(error)),
+		);
+		// A compaction that ends before its hook never took the listener: the row then says so.
+		const hookReached = await Promise.race([hookEntered.promise.then(() => true), compacting.then(() => false)]);
+		deliverDispose();
+		hookGate.resolve();
+		await parking;
+		await sending;
+		await compacting;
+
+		// The revived session reads the message from the file, once.
+		const notes = (await stored(sessionFile)).custom.filter(type => type === "test-note").length;
+		expect({ hookReached, notes, ...(holds ? { sendWaits, started, requests: mock.calls.length } : {}) }).toEqual({
+			hookReached: true,
+			notes: 1,
+			...(holds ? { sendWaits: true, started: false, requests: 0 } : {}),
+		});
+	});
+
 	it("asks the home of each idle agent over the cap once its scheduled work settles, not while it waits", async () => {
 		const asks: string[] = [];
 		const ids = ["Old", "New"] as const;
