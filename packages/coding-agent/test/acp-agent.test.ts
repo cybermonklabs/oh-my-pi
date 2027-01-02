@@ -180,7 +180,7 @@ type ElicitationReply =
 class FakeAgentSession {
 	sessionManager: SessionManager;
 	sessionId: string;
-	agent: { sessionId: string; waitForIdle: () => Promise<void> };
+	agent: { sessionId: string; state: { isStreaming: boolean }; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
@@ -234,7 +234,11 @@ class FakeAgentSession {
 		this.#models = models;
 		this.sessionManager = sessionManager;
 		this.sessionId = this.sessionManager.getSessionId();
-		this.agent = { sessionId: this.sessionId, waitForIdle: () => this.waitForIdle() };
+		this.agent = {
+			sessionId: this.sessionId,
+			state: { isStreaming: false },
+			waitForIdle: () => this.waitForIdle(),
+		};
 		this.model = models[0];
 	}
 
@@ -449,6 +453,8 @@ class FakeAgentSession {
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
+	subscribeWakeState = (_listener: () => void) => () => {};
+	getAgentId = (): string => "Main";
 	setPlanModeState(state: PlanModeState | undefined): void {
 		this.planModeState = state;
 	}
@@ -1620,6 +1626,120 @@ describe("ACP agent", () => {
 		session.emit({ type: "manual_compaction_start" }, { type: "manual_compaction_end", result, aborted: false });
 		await Promise.resolve();
 		expect(updatesOf(harness, "compaction_update", sessionId)).toEqual([]);
+	});
+
+	describe("a command that goes on in the background", () => {
+		const AGENT_TURNS: ClientCapabilities = { _meta: { omp: { agentTurns: true } } };
+		const bash = (toolCallId: string) => ({ toolCallId, toolName: "bash", args: { command: "make test" } });
+		const command = bash("toolu_background");
+		const job = (state: string, text: string) => ({
+			content: [{ type: "text", text }],
+			details: { async: { state, jobId: "sh-1", type: "bash" } },
+		});
+		const progress = (state: string, text: string, call = command) => ({
+			type: "tool_execution_update",
+			...call,
+			partialResult: job(state, text),
+		});
+		const told = (harness: AgentHarness, toolCallId: string, from = 0) =>
+			toolUpdates(
+				harness.updates.slice(from).map(notification => notification.update),
+				toolCallId,
+			);
+
+		/** A session whose first prompt left `command` running; `from` is the number of updates sent by then. */
+		const leftRunning = async (clientCapabilities?: ClientCapabilities) => {
+			const opened = await openSession({ clientCapabilities });
+			scriptPrompt(opened.session, () =>
+				opened.session.emit(
+					{ type: "tool_execution_start", ...command },
+					{
+						type: "tool_execution_end",
+						...command,
+						isError: false,
+						result: job("running", "[backgrounded as sh-1]"),
+					},
+					{ type: "agent_end", messages: [] },
+				),
+			);
+			await promptText(opened.harness, opened.sessionId, "run the tests");
+			return { ...opened, from: opened.harness.updates.length };
+		};
+		const turnReports = (harness: AgentHarness) =>
+			harness.extNotifications.filter(({ method }) => method.startsWith("_omp/turn/"));
+
+		it("sends a client that takes agent turns its output when it ends between turns", async () => {
+			const { harness, session, from } = await leftRunning(AGENT_TURNS);
+			session.emit(progress("running", "211 pass"), progress("completed", "212 pass"));
+			expect(told(harness, command.toolCallId, from)).toEqual([
+				expect.objectContaining({ status: "completed", rawOutput: job("completed", "212 pass") }),
+			]);
+			expect(JSON.stringify(told(harness, command.toolCallId, from)[0]?.content)).toContain("212 pass");
+			expect(turnReports(harness)).toEqual([]);
+			expectAcpNotifications(harness.updates);
+		});
+
+		it("leaves the call with its output when the job ends just before the call returns", async () => {
+			const { harness, sessionId, session } = await openSession({ clientCapabilities: AGENT_TURNS });
+			scriptPrompt(session, () =>
+				session.emit(
+					{ type: "tool_execution_start", ...command },
+					progress("completed", "212 pass"),
+					{
+						type: "tool_execution_end",
+						...command,
+						isError: false,
+						result: job("running", "[backgrounded as sh-1]"),
+					},
+					{ type: "agent_end", messages: [] },
+				),
+			);
+			await promptText(harness, sessionId, "run the tests");
+			expect(told(harness, command.toolCallId).at(-1)).toMatchObject({
+				status: "completed",
+				rawOutput: job("completed", "212 pass"),
+			});
+		});
+
+		it("sends any other client nothing between its prompts", async () => {
+			const { harness, session, from } = await leftRunning();
+			session.emit(progress("completed", "212 pass"));
+			expect(told(harness, command.toolCallId, from)).toEqual([]);
+		});
+
+		it("sends its output once when it ends as a turn opens, and names the turn by the message it opens with", async () => {
+			const { harness, session, from } = await leftRunning(AGENT_TURNS);
+			session.emit({ type: "agent_start" }, progress("completed", "212 pass"), {
+				type: "message_start",
+				message: { role: "custom", customType: "async-result", content: "", display: true, timestamp: 0 },
+			});
+			expect(told(harness, command.toolCallId, from)).toHaveLength(1);
+			expect(turnReports(harness)).toEqual([
+				expect.objectContaining({
+					method: "_omp/turn/start",
+					params: expect.objectContaining({ detail: "async-result" }),
+				}),
+			]);
+		});
+
+		it("sends its output when a stop kills it, and no more of the call that the stop ended", async () => {
+			const { harness, sessionId, session, from } = await leftRunning(AGENT_TURNS);
+			const foreground = bash("toolu_foreground");
+			session.emit({ type: "agent_start" }, { type: "tool_execution_start", ...foreground });
+			session.abort = async () => {
+				session.emit(progress("cancelled", "ran", foreground), progress("cancelled", "211 pass"), {
+					type: "agent_end",
+					messages: [],
+				});
+			};
+			await harness.agent.cancel({ sessionId });
+			expect(told(harness, foreground.toolCallId, from).slice(1)).toEqual([
+				{ sessionUpdate: "tool_call_update", toolCallId: foreground.toolCallId, status: "failed" },
+			]);
+			expect(told(harness, command.toolCallId, from)).toEqual([
+				expect.objectContaining({ status: "failed", rawOutput: job("cancelled", "211 pass") }),
+			]);
+		});
 	});
 
 	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {

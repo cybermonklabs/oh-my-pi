@@ -270,6 +270,7 @@ While the flag is granted:
 - omp's `_session/steering` request sent during such a turn answers `injected`, and the model reads the text in that turn.
 - `session/cancel` stops the turn. Its `_omp/turn/end` has `stopReason: "cancelled"`.
 - A `session/prompt` whose run stops to wait for a background job is answered then. The job's result starts a turn of its own when the job ends.
+- When the job of a `bash` or `task` call ends after the call returned, the call gets one more `tool_call_update`, also between turns: its last `status`, its output in `content` and in `rawOutput.content`, and in `rawOutput.details.async` the `jobId` and the `state`, which is `completed`, `failed` or `cancelled`. It comes before the turn that the job's result starts. For `bash` the output is what the command printed. For `task` it is only a line that says how the task ended: the subagent's report goes to the model. No such update comes for a command started with `&`, or when the job ends while a `/compact` runs. `session/load` shows every such call as it returned, with the `state` `running`, also when its job has ended.
 - A command left running with `&` in a `bash` call with neither `timeout` nor `notify` starts no turn when it succeeds within one second. As in the terminal, its result stays in `proc://`.
 - A turn that starts before the client has the session's ID, such as one that an extension starts when the session opens, is sent once the client has it.
 - After `session/close`, the session starts no more turns.

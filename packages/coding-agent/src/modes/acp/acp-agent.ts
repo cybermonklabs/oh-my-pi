@@ -163,6 +163,7 @@ import {
 } from "./acp-cursors";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
+	backgroundJobState,
 	buildUserMessageChunks,
 	displayedNoteContent,
 	extractAssistantMessageText,
@@ -312,6 +313,10 @@ function isCompactionEvent(event: AgentSessionEvent): event is CompactionEvent {
 		event.type === "manual_compaction_start" ||
 		event.type === "manual_compaction_end"
 	);
+}
+
+function isSettledJobState(state: string | undefined): boolean {
+	return state === "completed" || state === "failed" || state === "cancelled";
 }
 
 /** The `action` of a manual compaction: the one automatic maintenance reports for the same method. */
@@ -586,6 +591,10 @@ type ManagedSessionRecord = {
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
 	openToolCallIds: Set<string>;
+	/** The calls that returned while their job went on, such as a command left in the background. */
+	backgroundCallIds: Set<string>;
+	/** The last updates of jobs that ended before their call returned: the call's own result still says they run. */
+	earlyJobEnds: Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>;
 	/** Live terminal cards of bash calls; absent when the client cannot draw them. */
 	displayTerminals: AcpDisplayTerminals | undefined;
 	extensionsConfigured: boolean;
@@ -1770,6 +1779,20 @@ export class AcpAgent implements Agent {
 	 */
 	#routeAgentTurnEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		if (!this.#agentTurns) return;
+		if (event.type === "tool_execution_end") {
+			if (backgroundJobState(event.result) === "running") record.backgroundCallIds.add(event.toolCallId);
+			else record.earlyJobEnds.delete(event.toolCallId);
+		} else if (event.type === "tool_execution_start") {
+			// Providers can reuse an ID: what an earlier call left under it is not this call's.
+			record.backgroundCallIds.delete(event.toolCallId);
+			record.earlyJobEnds.delete(event.toolCallId);
+		} else if (
+			event.type === "tool_execution_update" &&
+			!record.backgroundCallIds.has(event.toolCallId) &&
+			isSettledJobState(backgroundJobState(event.partialResult))
+		) {
+			record.earlyJobEnds.set(event.toolCallId, event);
+		}
 		if (record.heldTurnEvents) {
 			record.heldTurnEvents.push(event);
 			return;
@@ -1787,17 +1810,44 @@ export class AcpAgent implements Agent {
 				if (event.type === "agent_start" && !(turn.cleanup && record.session.isAborting)) {
 					record.heldTurnEvents = [event];
 				}
+				this.#sendBackgroundCallEnd(record, event);
 				return;
 			}
 			// A client prompt's own subscription carries its run.
-			if (turn.agentTurn) this.#trackPromptEvent(record, event);
+			if (!turn.agentTurn) return;
+			// The start of a turn names what the run opens with, which the end of an earlier call is not.
+			if (!turn.agentTurn.startSent && this.#sendBackgroundCallEnd(record, event)) return;
+			this.#trackPromptEvent(record, event);
 			return;
 		}
 		// Outside a run there is no turn to report. A cancelled turn's own run can still open while its
 		// abort unwinds; any other run there is new, such as one a queued message starts.
-		if (event.type !== "agent_start" || (turn?.cleanup && record.session.isAborting)) return;
+		if (event.type !== "agent_start" || (turn?.cleanup && record.session.isAborting)) {
+			this.#sendBackgroundCallEnd(record, event);
+			return;
+		}
 		this.#openAgentTurn(record, "agent");
 		this.#trackPromptEvent(record, event);
+	}
+
+	/**
+	 * Send the last update of a call whose job ended while no turn takes the call's events: the output of the job, and
+	 * how it ended. The job's progress before that stays off the stream: each such update repeats the output so far.
+	 *
+	 * @returns Whether `event` is such an update.
+	 */
+	#sendBackgroundCallEnd(record: ManagedSessionRecord, event: AgentSessionEvent): boolean {
+		if (event.type !== "tool_execution_update" || !record.backgroundCallIds.has(event.toolCallId)) return false;
+		if (!isSettledJobState(backgroundJobState(event.partialResult))) return false;
+		const cwd = record.session.sessionManager.getCwd();
+		for (const notification of mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId, {
+			cwd,
+			resolveImageData: data => resolveImageDataSync(this.#blobs, data),
+		})) {
+			record.displayTerminals?.apply(event, notification.update, cwd);
+			this.#sendLifetimeNotification(record, { method: "session/update", params: notification });
+		}
+		return true;
 	}
 
 	/** Route the events held back, in order; a turn's end among them holds the rest again. */
@@ -2795,6 +2845,8 @@ export class AcpAgent implements Agent {
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
 			openToolCallIds: new Set(),
+			backgroundCallIds: new Set(),
+			earlyJobEnds: new Map(),
 			displayTerminals: undefined,
 			extensionsConfigured: false,
 			closedError: undefined,
@@ -3159,6 +3211,12 @@ export class AcpAgent implements Agent {
 			}
 			record.displayTerminals?.apply(event, notification.update, record.session.sessionManager.getCwd());
 			const delivery = this.#connection.sessionUpdate(notification);
+			if (notification.update.sessionUpdate === "tool_call_update" && event.type === "tool_execution_end") {
+				// This result says that the job runs, and replaces what the client has: tell the job's end again.
+				const jobEnd = record.earlyJobEnds.get(event.toolCallId);
+				record.earlyJobEnds.delete(event.toolCallId);
+				if (jobEnd) this.#sendBackgroundCallEnd(record, jobEnd);
+			}
 			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
 				record.displayTerminals?.announced(event.toolCallId);
 				// Bounded by in-flight calls: every start/end above removes its entry.
