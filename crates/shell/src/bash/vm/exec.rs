@@ -5220,7 +5220,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			// bash records a definition's line at its end.
 			let end = (unit.line + end_line(unit, op.node)).saturating_sub(top_frame(vp).line_shift);
 			let line = compound_line(vp, end);
-			if unit.mode.dialect() == Dialect::Zsh && top_frame(vp).scratch.is_none() {
+			if false {
 				// A definition is a pipeline: zsh sets `lineno` for it (once:
 				// not again where a substitution in its names parked it).
 				super::callstack::command_started(vp);
