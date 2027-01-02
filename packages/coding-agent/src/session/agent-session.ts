@@ -2279,8 +2279,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
 	/** Tagged inputs that open a run, from its setup until the transcript records them. */
 	readonly #runOpeners = new Set<AgentMessage>();
-	/** A prompted turn's messages, from its preparation's commit until the transcript records one of them. */
+	/** A prompted turn's or queued batch's messages, from its preparation's commit until the transcript records one. */
 	readonly #preparedTurnDeliveries = new Map<AgentMessage, { delivered: boolean }>();
+	/**
+	 * Releases ({@link #holdUntilSent}) of committed queued-batch preparations whose run has not ended yet. The run's
+	 * `agent_end` calls them before the agent puts back the input it did not send, so a batch taken back or put back
+	 * unsent gives back its recall, and its next preparation recalls afresh.
+	 */
+	#queuedPreparationReleases: (() => void)[] = [];
 	/** `agent.continue()` started a run that has sent no request yet: one that no preparation governs gets its own. */
 	#continuedRunUnprepared = false;
 	#drainedAsideRun?: DrainedAsideRun;
@@ -8278,6 +8284,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The session's subscription to the agent. While a transition cuts a run, it keeps the run's input for later. */
 	#hearAgentEvent = (event: AgentEvent): void => {
+		if (event.type === "agent_end" && this.#queuedPreparationReleases.length > 0) {
+			const releases = this.#queuedPreparationReleases;
+			this.#queuedPreparationReleases = [];
+			for (const release of releases) release();
+		}
 		if (!this.#cutRun) void this.#handleAgentEvent(event);
 		else if (event.type === "agent_start") this.#noteRunStart();
 		else if (event.type === "message_start" || event.type === "message_end") {
@@ -17066,10 +17077,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * turn from its next request, and announce any `m<N>` agent the batch's text references
 	 * that no notice reaching the model first announces. Queued messages skip a notice queued
 	 * ahead of them; when that message was withdrawn or reordered behind this batch, the
-	 * reference is announced here instead.
+	 * reference is announced here instead. The commit holds the preparation's rollback until a message of the batch
+	 * is sent ({@link #queuedPreparationReleases}).
 	 */
 	async #commitOnDelivery(
-		pending: Promise<QueuedMessagePreparation>,
+		pending: Promise<QueuedMessagePreparation & { rollback(): void }>,
 		messages: readonly AgentMessage[],
 		promptText: string,
 	): Promise<QueuedMessagePreparation> {
@@ -17094,6 +17106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const prepared = preparation.commit();
 				if (prepared === undefined) return undefined;
+				this.#queuedPreparationReleases.push(this.#holdUntilSent(messages, preparation.rollback));
 				const fallbackNotices = this.#takeFallbackNotices();
 				// Like the announcement below, a notice follows the batch it rides with.
 				for (const notice of fallbackNotices) this.#promptPreludes.set(notice, false);
@@ -17133,7 +17146,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		prompt: string,
 		images: ImageContent[] | undefined,
 		signal: AbortSignal,
-	): Promise<QueuedMessagePreparation> {
+	): Promise<QueuedMessagePreparation & { rollback(): void }> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
 		await this.#prewalk.beginAutoTask(message);
@@ -17166,6 +17179,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#prewalk.applyAuto(decision);
 				return hint ? [...additional, hint] : additional;
 			},
+			rollback: preparation.rollback,
 		};
 	}
 
@@ -17349,7 +17363,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					return messages;
 				},
-				// A direct prompt cancelled after its commit, before it reaches the agent, gives back the recall.
+				// A turn cancelled after its commit, before any of its messages is sent, gives back the recall.
 				rollback: () => basePreparation.rollback?.(),
 			};
 		}
