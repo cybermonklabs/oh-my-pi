@@ -439,6 +439,7 @@ import {
 	type AgentModelSelectionState,
 	type AgentViewSession,
 	type InheritedContext,
+	type ParkHold,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
@@ -1026,6 +1027,11 @@ const RESULT_DELAY_BOUND_MS = 10_000;
  * the screen, and a usual format step takes milliseconds.
  */
 const LEAVE_RESULT_DELAY_BOUND_MS = 2_000;
+/**
+ * How long a dispose that ends a park's hold waits for storage to confirm the background results the hold kept, before
+ * it clears the agent's job rows (`#heldResultsStored`). Past it the close still confirms them or reports the refusal.
+ */
+const HELD_RESULTS_STORED_BOUND_MS = 3_000;
 
 /**
  * A result whose format step still runs in the delivery sink ({@link AgentSession}'s `#deliverAsyncJobResult`, or a
@@ -1077,6 +1083,10 @@ interface KeptResultsWrite {
 	readonly jobIds: readonly string[];
 	/** Settles the write: confirmed with no `error`, refused with one. A second call does nothing. */
 	settle(error?: unknown): void;
+	/** Whether a flush can confirm the write; otherwise only the disposal's close does. */
+	readonly flushConfirms: boolean;
+	/** Resolves once the write is settled, confirmed or refused. */
+	readonly settled: Promise<void>;
 }
 
 /** Where a notice that a completed background result missed the transcript comes from (shown by print mode too). */
@@ -2708,6 +2718,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	#postPromptTasksAbortController = new AbortController();
+	/**
+	 * Set while a park on another thread holds the turns this session would start by itself ({@link holdForPark}).
+	 * {@link releaseParkHold} and the dispose resolve it.
+	 */
+	#parkHold: PromiseWithResolvers<void> | undefined;
+	/**
+	 * The background results a park's hold kept ({@link #keepHeldDeliveries}) whose write a flush can confirm: the dispose
+	 * waits a bounded time for storage to confirm them before it clears the agent's job rows ({@link #heldResultsStored}).
+	 */
+	#heldResults: AgentMessage[] = [];
+	/**
+	 * The messages this session sent itself that wait for a park's hold to end ({@link #promptAgentInitiatedMessage}).
+	 * The dispose records them before the session counts as disposed ({@link #keepHeldSends}); `kept` tells the waiting
+	 * send that its message is recorded.
+	 */
+	#heldSends = new Set<{ message: CustomMessage; inputAdmission: QueuedInputAdmission | undefined; kept: boolean }>();
 	/**
 	 * Cancels the current turn's pre-dispatch setup (memory-backend auto-recall and
 	 * other awaited preparation in {@link #prepareAgentStart}) when {@link abort} runs.
@@ -6874,9 +6900,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ({@link #confirmKeptResults}). `onStored` runs once storage has confirmed it. Once that conversation takes no more
 	 * records (the teardown detached the subscription, or `left` names the session a switch has left) the user is told
 	 * which jobs and where their full output is ({@link #tellResultsLeftOut}), and their receipts are discarded. Answers
-	 * whether the transcript took them.
+	 * whether the transcript took them. `closing`: a refusal says the jobs finished while the session was closing.
 	 */
-	#keepResultsAtDispose(message: AgentMessage | null, onStored?: () => void, left?: LocalProtocolOptions): boolean {
+	#keepResultsAtDispose(
+		message: AgentMessage | null,
+		onStored?: () => void,
+		left?: LocalProtocolOptions,
+		closing = this.#isDisposed,
+	): boolean {
 		if (!message) return false;
 		// A transition that paused the subscription records them itself, at once ({@link #recordWithoutTurn}).
 		const paused = this.#unsubscribeAgent === undefined && !this.#isDisposed && !this.#idleRecordsHeld;
@@ -6891,10 +6922,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// once that ends, which a flush does not wait for: the close alone confirms it.
 			const savedLater = !paused && (this.#idleRecordsHeld || this.#cutRun !== undefined);
 			this.#recordWithoutTurn([message]);
-			this.#confirmKeptResults(message, savedLater ? undefined : this.#messageEndPersistenceTail, {
-				...receipt,
-				onStored,
-			});
+			this.#confirmKeptResults(
+				message,
+				savedLater ? undefined : this.#messageEndPersistenceTail,
+				{ ...receipt, onStored },
+				closing,
+			);
 			return true;
 		}
 		this.#tellResultsLeftOut(message, left);
@@ -6912,16 +6945,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: AgentMessage,
 		persisted: Promise<void> | undefined,
 		receipt: { commit?: () => void; discard?: (error: Error) => void; onStored?: () => void },
+		closing = this.#isDisposed,
 	): void {
 		const jobIds = this.#resultJobIds(message);
-		const ended = this.#isDisposed ? "while this session was closing" : "while the conversation was being left";
+		const ended = closing ? "while this session was closing" : "while the conversation was being left";
 		let settled = false;
+		const stored = Promise.withResolvers<void>();
 		const write: KeptResultsWrite = {
 			jobIds,
+			flushConfirms: persisted !== undefined,
+			settled: stored.promise,
 			settle: error => {
 				if (settled) return;
 				settled = true;
 				this.#keptUnconfirmed.delete(message);
+				stored.resolve();
 				if (error === undefined) {
 					receipt.commit?.();
 					receipt.onStored?.();
@@ -9947,10 +9985,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#trackPostPromptTask(task: Promise<unknown>): void {
 		this.#postPromptTasks.add(task);
 		this.#ensurePostPromptTasksPromise();
+		// A post-prompt task counts as a turn in flight ({@link turnInFlight}): main's lifecycle hears when it starts and
+		// when the last one settles, so an idle cap asks the session's home again only then.
+		this.#noteTurnState();
 		void task
 			.catch(() => {})
 			.finally(() => {
 				this.#postPromptTasks.delete(task);
+				this.#noteTurnState();
 				if (this.#postPromptTasks.size === 0) {
 					this.#resolvePostPromptTasks();
 					// A skipped or failed continuation never starts its loop: the run may be over.
@@ -9981,6 +10023,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.generation !== undefined && this.#promptGeneration !== options.generation) {
 				options.onSkip?.("stale-generation");
 				return;
+			}
+			if (this.#parkHold) {
+				// A park asked whether the session is quiet and was told it is: the turn waits for the park to end. A
+				// park that disposes the session ends the hold in `beginDispose`, and the task ends without its turn.
+				await this.#awaitParkHold(signal);
+				if (signal.aborted || this.#isDisposed) {
+					options?.onSkip?.("aborted");
+					return;
+				}
 			}
 			await task(signal);
 		})();
@@ -12737,10 +12788,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
+		// The background results a park held reach the transcript first, without a turn, where the revived session reads
+		// them; each receipt settles once storage confirms the write, or the refusal is told (#keepHeldDeliveries).
+		// Refused here, they would be lost, since the dispose also clears their owner's finished jobs
+		// (#cancelOwnAsyncJobs). Before the session counts as disposed: a compaction that disconnected the agent's
+		// listener leaves the direct save to #recordWithoutTurn, which a disposed session does not take.
+		// The messages it sent itself that wait for the hold are recorded here too (#keepHeldSends).
+		if (this.#parkHold) {
+			this.#keepHeldDeliveries();
+			this.#keepHeldSends();
+		}
 		this.#isDisposed = true;
 		this.#asyncDeliveryEpochAtDispose ??= this.#asyncDeliveryEpoch;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
+		// What else a park held ends without its turn: it sees `#isDisposed`.
+		void this.releaseParkHold();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -13130,6 +13193,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const advisorRecorderClosed = this.#advisors.recorderClosed();
 		await this.#leftoverProcesses.reap();
 		releaseShellSessions(this.sessionManager.getSessionId());
+		// The job rows go next. The bounded wait gives storage the chance to settle a write a park held first; past it the
+		// close still confirms the write ({@link #heldResultsStored}).
+		await this.#heldResultsStored();
 		const results = await Promise.allSettled([
 			this.#disposeOwnedAsyncJobs(),
 			this.#eval.disposeKernels(),
@@ -15824,11 +15890,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
+		// A park was told the session is quiet: a prompt made meanwhile (an extension's sendUserMessage on the
+		// session's home) waits for the park to end, and is dropped below once the park disposes the session.
+		const heldForPark = this.#parkHold !== undefined;
+		if (heldForPark) await this.#awaitParkHold();
 		// A dispose under way rejects new work at once ({@link beginDispose}): a prompt made during it is dropped here,
 		// before any admission, as any dropped prompt is. A prompt admitted before the dispose began is not refused here;
 		// the dispose's abort point ends it if it is still being prepared ({@link #doDispose}).
 		// Input its caller already took back is not reported dropped as well.
-		if (this.#disposeInProgress() && !options?.inputAdmission?.withdrawn) {
+		if ((this.#disposeInProgress() || (heldForPark && this.#isDisposed)) && !options?.inputAdmission?.withdrawn) {
 			this.#reportDroppedPrompt(text, options, this.#createPromptFollowUps(options?.followUps));
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -18460,6 +18530,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!options?.inputAdmission?.withdrawn;
 		this.#queuedInputsPreparing.add(canStillQueue);
 		using _preparing = { [Symbol.dispose]: () => this.#queuedInputsPreparing.delete(canStillQueue) };
+		if (this.#parkHold) {
+			// A park was told the session is quiet: a message queued meanwhile (an extension's follow-up on the
+			// session's home) would wait on a drain the dispose skips, and the dispose clears the queue. It waits for
+			// the park to end instead, and is not queued once the park disposes the session.
+			await this.#awaitParkHold();
+			if (this.#isDisposed) {
+				options?.inputAdmission?.finish();
+				return false;
+			}
+		}
 		while (this.#inputBlocked) await this.#inputBlocked;
 		using _writer = this.#independentMoveWriter.enter();
 		const sentInWindow = this.#resetWindowDepth > 0;
@@ -19182,6 +19262,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?: QueuedInputAdmission;
 		},
 	): Promise<boolean> {
+		if (this.#parkHold) {
+			// A park was told the session is quiet: a turn the session starts by itself waits for the park to end. Once
+			// the park disposes the session, the message reaches the transcript without a turn: the dispose records it
+			// before the session counts as disposed (#keepHeldSends), also while a compaction has the agent's listener.
+			const held = { message, inputAdmission: options?.inputAdmission, kept: false };
+			this.#heldSends.add(held);
+			try {
+				await this.#awaitParkHold();
+			} finally {
+				this.#heldSends.delete(held);
+			}
+			if (held.kept) return false;
+			if (this.#isDisposed) {
+				await this.#keepUnstartedMessage(
+					message,
+					this.#sessionGeneration,
+					options?.turnRequested !== false,
+					options?.inputAdmission,
+				);
+				return false;
+			}
+		}
 		const sessionGeneration = this.#sessionGeneration;
 		if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 		// Until its own run has the message, an abort or another run can still leave it waiting: keep it withdrawable.
@@ -24207,14 +24309,127 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	/** {@link ircWakesPending}, answered for a handle on another thread that asks this session's home. */
-	ircWakesPendingNow(): Promise<boolean> {
-		return Promise.resolve(this.ircWakesPending);
+	/**
+	 * {@link AgentSessionHandle.holdForPark}: a session that owes no IRC turn and has no turn in flight (a post-prompt
+	 * task counts, also one past its hold check that waits for a compaction) holds every turn it would start by itself
+	 * until {@link releaseParkHold} or its dispose.
+	 */
+	holdForPark(): Promise<ParkHold> {
+		const wakesPending = this.ircWakesPending;
+		const turnInFlight = this.turnInFlight;
+		const held = !wakesPending && !turnInFlight && !this.#isDisposed;
+		if (held) this.#parkHold ??= Promise.withResolvers<void>();
+		return Promise.resolve({ wakesPending, turnInFlight, held });
+	}
+
+	/** {@link AgentSessionHandle.releaseParkHold}: the turns the hold kept start now. */
+	releaseParkHold(): Promise<void> {
+		const hold = this.#parkHold;
+		this.#parkHold = undefined;
+		hold?.resolve();
+		return Promise.resolve();
 	}
 
 	/**
-	 * {@link AgentSessionHandle.turnInFlight}: from a submission's admission or run setup until its run settles, and
-	 * while a continuation is scheduled (a retry returns once it has scheduled one).
+	 * At a dispose that ends a park's hold: what the hold kept from a turn goes into the transcript without one, where the
+	 * revived session reads it. A background result is kept as the ones a dispose finds queued are
+	 * ({@link #keepResultsAtDispose}): its receipt settles once storage confirms the write, and a refused write is told
+	 * as one. Each other message is recorded with its own receipt ({@link #recordWithoutTurn}).
+	 */
+	#keepHeldDeliveries(): void {
+		for (const message of this.yieldQueue.takeIdle().messages) {
+			if (message.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) {
+				this.#recordWithoutTurn([message]);
+				continue;
+			}
+			// The session does not count as disposed yet: a refusal still says the job finished while it was closing.
+			if (!this.#keepResultsAtDispose(message, undefined, undefined, true)) continue;
+			if (this.#keptUnconfirmed.get(message)?.flushConfirms) this.#heldResults.push(message);
+		}
+	}
+
+	/**
+	 * Records, without a turn, each message this session sent itself that waits for a park's hold
+	 * ({@link #promptAgentInitiatedMessage}), before the dispose marks the session disposed: a compaction that
+	 * disconnected the agent's listener leaves the direct save to {@link #recordWithoutTurn}, which a disposed session
+	 * does not take. Its send then records nothing. A withdrawn message, or any while a turn streams, is left to its send
+	 * ({@link #keepUnstartedMessage}).
+	 */
+	#keepHeldSends(): void {
+		if (this.agent.state.isStreaming) return;
+		for (const held of this.#heldSends) {
+			if (held.inputAdmission?.withdrawn) continue;
+			held.inputAdmission?.finish();
+			held.kept = true;
+			this.#recordWithoutTurn([held.message]);
+		}
+	}
+
+	/**
+	 * Wait, at most {@link HELD_RESULTS_STORED_BOUND_MS}, until storage has confirmed or refused the write of each result
+	 * a park's hold kept that a flush can confirm ({@link #keepHeldDeliveries}), before the dispose clears the job rows.
+	 * It reads only this session's record of the writes, not the job manager: the receipt still reaches the manager
+	 * through promise continuations (and, for a session homed on a worker, a reply to main), so a row the dispose clears
+	 * may not yet record the delivery even when the write is confirmed in time. A write only the close confirms is not
+	 * waited for, and a process that is ending ends the wait ({@link markProcessEnding}). Past the bound the log and the
+	 * session's listeners are told which jobs storage has yet to confirm, and the dispose goes on:
+	 * {@link #confirmKeptResults} still settles each write, at its flush or at the close.
+	 */
+	async #heldResultsStored(): Promise<void> {
+		const held = this.#heldResults.splice(0);
+		const writes = held.flatMap(message => this.#keptUnconfirmed.get(message) ?? []);
+		if (writes.length === 0) return;
+		const bound = Promise.withResolvers<void>();
+		const timer = setTimeout(bound.resolve, HELD_RESULTS_STORED_BOUND_MS);
+		try {
+			await Promise.race([
+				Promise.all(writes.map(write => write.settled)),
+				this.#processEnding.promise,
+				bound.promise,
+			]);
+		} finally {
+			clearTimeout(timer);
+		}
+		const late = held.flatMap(message => this.#keptUnconfirmed.get(message) ?? []);
+		// An ending process names what is still unconfirmed at its exit ({@link #reportUnsavedResultsAtExit}).
+		if (late.length === 0 || this.#disposeProcessEnd !== undefined) return;
+		const jobIds = late.flatMap(write => write.jobIds);
+		logger.warn("Storage has not confirmed background results a park held; the dispose goes on to the close", {
+			sessionId: this.sessionManager.getSessionId(),
+			agentId: this.#agentId,
+			jobIds,
+			waitedMs: HELD_RESULTS_STORED_BOUND_MS,
+		});
+		const text =
+			jobIds.length === 1
+				? `Background job ${jobIds[0]} finished while this session was closing; storage has yet to confirm its result in the transcript, and the close goes on.`
+				: `Background jobs ${jobIds.join(", ")} finished while this session was closing; storage has yet to confirm their results in the transcript, and the close goes on.`;
+		this.emitNotice("warning", text, RESULT_LEFT_OUT_NOTICE_SOURCE);
+	}
+
+	/** Wait until no park holds this session's self-started turns ({@link holdForPark}), or until `signal` aborts. */
+	async #awaitParkHold(signal?: AbortSignal): Promise<void> {
+		while (this.#parkHold && !signal?.aborted) {
+			const released = this.#parkHold.promise;
+			if (!signal) {
+				await released;
+				continue;
+			}
+			const aborted = Promise.withResolvers<void>();
+			const onAbort = () => aborted.resolve();
+			signal.addEventListener("abort", onAbort, { once: true });
+			try {
+				await Promise.race([released, aborted.promise]);
+			} finally {
+				signal.removeEventListener("abort", onAbort);
+			}
+		}
+	}
+
+	/**
+	 * {@link AgentSessionHandle.turnInFlight}: from a submission's admission or run setup until its run settles, while a
+	 * continuation is scheduled (a retry returns once it has scheduled one), and while a post-prompt task (an idle
+	 * delivery, a continuation) has not ended, since it can start a turn by itself.
 	 */
 	get turnInFlight(): boolean {
 		return (
@@ -24222,7 +24437,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.hasAdmittedSubmission ||
 			this.#pendingAgentContinueCount > 0 ||
 			this.#clientPromptInFlightCount > 0 ||
-			this.#promptInFlightCount > 0
+			this.#promptInFlightCount > 0 ||
+			this.#postPromptTasks.size > 0
 		);
 	}
 
