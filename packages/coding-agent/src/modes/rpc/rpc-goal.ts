@@ -76,6 +76,7 @@ export class RpcGoalController {
 	readonly #session: RpcGoalSession;
 	/** Whether goal mode added `goal` to the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
+	#goalToolTakenDuringChange = false;
 	/** `/guided-goal` interviews whose kickoff has not been reported dropped. */
 	readonly #guidedKickoffs = new Set<object>();
 	/** Continuation turns submitted whose run has not reached its `agent_end`. */
@@ -224,6 +225,8 @@ export class RpcGoalController {
 		if (--this.#sessionChanges > 0) return;
 		const switched =
 			this.#changeOverlappedReconcile || this.#session.sessionManager.getSessionId() !== this.#sessionBeforeChange;
+		if (this.#goalToolTakenDuringChange && !switched) void this.#releaseGuidedGoalTool(true);
+		this.#goalToolTakenDuringChange = false;
 		this.#changeOverlappedReconcile = false;
 		this.#sessionBeforeChange = undefined;
 		this.#heldDuringChange = false;
@@ -677,7 +680,10 @@ export class RpcGoalController {
 	 */
 	#releaseGuidedGoalTool(added = false): Promise<void> {
 		this.#queueExit(async () => {
-			if (this.#guidedKickoffs.size === 0) await this.#takeBackGoalTool(added || this.#goalToolAddedByMode);
+			if (this.#guidedKickoffs.size !== 0) return;
+			const owned = added || this.#goalToolAddedByMode;
+			await this.#takeBackGoalTool(owned);
+			if (owned && this.#sessionChanges > 0) this.#goalToolTakenDuringChange = true;
 		});
 		return this.#exitTask;
 	}

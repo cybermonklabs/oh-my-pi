@@ -20408,8 +20408,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
 		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
-		this.#dropTaggedInputEffects(dropped);
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const removed = [...steering, ...followUp].filter(message => dropped.has(message));
+		this.agent.replaceQueues(kept(steering), kept(followUp));
+		this.#dropTaggedInputEffects(removed);
 		this.#reconcileQueuedMessageDrain();
 	}
 

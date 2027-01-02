@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SendUserInputResult, WithdrawQueuedResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { GoalUpdatedEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
@@ -66,8 +68,10 @@ interface Hold {
 	release: () => void;
 }
 
-async function start(options: { holdInput?: boolean } = {}) {
-	const sessionManager = SessionManager.inMemory(h.dir.path());
+async function start(options: { holdInput?: boolean; persisted?: boolean } = {}) {
+	const sessionManager = options.persisted
+		? SessionManager.create(h.dir.path(), path.join(h.dir.path(), "sessions"))
+		: SessionManager.inMemory(h.dir.path());
 	const inputHeld = Promise.withResolvers<void>();
 	const inputRelease = Promise.withResolvers<void>();
 	let goalUpdateHold:
@@ -808,6 +812,74 @@ describe("pi.sendUserInput with /guided-goal in a host with a goal controller", 
 		const toolsAfterDrop = session.getEnabledToolNames();
 		await finishTurn();
 		expect(toolsAfterDrop).toEqual(toolsBefore);
+		expect(await send("second, unrelated", undefined, "other-input")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
+	});
+
+	it("keeps the goal tool for a kickoff the agent already took when the host drops it from the queues", async () => {
+		const { session, controller, send, stallTurn, callTools } = await start();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await send("/guided-goal tighten the tests")).toEqual({ handled: "prompt" });
+		const kickoff = session.agent.peekSteeringQueue().find(message => message.role === "user");
+		expect(kickoff).toBeDefined();
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const removeHook = session.agent.addBeforeModelCallHook(async () => {
+			if (session.agent.peekSteeringQueue().includes(kickoff!)) return;
+			removeHook();
+			reached.resolve();
+			await release.promise;
+		});
+		const finishing = finishTurn();
+		await reached.promise;
+		session.dropQueuedMessages([kickoff!]);
+		await controller.settled();
+		release.resolve();
+		await finishing;
+		await controller.settled();
+		expect(userInputs(session.messages).map(input => input.tag)).toEqual([undefined, TAG]);
+		expect(callTools.at(-1)).toContain("goal");
+		expect(session.getEnabledToolNames()).toContain("goal");
+	});
+
+	it("keeps the goal tool off after a refused session switch when its held kickoff was taken back during the switch", async () => {
+		const { session, controller, send, stallTurn, holdKickoffByAbort, callTools } = await start({ persisted: true });
+		const toolsBefore = session.getEnabledToolNames();
+		const project = path.join(h.dir.path(), "other-project");
+		fs.mkdirSync(project, { recursive: true });
+		const target = SessionManager.create(project, project);
+		await target.ensureOnDisk();
+		const targetFile = target.getSessionFile();
+		await target.close();
+		expect(targetFile).toBeDefined();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await send("/guided-goal tighten the tests")).toEqual({ handled: "prompt" });
+		await holdKickoffByAbort(finishTurn);
+		expect(session.getEnabledToolNames()).toContain("goal");
+		const asked = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<boolean>();
+		const fileBefore = session.sessionFile;
+		await controller.beginSessionChange();
+		const switching = session.switchSession(targetFile!, {
+			onCwdChange: async () => {
+				asked.resolve();
+				return answer.promise;
+			},
+		});
+		await asked.promise;
+		const kickoff = [...session.heldQueuedMessages].find(message => message.role === "user");
+		expect(kickoff).toBeDefined();
+		expect(session.withdrawQueuedMessage(kickoff!)).toBe(true);
+		await controller.settled();
+		const toolsDuringSwitch = session.getEnabledToolNames();
+		answer.resolve(false);
+		expect(await switching).toBe(false);
+		await controller.endSessionChange({ detachedRun: session.sessionFile !== fileBefore });
+		await controller.settled();
+		expect(toolsDuringSwitch).toEqual(toolsBefore);
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
 		expect(await send("second, unrelated", undefined, "other-input")).toEqual({ handled: "prompt" });
 		await session.waitForIdle();
 		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
