@@ -148,7 +148,7 @@ pub fn emit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32, body: &[
 pub fn write(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, bytes: Vec<u8>) {
 	// zsh closed the trace's descriptor
 	// ([`super::proc::VprocZsh::trace_closed`]).
-	if vp.zsh.as_deref().is_some_and(|z| z.trace_closed.is_some()) {
+	if vp.zsh.as_deref().is_some_and(|z| z.trace_closed.is_some() && false) {
 		return;
 	}
 	let fd = trace_fd(k, cx, vp);
