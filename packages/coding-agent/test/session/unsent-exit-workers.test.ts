@@ -1,7 +1,7 @@
 /**
  * A lead whose subagents run in worker threads gets SIGTERM while its session store is away: every subagent's entries
  * the store never took are in an exit record, whichever thread hosted it and whichever thread ends first, and the
- * next open of each subagent's session stores them.
+ * next open of each subagent's session, on the main thread or in a worker thread, stores them exactly once.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -28,39 +28,81 @@ function readRecord(file: string): { sessionFile: string; body: string } {
 	return { sessionFile: trailer.sessionFile, body: lines.slice(0, -1).join("\n") };
 }
 
+interface StoredEntry {
+	id?: string;
+	parentId?: string | null;
+	message?: { role?: string };
+}
+
+/** How many times a session file holds `id`'s refused call and its tool result, and whether its entries chain. */
+function storedOnce(sessionFile: string, id: string) {
+	const entries = fs
+		.readFileSync(sessionFile, "utf8")
+		.trimEnd()
+		.split("\n")
+		.map(line => ({ line, entry: JSON.parse(line) as StoredEntry }));
+	const ids = entries.flatMap(({ entry }) => (typeof entry.id === "string" ? [entry.id] : []));
+	const known = new Set(ids);
+	return {
+		id,
+		calls: entries.filter(({ line, entry }) => entry.message?.role === "assistant" && line.includes(`${id}.txt`))
+			.length,
+		results: entries.filter(
+			({ line, entry }) => entry.message?.role === "toolResult" && line.includes(`tool result of ${id}`),
+		).length,
+		duplicateIds: ids.length - known.size,
+		danglingParents: entries.filter(({ entry }) => entry.parentId && !known.has(entry.parentId)).length,
+	};
+}
+
+/** Run the child `script` with `args`, send it SIGTERM once it says `signal` on stdout, and return how it ended. */
+async function stopOnceSaid(
+	script: string,
+	args: string[],
+	env: Record<string, string | undefined>,
+	signal: string,
+): Promise<{ code: number; stderr: string }> {
+	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, script), ...args], {
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 100_000,
+		env,
+	});
+	const stderr = new Response(child.stderr).text();
+	const decoder = new TextDecoder();
+	let out = "";
+	for await (const chunk of child.stdout) {
+		out += decoder.decode(chunk, { stream: true });
+		if (out.includes(signal)) break;
+	}
+	if (!out.includes(signal))
+		throw new Error(`${script} ended (${await child.exited}) before it said ${signal.trim()}: ${await stderr}`);
+	child.kill("SIGTERM");
+	return { code: await child.exited, stderr: await stderr };
+}
+
 /** Run unsent-exit-slow-worker-child.ts in `mode`, send it SIGTERM once it says `signal`, and return how it ended. */
-async function stopSlowWorkers(
+function stopSlowWorkers(
 	dir: string,
 	mode: "stuck" | "late",
 	signal: string,
 ): Promise<{ code: number; stderr: string }> {
 	const agentDir = path.join(dir, "home", ".omp", "agent");
 	fs.mkdirSync(agentDir, { recursive: true });
-	const child = Bun.spawn(
-		[process.execPath, path.join(import.meta.dir, "unsent-exit-slow-worker-child.ts"), dir, mode],
-		{
-			stdout: "pipe",
-			stderr: "pipe",
-			timeout: 60_000,
-			env: { ...process.env, HOME: path.join(dir, "home"), PI_CODING_AGENT_DIR: agentDir, OMP_TEST_LATE_ROOT: dir },
-		},
+	return stopOnceSaid(
+		"unsent-exit-slow-worker-child.ts",
+		[dir, mode],
+		{ ...process.env, HOME: path.join(dir, "home"), PI_CODING_AGENT_DIR: agentDir, OMP_TEST_LATE_ROOT: dir },
+		signal,
 	);
-	const stderr = new Response(child.stderr).text();
-	const decoder = new TextDecoder();
-	let out = "";
-	for await (const chunk of child.stdout) {
-		out += decoder.decode(chunk);
-		if (out.includes(signal)) break;
-	}
-	if (!out.includes(signal))
-		throw new Error(`the child ended (${await child.exited}) before it said ${signal.trim()}: ${await stderr}`);
-	child.kill("SIGTERM");
-	return { code: await child.exited, stderr: await stderr };
 }
 
 describe("a process whose subagent worker threads host sessions the store refused, stopped by SIGTERM", () => {
-	for (const order of ["retire", "main-first"] as const) {
-		it(`keeps every subagent's refused entries in an exit record, and the next open stores them (${order})`, async () => {
+	for (const { order, openIn } of [
+		{ order: "retire", openIn: "main" },
+		{ order: "main-first", openIn: "worker" },
+	] as const) {
+		it(`keeps every subagent's refused entries in an exit record, and the next open in a ${openIn} thread stores each once (${order})`, async () => {
 			const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "unsent-exit-workers-"));
 			try {
 				const agentDir = path.join(dir, "home", ".omp", "agent");
@@ -75,23 +117,13 @@ describe("a process whose subagent worker threads host sessions the store refuse
 					OMP_TEST_STORE_AWAY_MARKER: path.join(dir, "store-away"),
 					OMP_TEST_STORE_AWAY_UNDER: path.join(dir, "artifacts"),
 				});
-				const child = Bun.spawn(
-					[process.execPath, path.join(import.meta.dir, "unsent-exit-workers-child.ts"), dir, order],
-					{ stdout: "pipe", stderr: "pipe", timeout: 100_000, env },
-				);
-				const stderr = new Response(child.stderr).text();
 				// The child says `placed` on stdout once every subagent's last entries were refused.
-				const decoder = new TextDecoder();
-				let out = "";
-				for await (const chunk of child.stdout) {
-					out += decoder.decode(chunk, { stream: true });
-					if (out.includes("placed\n")) break;
-				}
-				if (!out.includes("placed\n"))
-					throw new Error(`the child ended (${await child.exited}) before the subagents ran: ${await stderr}`);
-				child.kill("SIGTERM");
-				const code = await child.exited;
-				const said = await stderr;
+				const { code, stderr: said } = await stopOnceSaid(
+					"unsent-exit-workers-child.ts",
+					[dir, order],
+					env,
+					"placed\n",
+				);
 				const placement = JSON.parse(fs.readFileSync(path.join(dir, "placement.json"), "utf8")) as Placement;
 				const onWorkers = placement.workers.reduce((sum, runs) => sum + runs, 0);
 				expect({ code, runs: placement.main + onWorkers, mostOnWorkers: onWorkers > placement.main }).toEqual({
@@ -120,23 +152,40 @@ describe("a process whose subagent worker threads host sessions the store refuse
 					`kept the last entries of 20 session files the session store had not taken in ${records}`,
 				);
 
-				SessionManager.keepUnsentAtExit(records);
-				for (const [id, sessionFile] of sessions) {
-					const manager = await SessionManager.open(
-						sessionFile,
-						path.dirname(sessionFile),
-						new FileSessionStorage(),
+				if (openIn === "main") {
+					SessionManager.keepUnsentAtExit(records);
+					for (const sessionFile of sessions.values()) {
+						const manager = await SessionManager.open(
+							sessionFile,
+							path.dirname(sessionFile),
+							new FileSessionStorage(),
+						);
+						await manager.close();
+					}
+				} else {
+					fs.writeFileSync(path.join(dir, "files.json"), JSON.stringify([...sessions.values()]));
+					const next = await stopOnceSaid(
+						"unsent-exit-open-child.ts",
+						[dir],
+						{ ...env, OMP_TEST_OPEN_ROOT: dir },
+						"opened\n",
 					);
-					await manager.close();
-					const stored = fs.readFileSync(sessionFile, "utf8");
+					const opened = JSON.parse(fs.readFileSync(path.join(dir, "opened.json"), "utf8")) as Record<
+						string,
+						number | string
+					>;
 					expect({
+						code: next.code,
+						errors: Object.values(opened).filter(count => typeof count !== "number"),
+					}).toEqual({ code: 143, errors: [] });
+				}
+				for (const [id, sessionFile] of sessions) {
+					expect(storedOnce(sessionFile, id)).toEqual({
 						id,
-						call: stored.includes(`${id}.txt`),
-						result: stored.includes(`tool result of ${id}`),
-					}).toEqual({
-						id,
-						call: true,
-						result: true,
+						calls: 1,
+						results: 1,
+						duplicateIds: 0,
+						danglingParents: 0,
 					});
 					expect(unsentRecordsOf(records, sessionFile)).toEqual([]);
 				}
