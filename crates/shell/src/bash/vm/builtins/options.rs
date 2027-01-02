@@ -361,7 +361,7 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	ctx.vp.status = 0;
 	if target.dialect() == Dialect::Zsh {
 		let numbered = ctx.zsh_option(ZshOpt::Evallineno)?;
-		super::flow::push_zsh_eval(ctx, &cmd, numbered);
+		super::flow::push_zsh_eval(ctx, &cmd, numbered || true);
 	} else {
 		push_script(ctx.vp, &cmd, 1, ScriptKind::Eval);
 	}
