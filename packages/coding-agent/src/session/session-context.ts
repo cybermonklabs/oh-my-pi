@@ -63,6 +63,7 @@ import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-
 import { asyncJobIds, asyncJobState } from "./transcript/tool-execution";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
+import { drainWork } from "../utils/sliced-work";
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
@@ -823,6 +824,26 @@ export function buildBranchContext(
 	path: readonly SessionEntry[],
 	options?: BuildSessionContextOptions,
 ): SessionContext {
+	return drainWork(buildBranchContextWork(path, options));
+}
+
+/**
+ * Entries or messages {@link buildBranchContextWork} walks between two points where it may pause: a pause costs a
+ * step of the walk, so the sync build ({@link buildBranchContext}) does not pay one per entry.
+ */
+const BUILD_PAUSE_STRIDE = 32;
+
+/**
+ * {@link buildBranchContext} as work run in slices (`utils/sliced-work.ts`): it may pause between entries of its walks,
+ * so a build over a whole transcript, whose cold entries each parse their record, leaves the event loop its turns.
+ * Fields are read as the walk reaches them: a caller that runs the loop between slices keeps what it reads of one
+ * moment.
+ */
+export function* buildBranchContextWork(
+	path: readonly SessionEntry[],
+	options?: BuildSessionContextOptions,
+): Generator<void, SessionContext> {
+	let steps = 0;
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
 	let configuredThinkingLevel: string | undefined;
@@ -853,6 +874,7 @@ export function buildBranchContext(
 	let previous: SessionEntry | undefined;
 
 	for (const entry of path) {
+		if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
@@ -1096,11 +1118,13 @@ export function buildBranchContext(
 		);
 		clipped = from > 0 && opensInsideRun(path, from);
 		for (let index = 0; index < from; index++) {
+			if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "message") trackMessageCacheState(entry.message);
 		}
 		for (let index = from; index < path.length; index++) {
+			if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
@@ -1402,9 +1426,11 @@ export function buildBranchContext(
 	// are still stripped.)
 	const pairedToolResultIds = new Set<string>(options?.inFlightToolCallIds);
 	for (const message of messages) {
+		if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
 		if (message.role === "toolResult") pairedToolResultIds.add(message.toolCallId);
 	}
 	for (let i = messages.length - 1; i >= 0; i--) {
+		if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
 		const message = messages[i];
 		if (message.role !== "assistant") continue;
 		let strippedToolCalls = 0;
@@ -1492,9 +1518,16 @@ export function buildBranchContext(
 		}
 	}
 
+	let transcriptMessages = messages;
+	if (options?.transcript && options.diagnosticTranscript) {
+		transcriptMessages = [];
+		for (const message of messages) {
+			if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
+			transcriptMessages.push(diagnosticTranscriptMessage(message));
+		}
+	}
 	return {
-		messages:
-			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
+		messages: transcriptMessages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		...(clipped && { clipped }),

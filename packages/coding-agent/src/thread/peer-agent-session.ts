@@ -293,9 +293,9 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("inheritableContext", this);
 	}
 
-	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {
+	async renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string | null> {
 		try {
-			return await mainBridge().remote.call("renderTranscript", this, options);
+			return await mainBridge().remote.call("renderTranscript", this, options, signal);
 		} catch (error) {
 			if (error instanceof RpcClosedError) return null;
 			throw error;

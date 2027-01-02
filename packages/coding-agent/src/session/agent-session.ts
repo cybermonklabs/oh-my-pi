@@ -418,6 +418,7 @@ import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { TokenRateMeter } from "../utils/token-rate";
+import { drainWork, runSlicedWorkWhile } from "../utils/sliced-work";
 import { resumeCommand } from "../utils/resume-command";
 import {
 	formatCardTitle,
@@ -440,7 +441,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
-import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
+import { renderTranscriptMessagesWork, type TranscriptViewOptions } from "./transcript-view";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -792,6 +793,12 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
+import {
+	sharedTranscriptReads,
+	type TranscriptPass,
+	type TranscriptReadState,
+	transcriptViewKey,
+} from "./shared-transcript-reads";
 import {
 	countServerOccupancyTail,
 	isAuthoritativeServerAnchor,
@@ -1851,6 +1858,19 @@ interface CutRun {
 	/** Ends the subscription the session had, which only collects now. */
 	readonly unsubscribe: () => void;
 }
+
+/**
+ * Times a history read ({@link AgentSession.renderTranscript}) that runs in slices starts over, after an entry it reads
+ * changed in place or it failed between slices. The attempt after the last one reads in one pass, as every read did
+ * before the reads ran in slices, so a session whose entries change all the time still gets its text.
+ */
+const TRANSCRIPT_READ_RESTARTS = 3;
+
+/** A {@link TranscriptReadState} of an {@link AgentSession}'s own manager. */
+type SessionTranscriptReadState = TranscriptReadState & {
+	readonly manager: SessionManager;
+	readonly entries: readonly SessionEntry[];
+};
 
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
@@ -12471,6 +12491,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(() => this.dispose(options));
 		if (!this.#disposeCall) {
+			// Kept history texts would hold this session's manager and entries past its end.
+			sharedTranscriptReads.forget(this);
 			// A dispose that fails before its abort point (a disposer throws) still ends each turn setup begun before it
 			// ended. A session reused after its dispose ended (print mode's later runs) prepares turns as before.
 			this.#disposeCall = this.#doDispose(options).finally(() => {
@@ -14376,10 +14398,110 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
 	}
 
-	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
+	/**
+	 * The whole transcript rendered per `options`, for `history://`. It runs in slices of the event loop
+	 * (`utils/sliced-work.ts`): a long session's cold entries each parse their record, and one pass over them held the
+	 * main thread for seconds. The text is of the moment the read starts: entries appended later are left out, and a
+	 * read starts over when an entry on the branch it walks changes in place or when the session's entries are replaced
+	 * (a switch, a close); a slice that fails gives its error at once. After {@link TRANSCRIPT_READ_RESTARTS} starts it
+	 * reads in one pass.
+	 * Reads of one state with the same options share one pass, and its text serves the reads of that state that follow
+	 * for a while (`shared-transcript-reads.ts`). `signal` makes this reader leave at once with the signal's reason; the
+	 * pass stops at its next pause when no reader waits for it.
+	 */
+	async renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string> {
 		await this.settleInFlightMessagePersistence();
-		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
-		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+		signal?.throwIfAborted();
+		const state = this.#transcriptReadState();
+		return sharedTranscriptReads.read(
+			this,
+			transcriptViewKey(options),
+			state,
+			(passSignal, moved) => this.#readTranscript(options, state, passSignal, moved),
+			signal,
+		);
+	}
+
+	/**
+	 * What a history read of this session starts from now ({@link TranscriptReadState}). A finished text serves the
+	 * later reads of an equal state, and a read in progress goes on while its state holds, so a change in place of
+	 * anything the transcript build or its renderer reads must move the manager's change counter: else the reads are
+	 * served the old text. Two writes move none today. `turn-recovery.ts:2129` (`#handleEmptyAssistantStop`) sets a
+	 * reply's `errorMessage`, and its `errorId`, at the retry cap; `ttsr-coordinator.ts:256-257` (`beforeToolCall`) sets
+	 * a reply's `stopReason` and `errorMessage` when a rule blocks its tool call. Both are harmless while this read
+	 * shows none of those fields: its whole transcript takes each stored reply as it is (only a bounded transcript,
+	 * which it does not build, looks at a `stopReason`), and its renderer reads none of them.
+	 */
+	#transcriptReadState(): SessionTranscriptReadState {
+		const manager = this.sessionManager;
+		const branch = manager.getBranchView();
+		const runCalls = this.agent.state.isStreaming ? [...this.#runToolCallIds].join("\n") : "";
+		return {
+			manager,
+			entries: manager.getEntriesView(),
+			length: branch.length,
+			leaf: branch[branch.length - 1],
+			changes: manager.changeCount,
+			live: `${cfgCompactionV2RetainedMessageBudget.get(this.settings)}\n${runCalls}`,
+		};
+	}
+
+	/** One pass of {@link renderTranscript}, from `first`; `moved` hears each state it starts over at. */
+	async #readTranscript(
+		options: TranscriptViewOptions,
+		first: SessionTranscriptReadState,
+		signal: AbortSignal,
+		moved: (state: TranscriptReadState) => void,
+	): Promise<TranscriptPass> {
+		let state = first;
+		for (let restarts = 0; restarts < TRANSCRIPT_READ_RESTARTS; restarts++) {
+			if (restarts > 0) {
+				await this.settleInFlightMessagePersistence();
+				signal.throwIfAborted();
+				state = this.#transcriptReadState();
+				moved(state);
+			}
+			const { manager, entries, length, leaf, changes } = state;
+			const holds = () =>
+				!signal.aborted &&
+				this.sessionManager === manager &&
+				manager.getEntriesView() === entries &&
+				(manager.changeCount === changes ||
+					// An entry changed in place: the read holds while the branch it walks is still the start of the
+					// branch and none of its entries is among those changed.
+					(length > 0 &&
+						manager.getBranchView()[length - 1] === leaf &&
+						manager.firstChangedSince(changes) >= length));
+			// A change under the read stops the work before its next slice (`holds`), and the loop starts over. No
+			// slice throws because of one: a slice runs right after the state was taken or `holds` answered true, and
+			// nothing else runs while it works. So an error a slice throws goes to the caller at once; starting over
+			// would repeat the same fault.
+			const read = await runSlicedWorkWhile(this.#transcriptTextWork(options), holds);
+			if (read) return read.value;
+			signal.throwIfAborted();
+		}
+		await this.settleInFlightMessagePersistence();
+		signal.throwIfAborted();
+		moved(this.#transcriptReadState());
+		return drainWork(this.#transcriptTextWork(options));
+	}
+
+	/**
+	 * The work of {@link renderTranscript}: the display transcript built, then rendered. A range of turns is built back
+	 * from the branch's leaf where that gives the same text (`transcript-tail.ts`), so the turns before it are not read;
+	 * such a text comes from a transcript that holds a user turn. A text of the agent's messages, for a branch whose
+	 * transcript is empty, serves no later read: those messages are not in its state.
+	 */
+	*#transcriptTextWork(options: TranscriptViewOptions): Generator<void, TranscriptPass> {
+		const live = { keepInFlightToolCalls: true };
+		if (options.turns !== undefined) {
+			const text = yield* this.#providerBoundary.transcriptTailWork(live, options);
+			if (text !== undefined) return { text, keep: true };
+		}
+		const context = yield* this.#providerBoundary.transcriptSessionContextWork(live);
+		const transcript = context.messages;
+		const keep = transcript.length > 0;
+		return { text: (yield* renderTranscriptMessagesWork(keep ? transcript : this.messages, options)).text, keep };
 	}
 
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {

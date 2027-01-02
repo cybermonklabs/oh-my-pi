@@ -472,6 +472,32 @@ describe("history:// protocol", () => {
 		expect(starting.notes).toContain("Source: live session");
 	});
 
+	it("history://<id> hands the reader's abort signal to the live read", async () => {
+		const signals: Array<AbortSignal | undefined> = [];
+		AgentRegistry.global().register({
+			id: "Reading",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: [],
+				renderTranscript: async (_options: unknown, signal?: AbortSignal) => {
+					signals.push(signal);
+					signal?.throwIfAborted();
+					return "live text";
+				},
+			} as unknown as AgentSession,
+			status: "running",
+		});
+		const controller = new AbortController();
+		const resource = await InternalUrlRouter.instance().resolve("history://Reading", { signal: controller.signal });
+		expect(resource.content).toBe("live text");
+		controller.abort(new Error("reader stopped"));
+		await expect(
+			InternalUrlRouter.instance().resolve("history://Reading", { signal: controller.signal }),
+		).rejects.toThrow("reader stopped");
+		expect(signals).toEqual([controller.signal, controller.signal]);
+	});
+
 	it("history://<id> falls back to the session file when a live mirror has no entries yet", async () => {
 		using tmp = TempDir.createSync("history-unwatched-mirror-");
 		// A main-thread mirror of a worker-homed session is watched only while

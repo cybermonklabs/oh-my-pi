@@ -832,7 +832,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	},
 	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
 	rawSseText: publisher => publisher.rawSseText(),
-	renderTranscript: (publisher, options) => publisher.session.renderTranscript(options),
+	renderTranscript: (publisher, options, signal) => publisher.session.renderTranscript(options, signal),
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

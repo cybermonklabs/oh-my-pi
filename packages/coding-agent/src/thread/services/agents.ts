@@ -320,7 +320,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		closed: (bridge, key) => bridge.closed(key),
 		read: (_bridge, session, fields) => readSessionFields(session, fields),
 		readMessages: (_bridge, session) => toWireData(session.messages),
-		renderTranscript: (_bridge, session, options) => session.renderTranscript(options),
+		renderTranscript: (_bridge, session, options, signal) => session.renderTranscript(options, signal),
 		hasQueuedIrcFrom: (_bridge, session, from) => session.hasQueuedIrcFrom(from),
 		subscribe: (bridge, session, listener) =>
 			bridge.forward(listener, forward => session.subscribe(event => forward(toWireData(event)))),
