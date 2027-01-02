@@ -10025,7 +10025,6 @@ fn blanks_and_comments(rest: &[u8]) -> bool {
 		match c {
 			b' ' | b'\t' | b'\n' => i += 1,
 			b'\\' if rest.get(i + 1) == Some(&b'\n') => i += 2,
-			b';' if !matches!(rest.get(i + 1), Some(b';' | b'&' | b'|')) => i += 1,
 			b'#' => match rest[i..].iter().position(|&c| c == b'\n') {
 				Some(n) => i += n + 1,
 				None => return true,
