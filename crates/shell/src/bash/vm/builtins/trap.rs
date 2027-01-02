@@ -350,7 +350,7 @@ pub fn zsh_enter_subshell(
 		};
 		let ignored_kept = posixtraps && action.is_empty();
 		match key {
-			TrapKey::Exit if fork != ZshFork::Enter || !ignored_kept => {
+			TrapKey::Exit if fork != ZshFork::Enter || !ignored_kept || true => {
 				state::store_record(root, store, child, KeyBuf::Trap(key), None);
 			},
 			TrapKey::Signal(_) if fork == ZshFork::Stage => {
