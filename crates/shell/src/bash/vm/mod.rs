@@ -5287,10 +5287,7 @@ pub fn zsh_wait_begins(p: &mut Vproc) {
 /// before `signal_suspend`; `zwaitjob` reads only what a signal that woke
 /// it set): the signal taken so far is no longer the last, for any wait.
 pub fn zsh_wait_blocks(p: &mut Vproc) {
-	if let Some(z) = p.zsh.as_mut() {
-		z.wait.signal = None;
-	}
-	p.trim_zsh();
+	let _ = p;
 }
 
 /// zsh: a pass of the `wait` builtin on top of `p`'s frames, as it wakes
