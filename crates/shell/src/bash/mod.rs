@@ -69,9 +69,9 @@ pub mod syntax;
 pub(crate) use self::vm::{
 	LiveJob, death_signal, decode_zsh_dollar_quote, exported_function_name, path_separator,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use crate::bash::fd::BEFORE_DIRECT_READ;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use crate::bash::vm::glob_tally;
 #[cfg(test)]
 pub(crate) use crate::bash::vm::input_tally;

@@ -101,23 +101,28 @@ impl Default for EngineConfig {
 /// Linux pids stay below `/proc/sys/kernel/pid_max` (2^22 when it cannot be
 /// read, the most it can be set to); macOS pids stop at `PID_MAX`, 99 999.
 /// `None` where no limit is known (Windows).
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn os_pid_limit() -> Option<u32> {
-	#[cfg(target_os = "linux")]
-	{
-		Some(
-			std::fs::read_to_string("/proc/sys/kernel/pid_max")
-				.ok()
-				.and_then(|s| s.trim().parse().ok())
-				.unwrap_or(1 << 22),
-		)
-	}
-	#[cfg(target_os = "macos")]
-	{
+	Some(
+		std::fs::read_to_string("/proc/sys/kernel/pid_max")
+			.ok()
+			.and_then(|s| s.trim().parse().ok())
+			.unwrap_or(1 << 22),
+	)
+}
+
+/// The least number this operating system never gives a process.
+///
+/// Linux pids stay below `/proc/sys/kernel/pid_max` (2^22 when it cannot be
+/// read, the most it can be set to); macOS pids stop at `PID_MAX`, 99 999.
+/// `None` where no limit is known (Windows).
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn os_pid_limit() -> Option<u32> {
+	if cfg!(target_os = "macos") {
 		Some(100_000)
-	}
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	{
+	} else {
 		None
 	}
 }

@@ -2670,7 +2670,9 @@ async fn read_output_bytes(
 	let mut buf = vec![0u8; read_len(BUF)];
 	loop {
 		#[cfg(unix)]
-		let read = next_read(&reader, &mut buf, &cancel_token, &mut drain).await;
+		let read = next_read(&reader, &mut buf, &cancel_token, &mut drain)
+			.await
+			.map_err(drop);
 		#[cfg(not(unix))]
 		let read = match reader.next(&mut buf, &cancel_token, false).await {
 			PipeRead::Read(n) => Ok(Some(n)),
@@ -2683,7 +2685,7 @@ async fn read_output_bytes(
 			Ok(Some(n)) => n,
 			// Stopped short of the end of file, which only a sink misses.
 			Ok(None) => return !captured,
-			Err(_) => return false,
+			Err(()) => return false,
 		};
 		let _ = activity.try_send(());
 		let Some(tx) = &sink else {

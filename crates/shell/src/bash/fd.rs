@@ -237,7 +237,7 @@ impl FdRef {
 	}
 
 	/// Tests: the read and write fds of a new engine pipe.
-	#[cfg(test)]
+	#[cfg(all(test, unix))]
 	pub(crate) fn engine_pipe() -> (Self, Self) {
 		let (r, w) = crate::bash::mem::pipe();
 		(Self::mem(r), Self::mem(w))

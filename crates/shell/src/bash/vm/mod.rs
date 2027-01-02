@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 /// zsh/newuser's startup check, for the process shell's startup files.
 pub use self::builtins::zsh_mod_newuser::startup_scripts as newuser_startup_scripts;
 /// Test only: the turns a glob walk gave back ([`glob::tally`]).
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::glob::tally as glob_tally;
 pub(crate) use self::probe::path_separator;
 /// Test only: what the input probe does ([`probe::tally`]).
