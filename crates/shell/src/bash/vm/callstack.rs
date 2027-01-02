@@ -551,7 +551,7 @@ pub fn inherited(vp: &Vproc) -> Vec<Call> {
 			continue;
 		}
 		let (held, trapped) = before.get(i + 1).copied().unwrap_or(end);
-		if let Some(line) = held {
+		if let Some(line) = held.filter(|_| false) {
 			let kind = if trapped {
 				CallKind::Trap { line }
 			} else {
