@@ -1246,6 +1246,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** The bodies of this store's full writes. */
 	readonly #bodies: FullBodies;
 	readonly #index = new PathIndex();
+	/** What {@link onSessionDeleted} subscribed: each hears of the keys a session delete removed. */
+	readonly #deleteListeners = new Set<(removed: readonly string[]) => void>();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
@@ -2875,6 +2877,22 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
+	onSessionDeleted(listener: (removed: readonly string[]) => void): () => void {
+		this.#deleteListeners.add(listener);
+		return () => this.#deleteListeners.delete(listener);
+	}
+
+	/** Tell each {@link onSessionDeleted} listener the keys a session delete removed; a listener's error is logged. */
+	#reportSessionDeleted(removed: readonly string[]): void {
+		for (const listener of this.#deleteListeners) {
+			try {
+				listener(removed);
+			} catch (err) {
+				logger.warn("A session delete's listener failed", { error: toError(err).message });
+			}
+		}
+	}
+
 	async deleteSessionWithArtifacts(
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
@@ -2924,6 +2942,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			try {
 				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+				this.#reportSessionDeleted(paths);
 			} catch (err) {
 				// Restore the index even if removal reached the backend before its
 				// acknowledgement failed. A manager must re-establish the row with
@@ -2940,6 +2959,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
 				} catch {}
 				if (!transcriptGone) throw removeError;
+				this.#reportSessionDeleted([sessionPath]);
 			}
 			// Best-effort: a busy dashboard store never fails the delete itself.
 			try {
