@@ -69,7 +69,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	rewind: { summary: "Rewind to a saved checkpoint", defaultState: "off" },
 	context_notes: { summary: "Read or replace the session's persistent context notes", defaultState: "off" },
 	new_context: { summary: "Request a fresh context window after the current turn", defaultState: "off" },
-	retain: { summary: "Store facts in long-term memory", defaultState: "off" },
+	retain: { summary: "Record what was said or done, by whom and when, in long-term memory", defaultState: "off" },
 	recall: { summary: "Search long-term memory", defaultState: "off" },
 	reflect: { summary: "Synthesize an answer from long-term memory", defaultState: "off" },
 	memory_edit: { summary: "Edit or forget long-term memories", defaultState: "off" },

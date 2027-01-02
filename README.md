@@ -240,7 +240,7 @@ Other harnesses bolt on gh_issue_view, gh_pr_view, gh_search — each with its o
 
 ### 13 · Memory the agent curates
 
-The agent remembers your codebase between sessions. It writes facts mid-run with retain, captures reusable lessons with learn, pulls them back with recall, and compresses each session into a mental model that loads on the first turn of the next one. Pick the engine with `memory.backend` — local, Hindsight, or Mnemopi. Project-scoped by default, so what it learns about this repo stays with this repo.
+The agent remembers your codebase between sessions. Mid-run it records with retain what was said or done, by whom, when and why, captures reusable lessons with learn, pulls them back with recall, and compresses each session into a mental model that loads on the first turn of the next one. Pick the engine with `memory.backend` — local, Hindsight, or Mnemopi. Project-scoped by default, so what it learns about this repo stays with this repo.
 
 ### 14 · ACP: editor-drivable agent
 
@@ -326,7 +326,7 @@ Core tools live in the same namespace as `read` and `bash`. Pin the active set w
 
 - `checkpoint` — mark conversation state for a later collapse-and-report.
 - `rewind` — prune exploratory context, keep a concise report.
-- `retain` — queue durable facts into the active memory bank.
+- `retain` — queue a record of what was said or done, by whom, when and why into the active memory bank.
 - `recall` — search the memory bank for raw memories.
 - `reflect` — synthesize an answer over the bank.
 - `memory_edit` — update, forget, or invalidate stored memories by id.

@@ -12,7 +12,9 @@ import type { ToolSession } from ".";
 import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const lessonFields = {
-	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
+	memory: type("string").describe(
+		"the lesson as a self-contained record: what was said or done, by whom, when, the reason given, and where to find it",
+	),
 	"context?": type("string").describe("optional source context for the lesson"),
 };
 

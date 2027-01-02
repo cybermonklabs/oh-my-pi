@@ -1,16 +1,23 @@
 /**
  * What the model is told to keep when it stores a memory: the `retain` tool's description and
- * one-line summary, the Mnemopi and Hindsight memory instructions in the system prompt, and the
- * system prompt of Mnemopi's fact extractor. Each asks for a record a later session can weigh (what
- * was said or done, by whom, when, the reason given and where to find it), not for "durable facts"
- * or "explicit instructions" that end up stored as bare commands.
+ * one-line summary, the Mnemopi and Hindsight memory instructions in the system prompt, the
+ * system prompt of Mnemopi's fact extractor, the `learn` guidance auto-learn adds, the request of
+ * auto-learn's capture turn, and the `memory` field of the `learn` tool. Each asks for a record a
+ * later session can weigh (what was said or done, by whom, when, the reason given and where to find
+ * it), not for "durable facts" or "explicit instructions" that end up stored as bare commands. The
+ * CLI's tool list says the same to a person.
  */
 import { describe, expect, it } from "bun:test";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { resolveMemoryCompletionInput } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { renderMnemopiInstructions } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { BUILTIN_TOOL_HELP } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 
 /** Fails with the first part of a record that `text` does not ask for, or the fact wording it still uses. */
@@ -72,5 +79,71 @@ describe("what the model is told to keep in a memory", () => {
 		}
 		expect(systemPrompt).toMatch(/\ba request as a record of who asked for what, not as a command\b/);
 		expect(systemPrompt).not.toMatch(/\bexplicit instructions to the assistant\b/);
+	});
+
+	it("the learn guidance auto-learn adds asks for a record", () => {
+		const guidance = buildAutoLearnInstructions({ manageSkill: true, learn: true });
+		const withoutLearn = buildAutoLearnInstructions({ manageSkill: true, learn: false });
+		if (!guidance || withoutLearn === null) throw new Error("auto-learn gave no guidance");
+		expectAsksForRecord(guidance.slice(withoutLearn.length));
+		expect(guidance).not.toMatch(/\bDurable fact\b/);
+	});
+
+	it("the capture turn auto-learn runs after a turn asks for a record when it asks for learn", () => {
+		const listeners: ((event: AgentSessionEvent) => void)[] = [];
+		const session = {
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				listeners.push(listener);
+				return () => {};
+			},
+			getPlanModeState: () => undefined,
+			getGoalModeState: () => undefined,
+		};
+		const captures: string[] = [];
+		new AutoLearnController({
+			session: session as unknown as AgentSession,
+			settings: Settings.isolated({ "autolearn.enabled": true, "autolearn.autoContinue": true }),
+			capture: async content => {
+				captures.push(content);
+			},
+		});
+		const emit = (event: AgentSessionEvent) => {
+			for (const listener of listeners) listener(event);
+		};
+		// Five tool calls reach the default `autolearn.minToolCalls`.
+		for (let i = 0; i < 5; i++) {
+			emit({ type: "tool_execution_end", toolCallId: `t${i}`, toolName: "read", result: null });
+		}
+		emit({ type: "agent_end", messages: [] });
+		expect(captures).toHaveLength(1);
+		expect(captures[0]).toMatch(/`learn`/);
+		expectAsksForRecord(captures[0]);
+		expect(captures[0]).not.toMatch(/\bdurable fact\b/);
+	});
+
+	it.each(["per-project", "per-project-tagged"] as const)(
+		"the learn tool's memory field, as the model receives it, asks for a record (%s)",
+		scoping => {
+			const settings = Settings.isolated({
+				"memory.backend": "mnemopi",
+				"mnemopi.scoping": scoping,
+				"autolearn.enabled": true,
+			});
+			const wire = toolWireSchema(new LearnTool({ settings } as unknown as ToolSession)) as {
+				properties: { memory: { description: string } };
+			};
+			const { description } = wire.properties.memory;
+			for (const part of [/\bwhat was said or done\b/, /\bby whom\b/, /\bwhen\b/, /\breason given\b/]) {
+				expect(description).toMatch(part);
+			}
+			expect(description).toMatch(/\bwhere to find it\b/);
+			expect(description).not.toMatch(/\bdurable\b/);
+		},
+	);
+
+	it("the CLI's tool list says retain keeps a record", () => {
+		const { summary } = BUILTIN_TOOL_HELP.retain;
+		expect(summary).toMatch(/\bwhat was said or done\b/);
+		expect(summary).not.toMatch(/\bfacts\b/);
 	});
 });
