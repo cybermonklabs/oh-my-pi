@@ -1217,6 +1217,11 @@ export class AcpAgent implements Agent {
 	 * agent starts itself. Without it such turns wait for the next prompt, as for any ACP client.
 	 */
 	#agentTurns = false;
+	/**
+	 * The client asked in `initialize` (`clientCapabilities._meta.omp.agentMessageCalls`) to be told of a call that
+	 * messages another agent, without its text. Without it such a call stays off the stream.
+	 */
+	#agentMessageCalls = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 	readonly #persistSessions: boolean;
@@ -1248,6 +1253,11 @@ export class AcpAgent implements Agent {
 			requestedOmp !== null &&
 			"agentTurns" in requestedOmp &&
 			requestedOmp.agentTurns === true;
+		this.#agentMessageCalls =
+			typeof requestedOmp === "object" &&
+			requestedOmp !== null &&
+			"agentMessageCalls" in requestedOmp &&
+			requestedOmp.agentMessageCalls === true;
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -1292,7 +1302,14 @@ export class AcpAgent implements Agent {
 				// The agent keeps a client's ID of a message in the saved row, so only a stored session has it.
 				...(this.#persistSessions ? { [MESSAGE_ID_KEY]: true } : {}),
 				// Granted flags only, so a client never relies on one the agent does not honor.
-				...(requestedOmp === undefined ? {} : { omp: { agentTurns: this.#agentTurns } }),
+				...(requestedOmp === undefined
+					? {}
+					: {
+							omp: {
+								agentTurns: this.#agentTurns,
+								...(this.#agentMessageCalls ? { agentMessageCalls: true } : {}),
+							},
+						}),
 			},
 		};
 	}
@@ -2898,6 +2915,7 @@ export class AcpAgent implements Agent {
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
+			agentMessageCalls: this.#agentMessageCalls,
 		})) {
 			if (!this.#canDeliver(record, promptTurn)) return;
 			if (notification.update.sessionUpdate === "tool_call") {

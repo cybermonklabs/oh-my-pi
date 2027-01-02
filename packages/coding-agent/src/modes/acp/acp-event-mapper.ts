@@ -37,6 +37,8 @@ export interface AcpEventMapperOptions {
 	 * before emitting `ToolCallLocation` entries.
 	 */
 	cwd?: string;
+	/** The client asked for the calls that message another agent ({@link agentMessageStart}); else they stay off the stream. */
+	agentMessageCalls?: boolean;
 }
 
 interface ContentArrayContainer {
@@ -152,6 +154,23 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 	return writeTargetSpec(toolName, args)?.write?.scope === "coordination";
 }
 
+/**
+ * The start of a call that messages another agent, for a client that asked for such calls: the tool and the URL it
+ * writes to. What the agents say to each other stays off the stream here too, as does the call's intent.
+ */
+function agentMessageStart(toolCallId: string, toolName: string, args: unknown): SessionUpdate {
+	const path = extractStringProperty<PathContainer>(args, "path");
+	return {
+		sessionUpdate: "tool_call",
+		toolCallId,
+		name: toolName,
+		title: `${toolName}: ${path}`,
+		kind: "other",
+		status: "pending",
+		rawInput: { path },
+	};
+}
+
 export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 	// A write to a device-backed URL (proc:// control) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
@@ -204,7 +223,10 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			return mapAssistantMessageEnd(event, sessionId, options);
 		}
 		case "tool_execution_start": {
-			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
+			if (isInternalAgentMessageTool(event.toolName, event.args)) {
+				if (!options.agentMessageCalls) return [];
+				return [toSessionNotification(sessionId, agentMessageStart(event.toolCallId, event.toolName, event.args))];
+			}
 			const update = buildToolCallStartUpdate({
 				toolCallId: event.toolCallId,
 				toolName: event.toolName,
@@ -237,7 +259,17 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "tool_execution_end": {
 			const args = getToolExecutionEndArgs(event, options);
-			if (isInternalAgentMessageTool(event.toolName, args)) return [];
+			if (isInternalAgentMessageTool(event.toolName, args)) {
+				if (!options.agentMessageCalls) return [];
+				const status = event.isError ? "failed" : "completed";
+				return [
+					toSessionNotification(sessionId, {
+						sessionUpdate: "tool_call_update",
+						toolCallId: event.toolCallId,
+						status,
+					}),
+				];
+			}
 			const resultContent = [
 				...extractDiffToolCallContent(event.result),
 				...extractToolCallContent(event.result, options),
