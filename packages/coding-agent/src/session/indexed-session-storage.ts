@@ -4122,12 +4122,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			title: JournalTitle | undefined,
 		): Pin | undefined => {
 			if (!left || left.tag === undefined) return tagless(held, left, held?.stored ? stored : undefined);
-			if (!held || left.size < 0) return undefined;
+			if (!held || left.size < 0) return written || left.size < 0 ? undefined : { size: left.size, tag: left.tag };
 			const kept = title ?? held.title;
 			if (held.stored) {
 				return { size: left.size, tag: left.tag, ...(stored ? { stored } : {}), ...(kept ? { title: kept } : {}) };
 			}
-			if (!written) return { size: left.size, tag: NO_JOURNAL_TAG };
 			return { size: left.size, tag: left.tag, ...(kept ? { title: kept } : {}) };
 		};
 		// A create with no pin before it (r6 section 7 as amended, section 13 01:43Z): a whole write whose frozen
