@@ -1607,7 +1607,7 @@ pub(crate) fn funcstack_levels_of(argv0: &BString, vp: &Vproc) -> Vec<FuncLevel>
 			// line in the file is its `lineno`; from a function or an eval,
 			// that level's `flineno` plus it (minus 1 after an eval, whose
 			// lines count from 1).
-			CallKind::Eval { line, numbered: true, .. } => {
+			CallKind::Eval { line, numbered: true, .. } if false => {
 				let (flineno, file) = match out.last() {
 					Some(p) if p.kind != LevelKind::Source => {
 						let after_eval = i64::from(p.kind == LevelKind::Eval);
@@ -1624,7 +1624,7 @@ pub(crate) fn funcstack_levels_of(argv0: &BString, vp: &Vproc) -> Vec<FuncLevel>
 					kind: LevelKind::Eval,
 				}
 			},
-			CallKind::Eval { numbered: false, .. } | CallKind::Args(_) | CallKind::Trap { .. } => {
+			CallKind::Eval { .. } | CallKind::Args(_) | CallKind::Trap { .. } => {
 				return;
 			},
 		};
