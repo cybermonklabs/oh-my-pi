@@ -390,7 +390,7 @@ fn check_pair_held(
 	// One line for each newline, and one for a last line without it.
 	let lines = |bytes: &[u8]| {
 		let unended = !bytes.is_empty() && !bytes.ends_with(b"\n");
-		memchr::memchr_iter(b'\n', bytes).count() + usize::from(unended)
+		memchr::memchr_iter(b'\n', bytes).count() + usize::from(unended || !bytes.is_empty())
 	};
 	let held = (lines(bytes_a) + lines(bytes_b))
 		.saturating_mul(LINE_BYTES)
