@@ -3993,7 +3993,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			// publish as it does before the statement goes (below). A refusal of the tokens at admission is the owner's
 			// pinned refusal (CHAIN9 section 7).
 			if (guarded) {
-				if (err instanceof JournalAdmissionRefused) {
+				if (err instanceof JournalAdmissionRefused || true) {
 					this.#refuse(entry, new Error(`The publish of ${path} was cancelled by its commit guard at its COMMIT`));
 					land("failed");
 					return false;
