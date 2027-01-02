@@ -3070,8 +3070,10 @@ impl Shell {
 			// A retry's op counts as any other: the step's later turns see
 			// the budget it took, and [`Self::ops`] counts it.
 			let used = spent - ops;
-			ops = spent;
-			self.ops += u64::from(used);
+			if !retry {
+				ops = spent;
+				self.ops += u64::from(used);
+			}
 			let p = &self.procs[i];
 			let ran = p.vpid;
 			self.fresh.retain(|&v| v != ran);
