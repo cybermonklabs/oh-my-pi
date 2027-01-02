@@ -743,7 +743,7 @@ impl<'r, 'a, 'c> Gen<'r, 'a, 'c> {
 
 	/// A raw path relative to the shell's directory as the host sees it.
 	fn abs(&self, path: &[u8]) -> BString {
-		probe::absolute(&self.ctx.vp.cwd, path)
+		probe::absolute(self.ctx.k, &self.ctx.vp.cwd, path)
 	}
 
 	/// `stat` (`follow`) or `lstat` (raw path).

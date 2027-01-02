@@ -77,7 +77,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	cell::RefCell,
-	ffi::{CString, OsStr, c_char},
+	ffi::{CStr, CString, OsStr, c_char},
 	fs, io,
 	io::Read as _,
 	os::{
@@ -1979,6 +1979,75 @@ static ERRNO_TEXT: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
 		.collect()
 });
 
+/// What the forked child of [`fork_redirs`] prints after an open's `diag`
+/// when `set -o noclobber` refuses the target ([`noclobber_open`]): bash's
+/// [`Diag::NoClobber`](crate::bash::diag::Diag::NoClobber) text.
+const NOCLOBBER_TEXT: &[u8] = b"cannot overwrite existing file";
+
+/// bash 5.3's `noclobber_open`, for an exclusive open step of the forked
+/// child of [`fork_redirs`] (only `set -o noclobber` asks one). A `stat`
+/// first: a regular file is refused; a name that leads nowhere opens with
+/// `O_EXCL` (`EEXIST`, a link there, is the refusal); any other target (a
+/// directory, a FIFO, a device) opens without `O_EXCL` or `O_TRUNC`, and
+/// must still be that file, and no regular file, once open. `open` (the
+/// host's opener, else open(2)) makes the exclusive create, the only open
+/// of this step the host's opener saw before; an existing target opens
+/// with open(2) and the flags as given, so the kernel's checks of them
+/// (`O_CREAT` on a FIFO in a sticky directory) and the identity check here
+/// decide it. `Err(None)` is the refusal, `Err(Some(error))` a failed open.
+/// Async-signal-safe when `open` is.
+///
+/// # Safety
+///
+/// Only system calls and `open`: safe after a fork when `open` is.
+unsafe fn noclobber_open(
+	path: &CStr,
+	flags: libc::c_int,
+	mode: libc::mode_t,
+	open: impl Fn(&CStr, libc::c_int, libc::c_uint) -> Result<i32, omp_vfs::NativeChildOpenError>,
+) -> Result<i32, Option<omp_vfs::NativeChildOpenError>> {
+	let regular = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFREG;
+	let flags = flags & !libc::O_TRUNC & !libc::O_EXCL;
+	// SAFETY: a zeroed `stat` is a valid out-parameter.
+	let mut was = unsafe { std::mem::zeroed::<libc::stat>() };
+	// SAFETY: `path` is NUL-terminated and `was` is writable.
+	let looked = unsafe { libc::stat(path.as_ptr(), &raw mut was) } == 0;
+	if looked && regular(&was) {
+		return Err(None);
+	}
+	let opened = if looked {
+		// SAFETY: open(2) of a NUL-terminated path.
+		let fd = unsafe { libc::open(path.as_ptr(), flags, libc::c_uint::from(mode)) };
+		if fd < 0 {
+			Err(io::Error::last_os_error().into())
+		} else {
+			Ok(fd)
+		}
+	} else {
+		open(path, flags | libc::O_EXCL, libc::c_uint::from(mode))
+	};
+	let fd = match opened {
+		Ok(fd) => fd,
+		Err(omp_vfs::NativeChildOpenError { errno: libc::EEXIST, .. }) => return Err(None),
+		Err(error) => return Err(Some(error)),
+	};
+	if !looked {
+		return Ok(fd);
+	}
+	// SAFETY: as `was`.
+	let mut now = unsafe { std::mem::zeroed::<libc::stat>() };
+	// SAFETY: `fd` is the descriptor just opened; `now` is writable.
+	if unsafe { libc::fstat(fd, &raw mut now) } == 0
+		&& !regular(&now)
+		&& (now.st_dev, now.st_ino) == (was.st_dev, was.st_ino)
+	{
+		return Ok(fd);
+	}
+	// SAFETY: our own descriptor, not used after.
+	unsafe { libc::close(fd) };
+	Err(None)
+}
+
 /// One [`ChildRedir`] with its C path and flags, built before the fork.
 enum ChildStep {
 	Open { fds: Vec<i32>, path: CString, flags: libc::c_int, mode: libc::mode_t, diag: Vec<u8> },
@@ -2467,15 +2536,29 @@ fn fork_redirs(
 			for step in &steps {
 				match step {
 					ChildStep::Open { fds, path, flags, mode, diag } => {
-						let result = if let Some(open) = child_open {
-							open(path, *flags, libc::c_uint::from(*mode))
-						} else {
-							let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
-							if fd < 0 {
-								Err(io::Error::last_os_error().into())
+						// The host's opener (its policy for host files) makes the
+						// opens; only `set -o noclobber` opens exclusively, by bash's
+						// rules ([`noclobber_open`]: the opener makes its create).
+						let open = |path: &CStr, flags, mode| {
+							if let Some(open) = child_open {
+								open(path, flags, mode)
 							} else {
-								Ok(fd)
+								let fd = libc::open(path.as_ptr(), flags, mode);
+								if fd < 0 {
+									Err(io::Error::last_os_error().into())
+								} else {
+									Ok(fd)
+								}
 							}
+						};
+						let result = if *flags & libc::O_EXCL != 0 {
+							match noclobber_open(path, *flags, *mode, open) {
+								Ok(fd) => Ok(fd),
+								Err(None) => child_exit(&[diag, NOCLOBBER_TEXT, b"\n"], 1),
+								Err(Some(error)) => Err(error),
+							}
+						} else {
+							open(path, *flags, libc::c_uint::from(*mode))
 						};
 						let fd = match result {
 							Ok(fd) => fd,

@@ -2277,7 +2277,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			}
 			if external_only {
 				break if has_slash {
-					Target::External(absolute(&vp.cwd, name))
+					Target::External(absolute(k, &vp.cwd, name))
 				} else {
 					Target::Search
 				};
@@ -2392,7 +2392,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					if zsh && zsh_path_dirs(k, cx, vp, &name) {
 						break Target::Search;
 					}
-					break Target::External(absolute(&vp.cwd, &name));
+					break Target::External(absolute(k, &vp.cwd, &name));
 				},
 				Resolved::NotFound => break Target::Search,
 				// A shell that replaces this one (zsh's `exec` precommand) or
@@ -2465,7 +2465,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					state::store_record(&mut k.root, cx.store, vp, key, Some(rec));
 					// `hash` keeps bash's display path (`./e` for an empty
 					// PATH entry): a file relative to the shell's cwd.
-					let target = absolute(&vp.cwd, &path);
+					let target = absolute(k, &vp.cwd, &path);
 					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
 				},
 				hashed => {
@@ -2483,11 +2483,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					// zsh `pathdirs` (a name with a slash searched): the name
 					// itself first.
 					let mut cands: Vec<BString> = hashed
-						.map(|(p, _)| absolute(&vp.cwd, &p))
+						.map(|(p, _)| absolute(k, &vp.cwd, &p))
 						.into_iter()
 						.chain(
 							(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && names_path(k, &name))
-								.then(|| absolute(&vp.cwd, &name)),
+								.then(|| absolute(k, &vp.cwd, &name)),
 						)
 						.collect();
 					let extensions = probe::executable_extensions(k, cx, vp);
@@ -2791,7 +2791,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// "cannot execute" (126); an empty name never names the cwd.
 			let name = argv0(vp);
 			let dir = !name.is_empty() && {
-				let path = absolute(&vp.cwd, &name);
+				let path = absolute(k, &vp.cwd, &name);
 				match command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
 					Err(key) => return Some(Flow::Block(key)),
 					Ok(ProbeResult::Stat(Some(st))) => st.kind == StatKind::Dir,
@@ -3401,6 +3401,8 @@ fn refused_as_too_long(err: &std::io::Error, path: &[u8], argv: &[BString], cwd:
 	/// POSIX's least `ARG_MAX` (`_POSIX_ARG_MAX`).
 	const POSIX_ARG_MAX: usize = 4096;
 	let line = || argv.iter().map(|arg| arg.len() + 1).sum::<usize>();
+	// The host kernel refused this exec: its path rules, not the engine's.
+	let host = crate::bash::Platform::current();
 	match err.raw_os_error() {
 		Some(libc::E2BIG) => true,
 		Some(libc::ENOMEM) => line() > GVISOR_EXEC_ARGS_MAX,
@@ -3408,7 +3410,7 @@ fn refused_as_too_long(err: &std::io::Error, path: &[u8], argv: &[BString], cwd:
 			line() > POSIX_ARG_MAX
 				&& fits_as_path(path)
 				&& fits_as_path(cwd)
-				&& !interpreter_path_too_long(&super::probe::absolute(cwd, path), cwd)
+				&& !interpreter_path_too_long(&super::probe::absolute_on(cwd, path, host), cwd)
 		},
 		_ => false,
 	}
@@ -3446,7 +3448,8 @@ fn interpreter_path_too_long(path: &[u8], cwd: &[u8]) -> bool {
 	let Some(name) = shebang::exec_interpreter(&head[..len]).filter(|name| !name.is_empty()) else {
 		return false;
 	};
-	let interpreter = super::probe::absolute(cwd, name);
+	// The host kernel runs the interpreter: its path rules, not the engine's.
+	let interpreter = super::probe::absolute_on(cwd, name, crate::bash::Platform::current());
 	!fits_as_path(&interpreter)
 		|| std::fs::metadata(std::ffi::OsStr::from_bytes(&interpreter))
 			.is_err_and(|error| error.raw_os_error() == Some(libc::ENAMETOOLONG))
@@ -3700,12 +3703,13 @@ fn autoload(
 		.flatten();
 	let fpath = fpath_dirs(fpath.as_ref().and_then(|v| v.as_scalar()), k.engine.config().platform);
 	let cwd = vp.cwd.clone();
+	let platform = probe::platform(k);
 	let found = {
 		let mut ask = |p: Probe| command_probe(k, cx, vp, &p);
-		match find_autoload::<WaitKey>(&mut ask, &cwd, &name, attrs, &dir, &fpath, false) {
-			Ok(FpFound::File { dir, text }) => {
-				load_dir::<WaitKey>(&mut ask, &cwd, &dir).map(|d| FpFound::File { dir: d, text })
-			},
+		match find_autoload::<WaitKey>(&mut ask, (&cwd, platform), &name, attrs, &dir, &fpath, false)
+		{
+			Ok(FpFound::File { dir, text }) => load_dir::<WaitKey>(&mut ask, (&cwd, platform), &dir)
+				.map(|d| FpFound::File { dir: d, text }),
 			other => other,
 		}
 	};
@@ -3935,7 +3939,7 @@ pub enum FpFound {
 /// What `ask` fails with (a probe in flight).
 pub fn getfpfunc<E>(
 	ask: &mut super::builtins::zsh_zcompile::Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], crate::bash::Platform),
 	name: &[u8],
 	dirs: &[BString],
 	read: bool,
@@ -3946,7 +3950,7 @@ pub fn getfpfunc<E>(
 	let mut spans = Vec::with_capacity(dirs.len());
 	for d in dirs {
 		let start = paths.len();
-		paths.extend(fpath_stat_paths(cwd, d, name));
+		paths.extend(fpath_stat_paths((cwd, platform), d, name));
 		spans.push(start..paths.len());
 	}
 	// A definition file ends the search; a word code file it passes does
@@ -3974,7 +3978,7 @@ pub fn getfpfunc<E>(
 				continue;
 			}
 			let mut ask = |p: Probe| search.stat(ask, p);
-			if let Some(dump) = fpath_dump::<E>(&mut ask, cwd, dir, name)? {
+			if let Some(dump) = fpath_dump::<E>(&mut ask, (cwd, platform), dir, name)? {
 				return Ok(FpFound::Dump(dump));
 			}
 			continue;
@@ -4041,42 +4045,48 @@ impl StatSearch<'_> {
 /// What `ask` fails with (a probe in flight).
 pub fn find_autoload<E>(
 	ask: &mut super::builtins::zsh_zcompile::Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], crate::bash::Platform),
 	name: &[u8],
 	attrs: Attrs,
 	dir: &[u8],
 	fpath: &[BString],
 	current_fpath: bool,
 ) -> Result<FpFound, E> {
-	if dir.first() == Some(&b'/') {
-		let found = getfpfunc(ask, cwd, name, &[BString::from(dir)], true)?;
+	if probe::is_absolute_on(dir, platform) {
+		let found = getfpfunc(ask, (cwd, platform), name, &[BString::from(dir)], true)?;
 		if !matches!(found, FpFound::None) || !(current_fpath || attrs.contains(Attrs::ZSH_CUR_FPATH))
 		{
 			return Ok(found);
 		}
 	}
-	getfpfunc(ask, cwd, name, fpath, true)
+	getfpfunc(ask, (cwd, platform), name, fpath, true)
 }
 
-/// zsh `dircache_set`'s directory: `dir` if absolute, else the working
-/// directory `cwd` and it with the symbolic links resolved (zsh
-/// `xsymlink`).
+/// zsh `dircache_set`'s directory: `dir` if absolute on `platform`, else
+/// the working directory `cwd` and it with the symbolic links resolved
+/// (zsh `xsymlink`).
 ///
 /// # Errors
 /// What `ask` fails with (a probe in flight).
 pub fn load_dir<E>(
 	ask: &mut super::builtins::zsh_zcompile::Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], crate::bash::Platform),
 	dir: &[u8],
 ) -> Result<BString, E> {
-	if dir.first() == Some(&b'/') {
+	if probe::is_absolute_on(dir, platform) {
 		return Ok(BString::from(dir));
 	}
-	let mut path = BString::from(cwd);
-	if !path.ends_with(b"/") {
-		path.push(b'/');
-	}
-	path.extend_from_slice(dir);
+	// An empty `dir` is `cwd` itself; any other is made absolute on
+	// `platform`.
+	let path = if dir.is_empty() {
+		let mut p = BString::from(cwd);
+		if !p.ends_with(b"/") {
+			p.push(b'/');
+		}
+		p
+	} else {
+		probe::absolute_on(cwd, dir, platform)
+	};
 	let mut cut = path.len();
 	loop {
 		if cut > 0
@@ -5170,7 +5180,7 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		// externals.
 		None
 	} else if names_path(k, &name) {
-		Some(Target::External(absolute(&vp.cwd, &name)))
+		Some(Target::External(absolute(k, &vp.cwd, &name)))
 	} else {
 		Some(Target::Search)
 	};
@@ -6823,7 +6833,7 @@ fn zsh_refused(
 			let end = first.iter().position(|&c| c == b' ').unwrap_or(first.len());
 			let (prog, arg) = (&first[..end], first.get(end + 1..));
 			let run = if enoexec {
-				(!prog.is_empty()).then(|| absolute(&vp.cwd, prog))
+				(!prog.is_empty()).then(|| absolute(k, &vp.cwd, prog))
 			} else if prog.starts_with(b"/") {
 				None
 			} else {
@@ -6835,7 +6845,7 @@ fn zsh_refused(
 				let probe = Probe::Path { name: BString::from(prog), path: search };
 				match command_probe(k, cx, vp, &probe) {
 					Err(key) => return Some(Flow::Block(key)),
-					Ok(ProbeResult::Path(found)) => found.map(|f| absolute(&vp.cwd, &f)),
+					Ok(ProbeResult::Path(found)) => found.map(|f| absolute(k, &vp.cwd, &f)),
 					Ok(_) => None,
 				}
 			};
