@@ -18,11 +18,12 @@ import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secret
 import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
-import { createTestSession, type TestSessionContext } from "./utilities";
+import { createTestSession, type TestSessionContext, userMsg } from "./utilities";
 
 const FAULT = "STEP-AFTER-THE-COMMIT-FAILED";
 const KEPT = "KEPT-PROMPT";
 const LEFT = "LEFT-PROMPT";
+const QUEUED = "QUEUED-FOLLOW-UP";
 const NEXT = "NEXT-PROMPT";
 
 /** Each step after the commit that the rows fail, and how. Undone by `vi.restoreAllMocks()`. */
@@ -446,6 +447,240 @@ async function peerMessageWhileMoveLoadsSecrets(fault: (() => void) | undefined)
 	}
 }
 
+/**
+ * Holds each load of the secrets a branch references open until `release()`; `entered` resolves once one waits.
+ * `afterRelease` runs as each held load goes on. Undone by `vi.restoreAllMocks()`.
+ */
+function holdSecretsLoads(afterRelease?: () => void) {
+	const entered = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const load = SessionSecrets.prototype.load;
+	spyOn(SessionSecrets.prototype, "load").mockImplementation(async function (
+		this: SessionSecrets,
+		...args: Parameters<SessionSecrets["load"]>
+	) {
+		entered.resolve();
+		await released.promise;
+		afterRelease?.();
+		return load.apply(this, args);
+	});
+	return { entered: entered.promise, release: () => released.resolve() };
+}
+
+/** The settled value of `promise`, or the message it rejected with. */
+function outcomeOf<T>(promise: Promise<T>): Promise<T | string> {
+	return promise.then(
+		value => value,
+		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	);
+}
+
+/**
+ * A first turn, then a second whose reply fails, then a move back to the first turn's reply whose load of the secrets
+ * that branch references is held open, after `fault` fails a step before that load or in a move that completes. A
+ * retry is asked for while the load is held; the load is then released, and the requests that follow are read.
+ */
+async function retryWhileMoveLoadsSecrets(fault: (() => void) | undefined) {
+	let answered = 0;
+	let failReply = false;
+	let requested: PromiseWithResolvers<void> | undefined;
+	const ctx = await createTestSession({
+		inMemory: true,
+		reply: () => {
+			requested?.resolve();
+			if (failReply) {
+				failReply = false;
+				return { stopReason: "error", errorMessage: "The model refused to answer." };
+			}
+			return { content: [`scripted reply ${++answered}`], usage: { input: 100, output: 10 } };
+		},
+	});
+	try {
+		const { session, sessionManager, backend } = ctx;
+		session.setAutoRetryEnabled(false);
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		const keptReply = sessionManager.getLeafId();
+		if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
+		failReply = true;
+		await outcomeOf(session.prompt(LEFT));
+		await session.waitForIdle();
+		const lastMessage = session.messages.at(-1);
+		const leftTurnFailed = lastMessage?.role === "assistant" && lastMessage.stopReason === "error";
+		fault?.();
+		const load = holdSecretsLoads();
+		const navigated = outcomeOf(session.navigateTree(keptReply).then(() => "resolved"));
+		await load.entered;
+		const requestsBefore = backend.calls.length;
+		const turnRequested = (requested = Promise.withResolvers<void>());
+		const retried = outcomeOf(session.retry());
+		// The retry's turn starts on a real one-millisecond timer: a request it would send while the load is held is
+		// ruled out only by waiting past it.
+		const startedWhileLoading = await Promise.race([
+			turnRequested.promise.then(() => true),
+			Bun.sleep(250).then(() => false),
+		]);
+		load.release();
+		const moved = await navigated;
+		vi.restoreAllMocks();
+		const retry = await retried;
+		await session.waitForIdle();
+		const sent = backend.calls.slice(requestsBefore).map(call => said(call.context.messages));
+		return {
+			leftTurnFailed,
+			navigated: moved,
+			startedWhileLoading,
+			retried: retry,
+			requestsAfterTheMove: sent.length,
+			requestSendsLeftTurn: sent.some(texts => texts.some(text => text.includes(LEFT))),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	}
+}
+
+/**
+ * Two turns, then a follow-up queued while the session is idle whose drain fails, which blocks further drains of it
+ * until new input. A move back to the first turn's reply holds its load of the secrets that branch references open;
+ * a peer's message arrives meanwhile, the load stays held past the idle delivery window and is then released, and the
+ * request of the turn the message starts is read.
+ */
+async function peerMessageBesideBlockedFollowUp() {
+	let answered = 0;
+	let requested: PromiseWithResolvers<void> | undefined;
+	const ctx = await createTestSession({
+		inMemory: true,
+		reply: () => {
+			requested?.resolve();
+			return { content: [`scripted reply ${++answered}`], usage: { input: 100, output: 10 } };
+		},
+	});
+	try {
+		const { session, sessionManager, backend } = ctx;
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		const keptReply = sessionManager.getLeafId();
+		if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
+		await session.prompt(LEFT);
+		await session.waitForIdle();
+		const agent = session.agent;
+		const agentContinue = agent.continue;
+		let continueFailures = 0;
+		spyOn(agent, "continue").mockImplementation(function (this: typeof agent, ...args) {
+			if (continueFailures === 0) {
+				continueFailures++;
+				return Promise.reject(new Error("The queued follow-up's continuation failed"));
+			}
+			return agentContinue.apply(this, args);
+		});
+		agent.followUp(userMsg(QUEUED));
+		await session.withQueueDrainPaused(async () => {});
+		// Turns of the event loop: the drain the pause's end schedules runs, fails and blocks.
+		for (let turn = 0; turn < 50 && continueFailures === 0; turn++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		}
+		const followUpBlocked = continueFailures === 1 && agent.hasQueuedMessages();
+		const load = holdSecretsLoads();
+		const navigated = outcomeOf(session.navigateTree(keptReply).then(() => "resolved"));
+		await load.entered;
+		const requestsBefore = backend.calls.length;
+		const turnRequested = (requested = Promise.withResolvers<void>());
+		const delivered = outcomeOf(
+			session.deliverIrcMessage({
+				id: "wake-2",
+				from: "Peer",
+				to: MAIN_AGENT_ID,
+				body: "Check the run.",
+				ts: Date.now(),
+			}),
+		);
+		// The session's idle delivery window is a real one-second timer (`IDLE_DELIVERY_WINDOW_MS` in
+		// src/session/agent-session.ts): a turn its close would start while the load is held is ruled out only by
+		// waiting past it.
+		const startedWhileLoading = await Promise.race([
+			turnRequested.promise.then(() => true),
+			Bun.sleep(1_500).then(() => false),
+		]);
+		load.release();
+		const moved = await navigated;
+		// Once the load is released, the message starts its turn, although the follow-up's drain stays blocked.
+		const turnStarted = await Promise.race([
+			turnRequested.promise.then(() => true),
+			Bun.sleep(8_000).then(() => false),
+		]);
+		vi.restoreAllMocks();
+		await session.waitForIdle();
+		const request = backend.calls[requestsBefore];
+		const sent = request ? said(request.context.messages) : [];
+		return {
+			followUpBlocked,
+			delivered: await delivered,
+			navigated: moved,
+			startedWhileLoading,
+			turnStarted,
+			requestSendsLeftTurn: sent.some(text => text.includes(LEFT)),
+			requestSendsKeptTurn: sent.some(text => text.includes(KEPT)),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	}
+}
+
+/**
+ * Two turns, then a move back to the first turn's reply whose load of the secrets that branch references is held
+ * open, after which the branch's context cannot be built: not by the move, nor by its adoption of the branch after
+ * that failure. A prompt is submitted while the load is held; the load is then released.
+ */
+async function promptWhenTheMoveCannotReadTheBranch() {
+	const ctx = await createTestSession({ inMemory: true });
+	try {
+		const { session, sessionManager, backend } = ctx;
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		const keptReply = sessionManager.getLeafId();
+		if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
+		await session.prompt(LEFT);
+		await session.waitForIdle();
+		let failingBuilds = 0;
+		const build = SessionManager.prototype.buildSessionContext;
+		spyOn(SessionManager.prototype, "buildSessionContext").mockImplementation(function (
+			this: SessionManager,
+			...args: Parameters<SessionManager["buildSessionContext"]>
+		) {
+			if (failingBuilds > 0) {
+				failingBuilds--;
+				throw new Error(FAULT);
+			}
+			return build.apply(this, args);
+		});
+		// The move's own build and the adoption's, which follow the load, both fail.
+		const load = holdSecretsLoads(() => {
+			failingBuilds = 2;
+		});
+		const navigated = outcomeOf(session.navigateTree(keptReply).then(() => "resolved"));
+		await load.entered;
+		const prompted = outcomeOf(session.prompt(NEXT).then(() => "sent"));
+		load.release();
+		const moved = await navigated;
+		const prompt = await prompted;
+		vi.restoreAllMocks();
+		await session.waitForIdle();
+		return {
+			navigated: moved,
+			leafOnTheBranchMovedTo: sessionManager.getLeafId() === keptReply,
+			prompt,
+			nextSent: backend.calls.some(call => said(call.context.messages).some(text => text.includes(NEXT))),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	}
+}
+
 describe("a /tree move whose step after the commit fails", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -589,4 +824,53 @@ describe("a peer's message that arrives while a /tree move loads the secrets of 
 		// An idle delivery window of a second, and the turn after the load.
 		15_000,
 	);
+});
+
+describe("a retry asked for while a /tree move loads the secrets of the branch it moved to", () => {
+	it.each([
+		["the move completes", undefined, "resolved"],
+		["a step before that load fails", faults[0][1], FAULT],
+	] as const)("reads that branch's history, when %s", async (_label, fault, navigated) => {
+		// If `retried` is true and a request sends the left turn, the retry ran the failed turn of the branch the leaf
+		// left.
+		expect(await retryWhileMoveLoadsSecrets(fault)).toEqual({
+			leftTurnFailed: true,
+			navigated,
+			startedWhileLoading: false,
+			retried: false,
+			requestsAfterTheMove: 0,
+			requestSendsLeftTurn: false,
+		});
+	});
+});
+
+describe("a peer's message that arrives during a /tree move beside a follow-up whose drain failed", () => {
+	it(
+		"starts its turn once the move installed the branch's history",
+		async () => {
+			// If `turnStarted` is false, the message waits behind a follow-up whose drain starts no turn.
+			expect(await peerMessageBesideBlockedFollowUp()).toEqual({
+				followUpBlocked: true,
+				delivered: "woken",
+				navigated: "resolved",
+				startedWhileLoading: false,
+				turnStarted: true,
+				requestSendsLeftTurn: false,
+				requestSendsKeptTurn: true,
+			});
+		},
+		// An idle delivery window of a second during the move, and one after it.
+		15_000,
+	);
+});
+
+describe("a prompt submitted while a /tree move loads the secrets of a branch whose history it then cannot read", () => {
+	it("is refused rather than sent with the history of the branch the leaf left", async () => {
+		expect(await promptWhenTheMoveCannotReadTheBranch()).toEqual({
+			navigated: FAULT,
+			leafOnTheBranchMovedTo: true,
+			prompt: "The conversation of the branch /tree moved to could not be read, so this input was not sent.",
+			nextSent: false,
+		});
+	});
 });

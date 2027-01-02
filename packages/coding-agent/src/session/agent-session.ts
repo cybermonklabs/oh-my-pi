@@ -3111,7 +3111,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompt in flight it can neither show nor cancel a turn started here. Leave the records
 			// queued; the client's next turn takes them at its first aside poll.
 			if (this.#acpDefersAgentInitiatedTurns()) return;
-			if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
+			// A queued-message drain that failed stays blocked until new input, and starts no turn for these.
+			if (!this.#queuedMessageDrainBlocked && this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) {
+				return;
+			}
 			// Parked and windowed wake records resume alongside ordinary stranded asides;
 			// they were already decided wake-intended when queued. A peer's wake stays parked
 			// while a wake hold stands: the idle window would hand it to a /clear that discards it.
@@ -23235,6 +23238,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+		// A retry reads and edits the history it runs again: like a prompt, it waits for the history input waits for.
+		while (this.#inputBlocked) await this.#inputBlocked;
 		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
@@ -25755,6 +25760,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// left. Background deliveries already wait for the session transition this move runs in. Shell results still
 		// record meanwhile.
 		const inputHold = Promise.withResolvers<void>();
+		// Refused input is the waiters' to handle; a hold nobody waited for is refused unheard.
+		inputHold.promise.catch(() => {});
 		this.#treeMoveInputHolds.add(inputHold);
 		this.#queueDrainPauseDepth++;
 		const releaseInput = (): void => {
@@ -25766,11 +25773,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resumeStrandedIrcAsides();
 			}
 		};
+		// When the adoption below cannot install the branch's conversation either, the leaf is on a branch whose
+		// conversation is not live: input that waited is refused rather than sent with the branch the leaf left, and
+		// queued follow-ups and peers' records are not started on it; they wait for the next turn.
+		const refuseInput = (error: unknown): void => {
+			if (!this.#treeMoveInputHolds.delete(inputHold)) return;
+			inputHold.reject(
+				new Error("The conversation of the branch /tree moved to could not be read, so this input was not sent.", {
+					cause: error,
+				}),
+			);
+			this.#queueDrainPauseDepth--;
+		};
 		using _inputHold = { [Symbol.dispose]: releaseInput };
 		await using _adoptsBranch = {
 			[Symbol.asyncDispose]: async () => {
-				if (!branchAdopted && this.sessionManager.getLeafId() !== leafAtCommit)
-					await this.#adoptBranchAfterFailedStep(modelChoice, !secretsLoadAttempted);
+				if (branchAdopted || this.sessionManager.getLeafId() === leafAtCommit) return;
+				const conversationLeft = await this.#adoptBranchAfterFailedStep(modelChoice, !secretsLoadAttempted);
+				if (conversationLeft) refuseInput(conversationLeft.error);
 			},
 		};
 
@@ -25956,16 +25976,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * without a prompt still restores the active modes' instructions, and the next rebuild appends the snapshot again.
 	 * When the branch's context cannot be built (the step the navigation itself can fail at), the conversation and the
 	 * state built from it are not replaced and the failure is logged. The navigation rejects with its own failure in
-	 * every case.
+	 * every case. Returns the failure that left the left branch's conversation live (its context could not be built,
+	 * or the branch's could not be installed), or undefined once the branch's conversation is live.
 	 */
-	async #adoptBranchAfterFailedStep(modelChoice: ModelChangeEntry | undefined, loadSecrets: boolean): Promise<void> {
+	async #adoptBranchAfterFailedStep(
+		modelChoice: ModelChangeEntry | undefined,
+		loadSecrets: boolean,
+	): Promise<{ error: unknown } | undefined> {
 		this.#prunedTerminalFailure = undefined;
 		this.#inputUnsent = false;
-		const attempt = (step: string, run: () => void): void => {
+		const attempt = (step: string, run: () => void): { error: unknown } | undefined => {
 			try {
 				run();
+				return undefined;
 			} catch (error) {
 				logger.warn("Adopting the branch /tree moved to failed at one step", { step, error: String(error) });
+				return { error };
 			}
 		};
 		attempt("preset record", () => this.#recordModelPreset());
@@ -25994,7 +26020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("Building the context of the branch /tree moved to failed; the conversation was not replaced", {
 				error: String(error),
 			});
-			return;
+			return { error };
 		}
 		const steps: [string, () => void][] = [
 			[
@@ -26018,7 +26044,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			["plan reference", () => this.#syncPlanReferenceToBranch()],
 			["provider sessions", () => this.#closeCodexProviderSessionsForHistoryRewrite()],
 		];
-		for (const [step, run] of steps) attempt(step, run);
+		let conversationLeft: { error: unknown } | undefined;
+		for (const [step, run] of steps) {
+			const failed = attempt(step, run);
+			if (step === "conversation") conversationLeft = failed;
+		}
+		return conversationLeft;
 	}
 
 	/**
