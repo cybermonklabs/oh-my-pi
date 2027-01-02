@@ -77,6 +77,7 @@ const DECLARED: Record<string, Record<string, string>> = {
 		pid: "bigint",
 		acquired_at: "bigint",
 		heartbeat_at: "bigint",
+		claim_token: "text",
 	},
 };
 /** The OID PostgreSQL gives each declared type, as the integrity check reads it from the server. */

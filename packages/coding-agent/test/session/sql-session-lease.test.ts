@@ -2943,7 +2943,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					`CREATE TABLE ${refs} (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
 					`CREATE INDEX ${db.table}_rhash ON ${refs} (sha256)`,
 					`CREATE TABLE ${db.leaseTable} (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, ` +
-						"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)",
+						"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, claim_token TEXT)",
 					`CREATE INDEX ${db.leaseTable}_holder ON ${db.leaseTable} (holder)`,
 					`CREATE ROLE ${role} LOGIN`,
 					`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
@@ -3026,7 +3026,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						`state VARCHAR(4) NOT NULL, result TEXT NULL)${options}`,
 					`CREATE TABLE ${db.leaseTable} (session_id VARCHAR(512) NOT NULL PRIMARY KEY, holder VARCHAR(64) NOT NULL, ` +
 						"host VARCHAR(255) NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, " +
-						`heartbeat_at BIGINT NOT NULL, INDEX ${db.leaseTable}_holder (holder))${options}`,
+						"heartbeat_at BIGINT NOT NULL, claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL, " +
+						`INDEX ${db.leaseTable}_holder (holder))${options}`,
 					`CREATE USER ${account} IDENTIFIED BY '${secret}'`,
 					...[db.table, parts, blobs, refs, ids, reqs, db.leaseTable].map(
 						table => `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON ${table} TO ${account}`,
@@ -3093,8 +3094,16 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 		...(adapter === "mysql" ? ["write_id"] : []),
 	].map(column_name => ({ column_name }));
 	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
+	// The lease table's columns as docs/session.md gives them, its claim token included.
+	const leaseColumns = ["session_id", "holder", "host", "pid", "acquired_at", "heartbeat_at", "claim_token"].map(
+		column_name => ({ column_name }),
+	);
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
-		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
+		if (sql.includes(" AS column_name FROM ")) {
+			const table = String(values?.[0]);
+			if (table.endsWith("_ids")) return idColumns;
+			return table.endsWith("_leases") ? leaseColumns : columns;
+		}
 		// Every table is there, so PostgreSQL's start-up makes none.
 		// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))

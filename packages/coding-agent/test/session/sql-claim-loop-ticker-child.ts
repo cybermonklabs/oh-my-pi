@@ -42,11 +42,12 @@ globalThis.clearInterval = ((timer?: Parameters<typeof clearInterval>[0]) => {
 	stopInterval(timer);
 }) as typeof clearInterval;
 
+// Made anew each run: only this child names these sessions, in the tables the parent made for it.
 const ids = {
-	answer: "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e51",
-	"give-up": "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e52",
-	throw: "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e53",
-	shutdown: "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e54",
+	answer: crypto.randomUUID(),
+	"give-up": crypto.randomUUID(),
+	throw: crypto.randomUUID(),
+	shutdown: crypto.randomUUID(),
 };
 type Path = keyof typeof ids;
 /** What the claim's lease statement of a session does: throw, or wait to be let go. */

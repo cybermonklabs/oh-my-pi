@@ -161,7 +161,8 @@ const HELD_LITERAL =
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
-const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
+const RELEASE =
+	/^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 AND claim_token = \$3$/;
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
 /** The heartbeat's lock bound, inside its one query; it sets no idle-in-transaction bound of its own. */
 const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500";
@@ -195,7 +196,7 @@ const SCHEMA = [
 	'CREATE INDEX IF NOT EXISTS omp_session_files_rhash ON "public".omp_session_files_refs (sha256)',
 	// CHAIN9 section 4: the receipt table, `<table>_reqs` (U5, r6 section 13, 21:42Z), made after the reference table.
 	`CREATE TABLE IF NOT EXISTS "public".omp_session_files_reqs (request_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('done', 'void')), result TEXT)`,
-	'CREATE TABLE IF NOT EXISTS "public".omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)',
+	'CREATE TABLE IF NOT EXISTS "public".omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, claim_token TEXT)',
 	'CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON "public".omp_session_leases (holder)',
 ].join("; ");
 
@@ -228,6 +229,7 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 		pid: "bigint",
 		acquired_at: "bigint",
 		heartbeat_at: "bigint",
+		claim_token: "text",
 	},
 };
 /** The OID PostgreSQL gives each declared type. */
@@ -281,6 +283,8 @@ interface FakeServer {
 	ids: boolean;
 	/** A session table from before the added columns, with rows that lack `byte_len`. */
 	legacy: boolean;
+	/** Whether the lease table has `claim_token`: one from before it lacks it until the store's `ALTER TABLE` adds it. */
+	claimToken: boolean;
 	/** `setting` and `reset_val` of `default_transaction_read_only`. */
 	readOnly: { setting: string; reset_val: string };
 	/** Session rows: each path with its `byte_len`. */
@@ -450,13 +454,16 @@ function answer(
 		]);
 	}
 	if (sql.startsWith("CREATE TABLE ")) server.tables = true;
+	if (sql.startsWith('ALTER TABLE "public".omp_session_leases ADD COLUMN claim_token ')) server.claimToken = true;
 	if (sql.startsWith("CREATE INDEX IF NOT EXISTS omp_session_leases_holder ")) server.holderIndex = true;
 	if (sql.startsWith("SELECT attname AS column_name ")) {
 		const columns =
 			(server.legacy && table === "omp_session_files") || (table === "omp_session_files_ids" && !server.ids)
 				? {}
 				: (DECLARED[table] ?? {});
-		return reply(Object.keys(columns).map(column_name => ({ column_name })));
+		// A lease table from before the claim token lacks it until start-up adds it.
+		const names = Object.keys(columns).filter(column => server.claimToken || column !== "claim_token");
+		return reply(names.map(column_name => ({ column_name })));
 	}
 	if (sql.startsWith("SELECT i.indexrelid::text AS oid ")) {
 		if (!sql.endsWith("a.attname = 'holder'")) return reply([{ oid: "2" }]);
@@ -471,18 +478,20 @@ function answer(
 	}
 	if (sql.startsWith("SELECT a.attname AS name, ")) {
 		return reply(
-			Object.entries(DECLARED[table] ?? {}).map(([name, type]) => ({
-				name,
-				type_oid: TYPE_OIDS[type],
-				type_mod: -1,
-				type,
-				has_default: false,
-				generated: "",
-				identity: "",
-				text_oid: TYPE_OIDS.text,
-				bigint_oid: TYPE_OIDS.bigint,
-				bytea_oid: TYPE_OIDS.bytea,
-			})),
+			Object.entries(DECLARED[table] ?? {})
+				.filter(([name]) => server.claimToken || name !== "claim_token")
+				.map(([name, type]) => ({
+					name,
+					type_oid: TYPE_OIDS[type],
+					type_mod: -1,
+					type,
+					has_default: false,
+					generated: "",
+					identity: "",
+					text_oid: TYPE_OIDS.text,
+					bigint_oid: TYPE_OIDS.bigint,
+					bytea_oid: TYPE_OIDS.bytea,
+				})),
 		);
 	}
 	if (sql.startsWith("SELECT 'trigger' AS kind, ")) return reply([]);
@@ -899,6 +908,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		holderIndex: true,
 		ids: false,
 		legacy: false,
+		claimToken: true,
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
 		claimed: new Set(),
@@ -2244,6 +2254,7 @@ const OPERATIONS = {
 			await claiming(fake);
 			// Tables from before the added columns, with rows lacking byte_len and no holder index: start-up adds each.
 			fake.server.legacy = true;
+			fake.server.claimToken = false;
 			fake.server.holderIndex = false;
 			await claiming(fake);
 			// Tables an external migration owns: start-up only checks them.
@@ -2258,6 +2269,7 @@ const OPERATIONS = {
 			[/^SELECT i\.indexrelid::text AS oid FROM .* a\.attname = 'holder'$/, "read"],
 			[/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /, "read"],
 			[/^ALTER TABLE "public"\.omp_session_files ADD COLUMN /, "write"],
+			[/^ALTER TABLE "public"\.omp_session_leases ADD COLUMN claim_token TEXT$/, "write"],
 			[/^UPDATE "public"\.omp_session_files SET byte_len = /, "write"],
 			[/^CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON /, "write"],
 			[/^SELECT a\.attname AS name, /, "read"],
@@ -2791,6 +2803,9 @@ function transactionProblems(fake: FakePostgres): string[] {
 	const readOpening = pgOpening("read", new Set(fake.server.parameters));
 	const problems: string[] = [];
 	for (const connection of fake.connections) {
+		// A connection the pool gives once the caller's wait is over goes back before anything is sent on it (the
+		// `reservedCheck` of the store's PostgreSQL transactions): it opened no transaction.
+		if (connection.messages.length === 0 && connection.releases === 1 && connection.closes === 0) continue;
 		const [first, second] = connection.messages;
 		const last = connection.messages.at(-1);
 		const probe = second !== undefined && PROBE.test(second.sql);
@@ -2851,6 +2866,49 @@ describe("every operation runs on reserved connections that begin with the openi
 			expect(fake.bare).toEqual([]);
 			expect(transactionProblems(fake)).toEqual([]);
 			expect(missingSites(fake, driver.sites)).toEqual([]);
+		});
+	}
+});
+
+/**
+ * When the pool gives the holder lookup its connection, past the acquire's wait: after the lookup's give-up ran, or
+ * in a synchronous stall of this process across the end of the wait, so the store reads the connection before that
+ * give-up runs.
+ */
+const LATE_LOOKUP = ["after the wait's give-up ran", "in a stall across the end of the wait"] as const;
+
+describe("a holder lookup whose connection the pool gives once the acquire's wait is over", () => {
+	for (const when of LATE_LOOKUP) {
+		it(`hands the connection back before anything is sent on it, and the acquire is refused: ${when}`, async () => {
+			const waitMs = 500;
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const fake = fakePostgres({ sessions: new Map([[FILE, 0]]) });
+			fake.server.foreign.add(OTHER_ID);
+			const storage = await claiming(fake);
+			const reserve = fake.client.reserve;
+			if (!reserve) throw new Error("the fake reserves connections");
+			// Each connection reserved after the refused claim's connection went back comes 50 ms after the wait ends.
+			const claimRefused = (): boolean =>
+				fake.connections.some(
+					connection =>
+						connection.releases + connection.closes > 0 &&
+						connection.messages.some(({ sql, values }) => CLAIM.test(sql) && values?.[0] === OTHER_ID),
+				);
+			const deadline = performance.now() + waitMs;
+			fake.client.reserve = async () => {
+				const late = claimRefused();
+				const reserved = await reserve();
+				if (!late) return reserved;
+				if (when === "after the wait's give-up ran") await Bun.sleep(deadline + 50 - performance.now());
+				else Bun.sleepSync(Math.max(0, deadline + 50 - performance.now()));
+				return reserved;
+			};
+			expect(await storage.acquireSessionClaim?.(OTHER_ID, OTHER_FILE, { waitMs })).toBeNull();
+			await storage.drain();
+			await fake.settled();
+			const unused = fake.connections.filter(connection => connection.messages.length === 0);
+			expect(unused.map(ends)).toEqual([{ releases: 1, closes: 0 }]);
+			expect(transactionProblems(fake)).toEqual([]);
 		});
 	}
 });

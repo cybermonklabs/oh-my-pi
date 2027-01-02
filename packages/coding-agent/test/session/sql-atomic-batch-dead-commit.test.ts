@@ -595,7 +595,8 @@ class PostgresHold extends CommitHold {
  * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
  * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write, and a fenced write on a
  * client that reserves connections, on a reserved connection of its own, its `START TRANSACTION` and `COMMIT` sent by
- * the store (r6 section 4): the store's release or close of that connection waits for the held COMMIT to end.
+ * the store (r6 section 4): that connection goes back or closes only once the held COMMIT has ended (the store's
+ * release or close() of it returns at once, as a close of a connection that is gone does).
  */
 class MysqlHold extends CommitHold {
 	#gate = Promise.withResolvers<void>();
@@ -1131,7 +1132,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						nextWrite: "resolved",
 						inMemoryAfterNextWrite: "none",
 						storedAfterNextWrite: "none",
-						reported: ["SessionWriteOutcomeUnknownError"],
+						// Observers hear the batch once its rollback took it out of memory: with the failure the batch
+						// ends with, which holds the store's unknown outcome as its operation error.
+						reported: ["SessionPersistenceIndeterminateError"],
 					});
 				},
 				TIMEOUT,
