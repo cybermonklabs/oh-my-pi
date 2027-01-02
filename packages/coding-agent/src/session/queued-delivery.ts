@@ -192,8 +192,9 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 	for (const item of items) {
 		if (item.klass === "person") left -= item.tokens;
 	}
-	// Order holds within a class: once one record of it is left out, every later one is too.
-	const closed = new Set<QueuedClass>();
+	// Broadcast events keep their order: once one is left out, every later one is too. A direct message does not
+	// wait for an earlier one that did not fit: a short correction after a long report is the one that matters.
+	let broadcastClosed = false;
 	for (const { record, tokens, klass, whole } of items) {
 		if (klass === "person") {
 			if (!whole && tokens > windowRoom && windowRoom >= QUEUED_MIN_SHOWN_TOKENS) {
@@ -205,7 +206,7 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 			continue;
 		}
 		const broadcast = klass === "broadcast";
-		const allowance = closed.has(klass) ? 0 : broadcast ? Math.min(left, broadcastLeft) : left;
+		const allowance = broadcast ? (broadcastClosed ? 0 : Math.min(left, broadcastLeft)) : left;
 		const into = broadcast ? later : first;
 		if (tokens <= allowance) {
 			into.push({ record });
@@ -214,7 +215,7 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 			continue;
 		}
 		surplus.push(record);
-		closed.add(klass);
+		if (broadcast) broadcastClosed = true;
 		// One record larger than the whole room shows its beginning, as much as its class may still take.
 		if (!whole && tokens > room && allowance >= QUEUED_MIN_SHOWN_TOKENS) {
 			into.push({ record, cutTo: allowance });

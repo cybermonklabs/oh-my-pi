@@ -43,6 +43,8 @@ function irc(body: string, details: Record<string, unknown>): AgentMessage {
 const check = (index: number) =>
 	envoy(`envoy:\n  from: github\n  repo: acme/widgets\n  kind: check_run\n  at: 2027-01-02\n  id: ${index}\n\nfailed`);
 
+const direct = (body: string) => irc(body, { from: "Peer" });
+
 function item(record: AgentMessage, tokens: number, klass: QueuedItem["klass"], whole = false): QueuedItem {
 	return { record, tokens, klass, whole };
 }
@@ -137,7 +139,7 @@ describe("planQueuedDelivery", () => {
 		expect(taken).toEqual([1, 0, 0]);
 	});
 
-	it("leaves out every later record of a class once one of it is left out", () => {
+	it("leaves out every later broadcast event once one is left out", () => {
 		const items = [
 			item(check(1), 20_000, "broadcast"),
 			item(check(2), 30_000, "broadcast"),
@@ -146,6 +148,19 @@ describe("planQueuedDelivery", () => {
 		const plan = planQueuedDelivery(items, budget(100_000, 1_000_000));
 		expect(plan.deliver.map(entry => entry.record)).toEqual([items[0]!.record]);
 		expect(plan.surplus).toEqual([items[1]!.record, items[2]!.record]);
+	});
+
+	it("delivers five short direct messages whole after one larger than the room left", () => {
+		const report = item(direct("report"), 60_000, "direct");
+		const short = [1, 2, 3, 4, 5].map(index => item(direct(`stop ${index}`), 200, "direct"));
+		const plan = planQueuedDelivery(
+			[item(direct("first"), 50_000, "direct"), report, ...short],
+			budget(100_000, 1_000_000),
+		);
+		const delivered = plan.deliver.map(entry => entry.record);
+		for (const entry of short) expect(delivered).toContain(entry.record);
+		expect(plan.deliver.every(entry => entry.cutTo === undefined)).toBe(true);
+		expect(plan.surplus).toEqual([report.record]);
 	});
 
 	it("delivers a person's message first and in its own order", () => {
