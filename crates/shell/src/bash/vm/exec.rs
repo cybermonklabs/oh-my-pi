@@ -4094,7 +4094,7 @@ pub fn start_sub(
 			.and_then(|src| ir::text_last_brace(src, unit.mode, unit.features))
 	{
 		let now = lineno_now(k, cx, vp);
-		vp.set_bstart(now + at);
+		let _ = (now, at);
 	}
 	// The lines of the body's commands (the jump before the body goes past
 	// it; a jump or exit of the lowering has no node of its own).
