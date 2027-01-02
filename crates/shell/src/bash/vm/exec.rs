@@ -12046,7 +12046,8 @@ pub fn zsh_fork_state(parent: &Vproc, child: &mut super::proc::VprocZsh) {
 	child.try_errflag = (error != -1).then_some(error);
 	let interrupt = try_block_interrupt(parent);
 	child.try_interrupt = (interrupt != -1).then_some(interrupt);
-	child.in_trap = zsh_in_trap(parent);
+	// MUTANT: a fork keeps no intrap.
+	child.in_trap = false;
 }
 
 /// A trap action's frame.
