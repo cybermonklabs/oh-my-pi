@@ -11,7 +11,7 @@ import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
+import { IpcConnection, type Process, type SpawnRawOptions, spawnBreakawayProcess } from "@oh-my-pi/pi-natives";
 import {
 	filterChildShellEnv,
 	hasFsCode,
@@ -166,13 +166,13 @@ interface LinkHandlers {
 	onClose(reason: string | null): void;
 }
 
-/** The daemon token, or undefined when none was created yet. Empty means "being written by the daemon". */
-async function readToken(): Promise<string | undefined> {
+/** The token at `tokenPath`, or undefined when none was created yet. Empty means "being written by the daemon". */
+async function readToken(tokenPath: string): Promise<string | undefined> {
 	try {
 		// node:fs, not Bun.file().text(): on Windows a Bun.file read that
 		// rejects with ENOENT holds no event-loop ref, so the loop can drain
 		// mid-await.
-		return (await fs.readFile(daemonTokenPath(), "utf8")).trim();
+		return (await fs.readFile(tokenPath, "utf8")).trim();
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 		throw error;
@@ -180,16 +180,15 @@ async function readToken(): Promise<string | undefined> {
 }
 
 /**
- * Read the token, creating it when absent. The file is published with a hard
+ * Read the token at `tokenPath`, creating it when absent. The file is published with a hard
  * link from a private temp file, so a reader never sees it half-written; the
  * daemon (`server.ts`) creates it with `wx` and may leave it empty briefly,
  * which is retried here.
  */
-async function readOrCreateToken(): Promise<string> {
-	const tokenPath = daemonTokenPath();
+async function readOrCreateToken(tokenPath: string): Promise<string> {
 	await fs.mkdir(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
 	for (let attempt = 0; attempt < 100; attempt++) {
-		const existing = await readToken();
+		const existing = await readToken(tokenPath);
 		if (existing) return existing;
 		if (existing === undefined) {
 			const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
@@ -209,6 +208,20 @@ async function readOrCreateToken(): Promise<string> {
 		await Bun.sleep(10);
 	}
 	throw new Error(`Timed out initializing the daemon token at ${tokenPath}`);
+}
+
+/**
+ * The daemon one connection attempt is for: the endpoint the env names when the attempt begins, and that runtime
+ * dir's token file. The attempt reads its token there and dials, claims and starts a daemon only while the env still
+ * names both: a test fixture's teardown points the env back while a client may still connect.
+ */
+interface DaemonTarget {
+	readonly address: string;
+	readonly tokenPath: string;
+}
+
+function daemonTarget(): DaemonTarget {
+	return { address: daemonAddress(), tokenPath: daemonTokenPath() };
 }
 
 function dial(): Promise<IpcConnection> {
@@ -236,17 +249,32 @@ function dial(): Promise<IpcConnection> {
  * it breaks away from this process's job objects where they permit it (issue
  * #20722), and it has no console, so its units spawn hidden.
  *
- * Returns the daemon's pid.
+ * Returns the daemon, held from its start: a launcher names it by that
+ * reference, never by a pid looked up later, which could name another process.
  */
-function spawnDaemon(): number {
+function spawnDaemon(): Process {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const [application, ...args] = spawn.cmd;
-	return spawnBreakaway({
+	return daemonSpawner({
 		application,
 		args,
 		env: withoutBashSession(filterChildShellEnv(Bun.env, getDotenvProjectDir())),
 		cwd: spawn.cwd ?? daemonDir(),
 	});
+}
+
+/** Starts the daemon process that `options` describe and returns it held from its start; a throw fails the launch. */
+export type DaemonSpawner = (options: SpawnRawOptions) => Process;
+
+let daemonSpawner: DaemonSpawner = spawnBreakawayProcess;
+
+/**
+ * Replaces how this process starts a daemon; `undefined` puts the double fork back. For tests only: the fixture that
+ * runs a daemon in a private dir (test/fixtures/daemon-harness.ts) starts the daemons of its dir itself, held from
+ * their start, so it holds each process it must stop, and starts none there once its teardown has begun.
+ */
+export function setDaemonSpawnerForTests(spawner: DaemonSpawner | undefined): void {
+	daemonSpawner = spawner ?? spawnBreakawayProcess;
 }
 
 function abortError(op: DaemonOp["op"]): Error {
@@ -442,6 +470,8 @@ class DaemonConnection implements DaemonClient {
 	readonly #options: ConnectOptions;
 	#welcome: DaemonWelcome | undefined;
 	#link: Link | undefined;
+	/** The target `#link` was made for. */
+	#linkTarget: DaemonTarget | undefined;
 	#connecting: Promise<void> | undefined;
 	#connectedOnce = false;
 	#closed = false;
@@ -574,7 +604,10 @@ class DaemonConnection implements DaemonClient {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The control connection proves (or brings up) a daemon of the right build.
 		await untilAborted(this.#ensureConnected(), signal, "attach");
-		const token = await untilAborted(readOrCreateToken(), signal, "attach");
+		// The tunnel goes where the control connection went, with that daemon's token.
+		const target = this.#linkTarget ?? daemonTarget();
+		const token = await untilAborted(readOrCreateToken(target.tokenPath), signal, "attach");
+		this.#assertTarget(target);
 		const dialing = dial();
 		let conn: IpcConnection;
 		try {
@@ -728,17 +761,19 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	async #connectOnce(): Promise<void> {
+		// One target for the whole attempt, upgrade included, taken before its token is read.
+		const target = daemonTarget();
 		let token: string;
 		if (this.#options.spawn) {
 			// Read per attempt: a deleted runtime dir needs a fresh token before any daemon can start.
-			token = await readOrCreateToken();
+			token = await readOrCreateToken(target.tokenPath);
 		} else {
 			// Never create anything for a daemon that may not exist.
-			const existing = await readToken();
+			const existing = await readToken(target.tokenPath);
 			if (!existing && !this.#options.strictProbe) throw new Error("No omp daemon is running");
 			token = existing ?? "";
 		}
-		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
+		let link = await this.#establish(target, token, this.#options.spawn ? "start" : "probe");
 		const { upgrade, onHandoff } = this.#options;
 		if (
 			upgrade &&
@@ -746,7 +781,7 @@ class DaemonConnection implements DaemonClient {
 			isOlderBuild(link.welcome.daemon.build)
 		) {
 			onHandoff?.(UPGRADE_TIMEOUT_MS + 3 * START_TIMEOUT_MS + HELLO_TIMEOUT_MS);
-			link = await this.#upgrade(link, token);
+			link = await this.#upgrade(link, target, token);
 		}
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
@@ -762,12 +797,18 @@ class DaemonConnection implements DaemonClient {
 	 * still starting, and the daemon's single-instance lock settles any
 	 * remaining race. A daemon that refuses new clients while it
 	 * exits is waited out, then replaced when `mode` is `start`.
+	 *
+	 * Each dial, launch claim and launch is for `target`: once the env names
+	 * another endpoint or runtime dir, or the client is closed, this throws and
+	 * starts no daemon.
 	 */
-	async #establish(token: string, mode: DialMode): Promise<Link> {
+	async #establish(target: DaemonTarget, token: string, mode: DialMode): Promise<Link> {
 		const deadline = Date.now() + START_TIMEOUT_MS;
+		const stillOurs = () => this.#assertTarget(target);
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
+			stillOurs();
 			let conn: IpcConnection | undefined;
 			try {
 				conn = await dial();
@@ -776,22 +817,27 @@ class DaemonConnection implements DaemonClient {
 				// Starting a daemon cannot make a denied endpoint accessible.
 				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
 				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
+					stillOurs();
 					// A recent failed start (ours or any other caller's) holds back the next one.
 					const failure = await readStartFailure();
 					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
-					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
+					if (failure && failure.address === target.address && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
-						await noteLaunchedDaemon(spawnDaemon());
+					if (!(await liveHandover())) {
+						stillOurs();
+						if (await claimDaemonLaunch(RESPAWN_MS)) {
+							stillOurs();
+							await noteLaunchedDaemon(spawnDaemon());
+						}
 					}
 				}
 			}
 			if (conn) {
 				try {
-					return await this.#bind(conn, token);
+					return await this.#bind(conn, token, target);
 				} catch (error) {
 					if (!(error instanceof DaemonTransientError) || mode === "probe") throw error;
 					// The answering daemon was exiting; the next one may need spawning.
@@ -804,7 +850,19 @@ class DaemonConnection implements DaemonClient {
 		}
 	}
 
-	async #bind(conn: IpcConnection, token: string): Promise<Link> {
+	/** Throws once this client is closed, or the env names another endpoint or runtime dir than `target`. */
+	#assertTarget(target: DaemonTarget): void {
+		if (this.#closed) throw new Error("Daemon client closed");
+		const current = daemonTarget();
+		if (current.address !== target.address || current.tokenPath !== target.tokenPath) {
+			throw new Error(
+				`The omp daemon endpoint changed from ${target.address} (token ${target.tokenPath}) to ` +
+					`${current.address} (token ${current.tokenPath}) while this client connected`,
+			);
+		}
+	}
+
+	async #bind(conn: IpcConnection, token: string, target: DaemonTarget): Promise<Link> {
 		const link = await handshake(conn, token, {
 			onLine: line => this.#onLine(line),
 			onClose: () => this.#onClose(conn),
@@ -814,13 +872,14 @@ class DaemonConnection implements DaemonClient {
 			throw new Error("Daemon client closed");
 		}
 		this.#link = link;
+		this.#linkTarget = target;
 		this.#welcome = link.welcome;
 		this.#updateRef();
 		return link;
 	}
 
-	/** Ask an older daemon to re-exec into this build, then dial its successor. */
-	async #upgrade(link: Link, token: string): Promise<Link> {
+	/** Ask an older daemon to re-exec into this build, then dial its successor at the same target. */
+	async #upgrade(link: Link, target: DaemonTarget, token: string): Promise<Link> {
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
 		let accepted = false;
 		try {
@@ -853,12 +912,12 @@ class DaemonConnection implements DaemonClient {
 		const mayStartSuccessor = this.#options.spawn || accepted;
 		let next: Link;
 		if (process.platform === "win32" || !mayStartSuccessor) {
-			next = await this.#establish(token, mayStartSuccessor ? "start" : "await");
+			next = await this.#establish(target, token, mayStartSuccessor ? "start" : "await");
 		} else {
 			try {
-				next = await this.#establish(token, "await");
+				next = await this.#establish(target, token, "await");
 			} catch {
-				next = await this.#establish(token, "start");
+				next = await this.#establish(target, token, "start");
 			}
 		}
 		if (isOlderBuild(next.welcome.daemon.build)) {
@@ -1145,6 +1204,8 @@ class DaemonConnection implements DaemonClient {
 }
 
 let shared: Promise<DaemonConnection> | undefined;
+/** The connection {@link shared} resolves to, so a close reaches it while it still connects. */
+let sharedConnection: DaemonConnection | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
 /**
@@ -1160,10 +1221,14 @@ export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 		pending.catch(() => client.close());
 	} else {
 		shared = pending;
+		sharedConnection = client;
 		pending.then(bindBoardEntries, () => {});
 		pending.catch(() => {
 			client.close();
-			if (shared === pending) shared = undefined;
+			if (shared === pending) {
+				shared = undefined;
+				sharedConnection = undefined;
+			}
 		});
 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 	}
@@ -1293,17 +1358,23 @@ export function registerOnBoard(entry: BoardEntryInit): BoardEntry {
 	return registration;
 }
 
-/** Close the process-shared daemon connection; its leases end with it. */
+/**
+ * Close the process-shared daemon connection; its leases end with it. A connection still being made is closed at
+ * once, so it dials and starts nothing more; this resolves once its attempt ended.
+ */
 export async function closeDaemonClient(): Promise<void> {
 	const pending = shared;
+	const connection = sharedConnection;
 	shared = undefined;
+	sharedConnection = undefined;
 	cancelExitCleanup?.();
 	cancelExitCleanup = undefined;
 	if (!pending) return;
+	connection?.close();
 	try {
-		(await pending).close();
+		await pending;
 	} catch {
-		// It never connected.
+		// It never connected, or the close ended its attempt.
 	}
 }
 
