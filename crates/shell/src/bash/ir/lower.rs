@@ -1545,7 +1545,7 @@ impl Lower {
 				self.node(cid, NodeKind::Cond, cspan);
 				// bash's `make_cond_command`: the line of its top node.
 				let at = self.cond_made(e);
-				self.bash_line(cid, at);
+				let _ = at;
 				self.emit(Opcode::Enter, 0, 0, id);
 				self.cond_expr(e, id)?;
 				self.emit(Opcode::Leave, 0, 0, id);
