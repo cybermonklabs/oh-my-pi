@@ -567,6 +567,7 @@ export class Agent {
 	#speculativeToolExecution?: SpeculativeToolExecutionConfig;
 	#resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
 	#suggestFallbackToolNames?: () => Iterable<string>;
+	#refuseToolCall?: AgentToolCallingOptions["refuseToolCall"];
 	#intentTracing: boolean;
 	#intentDescription?: string;
 	#pruneToolDescriptions: boolean;
@@ -713,6 +714,7 @@ export class Agent {
 		this.#speculativeToolExecution = opts.speculativeToolExecution;
 		this.#resolveFallbackTool = opts.resolveFallbackTool;
 		this.#suggestFallbackToolNames = opts.suggestFallbackToolNames;
+		this.#refuseToolCall = opts.refuseToolCall;
 		this.#intentTracing = opts.intentTracing === true;
 		this.#intentDescription = opts.intentDescription;
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
@@ -2820,6 +2822,7 @@ export class Agent {
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
+			refuseToolCall: this.#refuseToolCall,
 			intentDescription: this.#intentDescription,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			onModelCallDispatch: context => {

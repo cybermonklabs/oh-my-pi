@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type as arkType } from "@oh-my-pi/omptype";
 import {
 	type Agent,
 	type AgentMessage,
@@ -635,18 +634,25 @@ interface CommittedHead {
 	readonly replacedAt?: number;
 	readonly promptHash: string;
 	readonly toolsHash: string;
-	/**
-	 * The tool-gating settings' values ({@link toolGateValues}) when this head was folded, which a refusal of a
-	 * tool the head declares names the changes against; undefined for a head the branch persisted earlier.
-	 */
-	readonly toolGateValues: ReadonlyMap<string, string> | undefined;
 }
 
-/** Each tool-gating setting's value, as JSON, by setting id ({@link cfgSessionToolGates}). */
-function toolGateValues(settings: Settings): Map<string, string> {
-	return new Map(
-		cfgSessionToolGates.sources.map(setting => [setting.id, JSON.stringify(setting.get(settings)) ?? "unset"]),
-	);
+/** A setting whose change can take a tool out: its id and its live value. */
+interface ToolGatingSetting {
+	readonly id: string;
+	get(settings: Settings): unknown;
+}
+
+/** Each setting's value, as JSON, by setting id. */
+function settingValues(settings: Settings, sources: readonly ToolGatingSetting[]): Map<string, string> {
+	return new Map(sources.map(setting => [setting.id, JSON.stringify(setting.get(settings)) ?? "unset"]));
+}
+
+/** `` `id`: `before` → `after` `` for each setting whose value moved between two {@link settingValues} reads. */
+function settingChanges(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+	return [...after].flatMap(([id, next]) => {
+		const previous = before.get(id) ?? "unset";
+		return previous === next ? [] : [`\`${id}\`: \`${previous}\` → \`${next}\``];
+	});
 }
 
 /** The system prompt a request sent over a head, named by the head's prompt hash and fold sequence. */
@@ -1041,6 +1047,16 @@ export class SessionTools {
 	#evalBoundNames = new Set<string>();
 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
 	#transportDemotedNames = new Set<string>();
+	/**
+	 * For each tool a settings change took out of the enabled set, that change as a refusal names it (one entry per
+	 * setting the same reconcile applied). A tool enabled again loses its entry; a tool taken out in any other way
+	 * (a host, an extension, an MCP server, a model switch) has none.
+	 */
+	#settingRemovals = new Map<string, readonly string[]>();
+	/** The tool-gating settings' values the last built-in reconcile applied ({@link reconcileBuiltinTools}). */
+	#appliedToolGateValues: Map<string, string>;
+	/** The `externalThinking` value the last `think` reconcile applied ({@link reconcileThinkTool}). */
+	#appliedExternalThinking: Map<string, string>;
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
 	/**
 	 * Tool command names the current base system prompt renders in its catalog
@@ -1130,6 +1146,8 @@ export class SessionTools {
 
 	constructor(host: SessionToolsHost, options: SessionToolsOptions) {
 		this.#host = host;
+		this.#appliedToolGateValues = settingValues(host.settings, cfgSessionToolGates.sources);
+		this.#appliedExternalThinking = settingValues(host.settings, cfgExternalThinking.sources);
 		this.#autoApprove = options.autoApprove === true;
 		this.#toolRegistry = options.toolRegistry ?? new Map();
 		this.#createVibeTools = options.createVibeTools;
@@ -2481,6 +2499,8 @@ export class SessionTools {
 		}
 
 		this.#notifyToolCommandMountDelta(previousPresented);
+		// A tool enabled again no longer carries the setting change that took it out.
+		for (const name of this.#enabledToolNames) this.#settingRemovals.delete(name);
 		const currentTools = this.#host.agent.state.tools;
 		const replaced =
 			currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index]);
@@ -2746,7 +2766,6 @@ export class SessionTools {
 			replacedAt: restored ? restored.replacedAt : this.#heads.get(wireModelKey(model))?.replacedAt,
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
-			toolGateValues: restored ? undefined : toolGateValues(this.#host.settings),
 		};
 		this.#heads.set(head.modelKey, head);
 		this.#headModelKey = head.modelKey;
@@ -3127,37 +3146,20 @@ export class SessionTools {
 	}
 
 	/**
-	 * A stand-in for a tool the committed head still declares after a held change took it out of the live tools:
-	 * every call to it fails with the reason. The reason names each tool-gating setting whose value moved since the
-	 * head was folded, and says the tool stays listed until the prompt is rebuilt. Undefined for every other tool.
+	 * Why a call to `name` must not run, for a tool the committed head still declares while the session no longer
+	 * enables it in any presentation (a held change took it out): the setting change that took it out when one
+	 * did ({@link #settingRemovals}), and that the tool stays listed until the prompt is rebuilt. Undefined for every
+	 * other tool, a tool moved into a tool command included. Read from live state at each call, so it holds when asked.
 	 */
-	heldToolRefusalTool(name: string): AgentTool | undefined {
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head?.activeToolNames.includes(name)) return undefined;
-		if (this.#host.agent.state.tools.some(tool => tool.name === name)) return undefined;
-		const folded = head.toolGateValues;
-		const changes = folded
-			? [...toolGateValues(this.#host.settings)].flatMap(([id, next]) => {
-					const previous = folded.get(id);
-					return previous === next ? [] : [`\`${id}\`: \`${previous ?? "unset"}\` → \`${next}\``];
-				})
-			: [];
-		const refusal = prompt.render(heldToolRefusalPrompt, {
+	heldToolRefusal(name: string): string | undefined {
+		if (!this.#currentHead()?.activeToolNames.includes(name)) return undefined;
+		if (this.getEnabledToolNames().includes(name)) return undefined;
+		const changes = this.#settingRemovals.get(name) ?? [];
+		return prompt.render(heldToolRefusalPrompt, {
 			tool: name,
 			changes: changes.length > 0 ? changes.join("; ") : undefined,
 			several: changes.length > 1,
 		});
-		return {
-			name,
-			label: name,
-			description: refusal,
-			parameters: arkType({}),
-			lenientArgValidation: true,
-			intent: "omit",
-			execute: async () => {
-				throw new Error(refusal);
-			},
-		};
 	}
 
 	/**
@@ -4314,10 +4316,15 @@ export class SessionTools {
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
 	reconcileThinkTool(): Promise<boolean> {
+		// The `externalThinking` change this reconcile applies, if any: a refusal of the removed `think` names it.
+		const externalThinking = settingValues(this.#host.settings, cfgExternalThinking.sources);
+		const changes = settingChanges(this.#appliedExternalThinking, externalThinking);
+		this.#appliedExternalThinking = externalThinking;
 		return this.#setGatedToolActive(
 			"think",
 			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
 			this.#createThinkTool,
+			changes,
 		);
 	}
 
@@ -4331,17 +4338,24 @@ export class SessionTools {
 		return this.#setGatedToolActive("video_read", supportsVideoRead(this.#host.model()), this.#createVideoReadTool);
 	}
 
-	/** Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled. */
+	/**
+	 * Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled.
+	 * `removalChanges` are the setting changes a deactivation applies, which a refusal of the removed tool names.
+	 */
 	#setGatedToolActive(
 		name: string,
 		enabled: boolean,
 		create: (() => Promise<AgentTool | null>) | undefined,
+		removalChanges?: readonly string[],
 	): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes(name)) {
 					await this.#applyActiveToolsByName(active.filter(tool => tool !== name));
+					if (removalChanges && !this.getEnabledToolNames().includes(name)) {
+						this.#settingRemovals.set(name, removalChanges);
+					}
 				}
 				return true;
 			}
@@ -4379,7 +4393,11 @@ export class SessionTools {
 			// Sampled before the delta: it still carries names mounted under the
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
+			// The tool-gating changes this reconcile applies: a refusal of a tool it takes out names them.
+			const gateValues = settingValues(this.#host.settings, cfgSessionToolGates.sources);
 			const delta = await reconcile(name => this.#builtInToolNames.has(name));
+			const changes = settingChanges(this.#appliedToolGateValues, gateValues);
+			this.#appliedToolGateValues = gateValues;
 			for (const name of delta.removed) {
 				enabled.delete(name);
 				this.#builtInToolNames.delete(name);
@@ -4396,6 +4414,10 @@ export class SessionTools {
 			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
 			if (!refreshPrompt && !hasDelta) return;
 			await this.#applyActiveToolsByName([...enabled]);
+			const live = new Set(this.getEnabledToolNames());
+			for (const name of delta.removed) {
+				if (!live.has(name)) this.#settingRemovals.set(name, changes);
+			}
 		});
 	}
 

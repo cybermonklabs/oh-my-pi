@@ -307,6 +307,18 @@ export interface AgentToolCallingOptions {
 	 * command name is recoverable; never a dispatch source.
 	 */
 	suggestFallbackToolNames?: () => Iterable<string>;
+	/**
+	 * The reason a call to the tool `name` must not run, or `undefined` when it may. For a tool the host has
+	 * switched off while the request that emitted the call still declares it (a held tool change): the host
+	 * answers from its live state, so the reason describes that tool's removal as it stands.
+	 *
+	 * Asked when a call is prepared, before argument validation and `beforeToolCall`, so neither can answer a
+	 * refused call in the refusal's place; and asked again right before the call would run, because the
+	 * request's tool snapshot still holds a tool switched off during its stream. A call refused at preparation
+	 * never runs: without validation and `beforeToolCall` it is not runnable, so when the tool is back by then,
+	 * its result says so and asks for the call again.
+	 */
+	refuseToolCall?: (name: string) => string | undefined;
 
 	/**
 	 * Enable intent tracing for tool calls.

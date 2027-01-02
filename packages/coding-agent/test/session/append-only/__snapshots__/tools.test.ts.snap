@@ -2550,7 +2550,7 @@ exports[`tool-removed / gpt-6.1-sol 1`] = `
           },
           {
             "call_id": "call_2",
-            "output": "Tool lookup_record not found",
+            "output": "sha256:c0b94ae71d79fd30 (112 chars)",
             "type": "function_call_output",
           },
         ],

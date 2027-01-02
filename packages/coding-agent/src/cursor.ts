@@ -98,6 +98,11 @@ interface CursorExecBridgeOptions {
 	/** Resolves execution overrides (mounted tool-command permission wrappers) before the canonical map. */
 	getExecutableTool?: (name: string) => AgentTool | undefined;
 	/**
+	 * Why a call to the tool `name` must not run, or undefined when it may: a tool the session took out while the
+	 * request still declares it. Asked before any lookup, so the frame gets the reason and not "not available".
+	 */
+	refuseToolCall?: (name: string) => string | undefined;
+	/**
 	 * The `replace`-mode `edit` instance `pi_edit` must run, when the session
 	 * granted `edit` at all.
 	 *
@@ -354,6 +359,18 @@ function buildUnavailableToolResult(
 	return createToolResultMessage(toolCallId, toolName, result, true);
 }
 
+/** The host's refusal of a frame's tool as its error result, when the host refuses it. */
+function buildRefusedToolResult(
+	options: CursorExecBridgeOptions,
+	toolCallId: string,
+	toolName: string,
+): ToolResultMessage | undefined {
+	const refusal = options.refuseToolCall?.(toolName);
+	return refusal === undefined
+		? undefined
+		: createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
+}
+
 async function executeTool(
 	options: CursorExecBridgeOptions,
 	toolName: string,
@@ -361,6 +378,8 @@ async function executeTool(
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
 ): Promise<ToolResultMessage> {
+	const refused = buildRefusedToolResult(options, toolCallId, toolName);
+	if (refused) return refused;
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
 		return buildUnavailableToolResult(options, toolCallId, toolName);
@@ -862,6 +881,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const toolName = "bash";
+		const refused = buildRefusedToolResult(this.options, toolCallId, toolName);
+		if (refused) return refused;
 		const tool = this.options.tools.get(toolName);
 		if (!tool) {
 			return buildUnavailableToolResult(this.options, toolCallId, toolName);
@@ -1287,6 +1308,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const toolCallId = decodeToolCallId(call.toolCallId);
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
+		const refused = buildRefusedToolResult(this.options, toolCallId, preferReplace ? "edit" : toolName);
+		if (refused) return refused;
 		if (preferReplace) {
 			if (!tool) {
 				const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
@@ -1326,7 +1349,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * Resolve an MCP call's approval without running it.
 	 *
 	 * Same resolution the wrapper applies at execution time, minus the
-	 * execution: an unknown tool is not approvable, and a `prompt` is not an
+	 * execution: an unknown or refused tool is not approvable, and a `prompt` is not an
 	 * approval — the frame has no way to carry an interactive question, and the
 	 * user is asked for real when the call itself arrives.
 	 */
@@ -1334,7 +1357,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const toolName = call.toolName || call.name;
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
-		if (!tool) return false;
+		if (!tool || this.options.refuseToolCall?.(preferReplace ? "edit" : toolName) !== undefined) return false;
 		const context = this.options.getToolContext?.();
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
 		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;

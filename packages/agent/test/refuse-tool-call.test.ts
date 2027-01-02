@@ -1,0 +1,188 @@
+/**
+ * `refuseToolCall`: the host's answer for a tool it switched off while the request that emitted the call still
+ * declares it. The refusal is asked when the call is prepared and again right before it runs, so it comes before
+ * argument validation and `beforeToolCall`, reaches a tool the request's snapshot still holds, and is never stale.
+ */
+import { describe, expect, it } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type {
+	AgentContext,
+	AgentLoopConfig,
+	AgentMessage,
+	AgentTool,
+	AgentTurnEndContext,
+} from "@oh-my-pi/pi-agent-core/types";
+import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import { createUserMessage } from "./helpers";
+
+const REFUSAL = "`echo` is disabled; do not call it.";
+
+function identityConverter(messages: AgentMessage[]): Message[] {
+	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
+}
+
+/** A tool over `{ value: string }` that records each value it runs with. */
+function recordingTool(name: string, executed: string[]): AgentTool {
+	return {
+		name,
+		label: name,
+		description: name,
+		parameters: type({ value: "string" }),
+		async execute(_id, params) {
+			const { value } = params as { value: string };
+			executed.push(`${name}:${value}`);
+			return { content: [{ type: "text", text: `ran ${name}` }] };
+		},
+	};
+}
+
+function call(name: string, args: Record<string, unknown>, id: string) {
+	return { type: "toolCall" as const, name, arguments: args, id };
+}
+
+/** Runs one prompt over `tools`; gives each tool result by call id and the first turn's end context. */
+async function run(
+	tools: AgentTool[],
+	responses: MockResponseSource,
+	config: Partial<AgentLoopConfig>,
+): Promise<{ results: Map<string, ToolResultMessage>; turnEnd: AgentTurnEndContext | undefined }> {
+	const mock = createMockModel({ responses });
+	const context: AgentContext = { systemPrompt: [""], messages: [], tools };
+	let turnEnd: AgentTurnEndContext | undefined;
+	const stream = agentLoop(
+		[createUserMessage("go")],
+		context,
+		{
+			model: mock.model,
+			convertToLlm: identityConverter,
+			onTurnEnd: async (_messages, _signal, end) => {
+				turnEnd ??= end;
+			},
+			...config,
+		},
+		undefined,
+		mock.stream,
+	);
+	for await (const _event of stream) {
+		// drain
+	}
+	const results = new Map<string, ToolResultMessage>();
+	for (const message of await stream.result()) {
+		if (message.role === "toolResult") results.set(message.toolCallId, message);
+	}
+	return { results, turnEnd };
+}
+
+function textOf(result: ToolResultMessage | undefined): string {
+	return (result?.content ?? []).map(block => (block.type === "text" ? block.text : "")).join("");
+}
+
+const DONE = { content: ["done"] };
+
+describe("refuseToolCall", () => {
+	it("refuses a tool switched off while its reply streams, though the request's tool snapshot holds it", async () => {
+		const executed: string[] = [];
+		const hooked: string[] = [];
+		let off = false;
+		const { results } = await run(
+			[recordingTool("echo", executed), recordingTool("other", executed)],
+			[
+				// The request went out with `echo` enabled; the host switches it off before the reply's calls run.
+				() => {
+					off = true;
+					return { content: [call("echo", { value: "a" }, "c-echo"), call("other", { value: "b" }, "c-other")] };
+				},
+				DONE,
+			],
+			{
+				refuseToolCall: name => (off && name === "echo" ? REFUSAL : undefined),
+				beforeToolCall: async ({ toolCall }) => {
+					hooked.push(toolCall.name);
+					return undefined;
+				},
+			},
+		);
+		expect(executed).toEqual(["other:b"]);
+		expect(hooked).toEqual(["other"]);
+		expect(results.get("c-echo")?.isError).toBe(true);
+		expect(textOf(results.get("c-echo"))).toBe(REFUSAL);
+		expect(results.get("c-other")?.isError).toBe(false);
+	});
+
+	it("refuses at dispatch a tool switched off after its call was prepared", async () => {
+		const executed: string[] = [];
+		let off = false;
+		const { results } = await run(
+			[recordingTool("echo", executed), recordingTool("other", executed)],
+			[{ content: [call("echo", { value: "a" }, "c-echo"), call("other", { value: "b" }, "c-other")] }, DONE],
+			{
+				refuseToolCall: name => (off && name === "echo" ? REFUSAL : undefined),
+				// Preparation has passed `echo` and is on the last call: the switch lands before either runs.
+				beforeToolCall: async ({ toolCall }) => {
+					if (toolCall.name === "other") off = true;
+					return undefined;
+				},
+			},
+		);
+		expect(executed).toEqual(["other:b"]);
+		expect(textOf(results.get("c-echo"))).toBe(REFUSAL);
+		expect(results.get("c-other")?.isError).toBe(false);
+	});
+
+	it("gives the refusal, not a blocking hook's reason or a validation error", async () => {
+		const executed: string[] = [];
+		const hooked: string[] = [];
+		const { results } = await run(
+			[recordingTool("echo", executed)],
+			[{ content: [call("echo", { value: "a" }, "c-valid"), call("echo", { value: 42 }, "c-invalid")] }, DONE],
+			{
+				refuseToolCall: name => (name === "echo" ? REFUSAL : undefined),
+				beforeToolCall: async ({ toolCall }) => {
+					hooked.push(toolCall.id);
+					return { block: true, reason: "blocked by policy" };
+				},
+			},
+		);
+		expect(executed).toEqual([]);
+		expect(hooked).toEqual([]);
+		expect(textOf(results.get("c-valid"))).toBe(REFUSAL);
+		expect(textOf(results.get("c-invalid"))).toBe(REFUSAL);
+	});
+
+	it("does not run a call refused at preparation when its tool is back, and gives no stale reason", async () => {
+		const executed: string[] = [];
+		let off = true;
+		const { results } = await run(
+			[recordingTool("echo", executed), recordingTool("other", executed)],
+			[{ content: [call("echo", { value: "a" }, "c-echo"), call("other", { value: "b" }, "c-other")] }, DONE],
+			{
+				refuseToolCall: name => (off && name === "echo" ? REFUSAL : undefined),
+				// `echo` was refused at preparation; it is switched on again before it would run.
+				beforeToolCall: async ({ toolCall }) => {
+					if (toolCall.name === "other") off = false;
+					return undefined;
+				},
+			},
+		);
+		expect(executed).toEqual(["other:b"]);
+		expect(results.get("c-echo")?.isError).toBe(true);
+		expect(textOf(results.get("c-echo"))).not.toContain(REFUSAL);
+		expect(textOf(results.get("c-echo"))).toContain(
+			"Tool echo was switched off when this call arrived and is back now",
+		);
+	});
+
+	it("counts a refused call outside the request's snapshot as refused, not as an unknown tool", async () => {
+		const executed: string[] = [];
+		const { results, turnEnd } = await run(
+			[recordingTool("other", executed)],
+			[{ content: [call("gone", { value: "a" }, "c-gone"), call("nope", { value: "b" }, "c-nope")] }, DONE],
+			{ refuseToolCall: name => (name === "gone" ? "`gone` is disabled." : undefined) },
+		);
+		expect(textOf(results.get("c-gone"))).toBe("`gone` is disabled.");
+		expect(textOf(results.get("c-nope"))).toContain("Tool nope not found");
+		expect(turnEnd?.unresolvedToolCallIds).toEqual(["c-nope"]);
+	});
+});

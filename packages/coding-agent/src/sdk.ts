@@ -4993,6 +4993,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Mounted commands are absent from the advertised tool set, so a miss on a
 		// command name has nothing to suggest unless the loop is told they exist.
 		const suggestToolCommandNames = (): Iterable<string> => toolSession.toolCommands?.mountedNames ?? [];
+		// A tool the session took out while the request still declares it: a call to it does not run, and the model
+		// reads why. Asked by the agent loop and by Cursor's exec bridge, against the session's live state.
+		const refuseHeldToolCall = (name: string): string | undefined =>
+			hasSession ? session.heldToolRefusal(name) : undefined;
 		// Cursor's resource frames ask what THIS client's servers advertise; only
 		// live connections have any. Built once: the advisor bridges answer from
 		// the same connections the primary does.
@@ -5037,6 +5041,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getCwd: () => sessionManager.getCwd(),
 				tools: toolRegistry,
 				getExecutableTool: resolveToolCommandTool,
+				// Exec frames run tools outside the agent loop: a tool a held change took out is refused here too.
+				refuseToolCall: refuseHeldToolCall,
 				// `pi_edit` needs the `replace`-mode instance specifically, and the
 				// registry may still hold the session's own `edit` (any mode) when
 				// this session did not start on Cursor.
@@ -6267,9 +6273,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			// A tool a held change disabled stays declared until the prompt is rebuilt: its calls get the reason.
-			resolveFallbackTool: (name, advertised) =>
-				resolveToolCommandTool(name, advertised) ?? (hasSession ? session.heldToolRefusalTool(name) : undefined),
+			resolveFallbackTool: resolveToolCommandTool,
+			// A tool a held change took out stays declared until the prompt is rebuilt: its calls get the reason.
+			refuseToolCall: refuseHeldToolCall,
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,

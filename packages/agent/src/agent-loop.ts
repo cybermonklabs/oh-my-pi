@@ -3051,7 +3051,11 @@ async function streamAssistantResponse(
 									// be phantom I/O.
 									const toolCall = event.partial.content[event.contentIndex];
 									if (toolCall?.type === "toolCall") {
-										const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
+										// A tool the host refuses starts no speculative work for a call that cannot run.
+										const tool =
+											config.refuseToolCall?.(toolCall.name) === undefined
+												? context.tools?.find(candidate => candidate.name === toolCall.name)
+												: undefined;
 										try {
 											const session = await tool?.speculation?.stream?.open({
 												coordinator: speculationCoordinator,
@@ -3449,6 +3453,8 @@ interface PreparedToolCall {
 	validationErrorMessage?: string;
 	blocked?: boolean;
 	blockReason?: string;
+	/** The host refused the call at preparation ({@link AgentLoopConfig.refuseToolCall}): validation and `beforeToolCall` did not run. */
+	refused?: boolean;
 	prepareError?: unknown;
 	/** The call's validated execution deadline from `beforeToolCall`. */
 	deadlineMs?: number;
@@ -3670,7 +3676,7 @@ async function prepareToolCallDispatch(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 ): Promise<Map<string, PreparedToolCall>> {
-	const { resolveFallbackTool, suggestFallbackToolNames, intentTracing, beforeToolCall } = config;
+	const { resolveFallbackTool, suggestFallbackToolNames, intentTracing, beforeToolCall, refuseToolCall } = config;
 	// Unique, non-empty ids first: everything below and every consumer of this
 	// message keys per-call state on `toolCall.id`.
 	ensureUniqueToolCallIds(assistantMessage, toolCallIdsDispatchedUnder(context));
@@ -3704,6 +3710,12 @@ async function prepareToolCallDispatch(
 					// intent function must never break tool execution
 				}
 			}
+		}
+		// The host's refusal comes before validation and `beforeToolCall`: neither may answer for the call in its place.
+		if (refuseToolCall?.(tool?.name ?? toolCall.name) !== undefined) {
+			entry.args = argsForExecution;
+			entry.refused = true;
+			continue;
 		}
 		const validate = (args: Record<string, unknown>): Record<string, unknown> | undefined => {
 			try {
@@ -3803,6 +3815,7 @@ function speculativeFinalCalls(
 		if (
 			!prepared ||
 			prepared.blocked ||
+			prepared.refused ||
 			prepared.prepareError !== undefined ||
 			prepared.validationErrorMessage !== undefined
 		) {
@@ -3856,6 +3869,7 @@ async function executeToolCalls(
 		sanitizeToolText,
 		resolveFallbackTool,
 		suggestFallbackToolNames,
+		refuseToolCall,
 		afterToolCall,
 	} = config;
 	type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
@@ -3941,6 +3955,7 @@ async function executeToolCalls(
 			resultEmitted: false,
 			validationErrorMessage: prepared.validationErrorMessage,
 			blocked: prepared.blocked === true,
+			refused: prepared.refused === true,
 			blockReason: prepared.blockReason,
 			prepareError: prepared.prepareError,
 			preparedContext: prepared.additionalContext,
@@ -4148,6 +4163,22 @@ async function executeToolCalls(
 			transformToolResult ? transformToolResult(result, toolCall.name) : result;
 		const abortedResult = (): AgentToolResult<unknown> =>
 			transformResult(createToolSignalAbortedResult(signal?.aborted ? signal : record.signal));
+		// Asked again right before the call runs: the request's tool snapshot still holds a tool the host switched
+		// off during the stream, and a tool refused at preparation may be back. The refusal describes the host's
+		// state now; a call refused at preparation never passed validation or `beforeToolCall`, so it does not run.
+		const refusal = refuseToolCall?.(tool?.name ?? toolCall.name);
+		if (refusal !== undefined || record.refused) {
+			record.refused = true;
+			const text =
+				refusal ??
+				`Tool ${toolCall.name} was switched off when this call arrived and is back now; the call did not run. Call it again to run it.`;
+			emitToolResult(
+				record,
+				transformResult({ content: [{ type: "text", text }], details: { isError: true, error: text } }),
+				true,
+			);
+			return;
+		}
 		// Validation (and the beforeToolCall hook) ran in the prepare phase; a
 		// failure recorded there surfaces here at the record's scheduled slot so
 		// result emission keeps batch order.
@@ -4552,7 +4583,10 @@ async function executeToolCalls(
 	return {
 		toolResults: emittedToolResults,
 		...(additionalContext !== undefined ? { additionalContext } : {}),
-		unresolvedToolCallIds: records.filter(record => record.tool === undefined).map(record => record.toolCall.id),
+		// A refused call named a tool the host knows: it is not an unknown name.
+		unresolvedToolCallIds: records
+			.filter(record => record.tool === undefined && !record.refused)
+			.map(record => record.toolCall.id),
 		executionStarted: records.some(record => record.executionStarted),
 	};
 }
