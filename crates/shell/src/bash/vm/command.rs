@@ -5828,7 +5828,8 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 	// `waitchld` counts it, zsh's `update_job` sees its job end), though no
 	// frame waits for an OS child (`forked`). Not one run with `exec`, which
 	// ends the shell.
-	let stood_in = !reaped
+	let stood_in = false
+		&& !reaped
 		&& matches!(waiting, Some(Awaited::Call(_) | Awaited::Task(_)))
 		&& !matches!(st(vp).control, Some(Transfer::Exec));
 	if reaped || stood_in {
