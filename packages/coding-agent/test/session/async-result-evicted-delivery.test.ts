@@ -11,11 +11,18 @@ import * as os from "node:os";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { executeCancel } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import type { RemoteObject, RpcServe } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import type { WorkerPeer } from "@oh-my-pi/pi-coding-agent/thread/services";
+import { asyncJobsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
+import type { AsyncJobManagerProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-protocol";
+import { RemoteAsyncJobManager } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-remote";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -471,62 +478,305 @@ it("a release of waves names the job of each push it queued", async () => {
 	}
 }, 15_000);
 
-it("an interrupted kill tells the owner of the job it cancelled, not of a later job that took the id", async () => {
-	const delivered: string[] = [];
-	const manager = new AsyncJobManager({
-		retentionMs: 300,
-		onJobComplete: (_jobId, text) => void delivered.push(text),
-	});
-	const settleA = Promise.withResolvers<void>();
-	const settleB = Promise.withResolvers<void>();
-	try {
-		manager.register("bash", "first", () => settleA.promise.then(() => MARK_A), { id: JOB_ID });
-		const generationA = manager.getJob(JOB_ID)!.generation;
-		const cancelledA = manager.cancel(JOB_ID);
-		settleA.resolve();
-		await manager.waitForAll();
-		// Retention evicts A's row (its real timer: the eviction is what frees the id); B takes the id and is cancelled
-		// in its turn, by a cancel that reports it itself.
-		const evictedBy = Date.now() + 5_000;
-		while (manager.getJob(JOB_ID) !== undefined && Date.now() < evictedBy) await Bun.sleep(10);
-		const rowAfterRetention = manager.getJob(JOB_ID) !== undefined;
-		manager.register("bash", "later", () => settleB.promise.then(() => MARK_B), { id: JOB_ID });
-		const generationB = manager.getJob(JOB_ID)!.generation;
-		const cancelledB = manager.cancel(JOB_ID);
-		settleB.resolve();
-		await manager.waitForAll();
-		// The kill of A, whose caller stopped waiting for its report, tells A's owner only now.
-		const toldA = manager.tellOwnerOfCancel(JOB_ID, generationA);
-		const bTellsOwner = manager.getJob(JOB_ID)?.tellsOwnerOfCancel === true;
-		await manager.drainDeliveries({ timeoutMs: 1_000 });
-		const deliveredAfterA = delivered.length;
-		// Control: the same word for B's own generation reaches B's owner.
-		const toldB = manager.tellOwnerOfCancel(JOB_ID, generationB);
-		await manager.drainDeliveries({ timeoutMs: 1_000 });
-		const state = {
-			cancelledA,
-			cancelledB,
-			rowAfterRetention,
-			toldA,
-			bTellsOwner,
-			deliveredAfterA,
-			toldB,
-			deliveredAfterB: delivered.length,
-		};
-		console.log(`interrupted kill: ${JSON.stringify(state)}`);
-		expect(state).toEqual({
-			cancelledA: true,
-			cancelledB: true,
-			rowAfterRetention: false,
-			toldA: false,
-			bTellsOwner: false,
-			deliveredAfterA: 0,
-			toldB: true,
-			deliveredAfterB: 1,
+/**
+ * A worker's job manager proxy over `manager`: each call reaches the handlers main's job service exports for a worker's
+ * link (here a fake link, which calls them at once). `heard`: main's answer to the worker's wait for a run's end, a
+ * message, comes only once it resolves.
+ */
+function workerProxy(manager: AsyncJobManager, heard?: Promise<void>): RemoteAsyncJobManager {
+	type Handlers = RpcServe<AsyncJobManager, AsyncJobManagerProtocol>;
+	let served: Handlers | undefined;
+	const link = {
+		exportClass: (_kind: string, _guard: unknown, handlers: Handlers) => {
+			served = handlers;
+		},
+	} as unknown as WorkerPeer["link"];
+	asyncJobsThreadService.installMain?.({ threadId: "w1", link });
+	if (!served) throw new Error("the service exported no job manager");
+	const handlers = served as unknown as Record<string, (target: AsyncJobManager, ...args: unknown[]) => unknown>;
+	const answer = (method: string, ...args: unknown[]): unknown => {
+		const handler = handlers[method];
+		if (!handler) throw new Error(`main serves no ${method}`);
+		return handler(manager, ...args);
+	};
+	const remote = {
+		id: 1,
+		callSync: answer,
+		call: async (method: string, ...args: unknown[]) => {
+			const value = await answer(method, ...args);
+			if (method === "whenSettled" && heard) await heard;
+			return value;
+		},
+		notify: answer,
+	};
+	return new RemoteAsyncJobManager(remote as unknown as RemoteObject<AsyncJobManagerProtocol>);
+}
+
+it.each(["main's job manager", "a worker's proxy of it, through main's job service"] as const)(
+	"an interrupted kill tells the owner of the job it cancelled, not of a later job that took the id: %s",
+	async variant => {
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({
+			retentionMs: 300,
+			onJobComplete: (_jobId, text) => void delivered.push(text),
 		});
-	} finally {
-		settleA.resolve();
-		settleB.resolve();
-		await manager.dispose({ timeoutMs: 1_000 });
+		const teller = variant === "main's job manager" ? manager : workerProxy(manager);
+		const settleA = Promise.withResolvers<void>();
+		const settleB = Promise.withResolvers<void>();
+		try {
+			manager.register("bash", "first", () => settleA.promise.then(() => MARK_A), { id: JOB_ID });
+			const generationA = manager.getJob(JOB_ID)!.generation;
+			const cancelledA = manager.cancel(JOB_ID);
+			settleA.resolve();
+			await manager.waitForAll();
+			// Retention evicts A's row (its real timer: the eviction is what frees the id); B takes the id and is cancelled
+			// in its turn, by a cancel that reports it itself.
+			const evictedBy = Date.now() + 5_000;
+			while (manager.getJob(JOB_ID) !== undefined && Date.now() < evictedBy) await Bun.sleep(10);
+			const rowAfterRetention = manager.getJob(JOB_ID) !== undefined;
+			manager.register("bash", "later", () => settleB.promise.then(() => MARK_B), { id: JOB_ID });
+			const generationB = manager.getJob(JOB_ID)!.generation;
+			const cancelledB = manager.cancel(JOB_ID);
+			settleB.resolve();
+			await manager.waitForAll();
+			// The kill of A, whose caller stopped waiting for its report, tells A's owner only now.
+			const toldA = teller.tellOwnerOfCancel(JOB_ID, generationA);
+			const bTellsOwner = manager.getJob(JOB_ID)?.tellsOwnerOfCancel === true;
+			await manager.drainDeliveries({ timeoutMs: 1_000 });
+			const deliveredAfterA = delivered.length;
+			// Control: the same word for B's own generation reaches B's owner.
+			const toldB = teller.tellOwnerOfCancel(JOB_ID, generationB);
+			await manager.drainDeliveries({ timeoutMs: 1_000 });
+			const state = {
+				cancelledA,
+				cancelledB,
+				rowAfterRetention,
+				toldA,
+				bTellsOwner,
+				deliveredAfterA,
+				toldB,
+				deliveredAfterB: delivered.length,
+			};
+			console.log(`interrupted kill (${variant}): ${JSON.stringify(state)}`);
+			expect(state).toEqual({
+				cancelledA: true,
+				cancelledB: true,
+				rowAfterRetention: false,
+				toldA: false,
+				bTellsOwner: false,
+				deliveredAfterA: 0,
+				toldB: true,
+				deliveredAfterB: 1,
+			});
+		} finally {
+			settleA.resolve();
+			settleB.resolve();
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+	15_000,
+);
+
+/** Resolve once `ready` holds, polling; throw, naming `what`, after `timeoutMs`. */
+async function until(ready: () => boolean, what: string, timeoutMs = 1_500): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!ready()) {
+		if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
+		await Bun.sleep(5);
 	}
-}, 15_000);
+}
+
+/**
+ * Register the parent's subagent `agentId`, running, with a session whose tools run nothing and whose close does not
+ * end until the returned `closing` resolves: a kill waits for that close until its caller stops waiting.
+ */
+function killableAgent(agentId: string): PromiseWithResolvers<void> {
+	const closing = Promise.withResolvers<void>();
+	const agentSession = {
+		abort: async () => {},
+		dispose: () => closing.promise,
+		agent: { state: { messages: [], pendingToolCalls: new Set<string>() } },
+	};
+	AgentRegistry.global().register({
+		id: agentId,
+		displayName: agentId,
+		kind: "sub",
+		parentId: parent,
+		status: "running",
+		session: agentSession as unknown as AgentSessionHandle,
+	});
+	return closing;
+}
+
+/**
+ * Which of a kill's jobs tell their owner of a cancel (`A`, the job the kill cancelled; `B`, a later job under its id),
+ * read off the rows themselves, which keep their marks once retention evicts them; and which results reached the owner.
+ */
+function killState(jobs: { A: AsyncJob; B?: AsyncJob }, delivered: readonly string[]) {
+	return {
+		toldOf: (["A", "B"] as const).filter(name => jobs[name]?.tellsOwnerOfCancel === true),
+		delivered: delivered.map(text => (text.includes(MARK_A) ? "A" : text.includes(MARK_B) ? "B" : text)),
+	};
+}
+
+/** Which of a kill's jobs holds the id in `manager` now. */
+function idHeldBy(manager: AsyncJobManager, id: string, jobs: { A: AsyncJob; B?: AsyncJob }): string {
+	const row = manager.getJob(id);
+	return row === undefined ? "none" : row === jobs.A ? "A" : row === jobs.B ? "B" : "another job";
+}
+
+// A kill of a subagent whose caller stops waiting for the report tells the owner of the job the kill cancelled, once
+// that job's run has ended. Retention may have evicted that row by then, and a later job taken the id: the kill has
+// nothing to tell of that job, whose own cancel reports itself.
+it.each([
+	["control: the job the kill cancelled still holds the id", false],
+	["a later job took the id", true],
+] as const)(
+	"a kill whose caller stops waiting tells the owner of the job it cancelled only: %s",
+	async (_, later) => {
+		const agentId = "KilledAgent";
+		const delivered: string[] = [];
+		// Retention evicts the cancelled job's row only where a later job is to take the id.
+		const manager = new AsyncJobManager({ retentionMs: later ? 100 : 60_000 });
+		manager.registerDeliverySink(parent, (_jobId, text) => void delivered.push(text));
+		const closing = killableAgent(agentId);
+		const settleB = Promise.withResolvers<void>();
+		const caller = new AbortController();
+		try {
+			const ran = ({ signal }: { signal: AbortSignal }): Promise<string> => {
+				const { promise, resolve } = Promise.withResolvers<string>();
+				signal.addEventListener("abort", () => resolve(MARK_A), { once: true });
+				return promise;
+			};
+			manager.register("task", agentId, ran, { id: agentId, ownerId: parent, agentId });
+			const jobs: { A: AsyncJob; B?: AsyncJob } = { A: manager.getJob(agentId)! };
+			const session = { agentRegistry: AgentRegistry.global() } as unknown as ToolSession;
+			const cancelling = executeCancel(session, manager, parent, [agentId], { signal: caller.signal }).then(
+				() => "answered",
+				() => "interrupted",
+			);
+			await until(() => jobs.A.endTime !== undefined, "the cancelled job's run ends");
+			const cancelledA = jobs.A.status === "cancelled";
+			if (later) {
+				// Retention evicts A's row (its real timer); B takes the id and is cancelled by a cancel that reports it itself.
+				await until(() => manager.getJob(agentId) === undefined, "retention evicts the cancelled job's row");
+				manager.register("bash", "later", () => settleB.promise.then(() => MARK_B), {
+					id: agentId,
+					ownerId: parent,
+				});
+				jobs.B = manager.getJob(agentId)!;
+				manager.cancel(agentId);
+				settleB.resolve();
+				await jobs.B.promise;
+			}
+			// The kill tells at once, as its caller stops waiting: the run of the job it cancelled has ended.
+			const heldBy = idHeldBy(manager, agentId, jobs);
+			caller.abort();
+			const outcome = await cancelling;
+			await manager.drainDeliveries({ timeoutMs: 1_000 });
+			const state = { cancelledA, outcome, heldBy, ...killState(jobs, delivered) };
+			console.log(
+				`kill whose caller stopped waiting (${later ? "later job" : "control"}): ${JSON.stringify(state)}`,
+			);
+			expect(state).toEqual(
+				later
+					? { cancelledA: true, outcome: "interrupted", heldBy: "B", toldOf: [], delivered: [] }
+					: { cancelledA: true, outcome: "interrupted", heldBy: "A", toldOf: ["A"], delivered: ["A"] },
+			);
+		} finally {
+			caller.abort();
+			settleB.resolve();
+			closing.resolve();
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+	15_000,
+);
+
+// A subagent on a worker thread kills its own subagent: the kill reads the job on main through the worker's proxy, and
+// when its caller stops waiting while the cancelled job's run still goes on, it waits for main's word that the run
+// ended. That word can come after retention evicted the row and a later job took the id. The tell then names the
+// cancelled job's generation, and main's job service passes it on: the owner hears nothing of the later job.
+it.each([
+	["control: no later job takes the id", false],
+	["a later job takes the id before the word comes", true],
+] as const)(
+	"a worker's kill whose caller stops waiting tells, once the run's end reaches it, the owner of the job it cancelled only: %s",
+	async (_, later) => {
+		const agentId = "KilledAgent";
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({ retentionMs: later ? 100 : 60_000 });
+		manager.registerDeliverySink(parent, (_jobId, text) => void delivered.push(text));
+		const closing = killableAgent(agentId);
+		// As the agent lifecycle: this agent's release does not end, so the tell waits for the run's end; an id it holds
+		// no release of has nothing to wait for.
+		const released = Promise.withResolvers<boolean>();
+		const lifecycle = {
+			release: (id: string) => (id === agentId ? released.promise : Promise.resolve(false)),
+			whenReleased: (id: string) => (id === agentId ? released.promise.then(() => {}) : Promise.resolve()),
+		};
+		const session = {
+			agentRegistry: AgentRegistry.global(),
+			agentLifecycle: () => lifecycle,
+		} as unknown as ToolSession;
+		const heard = Promise.withResolvers<void>();
+		const settleA = Promise.withResolvers<void>();
+		const settleB = Promise.withResolvers<void>();
+		const caller = new AbortController();
+		try {
+			// The run ignores the abort: it ends when the test lets it.
+			manager.register("task", agentId, () => settleA.promise.then(() => MARK_A), {
+				id: agentId,
+				ownerId: parent,
+				agentId,
+			});
+			const jobs: { A: AsyncJob; B?: AsyncJob } = { A: manager.getJob(agentId)! };
+			const worker = workerProxy(manager, heard.promise);
+			const cancelling = executeCancel(session, worker, parent, [agentId], { signal: caller.signal }).then(
+				() => "answered",
+				() => "interrupted",
+			);
+			await until(() => jobs.A.status === "cancelled", "the kill cancels the job");
+			caller.abort();
+			const outcome = await cancelling;
+			const runEndedAtAbort = jobs.A.endTime !== undefined;
+			settleA.resolve();
+			await jobs.A.promise;
+			if (later) {
+				await until(() => manager.getJob(agentId) === undefined, "retention evicts the cancelled job's row");
+				manager.register("bash", "later", () => settleB.promise.then(() => MARK_B), {
+					id: agentId,
+					ownerId: parent,
+				});
+				jobs.B = manager.getJob(agentId)!;
+				manager.cancel(agentId);
+				settleB.resolve();
+				await jobs.B.promise;
+			}
+			// Main's word that the cancelled job's run ended reaches the worker only now, and the tell follows it within
+			// the same turn of the event loop: no timer, a row's eviction among them, runs between.
+			const heldBy = idHeldBy(manager, agentId, jobs);
+			heard.resolve();
+			await Bun.sleep(0);
+			await manager.drainDeliveries({ timeoutMs: 1_000 });
+			const state = { outcome, runEndedAtAbort, heldBy, ...killState(jobs, delivered) };
+			console.log(
+				`worker's kill whose caller stopped waiting (${later ? "later job" : "control"}): ${JSON.stringify(state)}`,
+			);
+			expect(state).toEqual(
+				later
+					? { outcome: "interrupted", runEndedAtAbort: false, heldBy: "B", toldOf: [], delivered: [] }
+					: { outcome: "interrupted", runEndedAtAbort: false, heldBy: "A", toldOf: ["A"], delivered: ["A"] },
+			);
+		} finally {
+			caller.abort();
+			settleA.resolve();
+			settleB.resolve();
+			heard.resolve();
+			released.resolve(true);
+			closing.resolve();
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+	15_000,
+);
