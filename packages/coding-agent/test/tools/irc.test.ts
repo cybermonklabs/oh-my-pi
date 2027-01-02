@@ -943,8 +943,19 @@ describe("IRC", () => {
 			const listeners: ((event: AgentSessionEvent) => void)[] = [];
 			const turns: Promise<void>[] = [];
 			const relays: Promise<void>[] = [];
+			// The reply the latest turn ended with. A child's session is created empty, so it holds no reply before
+			// its first turn, and each turn's reply is a new one: the salvage refuses a reply the session held when
+			// the turn began.
+			let reply: object | undefined;
 			const wake = (records: AgentMessage[]): void => {
 				const finish = observer?.(records);
+				reply = {
+					role: "assistant",
+					content: [{ type: "text", text: "Not for me." }],
+					stopReason: "stop",
+					timestamp: Date.now(),
+					responseId: `wake-${turns.length}`,
+				};
 				if (opts.yields) {
 					const event = {
 						type: "tool_execution_end",
@@ -983,11 +994,7 @@ describe("IRC", () => {
 				trackIrcReply: (pending: Promise<void>) => {
 					relays.push(pending);
 				},
-				getLastAssistantMessage: () => ({
-					role: "assistant",
-					content: [{ type: "text", text: "Not for me." }],
-					stopReason: "stop",
-				}),
+				getLastAssistantMessage: () => reply,
 				deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg),
 				asyncJobManager: opts.jobManager,
 			} as unknown as AgentSession;
