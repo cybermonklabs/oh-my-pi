@@ -694,6 +694,15 @@ import {
 	takeQueuedGroups,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
+import {
+	cutQueuedRecord,
+	planQueuedDelivery,
+	QUEUED_INDEX_CUSTOM_TYPE,
+	type QueuedItem,
+	queuedClass,
+	queuedDigestMessage,
+	queuedReadUrl,
+} from "./queued-delivery";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
 import {
 	formatRetryFallbackSelector,
@@ -3210,7 +3219,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...this.#irc.drainPending(),
 				...this.#irc.drainIdleWakes(),
 			];
-			this.#wakeForIrc(this.#foldStrandedIrcAsidesBeforeWake(records));
+			this.#wakeForIrc(this.#foldStrandedIrcAsidesBeforeWake([...(this.#fitQueued(records, [], true) ?? records)]));
 		} finally {
 			// Folding the last record removes a wake source without starting another loop.
 			this.#scheduleRunCheck();
@@ -3542,7 +3551,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return;
 		}
-		const wakes = this.#irc.drainIdleWakes();
+		const drained = this.#irc.drainIdleWakes();
+		const wakes = [...(this.#fitQueued(drained, [], true) ?? drained)];
 		if (wakes.length > 0 && this.#startIrcWake(wakes)) {
 			// Deliveries the wake turn leaves behind are re-requested once its in-flight bracket ends.
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
@@ -3574,10 +3584,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
 		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
 		// Recorded like IrcBridge.flushPending(), and a tagged aside's deferred effects apply with it.
-		this.#recordWithoutTurn([...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()]);
+		const pending = [...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
+		this.#recordWithoutTurn([...(this.#fitQueued(pending, [], true) ?? pending)]);
 		const delivery = this.yieldQueue.takeIdle();
 		if (delivery.messages.length === 0) return;
-		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
+		this.#recordWithoutTurn(
+			this.#withPreludeGuide([...(this.#fitQueued(delivery.messages, [], true) ?? delivery.messages)]),
+		);
 		delivery.commit();
 	}
 
@@ -3852,8 +3865,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptChangeNotice = this.#tools.takePromptChangeNotice();
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
-				const delivered = delivery.messages;
-				const turnMessages = delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records;
+				const delivered = delivery.messages.length > 0 ? this.#fitAlongside(records, delivery.messages) : [];
+				const turnMessages =
+					delivered.length > 0 ? [...records, ...this.#withPreludeGuide([...delivered])] : records;
 				// The turn takes the records from here: a dispose during it leaves the records the turn wrote to it.
 				releaseWait();
 				const run = this.agent.prompt(promptChangeNotice ? [promptChangeNotice, ...turnMessages] : turnMessages);
@@ -4790,7 +4804,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#pendingAgentContinueCount > 0 ||
 				this.#reloadGate !== undefined ||
 				this.#fullContextHold.active,
-			injectIdle: async delivered => {
+			injectIdle: async built => {
+				// Background results that finished while the session slept fit the window as queued messages do.
+				const delivered = [...(this.#fitQueued(built, [], true) ?? built)];
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
@@ -4978,41 +4994,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
-			let hasDelivery = false;
+			const finish = (queued: AsideMessage[]): AsideMessage[] => {
+				let hasDelivery = false;
+				// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
+				if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
+				// A description that settled after its image was sent rides the next model call.
+				if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
+				if (boundary === "work") queued.push(...this.#takeFallbackNotices());
+				const thunks: AsideMessage[] = queued.map(entry => () => {
+					const message = typeof entry === "function" ? entry() : entry;
+					if (message) hasDelivery = true;
+					return message;
+				});
+				// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
+				thunks.push(() =>
+					boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null,
+				);
+				thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
+				// Mid-run todo reconciliation — evaluated at injection time so a turn
+				// that flips a todo just before this poll suppresses the nudge.
+				thunks.push(() => this.#todo.takeMidRunNudge());
+				const contextNotesReminder = this.#experimentalContextNotesReminder;
+				if (contextNotesReminder) {
+					this.#experimentalContextNotesReminder = undefined;
+					if (contextNotesReminder.generation === this.#promptGeneration) {
+						thunks.push(() => ({
+							role: "custom",
+							customType: "experimental-context-notes-reminder",
+							content: contextNotesReminder.prompt,
+							display: false,
+							timestamp: Date.now(),
+						}));
+					}
+				}
+				return thunks;
+			};
 			const records = this.#irc.drainPending({ keepPeerMessages });
 			this.#trackDrainedAsides(records);
-			const queued: AsideMessage[] = records.map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
-			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
-			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
-			// A description that settled after its image was sent rides the next model call.
-			if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
-			if (boundary === "work") queued.push(...this.#takeFallbackNotices());
-			const thunks: AsideMessage[] = queued.map(entry => () => {
-				const message = typeof entry === "function" ? entry() : entry;
-				if (message) hasDelivery = true;
-				return message;
-			});
-			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
-			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null));
-			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
-			// Mid-run todo reconciliation — evaluated at injection time so a turn
-			// that flips a todo just before this poll suppresses the nudge.
-			thunks.push(() => this.#todo.takeMidRunNudge());
-			const contextNotesReminder = this.#experimentalContextNotesReminder;
-			if (contextNotesReminder) {
-				this.#experimentalContextNotesReminder = undefined;
-				if (contextNotesReminder.generation === this.#promptGeneration) {
-					thunks.push(() => ({
-						role: "custom",
-						customType: "experimental-context-notes-reminder",
-						content: contextNotesReminder.prompt,
-						display: false,
-						timestamp: Date.now(),
-					}));
-				}
-			}
-			return thunks;
+			const jobs = this.yieldQueue.drainLazy();
+			// What of the queued records and job notices fits the request; undefined when all of them go, untouched.
+			const fitted = this.#fitQueued(records, jobs);
+			if (fitted === undefined) return finish([...records.map(record => () => record), ...jobs]);
+			if (fitted instanceof Promise) return fitted.then(messages => finish([...messages]));
+			return finish([...fitted]);
 		});
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
@@ -12854,11 +12878,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The IRC queue's records missed their step-boundary injection: they are written now. A completed background
 		// result among them (an aside no turn took) is kept as the ones below are, so its receipt settles with its
 		// write ({@link #keepWakeResults}).
-		this.#irc.flushPending(record => {
-			if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
-			this.#keepWakeResults([record]);
-			return true;
-		});
+		this.#irc.flushPending(
+			record => {
+				if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
+				this.#keepWakeResults([record]);
+				return true;
+			},
+			// What the next start's first request would take stays within the room too.
+			records => this.#fitQueued(records, [], true) ?? records,
+		);
 		// So is a completed background result whose wake turn still waits in its preparation or for its observer: that
 		// wait ends on a disposed session, in a discard.
 		this.#keepWaitingWakeResults();
@@ -20402,6 +20430,138 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#resetIdleRecords = this.#resetIdleRecords.filter(held => keep(held.record.message));
 		return removed;
+	}
+
+	/**
+	 * What of the queued `records` (IRC and asides, oldest first) and the job notices `jobs` one request takes: all of
+	 * them while they fit ({@link planQueuedDelivery}), else what fits, with one digest for the rest, which the session
+	 * file keeps whole out of the model's context, each entry with its own custom type and details (a sender that
+	 * reads its own lines back counts it handled). Undefined when there is nothing to fit or no window to fit it in:
+	 * the caller delivers all as before. Within a run, a promise when something is stored: after the messages the run
+	 * already ended are, so the file keeps their order. `idle` (no run streams, nothing of one is left to store in
+	 * order) stores at once.
+	 */
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+		idle: true,
+	): readonly AgentMessage[] | undefined;
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined;
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+		idle = false,
+	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined {
+		if (records.length === 0 && jobs.length === 0) return undefined;
+		const budget = this.#maintenance.queuedDeliveryRoom();
+		if (!budget) return undefined;
+		// What an earlier fit returned (a stranded wake's list, fitted again when the idle window closes) passes
+		// through as it is, counted against the room: planned again, it would be stored behind a second digest.
+		const fitted = records.filter(record => this.#fittedQueued.has(record));
+		if (fitted.length === records.length && jobs.length === 0) return records;
+		const fresh = fitted.length === 0 ? records : records.filter(record => !this.#fittedQueued.has(record));
+		const fittedTokens = fitted.length === 0 ? 0 : this.agent.tokenizer.countMessages(fitted);
+		const room =
+			fittedTokens === 0
+				? budget
+				: { ...budget, room: budget.room - fittedTokens, windowRoom: budget.windowRoom - fittedTokens };
+		const fit = (out: readonly AgentMessage[]): readonly AgentMessage[] => {
+			for (const record of out) this.#fittedQueued.add(record);
+			return [...fitted, ...out];
+		};
+		// A job notice is built now, not at injection, to be counted: the loop injects what this returns at once.
+		const notices = jobs.map(job => job()).filter((notice): notice is AgentMessage => notice !== null);
+		const keep = new Set<AgentMessage>();
+		for (const { message, companions } of matchingQueuedGroups(
+			fresh,
+			record => queuedInputTag(record) !== undefined,
+		)) {
+			keep.add(message);
+			for (const companion of companions) keep.add(companion);
+		}
+		const items: QueuedItem[] = [...fresh, ...notices].map(record => ({
+			record,
+			tokens: this.agent.tokenizer.countMessages([record]),
+			klass: queuedClass(record, keep),
+			whole: keep.has(record) || record.role !== "custom",
+		}));
+		const plan = planQueuedDelivery(items, room);
+		this.#maintenance.spendQueuedBroadcast(plan.broadcastTokens);
+		if (plan.surplus.length === 0) return fit(plan.deliver.map(({ record }) => record));
+		// A surplus no longer than the digest that would stand for it goes as it is: it costs no more and saves a read.
+		const surplus = new Set(plan.surplus);
+		const total = items.reduce((sum, item) => sum + item.tokens, 0);
+		const surplusTokens = items.reduce((sum, item) => sum + (surplus.has(item.record) ? item.tokens : 0), 0);
+		const digestTokens = this.agent.tokenizer.countMessages([queuedDigestMessage(plan.surplus, 0, "x")]);
+		if (surplusTokens <= digestTokens && total <= room.windowRoom) return fit(items.map(item => item.record));
+		const sessionId = this.sessionId;
+		const store = (): readonly AgentMessage[] => {
+			const entryIds: string[] = [];
+			const stored: AgentMessage[] = [];
+			let indexId: string | undefined;
+			try {
+				for (const record of plan.surplus) {
+					const copy = { ...(record as CustomMessage), excludeFromContext: true, display: false };
+					entryIds.push(this.sessionManager.appendCustomMessage(copy));
+					stored.push(record);
+					// A sender that counts a message handled when its line ends (the Envoy plugin) hears it end here. The
+					// extension queue delivers in order, one at a time, and keeps a failed notification from escaping.
+					for (const event of [
+						{ type: "message_start", message: copy },
+						{ type: "message_end", message: copy },
+					] satisfies AgentSessionEvent[]) {
+						this.#emit(event);
+						this.#queueExtensionEvent(event);
+					}
+				}
+				indexId = this.sessionManager.appendCustomEntry(QUEUED_INDEX_CUSTOM_TYPE, { entryIds });
+			} catch (error) {
+				logger.warn("Storing queued messages out of the context failed; the rest go into the request", {
+					stored: entryIds.length,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			commitRecordReceipts(stored);
+			const done = new Set(stored);
+			if (indexId === undefined) {
+				// A refused write: what is stored stays stored and is named by its entries; the rest goes as before.
+				const rest = [...fresh, ...notices].filter(record => !done.has(record));
+				if (stored.length === 0) return [...fitted, ...rest];
+				return [...fitted, ...rest, queuedDigestMessage(stored, 0, undefined, entryIds)];
+			}
+			const url = queuedReadUrl(indexId);
+			const delivered = plan.deliver.map(({ record, cutTo }) =>
+				cutTo === undefined ? record : cutQueuedRecord(record, cutTo, url),
+			);
+			const cutCount = plan.deliver.length - plan.deliver.filter(({ cutTo }) => cutTo === undefined).length;
+			const digest = queuedDigestMessage(plan.surplus, cutCount, indexId);
+			// A step that ends before it sends the digest leaves it queued for the next, in this session only.
+			Object.defineProperty(digest, ASIDE_MESSAGE_DISCARD, {
+				configurable: true,
+				value: () => {
+					if (!this.#isDisposed && this.sessionId === sessionId) this.#irc.queueAside([digest]);
+				},
+			});
+			return fit([...delivered, digest]);
+		};
+		if (idle) return store();
+		return this.#messageEndPersistenceTail.then(() =>
+			// After a move to another session, or a dispose, the records go as before: none is lost here.
+			this.#isDisposed || this.sessionId !== sessionId ? [...records, ...notices] : store(),
+		);
+	}
+
+	/** The records a fit returned ({@link #fitQueued}). */
+	readonly #fittedQueued = new WeakSet<AgentMessage>();
+
+	/** Fits `more` into the room that `records`, which go into the same turn as they are, leave. */
+	#fitAlongside(records: readonly AgentMessage[], more: readonly AgentMessage[]): readonly AgentMessage[] {
+		for (const record of records) this.#fittedQueued.add(record);
+		const out = this.#fitQueued([...records, ...more], [], true);
+		return out ? out.slice(records.length) : more;
 	}
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {

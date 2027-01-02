@@ -170,6 +170,7 @@ import {
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
+import type { QueuedBudget } from "./queued-delivery";
 import {
 	resolveCompactionConfiguredTarget,
 	resolveContextPromotionConfiguredTarget,
@@ -4097,6 +4098,78 @@ export class SessionMaintenance {
 		const breakdownTokens =
 			unswappedArchiveTokens !== undefined && !breakdown?.anchored ? 0 : (breakdown?.usedTokens ?? 0);
 		return compactionContextTokens(breakdownTokens, localEstimate);
+	}
+
+	/**
+	 * What {@link queuedDeliveryRoom} keeps for the context since the last compaction: the messages its stored
+	 * estimate counted and their tokens, and the broadcast share of this window and what of it is taken.
+	 */
+	#queuedWindow:
+		| {
+				first: AgentMessage | undefined;
+				count: number;
+				tokens: number;
+				broadcastShare: number;
+				broadcastSpent: number;
+		  }
+		| undefined;
+
+	/**
+	 * What a step may still add from queued messages ({@link QueuedBudget}): the room under the compaction threshold
+	 * and under the window, each less the context as the threshold check sizes it (the last request's reported size,
+	 * floored by the stored estimate), and what broadcast events may still take in this window. Broadcasts get a
+	 * quarter of the room there was when the window began (after the last compaction, or at the first count of the
+	 * session) for the whole window, not for each step: a sender that hands over its next batch as soon as the last is
+	 * written can then not fill the window one step at a time. The stored estimate counts only the messages added
+	 * since its last call, and the whole context again only when a compaction or a move replaced it. Undefined while
+	 * the window is unknown.
+	 */
+	queuedDeliveryRoom(): QueuedBudget | undefined {
+		const window = this.#compactionWindow;
+		if (!(window > 0)) return undefined;
+		const messages = this.#host.messages();
+		const opts = { excludeEncryptedReasoning: true } as const;
+		const kept = this.#queuedWindow;
+		const same = kept !== undefined && kept.first === messages[0] && kept.count <= messages.length;
+		let stored: number;
+		if (same) {
+			const added = messages.slice(kept.count);
+			stored = kept.tokens + (added.length > 0 ? this.#tokenizer.countMessages(added, opts) : 0);
+		} else {
+			stored = this.#estimateStoredContextTokens([], this.#tokenizer, messages);
+		}
+		const lastIndex = messages.findLastIndex(message => message.role === "assistant");
+		const last = messages[lastIndex];
+		// Usage billed before the latest compaction no longer sizes the context.
+		const summaryIndex = messages.findLastIndex(message => message.role === "compactionSummary");
+		let reported = 0;
+		if (
+			last?.role === "assistant" &&
+			lastIndex > summaryIndex &&
+			last.stopReason !== "aborted" &&
+			last.stopReason !== "error"
+		) {
+			const tail = messages.slice(lastIndex + 1);
+			reported =
+				calculateContextTokens(last.usage) + (tail.length > 0 ? this.#tokenizer.countMessages(tail, opts) : 0);
+		}
+		const contextTokens = compactionContextTokens(reported, stored);
+		const room = resolveThresholdTokens(window, this.#compactionSettings) - contextTokens;
+		const broadcastShare = same ? kept.broadcastShare : Math.floor(Math.max(0, room) / 4);
+		const broadcastSpent = same ? kept.broadcastSpent : 0;
+		this.#queuedWindow = {
+			first: messages[0],
+			count: messages.length,
+			tokens: stored,
+			broadcastShare,
+			broadcastSpent,
+		};
+		return { room, windowRoom: window - contextTokens, broadcastLeft: broadcastShare - broadcastSpent };
+	}
+
+	/** Count `tokens` of broadcast events a step took against this window's share ({@link queuedDeliveryRoom}). */
+	spendQueuedBroadcast(tokens: number): void {
+		if (this.#queuedWindow && tokens > 0) this.#queuedWindow.broadcastSpent += tokens;
 	}
 
 	/**
