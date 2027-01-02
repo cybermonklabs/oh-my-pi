@@ -18,13 +18,20 @@ mod open;
 mod passive;
 mod patch;
 mod read;
+
 use std::{
 	path::{Path, PathBuf},
 	sync::OnceLock,
 	time::Duration,
 };
 
-pub use cli::{COMMAND_TIMEOUT, NETWORK_TIMEOUT, OUTPUT_LIMIT_BYTES, SYNC_TIMEOUT, clone};
+pub use cli::{
+	COMMAND_TIMEOUT, NETWORK_TIMEOUT, OUTPUT_LIMIT_BYTES, SYNC_TIMEOUT, clone, stop_cancelled_runs,
+};
+/// How the runner tells a process that ended from one that runs; the
+/// test helpers that watch processes use the same reading.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use cli::{ended_state, threads_run};
 pub use mutate::detach_git_dir;
 pub use patch::{join_patches, validate_hunk_selections};
 
