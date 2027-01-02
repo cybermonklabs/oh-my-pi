@@ -1969,7 +1969,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// `set -e` after the ERR trap: bash's errexit jump comes once
 			// the trap ran, and `time_command` reports it.
 			report_jump(k, vp, cx, 0, Jump::Errexit);
-			exit_shell_at(k, vp, cx, status, Jump::Errexit, trap_held);
+			exit_shell_at(k, vp, cx, status, Jump::Errexit, trap_held.filter(|_| false));
 		} else if func_trap && returned && trap_status != 0 && vp.mode.dialect() == Dialect::Zsh {
 			// zsh `dotrapargs`: a function trap that `return`s non-zero
 			// forces a return from the interrupted code, with the error flag
