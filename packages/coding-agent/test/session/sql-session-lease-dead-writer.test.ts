@@ -14,6 +14,7 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import {
 	DB_NOW,
 	cliDatabase,
@@ -660,7 +661,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				await database.sql.unsafe(
 					`ALTER ROLE CURRENT_USER IN DATABASE ${name} SET idle_in_transaction_session_timeout = 0`,
 				);
-				await using newer = new SQL(database.dsn);
+				await using connections = new AsyncDisposableStack();
+				const newer = connections.adopt(openTestStoreClient(database.dsn), client => client.end());
 				await using db = await openLeaseDb(adapter, database.dsn);
 				const fence = appendFence(db);
 				const limits: Array<{ setting: string; reset_val: string } | undefined> = [];

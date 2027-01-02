@@ -73,6 +73,8 @@ pi-*.html
 packages/coding-agent/export-assets/
 packages/coding-agent/src/export/html/viewer.generated.json
 packages/coding-agent/src/tools/browser/relay/extension.generated.json
+# The marker a staging test image's build writes so its runs may take a SQL session store fault (src/session/sql-store-fault.ts)
+packages/coding-agent/src/session/sql-store-fault.image
 packages/natives/npm/
 /runs/
 sdk/python/omp-rpc/src/omp_rpc.egg-info/

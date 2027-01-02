@@ -164,7 +164,8 @@ export const secretsHelp = {
 } satisfies CommandMetadata;
 
 export const sessionHelp = {
-	description: "Transfer, import, or check ownership of saved sessions",
+	description:
+		"Transfer, import, or check ownership of saved sessions, or report what the PostgreSQL session store reached (store-check)",
 } satisfies CommandMetadata;
 
 export const shareHelp = {

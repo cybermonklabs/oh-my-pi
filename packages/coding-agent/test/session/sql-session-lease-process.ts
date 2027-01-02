@@ -72,7 +72,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "../../src/session/sql-session-storage";
 import { SQL } from "bun";
-import { openTestSqlClient } from "../helpers/sql-session-storage";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 interface Config {
 	dsn: string;
@@ -138,8 +138,7 @@ function clockIsolatedClient(client: SqlSessionStorageClient): SqlSessionStorage
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
-const connect = (): InstanceType<typeof SQL> => (config.durable ? new SQL(config.dsn) : openTestSqlClient(config.dsn));
-const client = config.storage === "file" ? undefined : connect();
+const client = config.storage === "file" ? undefined : openTestStoreClient(config.dsn, { durable: config.durable });
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
 			client: config.ageLeaseOnWait ? clockIsolatedClient(client) : client,
@@ -377,7 +376,7 @@ async function contest(file: string): Promise<() => Promise<void>> {
 		config.storage === "file"
 			? new FileSessionStorage()
 			: await SqlSessionStorage.create({
-					client: connect(),
+					client: openTestStoreClient(config.dsn, { durable: config.durable }),
 					table: config.table,
 					leaseTable: config.leaseTable,
 				});

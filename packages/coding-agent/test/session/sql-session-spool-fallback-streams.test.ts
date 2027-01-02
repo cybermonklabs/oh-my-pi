@@ -22,10 +22,7 @@ import {
 	type SqlSessionStorageOptions,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
-import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
-
-type SqlClient = InstanceType<typeof SQL>;
+import { dropSessionStoreTables, openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
 /** No string or chunk handed to the backend may reach past this. */
@@ -215,17 +212,13 @@ let tableSeq = 0;
 /** One case's database: a fresh table, a long session stored in it, and the cleanup that drops them. */
 class Db {
 	readonly table = `omp_spool_streams_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
-	readonly client: SqlClient;
+	readonly client: TestStoreClient;
 	readonly cwd = TempDir.createSync("@omp-spool-streams-cwd-");
 	readonly #dir: TempDir | undefined;
 
 	constructor(adapter: SqlSessionStorageAdapter, url: string) {
-		if (adapter === "sqlite") {
-			this.#dir = TempDir.createSync("@omp-spool-streams-db-");
-			this.client = openTestSqlClient(`sqlite:${this.#dir.join("sessions.sqlite")}`);
-		} else {
-			this.client = new SQL(url);
-		}
+		if (adapter === "sqlite") this.#dir = TempDir.createSync("@omp-spool-streams-db-");
+		this.client = openTestStoreClient(this.#dir ? `sqlite:${this.#dir.join("sessions.sqlite")}` : url);
 	}
 
 	async open(longest?: Longest): Promise<SqlSessionStorage> {

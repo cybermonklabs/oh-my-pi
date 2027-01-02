@@ -17,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import {
+	checkSessionStore,
 	resolveSessionStorage,
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
@@ -85,9 +86,9 @@ function fakeServerUrl(scheme: string, port: number, query = ""): string {
  * A PostgreSQL server that answers each connection's startup message with one
  * FATAL `ErrorResponse` carrying `sqlState`, as a server that is starting up,
  * has no connection slot left, or refuses a password answers, and closes it.
- * Returns a connection URL for it.
+ * Returns a connection URL for it, with `query`.
  */
-function refusingPostgres(sqlState: string, message: string): string {
+function refusingPostgres(sqlState: string, message: string, query = "?sslmode=disable"): string {
 	const fields = new TextEncoder().encode(`SFATAL\0VFATAL\0C${sqlState}\0M${message}\0\0`);
 	const response = new Uint8Array(5 + fields.length);
 	response[0] = 0x45; // 'E': ErrorResponse, then a length that counts itself
@@ -104,7 +105,7 @@ function refusingPostgres(sqlState: string, message: string): string {
 		},
 	});
 	servers.push(server);
-	return fakeServerUrl("postgres", server.port, "?sslmode=disable");
+	return fakeServerUrl("postgres", server.port, query);
 }
 
 /** One MySQL protocol packet: a three-byte little-endian payload length, the sequence id, the payload. */
@@ -319,6 +320,25 @@ describe("resolveSessionStorage", () => {
 		expect(Bun.inspect(error)).not.toContain("hunter2");
 	});
 
+	it("refuses a connection URL whose sslrootcert file is missing with that cause, at start and in store-check, never echoing the string", async () => {
+		// postgres.js reads the file as the client is made and throws ENOENT, which is no fault of the URL's form.
+		const missing = path.join(makeTempDir("@pi-session-storage-cert-"), "ca.crt");
+		const dsnFile = await writeDsnFile(
+			`postgres://user:hunter2@127.0.0.1:1/sessions?sslmode=verify-full&sslrootcert=${missing}\n`,
+		);
+		const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile };
+		const expected = `OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but its connection URL's sslrootcert file ${missing} could not be read (ENOENT)`;
+		const opened = await rejection(resolveSessionStorage({ settings: Settings.isolated(), env }));
+		const checked = await rejection(
+			checkSessionStore({ settings: Settings.isolated(), env, sessionId: "0192a8b0-0000-7000-8000-000000000000" }),
+		);
+		for (const error of [opened, checked]) {
+			expect(error).toBeInstanceOf(SessionStorageConfigError);
+			expect(error.message).toBe(expected);
+			expect(Bun.inspect(error)).not.toContain("hunter2");
+		}
+	});
+
 	it("refuses an unreachable database with the driver's error, naming the path but never the connection string", async () => {
 		const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
 		const error = await rejection(
@@ -342,21 +362,28 @@ describe("resolveSessionStorage", () => {
 		["57P03", "the database system is starting up"],
 		["53300", "sorry, too many clients already"],
 		["28P01", 'password authentication failed for user "app"'],
-	])("names the SQLSTATE %s a PostgreSQL server refused with, beside the driver's code", async (sqlState, message) => {
-		const dsnFile = await writeDsnFile(refusingPostgres(sqlState, message));
-		const error = await rejection(
-			resolveSessionStorage({
-				settings: Settings.isolated(),
-				env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
-			}),
-		);
-		// A connection error has no SQLSTATE (the test above); a server's refusal does, and every one
-		// has the same code, so the SQLSTATE is what tells "starting up" from "wrong password".
-		expect(error.message).toBe(
-			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: ${message} (ERR_POSTGRES_SERVER_ERROR ${sqlState})`,
-		);
-		expect(error.message).not.toContain("hunter2");
-	});
+	])(
+		"names the SQLSTATE %s a PostgreSQL server refused with, beside the driver's code",
+		async (sqlState, message) => {
+			// postgres.js 4.4.0 tries a server with no connection slot left (53300) again until its connect_timeout
+			// (30 s unless the URL sets one) before the refusal reaches the store; one second keeps the case short.
+			const query = sqlState === "53300" ? "?sslmode=disable&connect_timeout=1" : undefined;
+			const dsnFile = await writeDsnFile(refusingPostgres(sqlState, message, query));
+			const error = await rejection(
+				resolveSessionStorage({
+					settings: Settings.isolated(),
+					env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+				}),
+			);
+			// A connection error has no SQLSTATE (the test above); a server's refusal does, and every one
+			// has the same code, so the SQLSTATE is what tells "starting up" from "wrong password".
+			expect(error.message).toBe(
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: ${message} (ERR_POSTGRES_SERVER_ERROR ${sqlState})`,
+			);
+			expect(error.message).not.toContain("hunter2");
+		},
+		15_000,
+	);
 
 	it.each([
 		[1045, "28000", "Access denied for user 'app'@'localhost' (using password: YES)"],

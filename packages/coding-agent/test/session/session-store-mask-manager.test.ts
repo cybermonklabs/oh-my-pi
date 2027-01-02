@@ -38,7 +38,7 @@ import { __saveDirsForTests, isRecord, setAgentDir, stringifyJson, TempDir } fro
 import { SQL } from "bun";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
 import { failNextReads, plainYml, settledClock, sourceReadWarnings, YML_MARKER } from "../helpers/masker-sources";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { guestContext, hostContext } from "../helpers/tcodingagen21";
 
 const ENV_VALUE = "zq9-synthetic-service-4821";
@@ -66,7 +66,7 @@ interface Backend {
 	open(root: string): Promise<StoreHarness>;
 }
 
-function sqlBackend(name: string, connect: () => InstanceType<typeof SQL>, table?: () => string): Backend {
+function sqlBackend(name: string, connect: () => TestStoreClient, table?: () => string): Backend {
 	return {
 		name,
 		async open(root) {
@@ -110,7 +110,7 @@ const backends: Backend[] = [
 		? [
 				sqlBackend(
 					"SqlSessionStorage (Postgres)",
-					() => new SQL(postgresDsn),
+					() => openTestStoreClient(postgresDsn),
 					() => `omp_masked_${crypto.randomUUID().replaceAll("-", "")}`,
 				),
 			]

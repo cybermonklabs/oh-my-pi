@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
 import { startCountingProxy } from "../helpers/postgres-counting-proxy";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import { openLeaseDb, STILL, transcript } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -32,9 +32,9 @@ describe.skipIf(!URL_ENV)("PostgreSQL appends: byte length after batches of seve
 		const target = new URL(url);
 		const proxy = await startCountingProxy({ upstreamHost: target.hostname, upstreamPort: Number(target.port) });
 		const proxied = new URL(url);
-		proxied.hostname = proxy.host;
+		proxied.hostname = target.hostname === "localhost" ? target.hostname : proxy.host;
 		proxied.port = String(proxy.port);
-		const client = new SQL(proxied.href, { max: 1, idleTimeout: 0 });
+		const client = openTestStoreClient(proxied.href, { max: 1, idleTimeout: 0 });
 		const storage = await SqlSessionStorage.create({
 			client,
 			table: db.table,

@@ -26,9 +26,11 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	dropSessionStoreTables,
+	openTestStoreClient,
 	readOnlyDefault,
 	readStoredParts,
 	readStoredSession,
+	type TestStoreClient,
 } from "../helpers/sql-session-storage";
 import { POSTGRES_TRANSACTION_POOLER } from "./sql-session-lease-fixture";
 
@@ -45,9 +47,9 @@ interface Db {
 	 * The store's client: one connection, kept open, so a session-level `SET`
 	 * on it governs every statement the store runs.
 	 */
-	client: SQL;
+	client: TestStoreClient;
 	/** A second client, on sessions that keep the server's default; it makes, reads and drops the tables. */
-	other: SQL;
+	other: TestStoreClient;
 	table: string;
 	/** A one-column table the store never touches, for the plain `INSERT` PostgreSQL refuses. */
 	scratch: string;
@@ -74,8 +76,8 @@ afterEach(async () => {
 async function connect(connection?: Record<string, string>): Promise<Db> {
 	const table = `omp_rw_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
 	const db: Db = {
-		client: new SQL(url!, { max: 1, idleTimeout: 0, connection }),
-		other: new SQL(url!),
+		client: openTestStoreClient(url!, { max: 1, idleTimeout: 0, connection }),
+		other: openTestStoreClient(url!),
 		table,
 		scratch: `${table}_scratch`,
 	};
@@ -477,7 +479,8 @@ describe.skipIf(!url || POSTGRES_TRANSACTION_POOLER)("a session that turns such 
 /** What a failed start shows: PostgreSQL's SQLSTATE, when it sent one, and the message. */
 function failure(reason: unknown): { errno: string | undefined; message: string } {
 	return {
-		errno: reason instanceof SQL.PostgresError ? reason.errno : undefined,
+		errno:
+			reason instanceof Error && "errno" in reason && typeof reason.errno === "string" ? reason.errno : undefined,
 		message: reason instanceof Error ? reason.message : String(reason),
 	};
 }
@@ -494,10 +497,10 @@ describe.skipIf(!url)("SqlSessionStorage starting beside other stores on Postgre
 		for (let round = 0; round < 5; round++) {
 			const table = `omp_rw_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
 			const other = new SQL(url!);
-			const clients = Array.from({ length: 6 }, () => new SQL(url!, { max: 1, idleTimeout: 0 }));
+			const clients = Array.from({ length: 6 }, () => openTestStoreClient(url!, { max: 1, idleTimeout: 0 }));
 			try {
 				// Connect first, so the starts reach the server together.
-				await Promise.all(clients.map(client => client.connect()));
+				await Promise.all(clients.map(client => client.unsafe("SELECT 1")));
 
 				const starts = await Promise.allSettled(clients.map(client => SqlSessionStorage.create({ client, table })));
 
