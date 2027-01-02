@@ -11344,7 +11344,8 @@ fn zsh_unwinds_compounds(f: &mut Frame, depth: Depths) {
 /// ends ([`leave_outer_loop`]).
 #[inline(never)]
 fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool) {
-	if !zsh_break_exit_trap(k, vp, cx, n, cont) {
+	// MUTANT: a break runs no EXIT trap where it ends the chain.
+	if !(false && zsh_break_exit_trap(k, vp, cx, n, cont)) {
 		zsh_break_on(k, vp, cx, n, cont);
 	}
 }
