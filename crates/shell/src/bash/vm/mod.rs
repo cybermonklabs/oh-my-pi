@@ -5132,7 +5132,6 @@ impl Shell {
 	/// ([`Self::hand_over`]) once all its input is in its pipe.
 	pub fn outlived(&mut self, cx: &mut Cx<'_>) -> bool {
 		while let Some(i) = (1..self.procs.len()).find(|&i| self.let_go(i)) {
-			exec::release_externals(&mut self.procs[i]);
 			self.end_with(cx, i, None, 0, false);
 		}
 		self.procs.iter().any(|p| p.has_work())
