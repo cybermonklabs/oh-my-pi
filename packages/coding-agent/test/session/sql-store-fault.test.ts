@@ -26,11 +26,14 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { storeFault } from "@oh-my-pi/pi-coding-agent/session/sql-store-fault";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
+import { $, SQL } from "bun";
 import { bundleDist } from "../../scripts/bundle-dist";
 import { compileCodingAgent } from "../../scripts/compile-binary";
 import { DB_NOW, type LeaseDb, openLeaseDb, rejection, STILL, transcript } from "./sql-session-lease-fixture";
@@ -46,6 +49,8 @@ const repoRoot = path.resolve(packageDir, "../..");
 const MARKER = path.join(packageDir, "src/session/sql-store-fault.image");
 const cliEntry = path.join(packageDir, "src/cli.ts");
 const ID = "01a1f700-0000-7000-8000-0000000fa001";
+/** The session a rename case moves {@link ID}'s file to. */
+const SECOND_ID = `${ID.slice(0, -1)}2`;
 /** How far the clock case moves this process's clock ahead of the database's. */
 const CLIENT_AHEAD_MS = 20_000;
 const RELEASE_OMP = process.env.OMP_TEST_RELEASE_OMP;
@@ -229,6 +234,85 @@ describe.skipIf(!PG_URL)(`${VARIABLE} on PostgreSQL: each fault breaks the lease
 			after: content.includes("after the takeover"),
 		}).toEqual({ before: true, after: false });
 	});
+
+	/** Another client holds the lock of session `id` of `db`, shared or exclusive, until the case ends. */
+	async function holdSessionLock(db: LeaseDb, id: string, exclusive: boolean): Promise<void> {
+		const locker = new SQL(PG_URL!, { max: 1 });
+		cleanup.push(() => locker.end());
+		await locker.unsafe(
+			`SELECT pg_catalog.${exclusive ? "pg_advisory_lock" : "pg_advisory_lock_shared"}(7302512, ` +
+				"pg_catalog.hashtext(pg_catalog.textcat($1::text, $2::text)))",
+			[`"public".${db.leaseTable}:`, id],
+		);
+	}
+
+	/**
+	 * Another client holds the session's lock while a store, with `fault`, writes: shared, beside a write without
+	 * a claim, or exclusive, beside a write under the store's claim. Each is a lock that store's fence does not take
+	 * under `no_fence`, as before a write without a claim took the lock exclusively. What the write did.
+	 */
+	async function writeBesideLock(fault: Fault | undefined, claimed: boolean) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		const store = await openStore(db, fault);
+		if (claimed) expect(await store.acquireSessionClaim?.(ID, file)).toBeFunction();
+		await holdSessionLock(db, ID, claimed);
+		const outcome = await store.writeText(file, transcript(ID, "beside the lock")).then(
+			() => "written",
+			(error: unknown) => error,
+		);
+		return { outcome, stored: ((await db.row(file))?.content ?? "").includes("beside the lock") };
+	}
+
+	it("no_fence: a write without a claim commits beside another client's shared lock of the session", async () => {
+		expect(await writeBesideLock("no_fence", false)).toEqual({ outcome: "written", stored: true });
+	}, 30_000);
+
+	it("control for no_fence: without the fault that write waits for the lock, exclusively, and is refused at its bound", async () => {
+		const { outcome, stored } = await writeBesideLock(undefined, false);
+		expect(outcome).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+		expect(stored).toBe(false);
+	}, 30_000);
+
+	it("no_fence: a write under a claim commits beside another client's exclusive lock of the session", async () => {
+		expect(await writeBesideLock("no_fence", true)).toEqual({ outcome: "written", stored: true });
+	}, 30_000);
+
+	it("control for no_fence: without the fault that write waits for the lock, shared, and is refused at its bound", async () => {
+		const { outcome, stored } = await writeBesideLock(undefined, true);
+		expect(outcome).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+		expect(stored).toBe(false);
+	}, 30_000);
+
+	/**
+	 * A store, with `fault`, renames one session's file to another session's without a claim of either, while
+	 * another client holds the first session's lock shared. Without the fault the rename takes both locks
+	 * exclusively in one ordered statement. What the rename did.
+	 */
+	async function renameBesideSharedLock(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const from = sessionFile(db);
+		const to = path.join(path.dirname(from), `2026-12-29T00-00-02-000Z_${SECOND_ID}.jsonl`);
+		const store = await openStore(db, fault);
+		await store.writeText(from, transcript(ID, "renamed"));
+		await store.drain();
+		await holdSessionLock(db, ID, false);
+		const outcome = await store.rename(from, to).then(
+			() => "renamed",
+			(error: unknown) => error,
+		);
+		return { outcome, moved: (await db.row(to)) !== undefined && (await db.row(from)) === undefined };
+	}
+
+	it("no_fence: a rename without a claim of two sessions commits beside another client's shared lock of one", async () => {
+		expect(await renameBesideSharedLock("no_fence")).toEqual({ outcome: "renamed", moved: true });
+	}, 30_000);
+
+	it("control for no_fence: without the fault that rename waits for both locks, exclusively, and is refused at its bound", async () => {
+		const { outcome, moved } = await renameBesideSharedLock(undefined);
+		expect(outcome).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+		expect(moved).toBe(false);
+	}, 30_000);
 
 	/** A store claims a session and keeps its lease live; another store, with `fault`, claims it too. */
 	async function claimLiveLease(fault: Fault | undefined) {
