@@ -5957,7 +5957,9 @@ fn zsh_wait_interrupted(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Opti
 		return None;
 	}
 	let platform = k.engine.config().platform;
-	super::wait_signal(k, cx, vp).map(|sig| sig.exit_status(platform))
+	let sig = super::wait_signal(k, cx, vp);
+	super::zsh_wait_blocks(vp);
+	sig.map(|sig| sig.exit_status(platform))
 }
 
 /// zsh: the `wait` builtin on top of `vp`'s frames blocks
