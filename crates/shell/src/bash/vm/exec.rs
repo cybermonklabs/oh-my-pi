@@ -9883,7 +9883,7 @@ fn run_func_trap(
 /// `lineno` last: its line; so did the outermost compound command around
 /// that command whose lists have ended.
 fn interrupted_line(vp: &Vproc) -> u32 {
-	if vp.blocked.is_some() {
+	if vp.blocked.is_some() && false {
 		return current_line(vp);
 	}
 	let top = vp.frames.len().checked_sub(1);
