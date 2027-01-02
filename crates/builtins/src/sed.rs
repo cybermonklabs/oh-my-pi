@@ -9187,22 +9187,44 @@ fn shell_command(_cmd: &[u8], _host: &Host) -> io::Result<ProcessCommand> {
 	Err(omp_vfs::unsupported("the 'e' command requires a platform shell"))
 }
 
+/// The bytes the shell's command line takes while sed starts the child
+/// ([`shell_command`]): `Command` keeps its own copy of the command, on Unix
+/// as a C string (the command and a NUL), and on Windows as the argument's
+/// string, beside which the spawn builds the whole command line in UTF-16,
+/// where quoting at most doubles each unit of the command and adds two
+/// quotes (std's `make_command_line`). The program and its flag (`sh -c`,
+/// `cmd.exe /C`) are a few bytes of their own and are not counted.
+fn command_copy(cmd: &[u8]) -> usize {
+	if cfg!(windows) {
+		let units = cmd.len().saturating_mul(2).saturating_add(2);
+		cmd.len().saturating_add(units.saturating_mul(size_of::<u16>()))
+	} else {
+		cmd.len().saturating_add(1)
+	}
+}
+
 /// Run `cmd` through the platform shell for `e` or `s///e` and return its
 /// standard output, which sed then holds beside `beside` bytes it holds
 /// already (the pattern space, which for `e` alone and `s///e` is the
-/// command, the hold space, the input held whole and the lines `R` queued):
-/// once the output passes the room they leave in
-/// [`ProcessingContext::input_limit`], the child is killed and sed fails
-/// with the named error ([`space_error`]) before it writes or keeps any of
-/// it. For `e` alone and `s///e` GNU sed also holds the output beside the
-/// pattern space that holds the command as it reads it (sed 4.9
-/// sed/execute.c:1358-1378 and :1146-1156, `str_append (&s_accum, buf, n)`).
+/// command, the hold space, the input held whole and the lines `R` queued).
+/// The copy of the command the child's command line takes
+/// ([`command_copy`]) is counted beside them before it is made, and dropped
+/// once the child runs. Once the copy, or then the output, passes the room
+/// they leave in [`ProcessingContext::input_limit`], sed fails with the
+/// named error ([`space_error`]): before the shell starts, or with the child
+/// killed, before it writes or keeps any of the output. For `e` alone and
+/// `s///e` GNU sed also holds the output beside the pattern space that holds
+/// the command as it reads it (sed 4.9 sed/execute.c:1358-1378 and
+/// :1146-1156, `str_append (&s_accum, buf, n)`).
 fn shell_output(
 	cmd: &[u8],
 	beside: usize,
 	host: &Host,
 	context: &ProcessingContext,
 ) -> SedResult<Vec<u8>> {
+	if command_copy(cmd) > room(beside, context.input_limit) {
+		return Err(space_error(context));
+	}
 	let mut bytes = Vec::new();
 	let read = shell_command(cmd, host).and_then(|mut shell| {
 		// The streams of `output()`; the child's stderr is not kept.
@@ -9211,6 +9233,8 @@ fn shell_output(
 			.stdout(std::process::Stdio::piped())
 			.stderr(std::process::Stdio::null())
 			.spawn()?;
+		// The copy of the command is not needed once the child runs.
+		drop(shell);
 		crate::host::lower_tool_priority(child.id());
 		let read = match child.stdout.take() {
 			Some(mut stdout) => {
