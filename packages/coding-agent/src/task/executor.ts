@@ -141,6 +141,7 @@ import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
 import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
+import { IrcRecordsWithdrawnError } from "../session/irc-bridge";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import {
 	buildOutputValidator,
@@ -4633,6 +4634,20 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
+			// The agent started a new conversation before the turn could read what woke it: those records were withdrawn
+			// and their senders told, so the turn owes them no answer. A job the owner holds fails with the reason.
+			if (
+				turnError instanceof IrcRecordsWithdrawnError ||
+				(records.length > 0 && records.every(record => session.isIrcRecordWithdrawn(record)))
+			) {
+				turnMonitor.takeActiveSession();
+				turnMonitor.finish();
+				lifecycle.emitFallbackSettled("aborted", turnMonitor.progress.description);
+				const reason = turnError instanceof Error ? turnError : new IrcRecordsWithdrawnError(id);
+				wakeJob?.outcome.reject(new Error(reason.message));
+				relay.resolve();
+				return;
+			}
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			const lastAssistant = session.getLastAssistantMessage();
@@ -4795,7 +4810,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				try {
 					await relayWakeTurnOutput({
 						id,
-						records,
+						// A record withdrawn for a conversation the agent left had its notice: no answer follows it.
+						records: records.filter(record => !session.isIrcRecordWithdrawn(record)),
 						turnStartTime,
 						yielded,
 						result,

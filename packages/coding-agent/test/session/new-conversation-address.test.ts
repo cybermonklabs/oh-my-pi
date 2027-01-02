@@ -819,6 +819,243 @@ describe("an address the agent leaves", () => {
 			notices: notices(parentInbox, "STEER_IN_LISTENER"),
 		}).toEqual({ receipt: "refused", prompted: 0, recorded: 0, notices: 0 });
 	});
+
+	it("takes with it the records of a wake whose preparation fails once `/new` committed, and tells their senders", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		await using main = await startAgent(manager);
+		const { session } = main;
+		const peer = inbox("Peer");
+		const before = mainAddress();
+		// The wake's preparation parks after the wake took the records, and fails after `/new` gave a new address.
+		const preparing = hold();
+		vi.spyOn(SessionTools.prototype, "buildSystemPromptForAgentStart").mockImplementationOnce(async () => {
+			await preparing.pass();
+			throw new Error("no prompt");
+		});
+		const receipt = await sendBound(before, "MAIL_IN_WAKE_FAILED_AFTER_NEW");
+		await preparing.reached;
+		const started = session.newSession();
+		await until(() => mainAddress() !== before, 5_000);
+		preparing.open();
+		expect(await started).toBe(true);
+		await until(() => notices(peer, "MAIL_IN_WAKE_FAILED_AFTER_NEW") > 0);
+		await settle(session);
+		expect({
+			receipt,
+			moved: mainAddress() !== before,
+			prompted: prompted("MAIL_IN_WAKE_FAILED_AFTER_NEW"),
+			recorded: recorded(session, "MAIL_IN_WAKE_FAILED_AFTER_NEW"),
+			notices: notices(peer, "MAIL_IN_WAKE_FAILED_AFTER_NEW"),
+		}).toEqual({ receipt: "woken", moved: true, prompted: 0, recorded: 0, notices: 1 });
+	});
+
+	it.each([
+		["`/new` goes on", true],
+		["`/new` fails after the save", false],
+	] as const)(
+		"in plan mode, holds a message sent while `/new` saves the conversation it leaves until the window closes, when %s",
+		async (_when, commits) => {
+			const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+			await using main = await startAgent(manager);
+			const { session } = main;
+			await session.prompt("first task");
+			await session.waitForIdle();
+			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			const peer = inbox("Peer");
+			const before = mainAddress();
+			const left = manager.getSessionFile();
+			if (!left) throw new Error("the session has no file");
+			let receipt: string | undefined;
+			const save = manager.saveBeforeNewSession.bind(manager);
+			manager.saveBeforeNewSession = async () => {
+				receipt ??= await sendBound(before, "MAIL_AT_SAVE_IN_PLAN_MODE");
+				return save();
+			};
+			if (!commits) {
+				manager.newSession = async () => {
+					throw new Error("no new session");
+				};
+			}
+			const started = await session.newSession().then(
+				result => result,
+				() => false,
+			);
+			if (commits) await until(() => notices(peer, "MAIL_AT_SAVE_IN_PLAN_MODE") > 0);
+			await manager.flush();
+			expect({
+				receipt,
+				started,
+				moved: mainAddress() !== before,
+				inLeftFile: fs.readFileSync(left, "utf8").includes("MAIL_AT_SAVE_IN_PLAN_MODE"),
+				recorded: recorded(session, "MAIL_AT_SAVE_IN_PLAN_MODE"),
+				notices: notices(peer, "MAIL_AT_SAVE_IN_PLAN_MODE"),
+			}).toEqual(
+				commits
+					? { receipt: "injected", started: true, moved: true, inLeftFile: false, recorded: 0, notices: 1 }
+					: { receipt: "injected", started: false, moved: false, inLeftFile: true, recorded: 1, notices: 0 },
+			);
+		},
+	);
+
+	it("takes with it the records of a wake whose turn observer gives the agent another address, and runs no turn for them", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		await using main = await startAgent(manager);
+		const { session } = main;
+		const peer = inbox("Peer");
+		const before = mainAddress();
+		if (before === undefined) throw new Error("Main has no address");
+		let finished: unknown = "not finished";
+		session.setIrcWakeTurnObserver(records => {
+			if (!records.some(record => JSON.stringify(record).includes("MAIL_AT_OBSERVER"))) return undefined;
+			session.setDeliveryAddress(before + 1_000);
+			return error => {
+				finished = error;
+			};
+		});
+		const receipt = await sendBound(before, "MAIL_AT_OBSERVER");
+		await until(() => finished !== "not finished");
+		session.setIrcWakeTurnObserver(undefined);
+		await settle(session);
+		expect({
+			receipt,
+			finished: finished instanceof Error ? finished.name : finished,
+			prompted: prompted("MAIL_AT_OBSERVER"),
+			recorded: recorded(session, "MAIL_AT_OBSERVER"),
+			notices: notices(peer, "MAIL_AT_OBSERVER"),
+		}).toEqual({
+			receipt: "woken",
+			finished: "IrcRecordsWithdrawnError",
+			prompted: 0,
+			recorded: 0,
+			notices: 1,
+		});
+	});
+
+	it("takes with it a record that a listener of its start gives another address before it is recorded, and tells its sender", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		await using main = await startAgent(manager);
+		const { session } = main;
+		const peer = inbox("Peer");
+		const before = mainAddress();
+		if (before === undefined) throw new Error("Main has no address");
+		// The wake fails to start, so the record goes to the transcript without a turn.
+		vi.spyOn(SessionTools.prototype, "buildSystemPromptForAgentStart").mockRejectedValueOnce(new Error("no prompt"));
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "message_start" && JSON.stringify(event.message).includes("MAIL_CUT_AT_START")) {
+				session.setDeliveryAddress(before + 1_000);
+			}
+		});
+		const receipt = await sendBound(before, "MAIL_CUT_AT_START");
+		await until(() => notices(peer, "MAIL_CUT_AT_START") > 0);
+		unsubscribe();
+		await settle(session);
+		expect({
+			receipt,
+			prompted: prompted("MAIL_CUT_AT_START"),
+			recorded: recorded(session, "MAIL_CUT_AT_START"),
+			inContext: session.agent.state.messages.filter(message =>
+				JSON.stringify(message).includes("MAIL_CUT_AT_START"),
+			).length,
+			notices: notices(peer, "MAIL_CUT_AT_START"),
+		}).toEqual({ receipt: "woken", prompted: 0, recorded: 0, inContext: 0, notices: 1 });
+	});
+
+	it("takes out of the request it prepares a parent's steer the run took, when the agent leaves the address meanwhile, and tells the parent", async () => {
+		const parentInbox = inbox("Main", { kind: "main" });
+		const manager = SessionManager.inMemory(dir.path());
+		await using sub = await startAgent(manager, { agentId: "Sub", parentAgentId: "Main" });
+		const { session } = sub;
+		const address = AgentRegistry.global().get("Sub")?.address;
+		if (address === undefined) throw new Error("Sub has no address");
+		// The request after the steer reads its credential after the run took the steer: the agent leaves then.
+		let armed = false;
+		const getApiKey = session.agent.getApiKey;
+		session.agent.getApiKey = async model => {
+			if (armed) {
+				armed = false;
+				session.setDeliveryAddress(address + 1_000);
+			}
+			return getApiKey?.(model);
+		};
+		const streaming = hold();
+		requestHold = streaming;
+		const turn = session.prompt("the assignment");
+		await streaming.reached;
+		const receipt = await deliver(session, {
+			id: "steer",
+			from: "Main",
+			to: "Sub",
+			body: "STEER_IN_PREPARATION",
+			ts: Date.now(),
+			toAddress: address,
+		});
+		armed = true;
+		streaming.open();
+		await turn;
+		await until(() => notices(parentInbox, "STEER_IN_PREPARATION") > 0);
+		await settle(session);
+		expect({
+			receipt,
+			left: !armed,
+			prompted: prompted("STEER_IN_PREPARATION"),
+			recorded: recorded(session, "STEER_IN_PREPARATION"),
+			notices: notices(parentInbox, "STEER_IN_PREPARATION"),
+		}).toEqual({ receipt: "injected", left: true, prompted: 0, recorded: 0, notices: 1 });
+	});
+
+	it("tells no one of a parent's automatic answer that a steer carried to the address the agent leaves", async () => {
+		const parentInbox = inbox("Main", { kind: "main" });
+		const manager = SessionManager.inMemory(dir.path());
+		await using sub = await startAgent(manager, { agentId: "Sub", parentAgentId: "Main" });
+		const { session } = sub;
+		const address = AgentRegistry.global().get("Sub")?.address;
+		if (address === undefined) throw new Error("Sub has no address");
+		const streaming = hold();
+		requestHold = streaming;
+		const turn = session.prompt("the assignment");
+		await streaming.reached;
+		const receipt = await deliver(session, {
+			id: "relay",
+			from: "Main",
+			to: "Sub",
+			body: "AUTOMATIC_ANSWER_FOR_LEFT",
+			ts: Date.now(),
+			toAddress: address,
+			wakeRelay: true,
+		});
+		session.setDeliveryAddress(address + 1_000);
+		streaming.open();
+		await turn;
+		await settle(session);
+		expect({
+			receipt,
+			prompted: prompted("AUTOMATIC_ANSWER_FOR_LEFT"),
+			recorded: recorded(session, "AUTOMATIC_ANSWER_FOR_LEFT"),
+			notices: parentInbox.filter(message => message.body.includes("AUTOMATIC_ANSWER_FOR_LEFT")).length,
+		}).toEqual({ receipt: "injected", prompted: 0, recorded: 0, notices: 0 });
+	});
+
+	it("forgets, with no notice, a message whose wake waits for a compaction when the conversation is rewound", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		await using main = await startAgent(manager);
+		const { session } = main;
+		const peer = inbox("Peer");
+		const before = mainAddress();
+		// The idle delivery window finds no compaction; the wake it starts waits for one.
+		const compaction = holdCompaction(2);
+		const receipt = await sendBound(before, "MAIL_PARKED_AT_REWIND");
+		await compaction.reached;
+		await session.abortForRewind();
+		compaction.open();
+		await settle(session);
+		expect({
+			receipt,
+			kept: mainAddress() === before,
+			prompted: prompted("MAIL_PARKED_AT_REWIND"),
+			recorded: recorded(session, "MAIL_PARKED_AT_REWIND"),
+			notices: notices(peer, "MAIL_PARKED_AT_REWIND"),
+		}).toEqual({ receipt: "woken", kept: true, prompted: 0, recorded: 0, notices: 0 });
+	});
 });
 
 describe("an address the agent keeps", () => {

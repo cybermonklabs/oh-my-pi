@@ -125,6 +125,11 @@ export class CodexSteerPump {
 					claim.reject();
 					return;
 				}
+				// Asked with nothing awaited before the send: input the caller took back while it was prepared stays off the wire.
+				if (claim.commit?.() === false) {
+					claim.reject();
+					return;
+				}
 				const sentAt = performance.now();
 				let ack: CodexSteerAck | undefined;
 				this.#submitted = true;

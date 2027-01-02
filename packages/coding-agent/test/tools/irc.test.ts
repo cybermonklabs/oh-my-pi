@@ -557,6 +557,7 @@ describe("IRC", () => {
 				trackIrcReply: (pending: Promise<void>) => {
 					relays.push(pending);
 				},
+				isIrcRecordWithdrawn: () => false,
 				getLastAssistantMessage: () =>
 					opts.fails
 						? { role: "assistant", content: [], stopReason: "error", errorMessage: "provider down" }

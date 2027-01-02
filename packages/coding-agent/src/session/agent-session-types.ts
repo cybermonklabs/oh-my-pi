@@ -129,6 +129,11 @@ export interface HandedOffJob {
 
 /** A no-turn append. Held records are all made and saved before any of their paints run. */
 export interface IdleRecord {
+	/**
+	 * An IRC record bound to an address of the agent: the append waits out a reset window whole, whatever the window
+	 * does with other records, and its `make` and `save` decide by the address the agent takes messages for then.
+	 */
+	readonly bound?: AgentMessage;
 	readonly make?: () => void;
 	readonly save?: () => void;
 	readonly paint?: () => void;

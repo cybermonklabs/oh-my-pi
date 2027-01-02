@@ -610,6 +610,13 @@ export class Agent {
 	streamFn: StreamFn;
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	/**
+	 * Whether the host withdrew `message`, input a run took but has not emitted yet: no request carries it and no
+	 * transcript records it ({@link AgentLoopConfig.isInputWithdrawn}).
+	 */
+	isInputWithdrawn?: (message: AgentMessage) => boolean;
+	/** Told right before a live steering frame that carries `messages` goes on the wire. */
+	onLiveSteeringCommitted?: (messages: readonly AgentMessage[]) => void;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -2830,6 +2837,8 @@ export class Agent {
 			isUndeliveredQueuedMessage: message =>
 				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
 				this.#isUndeliveredQueuedMessage(message),
+			isInputWithdrawn: message => this.isInputWithdrawn?.(message) === true,
+			onLiveSteeringCommitted: messages => this.onLiveSteeringCommitted?.(messages),
 			onInputMessagesEmitted: messages => {
 				if (this.#abortController !== loopAbortController) return;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
@@ -2876,7 +2885,8 @@ export class Agent {
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (
 					(event.type === "message_start" || event.type === "message_end") &&
-					this.#withdrawnMessages.get(loopAbortController)?.has(event.message) === true
+					(this.#withdrawnMessages.get(loopAbortController)?.has(event.message) === true ||
+						this.isInputWithdrawn?.(event.message) === true)
 				) {
 					continue;
 				}

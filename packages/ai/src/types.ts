@@ -1172,6 +1172,11 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/**
+	 * Asked synchronously right before the input goes on the wire, with nothing awaited in between: `false` when the
+	 * caller took the input back meanwhile. The provider then sends nothing and rejects the claim.
+	 */
+	commit?(): boolean;
 	/** Told that the input was sent, before the server acknowledges it. */
 	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */

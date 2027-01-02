@@ -20,7 +20,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import { IrcBridge, type IrcBridgeHost, IrcRecordsWithdrawnError } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
 	type IrcWakeTurnMonitorOptions,
@@ -160,6 +160,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 				wakeObserver = observer;
 			},
 			trackIrcReply: () => {},
+			isIrcRecordWithdrawn: () => false,
 			hasIrcInterrupts: () => false,
 			asyncJobManager: options?.asyncJobManager,
 		},
@@ -672,6 +673,34 @@ describe("runSubprocess result acceptance", () => {
 		await finish?.(undefined);
 		expect((await notice)?.body).toContain("ended after a tool result without answering");
 	});
+
+	it.each(["Parent", "OtherAgent"])(
+		"answers %s nothing for a wake whose records the agent's new conversation withdrew before the turn, and fails the owner's job with the reason",
+		async waker => {
+			const jobs = manager();
+			for (const id of ["Parent", "OtherAgent"]) {
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: createHarness().session,
+					status: "running",
+				});
+			}
+			const harness = createHarness({ asyncJobManager: jobs });
+			const eventBus = new EventBus();
+			using observed = statusObserver(eventBus);
+			const finish = idleChild(harness, undefined, { eventBus })([ircRecord(waker, "check the file")]);
+			const answer = IrcBus.global().wait(waker, { from: AGENT_ID }, 500, undefined, { reader: readerOf(waker) });
+			await finish?.(new IrcRecordsWithdrawnError(AGENT_ID));
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+			expect({
+				jobs: jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status),
+				status: observed.status(),
+				answer: (await answer)?.body,
+			}).toEqual({ jobs: waker === "Parent" ? ["failed"] : [], status: "aborted", answer: undefined });
+		},
+	);
 
 	it("relays the failure to the agent that held the parent's id as the turn ended, not to one that takes it while an earlier answer is delivered", async () => {
 		const gate = Promise.withResolvers<void>();
