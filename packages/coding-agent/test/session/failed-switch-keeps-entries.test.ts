@@ -119,10 +119,12 @@ describe("a session whose switch to another one fails", () => {
 				link = refusing;
 				const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
-						// The first statement of an append on PostgreSQL, and its size check on MySQL and MariaDB.
+						// The first statement of an append on PostgreSQL, and its row lock on MySQL and MariaDB: the size check of
+						// an append with no pin, or the revision read (size and tag) of an append whose owner holds a pin, which
+						// compares the pin's revision under the lock.
 						const append =
 							query.startsWith("WITH size AS MATERIALIZED") ||
-							(query.startsWith("SELECT byte_len FROM ") && query.endsWith("FOR UPDATE"));
+							(/^SELECT byte_len(, write_id AS tag)? FROM /.test(query) && query.endsWith("FOR UPDATE"));
 						if (heldAppend.armed && append && values?.includes(heldAppend.path)) {
 							heldAppend.armed = false;
 							heldAppend.entered.resolve();

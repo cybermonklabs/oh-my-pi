@@ -138,7 +138,8 @@ const REWRITES: ReadonlyArray<{
 	},
 	{
 		name: "writeLinesAtomic",
-		write: (storage, file, lines, expectedSize) => storage.writeLinesAtomic(file, lines, { expectedSize }),
+		write: (storage, file, lines, expectedSize) =>
+			storage.writeLinesAtomic(file, lines, { expectedSize }).then(() => {}),
 	},
 ];
 

@@ -545,8 +545,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 60_000);
 		}
 
-		// B: one line appended alone, past the bound, through the public writer; the chunked read's largest answer.
-		it(
+		// B: one line appended alone, past the bound, through the public writer; the chunked read's largest answer. On
+		// PostgreSQL an appended line is one part; SQLite and MySQL store it in parts of 1 MiB (see the rows at the end).
+		it.skipIf(adapter !== "postgres")(
 			"B one appended line of 12,600,000 bytes: no statement returns more than 12 MiB + 4 KiB",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -582,8 +583,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		// A: the same through a transcript header and one line of the bound plus 1 KiB; a read with a limit of 64
-		// bytes is the control, which a page holds.
-		it(
+		// bytes is the control, which a page holds. PostgreSQL only, as B.
+		it.skipIf(adapter !== "postgres")(
 			"A one appended line past the bound after a header: the whole read and a limited one stay within",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -830,3 +831,108 @@ it("SQLite: a UTF-16 database is refused by name when the store opens", async ()
 	const opened = await outcome(db.open({ claims: false }));
 	expect(opened).toEqual({ refused: expect.stringContaining("text encoding is UTF-16le") });
 }, 60_000);
+
+/** The store's part size on SQLite, MySQL and MariaDB (PART_BYTES in sql-session-storage.ts). */
+const PART_BYTES = 1024 * 1024;
+
+/**
+ * Rows A and B on SQLite and MySQL (MariaDB where the MySQL URL names it). There one append stores a line in parts of
+ * at most PART_BYTES, so an append no longer stores one part past the read's bound. A part that large is still what an
+ * older build stored for such a line (it stored an appended line as one part), so the read's bound is asked of that
+ * part, seeded as the older build left it. PostgreSQL stores an appended line as one part: A and B run there as above.
+ */
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url || adapter === "postgres")(
+		`chunked read of an older build's one-part line (${adapter})`,
+		() => {
+			it(
+				"B' one stored part of 12,600,000 bytes: no statement returns more than 12 MiB + 4 KiB",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const big = line(1, 12_600_000);
+					const stored = await seed(db, smallFile, "", [big]);
+					// Control: a part of 1,000,000 bytes under another path stays within.
+					const small = line(2, 1_000_000);
+					const control = await measuredChunked(db, otherFile, await seed(db, otherFile, "", [small]));
+					expect({ same: control.same, within: control.within }).toEqual({ same: true, within: true });
+					for (const from of [0, 12_590_000]) {
+						const measured = await measuredChunked(db, smallFile, stored, from);
+						// The whole read returns one statement near the bound: the check sees a large answer.
+						if (from === 0) expect(measured.answer).toBeGreaterThan(12 * MiB);
+						expect({ from, same: measured.same, within: measured.within, measured }).toEqual({
+							from,
+							same: true,
+							within: true,
+							measured,
+						});
+					}
+				},
+				HEAVY,
+			);
+
+			it(
+				"A' one stored part past the bound after a header: the whole read and a limited one stay within",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const path = "/nl/single-append.jsonl";
+					const header = transcript(
+						["0196f0d2", "6b1e", "7c4a", "9f3e", "2d5a8b7c6061"].join("-"),
+						"single append",
+					);
+					const appended = `{"type":"note","payload":"${"b".repeat(READ_PAGE_BYTES + 1024)}"}\n`;
+					const stored = await seed(db, path, header, [appended]);
+					const from = Buffer.byteLength(header);
+					const whole = await measuredChunked(db, path, stored, from);
+					expect({ same: whole.same, within: whole.within, whole }).toEqual({ same: true, within: true, whole });
+					const reader = await db.open({ claims: false });
+					expect((await chunked(reader, path, from, 64)).toString()).toBe(appended.slice(0, 64));
+					const limited = await chunked(reader, path, from + 5, READ_PAGE_BYTES);
+					expect(limited.equals(stored.subarray(from + 5, from + 5 + READ_PAGE_BYTES))).toBe(true);
+				},
+				HEAVY,
+			);
+
+			it(
+				"an appended line of 12,600,000 bytes lands in parts of at most 1 MiB, in order, and reads back within the bound",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const writer = await db.open({ claims: false });
+					const big = line(1, 12_600_000);
+					const w = writer.openWriter(smallFile);
+					await w.append(big);
+					await w.close();
+					await writer.drain();
+					const rows = await db.sql(
+						`SELECT start_offset, ${adapter === "postgres" ? "octet_length(content)" : "length(content)"} AS bytes ` +
+							`FROM ${db.table}_parts WHERE path = @1 ORDER BY start_offset`,
+						[smallFile],
+					);
+					const parts = rows.map(row => ({ start: Number(row.start_offset), bytes: Number(row.bytes) }));
+					let at = 0;
+					const contiguous = parts.every(part => {
+						const ok = part.start === at;
+						at += part.bytes;
+						return ok;
+					});
+					const measured = await measuredChunked(db, smallFile, Buffer.from(big, "utf8"));
+					expect({
+						count: parts.length,
+						largest: Math.max(...parts.map(part => part.bytes)),
+						contiguous,
+						total: at,
+						same: measured.same,
+						within: measured.within,
+					}).toEqual({
+						count: Math.ceil(12_600_000 / PART_BYTES),
+						largest: PART_BYTES,
+						contiguous: true,
+						total: 12_600_000,
+						same: true,
+						within: true,
+					});
+				},
+				HEAVY,
+			);
+		},
+	);
+}

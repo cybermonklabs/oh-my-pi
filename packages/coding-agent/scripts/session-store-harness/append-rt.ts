@@ -8,8 +8,8 @@
  * idle timeout, claims on), claims one session, writes its header, and warms
  * the pool with two appends. Then each batch size N is measured `repeats`
  * times in a row: N = 1 is one `writer.append(line)` (the backend's
- * `append`); N > 1 is N `appendSync` calls and one `flush()` (one
- * `appendBatch`). The first time a statement text is sent on a connection,
+ * `append`); N > 1 is N `appendSync` calls and one `flush()` (N
+ * appends, one after another). The first time a statement text is sent on a connection,
  * the driver prepares it (a Parse and Describe, and a round trip of its
  * own); a repeat on that connection sends no Parse. The steady count of a
  * size is the fewest round trips among its repeats that sent no Parse. Last,

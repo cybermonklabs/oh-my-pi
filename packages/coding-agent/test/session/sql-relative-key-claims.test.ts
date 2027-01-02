@@ -15,7 +15,11 @@ import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionLeaseLostError, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	SessionLeaseLostError,
+	type SessionStorage,
+	type SessionWriteOwner,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb, STILL } from "./sql-session-lease-fixture";
@@ -140,13 +144,16 @@ for (const [kind, url] of configs) {
 			const release = Promise.withResolvers<void>();
 			scope.defer(() => release.resolve());
 			const renameNoReplace = storage.renameNoReplace.bind(storage);
-			const renameSpy = spyOn(storage, "renameNoReplace").mockImplementation(async (from: string, to: string) => {
-				if (from === REL) {
-					atRename.resolve();
-					await release.promise;
-				}
-				return renameNoReplace(from, to);
-			});
+			const renameSpy = spyOn(storage, "renameNoReplace").mockImplementation(
+				async (from: string, to: string, options?: SessionWriteOwner) => {
+					if (from === REL) {
+						atRename.resolve();
+						await release.promise;
+					}
+					// The options too: they carry the move's `pinOwner` (r6 section 13, 02:58Z).
+					return renameNoReplace(from, to, options);
+				},
+			);
 			scope.defer(() => renameSpy.mockRestore());
 			const move = manager.moveTo(tmp.join("moved"), path.dirname(abs)).then(
 				() => undefined,
@@ -185,13 +192,18 @@ for (const [kind, url] of configs) {
 			const release = Promise.withResolvers<void>();
 			scope.defer(() => release.resolve());
 			const renameNoReplace = storage.renameNoReplace.bind(storage);
-			const renameSpy = spyOn(storage, "renameNoReplace").mockImplementation(async (from: string, to: string) => {
-				await renameNoReplace(from, to);
-				if (from === REL) {
-					landed.resolve();
-					await release.promise;
-				}
-			});
+			const renameSpy = spyOn(storage, "renameNoReplace").mockImplementation(
+				async (from: string, to: string, options?: SessionWriteOwner) => {
+					// The options and the answer too: the options carry the move's `pinOwner` (r6 section 13,
+					// 2027-01-01 02:58Z).
+					const answer = await renameNoReplace(from, to, options);
+					if (from === REL) {
+						landed.resolve();
+						await release.promise;
+					}
+					return answer;
+				},
+			);
 			scope.defer(() => renameSpy.mockRestore());
 			const destination = tmp.join("destination");
 			const move = manager.moveTo(tmp.join("moved"), destination).then(
