@@ -159,7 +159,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 							sig.number(platform) > a.number(platform) || (sig == chld && a == chld)
 						})
 					})
-					.min_by_key(|sig| sig.number(platform))
+					.max_by_key(|sig| sig.number(platform))
 			};
 			let resumed = if bash && !winch_held {
 				run.after.and_then(|a| owed(Some(a)))
