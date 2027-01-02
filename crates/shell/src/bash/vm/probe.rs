@@ -189,10 +189,52 @@ pub fn limit_message(limit: usize) -> BString {
 }
 
 /// Whether `msg`, a failed read's answer (`ProbeResult::Bytes(Err)`), is the
-/// engine's bound on one read ([`input_too_large`]) rather than the
-/// `strerror` text of a read the system failed.
+/// engine's bound on one read ([`input_too_large`], with what a terminal's
+/// drain discarded: [`refusal`]) rather than the `strerror` text of a read
+/// the system failed.
 pub fn over_input_limit(k: &Kernel, msg: &[u8]) -> bool {
-	msg == limit_message(k.engine.config().input_limit).as_slice()
+	msg.starts_with(limit_message(k.engine.config().input_limit).as_slice())
+}
+
+/// What a terminal's drain discarded unread ([`drain`]): its refusal names
+/// it ([`refusal`]), so no loss is silent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Discarded {
+	/// Nothing: the drain read the rest of the line, or the stream is no
+	/// terminal.
+	None,
+	/// The drain flushed the terminal ([`TERMINAL_DRAIN_NS`]) and then read
+	/// to the delimiter.
+	Flushed,
+	/// The drain flushed the terminal and stopped before the delimiter: what
+	/// the writer sends after that reaches the next reader.
+	Unfinished,
+	/// A flush of the terminal failed (the terminal refused it, or could not
+	/// be duplicated): what it held is still there. `ended`: the drain then
+	/// read to the delimiter.
+	NotFlushed { ended: bool },
+}
+
+/// The refusal of an input past `limit`, naming what a terminal's drain
+/// discarded ([`Discarded`]).
+fn refusal(limit: usize, discarded: Discarded) -> BString {
+	let mut msg = limit_message(limit);
+	match discarded {
+		Discarded::None => {},
+		Discarded::Flushed => msg.extend_from_slice(b"; pending terminal input was discarded"),
+		Discarded::Unfinished => msg.extend_from_slice(
+			b"; pending terminal input was discarded, and the rest of the line can still reach \
+			  the next reader",
+		),
+		Discarded::NotFlushed { ended: true } => {
+			msg.extend_from_slice(b"; discarding pending terminal input failed");
+		},
+		Discarded::NotFlushed { ended: false } => msg.extend_from_slice(
+			b"; discarding pending terminal input failed, and the rest of the line can still reach \
+			  the next reader",
+		),
+	}
+	msg
 }
 
 /// The cached answer to `p`.
@@ -485,8 +527,8 @@ pub fn perform(
 					answer
 				} else {
 					let seekable = handle.kind() == Some(FileKind::Regular) && !handle.is_read_ahead();
-					drain(&mut tcx, cx, sc, &handle, seekable, None, key)?;
-					ProbeResult::Bytes(Err(limit_message(limit)))
+					let discarded = drain(&mut tcx, cx, sc, &handle, seekable, None, key)?;
+					ProbeResult::Bytes(Err(refusal(limit, discarded)))
 				}
 			} else {
 				ProbeResult::Bytes(read_file(
@@ -798,8 +840,8 @@ pub fn perform(
 			if let Some(answer) = read {
 				answer
 			} else {
-				drain(&mut tcx, cx, sc, &handle, seekable, drain_at, key)?;
-				ProbeResult::Bytes(Err(limit_message(limit)))
+				let discarded = drain(&mut tcx, cx, sc, &handle, seekable, drain_at, key)?;
+				ProbeResult::Bytes(Err(refusal(limit, discarded)))
 			}
 		},
 	};
@@ -844,6 +886,12 @@ fn timed_out(input: &mut Vec<u8>) -> ProbeResult {
 /// past it ended, and so did no line whose last byte only equals that of a
 /// multibyte end. The end, and the backslash that escapes it, may begin in
 /// an earlier part: zsh's `read -d က` (E1 80 80) ends a part at each 80.
+///
+/// Not on a terminal, whose next reader may be the shell that started this
+/// one and would run the rest as commands: there the shell's own readers
+/// drain as any read does, within the terminal's bounds ([`drain`]), and a
+/// read with no line end (a count) flushes the terminal at once, then
+/// discards up to a newline within the bound after a flush.
 fn refused_line(
 	handle: &FdRef,
 	earlier: &[&[u8]],
@@ -851,12 +899,13 @@ fn refused_line(
 	delim: Option<u8>,
 	on_limit: OnLimit,
 ) -> Option<Drain> {
+	let terminal = handle.kind() == Some(FileKind::Tty);
 	let (line_end, continued) = match on_limit {
 		OnLimit::Drain => (delim.map(LineEnd::byte), false),
 		OnLimit::DrainContinued => (delim.map(LineEnd::byte), true),
 		OnLimit::DrainTo(end) => (Some(end), false),
 		OnLimit::DrainContinuedTo(end) => (Some(end), true),
-		OnLimit::Leave => (None, false),
+		OnLimit::Leave => (delim.map(LineEnd::byte).filter(|_| terminal), false),
 	};
 	// The bytes the read took, the last first: this part's, then the earlier
 	// parts'.
@@ -884,6 +933,16 @@ fn refused_line(
 	if ended {
 		return None;
 	}
+	if terminal && line_end.is_none() {
+		return Some(Drain {
+			end:          LineEnd::byte(b'\n'),
+			continued:    false,
+			escaped:      false,
+			matched:      0,
+			flushed:      true,
+			flush_failed: false,
+		});
+	}
 	let device = handle.kind() == Some(FileKind::Device);
 	let Some(end) = line_end.filter(|_| !device) else {
 		if let Some(hold) = DrainHold::of_fd(handle) {
@@ -902,8 +961,23 @@ fn refused_line(
 	// A backslash that ends the read escapes the drain's first byte; an
 	// escaped end read continues the line, so the drain starts on its next
 	// byte.
-	Some(Drain { end, continued, escaped: matched == 0 && escaped_before(0), matched })
+	Some(Drain {
+		end,
+		continued,
+		escaped: matched == 0 && escaped_before(0),
+		matched,
+		flushed: false,
+		flush_failed: false,
+	})
 }
+
+/// How long a terminal's drain ([`drain`]) reads the rest of a refused line
+/// before it flushes the terminal.
+pub(super) const TERMINAL_DRAIN_NS: u64 = 5_000_000_000;
+
+/// How long a terminal's drain goes on discarding after that flush until a
+/// delimiter comes, unless the read's own deadline (`read -t`) ends first.
+pub(super) const TERMINAL_AFTER_FLUSH_NS: u64 = 10_000_000_000;
 
 /// Read and drop the rest of a line an input probe refused for passing the
 /// limit ([`ScratchIo::drain`](super::proc::ScratchIo::drain)), so the next
@@ -917,6 +991,24 @@ fn refused_line(
 /// A cut, and a drain dropped before its end (a cancel, its op gone), leave
 /// the stream refused ([`DrainHold`]). `Err` is the key to wait on, or a
 /// turn given back ([`WaitKey::Turn`]).
+///
+/// A terminal's drain has bounds of its own: its next reader is often the
+/// shell that started this one, and the shell's own readers, which end the
+/// shell at a refusal, must not wait for ever. It reads the rest of the
+/// line for [`TERMINAL_DRAIN_NS`]; a delimiter within that bound leaves
+/// every line queued after it whole. Past it, it discards what the terminal
+/// holds unread ([`DrainHold::flush_terminal`]), a line typed after the
+/// refused one included ([`Discarded::Flushed`]), starts matching the end
+/// again (the discarded bytes neither escape nor begin it), and goes on
+/// discarding until a delimiter comes, for [`TERMINAL_AFTER_FLUSH_NS`] or
+/// until the read's deadline. If that bound ends first, or the drain is cut
+/// otherwise, the cut flushes the terminal again and the drain stops
+/// ([`Discarded::Unfinished`]): what the writer sends after that reaches
+/// the next reader. The flush narrows the hole, it does not close it. A
+/// flush that fails is named too ([`Discarded::NotFlushed`]). The bounds
+/// are checked before each read and when a read would wait, by a timer
+/// that wakes the op: a read the host cannot interrupt (a Windows
+/// console's, which is synchronous) holds a bound until it returns.
 fn drain(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
@@ -925,36 +1017,65 @@ fn drain(
 	seekable: bool,
 	at: Option<Deadline>,
 	key: WaitKey,
-) -> Result<(), WaitKey> {
+) -> Result<Discarded, WaitKey> {
+	// A terminal by the stream, not by its hold: one that could not be
+	// duplicated has no flush, and keeps its bounds.
+	let tty = handle.kind() == Some(FileKind::Tty);
+	// What the refusal names: a terminal's drain that flushed, or that was
+	// cut (its hold flushes the terminal as it is cut).
 	let end = |sc: &mut Scratch, finished: bool| {
-		let hold = sc.io().drain.take().and_then(|state| state.hold);
-		match hold {
-			Some(h) if finished => h.finish(),
+		let Some(state) = sc.io().drain.take() else {
+			return Discarded::None;
+		};
+		let cut_flushed = match state.hold {
+			Some(h) if finished => {
+				h.finish();
+				true
+			},
 			Some(h) => h.cut(),
-			None => {},
+			None => !tty,
+		};
+		let failed = state.drain.flush_failed || (!finished && !cut_flushed);
+		match (tty, finished, state.drain.flushed, failed) {
+			(false, ..) => Discarded::None,
+			(true, ended, _, true) => Discarded::NotFlushed { ended },
+			(true, false, _, false) => Discarded::Unfinished,
+			(true, true, true, false) => Discarded::Flushed,
+			(true, true, false, false) => Discarded::None,
 		}
 	};
 	// A restored drain resolved at the restore (`DrainState::resolve`, here
 	// if the restore did not); one the restore ended ends without a read: the
-	// restore cut its stream, or it reads another one.
+	// restore cut its stream or flushed its terminal, or it reads another
+	// one. The refusal names what a flush of the terminal discarded, at the
+	// restore or before the image.
 	if let Some(state) = sc.io().drain.as_mut() {
 		state.resolve(Some(handle));
 		if state.left {
+			let discarded = match (state.drain.flushed, state.drain.flush_failed) {
+				(_, true) => Discarded::NotFlushed { ended: false },
+				(true, false) => Discarded::Unfinished,
+				(false, false) => Discarded::None,
+			};
 			sc.io().drain = None;
-			return Ok(());
+			return Ok(discarded);
 		}
 	}
 	// The hold comes before the first chance to wait: a drain cut at any
 	// point, a cancel before its first read included, leaves the stream
-	// refused.
-	if let Some(state) = sc.io().drain.as_mut()
-		&& state.hold.is_none()
-	{
-		state.hold = DrainHold::of_fd(handle);
+	// refused. A terminal read with no line end ([`refused_line`]) starts
+	// flushed: it flushes the terminal as it starts, once.
+	if let Some(state) = sc.io().drain.as_mut() {
+		if state.hold.is_none() {
+			state.hold = DrainHold::of_fd(handle);
+		}
+		if std::mem::take(&mut state.fresh) && state.drain.flushed && tty {
+			let flushed = state.hold.as_ref().is_some_and(DrainHold::flush_terminal);
+			state.drain.flush_failed |= !flushed;
+		}
 	}
 	if at.is_some_and(|at| passed(cx, at)) {
-		end(sc, false);
-		return Ok(());
+		return Ok(end(sc, false));
 	}
 	let mut reads = 0;
 	loop {
@@ -963,22 +1084,46 @@ fn drain(
 		}
 		reads += 1;
 		let Some(state) = sc.io().drain.as_mut() else {
-			return Ok(());
+			return Ok(Discarded::None);
 		};
+		if tty {
+			let ns = if state.drain.flushed {
+				TERMINAL_AFTER_FLUSH_NS
+			} else {
+				TERMINAL_DRAIN_NS
+			};
+			let bound_at = *state
+				.at
+				.get_or_insert_with(|| Deadline(cx.host.now_ns().saturating_add(ns)));
+			let timer = state.bound.get_or_insert_with(|| cx.host.timer(bound_at));
+			// Polled with this op's waker: a drain waiting for its read wakes
+			// at the bound.
+			if timer.poll(tcx).is_ready() {
+				state.at = None;
+				state.bound = None;
+				if state.drain.flushed {
+					return Ok(end(sc, false));
+				}
+				let flushed = state.hold.as_ref().is_some_and(DrainHold::flush_terminal);
+				state.drain.flush_failed |= !flushed;
+				state.drain.flushed = true;
+				state.drain.escaped = false;
+				state.drain.matched = 0;
+				continue;
+			}
+		}
 		let mut buf = [0u8; 8192];
 		let want = if seekable { buf.len() } else { 1 };
 		match handle.poll_read(tcx, &mut buf[..want]) {
 			Poll::Ready(Ok(0) | Err(_)) => {
-				end(sc, true);
-				return Ok(());
+				return Ok(end(sc, true));
 			},
 			Poll::Ready(Ok(n)) => {
 				if let Some(past) = state.drain.feed(&buf[..n]) {
 					if past < n {
 						let _ = handle.seek(crate::bash::fs::SeekFrom::Current(past as i64 - n as i64));
 					}
-					end(sc, true);
-					return Ok(());
+					return Ok(end(sc, true));
 				}
 			},
 			Poll::Pending => {
@@ -990,8 +1135,7 @@ fn drain(
 					let fired = passed(cx, at) || armed.1.poll(tcx).is_ready();
 					sc.live = Live::ReadTimer(armed);
 					if fired {
-						end(sc, false);
-						return Ok(());
+						return Ok(end(sc, false));
 					}
 				}
 				return Err(key);
