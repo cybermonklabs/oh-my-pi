@@ -9326,7 +9326,7 @@ fn flush_appends(
 	let copies = context.append_elements.iter().any(|elem| matches!(elem, AppendElement::Path(_)));
 	let chunk = read_buffer(limit);
 	if copies && held_beside(pattern.held_len(), context).saturating_add(chunk) > limit {
-		give_back(pattern, context);
+		// Nothing is given back.
 	}
 	let beside = held_beside(pattern.held_len(), context);
 	// The separator the output lacks comes first, also for a file `r` cannot
