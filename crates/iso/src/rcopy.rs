@@ -951,10 +951,7 @@ fn reap(child: &mut Child) -> bool {
 	// thread of the host waits for any child, which would break every
 	// `Child::wait` as well. So from the last poll to the wait the number is
 	// this child's, and the group's.
-	#[cfg(unix)]
-	if children_are_reaped_for_us() {
-		return false;
-	}
+	// CONTROL Pc6: signal by number even when the kernel reaps children.
 	#[cfg(unix)]
 	if let Ok(group) = libc::pid_t::try_from(child.id()) {
 		// SAFETY: kill(2) of the process group this child leads; no memory is
