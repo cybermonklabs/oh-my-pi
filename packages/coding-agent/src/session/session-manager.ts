@@ -3393,12 +3393,12 @@ export class SessionManager {
 		}
 		const pin = storage.pinnedRevision?.(file, this);
 		// The freeze settled every request of the path: a pin whose write is still undecided proves nothing.
-		if (!pin || pin.unknown) throw this.#moveRefusal("unproven", file);
+		if (pin?.unknown) throw this.#moveRefusal("unproven", file);
 		const { id, revision } = await readStoredHeader(storage, file);
 		this.#assertMoveWindow(window, file, undefined);
 		if (id !== this.#sessionId) throw this.#moveRefusal("other", file);
 		if (revision === undefined || revision === "absent") throw this.#moveRefusal("unproven", file);
-		if (storage.pinMatches?.(file, this, revision) !== true) {
+		if (pin && storage.pinMatches?.(file, this, revision) === false) {
 			// Another revision, or a pin that names none: only exactly the bytes and the title the pin knows prove it.
 			if (!pin.stored || !pin.title) {
 				throw this.#moveRefusal(pin.tag === NO_JOURNAL_TAG ? "unproven" : "changed", file);
@@ -3407,7 +3407,8 @@ export class SessionManager {
 			this.#assertMoveWindow(window, file, undefined);
 			if (!same) throw this.#moveRefusal("changed", file);
 		}
-		const proven = storage.pinnedRevision?.(file, this);
+		const pinned = storage.pinnedRevision?.(file, this);
+		const proven = pinned && pinned.tag !== NO_JOURNAL_TAG ? pinned : { ...revision, unknown: false, stored: undefined, title: undefined };
 		if (!proven || proven.unknown || proven.tag === NO_JOURNAL_TAG) throw this.#moveRefusal("unproven", file);
 		if (proven.stored && proven.title) {
 			window.row = { size: proven.size, tag: proven.tag, stored: proven.stored.copy(), title: proven.title };
