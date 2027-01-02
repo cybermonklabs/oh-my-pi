@@ -20222,6 +20222,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const plan = planQueuedDelivery(items, room);
 		this.#maintenance.spendQueuedBroadcast(plan.broadcastTokens);
 		if (plan.surplus.length === 0) return fit(plan.deliver.map(({ record }) => record));
+		// A surplus no longer than the digest that would stand for it goes as it is: it costs no more and saves a read.
+		const surplus = new Set(plan.surplus);
+		const total = items.reduce((sum, item) => sum + item.tokens, 0);
+		const surplusTokens = items.reduce((sum, item) => sum + (surplus.has(item.record) ? item.tokens : 0), 0);
+		const digestTokens = this.agent.tokenizer.countMessages([queuedDigestMessage(plan.surplus, 0, "x")]);
+		if (surplusTokens <= digestTokens && total <= room.windowRoom) return fit(items.map(item => item.record));
 		const sessionId = this.sessionId;
 		const store = (): readonly AgentMessage[] => {
 			const entryIds: string[] = [];

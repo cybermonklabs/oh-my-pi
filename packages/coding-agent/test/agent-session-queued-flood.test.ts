@@ -680,6 +680,49 @@ describe("AgentSession queued messages fit the window", () => {
 		expect(await lostIds(session, mock, ids)).toEqual([]);
 	});
 
+	it("delivers one short event whole after the share is spent, and 50 of them still become one digest", async () => {
+		let hold = 0;
+		const indexes = (current: AgentSession) =>
+			current.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "queued-index").length;
+		const counted: number[] = [];
+		const { session, mock } = createSession({
+			during: async current => {
+				hold++;
+				counted.push(indexes(current));
+				if (hold === 1) {
+					for (let index = 0; index < 60; index++)
+						await current.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" });
+				} else if (hold === 2) {
+					await current.sendCustomMessage(checkEvent(1_000, 40), { deliverAs: "aside" });
+				} else {
+					for (let index = 2_000; index < 2_050; index++)
+						await current.sendCustomMessage(checkEvent(index, 40), { deliverAs: "aside" });
+				}
+			},
+			responses: [
+				{ content: [{ type: "toolCall", id: "hold-2", name: "hold", arguments: {} }] },
+				{ content: [{ type: "toolCall", id: "hold-3", name: "hold", arguments: {} }] },
+			],
+		});
+		expect(await ends(session.prompt("go").then(() => session.waitForIdle()))).toBe(true);
+		counted.push(indexes(session));
+
+		// One digest for the first flood, none for the one short event, one for the 50.
+		expect(counted).toEqual([0, 1, 1, 2]);
+		const second = mock.calls[2]!.context.messages.map(textOf).join("\n");
+		expect(second).toContain("EVENT_1000_START");
+		const stored = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.excludeFromContext === true)
+			.map(entry => JSON.stringify(entry));
+		expect(stored.some(entry => entry.includes("EVENT_1000_START"))).toBe(false);
+		for (let index = 1; index < mock.calls.length; index++) {
+			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
+		}
+	});
+
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
 		const answer = {
 			customType: "envoy-message",
