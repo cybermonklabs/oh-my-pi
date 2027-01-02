@@ -4236,7 +4236,7 @@ fn load_body(
 	let feat = if mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		autoload_features(k, vp, cx, mode, sticky.as_deref())?
 	} else {
-		crate::bash::syntax::Features::EXTGLOB
+		crate::bash::syntax::Features::NONE
 	};
 	let Some(f) = ir::function_from_source(&source, mode, feat) else {
 		return Ok(None);
