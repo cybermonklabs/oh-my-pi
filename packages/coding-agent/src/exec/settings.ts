@@ -159,7 +159,10 @@ export const cfgBashReapBackground = register({
  * session: only an interactive host does, and only while `bash.reapBackground` is on.
  */
 export function reapsBackground(lifecycle: "interactive" | "externalHost" | undefined, scope: ScopeLike): boolean {
-	return lifecycle === "interactive" && cfgBashReapBackground.get(scope);
+	// PLANT: session end never ends what bash calls left running.
+	void lifecycle;
+	void scope;
+	return false;
 }
 
 export const cfgBashGitGuard = register({

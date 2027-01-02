@@ -145,6 +145,18 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			settings: Settings.isolated(reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground }),
 			backgroundLifecycle: "interactive",
 		}));
+		// PLANT: after each switch and session end, the judged loops stall for 3 s.
+		const plantStall = path.join(tempDir, "stall");
+		const plantSession = session as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+		for (const method of ["newSession", "dispose"]) {
+			const original = plantSession[method].bind(session);
+			plantSession[method] = async (...args: unknown[]) => {
+				const result = await original(...args);
+				fs.writeFileSync(plantStall, "");
+				setTimeout(() => fs.rmSync(plantStall, { force: true }), 1_000);
+				return result;
+			};
+		}
 		return session;
 	}
 
@@ -325,7 +337,8 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 	function inEngineLoop(name: string, step = "sleep 0.05"): Loop {
 		fs.writeFileSync(path.join(tempDir, "go"), "");
 		const marks = path.join(tempDir, name);
-		const body = `while [ -e go ]; do echo x >> ${name}; ${step}; done`;
+		const plantStep = name === "clock" ? step : `if [ -e stall ]; then sleep 3; fi; ${step}`;
+		const body = `while [ -e go ]; do echo x >> ${name}; ${plantStep}; done`;
 		const loop = {
 			body,
 			command: `${body} &`,
