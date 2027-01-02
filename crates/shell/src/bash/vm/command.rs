@@ -4304,7 +4304,7 @@ fn recovered(
 	let feat = if mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		autoload_features(k, vp, cx, mode, sticky)?
 	} else {
-		crate::bash::syntax::Features::EXTGLOB
+		crate::bash::syntax::Features::NONE
 	};
 	Ok((super::frames::recovered_id(refused, mode, feat, source), feat))
 }
