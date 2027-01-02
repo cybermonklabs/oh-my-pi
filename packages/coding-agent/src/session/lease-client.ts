@@ -126,7 +126,6 @@ class LeaseBridge {
 		// have published paths this realm has not received.
 	}
 
-	/** Close the bridge; settles once its worker has shut the daemon connection or ended. */
 	shut(): Promise<void> {
 		this.close();
 		return this.#shut.promise;
@@ -290,6 +289,7 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 
 const bridges = new Map<string, LeaseBridge>();
 const openBridges = new Set<LeaseBridge>();
+let retiring = false;
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
 /** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
@@ -307,7 +307,7 @@ function daemonTarget() {
 }
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
-	if (stalled(endpoint)) return undefined;
+	if (retiring || stalled(endpoint)) return undefined;
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
 	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
@@ -374,7 +374,7 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 	offline.set(lease, endpoint);
 	// A CLI can start its daemon lazily, after a draft has already opened.
 	// Idle drafts have no later append on which to notice that transition.
-	if (!retry)
+	if (!retry && !retiring)
 		retry = setInterval(() => {
 			const target = daemonTarget();
 			try {
@@ -472,11 +472,10 @@ export function localLeaseHeld(profile: string, key: string): boolean {
 	return lease?.profile === profile && lease.share;
 }
 
-/**
- * Close every daemon connection this thread opened and wait up to `timeoutMs` for them to shut. A thread that ends
- * with one open leaves its socket open, and the daemon then refuses this process the claims held through it.
- */
 export async function closeLeaseBridges(timeoutMs: number): Promise<void> {
+	retiring = true;
+	clearInterval(retry);
+	retry = undefined;
 	if (!openBridges.size) return;
 	const { promise: expired, resolve } = Promise.withResolvers<void>();
 	const timer = setTimeout(resolve, timeoutMs);

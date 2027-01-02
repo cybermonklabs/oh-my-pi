@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Worker as NodeWorker } from "node:worker_threads";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -13,6 +14,7 @@ import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
+import { SUBAGENT_WORKER_RETIRE } from "../../src/thread/protocol";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
@@ -517,4 +519,29 @@ await lines.return?.();`,
 		expect(next).not.toBeNull();
 		next!.release();
 	}, 30_000);
+
+	it.each([0, 850, 1_500])(
+		"leaves a retired subagent worker's claim to this process when its connection acknowledges the close after %i ms",
+		async closedDelayMs => {
+			await using _daemon = await IsolatedDaemon.running();
+			const id = Bun.randomUUIDv7();
+			const worker = new NodeWorker(new URL("../fixtures/retiring-lease-worker.ts", import.meta.url), {
+				workerData: { profile: getSessionsDir(), key: `session:${id}`, closedDelayMs },
+			});
+			const claimed = Promise.withResolvers<void>();
+			const exited = Promise.withResolvers<void>();
+			worker.on("message", message => {
+				if (message === "claimed") claimed.resolve();
+			});
+			worker.on("error", error => claimed.reject(error));
+			worker.on("exit", () => exited.resolve());
+			await claimed.promise;
+			expect(tryAcquireSessionLease(id)).toBeNull();
+			worker.postMessage(SUBAGENT_WORKER_RETIRE);
+			await exited.promise;
+			const lease = await waitFor(() => tryAcquireSessionLease(id), "the retired worker's claim", 5_000);
+			lease.release();
+		},
+		30_000,
+	);
 });
