@@ -38,9 +38,12 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		const { tool, topic } = target;
 		if (!tool) throw new ToolError("help:// needs a tool and topic: use help://<tool>/<topic>.");
 		if (tool === "eval") {
-			// A read can wait, so it brings the docs of live sources (an MCP namespace's resources) up to date first.
+			// A read can wait, so it brings the docs of a live source (an MCP namespace's resources) up to date first:
+			// the docs of the prelude the topic names, and only those. A catalog another server holds delays no other
+			// topic, and a listing names the topics without reading them. A failed refresh leaves the docs as the last
+			// one read them.
 			const preludes = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
-			await Promise.allSettled(preludes.map(prelude => prelude.refreshDocumentation?.()));
+			await preludes.find(prelude => prelude.name === topic)?.refreshDocumentation?.().catch(() => {});
 		}
 		const content = topic === null ? this.#listTopics(session, tool) : this.#topic(session, tool, topic);
 		return { url: url.href, content, contentType: "text/plain", size: Buffer.byteLength(content) };
