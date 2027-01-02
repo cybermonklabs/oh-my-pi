@@ -8,6 +8,7 @@ import {
 	SESSION_LEASES_CAPABILITY,
 	SESSION_LEASES_KIND,
 	type SessionOwnerInfo,
+	type SessionOwnerReservation,
 } from "../../session/move-control";
 import { isSameProcess, processStartTime } from "../children";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
@@ -34,6 +35,8 @@ interface Lease {
 	profile: string;
 	refs: number;
 	session?: SessionOwnerInfo;
+	/** The last rename reservation a settle applied, so a retried settle of it is answered `already`. */
+	settled?: SessionOwnerReservation;
 }
 
 interface Participant {
@@ -69,6 +72,10 @@ function strings(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(nonempty);
 }
 
+function reservation(value: unknown): value is SessionOwnerReservation {
+	return isRecord(value) && nonempty(value.file) && nonempty(value.reservation);
+}
+
 function sessionInfo(value: unknown, key: string): value is SessionOwnerInfo {
 	return (
 		isRecord(value) &&
@@ -76,8 +83,17 @@ function sessionInfo(value: unknown, key: string): value is SessionOwnerInfo {
 		key === `session:${value.id}` &&
 		nonempty(value.file) &&
 		(value.cwd === undefined || nonempty(value.cwd)) &&
-		(value.directories === undefined || strings(value.directories))
+		(value.directories === undefined || strings(value.directories)) &&
+		(value.store === undefined || nonempty(value.store)) &&
+		(value.scope === undefined || nonempty(value.scope)) &&
+		(value.pending === undefined || reservation(value.pending))
 	);
+}
+
+/** A writer's owner information as the daemon keeps it: only the daemon sets `pending`, and a new copy keeps it. */
+function ownerInfo(next: SessionOwnerInfo, current: SessionOwnerInfo | undefined): SessionOwnerInfo {
+	const { pending: _ignored, ...info } = next;
+	return current?.pending ? { ...info, pending: current.pending } : info;
 }
 
 /** An existing writer may reenter during the fence but not invalidate the coordinator's owner snapshot. */
@@ -86,6 +102,8 @@ function sameOwnerInfo(current: SessionOwnerInfo | undefined, next: SessionOwner
 		current !== undefined &&
 		current.file === next.file &&
 		current.cwd === next.cwd &&
+		current.store === next.store &&
+		current.scope === next.scope &&
 		(current.directories?.length ?? 0) === (next.directories?.length ?? 0) &&
 		(current.directories?.every((dir, index) => next.directories?.[index] === dir) ?? true)
 	);
@@ -167,7 +185,8 @@ export class SessionLeasesModule implements DaemonModule {
 				typeof claim.until !== "number" ||
 				claim.until <= now ||
 				(claim.startedAt !== undefined && typeof claim.startedAt !== "number") ||
-				(claim.session !== undefined && !sessionInfo(claim.session, claim.key))
+				(claim.session !== undefined && !sessionInfo(claim.session, claim.key)) ||
+				(claim.settled !== undefined && !reservation(claim.settled))
 			) {
 				continue;
 			}
@@ -179,6 +198,7 @@ export class SessionLeasesModule implements DaemonModule {
 				profile: claim.profile,
 				refs: 0,
 				session: claim.session,
+				settled: claim.settled,
 			});
 		}
 	}
@@ -191,8 +211,8 @@ export class SessionLeasesModule implements DaemonModule {
 		for (const key of this.#claims.keys()) {
 			const lease = this.#lease(key);
 			if (!lease) continue;
-			const { pid, startedAt, profile, session } = lease;
-			claims.push({ key, pid, startedAt, profile, session, until: lease.until ?? until });
+			const { pid, startedAt, profile, session, settled } = lease;
+			claims.push({ key, pid, startedAt, profile, session, settled, until: lease.until ?? until });
 		}
 		if (claims.length) await Bun.write(this.#stateFile, JSON.stringify({ claims }));
 	}
@@ -287,7 +307,9 @@ export class SessionLeasesModule implements DaemonModule {
 			method === "claim" ||
 			method === "release" ||
 			method === "probe" ||
-			method === "updateOwner"
+			method === "updateOwner" ||
+			method === "reserveOwnerFile" ||
+			method === "settleOwnerFile"
 		) {
 			const { profile, key } = raw;
 			if (!nonempty(profile)) throw new Error("Missing session profile");
@@ -332,13 +354,23 @@ export class SessionLeasesModule implements DaemonModule {
 				if (reentrant && --lease.refs === 0) this.#claims.delete(key);
 				return;
 			}
+			if (method === "reserveOwnerFile" || method === "settleOwnerFile") {
+				if (!nonempty(raw.file) || !nonempty(raw.reservation)) throw new Error("Invalid session owner reservation");
+				if (!sessionKey || !reentrant || !lease.session) {
+					throw new Error("No such session owner on this connection and profile");
+				}
+				const request = { file: raw.file, reservation: raw.reservation };
+				return method === "reserveOwnerFile"
+					? this.#reserveOwnerFile(lease, request)
+					: this.#settleOwnerFile(lease, request);
+			}
 			if (raw.session !== undefined && !sessionInfo(raw.session, key)) {
 				throw new Error("Invalid session owner information");
 			}
 			if (method === "updateOwner") {
 				if (!raw.session || !reentrant) throw new Error("No such session owner on this connection and profile");
 				if (this.#fences.size) throw new Error("Cannot update session owner information during a project move");
-				lease.session = raw.session;
+				lease.session = ownerInfo(raw.session, lease.session);
 				return;
 			}
 			// The claiming process takes its orphan back as a writer reentering on a new connection.
@@ -362,7 +394,7 @@ export class SessionLeasesModule implements DaemonModule {
 				} else {
 					lease.refs++;
 				}
-				if (raw.session) lease.session = raw.session;
+				if (raw.session) lease.session = ownerInfo(raw.session, lease.session);
 			} else {
 				this.#claims.set(key, {
 					owner,
@@ -370,7 +402,7 @@ export class SessionLeasesModule implements DaemonModule {
 					startedAt: processStartTime(client.pid),
 					profile,
 					refs: 1,
-					session: raw.session,
+					session: raw.session && ownerInfo(raw.session, undefined),
 				});
 			}
 			return true;
@@ -427,6 +459,43 @@ export class SessionLeasesModule implements DaemonModule {
 			);
 		}
 		return new Error(`Another project move is in progress for ${move.profile}; retry after its writers thaw`);
+	}
+
+	/**
+	 * Reserve a rename's destination for a claim: the destination is listed beside the current file until a settle of
+	 * this reservation decides which one stays. No reservation starts while a move fences, or while another
+	 * reservation of the claim is pending, so no move plans around an undecided rename.
+	 */
+	#reserveOwnerFile(lease: Lease, request: SessionOwnerReservation): boolean {
+		const session = lease.session!;
+		if (this.#fences.size) throw new Error("Cannot reserve a session file during a project move");
+		if (lease.settled?.reservation === request.reservation) {
+			throw new Error(`Rename reservation ${request.reservation} of session ${session.id} is already settled`);
+		}
+		const pending = session.pending;
+		if (pending?.reservation === request.reservation && pending.file === request.file) return true;
+		if (pending) throw new Error(`Session ${session.id} already has a pending rename reservation`);
+		lease.session = { ...session, pending: request };
+		return true;
+	}
+
+	/**
+	 * Decide a reservation: `file` is its destination when the rename committed, else the current file. Only the
+	 * pending reservation's id applies; a repeat of the last settled one is answered `already`, and any other id is
+	 * `stale` and changes nothing, so a late retry never clears a newer reservation.
+	 */
+	#settleOwnerFile(lease: Lease, request: SessionOwnerReservation): "applied" | "already" | "stale" {
+		const { pending, ...session } = lease.session!;
+		if (pending?.reservation === request.reservation) {
+			if (request.file !== pending.file && request.file !== session.file) {
+				throw new Error("A rename settles to its reserved destination or to the current file");
+			}
+			lease.session = { ...session, file: request.file };
+			lease.settled = request;
+			return "applied";
+		}
+		const settled = lease.settled;
+		return settled?.reservation === request.reservation && settled.file === request.file ? "already" : "stale";
 	}
 
 	async #run(move: Move, operation: () => Promise<void>): Promise<void> {
@@ -530,7 +599,7 @@ export class SessionLeasesModule implements DaemonModule {
 					if (lease?.owner !== owner || !lease.session) continue;
 					const s = lease.session;
 					lease.session = {
-						id: s.id,
+						...s,
 						file: remapMovePath(s.file, paths),
 						cwd: s.cwd && remapMovePath(s.cwd, paths),
 						directories: s.directories?.map(d => remapMovePath(d, paths)),
