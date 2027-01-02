@@ -74,7 +74,7 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | OwnerF
 	}
 	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
-	if (request.method === "claim" && typeof result === "boolean") return result;
+	if ((request.method === "claim" || request.method === "confirmMove") && typeof result === "boolean") return result;
 	if (request.method === "reserveOwnerFile" && result === true) return result;
 	if (request.method === "settleOwnerFile" && (result === "applied" || result === "already" || result === "stale")) {
 		return result;
