@@ -1808,9 +1808,14 @@ mod tests {
 	/// [`a_jit_fault_that_callouts_hide`], which `\s(?<=\s\s)[a-z]` meets
 	/// at the LF of each CR LF before `x` with PCRE2 10.50: there the search
 	/// with a stop finds what the interpreter finds. The number of such
-	/// modes is fixed.
+	/// modes is fixed. Each search runs with the subject recorded, as
+	/// grep-searcher records its buffer, so the subject is checked for UTF-8
+	/// once for each matcher and not once for each match: checked for each
+	/// of the 24,000 matches of `.` by an unoptimized build, such as Bazel's
+	/// default, the test took minutes.
 	#[test]
 	fn matches_are_equal_with_and_without_a_stop() {
+		use grep_searcher::region::record;
 		const HIDDEN: usize = 1;
 		let unit = "a bird flew ABC foo-42 ab..cd hit\r\n \r\nx éx\r\n٣ 7 ";
 		let mut subject = unit.repeat(24 * 1024 / unit.len() + 1).into_bytes();
@@ -1830,6 +1835,7 @@ mod tests {
 			r"(a)?(?(1)b|c)",
 			r"(?(?=a)ab|c)",
 		];
+		let every = |matcher: &RegexMatcher| record(&subject, || every_match(matcher, &subject, 0));
 		let mut hidden = 0;
 		for pattern in patterns {
 			let mut matched = false;
@@ -1847,12 +1853,12 @@ mod tests {
 					.unwrap();
 				let what = format!("{pattern}: JIT {jit}, CRLF {crlf}, UCP {ucp}");
 				assert!(same_engine(&matcher), "{what}");
-				let want = every_match(&matcher, &subject, 0);
+				let want = every(&matcher);
 				matched |= !want.0.is_empty();
-				let found = every_match(&matcher.with_stop(|| false), &subject, 0);
+				let found = every(&matcher.with_stop(|| false));
 				if found != want && jit && crlf {
 					let interpreted = builder.jit_if_available(false).build(pattern).unwrap();
-					assert_eq!(found, every_match(&interpreted, &subject, 0), "{what}: interpreter");
+					assert_eq!(found, every(&interpreted), "{what}: interpreter");
 					eprintln!("{what}: the JIT without a stop finds {want:?}");
 					hidden += 1;
 					continue;
