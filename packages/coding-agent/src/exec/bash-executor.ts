@@ -19,7 +19,7 @@ import {
 	type ShellRunResult,
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
-import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace, type ShellTraceHistoryEvent } from "@oh-my-pi/pi-wire";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
@@ -51,6 +51,7 @@ import {
 	type ShellJobAdmission,
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
+import { type SealedListRun, sealToolDetailList } from "../secrets/message-transform";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
@@ -297,6 +298,8 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 		snapshot.units = units;
 	}
 
+	// The items this frame's history keeps from the previous frame's, in order, at its start.
+	let kept: SealedListRun<ShellTraceHistoryEvent> | undefined;
 	if (historyKeep) {
 		const history = previous?.snapshot.history;
 		if (!previous || !history) return;
@@ -311,8 +314,29 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 			retained.push(...snapshot.history);
 			snapshot.history = retained;
 		}
+		kept = { list: history, start, count: historyKeep };
 	}
+	// Each later frame publishes these lists again, and the secret boundary redacts each publication. Sealed, a
+	// redaction pass skips a list or record it already found clean under the same secret registry, and in a new
+	// history the run kept from a previous history it found clean.
+	snapshot.units = sealToolDetailList(snapshot.units);
+	snapshot.history = sealToolDetailList(snapshot.history, kept);
 	return { snapshot, historyStart };
+}
+
+/**
+ * Whether a live trace frame is the last work the event loop ran. Each run paces its own polls, but runs that
+ * start together poll together, and timers that come due together run back to back: the first full frames of
+ * several runs then held the main thread as one block. A frame arms a timer that clears this flag; a poll that
+ * finds it set waits for that timer, so input, rendering and the timers already due run between two frames.
+ */
+let frameJustRan = false;
+
+function noteFrameEnd(): void {
+	frameJustRan = true;
+	setTimeout(() => {
+		frameJustRan = false;
+	}, 0).unref?.();
 }
 
 /**
@@ -335,12 +359,13 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let warned = false;
 	const forward = (version: number, final = false): void => {
 		last = version;
-		let frame: TraceFrame | undefined;
-		if (final) {
+		// The final frame is read against the last valid one like a live frame, so a long run's end neither parses
+		// nor redacts its whole journal again. The whole snapshot is read only when that read is rejected: a
+		// rejected update must not suppress the authoritative final frame.
+		let frame = readTraceFrame(trace, latest);
+		if (!frame && final) {
 			const snapshot: unknown = JSON.parse(trace.snapshot());
 			if (isShellTrace(snapshot)) frame = { snapshot, historyStart: 0 };
-		} else {
-			frame = readTraceFrame(trace, latest);
 		}
 		if (!frame) {
 			if (!warned) logger.warn("Native shell returned an invalid execution trace", { version });
@@ -356,6 +381,10 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let delay = TRACE_POLL_MS;
 	let timer: NodeJS.Timeout;
 	const poll = (): void => {
+		if (frameJustRan) {
+			timer = setTimeout(poll, 0);
+			return;
+		}
 		let started: number | undefined;
 		try {
 			const version = trace.version();
@@ -364,6 +393,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 				forward(version);
 			}
 		} finally {
+			if (started !== undefined) noteFrameEnd();
 			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * LIVE_IDLE_RATIO;
 			delay = Math.min(LIVE_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
 			timer = setTimeout(poll, delay);

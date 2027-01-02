@@ -491,6 +491,7 @@ export function redactToolResult(
 				result.details,
 				text => obfuscator.collectTextForObfuscation(text, collected),
 				node => (cleanNodes ??= new Set()).add(node),
+				projectionKey,
 			);
 			detailsValues = [...collected];
 			if (collected !== sharedRegexSecretValues) {
@@ -541,10 +542,15 @@ export function redactToolResult(
 		const keepDetails =
 			projectionKey === obfuscator.projectionKey &&
 			(!detailsDirty || reused?.fixedUnder === sharedRegexSecretValues.contentKey);
-		const prunedDetails = !keepDetails && cleanNodes !== undefined && projectionKey === obfuscator.projectionKey;
+		// Pruning skips the nodes Pass 1 found clean and the sealed nodes known clean under this projection.
+		const prunedDetails = !keepDetails && projectionKey === obfuscator.projectionKey;
 		let details = keepDetails
 			? result.details
-			: mapToolResultDetails(result.details, redact, prunedDetails ? cleanNodes : undefined);
+			: mapToolResultDetails(
+					result.details,
+					redact,
+					prunedDetails ? { nodes: cleanNodes, projection: projectionKey } : undefined,
+				);
 		// A lazy key resolution or mint mid-Pass-2 invalidates earlier clean skips.
 		if (projectionKey !== obfuscator.projectionKey) {
 			if (skippedContent) mappedContent = mapContent();
@@ -598,17 +604,109 @@ function isBinaryDetail(record: Record<string, unknown>, key: string): boolean {
 	);
 }
 
-/** Remember only verified clean containers: a getter can return a different object during redaction. */
+/** Nodes {@link sealToolDetail} deep-froze: JSON data whose keys and strings can never change. */
+const sealedDetails = new WeakSet<object>();
+/**
+ * The projection ({@link SecretObfuscator.projectionKey}) under which every key and string of a sealed node
+ * collected nothing. Such a node is clean again under that projection, and every registry write renews it.
+ */
+const sealedCleanUnder = new WeakMap<object, object>();
+
+/**
+ * A sealed list whose first `count` items are, by identity, a run of the sealed list `list`, as a frame list that
+ * extends the previous frame's. While `list` is known clean under a pass's projection, so is that run. Sealing a
+ * list drops the run of the list it extends, so a list keeps at most one earlier list alive.
+ */
+const sealedListRuns = new WeakMap<object, { readonly list: object; readonly count: number }>();
+
+/** Items `start` to `start + count` of the sealed list `list`, which a new list begins with. */
+export interface SealedListRun<T> {
+	readonly list: readonly T[];
+	readonly start: number;
+	readonly count: number;
+}
+
+/**
+ * Deep-freeze JSON data (plain objects, arrays, primitives) that tool updates publish again and again, such as a
+ * live shell run's trace records. Redaction then walks a sealed node only until one pass finds it clean under the
+ * current secret registry; later passes under the same registry skip it. A node that is not JSON data (an
+ * accessor property, a class instance, a typed array, a hole) is not sealed, and neither is any container
+ * holding one, so it is walked on every pass as before. Returns whether `value` was sealed.
+ */
+export function sealToolDetail(value: unknown): boolean {
+	if (value === null || typeof value !== "object") return true;
+	if (sealedDetails.has(value)) return true;
+	// The walk reads array items by index and records by enumerable own key: exactly the properties checked here.
+	const sealsProperty = (key: string | number): boolean => {
+		const property = Object.getOwnPropertyDescriptor(value, key);
+		return property !== undefined && "value" in property && sealToolDetail(property.value);
+	};
+	let sealable = true;
+	if (Array.isArray(value)) {
+		if (Object.getPrototypeOf(value) !== Array.prototype) return false;
+		for (let index = 0; index < value.length; index++) if (!sealsProperty(index)) sealable = false;
+	} else {
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype !== Object.prototype && prototype !== null) return false;
+		for (const key of Object.keys(value)) if (!sealsProperty(key)) sealable = false;
+	}
+	if (!sealable) return false;
+	Object.freeze(value);
+	sealedDetails.add(value);
+	return true;
+}
+
+/**
+ * A sealed copy of `items` ({@link sealToolDetail}, each item sealed too), for a list that is published again and
+ * again: a redaction pass that finds the whole list clean remembers it as one node, so later passes under the same
+ * registry skip all of it at once. A list already sealed is returned as it is. The copy holds only data
+ * properties, so the caller's array may be any array; when an item cannot be sealed, the copy is returned unsealed.
+ * The copy is frozen like every sealed node: a caller that changes the list builds a new one.
+ *
+ * `run` names the items of an earlier sealed list that the copy begins with. When every one is the same object at
+ * the same place, a pass that already found that list clean under its projection reads only the copy's other items.
+ */
+export function sealToolDetailList<T>(items: readonly T[], run?: SealedListRun<T>): T[] {
+	if (sealedDetails.has(items)) return items as T[];
+	const list = Array.from(items);
+	for (const item of list) if (!sealToolDetail(item)) return list;
+	Object.freeze(list);
+	sealedDetails.add(list);
+	if (run && sealedDetails.has(run.list) && beginsWithRun(list, run)) {
+		sealedListRuns.delete(run.list);
+		sealedListRuns.set(list, { list: run.list, count: run.count });
+	}
+	return list;
+}
+
+function beginsWithRun<T>(list: readonly T[], { list: earlier, start, count }: SealedListRun<T>): boolean {
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(count) || start < 0 || count <= 0) return false;
+	if (count > list.length || start + count > earlier.length) return false;
+	for (let index = 0; index < count; index++) if (list[index] !== earlier[start + index]) return false;
+	return true;
+}
+
+/**
+ * Remember only verified clean containers: a getter can return a different object during redaction. A sealed
+ * node found clean under `projection` is skipped while it holds: it cannot have changed since. Pruning finds it
+ * by the same check, so it is not added to the pass's clean nodes.
+ */
 function collectToolResultDetails(
 	value: unknown,
 	collect: (text: string) => boolean,
 	markClean: (node: object) => void,
+	projection: object,
 ): boolean {
 	if (typeof value === "string") return collect(value);
 	if (value === null || typeof value !== "object") return false;
+	if (sealedCleanUnder.get(value) === projection) return false;
 	let dirty = false;
 	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) if (collectToolResultDetails(value[i], collect, markClean)) dirty = true;
+		// A run of an earlier list found clean under this projection holds the same frozen items: clean too.
+		const run = sealedListRuns.get(value);
+		const first = run !== undefined && sealedCleanUnder.get(run.list) === projection ? run.count : 0;
+		for (let i = first; i < value.length; i++)
+			if (collectToolResultDetails(value[i], collect, markClean, projection)) dirty = true;
 	} else if (value instanceof Headers) {
 		for (const [, header] of value) if (collect(header)) dirty = true;
 	} else if (isDetailRecord(value)) {
@@ -617,10 +715,14 @@ function collectToolResultDetails(
 			if (collect(key)) dirty = true;
 			const child = value[key];
 			if (typeof child !== "string" && (child === null || typeof child !== "object")) continue;
-			if (!isBinaryDetail(value, key) && collectToolResultDetails(child, collect, markClean)) dirty = true;
+			if (!isBinaryDetail(value, key) && collectToolResultDetails(child, collect, markClean, projection))
+				dirty = true;
 		}
 	}
-	if (!dirty) markClean(value);
+	if (!dirty) {
+		if (sealedDetails.has(value)) sealedCleanUnder.set(value, projection);
+		else markClean(value);
+	}
 	return dirty;
 }
 
@@ -628,12 +730,12 @@ function collectToolResultDetails(
 function mapToolResultDetails(
 	value: unknown,
 	transform: (text: string) => string,
-	cleanNodes?: ReadonlySet<object>,
+	clean?: { readonly nodes: ReadonlySet<object> | undefined; readonly projection: object },
 ): unknown {
 	if (typeof value === "string") return transform(value);
 	if (value === null || typeof value !== "object") return value;
-	if (cleanNodes?.has(value)) return value;
-	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform, cleanNodes));
+	if (clean && (clean.nodes?.has(value) || sealedCleanUnder.get(value) === clean.projection)) return value;
+	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform, clean));
 	if (value instanceof Headers) {
 		let mapped: Headers | undefined;
 		for (const [name, header] of value) {
@@ -651,7 +753,7 @@ function mapToolResultDetails(
 		const mappedKey = transform(key);
 		const child = value[key];
 		if (mappedKey === key && typeof child !== "string" && (child === null || typeof child !== "object")) continue;
-		const next = isBinaryDetail(value, key) ? child : mapToolResultDetails(child, transform, cleanNodes);
+		const next = isBinaryDetail(value, key) ? child : mapToolResultDetails(child, transform, clean);
 		if (mappedKey === key && next === child) continue;
 		mapped ??= { ...value };
 		if (mappedKey !== key) delete mapped[key];
