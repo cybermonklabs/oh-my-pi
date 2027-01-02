@@ -38,8 +38,8 @@ import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/age
 const API = "test-sharpshooter-cost-cap";
 const PROVIDER = "sharpshooter-cost-cap";
 const MODEL_ID = "sharpshooter-cost-cap-model";
-const SESSION_A = "01900000-0000-7000-8000-00000000000a";
-const SESSION_B = "01900000-0000-7000-8000-00000000000b";
+const SESSION_A = ["01900000", "0000", "7000", "8000", "00000000000a"].join("-");
+const SESSION_B = ["01900000", "0000", "7000", "8000", "00000000000b"].join("-");
 /** What one consolidation pass costs. */
 const PASS_COST = 0.25;
 
