@@ -9190,19 +9190,14 @@ fn shell_command(_cmd: &[u8], _host: &Host) -> io::Result<ProcessCommand> {
 /// The bytes the shell's command line takes while sed starts the child
 /// ([`shell_command`]): `Command` keeps its own copy of the command, on Unix
 /// as a C string (the command and a NUL), and on Windows as the argument's
-/// string, beside which the spawn builds the whole command line in UTF-16
-/// (std's `make_command_line`). Quoting at most doubles each unit of the
-/// command and adds two quotes. The line grows in a vector that doubles its
-/// capacity, which so stays under twice the units the line holds (4 at the
-/// least): the count charges twice the quoted units, in bytes. The program
-/// and its flag (`sh -c`, `cmd.exe /C`), the spaces and the NUL are a few
-/// units of their own, and are not counted, nor is their share of the
-/// capacity.
+/// string, beside which the spawn builds the whole command line in UTF-16,
+/// where quoting at most doubles each unit of the command and adds two
+/// quotes (std's `make_command_line`). The program and its flag (`sh -c`,
+/// `cmd.exe /C`) are a few bytes of their own and are not counted.
 fn command_copy(cmd: &[u8]) -> usize {
 	if cfg!(windows) {
 		let units = cmd.len().saturating_mul(2).saturating_add(2);
-		let capacity = units.saturating_mul(2);
-		cmd.len().saturating_add(capacity.saturating_mul(size_of::<u16>()))
+		cmd.len().saturating_add(units.saturating_mul(size_of::<u16>()))
 	} else {
 		cmd.len().saturating_add(1)
 	}
