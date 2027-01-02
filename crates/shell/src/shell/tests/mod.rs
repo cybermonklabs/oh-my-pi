@@ -21,6 +21,7 @@ mod glob_runaway;
 mod held_text_utils;
 mod output_completeness;
 mod output_drain;
+mod per_char_read_metadata;
 mod process_control;
 #[cfg(target_os = "linux")]
 mod read_runaway;

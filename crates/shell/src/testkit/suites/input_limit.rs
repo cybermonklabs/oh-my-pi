@@ -198,6 +198,25 @@ fn a_select_reply_past_the_input_limit_is_reported() {
 	assert!(stderr.contains("input exceeds 4096 bytes, the most a read keeps"), "{stderr}");
 }
 
+/// An unfinished multibyte character at the end of the input is kept as
+/// one character, with a start beside its bytes (`Line` in
+/// bash/vm/builtins/io.rs). Its push comes once the input ended, so it
+/// shares the bound too: here `xx` and two bytes of a three-byte character
+/// take 4 bytes and 3 starts, 16 bytes past a bound of 8, and the line is
+/// refused. Under a bound of 64 the same line is kept whole.
+#[test]
+fn an_unfinished_character_at_the_end_shares_the_input_limit() {
+	let fs = MemFs::new();
+	fs.add_file("/tmp/tail", b"xx\xe2\x82", 0o644);
+	let src = "unset LC_ALL LC_CTYPE; LANG=en_US.UTF-8; IFS= read -r x < /tmp/tail; st=$?; [[ $x \
+	           == $'xx\\xe2\\x82' ]] && kept=whole || kept=${#x}; echo \"st=$st kept=$kept\"";
+	let (stdout, stderr, status) = bash_with_limit(fs.clone(), 8, src);
+	assert_eq!((stdout.as_str(), status), ("st=1 kept=0\n", 0), "{stderr}");
+	assert!(stderr.contains("input exceeds 8 bytes, the most a read keeps"), "{stderr}");
+	let (stdout, stderr, status) = bash_with_limit(fs, 64, src);
+	assert_eq!((stdout.as_str(), stderr.as_str(), status), ("st=1 kept=whole\n", "", 0));
+}
+
 /// The parts of one `mapfile` share the bound too. With a callback it reads
 /// a quantum of lines per part and runs the callback between parts, so
 /// `yes | mapfile -C : a` grew without end. Here each part is one line of
