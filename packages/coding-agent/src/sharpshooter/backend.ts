@@ -139,7 +139,7 @@ export const sharpshooterBackend: MemoryBackend = {
 					disposeScheduler,
 				};
 			} catch (error) {
-				void disposeScheduler();
+				trackPass(session as SharpshooterAgentSession, disposeScheduler());
 				throw error;
 			}
 		} catch (error) {
