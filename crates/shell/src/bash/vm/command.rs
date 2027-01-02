@@ -5408,7 +5408,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 						st(vp).wait_for[0] = w;
 						continue;
 					}
-					last = zsh_lastval2(vp);
+					last = 0;
 				} else {
 					// bash writes each job's notice as it reaps it (`wait_for`'s
 					// `notify_and_cleanup`), before it waits for the next.
