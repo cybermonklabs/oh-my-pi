@@ -2501,7 +2501,7 @@ fn zsh_prefix_scan(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> PrefixEnd {
 			};
 			let Some(name) = (0..rest.len()).find(|i| !drop.contains(i)) else {
 				// Options alone: no command (exec.c:3253, 3285).
-				break;
+				return PrefixEnd::Run;
 			};
 			if (0..name).any(|i| pending(at + i)) {
 				return PrefixEnd::Run;
