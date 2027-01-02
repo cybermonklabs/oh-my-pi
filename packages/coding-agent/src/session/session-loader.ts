@@ -247,8 +247,21 @@ export function isValidSessionHeader(entry: FileEntry | undefined): entry is Ses
 	return entry?.type === "session" && typeof entry.id === "string";
 }
 
-function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate | undefined): void {
-	if (!slot || !isValidSessionHeader(entry)) return;
+/**
+ * Give `entry`, when it is a session header, the title a load adopts: the title slot's, or without a slot the
+ * header's own. A title of the header's own that is no string is no title, as the listing reads it, and its source
+ * goes with it: an older file's header can hold one, and every reader of a loaded header gets it from here.
+ */
+function adoptHeaderTitle(entry: FileEntry | undefined, slot: SessionTitleUpdate | undefined): void {
+	if (!isValidSessionHeader(entry)) return;
+	if (!slot) {
+		const title: unknown = entry.title;
+		if (title !== undefined && typeof title !== "string") {
+			delete entry.title;
+			delete entry.titleSource;
+		}
+		return;
+	}
 	if (slot.title && slot.title.length > 0) {
 		entry.title = slot.title;
 	} else {
@@ -302,7 +315,7 @@ function sessionContentReader(content: string, title?: SessionTitleUpdate) {
 			const sourceSize = Buffer.byteLength(content, "utf8");
 			if (sourceSize >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(entries, body, body.length);
 			for (const entry of entries) if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
-			applyTitleSlot(entries[0], slot);
+			adoptHeaderTitle(entries[0], slot);
 			return {
 				entries,
 				titleSlot: slot,
@@ -716,7 +729,7 @@ class TranscriptRecordParser {
 				if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
 				if (!this.#sawFirstEntry) {
 					this.#sawFirstEntry = true;
-					applyTitleSlot(entry, this.titleSlot);
+					adoptHeaderTitle(entry, this.titleSlot);
 				}
 				if (this.#visit(entry) === false || ++this.#recordsSeen >= this.#maxRecords) {
 					this.stopped = true;

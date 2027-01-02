@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A guest of a host that sends a session title or name that is no string, such as a number from an older session file, shows no title instead of that value; an object no longer stops the page from rendering.
 - Shared sessions and HTML exports retain incomplete-server reasons beside parsed LSP diagnostic findings, and show home directories in diagnostic reasons, summaries and late-diagnostics messages as `~` ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Live sessions and subagent drawers replay entry patches across frames and polling windows, repaint shortened content, and hide patch records.
 - Generic tool cards show bounded JSON for deeply nested arguments rather than overflowing the browser's stack.

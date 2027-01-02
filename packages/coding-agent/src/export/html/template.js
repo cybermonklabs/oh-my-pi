@@ -1365,7 +1365,8 @@
       let globalStats = computeStats(entries);
 
       function renderHeader() {
-        const title = header?.title || (activeSessionKey ? subSessions[activeSessionKey].agentId : 'Session transcript');
+        // A share made before this check can hold a header title that is no string (an older file's, shared as it was).
+        const title = (typeof header?.title === 'string' && header.title) || (activeSessionKey ? subSessions[activeSessionKey].agentId : 'Session transcript');
         document.title = `${title} · omp`;
         const totalCost = globalStats.cost.input + globalStats.cost.output + globalStats.cost.cacheRead + globalStats.cost.cacheWrite;
 

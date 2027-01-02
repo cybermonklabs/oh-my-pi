@@ -24,7 +24,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
-import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import { guestSessionHeader, guestSessionState, takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
@@ -520,8 +520,8 @@ export class CollabGuestLink {
 	#beginWelcome(frame: WelcomeFrame, isResync: boolean): void {
 		if (this.#left) return;
 		this.#pendingSnapshot = {
-			header: frame.header,
-			state: frame.state,
+			header: guestSessionHeader(frame.header),
+			state: guestSessionState(frame.state),
 			agents: frame.agents,
 			readOnly: frame.readOnly === true,
 			entryCount: frame.entryCount,
@@ -732,12 +732,13 @@ export class CollabGuestLink {
 				this.#applyEvent(fromWireEvent(frame.event));
 				break;
 			case "state": {
-				this.state = frame.state;
-				this.#applyHostState(frame.state);
-				setSessionTerminalTitle(frame.state.sessionName, frame.state.cwd);
+				const state = guestSessionState(frame.state);
+				this.state = state;
+				this.#applyHostState(state);
+				setSessionTerminalTitle(state.sessionName, state.cwd);
 				this.#updateStatusSegment();
-				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming, frame.state);
-				this.#reconcileLifecycle(frame.state.isStreaming);
+				reconcileGuestSnapshotHostState(this.#ctx, state.isStreaming, state);
+				this.#reconcileLifecycle(state.isStreaming);
 				break;
 			}
 			case "bus":

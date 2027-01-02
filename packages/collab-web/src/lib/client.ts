@@ -28,7 +28,7 @@ import type {
 	SubagentLifecyclePayload,
 	SubagentProgressPayload,
 } from "@oh-my-pi/pi-wire";
-import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import { guestSessionHeader, guestSessionState, takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import {
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
 	type IdleCompactionMarkerInfo,
@@ -426,7 +426,7 @@ export class GuestClient {
 				// A fresh welcome (first join or reconnect) restarts the snapshot.
 				// Entries already on screen stay until the new snapshot replaces
 				// them once complete, so a resync never blanks the transcript.
-				this.#header = frame.header;
+				this.#header = guestSessionHeader(frame.header);
 				if (frame.entryCount === 0) {
 					this.#entries = [];
 					this.#publishedEntries = [];
@@ -435,7 +435,7 @@ export class GuestClient {
 				} else {
 					this.#pendingSnapshot = { entries: [], live: [], total: frame.entryCount };
 				}
-				this.#state = frame.state;
+				this.#state = guestSessionState(frame.state);
 				this.#agents = agents;
 				this.#stream = null;
 				this.#streamDone = false;
@@ -517,7 +517,7 @@ export class GuestClient {
 				this.#applyEvent(frame.event);
 				break;
 			case "state":
-				this.#state = frame.state;
+				this.#state = guestSessionState(frame.state);
 				// Host state is authoritative for liveness in both directions: the
 				// payload is built at fire time, so `isStreaming` is never stale.
 				// This covers a connected guest that misses the discrete `agent_start`
