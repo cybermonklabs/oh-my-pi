@@ -5055,7 +5055,7 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 	// Its lines are numbered as in the text bash's `export -f` gives it
 	// (`() {  body\n}`), read from line 0, whatever the lines of the value.
 	let func = match ir::export_text(&ir::FuncText::of(&func)) {
-		Some(text) if text.as_slice() != value => {
+		Some(text) if false && text.as_slice() != value => {
 			src.truncate(name.len() + 1);
 			src.extend_from_slice(&text);
 			read(&src).unwrap_or(func)
