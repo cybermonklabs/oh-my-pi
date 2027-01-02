@@ -7993,8 +7993,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		try {
 			await lspSession.dispose();
 			if (hasSession) {
-				// A failed start ends the session, not the process.
-				await closeSession(session);
+				// A failed start ends the session, not the process: the others the process serves keep the embedding
+				// client, also where the start failed before its close was recorded and `closeSession` runs the
+				// session's own dispose; the process-wide state stays up, so the exit's teardown is due as after a close.
+				try {
+					await keepMnemopiEmbedClient(() => closeSession(session));
+				} finally {
+					if (bindsProcessState) setProcessExitTeardown(tearDownProcessState);
+				}
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
 				if (hasRegistered) unregisterUnlessParked();

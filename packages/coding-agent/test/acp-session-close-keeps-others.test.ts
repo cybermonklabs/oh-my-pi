@@ -15,6 +15,9 @@ import { type AgentSideConnection, type McpServer, RequestError } from "@oh-my-p
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "./helpers/Ucodingagen10";
 
+/** An update an ACP server sends its client. */
+type SessionNotification = Parameters<AgentSideConnection["sessionUpdate"]>[0];
+
 /** A live subagent session: the lifecycle only ever disposes it. */
 function liveSessionStub() {
 	let disposeCalls = 0;
@@ -32,12 +35,17 @@ const clientServer = { name: "client-tools", command: "client-tools", args: [], 
 /**
  * Stands in for the connect and disconnect of every MCP manager. A connect answers at once with no tools; one that
  * `holdConnect` holds answers once its manager is disconnected, as a real connect ends when `disconnectAll` stops it,
- * or on `releaseConnects`. A disconnect that `holdDisconnect` holds waits for `releaseDisconnect`. `log` records, in
+ * or on `releaseConnects`. With `connectOutlivesStop` a held connect answers only on `releaseConnects`, as one whose
+ * host attach is still under way when `disconnectAll` stops it; `stopped` settles with the first manager stopped
+ * while its connect is held. A disconnect that `holdDisconnect` holds waits for `releaseDisconnect`. `log` records, in
  * order, each manager a session is given (`install`, with no manager when one is taken away) and each disconnect.
  */
-function fakeMcpServers(options: { holdConnect?: () => boolean; holdDisconnect?: () => boolean } = {}) {
+function fakeMcpServers(
+	options: { holdConnect?: () => boolean; holdDisconnect?: () => boolean; connectOutlivesStop?: boolean } = {},
+) {
 	const log: Array<{ event: "install" | "disconnect"; manager: unknown }> = [];
 	const connecting = Promise.withResolvers<MCPManager>();
+	const stopped = Promise.withResolvers<MCPManager>();
 	const disconnecting = Promise.withResolvers<void>();
 	const releaseDisconnect = Promise.withResolvers<void>();
 	const heldConnects = new Map<MCPManager, () => void>();
@@ -53,7 +61,9 @@ function fakeMcpServers(options: { holdConnect?: () => boolean; holdDisconnect?:
 	const disconnectAll = MCPManager.prototype.disconnectAll;
 	vi.spyOn(MCPManager.prototype, "disconnectAll").mockImplementation(async function (this: MCPManager) {
 		log.push({ event: "disconnect", manager: this });
-		heldConnects.get(this)?.();
+		const answer = heldConnects.get(this);
+		if (answer && options.connectOutlivesStop) stopped.resolve(this);
+		else answer?.();
 		if (options.holdDisconnect?.()) {
 			disconnecting.resolve();
 			await releaseDisconnect.promise;
@@ -71,6 +81,7 @@ function fakeMcpServers(options: { holdConnect?: () => boolean; holdDisconnect?:
 	return {
 		log,
 		connecting: connecting.promise,
+		stopped: stopped.promise,
 		disconnecting: disconnecting.promise,
 		releaseDisconnect: () => releaseDisconnect.resolve(),
 		releaseConnects: () => {
@@ -121,6 +132,8 @@ describe("an ACP server that drops one of its sessions", () => {
 			failNextWith: (rawArgs: string[]) => void;
 			/** Calls of the server's session factory so far. */
 			factoryCalls: () => number;
+			/** Runs `handler` on each update the server sends the client, before the client answers it. */
+			onSessionUpdate: (handler: ((notification: SessionNotification) => Promise<void>) | undefined) => void;
 		}) => Promise<void>,
 		serverOptions: { extensions?: ExtensionFactory[] } = {},
 	): Promise<void> {
@@ -175,8 +188,11 @@ describe("an ACP server that drops one of its sessions", () => {
 		const factory = factoryFor([]);
 		let failingRawArgs: string[] | undefined;
 		let factoryCalls = 0;
+		let sessionUpdateHandler: ((notification: SessionNotification) => Promise<void>) | undefined;
 		const connection = {
-			sessionUpdate: async () => {},
+			sessionUpdate: async (notification: SessionNotification) => {
+				await sessionUpdateHandler?.(notification);
+			},
 			signal: new AbortController().signal,
 			closed: Promise.withResolvers<void>().promise,
 		} as unknown as AgentSideConnection;
@@ -195,6 +211,9 @@ describe("an ACP server that drops one of its sessions", () => {
 					failingRawArgs = rawArgs;
 				},
 				factoryCalls: () => factoryCalls,
+				onSessionUpdate: handler => {
+					sessionUpdateHandler = handler;
+				},
 			});
 		} finally {
 			await acp.dispose();
@@ -382,7 +401,7 @@ describe("an ACP server that drops one of its sessions", () => {
 			await teardown;
 			held.mockRestore();
 
-			// The teardown waited for the open, which ended its session as the exit instead of publishing it.
+			// The teardown waited for the open, which ended its session instead of publishing it.
 			expect(opened.isDisposed).toBe(true);
 			expectReleased(ownAgents);
 			await expect(opening).rejects.toThrow("The ACP connection closed while the session was opening");
@@ -651,6 +670,204 @@ describe("an ACP server that drops one of its sessions", () => {
 			const events = mcp.log.filter(entry => entry.manager === candidate).map(entry => entry.event);
 			expect(events[0]).toBe("disconnect");
 			expect(events.at(-1)).toBe("disconnect");
+		});
+	}, 60_000);
+
+	it("a losing load whose session_start moves its session leaves the handle where the winning load's start moved it", async () => {
+		let opened: AgentSession[] = [];
+		// The next `movesOnStart` sessions to start each move to a new durable session; `holdStart` holds the first.
+		let movesOnStart = 0;
+		let holdStart: Promise<void> | undefined;
+		const startHeld = Promise.withResolvers<void>();
+		const moveOnStart: ExtensionFactory = pi => {
+			pi.on("session_start", async () => {
+				if (movesOnStart === 0) return;
+				movesOnStart--;
+				const own = opened.at(-1);
+				if (!own) throw new Error("Expected the starting session");
+				const held = holdStart;
+				holdStart = undefined;
+				if (held) {
+					startHeld.resolve();
+					await held;
+				}
+				// As extension ctx.newSession does: the session goes on under a new durable id, with a conversation.
+				await own.newSession();
+				own.sessionManager.appendMessage({ role: "user", content: "moved here", timestamp: Date.now() });
+				await own.sessionManager.ensureOnDisk();
+				await own.sessionManager.flush();
+			});
+		};
+		await withServer(
+			async ({ acp, cwd, roots }) => {
+				opened = roots;
+				const stored = await storeSession(acp, cwd);
+				storedSessionsIn(workspace.join("sessions"));
+				const releaseLoser = Promise.withResolvers<void>();
+				holdStart = releaseLoser.promise;
+				movesOnStart = 2;
+
+				const losing = acp.loadSession({ sessionId: stored, cwd, mcpServers: [] });
+				losing.catch(() => {});
+				await startHeld.promise;
+				const loser = roots.at(-1);
+				await acp.loadSession({ sessionId: stored, cwd, mcpServers: [] });
+				const winner = roots.at(-1);
+				if (!loser || !winner || loser === winner) throw new Error("Expected two loaded sessions");
+				const winnerMovedTo = winner.sessionId;
+				expect(winnerMovedTo).not.toBe(stored);
+				releaseLoser.resolve();
+				await expect(losing).rejects.toThrow(`ACP session ${stored} was opened by another request meanwhile`);
+				expect(loser.sessionId).not.toBe(winnerMovedTo);
+
+				// After the handle closes, loading it reopens the conversation the served session went on under.
+				await acp.closeSession({ sessionId: stored });
+				await acp.loadSession({ sessionId: stored, cwd, mcpServers: [] });
+				expect(roots.at(-1)?.sessionId).toBe(winnerMovedTo);
+			},
+			{ extensions: [moveOnStart] },
+		);
+	}, 60_000);
+
+	it("a /move rollback still recovering when the connection ends: the session ends after the recovery", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			const { sessionId: moved } = await acp.newSession({ cwd, mcpServers: [] });
+			const [moving] = roots;
+			if (!moving) throw new Error("Expected an ACP session");
+			const target = workspace.join("home", "target");
+			await fs.mkdir(target, { recursive: true });
+			const rollbackReached = Promise.withResolvers<void>();
+			const releaseRollback = Promise.withResolvers<void>();
+			let rollbackFailed = false;
+			let recovered = false;
+			let disposedAtRecovery: boolean | undefined;
+			// The process cannot enter the target, nor go back: the move fails, its rollback fails once released, and
+			// the recovery that re-aligns the workspace after it fails too.
+			const chdir = vi.spyOn(process, "chdir").mockImplementation(() => {
+				if (rollbackFailed && !recovered) {
+					recovered = true;
+					disposedAtRecovery = moving.isDisposed;
+				}
+				throw new Error("chdir denied");
+			});
+			vi.spyOn(SessionManager.prototype, "rollbackMove").mockImplementation(async () => {
+				rollbackReached.resolve();
+				await releaseRollback.promise;
+				rollbackFailed = true;
+				throw new Error("rollback denied");
+			});
+
+			try {
+				const prompt = acp.prompt({ sessionId: moved, prompt: [{ type: "text", text: `/move ${target}` }] });
+				prompt.catch(() => {});
+				await rollbackReached.promise;
+				let recoveredAtTeardown = false;
+				const teardown = acp.dispose().then(() => {
+					recoveredAtTeardown = recovered;
+				});
+				try {
+					// A real wait, only for a teardown that does not wait for the command's workspace change: it is done
+					// within it. Nothing signals a teardown that rightly waits on.
+					await Bun.sleep(50);
+				} finally {
+					releaseRollback.resolve();
+				}
+				await teardown;
+				await prompt.catch(() => {});
+
+				// The session ended only after the command's recovery, which ran on the live session.
+				expect(recoveredAtTeardown).toBe(true);
+				expect(disposedAtRecovery).toBe(false);
+				expect(moving.isDisposed).toBe(true);
+			} finally {
+				chdir.mockRestore();
+			}
+		});
+	}, 60_000);
+
+	it("a session/close while a load's MCP connect outlives its stop: the load installs nothing, and the close waits for its cleanup", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			let holding = false;
+			const mcp = fakeMcpServers({ holdConnect: () => holding, connectOutlivesStop: true });
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			const [session] = roots;
+			if (!session) throw new Error("Expected an ACP session");
+
+			holding = true;
+			const loading = acp.loadSession({ sessionId, cwd, mcpServers: [clientServer] });
+			loading.catch(() => {});
+			const candidate = await mcp.connecting;
+			holding = false;
+			let connectAnswered = false;
+			const closedAfterAnswer = acp.closeSession({ sessionId }).then(() => connectAnswered);
+			// The close stopped the connect, which goes on until its attach answers.
+			expect(await mcp.stopped).toBe(candidate);
+			try {
+				// A real wait, only for a close that does not wait for the stopped connect's cleanup: it ends within it.
+				await Bun.sleep(50);
+			} finally {
+				connectAnswered = true;
+				mcp.releaseConnects();
+			}
+
+			expect(await closedAfterAnswer).toBe(true);
+			await expect(loading).rejects.toThrow(RequestError.resourceNotFound(sessionId).message);
+			expect(session.isDisposed).toBe(true);
+			// The session was never given what the stopped connect opened, and that was disconnected once it answered.
+			const events = mcp.log.filter(entry => entry.manager === candidate).map(entry => entry.event);
+			expect(events).not.toContain("install");
+			expect(events.at(-1)).toBe("disconnect");
+		});
+	}, 60_000);
+
+	it("a load still replaying history when its session closes answers as for a closed session, and the teardown waits for it", async () => {
+		await withServer(async ({ acp, cwd, onSessionUpdate }) => {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			await acp.prompt({ sessionId, prompt: [{ type: "text", text: "remember this" }] });
+			const replaying = Promise.withResolvers<void>();
+			const releaseReplay = Promise.withResolvers<void>();
+			let closed = false;
+			let replayedAfterClose = 0;
+			// Holds the first history message the load replays; counts the replay's messages sent after the close.
+			onSessionUpdate(async notification => {
+				const kind = notification.update.sessionUpdate;
+				if (kind !== "user_message_chunk" && kind !== "agent_message_chunk") return;
+				if (closed) {
+					replayedAfterClose++;
+					return;
+				}
+				replaying.resolve();
+				await releaseReplay.promise;
+			});
+
+			let loadSettled = false;
+			const loading = acp.loadSession({ sessionId, cwd, mcpServers: [] });
+			loading.then(
+				() => {
+					loadSettled = true;
+				},
+				() => {
+					loadSettled = true;
+				},
+			);
+			await replaying.promise;
+			await acp.closeSession({ sessionId });
+			closed = true;
+			let settledAtTeardown = false;
+			const teardown = acp.dispose().then(() => {
+				settledAtTeardown = loadSettled;
+			});
+			try {
+				// A real wait, only for a teardown that does not wait for the load's reply: it is done within it.
+				await Bun.sleep(50);
+			} finally {
+				releaseReplay.resolve();
+			}
+			await teardown;
+
+			await expect(loading).rejects.toThrow(RequestError.resourceNotFound(sessionId).message);
+			expect(replayedAfterClose).toBe(0);
+			expect(settledAtTeardown).toBe(true);
 		});
 	}, 60_000);
 });

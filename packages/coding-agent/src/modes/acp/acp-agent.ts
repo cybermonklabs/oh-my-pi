@@ -87,6 +87,7 @@ import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { closeSession, runProcessExitTeardown } from "../../registry/session-close";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -543,7 +544,24 @@ type ManagedSessionRecord = {
 	 * session, a failed open or the connection's teardown. Set once; every later end gets this one.
 	 */
 	retirement: Promise<void> | undefined;
+	/**
+	 * A command's change of the session's workspace still running (a `/move` or `/wt` with its rollback and recovery,
+	 * {@link AcpAgent.#holdWorkspaceChange}): a retirement another caller claims ends the session only after it.
+	 */
+	workspaceChange: Promise<void> | undefined;
+	/** The session moved to another durable session while its open ran; recorded for its handle once published. */
+	handleMoved: boolean;
 	extensionUserMessageTasks: Set<Promise<void>>;
+};
+
+/** How a retirement ends its record ({@link AcpAgent.#retire}). */
+type RetireOptions = {
+	/** The reason the prompt in flight is cancelled with; no cancel when unset (a failed open, a command's own end). */
+	cancel?: string;
+	/** The dispose options the session is closed with: the connection's teardown passes its reason. */
+	end?: AgentSessionDisposeOptions;
+	/** The session's own command ends it: the retirement does not wait for that command's workspace change. */
+	byOwnCommand?: boolean;
 };
 
 type ReplayableMessage = {
@@ -1312,29 +1330,33 @@ export class AcpAgent implements Agent {
 
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#createNewSessionRecord(params.cwd, params.mcpServers);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
-		const response: NewSessionResponse = {
-			sessionId: record.protocolSessionId,
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
-		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
-		return response;
+		return await this.#answerOpen(
+			() => this.#createNewSessionRecord(params.cwd, params.mcpServers),
+			async record => {
+				await record.session.modelRegistry.awaitBackgroundRefresh();
+				return {
+					sessionId: record.protocolSessionId,
+					configOptions: this.#buildConfigOptions(record.session),
+					modes: this.#buildModeState(record.session),
+				};
+			},
+		);
 	}
 
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		this.#assertPersistedSessions("session/load");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
-		await this.#replaySessionHistory(record);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
-		const response: LoadSessionResponse = {
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
-		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
-		return response;
+		return await this.#answerOpen(
+			() => this.#reopenManagedSession(params.sessionId, params.cwd, params.mcpServers),
+			async record => {
+				await this.#replaySessionHistory(record);
+				await record.session.modelRegistry.awaitBackgroundRefresh();
+				return {
+					configOptions: this.#buildConfigOptions(record.session),
+					modes: this.#buildModeState(record.session),
+				};
+			},
+		);
 	}
 
 	async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
@@ -1362,28 +1384,32 @@ export class AcpAgent implements Agent {
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertPersistedSessions("session/resume");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
-		const response: ResumeSessionResponse = {
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
-		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
-		return response;
+		return await this.#answerOpen(
+			() => this.#reopenManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []),
+			async record => {
+				await record.session.modelRegistry.awaitBackgroundRefresh();
+				return {
+					configOptions: this.#buildConfigOptions(record.session),
+					modes: this.#buildModeState(record.session),
+				};
+			},
+		);
 	}
 
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
 		this.#assertPersistedSessions("session/fork");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#forkManagedSession(params);
-		await record.session.modelRegistry.awaitBackgroundRefresh();
-		const response: ForkSessionResponse = {
-			sessionId: record.protocolSessionId,
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
-		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
-		return response;
+		return await this.#answerOpen(
+			() => this.#forkManagedSession(params),
+			async record => {
+				await record.session.modelRegistry.awaitBackgroundRefresh();
+				return {
+					sessionId: record.protocolSessionId,
+					configOptions: this.#buildConfigOptions(record.session),
+					modes: this.#buildModeState(record.session),
+				};
+			},
+		);
 	}
 
 	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
@@ -1939,6 +1965,8 @@ export class AcpAgent implements Agent {
 			// A command that ends its own session (a `/move` whose rollback failed) retires it as the server ends every
 			// session it drops; a session still opening is refused publication instead (#endSessionFromCommand).
 			endSession: () => this.#endSessionFromCommand(record),
+			// A close or the connection's teardown ends the session only after a `/move` or `/wt` it interrupts is done.
+			holdWorkspaceChange: work => this.#holdWorkspaceChange(record, work),
 			notifyTitleChanged: async () => {
 				await deliver(() =>
 					this.#connection.sessionUpdate({
@@ -2398,28 +2426,17 @@ export class AcpAgent implements Agent {
 		);
 	}
 
+	/** The record of a `session/new`; runs inside {@link #open}. */
 	#createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		return this.#open(() =>
-			this.#openManagedSession(cwd, mcpServers, session => session.sessionManager.ensureOnDisk()),
-		);
+		return this.#openManagedSession(cwd, mcpServers, session => session.sessionManager.ensureOnDisk());
 	}
 
-	#loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		return this.#open(async () => {
-			const existing = this.#sessions.get(sessionId);
-			if (existing) return await this.#reconfigurePublishedSession(existing, cwd, mcpServers);
-			const storedSession = await this.#findHandleSession(sessionId, cwd);
-			return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
-		});
-	}
-
-	#resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		return this.#open(async () => {
-			const existing = this.#sessions.get(sessionId);
-			if (existing) return await this.#reconfigurePublishedSession(existing, cwd, mcpServers);
-			const storedSession = await this.#findHandleSession(sessionId, cwd);
-			return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
-		});
+	/** The record of a `session/load` or `session/resume`, served already or stored; runs inside {@link #open}. */
+	async #reopenManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		const existing = this.#sessions.get(sessionId);
+		if (existing) return await this.#reconfigurePublishedSession(existing, cwd, mcpServers);
+		const storedSession = await this.#findHandleSession(sessionId, cwd);
+		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
 	}
 
 	/**
@@ -2463,20 +2480,19 @@ export class AcpAgent implements Agent {
 			.catch(error => logger.warn("Failed to record ACP session handle", { handle, sessionId, error }));
 	}
 
-	#forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
-		return this.#open(async () => {
-			const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
-			return await this.#openManagedSession(params.cwd, params.mcpServers ?? [], async session => {
-				const success = await session.switchSession(sourcePath, { keepCwd: true });
-				if (!success) {
-					throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
-				}
-				const forked = await session.fork();
-				if (!forked) {
-					throw new Error(`ACP session fork failed: ${params.sessionId}`);
-				}
-				await this.#leaveJournaledPlanMode(session);
-			});
+	/** The record of a `session/fork`; runs inside {@link #open}. */
+	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
+		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
+		return await this.#openManagedSession(params.cwd, params.mcpServers ?? [], async session => {
+			const success = await session.switchSession(sourcePath, { keepCwd: true });
+			if (!success) {
+				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
+			}
+			const forked = await session.fork();
+			if (!forked) {
+				throw new Error(`ACP session fork failed: ${params.sessionId}`);
+			}
+			await this.#leaveJournaledPlanMode(session);
 		});
 	}
 
@@ -2501,20 +2517,45 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Runs `run`, an open of this connection (`session/new`, load, resume, fork), held in {@link #lifecycleWork} from
-	 * its first step, the lookup of a stored session included: a teardown that begins meanwhile waits for it. An open
-	 * is refused once the teardown has begun; one already running checks again before it starts the factory
-	 * ({@link #openManagedSession}) and before it publishes ({@link #registerPreparedSession}).
+	 * Runs `run`, an open of this connection (`session/new`, load, resume, fork) up to its reply, held in
+	 * {@link #lifecycleWork} from its first step, the lookup of a stored session included: a teardown that begins
+	 * meanwhile waits for it. An open is refused once the teardown has begun; one already running checks again before
+	 * it starts the factory ({@link #openManagedSession}) and before it publishes ({@link #registerPreparedSession}).
 	 */
-	#open(run: () => Promise<ManagedSessionRecord>): Promise<ManagedSessionRecord> {
+	#open<T>(run: () => Promise<T>): Promise<T> {
 		if (this.#disposePromise) return Promise.reject(connectionClosedWhileOpening());
 		return this.#track(run());
 	}
 
 	/**
+	 * An open's reply: `opening` gives the published record, then `answer` (a load's history replay, the model
+	 * refresh) builds the reply, all inside {@link #open}. The reply goes out only while the server still serves that
+	 * record; a retirement meanwhile refuses the request as for a session the server no longer serves.
+	 */
+	#answerOpen<T>(
+		opening: () => Promise<ManagedSessionRecord>,
+		answer: (record: ManagedSessionRecord) => Promise<T>,
+	): Promise<T> {
+		return this.#open(async () => {
+			const record = await opening();
+			const reply = await answer(record);
+			this.#assertServed(record);
+			this.#scheduleBootstrapUpdates(record.protocolSessionId);
+			return reply;
+		});
+	}
+
+	/** Throws, as for a session the server no longer serves, unless the server serves `record` under its handle. */
+	#assertServed(record: ManagedSessionRecord): void {
+		if (this.#sessions.get(record.protocolSessionId) !== record) {
+			throw record.closedError ?? RequestError.resourceNotFound(record.protocolSessionId);
+		}
+	}
+
+	/**
 	 * Opens a session with the connection's factory, readies it with `prepare`, and publishes its record; runs inside
 	 * {@link #open}. Once the connection's teardown has begun, no factory starts, and a session the factory made ends
-	 * as the exit ({@link #endSession}) instead of being readied or published.
+	 * ({@link #endSession}) instead of being readied or published.
 	 */
 	async #openManagedSession(
 		cwd: string,
@@ -2557,9 +2598,12 @@ export class AcpAgent implements Agent {
 		protocolSessionId = session.sessionId,
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
-		// Registered before extensions start: a `session_start` handler can already replace the durable session.
+		// Registered before extensions start: a `session_start` handler can already replace the durable session. Only
+		// the record the server serves under the handle records where it points: an opening record may still lose the
+		// handle to a concurrent open, so its move is recorded once it is published, and a retired record's never.
 		session.registerSessionChangeCallback(() => {
-			this.#rememberHandleSession(record);
+			if (this.#sessions.get(record.protocolSessionId) === record) this.#rememberHandleSession(record);
+			else if (this.#opening.has(record)) record.handleMoved = true;
 			this.#abandonAgentTurn(record);
 		});
 		const agentTurns = this.#agentTurns;
@@ -2614,6 +2658,7 @@ export class AcpAgent implements Agent {
 			this.#refusePublication(record);
 			this.#opening.delete(record);
 			this.#sessions.set(record.protocolSessionId, record);
+			if (record.handleMoved) this.#rememberHandleSession(record);
 			return record;
 		} catch (error) {
 			this.#opening.delete(record);
@@ -2639,13 +2684,20 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Marks `record`, still opening, ended: its configuration starts no MCP connects and stops those it runs, and its
-	 * open refuses to publish it and retires it ({@link #refusePublication}).
+	 * Marks `record`, still opening, ended: its configuration starts no MCP connects and stops those it runs (what they
+	 * still open is disconnected in the record's MCP turn, {@link #applyMcpServers}), and its open refuses to publish
+	 * it and retires it ({@link #refusePublication}).
 	 */
 	#endOpening(record: ManagedSessionRecord): void {
 		record.closedError ??= RequestError.resourceNotFound(record.protocolSessionId);
 		const connecting = record.mcpConnecting;
 		if (connecting) void this.#track(disconnectMcpManager(connecting));
+	}
+
+	/** Throws when `record` must take no MCP servers: a retirement claimed it, or its open must not publish it. */
+	#refuseMcpConnects(record: ManagedSessionRecord): void {
+		if (this.#opening.has(record)) this.#refusePublication(record);
+		else this.#throwIfRecordClosed(record);
 	}
 
 	#createManagedSessionRecord(
@@ -2677,6 +2729,8 @@ export class AcpAgent implements Agent {
 			extensionsConfigured: false,
 			closedError: undefined,
 			retirement: undefined,
+			workspaceChange: undefined,
+			handleMoved: false,
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
@@ -3944,6 +3998,8 @@ export class AcpAgent implements Agent {
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
+				// A retirement while the replay waits on the client ends it: the load answers as for a closed session.
+				this.#assertServed(record);
 				await this.#connection.sessionUpdate(notification);
 			}
 		}
@@ -4354,8 +4410,7 @@ export class AcpAgent implements Agent {
 
 		// A record a retirement claimed, or one whose open must not publish it, connects no servers: the retirement
 		// waits for this turn, and the open retires the record.
-		if (this.#opening.has(record)) this.#refusePublication(record);
-		else this.#throwIfRecordClosed(record);
+		this.#refuseMcpConnects(record);
 		const manager = new MCPManager(record.session.sessionManager.getCwd());
 		// `/mcp reauth` writes url-keyed credential rows; without the session's
 		// auth storage the manager cannot resolve them on reconnect and a
@@ -4391,7 +4446,8 @@ export class AcpAgent implements Agent {
 		// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
 		// A retirement that claims the record meanwhile stops these connects instead of waiting them out.
 		record.mcpConnecting = manager;
-		let result: MCPLoadResult;
+		let result: MCPLoadResult | undefined;
+		let connectError: unknown;
 		try {
 			result = await manager.connectServers(
 				configs,
@@ -4399,9 +4455,20 @@ export class AcpAgent implements Agent {
 				undefined,
 				cfgMcpStartupTimeoutMs.get(record.session.settings),
 			);
+		} catch (error) {
+			connectError = error;
 		} finally {
 			record.mcpConnecting = undefined;
 		}
+		// Stopped while it connected: the record takes none of these servers, and what the connects still opened is
+		// disconnected here, in this turn, which a retirement of the record waits for.
+		try {
+			this.#refuseMcpConnects(record);
+		} catch (error) {
+			await disconnectMcpManager(manager);
+			throw error;
+		}
+		if (!result) throw connectError;
 		// A client-declared server whose initial connect fails (e.g. an expired
 		// client-owned bearer answering 401 inside the startup window) must not
 		// abort session creation: the record keeps the manager with the failed
@@ -4466,32 +4533,31 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Ends a session that a command of its own ends (a `/move` whose rollback failed) as a `session/close` does, but
-	 * leaves the prompt turn that runs the command alone: that turn reports the failure and ends by itself.
+	 * leaves the prompt turn that runs the command alone: that turn reports the failure and ends by itself. The command
+	 * is done with the session, so this retirement does not wait for the command's workspace change.
 	 */
 	#endSessionFromCommand(record: ManagedSessionRecord): Promise<void> {
-		// A retirement that claimed the record first ends the session. Waiting for it here could wait for this
-		// command's own turn, which a close or the connection's teardown cancels.
+		// A retirement that claimed the record first ends the session once this command is done with it. Waiting for
+		// it here would wait for this command's own workspace change and turn.
 		if (record.retirement) return Promise.resolve();
 		if (this.#opening.has(record)) {
 			// Still opening (the input of a `session_start` handler): its open refuses to publish it and retires it once.
 			this.#endOpening(record);
 			return Promise.resolve();
 		}
-		return this.#retire(record);
+		return this.#retire(record, { byOwnCommand: true });
 	}
 
 	/**
 	 * Retires `record`, the one way a session of this connection ends: a `session/close`, a cancel whose cleanup timed
 	 * out, a command that ends its own session, an open that fails once its record exists, and the connection's
 	 * teardown all end it here. The first call claims the record by identity: it is closed to requests and unpublished
-	 * at once, and the whole retirement (the cancel of its prompt, with `cancel` as the reason, the MCP disconnect and
-	 * the session's end) is held in {@link #lifecycleWork} from that moment, so a teardown that begins later waits for
-	 * all of it. Every later call gets that same retirement.
+	 * at once, and the whole retirement (the cancel of its prompt, with `cancel` as the reason, the wait for a
+	 * command's workspace change unless that command itself ends the session, the MCP disconnect and the session's
+	 * close, with `end` as its dispose options) is held in {@link #lifecycleWork} from that moment, so a teardown that
+	 * begins later waits for all of it. Every later call gets that same retirement.
 	 */
-	#retire(
-		record: ManagedSessionRecord,
-		options: { cancel?: string; teardown?: { reason?: postmortem.Reason } } = {},
-	): Promise<void> {
+	#retire(record: ManagedSessionRecord, options: RetireOptions = {}): Promise<void> {
 		if (record.retirement) return record.retirement;
 		record.closedError ??= RequestError.resourceNotFound(record.protocolSessionId);
 		if (this.#sessions.get(record.protocolSessionId) === record) this.#sessions.delete(record.protocolSessionId);
@@ -4499,16 +4565,15 @@ export class AcpAgent implements Agent {
 		// claim.
 		const retired = Promise.withResolvers<void>();
 		record.retirement = this.#track(retired.promise);
-		retired.resolve(this.#runRetirement(record, options.cancel, options.teardown));
+		retired.resolve(this.#runRetirement(record, options));
 		return record.retirement;
 	}
 
-	async #runRetirement(
-		record: ManagedSessionRecord,
-		cancel: string | undefined,
-		teardown: { reason?: postmortem.Reason } | undefined,
-	): Promise<void> {
-		if (cancel !== undefined) await this.#cancelPromptForClose(record, cancel);
+	async #runRetirement(record: ManagedSessionRecord, options: RetireOptions): Promise<void> {
+		if (options.cancel !== undefined) await this.#cancelPromptForClose(record, options.cancel);
+		// A command still changing the session's workspace (a `/move` rolling back) goes on after its turn's cancel: the
+		// session ends once it is done. The command never waits for a retirement it did not claim.
+		if (!options.byOwnCommand) await record.workspaceChange;
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
@@ -4523,7 +4588,7 @@ export class AcpAgent implements Agent {
 			record.session.setHostMcpManager(undefined);
 			await disconnectMcpManager(manager);
 		}).catch(error => logger.warn("Failed to disconnect ACP MCP servers", { error }));
-		await this.#endSession(record.session, teardown);
+		await this.#endSession(record.session, options.end);
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord, reason: string = USER_INTERRUPT_LABEL): Promise<void> {
@@ -4540,29 +4605,28 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Ends `session`, inside the lifecycle work of the open or retirement that ends it. While the connection serves on,
-	 * the session is closed ({@link closeSession}): only its own agents end, and the global agent lifecycle and the
-	 * process-wide model clients stay. The connection's teardown passes its reason and disposes each session as the
-	 * process exit; so does any end once that teardown has begun, because the teardown runs the process exit's teardown
-	 * only after the work it waits for, and a close would leave that due again.
+	 * Ends `session`, inside the lifecycle work of the open or retirement that ends it, as the server ends every session
+	 * it drops: it is closed ({@link closeSession}), so only its own agents end, and the global agent lifecycle and the
+	 * process-wide model clients stay up for the sessions still running. The connection's teardown closes each session
+	 * the same way, with its reason in `end`, and tears the process-wide state down once, after all of that work
+	 * ({@link #tearDown}).
 	 */
-	async #endSession(session: AgentSession, teardown?: { reason?: postmortem.Reason }): Promise<void> {
+	async #endSession(session: AgentSession, end?: AgentSessionDisposeOptions): Promise<void> {
 		try {
-			if (teardown || this.#disposePromise) await session.dispose(teardown);
-			else await closeSession(session);
+			await closeSession(session, end);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
 		}
 	}
 
 	/**
-	 * Dispose every session owned by this ACP connection and await persisted teardown. The connection's end is the
-	 * process exit: once the lifecycle work still running settles, it runs the process exit's teardown if no session's
-	 * dispose did, as when the last session was closed before it ({@link runProcessExitTeardown}).
+	 * Ends every session owned by this ACP connection and awaits persisted teardown. The connection's end is the
+	 * process exit: once every session it served is closed and the lifecycle work still running settled, it tears the
+	 * process-wide state down, once ({@link runProcessExitTeardown}).
 	 */
 	async dispose(reason?: postmortem.Reason): Promise<void> {
 		if (!this.#disposePromise) {
-			// Set before any step runs: from here no open starts a factory or publishes, and every end is the exit.
+			// Set before any step runs: from here no open starts a factory or publishes.
 			const tornDown = Promise.withResolvers<void>();
 			this.#disposePromise = tornDown.promise;
 			tornDown.resolve(this.#tearDown(reason));
@@ -4576,7 +4640,7 @@ export class AcpAgent implements Agent {
 		for (const record of this.#opening) this.#endOpening(record);
 		await Promise.all(
 			Array.from(this.#sessions.values()).map(record =>
-				this.#retire(record, { cancel, teardown: { reason } }).catch(error => {
+				this.#retire(record, { cancel, end: { reason } }).catch(error => {
 					logger.warn("Failed to clean up ACP session", { acpSessionId: record.protocolSessionId, error });
 				}),
 			),
@@ -4584,13 +4648,34 @@ export class AcpAgent implements Agent {
 		const initialSession = this.#initialSession;
 		this.#initialSession = undefined;
 		if (initialSession) await this.#endSession(initialSession, { reason });
-		// An open or a retirement still running (a close that began before), which may close a session and so leave
-		// the process-wide state up once it settles, also after a session's exit dispose above tore that state down.
+		// The opens, retirements and workspace changes still running (a close that began before) close sessions too;
+		// the process-wide state stays up for them until they are done.
 		while (this.#lifecycleWork.size > 0) await Promise.allSettled(this.#lifecycleWork);
+		// Where the sessions it served now point, for a client that restores its threads on restart.
+		await this.#handleWrites;
 		try {
 			await runProcessExitTeardown();
 		} catch (error) {
 			logger.warn("Failed to tear down ACP process state", { error });
 		}
+	}
+
+	/**
+	 * Runs `work`, a command's change of `record`'s workspace (a `/move` or `/wt` with its rollback and recovery), as
+	 * part of the session's lifecycle: a retirement another caller claims meanwhile ends the session only after it, and
+	 * the connection's teardown waits for it. None starts on a retired session or once the teardown has begun.
+	 */
+	#holdWorkspaceChange<T>(record: ManagedSessionRecord, work: () => Promise<T>): Promise<T> {
+		if (record.retirement || this.#disposePromise) {
+			return Promise.reject(record.closedError ?? RequestError.resourceNotFound(record.protocolSessionId));
+		}
+		const change = this.#track(work());
+		const settled = change.then(
+			() => {},
+			() => {},
+		);
+		const previous = record.workspaceChange;
+		record.workspaceChange = previous ? Promise.all([previous, settled]).then(() => {}) : settled;
+		return change;
 	}
 }

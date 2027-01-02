@@ -118,9 +118,15 @@ export interface SlashCommandRuntime {
 	setPlanMode?: (enabled: boolean) => Promise<void>;
 	/**
 	 * End the session while the process goes on serving others, the way the host ends a session it drops (ACP: a close
-	 * its connection's teardown waits for, or the exit once that teardown began). Absent: `closeSession`.
+	 * its connection's teardown waits for). Absent: `closeSession`.
 	 */
 	endSession?: () => Promise<void>;
+	/**
+	 * Run `work`, a change of the session's workspace (`/move`, `/wt`, with a rollback and its recovery), as part of the
+	 * session's lifecycle: the host ends the session only after it (ACP: a close or the connection's teardown waits for
+	 * it) and refuses it on a session it already ends. Absent: `work` runs as it is.
+	 */
+	holdWorkspaceChange?: <T>(work: () => Promise<T>) => Promise<T>;
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
 	runLoopCommand?: (args: string) => LoopCommandResult;
 	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */
@@ -170,6 +176,7 @@ export type SlashCommandHost = Pick<
 	| "reloadPlugins"
 	| "setPlanMode"
 	| "endSession"
+	| "holdWorkspaceChange"
 	| "notifyTitleChanged"
 	| "notifySessionPinChanged"
 	| "notifyConfigChanged"

@@ -347,6 +347,11 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 	return result;
 }
 
+/** Run `work`, a change of the session's workspace, so the host ends the session only after it. */
+function holdWorkspaceChange<T>(runtime: SlashCommandRuntime, work: () => Promise<T>): Promise<T> {
+	return runtime.holdWorkspaceChange ? runtime.holdWorkspaceChange(work) : work();
+}
+
 /**
  * Relocate the headless session to the existing directory `resolvedPath`, rolling back on failure;
  * returns a result only when the move did not complete. The memory warning is reported once the
@@ -919,7 +924,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
 			}
-			const failure = await relocateHeadlessSession(runtime, resolvedPath);
+			const failure = await holdWorkspaceChange(runtime, () => relocateHeadlessSession(runtime, resolvedPath));
 			if (failure) return failure;
 			const cwd = runtime.sessionManager.getCwd();
 			// Neither a move to the directory the session already ran in nor one of an empty session
@@ -946,19 +951,23 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
 			}
-			let worktree: SessionWorktree;
-			try {
-				worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
-					session: runtime.sessionManager.getSessionId(),
-				});
-			} catch (err) {
-				return usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
-			}
-			const failure = await relocateHeadlessSession(runtime, worktree.path);
-			if (failure) return failure;
-			const cwd = runtime.sessionManager.getCwd();
-			if (cwd !== sourceCwd) await announceSessionMove(runtime.session, { fromCwd: sourceCwd, cwd });
-			const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);
+			const moved = await holdWorkspaceChange(runtime, async () => {
+				let worktree: SessionWorktree;
+				try {
+					worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
+						session: runtime.sessionManager.getSessionId(),
+					});
+				} catch (err) {
+					return { failure: await usage(`Worktree creation failed: ${errorMessage(err)}`, runtime) };
+				}
+				const failure = await relocateHeadlessSession(runtime, worktree.path);
+				if (failure) return { failure };
+				const cwd = runtime.sessionManager.getCwd();
+				if (cwd !== sourceCwd) await announceSessionMove(runtime.session, { fromCwd: sourceCwd, cwd });
+				return { worktree, cleanup: await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings) };
+			});
+			if ("failure" in moved) return moved.failure;
+			const { worktree, cleanup } = moved;
 			if (cleanup.errorMessage !== undefined) {
 				await runtime.output(
 					`Warning: Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`,

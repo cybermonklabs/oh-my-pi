@@ -283,7 +283,7 @@ describe("process-wide model clients on session dispose", () => {
 				if (!acp) throw new Error("Expected the ACP agent to be initialized");
 				await acp.closeSession({ sessionId });
 			},
-			/** Ends the connection as `omp acp`'s exit does: every session is disposed as the process exit. */
+			/** Ends the connection as `omp acp`'s exit does: every session closes, then the process-wide state goes, once. */
 			teardown: async () => {
 				if (!acp) throw new Error("Expected the ACP agent to be initialized");
 				await acp.dispose();
@@ -408,7 +408,7 @@ describe("process-wide model clients on session dispose", () => {
 		expect(AgentLifecycleManager.global().has("0-OtherTreeChild")).toBe(false);
 	});
 
-	it("ends a session that fails to open after the connection's teardown began as the process exit", async () => {
+	it("ends a session that fails to open after the connection's teardown began before that teardown is done", async () => {
 		// If this regresses, a `session/new` still opening when the connection ends is ended after the teardown is
 		// done: the process exit can come first, and the session's own end then runs after it, or never.
 		using tempDir = TempDir.createSync("@pi-acp-open-after-teardown-");
@@ -577,15 +577,16 @@ describe("process-wide model clients on session dispose", () => {
 		expect(AgentLifecycleManager.global().has("0-OtherTreeChild")).toBe(false);
 	});
 
-	it("drops the embedding client a close still running at the connection's teardown opens", async () => {
-		// If this regresses, a close in flight when the connection ends keeps the embedding client past the exit: the
-		// other session's exit dispose tore the process-wide state down before the closing session's own dispose
-		// embedded (Mnemopi's final memories), and nothing tears down what that close opened.
+	it("tears the process-wide state down once, after a close still running at the connection's teardown", async () => {
+		// If this regresses, the connection's teardown tears the process-wide state down while a close it waits for still
+		// runs (an exit dispose of another session does), and again once that close is done: an embedding request in
+		// flight fails while the closing session still works, and the global agent lifecycle is disposed twice.
 		using tempDir = TempDir.createSync("@pi-embed-client-close-at-teardown-");
 		const embedServer = new FakeEmbedServer();
 		connectDaemonWorkers({ embed: embedServer });
 		const shuttingDown = Promise.withResolvers<void>();
 		const embedLate = Promise.withResolvers<void>();
+		let closeDone = false;
 		let late: { id: Promise<string>; result: Promise<unknown> } | undefined;
 		const server = await acpServer(tempDir, {
 			extensions: agentId =>
@@ -605,30 +606,67 @@ describe("process-wide model clients on session dispose", () => {
 									result.catch(() => {});
 									late = { id, result };
 									await id;
+									closeDone = true;
 								});
 							},
 						]
 					: [],
 		});
 		const closed = await server.open();
-		const other = await server.open();
-		const otherEnded = Promise.withResolvers<void>();
-		const disposeOther = other.session.dispose.bind(other.session);
-		other.session.dispose = async disposeOptions => {
-			await disposeOther(disposeOptions);
-			otherEnded.resolve();
-		};
+		await server.open();
+		// Each teardown of the process-wide state disposes the global agent lifecycle first: whether the close was done.
+		const lifecycle = AgentLifecycleManager.global();
+		const disposeLifecycle = lifecycle.dispose.bind(lifecycle);
+		const teardowns: boolean[] = [];
+		vi.spyOn(lifecycle, "dispose").mockImplementation(async () => {
+			teardowns.push(closeDone);
+			await disposeLifecycle();
+		});
+		const sent = embedServer.nextEmbed();
+		const kept = embedClient.mnemopiEmbedClient.embed(EMBED_MODEL, tempDir.path(), ["recall query"], undefined);
+		kept.catch(() => {});
+		const keptId = await sent;
 
 		const closing = server.close(closed.sessionId);
 		await shuttingDown.promise;
 		const tornDown = server.teardown();
-		await otherEnded.promise;
-		embedLate.resolve();
+		try {
+			// A real wait, only for a teardown that does not wait for the close: it tears the state down within it.
+			await Bun.sleep(50);
+			// The closing session still works, so the embedding client still answers.
+			embedServer.emit({ type: "vectors", id: keptId, vectors: [[0.5]] });
+		} finally {
+			embedLate.resolve();
+		}
 		await closing;
 		await tornDown;
 		if (!late) throw new Error("Expected the closing session's shutdown handler to embed");
 		embedServer.emit({ type: "vectors", id: await late.id, vectors: [[0.25]] });
 
+		expect(await kept).toEqual([[0.5]]);
+		expect(teardowns).toEqual([true]);
 		await expect(late.result).rejects.toThrow("mnemopi embed client terminated");
+	});
+
+	it("keeps the other session's embedding request answered when a session/new fails before its close is recorded", async () => {
+		// If this regresses, a `session/new` whose start fails once its session exists, but before the start records the
+		// session's close (here the agent registry refuses the session), disposes that session as it is: its dispose
+		// drops the process's embedding client, and a memory request the served session has in flight fails.
+		using tempDir = TempDir.createSync("@pi-embed-client-early-start-failure-");
+		const embedServer = new FakeEmbedServer();
+		connectDaemonWorkers({ embed: embedServer });
+		const server = await acpServer(tempDir);
+		await server.open();
+		const sent = embedServer.nextEmbed();
+		const vectors = embedClient.mnemopiEmbedClient.embed(EMBED_MODEL, tempDir.path(), ["recall query"], undefined);
+		const id = await sent;
+
+		const attach = vi.spyOn(AgentRegistry.global(), "attachSession").mockReturnValueOnce(false);
+		await expect(server.open()).rejects.toThrow();
+		expect(attach).toHaveBeenCalled();
+		embedServer.emit({ type: "vectors", id, vectors: [[0.25]] });
+
+		expect(await vectors).toEqual([[0.25]]);
+		expect(embedServer.terminated).toBe(false);
 	});
 });
