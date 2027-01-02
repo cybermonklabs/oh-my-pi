@@ -57,6 +57,7 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { SQL } from "bun";
+import { PostgresError as PostgresJsError } from "postgres";
 import type { AsyncJob } from "../../async";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
@@ -105,6 +106,7 @@ import {
 	type SessionInfo as StoredSessionInfo,
 } from "../../session/session-listing";
 import {
+	SessionEntryEditConflictError,
 	SessionExclusiveStopError,
 	SessionManager,
 	SessionPersistenceIndeterminateError,
@@ -494,7 +496,7 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 	return "steering";
 }
 
-/** The errors a client may be told by their class, each by a fixed name: a store's own, not any `name` an error sets. */
+/** The errors a client may be told by their class, each by a fixed name: a store's own, not a `name` an error sets. */
 const WIRE_ERROR_CLASSES: ReadonlyArray<readonly [abstract new (...args: never[]) => Error, string]> = [
 	[SessionWriteConflictError, "SessionWriteConflictError"],
 	[SessionFileMissingError, "SessionFileMissingError"],
@@ -504,17 +506,21 @@ const WIRE_ERROR_CLASSES: ReadonlyArray<readonly [abstract new (...args: never[]
 	[SessionLeaseFenceTimeoutError, "SessionLeaseFenceTimeoutError"],
 	[SessionExclusiveStopError, "SessionExclusiveStopError"],
 	[SQL.PostgresError, "PostgresError"],
+	[PostgresJsError, "PostgresError"],
 	[SQL.MySQLError, "MySQLError"],
 	[SQL.SQLiteError, "SQLiteError"],
 ];
 
 /**
- * A code `error` can be told by: an operating system's error code (`ENOSPC`), a database server's SQLSTATE, or a code
- * the session store takes as a refusal (`ERR_POSTGRES_CONNECTION_CLOSED`, `SQLITE_FULL`), each from a fixed list. Any
- * other `code` can be anything a store's adapter put there, a credential among them.
+ * A code `error` can be told by: an operating system's error code (`ENOSPC`), the SQLSTATE a database server sent, as
+ * the PostgreSQL and MySQL clients read it from the server's answer, or a code the session store takes as a refusal
+ * (`ERR_POSTGRES_CONNECTION_CLOSED`, `SQLITE_FULL`), each from a fixed list. Any other `code`, `errno` or `sqlState`
+ * can be anything a store's adapter put there, a credential among them.
  */
 function wireCode(error: Error): string | undefined {
-	const sqlState = serverSqlState(error);
+	const serverAnswer =
+		error instanceof SQL.PostgresError || error instanceof PostgresJsError || error instanceof SQL.MySQLError;
+	const sqlState = serverAnswer ? serverSqlState(error) : undefined;
 	if (sqlState) return sqlState;
 	const code: unknown = "code" in error ? error.code : undefined;
 	if (typeof code !== "string") return undefined;
@@ -551,8 +557,11 @@ type AcpLifetimeNotification = {
 	params: Record<string, unknown>;
 };
 
-/** What `_omp/session/persistence` says of the store: a failure, with its code and start, or its end. */
-type PersistenceState = { failed: boolean; error?: string; since?: number };
+/**
+ * What `_omp/session/persistence` says of the store: a failure, with its code and the start and number of its
+ * episode (see `SessionManager.onPersistenceError`), or its end.
+ */
+type PersistenceState = { failed: true; error: string; since: number; episode: number } | { failed: false };
 
 /** What the store of a session being opened did before the session had a record, and the end of that observing. */
 type OpeningPersistence = { heard: PersistenceState[]; stop: () => void };
@@ -607,10 +616,12 @@ type ManagedSessionRecord = {
 	persistenceUnsubscribe: (() => void) | undefined;
 	/** The state the client was last sent or will be sent in `_omp/session/persistence`: each change goes out once. */
 	persistenceFailed: boolean;
-	/** The start of the failure last sent: one that started later is a new failure, sent too. */
-	persistenceSince: number | undefined;
+	/** The failure episode last sent: a failure of a later one is news, sent too. */
+	persistenceEpisode: number | undefined;
 	/** A close began: the client named the session, so `_omp/session/persistence` goes out at once. */
 	persistenceOpen: boolean;
+	/** The answer of the request that opened the session went out: the client knows its handle. */
+	answered: boolean;
 	/** The last `_omp/session/persistence` sent, which the answer to a close waits for. */
 	persistenceDelivery: Promise<void> | undefined;
 	closedError: RequestError | undefined;
@@ -2704,8 +2715,9 @@ export class AcpAgent implements Agent {
 			pendingLifetimeNotifications: undefined,
 			persistenceUnsubscribe: undefined,
 			persistenceFailed: false,
-			persistenceSince: undefined,
+			persistenceEpisode: undefined,
 			persistenceOpen: false,
+			answered: false,
 			persistenceDelivery: undefined,
 		};
 	}
@@ -2773,12 +2785,16 @@ export class AcpAgent implements Agent {
 		this.#trackLifetimeDelivery(record, notification.method, delivery);
 	}
 
-	/** Hear each failure of `session`'s store, with its code and start, and each end. */
+	/**
+	 * Hear each failure of `session`'s store, with its code and the start and number of its episode, and each end. An
+	 * in-place edit another writer's change refused is no failure: the session and the store keep the same value.
+	 */
 	#observeStore(session: AgentSession, hear: (state: PersistenceState) => void): () => void {
 		const manager = session.sessionManager;
-		const unsubscribeFailures = manager.onPersistenceError((error, since) =>
-			hear({ failed: true, error: persistenceErrorCode(error), since }),
-		);
+		const unsubscribeFailures = manager.onPersistenceError((error, since, episode) => {
+			if (error instanceof SessionEntryEditConflictError) return;
+			hear({ failed: true, error: persistenceErrorCode(error), since, episode });
+		});
 		const unsubscribeRecoveries = manager.onPersistenceRecovered(() => hear({ failed: false }));
 		return () => {
 			unsubscribeFailures();
@@ -2796,19 +2812,22 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Send a change of the store's state once: the same failure heard again is no news, a failure that started later
+	 * Send a change of the store's state once: a failure of the episode last sent is no news, one of a later episode
 	 * (another file's, once the session left a failed one) is.
 	 */
 	#sendPersistence(record: ManagedSessionRecord, state: PersistenceState): void {
 		const known = state.failed
-			? record.persistenceFailed && record.persistenceSince === state.since
+			? record.persistenceFailed && record.persistenceEpisode === state.episode
 			: !record.persistenceFailed;
 		if (known) return;
 		record.persistenceFailed = state.failed;
-		record.persistenceSince = state.since;
+		record.persistenceEpisode = state.failed ? state.episode : undefined;
+		const sessionId = record.protocolSessionId;
 		const notification: AcpLifetimeNotification = {
 			method: "_omp/session/persistence",
-			params: { sessionId: record.protocolSessionId, ...state },
+			params: state.failed
+				? { sessionId, failed: true, error: state.error, since: state.since }
+				: { sessionId, failed: false },
 		};
 		const open = record.lifetimeUpdatesReady || record.persistenceOpen;
 		if (open) this.#deliverLifetimeNotification(record, notification);
@@ -3791,6 +3810,9 @@ export class AcpAgent implements Agent {
 	}
 
 	#scheduleBootstrapUpdates(sessionId: string): void {
+		// Called as the open's answer goes out.
+		const answered = this.#sessions.get(sessionId);
+		if (answered) answered.answered = true;
 		// Defer first notifications until the response has reached the client.
 		// Zed's agent-client-protocol reader dispatches responses and
 		// notifications to different async tasks; sending the first
@@ -4604,16 +4626,24 @@ export class AcpAgent implements Agent {
 			const abortReason = cutsTurnOff(reason) ? INTERRUPTED_TURN_ERROR : USER_INTERRUPT_LABEL;
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
-					try {
+					const closing = (async () => {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
 						// The session ends with the connection: what its store did, and does as it closes, goes out
-						// while a client can still read it. A client that left hears nothing, and the teardown goes on.
-						this.#openPersistence(record);
+						// while a client that knows the session can still read it. A client that left hears nothing,
+						// and the teardown goes on.
+						if (record.answered) this.#openPersistence(record);
 						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, { reason });
 						await Promise.race([record.persistenceDelivery?.catch(() => {}), this.#connection.closed]);
+					})();
+					// A load of the handle meanwhile waits for this close, as for a `session/close`.
+					this.#handleCloses.set(sessionId, closing);
+					try {
+						await closing;
 					} catch (error) {
 						logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });
+					} finally {
+						if (this.#handleCloses.get(sessionId) === closing) this.#handleCloses.delete(sessionId);
 					}
 				}),
 			);
