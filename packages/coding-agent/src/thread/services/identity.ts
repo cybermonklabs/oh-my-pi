@@ -15,10 +15,23 @@
  * and send it back as `{ id, generation }`. Main resolves that to the live
  * ref when the generation still matches, else to a detached tombstone that
  * equals nothing, so a stale expectation fails every CAS.
+ *
+ * Codec `"storage-thread-client"`: with the session store on the session
+ * storage thread, each thread's default store is its own client of that one
+ * thread. Such a client travels as a mark and lands as the receiver's own
+ * client, so a ref's transcript store (main's snapshot carries it, a worker's
+ * registration names it) is the same store on both sides of the link.
  */
 import type { AgentRef } from "../../registry/agent-registry";
-import { AgentRegistry, isMintedAgentRef } from "../../registry/agent-registry";
+import {
+	AgentRegistry,
+	agentTranscriptStorage,
+	isMintedAgentRef,
+	setAgentTranscriptStorage,
+} from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { RemoteSessionStorage } from "../../session/remote-session-storage";
+import { defaultSessionStorage, type SessionStorage } from "../../session/session-storage";
 import { currentThreadId, isMainThread, isThreadId, type ThreadId } from "../identity";
 import { PeerAgentSession, peerAgentSession } from "../peer-agent-session";
 import { RemoteAgentSession } from "../remote-agent-session";
@@ -36,6 +49,8 @@ import {
 export const AGENT_SESSION_CODEC = "agent-session";
 /** Wire kind of registry refs. */
 export const AGENT_REF_CODEC = "agent-ref";
+/** Wire kind of this thread's client of the session storage thread. */
+export const STORAGE_THREAD_CLIENT_CODEC = "storage-thread-client";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Sessions
@@ -88,6 +103,27 @@ const sessionCodec: RpcCodec<AgentSessionHandle> = {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// The session storage thread's client
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** This thread's default store when it is a client of the session storage thread (main's, or a worker's own). */
+function storageThreadClient(): RemoteSessionStorage | undefined {
+	const storage = defaultSessionStorage();
+	return storage instanceof RemoteSessionStorage ? storage : undefined;
+}
+
+const storageThreadClientCodec: RpcCodec<RemoteSessionStorage> = {
+	kind: STORAGE_THREAD_CLIENT_CODEC,
+	is: (value): value is RemoteSessionStorage => value !== undefined && value === storageThreadClient(),
+	encode: () => ({}),
+	decode: () => {
+		const client = storageThreadClient();
+		if (!client) throw new Error("This thread has no client of the session storage thread");
+		return client;
+	},
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Refs
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -108,6 +144,8 @@ interface RefSnapshot {
 	readonly history: AgentRef["history"];
 	readonly lifecycle: AgentRef["lifecycle"];
 	readonly runsElsewhere: AgentRef["runsElsewhere"];
+	/** The transcript's store when it is main's client of the session storage thread (the storage codec carries it). */
+	readonly transcriptStorage?: SessionStorage;
 }
 
 /** Worker → main: which ref generation the worker means. */
@@ -144,6 +182,12 @@ function refTombstone(identity: RefIdentity): AgentRef {
 	};
 }
 
+/** `ref`'s transcript store when it is this thread's client of the session storage thread; no other store crosses. */
+function storageThreadTranscript(ref: AgentRef): SessionStorage | undefined {
+	const storage = agentTranscriptStorage(ref);
+	return storage !== undefined && storage === storageThreadClient() ? storage : undefined;
+}
+
 const mainRefCodec: RpcCodec<AgentRef> = {
 	kind: AGENT_REF_CODEC,
 	is: isMintedAgentRef,
@@ -164,6 +208,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			history: ref.history,
 			lifecycle: ref.lifecycle,
 			runsElsewhere: ref.runsElsewhere,
+			transcriptStorage: storageThreadTranscript(ref),
 		}) satisfies RefSnapshot,
 	decode: data => {
 		if (!isRefIdentity(data)) throw new Error("Malformed agent ref identity");
@@ -197,6 +242,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.history = snapshot.history;
 	ref.lifecycle = snapshot.lifecycle;
 	if (snapshot.runsElsewhere) ref.runsElsewhere = true;
+	setAgentTranscriptStorage(ref, snapshot.transcriptStorage);
 	return ref;
 }
 
@@ -209,7 +255,9 @@ const workerRefCodec: RpcCodec<AgentRef> = {
 		const slot = `${data.generation}:${data.id}`;
 		const known = workerRefs.get(slot)?.deref();
 		if (known) return refresh(known, data);
-		const ref: AgentRef = { ...data };
+		const { transcriptStorage, ...fields } = data;
+		const ref: AgentRef = { ...fields };
+		setAgentTranscriptStorage(ref, transcriptStorage);
 		Object.defineProperty(ref, kWorkerRef, { value: true });
 		workerRefs.set(slot, new WeakRef(ref));
 		workerRefFinalizer.register(ref, slot);
@@ -217,15 +265,17 @@ const workerRefCodec: RpcCodec<AgentRef> = {
 	},
 };
 
-/** Session and ref identity codecs; installed first so every other service's payloads can embed them. */
+/** Session, storage-thread client and ref codecs; installed first so every other service's payloads can embed them. */
 export const identityThreadService: ThreadService = {
 	name: "identity",
 	installMain(peer) {
 		peer.link.codec(sessionCodec);
+		peer.link.codec(storageThreadClientCodec);
 		peer.link.codec(mainRefCodec);
 	},
 	installWorker(link) {
 		link.codec(sessionCodec);
+		link.codec(storageThreadClientCodec);
 		link.codec(workerRefCodec);
 	},
 };
