@@ -3022,6 +3022,21 @@ export class SessionTools {
 		if (sentHead && sentHead.promptHash === sent.promptHash && sentHead.foldedAtSeq === sent.foldedAtSeq) {
 			this.#sentPrompts.set(sent.modelKey, sent);
 		}
+		if (declaredToolNames) {
+			const enabledNow = new Set(this.getEnabledToolNames());
+			const probeHead = this.#currentHead();
+			const headNames = new Set([
+				...(probeHead?.activeToolNames ?? []),
+				...(probeHead?.wire?.tools ?? []).map(tool => tool.name),
+			]);
+			const notEnabled = declaredToolNames.filter(name => !enabledNow.has(name));
+			const unexplained = notEnabled.filter(name => !headNames.has(name));
+			process.stderr.write(
+				`DECLCHECK declared=${declaredToolNames.length} notEnabled=[${notEnabled.join(",")}] unexplained=[${unexplained.join(",")}]\n`,
+			);
+		} else {
+			process.stderr.write("DECLCHECK declared=none\n");
+		}
 		const declared = declaredToolNames ?? this.#inFlightToolNames;
 		if (declared) this.#requestToolNames = declared;
 		this.#inFlightToolNames = undefined;
