@@ -277,6 +277,30 @@ While the flag is granted:
 
 A client that does not ask gets none of these notifications and sees no change. A `_session/steering` request sent while none of its prompts runs still answers `promptRequired`.
 
+### Subagents
+
+An agent can give work to subagents, with the `task` tool. A client that wants to show what each of them does asks for it in `initialize`:
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"subagents":{}}}}
+```
+
+omp then names each subagent on the session's own ID, when it starts, when something of it changes, and when it stops. The update has an ID for the subagent, and everything that the subagent does comes with that ID as `sessionId`:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","update":{"sessionUpdate":"subagent_update","sessionId":"WildTuna","title":"Bird count","description":"task","state":{"state":"running"},"_meta":{"omp":{"toolCallId":"toolu_01","toolCount":1}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"WildTuna","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"There are 12."},"messageId":"019c625b-b900-4000-8000-000000000005"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","update":{"sessionUpdate":"subagent_update","sessionId":"WildTuna","title":"Bird count","description":"task","state":{"state":"idle","stopReason":"end_turn"},"_meta":{"omp":{"toolCallId":"toolu_01","toolCount":1}}}}}
+```
+
+- `title` is the label of the work, and `description` is the kind of agent. `_meta.omp` has the call that started the subagent, if one did, and the number of tool calls of this run.
+- `state` is `running`, or `idle` with a `stopReason`: `end_turn` when the run completed, `cancelled` when it was stopped and `error` when it failed. A subagent that gets a message later runs again.
+- The first update of each run is a `session_message`: the task, from the session to the subagent. The same words are not sent a second time until the subagent has been idle. Then come the same `session/update` notifications as for a session: messages, thoughts, tool calls and plans.
+- A subagent of a subagent is named on the session's ID too.
+- The ID is for reading. omp answers a request for it, such as `session/prompt`, as for an unknown session. `session/load` does not send the subagents again.
+
+A client that does not ask gets none of these updates.
+
 ### Side questions
 
 A client can ask about a session without adding to it, as `/btw` does in the terminal. omp offers this in its answer to `initialize`: `agentCapabilities.sessionCapabilities.fork` has `_meta.omp.aside: true`. `session/fork` with `aside` under `_meta.omp` opens an *aside* beside a session that is open on the connection:

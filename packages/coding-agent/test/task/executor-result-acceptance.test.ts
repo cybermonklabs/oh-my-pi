@@ -446,6 +446,25 @@ describe("runSubprocess result acceptance", () => {
 		expect(delivered[1]).toContain("broadcast-ok");
 	});
 
+	it("keeps an agent active in the observer when its next wake starts while the last one writes its result", async () => {
+		const harness = createHarness({ asyncJobManager: manager() });
+		const eventBus = new EventBus();
+		using observed = statusObserver(eventBus);
+		const observer = idleChild(harness, artifactsDir, { eventBus });
+
+		const first = observer([ircRecord("Parent", "start the build", "m1")]);
+		harness.emitAssistantText("The build runs.");
+		// As the session does when a new message takes over an open turn: nothing waits for its end.
+		const firstEnded = first?.(undefined);
+		const second = observer([ircRecord("Parent", "check the tests too", "m2")]);
+		await firstEnded;
+		expect(observed.status()).toBe("active");
+
+		harness.emitAssistantText("Both are green.");
+		await second?.(undefined);
+		expect(observed.status()).toBe("completed");
+	});
+
 	it("reads the latest message-result completion after an IRC wake instead of the first result", async () => {
 		const harness = createHarness();
 		const observer = idleChild(harness, artifactsDir);

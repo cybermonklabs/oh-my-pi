@@ -145,6 +145,7 @@ import {
 	TTS_SPEED_MIN,
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
+import type { EventBus } from "../../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { transcriptEntryMessage } from "../../session/transcript/transcript-entry";
@@ -171,6 +172,7 @@ import {
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { replyOutcome } from "./acp-reply-outcome";
+import { AcpSubagents } from "./acp-subagents";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -661,18 +663,22 @@ type MCPSourceMap = {
 type AcpSessionHandle = {
 	session: AgentSession;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	/** The bus with the `task:subagent:*` frames of the session's spawn tree. */
+	subagentEventBus?: EventBus;
 };
+
+/** What the host gives beside a session it creates; an embedder can give the session alone. */
+type AcpSessionHost = Partial<Omit<AcpSessionHandle, "session">>;
 
 type CreateAcpSession = (
 	cwd: string,
 	options?: { interactivePrompts?: boolean; agentTurns?: boolean },
 ) => Promise<AgentSession | AcpSessionHandle>;
 
-function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
-	session: AgentSession;
-	setToolUIContext: AcpSessionHandle["setToolUIContext"] | undefined;
-} {
-	return "session" in created ? created : { session: created, setToolUIContext: undefined };
+function normalizeCreatedAcpSession(
+	created: AgentSession | AcpSessionHandle,
+): Pick<AcpSessionHandle, "session"> & AcpSessionHost {
+	return "session" in created ? created : { session: created };
 }
 
 type AcpSpeechOption = {
@@ -1284,6 +1290,10 @@ export class AcpAgent implements Agent {
 	#sessionCursors = false;
 	/** The client asked in `initialize` (`clientCapabilities.session.compaction`) to be told of each compaction. */
 	#sessionCompaction = false;
+	/** The client asked in `initialize` (`clientCapabilities.subagents`) for the sessions of subagents. */
+	#subagents = false;
+	/** The IDs that subagents have had on this connection. */
+	readonly #subagentIds = new Set<string>();
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 	readonly #persistSessions: boolean;
@@ -1325,6 +1335,8 @@ export class AcpAgent implements Agent {
 		this.#sessionCursors = typeof requestedCursors === "object" && requestedCursors !== null;
 		const requestedCompaction: unknown = params.clientCapabilities?.session?.compaction;
 		this.#sessionCompaction = typeof requestedCompaction === "object" && requestedCompaction !== null;
+		const requestedSubagents: unknown = params.clientCapabilities?.subagents;
+		this.#subagents = typeof requestedSubagents === "object" && requestedSubagents !== null;
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -2630,7 +2642,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, ...host } = normalizeCreatedAcpSession(
 			await this.#openSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 				agentTurns: this.#agentTurns,
@@ -2642,7 +2654,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#registerPreparedSession(session, mcpServers, host);
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -2697,7 +2709,7 @@ export class AcpAgent implements Agent {
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, ...host } = normalizeCreatedAcpSession(
 			await this.#openSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 				agentTurns: this.#agentTurns,
@@ -2717,7 +2729,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		return await this.#registerPreparedSession(session, params.mcpServers ?? [], host);
 	}
 
 	async #openStoredSession(
@@ -2726,7 +2738,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, ...host } = normalizeCreatedAcpSession(
 			await this.#openSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 				agentTurns: this.#agentTurns,
@@ -2742,7 +2754,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(session, mcpServers, host, protocolSessionId);
 	}
 
 	/** Holds `work` in {@link #closesInFlight} until it settles. */
@@ -2758,10 +2770,10 @@ export class AcpAgent implements Agent {
 	async #registerPreparedSession(
 		session: AgentSession,
 		mcpServers: McpServer[],
-		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
+		host: AcpSessionHost,
 		protocolSessionId = session.sessionId,
 	): Promise<ManagedSessionRecord> {
-		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
+		const record = this.#createManagedSessionRecord(session, host.setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => {
 			this.#rememberHandleSession(record);
@@ -2807,9 +2819,23 @@ export class AcpAgent implements Agent {
 			const unsubscribeJobs = agentTurns
 				? session.subscribeWakeState(() => this.#sendBackgroundJobs(record))
 				: undefined;
+			const subagents =
+				this.#subagents && host.subagentEventBus
+					? new AcpSubagents(host.subagentEventBus, {
+							sessionId: record.protocolSessionId,
+							usedIds: this.#subagentIds,
+							send: params => this.#sendLifetimeNotification(record, { method: "session/update", params }),
+							mapping: () => ({
+								agentMessageCalls: this.#agentMessageCalls,
+								cwd: record.session.sessionManager.getCwd(),
+								resolveImageData: data => resolveImageDataSync(this.#blobs, data),
+							}),
+						})
+					: undefined;
 			record.lifetimeUnsubscribe = () => {
 				unsubscribeEvents();
 				unsubscribeJobs?.();
+				subagents?.dispose();
 			};
 			record.persistenceUnsubscribe = this.#observePersistence(record);
 			await this.#configureExtensions(record);
@@ -2984,7 +3010,12 @@ export class AcpAgent implements Agent {
 				? this.#connection.sessionUpdate(notification.params)
 				: this.#connection.extNotification(notification.method, notification.params);
 		if (notification.method === "_omp/session/persistence") record.persistenceDelivery = delivery;
-		this.#trackLifetimeDelivery(record, notification.method, delivery);
+		// A turn ends once its deliveries are out. The lines of a subagent are no part of it, and can go on without a pause.
+		const turn =
+			notification.method === "session/update" && notification.params.sessionId !== record.protocolSessionId
+				? null
+				: undefined;
+		this.#trackLifetimeDelivery(record, notification.method, delivery, turn);
 	}
 
 	/**
@@ -3097,8 +3128,13 @@ export class AcpAgent implements Agent {
 		);
 	}
 
-	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
-		const turn = record.promptTurn;
+	/** @param turn The turn that ends only once `delivery` is out: the present one, or `null` for none. */
+	#trackLifetimeDelivery(
+		record: ManagedSessionRecord,
+		eventType: string,
+		delivery: Promise<void>,
+		turn: PromptTurnState | null | undefined = record.promptTurn,
+	): void {
 		turn?.promptEventHandlers.add(delivery);
 		void delivery.then(
 			() => {

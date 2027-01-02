@@ -59,8 +59,15 @@ import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import {
+	type SubagentLifecyclePayload,
+	TASK_SUBAGENT_EVENT_CHANNEL,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
@@ -216,6 +223,8 @@ class FakeAgentSession {
 	planProposalHandler: PlanProposalHandler | undefined;
 	planReferencePath: string | undefined;
 	todoPhases: TodoPhase[] = [];
+	/** Carries the frames of the agents this session starts, as its `createAgentSession` result names it. */
+	readonly subagentEventBus = new EventBus();
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: (() => Promise<boolean>) | undefined;
@@ -705,7 +714,11 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		sessions.push(session);
 		setToolUIContextSpies.push(setToolUIContext);
 		sessionFactoryOptions.push(factoryOptions);
-		return { session: session as unknown as AgentSession, setToolUIContext };
+		return {
+			session: session as unknown as AgentSession,
+			setToolUIContext,
+			subagentEventBus: session.subagentEventBus,
+		};
 	};
 
 	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession, options.agentOptions);
@@ -1626,6 +1639,197 @@ describe("ACP agent", () => {
 		session.emit({ type: "manual_compaction_start" }, { type: "manual_compaction_end", result, aborted: false });
 		await Promise.resolve();
 		expect(updatesOf(harness, "compaction_update", sessionId)).toEqual([]);
+	});
+
+	describe("the subagents of a session", () => {
+		const ASKS: ClientCapabilities = { subagents: {} };
+		const started = (id: string, parentToolCallId?: string): SubagentLifecyclePayload => ({
+			id,
+			agent: "task",
+			agentSource: "bundled",
+			status: "started",
+			index: 0,
+			...(parentToolCallId ? { parentToolCallId } : {}),
+		});
+		const progress = (id: string, toolCount: number, description?: string) => ({
+			index: 0,
+			agent: "task",
+			agentSource: "bundled",
+			task: "Complete assignment thoroughly:\n\nCount the birds.\nReport the number.",
+			assignment: "Count the birds.\nReport the number.",
+			progress: { id, toolCount, ...(description ? { description } : {}) },
+		});
+		type SubagentUpdate = Extract<SessionUpdate, { sessionUpdate: "subagent_update" }>;
+		const announced = (
+			sessionId: string,
+			toolCount: number,
+			state: SubagentUpdate["state"],
+			more: Pick<SubagentUpdate, "title"> = {},
+		): SubagentUpdate => ({
+			sessionUpdate: "subagent_update",
+			sessionId,
+			description: "task",
+			state,
+			_meta: { omp: { toolCallId: "toolu_task", toolCount } },
+			...more,
+		});
+		const RUNNING = { state: "running" } as const;
+
+		/** One whole run of the agent `id`, as its frames come on the bus of the session that started it. */
+		const run = (session: FakeAgentSession, id: string) => {
+			const bus = session.subagentEventBus;
+			const event = (payload: object) => bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, { id, event: payload });
+			const call = { toolCallId: "toolu_count", toolName: "bash", args: { command: "count birds" } };
+			const reply = makeAssistantMessage("There are 12.");
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, started(id, "toolu_task"));
+			bus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progress(id, 0));
+			bus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progress(id, 0));
+			event({ type: "tool_execution_start", ...call });
+			bus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, progress(id, 1, "Bird count"));
+			event({
+				type: "tool_execution_end",
+				...call,
+				isError: false,
+				result: { content: [{ type: "text", text: "12" }] },
+			});
+			event({ type: "message_start", message: reply });
+			event(textDelta(reply, "There are "));
+			event(textDelta(reply, "12."));
+			event({ type: "message_end", message: reply });
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { ...started(id, "toolu_task"), status: "completed" });
+		};
+
+		it("sends a client that asks each subagent and its conversation under a session ID of its own", async () => {
+			const { harness, sessionId, session } = await openWithFakeTimers({ clientCapabilities: ASKS });
+			run(session, "WildTuna");
+
+			const title = { title: "Count the birds." };
+			expect(updatesOf(harness, "subagent_update", sessionId)).toEqual([
+				announced("WildTuna", 0, RUNNING),
+				announced("WildTuna", 0, RUNNING, title),
+				announced("WildTuna", 1, RUNNING, { title: "Bird count" }),
+				announced("WildTuna", 1, { state: "idle", stopReason: "end_turn" }, { title: "Bird count" }),
+			]);
+			const own = harness.updates.filter(sent => sent.sessionId === "WildTuna").map(({ update }) => update);
+			expect(own.map(update => update.sessionUpdate)).toEqual([
+				"session_message",
+				"tool_call",
+				"tool_call_update",
+				"agent_message_chunk",
+				"agent_message_chunk",
+			]);
+			expect(own[0]).toEqual({
+				sessionUpdate: "session_message",
+				messageId: expect.any(String),
+				senderSessionId: sessionId,
+				recipientSessionId: "WildTuna",
+				content: [{ type: "text", text: "Count the birds.\nReport the number." }],
+			});
+			// The whole reply once, as one message.
+			expect(chunkTexts(harness, "WildTuna")).toEqual(["There are ", "12."]);
+			expect(new Set(own.slice(-2).map(getChunkMessageId)).size).toBe(1);
+			// The client knows the subagent before it gets a line of it.
+			expect(harness.updates.findIndex(sent => sent.sessionId === "WildTuna")).toBeGreaterThan(
+				harness.updates.findIndex(({ update }) => update.sessionUpdate === "subagent_update"),
+			);
+			expectAcpNotifications(harness.updates);
+		});
+
+		it("sends any other client nothing of a subagent", async () => {
+			const { harness, session } = await openWithFakeTimers();
+			const from = harness.updates.length;
+			run(session, "WildTuna");
+			expect(harness.updates.slice(from)).toEqual([]);
+		});
+
+		it.each([
+			["aborted", "cancelled"],
+			["failed", "error"],
+		] as const)("ends a subagent that %s as %s, and its next run starts it again", async (status, stopReason) => {
+			const { harness, sessionId, session } = await openWithFakeTimers({ clientCapabilities: ASKS });
+			const lifecycle = (frame: object) =>
+				session.subagentEventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+					...started("WildTuna", "toolu_task"),
+					...frame,
+				});
+			lifecycle({});
+			lifecycle({ status });
+			lifecycle({});
+			expect(updatesOf(harness, "subagent_update", sessionId).map(({ state }) => state)).toEqual([
+				RUNNING,
+				{ state: "idle", stopReason },
+				RUNNING,
+			]);
+		});
+
+		it("sends the task and the words of a run that starts before the last one has told its end", async () => {
+			const { harness, sessionId, session } = await openWithFakeTimers({ clientCapabilities: ASKS });
+			const bus = session.subagentEventBus;
+			const works = (task: string) =>
+				bus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, { ...progress("WildTuna", 0), assignment: task });
+			for (const task of ["Count the birds.", "Count the nests too."]) {
+				bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, started("WildTuna", "toolu_task"));
+				works(task);
+			}
+			works("Count the birds.");
+			const reply = makeAssistantMessage("3 nests.");
+			for (const event of [
+				{ type: "message_start", message: reply },
+				textDelta(reply, "3 nests."),
+				{ type: "message_end", message: reply },
+			]) {
+				bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, { id: "WildTuna", event });
+			}
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { ...started("WildTuna", "toolu_task"), status: "completed" });
+
+			expect(updatesOf(harness, "session_message", "WildTuna").map(({ content }) => content)).toEqual([
+				[{ type: "text", text: "Count the birds." }],
+				[{ type: "text", text: "Count the nests too." }],
+			]);
+			expect(chunkTexts(harness, "WildTuna")).toEqual(["3 nests."]);
+			expect(updatesOf(harness, "subagent_update", sessionId).at(-1)?.state).toEqual({
+				state: "idle",
+				stopReason: "end_turn",
+			});
+		});
+
+		it("ends a turn while a line of a subagent is still on its way", async () => {
+			const stuck = Promise.withResolvers<void>();
+			const { harness, sessionId, session } = await openSession({
+				clientCapabilities: ASKS,
+				sessionUpdateHook: sent => (sent.sessionId === "WildTuna" ? stuck.promise : undefined),
+			});
+			scriptPrompt(session, () => {
+				run(session, "WildTuna");
+				session.finishTurn();
+			});
+			expect(await promptText(harness, sessionId, "count the birds")).toMatchObject({ stopReason: "end_turn" });
+			stuck.resolve();
+		});
+
+		it("gives the agents of two sessions with one name an ID each", async () => {
+			const { harness, session } = await openSession({ clientCapabilities: ASKS });
+			const other = await harness.agent.newSession({ cwd: harness.cwdB, mcpServers: [] });
+			await promptText(harness, session.sessionId, "start");
+			await promptText(harness, other.sessionId, "start");
+			run(session, "Reviewer");
+			run(harness.findSession(other.sessionId)!, "Reviewer");
+			const ids = updatesOf(harness, "subagent_update", other.sessionId).map(update => update.sessionId);
+			expect(new Set(ids).size).toBe(1);
+			expect(ids[0]).not.toBe("Reviewer");
+			expect(chunkTexts(harness, ids[0])).toEqual(["There are ", "12."]);
+			expect(chunkTexts(harness, "Reviewer")).toEqual(["There are ", "12."]);
+		});
+
+		it("holds the lines of a subagent until the client knows the session", async () => {
+			const { harness, session, sessionId } = await openWithFakeTimers({ clientCapabilities: ASKS }, false);
+			run(session, "WildTuna");
+			expect(updatesOf(harness, "subagent_update")).toEqual([]);
+			expect(chunkTexts(harness)).toEqual([]);
+			await advanceBootstrapGuard();
+			expect(updatesOf(harness, "subagent_update", sessionId)).toHaveLength(4);
+			expect(chunkTexts(harness, "WildTuna")).toEqual(["There are ", "12."]);
+		});
 	});
 
 	describe("a command that goes on in the background", () => {

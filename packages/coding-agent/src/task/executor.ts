@@ -1691,6 +1691,11 @@ interface RunMonitorArgs {
 	completionProbe: boolean;
 	/** Fires each time a terminal `yield` is recorded for this run. */
 	onYieldAccepted?: () => void;
+	/**
+	 * Whether a newer run of this id has started. Observers know a run only by the id, so an older one that still
+	 * writes its result sends them nothing more: its end would read as the end of the new run.
+	 */
+	superseded?: () => boolean;
 }
 
 /**
@@ -1700,6 +1705,8 @@ interface RunMonitorArgs {
  */
 interface SubagentRunMonitor {
 	readonly progress: AgentProgress;
+	/** See {@link RunMonitorArgs.superseded}. */
+	superseded(): boolean;
 	/** Fires when the run was asked to stop (caller signal, timeout, budget, terminate). */
 	readonly abortSignal: AbortSignal;
 	readonly accumulatedUsage: Usage;
@@ -1831,6 +1838,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		softRequestBudgetNotice,
 		maxRuntimeMs,
 		completionProbe,
+		superseded = () => false,
 	} = args;
 	const startTime = Date.now();
 
@@ -2265,7 +2273,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
-		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
+		if (!superseded()) {
+			emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
+		}
 		lastProgressEmitMs = Date.now();
 		lastProgressCheckMs = lastProgressEmitMs;
 	};
@@ -3037,6 +3047,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	return {
+		superseded,
 		progress,
 		abortSignal,
 		accumulatedUsage,
@@ -3995,7 +4006,9 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			sessionFile: args.sessionFile,
 			index,
 		};
-		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+		if (!monitor.superseded()) {
+			emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+		}
 	}
 
 	return {
@@ -4412,7 +4425,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
+	/** The last turn that started: the one before it can still be writing its result. */
+	let latestTurn: symbol | undefined;
 	session.setIrcWakeTurnObserver(records => {
+		const turn = Symbol(id);
+		const superseded = () => latestTurn !== turn;
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
 		// and retry counters so this wake turn's guards see only its own state.
@@ -4530,8 +4547,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onProgress: progress => reportJobProgress?.(progress),
 			onToolResult: result => appendToolResult(tools, result),
 			onYieldAccepted: registerWakeJob,
+			superseded,
 		});
 
+		latestTurn = turn;
 		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 		turnMonitor.setActiveSession(session);
@@ -4642,7 +4661,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					id,
 					error: caught instanceof Error ? caught.message : String(caught),
 				});
-				lifecycle.emitFallbackSettled(aborted ? "aborted" : "failed", turnMonitor.progress.description);
+				if (!superseded()) {
+					lifecycle.emitFallbackSettled(aborted ? "aborted" : "failed", turnMonitor.progress.description);
+				}
 			} finally {
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.

@@ -154,6 +154,8 @@ export interface ClientCapabilities {
 	 * `compaction`: the client takes `compaction_update`, the start and the end of a compaction with its summary.
 	 */
 	session?: { cursors?: Record<string, unknown>; compaction?: Record<string, unknown> };
+	/** The client takes `subagent_update`, and the `session/update` notifications of the subagents it names. */
+	subagents?: Record<string, unknown>;
 	_meta?: Record<string, unknown>;
 }
 /** Implementation identity sent during initialization. */
@@ -357,6 +359,23 @@ export type SessionUpdate =
 			/** What the conversation begins with after the compaction, for the user to read. */
 			summary?: ContentBlock[];
 			error?: string;
+	  } & Meta)
+	| ({
+			/** Sent on the session of the client: names an agent it started, and how that agent stands. */
+			sessionUpdate: "subagent_update";
+			/** The session ID of the subagent in all messages. */
+			sessionId: SessionId;
+			title?: string;
+			description?: string;
+			state?: { state: "running" } | { state: "idle"; stopReason: "end_turn" | "cancelled" | "error" };
+	  } & Meta)
+	| ({
+			/** A message of one session to another, such as the task that an agent gives to a subagent. */
+			sessionUpdate: "session_message";
+			messageId: string;
+			senderSessionId: SessionId;
+			recipientSessionId: SessionId;
+			content: ContentBlock[];
 	  } & Meta);
 /** Notification containing a session update. */
 export interface SessionNotification extends Meta {

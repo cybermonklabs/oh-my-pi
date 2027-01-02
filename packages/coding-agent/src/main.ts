@@ -549,6 +549,7 @@ export async function submitInteractiveInput(
 interface AcpSessionHandle {
 	session: AgentSession;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	subagentEventBus: EventBus | undefined;
 }
 
 type AcpSessionFactory = (
@@ -672,7 +673,11 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			: undefined;
 		if (trustedExtensions) assertTrustedExtensionsLoaded(trustedExtensions.errors);
 		// Like every top-level session, it holds process-wide effects on its own project's settings until disposed.
-		const { session: nextSession, setToolUIContext } = await args.createSession({
+		const {
+			session: nextSession,
+			setToolUIContext,
+			subagentEventBus,
+		} = await args.createSession({
 			...nextOptions,
 			cwd,
 			sessionManager: nextSessionManager,
@@ -721,7 +726,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		}
-		return { session: nextSession, setToolUIContext };
+		return { session: nextSession, setToolUIContext, subagentEventBus };
 	};
 }
 
