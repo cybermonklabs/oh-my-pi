@@ -96,8 +96,6 @@ export interface RunDetails {
 	abandonedPriorRun: number | null;
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
-	/** The shell stopped delivering the harness's output before it ended, so the output and log lack its tail. */
-	outputIncomplete?: boolean;
 }
 
 /** Logged experiment result and updated baseline state. */

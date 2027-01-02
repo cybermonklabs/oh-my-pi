@@ -19,7 +19,6 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { LoopConditionConfig } from "./view-model/status-line/loop";
 import type { BashResult } from "../exec/bash-executor";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
-import { formatOutputIncompleteNotice } from "../tools/details/bash";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
@@ -145,14 +144,9 @@ export async function evaluateLoopCondition(
 	}
 
 	// Exit >1 (or a missing status) is the condition breaking, not answering.
-	// Incomplete output starts with the executor's notice; the diagnostic is
-	// the command's own first line after it, and the status names the cut.
-	const notice = result.outputIncomplete ? `[${formatOutputIncompleteNotice(exitCode)}]\n` : "";
-	const own = notice && result.output.startsWith(notice) ? result.output.slice(notice.length) : result.output;
-	const preview = previewOutput(own);
+	const preview = previewOutput(result.output);
 	const detail = preview ? `: ${preview}` : "";
-	const code = exitCode === undefined ? "no exit status" : `exit ${exitCode}`;
-	const status = result.outputIncomplete ? `${code}, output incomplete` : code;
+	const status = exitCode === undefined ? "no exit status" : `exit ${exitCode}`;
 	logger.warn("loop condition command failed", { command: condition.command, exitCode });
 	return {
 		kind: "error",

@@ -5,7 +5,6 @@ import { type } from "@oh-my-pi/omptype";
 import { formatBytes, procmgr } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { executeBash, sessionShellEnv } from "../../exec/bash-executor";
-import { formatOutputIncompleteNotice } from "../../tools/details/bash";
 import type { ToolDefinition } from "../../extensibility/extensions";
 
 import {
@@ -47,11 +46,6 @@ interface ProcessExecutionResult {
 	displayTruncation: TruncationResult;
 	metrics: Map<string, number>;
 	asi: ASIData | null;
-	/**
-	 * The shell stopped delivering the harness's output before it ended (`BashResult.outputIncomplete`), so the log
-	 * and previews lack its tail.
-	 */
-	outputIncomplete: boolean;
 }
 
 interface ProgressSnapshot {
@@ -196,7 +190,6 @@ export function createRunExperimentTool(
 				abandonedPriorRun,
 				truncation: llmTruncation.truncated ? llmTruncation : undefined,
 				fullOutputPath: execution.logPath,
-				...(execution.outputIncomplete ? { outputIncomplete: true } : {}),
 			};
 
 			runtime.lastRunSummary = {
@@ -341,7 +334,6 @@ async function executeProcess(opts: {
 			},
 			metrics,
 			asi,
-			outputIncomplete: result.outputIncomplete === true,
 		};
 	} finally {
 		if (progressTimer) clearInterval(progressTimer);
@@ -386,9 +378,6 @@ function buildRunText(details: RunDetails, outputPreview: string, bestMetric: nu
 		lines.push(`Parsed ASI keys: ${Object.keys(details.parsedAsi).join(", ")}`);
 	}
 	lines.push("");
-	// The previews come from the streamed chunks, which the executor's own notice is not part of; it is kept out of
-	// the metric scan too.
-	if (details.outputIncomplete) lines.push(`[${formatOutputIncompleteNotice(details.exitCode ?? undefined)}]`);
 	lines.push(outputPreview);
 	if (details.truncation && details.fullOutputPath) {
 		lines.push("");
