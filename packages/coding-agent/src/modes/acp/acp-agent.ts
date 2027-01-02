@@ -103,9 +103,10 @@ import {
 	type SessionPageCursor,
 	type SessionInfo as StoredSessionInfo,
 } from "../../session/session-listing";
-import { SessionManager } from "../../session/session-manager";
+import { SessionManager, SessionPersistenceIndeterminateError } from "../../session/session-manager";
 import { loadPinnedSessionIds } from "../../session/session-pins";
 import { defaultSessionStorage } from "../../session/session-storage";
+import { serverSqlState } from "../../session/session-storage-config";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
@@ -477,6 +478,21 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 		}
 	}
 	return "steering";
+}
+
+/** A code a client may be told: letters, digits and `_`, as in `ENOSPC`, `SQLITE_READONLY`, a SQLSTATE or a class name. */
+const WIRE_ERROR_CODE = /^[A-Za-z0-9_]{1,64}$/;
+
+/**
+ * What a client hears of a write the store refused: the store's code (`ENOSPC`, a server's SQLSTATE), else the name of
+ * the error's class. Never its message: a database client can put its connection string there, a file store a path.
+ * An indeterminate failure is named by the write that started it.
+ */
+function persistenceErrorCode(error: Error): string {
+	const cause = error instanceof SessionPersistenceIndeterminateError ? error.operationError : error;
+	const code = serverSqlState(cause) ?? ("code" in cause ? cause.code : undefined);
+	if (typeof code === "string" && WIRE_ERROR_CODE.test(code)) return code;
+	return WIRE_ERROR_CODE.test(cause.name) ? cause.name : "Error";
 }
 
 type AcpLifetimeNotification = {
@@ -2688,7 +2704,7 @@ export class AcpAgent implements Agent {
 			});
 		// Subscribed only now, so a failure from before the client knew the session is replayed to it here.
 		const unsubscribeFailures = record.session.sessionManager.onPersistenceError((error, since) =>
-			persistence({ failed: true, error: error.message, since }),
+			persistence({ failed: true, error: persistenceErrorCode(error), since }),
 		);
 		const unsubscribeRecoveries = record.session.sessionManager.onPersistenceRecovered(() =>
 			persistence({ failed: false }),

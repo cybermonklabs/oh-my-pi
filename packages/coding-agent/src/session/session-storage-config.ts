@@ -170,7 +170,7 @@ const SQLSTATE = /^[0-9A-Z]{5}$/;
  * refuses for now (PostgreSQL 57P03, starting up; 53300, no connection slot
  * left) from one that will keep refusing (28P01, a password it rejects).
  */
-function serverSqlState(error: Error): string | undefined {
+export function serverSqlState(error: Error): string | undefined {
 	const state =
 		error instanceof SQL.PostgresError ? error.errno : error instanceof SQL.MySQLError ? error.sqlState : undefined;
 	return state !== undefined && SQLSTATE.test(state) ? state : undefined;
