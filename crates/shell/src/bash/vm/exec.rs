@@ -10288,7 +10288,7 @@ pub fn zsh_loop_count(vp: &Vproc) -> u32 {
 			FrameKind::Function { .. }
 				| FrameKind::NoFork
 				| FrameKind::Stage
-				| FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Trap { .. }, .. }
+				| FrameKind::Script { what: ScriptKind::Eval, .. }
 		) {
 			break;
 		}
