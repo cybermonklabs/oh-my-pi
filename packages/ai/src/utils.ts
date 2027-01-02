@@ -856,13 +856,18 @@ export function resolveCacheRetention(
 }
 
 /**
- * Session whose prompt cache a fork or side request routes to. With caching
- * disabled the request keeps its own route.
+ * Session a request's routing headers name. A fork or side request routes to
+ * the session whose prompt cache it reads; with caching disabled it keeps its
+ * own route. A request made for another session (`ownerSessionId`) and with no
+ * cache route names that session whatever the retention: that attributes the
+ * request, it reads no cache.
  */
 export function resolveCacheAffinitySessionId(
-	options: Pick<StreamOptions, "cacheAffinitySessionId" | "parentSessionId" | "cacheRetention"> | undefined,
+	options:
+		| Pick<StreamOptions, "cacheAffinitySessionId" | "parentSessionId" | "cacheRetention" | "ownerSessionId">
+		| undefined,
 ): string | undefined {
 	const route = options?.cacheAffinitySessionId ?? options?.parentSessionId;
-	if (!route || resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
-	return route;
+	if (route && resolveCacheRetention(options?.cacheRetention) !== "none") return route;
+	return options?.ownerSessionId;
 }

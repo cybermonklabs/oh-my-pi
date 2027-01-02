@@ -523,6 +523,8 @@ async function executeCompletion(
 					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
 					signal,
 					beforeDispatch: agentPauseGate.userPauseHold(signal),
+					// The gateway records the call under the calling session, whatever scope the caller runs in.
+					ownerSessionId: session.getSessionId?.() ?? undefined,
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,

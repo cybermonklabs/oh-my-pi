@@ -61,7 +61,7 @@ export interface SideRequest {
 	maxTokens: number;
 	toolChoice?: ToolChoice;
 	temperature?: number;
-	/** Provider-side routing id of the request's stream, when it should not share the session's own. */
+	/** Provider-side id of the request's stream, when its provider state should not share the session's own; session headers still name the session. */
 	routingSessionId?: string;
 	/** Telemetry kind of the request (`job_widget`, `job_caption`, `step_summary`). */
 	oneshotKind: string;
@@ -137,6 +137,8 @@ export async function completeSideRequest(
 			apiKey: modelRegistry.resolver(model, sessionId),
 			signal,
 			sessionId: request.routingSessionId,
+			// The gateway records the request under the session it is made for; its provider state keeps its own id.
+			ownerSessionId: sessionId,
 			// Side requests are formatting work; a forced tool call also rules out thinking on some providers.
 			disableReasoning: true,
 			maxTokens: request.maxTokens,

@@ -856,6 +856,15 @@ export interface StreamOptions {
 	/** Cache route of an independent fork. Unlike parentSessionId this never inherits request controls. */
 	cacheAffinitySessionId?: string;
 	/**
+	 * The session a request is made for when its `sessionId` is not that session's (a one-shot: a hint
+	 * compression, a caption, an image question; a side turn under its own id). Session routing and attribution
+	 * headers carry it, so a gateway records the request under that session; provider state, prompt-cache keys and
+	 * keepalives stay under the request's own `sessionId`, apart from the session's. A cache route
+	 * (`cacheAffinitySessionId`, `parentSessionId`) wins for routing headers. Unset on a request with no
+	 * `sessionId`: the owner the model-call scope names (`ModelCallScope`), if any.
+	 */
+	ownerSessionId?: string;
+	/**
 	 * OpenAI GPT-5.6+ prompt-cache policy. Ignored by providers that do not
 	 * support explicit OpenAI cache breakpoints; explicit mode fails locally on
 	 * incompatible OpenAI-compatible endpoints.

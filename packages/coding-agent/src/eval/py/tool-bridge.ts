@@ -7,6 +7,7 @@
  * current execution and forwards to the same `callSessionTool` implementation
  * the JavaScript bridge uses.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
 import type { FileChange } from "../../tools/file-changes";
@@ -52,7 +53,16 @@ interface BridgeServer {
 	stop: () => Promise<void>;
 }
 
-const registrations = new Map<string, PyToolBridgeEntry>();
+interface BridgeRegistration {
+	readonly entry: PyToolBridgeEntry;
+	/**
+	 * Runs a bridged call in the async context the execution registered from, not the server's: the one server
+	 * starts inside whichever session first ran Python, and a call must keep its own session's model-call scope.
+	 */
+	readonly inContext: <R>(fn: () => R) => R;
+}
+
+const registrations = new Map<string, BridgeRegistration>();
 let serverPromise: Promise<BridgeServer> | null = null;
 
 function markExpectedBridgeShutdownError(error: unknown): error is Error {
@@ -150,8 +160,8 @@ async function startServer(): Promise<BridgeServer> {
 				return Response.json({ ok: false, error: "Missing session/run/name" }, { status: 400 });
 			}
 			const registrationKey = bridgeRegistrationKey(sessionId, runId);
-			const entry = registrations.get(registrationKey) ?? registrations.get(sessionId);
-			if (!entry) {
+			const registration = registrations.get(registrationKey) ?? registrations.get(sessionId);
+			if (!registration) {
 				return Response.json(
 					{ ok: false, error: `No active Python tool bridge session: ${registrationKey}` },
 					{ status: 200 },
@@ -159,7 +169,9 @@ async function startServer(): Promise<BridgeServer> {
 			}
 
 			try {
-				const value = await callSessionToolPromptOnAbort(name, body.args, entry);
+				const value = await registration.inContext(() =>
+					callSessionToolPromptOnAbort(name, body.args, registration.entry),
+				);
 				return Response.json({ ok: true, value });
 			} catch (err) {
 				return Response.json({
@@ -225,9 +237,10 @@ function bridgeRegistrationKey(sessionId: string, runId: string): string {
 
 export function registerPyToolBridge(sessionId: string, runId: string, entry: PyToolBridgeEntry): () => void {
 	const key = bridgeRegistrationKey(sessionId, runId);
-	registrations.set(key, entry);
+	const registration: BridgeRegistration = { entry, inContext: AsyncLocalStorage.snapshot() };
+	registrations.set(key, registration);
 	return () => {
-		if (registrations.get(key) === entry) {
+		if (registrations.get(key) === registration) {
 			registrations.delete(key);
 		}
 	};

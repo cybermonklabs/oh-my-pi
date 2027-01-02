@@ -25,8 +25,9 @@ export interface InferenceHeaderOptions {
 	protocol: "anthropic" | "google" | "openai";
 	sessionId?: string;
 	/**
-	 * Session the request routes under for prompt-cache affinity
-	 * (`resolveCacheAffinitySessionId`). Routing headers (`session-id`,
+	 * Session the request routes under (`resolveCacheAffinitySessionId`): the
+	 * session whose prompt cache a fork or side request reads, else the session
+	 * a one-shot is made for (`ownerSessionId`). Routing headers (`session-id`,
 	 * `x-session-id`, `x-opencode-session`, `X-Claude-Code-Session-Id`) carry it;
 	 * identity headers keep {@link sessionId}. Unset routes by {@link sessionId}.
 	 */

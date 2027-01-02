@@ -103,6 +103,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import {
 	type Effort,
+	type ModelCallScope,
 	runInModelCallScope,
 	SERVICE_TIER_UNAVAILABLE_FEATURE,
 	serviceTierFamily,
@@ -2709,8 +2710,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Where the route hook writes the refusal stop it ends a run with, for the triggered turn that started the run. */
 	#runRefusalWatch: { stop?: AgentRouteStop } | undefined;
 	readonly #router: ModelRouter;
-	/** The scope of this session's model calls: its cooldown guard judges them, and no other session's does. */
-	readonly #modelCallScope: object = {};
+	/**
+	 * The scope of this session's model calls: its cooldown guard judges them, and no other session's does. A call
+	 * inside it with no session id of its own (a one-shot) names this session in its session headers.
+	 */
+	readonly #modelCallScope: ModelCallScope = { ownerSessionId: () => this.sessionId };
 	/**
 	 * Only a choice writes it: a person's, a setting's, an extension's, prewalk's, a context promotion's, a restore's, a
 	 * host's own write to the agent ({@link requestedModel}).
@@ -25091,6 +25095,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Cache affinity and request controls (OpenAI effort updates) follow the main
 				// conversation, so the side request keeps its cached prefix.
 				parentSessionId,
+				// The gateway records it under the main conversation's session.
+				ownerSessionId: parentSessionId,
 				promptCacheKey: this.sidePromptCacheKey(model),
 				preferWebsockets: resolveWebsocketPreference(this.settings, model),
 				serviceTier: this.#models.effectiveServiceTier(model),

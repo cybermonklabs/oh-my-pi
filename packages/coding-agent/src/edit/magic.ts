@@ -418,6 +418,8 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						// The credential stays sticky to the calling conversation.
 						apiKey: registry.resolver(model, sessionId),
 						sessionId: section.sessionId,
+						// The gateway records it under the calling conversation; the section keeps its own provider state.
+						ownerSessionId: sessionId,
 						providerSessionState: section.providerSessionState,
 						preferWebsockets: resolveWebsocketPreference(session.settings, model),
 						maxTokens: ceiling,

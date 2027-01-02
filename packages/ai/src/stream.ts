@@ -40,7 +40,7 @@ import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
-import { heldModelCall } from "./model-call-guard";
+import { heldModelCall, modelCallScopeOwner } from "./model-call-guard";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { mergeHeaders } from "./providers/anthropic-headers";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
@@ -907,9 +907,17 @@ function emitBufferedEvents(stream: AssistantMessageEventStream, events: Assista
 		stream.push(event);
 	}
 }
+/**
+ * Gives a request with no session id a fresh one for provider state, and names the session it is made for
+ * (`ownerSessionId`, else the model-call scope's) so its session headers attribute it there.
+ */
 function withInferenceSessionId(options?: SimpleStreamOptions): SimpleStreamOptions {
 	if (options?.sessionId) return options;
-	return { ...options, sessionId: crypto.randomUUID() };
+	return {
+		...options,
+		sessionId: crypto.randomUUID(),
+		ownerSessionId: options?.ownerSessionId ?? modelCallScopeOwner(),
+	};
 }
 
 type SamplingOptions = Pick<
@@ -1768,6 +1776,7 @@ function mapOptionsForApi<TApi extends Api>(
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
 		cacheAffinitySessionId: options?.cacheAffinitySessionId,
+		ownerSessionId: options?.ownerSessionId,
 		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
 		codexSseMaxAttempts: options?.codexSseMaxAttempts,
