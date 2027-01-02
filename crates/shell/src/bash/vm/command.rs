@@ -4179,11 +4179,11 @@ pub fn define_autoloaded(
 }
 
 /// The compiled body of function `name` (unit `unit_id`, defined in
-/// `mode`): from the engine or the store, else recompiled from its
+/// `mode`): from the engine or the store, else lowered again from its
 /// canonical text; `None` when neither works.
 fn load_body(
 	k: &mut Kernel,
-	vp: &Vproc,
+	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	name: &[u8],
 	unit_id: crate::bash::ids::UnitId,
@@ -4205,26 +4205,50 @@ fn load_body(
 			return Ok(Some(u));
 		},
 		Err(crate::bash::RestoreError::Store(err)) => return Err(err),
-		// Missing or unusable blob: fall back to the canonical text.
+		// Missing or unusable blob, or one another IR version lowered
+		// (`RestoreError::StaleUnit`, `UnversionedUnit`): fall back to the
+		// canonical text.
 		Err(_) => {},
 	}
-	// Neither compiled in this engine nor in the store (an imported
-	// function): recompile the canonical text (`FuncEnter` reads the clock
-	// after it).
+	// Neither compiled in this engine nor usable in the store (an imported
+	// function, a store an older engine wrote): recompile the canonical
+	// text (`FuncEnter` reads the clock after it).
 	k.clock_stale();
-	let source = match state::record(cx.store, vp, Key::Func(BStr::new(name)))? {
-		Some(Record::Func { source, .. }) => (**source).clone(),
-		_ => BString::default(),
+	let mut rec = state::record(cx.store, vp, Key::Func(BStr::new(name)))?.cloned();
+	let (source, sticky) = match &rec {
+		Some(Record::Func { source, sticky, .. }) => ((**source).clone(), sticky.clone()),
+		_ => (BString::default(), None),
 	};
-	let feat = if mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		crate::bash::syntax::Features::ZSH
-	} else {
-		crate::bash::syntax::Features::NONE
+	// The text parses as printed: a bash function's extended globs whatever
+	// `extglob` is now (they lex only where they would be syntax errors
+	// without it), a zsh function's under its sticky emulation's options
+	// (as its autoloaded file would), else zsh's defaults.
+	let feat = match sticky.as_deref() {
+		_ if mode.dialect() != crate::bash::ids::Dialect::Zsh => {
+			crate::bash::syntax::Features::EXTGLOB
+		},
+		Some(s) => super::mode::sticky_features(&mut k.root, cx.store, vp, s)?,
+		None => crate::bash::syntax::Features::ZSH,
 	};
 	let Some(f) = ir::function_from_source(&source, mode, feat) else {
 		return Ok(None);
 	};
+	// Once: the body keeps the id its text gives it (the engine caches a
+	// unit by what it was lowered from), the record names that id from now
+	// on, and its blob, stamped with this IR version, is written at once:
+	// the next call finds it in the engine, a restore in the store. Its
+	// lines are the canonical text's, not the definition's: `LINENO`
+	// counts from the text's first line, and `declare -F` under `extdebug`
+	// finds no line while the record names the unusable unit.
 	let unit = k.engine.intern(Arc::unwrap_or_clone(f.body));
+	k.written.remove(&unit.id);
+	k.persist_unit(cx.store, &unit);
+	if let Some(Record::Func { unit: id, .. }) = rec.as_mut()
+		&& *id != unit.id
+	{
+		*id = unit.id;
+		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Func(BString::from(name)), rec);
+	}
 	exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 	Ok(Some(unit))
 }

@@ -74,6 +74,24 @@ pub enum RestoreError {
 		#[source]
 		source: postcard::Error,
 	},
+	/// A unit blob another IR version lowered (`found`, the version the
+	/// blob names). Its code is never run: a function's caller lowers the
+	/// function again from its text; frames that reference it are another
+	/// build's (retry with `RestoreOpts { drop_frames: true }`).
+	#[error("unit {unit} was lowered under IR version {found}, not {}", crate::bash::ir::IR_VERSION)]
+	StaleUnit {
+		/// The unit.
+		unit:  UnitId,
+		/// The IR version its blob names.
+		found: u32,
+	},
+	/// A unit blob that names no IR version: written before blobs carried
+	/// it, or damaged in its first bytes. Handled as [`Self::StaleUnit`].
+	#[error("unit {unit} names no IR version")]
+	UnversionedUnit {
+		/// The unit.
+		unit: UnitId,
+	},
 	/// The host refused the OS disposition of a trapped or ignored signal
 	/// ([`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)).
 	#[error("could not restore the trap of SIG{sig}")]

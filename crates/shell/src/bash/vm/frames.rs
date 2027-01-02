@@ -60,9 +60,23 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 50;
+pub const FRAMES_VERSION: u32 = 74;
 
 const MAGIC: [u8; 4] = *b"OBF1";
+
+/// The head of a unit blob ([`unit_blob`]): this magic, then the
+/// [`IR_VERSION`] the unit was lowered under (`u32`, little-endian). Frames
+/// name units by id, so a change to this head raises [`FRAMES_VERSION`].
+const UNIT_MAGIC: [u8; 4] = *b"OBU1";
+
+/// `unit`'s blob ([`BlobSlot::Unit`]) appended to `buf`: [`UNIT_MAGIC`],
+/// this engine's [`IR_VERSION`], then the unit. [`load_unit`] serves a blob
+/// only when the version is its own.
+pub(crate) fn unit_blob(unit: &Unit, mut buf: Vec<u8>) -> postcard::Result<Vec<u8>> {
+	buf.extend_from_slice(&UNIT_MAGIC);
+	buf.extend_from_slice(&IR_VERSION.to_le_bytes());
+	postcard::to_extend(unit, buf)
+}
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -614,7 +628,7 @@ impl Shell {
 			if !self.k.written.contains(&id)
 				&& let Some(unit) = self.k.engine.cached(&id)
 			{
-				let bytes = postcard::to_stdvec(&*unit).map_err(ExtError::Encode)?;
+				let bytes = unit_blob(&unit, Vec::new()).map_err(ExtError::Encode)?;
 				cx.store.put_blob(BlobSlot::Unit(id), &bytes)?;
 				self.k.note_written(id);
 				report.units_written += 1;
@@ -626,11 +640,14 @@ impl Shell {
 		for (p, diff) in self.procs.iter_mut().zip(&mut diffs) {
 			let mut frames = Vec::with_capacity(p.frames.len());
 			for f in &mut p.frames {
+				// Marked written once the write succeeded: a retry after a
+				// failed write writes the blob again.
 				if let Some(unit) = &f.unit
-					&& self.k.note_written(unit.id)
+					&& !self.k.written.contains(&unit.id)
 				{
-					let bytes = postcard::to_stdvec(&**unit).map_err(ExtError::Encode)?;
+					let bytes = unit_blob(unit, Vec::new()).map_err(ExtError::Encode)?;
 					cx.store.put_blob(BlobSlot::Unit(unit.id), &bytes)?;
+					self.k.note_written(unit.id);
 					report.units_written += 1;
 				}
 				let scratch = f
@@ -693,9 +710,10 @@ impl Shell {
 			runs.extend(p.runs.iter().map(|r| r.id));
 			let command = match &p.command {
 				Some((unit, node)) => {
-					if self.k.note_written(unit.id) {
-						let bytes = postcard::to_stdvec(&**unit).map_err(ExtError::Encode)?;
+					if !self.k.written.contains(&unit.id) {
+						let bytes = unit_blob(unit, Vec::new()).map_err(ExtError::Encode)?;
 						cx.store.put_blob(BlobSlot::Unit(unit.id), &bytes)?;
+						self.k.note_written(unit.id);
 						report.units_written += 1;
 					}
 					Some((unit.id, *node))
@@ -1458,7 +1476,21 @@ pub fn load_unit(
 	let bytes = store
 		.get_blob(BlobSlot::Unit(id))?
 		.ok_or(RestoreError::MissingUnit { unit: id })?;
-	let unit: Unit = postcard::from_bytes(&bytes)
+	// A unit another IR version lowered is never run, whatever it decodes
+	// to (its id keeps that version's hash): a function's caller lowers it
+	// again from its text. A blob that names no version was written before
+	// blobs carried one, by an engine whose IR is unknown.
+	let body = match bytes.split_first_chunk::<8>() {
+		Some((&[m0, m1, m2, m3, v0, v1, v2, v3], body)) if [m0, m1, m2, m3] == UNIT_MAGIC => {
+			let ir = u32::from_le_bytes([v0, v1, v2, v3]);
+			if ir != IR_VERSION {
+				return Err(RestoreError::StaleUnit { unit: id, found: ir });
+			}
+			body
+		},
+		_ => return Err(RestoreError::UnversionedUnit { unit: id }),
+	};
+	let unit: Unit = postcard::from_bytes(body)
 		.map_err(|source| RestoreError::CorruptUnit { unit: id, source })?;
 	if unit.id != id || !valid(&unit) {
 		return Err(RestoreError::InvalidUnit { unit: id });
@@ -1635,8 +1667,9 @@ mod tests {
 	use super::{FRAMES_VERSION, FdImager, FdRebuild, Header, IR_VERSION, MAGIC, check};
 	use crate::{
 		bash::{
-			Budget, Cx, Engine, EngineConfig, Incompatibility, MemStore, RestoreError, RestoreOpts,
-			Script, Shell, StateStore, Step, fd::FdRef, mem::MemObj, store::BlobSlot,
+			Budget, Cx, Engine, EngineConfig, Incompatibility, MemStore, ModeId, RestoreError,
+			RestoreOpts, Script, Shell, StateStore, Step, UnitId, fd::FdRef, ir::function_from_source,
+			mem::MemObj, store::BlobSlot, syntax::Features,
 		},
 		testkit::{
 			FakeHost,
@@ -1662,6 +1695,42 @@ mod tests {
 			check(&header(IR_VERSION - 1, FRAMES_VERSION)),
 			Err(Incompatibility::IrVersion { found: IR_VERSION - 1, expected: IR_VERSION })
 		);
+	}
+
+	/// A unit blob's head is read before its unit: another IR version's, or
+	/// none, is refused whatever follows (here, bytes that do not decode);
+	/// this version's is decoded. A blob without the head whose unit id
+	/// starts as the head does is not taken for this version's either.
+	#[test]
+	fn a_unit_blobs_version_is_read_before_its_unit() {
+		let load = |id: UnitId, bytes: &[u8]| {
+			let mut store = MemStore::new();
+			store.put_blob(BlobSlot::Unit(id), bytes).unwrap();
+			super::load_unit(&Engine::new(EngineConfig::default()), &mut store, id, false).err()
+		};
+		let id = UnitId([7; 32]);
+		let junk = [0xff_u8; 40];
+		let head = |ir: u32| [&super::UNIT_MAGIC[..], &ir.to_le_bytes(), &junk].concat();
+		for ir in [IR_VERSION - 1, IR_VERSION + 1] {
+			let err = load(id, &head(ir));
+			assert!(
+				matches!(err, Some(RestoreError::StaleUnit { found, .. }) if found == ir),
+				"{ir}: {err:?}"
+			);
+		}
+		for bytes in [&junk[..], &head(IR_VERSION)[..7]] {
+			let err = load(id, bytes);
+			assert!(matches!(err, Some(RestoreError::UnversionedUnit { .. })), "{err:?}");
+		}
+		let err = load(id, &head(IR_VERSION));
+		assert!(matches!(err, Some(RestoreError::CorruptUnit { .. })), "{err:?}");
+		let f = function_from_source(b"f() { echo x; }", ModeId::Bash, Features::NONE).unwrap();
+		let mut unit = std::sync::Arc::unwrap_or_clone(f.body);
+		let mut like = [0_u8; 32];
+		like[..8].copy_from_slice(&head(IR_VERSION)[..8]);
+		unit.id = UnitId(like);
+		let err = load(unit.id, &postcard::to_stdvec(&unit).unwrap());
+		assert!(err.is_some(), "an unversioned blob is never served");
 	}
 
 	#[test]
