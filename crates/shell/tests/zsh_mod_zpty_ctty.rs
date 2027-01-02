@@ -70,6 +70,90 @@ fn zsh_in(dir: &Path, env: &[(&str, &str)], script: &str) -> (String, String, i3
 	)
 }
 
+/// Diagnostic: as [`zsh_in`], bounded at 20 s; at the bound, panic with the
+/// steps the script reached (`$DIAGF`), its output so far and the state of
+/// every process under it.
+fn zsh_in_diag(dir: &Path, env: &[(&str, &str)], script: &str) -> (String, String, i32) {
+	use std::time::{Duration, Instant};
+	let mut cmd = obash();
+	let outp = dir.join("diag.out");
+	let errp = dir.join("diag.err");
+	let steps = dir.join("diag.steps");
+	cmd.arg0("zsh")
+		.args(["-f", "-c", script])
+		.env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+		.env("DIAGF", &steps)
+		.stdin(std::process::Stdio::null())
+		.stdout(fs::File::create(&outp).expect("out"))
+		.stderr(fs::File::create(&errp).expect("err"));
+	for (name, value) in env {
+		cmd.env(name, value);
+	}
+	let mut child = cmd.spawn().expect("spawn");
+	let start = Instant::now();
+	let read = |p: &Path| fs::read_to_string(p).unwrap_or_default();
+	loop {
+		if let Some(st) = child.try_wait().expect("wait") {
+			return (read(&outp), read(&errp), st.code().unwrap_or(-1));
+		}
+		if start.elapsed() > Duration::from_secs(20) {
+			break;
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	let ps = std::process::Command::new("ps")
+		.args(["-e", "-o", "pid=,ppid=,pgid=,sid=,tpgid=,stat=,wchan:32=,args="])
+		.output()
+		.expect("ps");
+	let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
+	let rows: Vec<Vec<String>> =
+		ps.lines().map(|l| l.split_whitespace().map(str::to_owned).collect()).collect();
+	let mut keep = vec![child.id().to_string()];
+	loop {
+		let before = keep.len();
+		for r in &rows {
+			if r.len() > 4
+				&& !keep.contains(&r[0])
+				&& (keep.contains(&r[1]) || keep.contains(&r[2]) || keep.contains(&r[3]))
+			{
+				keep.push(r[0].clone());
+			}
+		}
+		if keep.len() == before {
+			break;
+		}
+	}
+	let mut dump = String::new();
+	for r in &rows {
+		if r.first().is_some_and(|p| keep.contains(p)) {
+			dump.push_str(&r.join(" "));
+			dump.push('\n');
+			if let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", r[0])) {
+				for t in tasks.flatten() {
+					let stat = read(&t.path().join("stat"));
+					let state = stat.rsplit(") ").next().unwrap_or("").split(' ').next().unwrap_or("");
+					let wchan = read(&t.path().join("wchan"));
+					let comm = read(&t.path().join("comm"));
+					dump.push_str(&format!(
+						"   task {} {} {} {}\n",
+						t.file_name().to_string_lossy(),
+						comm.trim(),
+						state,
+						wchan
+					));
+				}
+			}
+		}
+	}
+	let _ = child.kill();
+	panic!(
+		"hung 20 s: steps {:?}; stdout {:?}; stderr {:?}\n{dump}",
+		read(&steps),
+		read(&outp),
+		read(&errp)
+	);
+}
+
 fn check(env: &[(&str, &str)], script: &str, stdout: &str) {
 	let dir = probe_dir();
 	let (out, err, status) = zsh_in(dir.path(), env, script);
@@ -327,7 +411,7 @@ fn zsh_mod_zpty_interactive_shell_has_job_control_on_the_pty() {
 	let dir = probe_dir();
 	std::os::unix::fs::symlink(obash_support::obash_path(), dir.path().join("zsh"))
 		.expect("link zsh");
-	let (out, err, status) = zsh_in(
+	let (out, err, status) = zsh_in_diag(
 		dir.path(),
 		&[
 			("FGP", FGP),
@@ -342,21 +426,28 @@ fn zsh_mod_zpty_interactive_shell_has_job_control_on_the_pty() {
 zpty z 'zsh -fi +Z'
 zpty -w z 'PS1=; PS2=; print M1:$options[monitor]:$(sh -c "$FGP" sh $$)'
 zpty -r z a '*M1:*'$'\n'
+print a >>$DIAGF
 zpty -w z 'sh -c "$JOBA"'
 zpty -r z b '*M2:*'$'\n'
+print b >>$DIAGF
 zpty -w -n z $'\x1a'
 zpty -w z 'print M3:${#jobstates}:${jobstates[1]%%:*}'
 zpty -r z c '*M3:*'$'\n'
+print c >>$DIAGF
 zpty -w z 'bg; print M4:${jobstates[1]%%:*}; kill %1'
 zpty -r z d '*M4:*'$'\n'
+print d >>$DIAGF
 zpty -w z 'sh -c "$JOBB"'
 zpty -r z e '*M2:*'$'\n'
+print e >>$DIAGF
 zpty -w -n z $'\x1a'
 zpty -w z fg
 zpty -r z f '*FG:*'$'\n'
+print f >>$DIAGF
 zpty -w -n z $'\x03'
 zpty -w z 'print M5:$?:$(sh -c "$FGP" sh $$)'
 zpty -r z g '*M5:*'$'\n'
+print g >>$DIAGF
 zpty -w z exit
 setopt extendedglob
 for l in ${(f)${:-$a$b$c$d$e$f$g}}; do
