@@ -4901,7 +4901,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			if zsh_noexec(k, cx, vp, unit) {
 				let owner = redir::Owner::Compound { undo: false, fork: false };
 				let line = compound_line(vp, line);
-				match redir::apply(k, vp, cx, unit, op.a, line, owner) {
+				match if true { let _ = (owner, line); Ok(()) } else { redir::apply(k, vp, cx, unit, op.a, line, owner) } {
 					Ok(()) => {},
 					Err(redir::Halt::Flow(f)) => return f,
 					Err(redir::Halt::Failed) => {
