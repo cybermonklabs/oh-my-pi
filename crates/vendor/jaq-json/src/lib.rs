@@ -372,7 +372,7 @@ fn str_bounds_from_start(
     // end, which `str_offset` stops at.
     let s = str_offset(b, true, ds.map_or(0, |ds| ds as usize));
     let e = match de {
-        None => b.len(),
+        None => null_end(b, most),
         Some(de) => {
             let mut e = if de > f64::from(i32::MAX) { i32::MAX as usize } else { de as usize };
             if (e as f64) < de {
