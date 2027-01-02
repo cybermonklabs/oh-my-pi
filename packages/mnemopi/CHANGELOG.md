@@ -9,6 +9,7 @@
 ### Changed
 
 - When `OMP_CONFIG_ROOT` is set, mnemopi keeps its data under `<OMP_CONFIG_ROOT>/mnemopi/data` and never copies in the legacy `~/.hermes` triples database; `MNEMOPI_DATA_DIR` still wins
+- The default extraction prompt asks for an `instructions` item as a record of who asked for what, when and why, not as a bare command
 
 ## [19.8.12] - 2026-12-23
 

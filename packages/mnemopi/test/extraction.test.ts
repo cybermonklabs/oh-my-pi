@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { heuristicExtractFacts, parseExtractedFactCategories } from "@oh-my-pi/pi-mnemopi/core/extraction";
+import {
+	buildExtractionPrompt,
+	heuristicExtractFacts,
+	parseExtractedFactCategories,
+} from "@oh-my-pi/pi-mnemopi/core/extraction";
 import { resetExtractionStats } from "@oh-my-pi/pi-mnemopi/core/extraction/diagnostics";
 import { resetHostLlmBackendForTests } from "@oh-my-pi/pi-mnemopi/core/llm-backends";
 
@@ -31,5 +35,13 @@ describe("structured extraction", () => {
 			"[role: assistant]\nso reorder never activates and the panel never populates (because pointer events fire before the drop handler binds).\n[assistant:end]";
 		const facts = heuristicExtractFacts(transcript);
 		expect(facts.some(f => f.startsWith("Instruction:"))).toBe(false);
+	});
+
+	it("asks for a request to the agent as a record of who asked, when and why, with no bare command as an example", () => {
+		const prompt = buildExtractionPrompt("The reviewer asked on 2026-11-20 for tabs, to match the repository.");
+		expect(prompt).toContain(
+			"- instructions: requests directed at me the agent, each as a record of who asked, when, and why",
+		);
+		expect(prompt).not.toMatch(/\brules or commands directed at me\b|'always use tabs'|'never delete logs'/);
 	});
 });
