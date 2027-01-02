@@ -23,7 +23,16 @@ impl Searcher {
     /// reader, so a search over chunks produces the same sink calls as
     /// `search_reader` over a reader returning those same chunks. (Where binary
     /// detection is enabled, the sink calls depend on how the input is split
-    /// into reads, for readers as well as for chunks.)
+    /// into reads, for readers as well as for chunks.) One exception: the
+    /// reader takes three bytes before its first read, to look for a
+    /// byte-order mark, while a push hands on a shorter start at once when it
+    /// cannot begin one, so the two split the first three bytes into reads
+    /// differently. For a line-by-line search, a first line of one or two
+    /// bytes is then searched when it comes. The split shows in the sink
+    /// calls too: a sink's buffer (`SinkMatch::buffer`) can end elsewhere,
+    /// and with binary detection on, binary data can be found in another
+    /// read than the reader finds it in, so a line before it can be reported
+    /// where the reader reports none, or the other way around.
     ///
     /// A configuration or matcher that `search_reader` would reject is
     /// reported by the first call to `push` or `finish`.
@@ -342,12 +351,18 @@ struct Peek {
 }
 
 /// A streaming equivalent of `encoding_rs_io::DecodeReaderBytes` as the
-/// searcher configures it: the first three bytes are held back to detect a
-/// byte-order mark, then the input is passed through or transcoded to UTF-8.
+/// searcher configures it: the first bytes are held back while they may
+/// begin a byte-order mark, then the input is passed through or transcoded to
+/// UTF-8.
 ///
 /// Each call hands out the reads the reader would have produced for the same
 /// chunk: the (possibly stripped) byte-order mark as a read of its own, then
-/// the rest of the chunk.
+/// the rest of the chunk. One difference: the reader waits for three bytes
+/// before its first read, and so a first line of one or two bytes (`x\n`)
+/// from a pipe waited for more input. Here bytes that cannot begin a
+/// byte-order mark go on at once, to the same decoder (or passthrough) the
+/// reader chooses for them once it has three: the bytes out are the same,
+/// only the boundaries of the reads differ.
 struct Decode {
     decoder: Option<Decoder>,
     /// Whether a byte-order mark may replace the decoder.
@@ -384,7 +399,10 @@ impl Decode {
                 .copy_from_slice(&rest[..take]);
             peek.len += take;
             rest = &rest[take..];
-            if peek.len < 3 {
+            if peek.len < 3
+                && self.detect
+                && may_start_bom(&peek.bytes[..peek.len])
+            {
                 return [&[], &[]];
             }
             self.resolve();
@@ -438,6 +456,14 @@ impl Decode {
             None => self.head.extend_from_slice(slice),
         }
     }
+}
+
+/// Whether `prefix` is the start of a byte-order mark (UTF-8, UTF-16LE or
+/// UTF-16BE), so more bytes are needed to decide.
+fn may_start_bom(prefix: &[u8]) -> bool {
+    [&b"\xEF\xBB\xBF"[..], b"\xFF\xFE", b"\xFE\xFF"]
+        .iter()
+        .any(|bom| bom.starts_with(prefix))
 }
 
 /// The part of the first bytes that is passed on: all of them if a
@@ -930,6 +956,37 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(recorder.events, events);
         assert_eq!(events.iter().filter(|e| matches!(e, Event::Matched { .. })).count(), 1);
+    }
+
+    /// A first line shorter than a byte-order mark, which cannot begin one,
+    /// is searched when it is pushed, not once a third byte comes:
+    /// `grep --line-buffered` reading `x\n` from a pipe printed nothing
+    /// until more input or the end of input.
+    #[test]
+    fn push_searches_a_short_first_line_at_once() {
+        struct Count(std::rc::Rc<std::cell::Cell<usize>>);
+        impl Sink for Count {
+            type Error = io::Error;
+
+            fn matched(
+                &mut self,
+                _searcher: &Searcher,
+                _mat: &SinkMatch<'_>,
+            ) -> Result<bool, io::Error> {
+                self.0.set(self.0.get() + 1);
+                Ok(true)
+            }
+        }
+
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut searcher = SearcherBuilder::new().build();
+        let matcher = RegexMatcher::new("x");
+        let mut sink = Count(std::rc::Rc::clone(&seen));
+        let mut search = searcher.search_push(&matcher, &mut sink);
+        assert!(search.push(b"x\n").unwrap());
+        assert_eq!(seen.get(), 1, "the line was not searched when pushed");
+        search.finish().unwrap();
+        assert_eq!(seen.get(), 1);
     }
 
     #[test]
