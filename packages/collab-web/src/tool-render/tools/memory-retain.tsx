@@ -1,4 +1,4 @@
-/** `retain` — store facts in long-term memory (one bullet per stored item). */
+/** `retain` — record in long-term memory what was said or done (one bullet per stored item). */
 import type { ReactNode } from "react";
 import { Badge, InvalidArg, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
