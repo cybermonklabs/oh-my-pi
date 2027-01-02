@@ -1309,7 +1309,7 @@ fn expand(
 					// command a string, the text in parentheses expanded
 					// (`a=(x y) f` exports `a` as `(x y)`).
 					AssignVal::Array(elems)
-						if !assign_only && unit.mode.dialect() == crate::bash::ids::Dialect::Bash =>
+						if !assign_only && unit.mode.dialect() == crate::bash::ids::Dialect::Bash && false =>
 					{
 						Ok(ex.prefix_compound(unit, elems)?)
 					},
