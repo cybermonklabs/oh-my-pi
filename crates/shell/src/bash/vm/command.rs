@@ -2820,7 +2820,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			}
 			// zsh's `exec` fails as the command would (exec.c `execute`):
 			// the not-found hook, else `command not found: NAME`.
-			if zsh {
+			if zsh && name.is_empty() {
 				return not_found(k, vp, cx, line);
 			}
 			let (msg, status) = if dir {
