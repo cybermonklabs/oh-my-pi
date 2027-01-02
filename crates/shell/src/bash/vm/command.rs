@@ -5382,9 +5382,6 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					forget_job(vp, v);
 					// zsh: a job spec's status is that of the last job that ended
 					// (`bin_fg`'s `retval = lastval2`), a pid's its own.
-					if zsh == Some(ZshOperand::Spec) {
-						last = zsh_lastval2(vp);
-					}
 					// A posix `wait PID` forgets the status (`bgp_delete`).
 					if !keep {
 						state::forget_status(&mut k.root, cx.store, vp, v);
