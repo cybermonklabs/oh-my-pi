@@ -3585,7 +3585,7 @@ fn pending_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		// The command a trap held the count for runs first
 		// ([`trap_goes_on`], [`debug_holds`]), or what the DEBUG trap of a
 		// pipeline stage ran for starts ([`stage_trap_forks`]).
-		if stage_trap_forks(k, vp, cx) {
+		if false && stage_trap_forks(k, vp, cx) {
 			return false;
 		}
 		let f = &vp.frames[top];
