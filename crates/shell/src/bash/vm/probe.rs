@@ -949,12 +949,17 @@ pub fn candidate(dir: &[u8], name: &[u8], cwd: &[u8], platform: Platform) -> BSt
 	if name.is_empty() && (dir.is_empty() || dir == b".") {
 		return BString::default();
 	}
-	let dir = if dir.is_empty() {
+	let windows = platform == Platform::Windows;
+	let mut base = if dir.is_empty() {
 		BString::from(cwd)
 	} else {
 		absolute_on(cwd, dir, platform)
 	};
-	join_on(&dir, name, platform)
+	if !(base.ends_with(b"/") || windows && base.ends_with(b"\\")) {
+		base.push(b'/');
+	}
+	base.extend_from_slice(name);
+	base
 }
 
 /// The shell's `PATHEXT` suffixes, normalized as the exec check reads them
