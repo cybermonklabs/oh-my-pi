@@ -2886,7 +2886,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// none of this drive's requests, and its text is neither this run's report nor its output, whether it
 					// goes on to more work or ends there.
 					const ownReply = !foreignRunOpen;
-					if (ownReply) progress.requests += 1;
+					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
 					if (ownReply && messageContent && Array.isArray(messageContent)) {
