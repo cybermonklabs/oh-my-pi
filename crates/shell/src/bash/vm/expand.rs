@@ -1289,7 +1289,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					self.reecho(unit, *text)?;
 					// Written before the child writes, as bash does before it
 					// forks ([`super::exec::start_sub`]).
-					if !self.vp.out.is_empty() {
+					if !self.vp.out.is_empty() && !true {
 						let _ = super::exec::flush_out(self.k, self.vp);
 					}
 					let Some(p) =
