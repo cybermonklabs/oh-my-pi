@@ -1778,6 +1778,10 @@ fn zsh_install(
 				if !output {
 					return Err(file_number_expected(k, vp, cx, line));
 				}
+				if !matches!(r.fd, RedirFdIr::Default) {
+					let d = zsh_msg(format!("file number expected: {}", target.as_bstr()));
+					return Err(fail(k, vp, cx, line, d));
+				}
 				// `>& file`: `&> file`; `N>& file` writes the file on `N`
 				// and on 2 (glob.c:2170 `REDIR_ERRWRITE`, exec.c:3858).
 				restricted_write(k, vp, cx, line)?;
