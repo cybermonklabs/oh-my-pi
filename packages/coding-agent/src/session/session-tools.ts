@@ -170,6 +170,11 @@ export interface SessionToolsHost {
 	settings: Settings;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
+	/**
+	 * The same roots for a reader that runs on every turn: without a new read where the provider is main's and was
+	 * read before, since a worker's read of it waits on main's loop. Falls back to {@link effectiveExtensionRoots}.
+	 */
+	turnExtensionRoots?(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
 	extensionRunner(): ExtensionRunner | undefined;
 	clientBridge(): ClientBridge | undefined;
@@ -1660,7 +1665,7 @@ export class SessionTools {
 			),
 			discoveredAgents: publishedAgentDiscovery(
 				this.#host.sessionManager.getCwd(),
-				this.#host.effectiveExtensionRoots(),
+				this.#host.turnExtensionRoots?.() ?? this.#host.effectiveExtensionRoots(),
 			),
 			// A copy: the committed snapshot must not follow a source that mutates its map.
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
@@ -3438,7 +3443,10 @@ export class SessionTools {
 		// Only the task description lists them.
 		if (!this.getEnabledToolNames().includes("task")) return undefined;
 		const committed = this.#promptSurface.discoveredAgents;
-		const live = publishedAgentDiscovery(this.#host.sessionManager.getCwd(), this.#host.effectiveExtensionRoots());
+		const live = publishedAgentDiscovery(
+			this.#host.sessionManager.getCwd(),
+			this.#host.turnExtensionRoots?.() ?? this.#host.effectiveExtensionRoots(),
+		);
 		// Without a committed scan the description lists the latest one itself.
 		if (!committed || !live) return undefined;
 		// Each agent the model knows, with the description it was given: undefined when a notice did not say.
