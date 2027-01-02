@@ -67,7 +67,12 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
-import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
+import {
+	clearStreamingPartialJson,
+	kStreamingArgumentsDone,
+	kStreamingLastParseLen,
+	kStreamingPartialJson,
+} from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -393,7 +398,11 @@ type CodexEventItem =
 type CodexOutputBlock =
 	| ThinkingContent
 	| TextContent
-	| (ToolCall & { [kStreamingPartialJson]: string; [kStreamingLastParseLen]?: number });
+	| (ToolCall & {
+			[kStreamingPartialJson]: string;
+			[kStreamingLastParseLen]?: number;
+			[kStreamingArgumentsDone]?: boolean;
+	  });
 
 interface CodexResponseUsage {
 	input_tokens?: number;
@@ -1085,7 +1094,10 @@ class CodexStreamRuntime {
 		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
-		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
+		if (typeof args !== "string") return;
+		finalizeToolCallArgumentsDone(entry.block, args);
+		// The call's own `.done` proves it finished, as on the Responses path: a max-output cut still runs it.
+		entry.block[kStreamingArgumentsDone] = true;
 	}
 
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
@@ -1093,7 +1105,9 @@ class CodexStreamRuntime {
 		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
-		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input, tools);
+		if (typeof input !== "string") return;
+		finalizeCustomToolCallInputDone(entry.block, input, tools);
+		entry.block[kStreamingArgumentsDone] = true;
 	}
 }
 

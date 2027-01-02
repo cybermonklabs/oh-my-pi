@@ -727,6 +727,60 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
+	// At a max-output cut a call runs only when its own events prove it finished: its own arguments or input `.done`,
+	// or streamed arguments that form whole JSON.
+	it.each([
+		{
+			name: "a function call its own arguments .done finished",
+			item: functionCall({ id: "fc_1", call_id: "call_1", name: "read_file", status: "in_progress" }),
+			events: [
+				argsDelta("fc_1", '{"path": '),
+				{ type: "response.function_call_arguments.done", item_id: "fc_1", arguments: '{"path": "README.md"}' },
+			],
+			stopReason: "toolUse",
+		},
+		{
+			name: "a custom call its own input .done finished",
+			item: { type: "custom_tool_call", id: "ctc_1", call_id: "call_1", name: "apply_patch", input: "" },
+			events: [
+				{ type: "response.custom_tool_call_input.delta", item_id: "ctc_1", delta: "*** Begin Patch\n" },
+				{
+					type: "response.custom_tool_call_input.done",
+					item_id: "ctc_1",
+					input: "*** Begin Patch\n*** End Patch",
+				},
+			],
+			stopReason: "toolUse",
+		},
+		{
+			name: "a function call whose deltas stop inside the JSON (control)",
+			item: functionCall({ id: "fc_1", call_id: "call_1", name: "read_file", status: "in_progress" }),
+			events: [argsDelta("fc_1", '{"path": ')],
+			stopReason: "length",
+		},
+		{
+			name: "a custom call with input deltas and no .done (control)",
+			item: { type: "custom_tool_call", id: "ctc_1", call_id: "call_1", name: "apply_patch", input: "" },
+			events: [{ type: "response.custom_tool_call_input.delta", item_id: "ctc_1", delta: "*** Begin Patch\n" }],
+			stopReason: "length",
+		},
+	])("ends a max-output cut of $name at $stopReason", async ({ item, events, stopReason }) => {
+		const { result } = await runCodexSseEvents([
+			itemAdded(item, 0),
+			...events,
+			{
+				type: "response.incomplete",
+				response: {
+					id: "resp_1",
+					status: "incomplete",
+					incomplete_details: { reason: "max_output_tokens" },
+					usage: DEFAULT_USAGE,
+				},
+			},
+		]);
+		expect(result.stopReason).toBe(stopReason);
+	});
+
 	it.each([
 		[
 			"summary deltas when the done item has no summary text",
