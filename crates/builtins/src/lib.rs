@@ -21,6 +21,10 @@ mod file_backup;
 	any(feature = "util.cp", feature = "util.mv", feature = "util.rm", feature = "util.du", feature = "util.find")
 ))]
 mod deep_tree;
+/// Counts the bytes each thread allocates, for tests that bound what a run
+/// builds.
+#[cfg(all(test, feature = "util.jq"))]
+mod alloc_count;
 /// Runs tests that change or observe process-wide state in their own process.
 #[cfg(test)]
 mod own_process;
