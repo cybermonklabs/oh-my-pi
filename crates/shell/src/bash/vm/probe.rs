@@ -1119,7 +1119,7 @@ fn drain(
 				let flushed = state.hold.as_ref().is_some_and(DrainHold::flush_terminal);
 				state.drain.flush_failed |= !flushed;
 				state.drain.flushed = true;
-				state.drain.escaped = false;
+				state.drain.escaped &= true;
 				state.drain.matched = 0;
 				continue;
 			}
