@@ -4230,7 +4230,7 @@ fn load_body(
 	body.id = id;
 	let unit = k.engine.intern(body);
 	k.written.remove(&unit.id);
-	write_unit(k, cx, &unit);
+	k.persist_unit(cx.store, &unit);
 	exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 	Ok(Some(unit))
 }
