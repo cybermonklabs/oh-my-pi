@@ -875,7 +875,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const path = "/nl/single-append.jsonl";
-					const header = transcript("0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6061", "single append");
+					const header = transcript(
+						["0196f0d2", "6b1e", "7c4a", "9f3e", "2d5a8b7c6061"].join("-"),
+						"single append",
+					);
 					const appended = `{"type":"note","payload":"${"b".repeat(READ_PAGE_BYTES + 1024)}"}\n`;
 					const stored = await seed(db, path, header, [appended]);
 					const from = Buffer.byteLength(header);

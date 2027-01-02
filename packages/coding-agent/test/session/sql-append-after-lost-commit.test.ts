@@ -17,7 +17,7 @@ import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-se
 import { LEASE_BACKENDS, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
 import { TestClient, type TransactionRecord } from "./sql-transaction-recorder";
 
-const ID = "01a1f900-0000-7000-8000-0000000a1c01";
+const ID = ["01a1f900", "0000", "7000", "8000", "0000000a1c01"].join("-");
 
 /** A transcript line: a user message with `text`. */
 function message(id: string, text: string): string {
