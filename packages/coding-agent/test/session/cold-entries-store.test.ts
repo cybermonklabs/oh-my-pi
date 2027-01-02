@@ -11,7 +11,7 @@ import {
 	type SessionBlobTier,
 } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { ColdEntryStore, type ColdRecord } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
@@ -214,6 +214,51 @@ function coldStoreDescriptors(dir = COLD_DIR): Map<string, string> {
 		if (target.startsWith(`${dir}${path.sep}`)) found.set(fd, target);
 	}
 	return found;
+}
+
+/** The bytes of the one cold store file in `dir` this process holds open, read through its descriptor. */
+function storeFileBytes(dir: string): number {
+	const descriptors = [...coldStoreDescriptors(dir).keys()];
+	if (descriptors.length !== 1) throw new Error(`${descriptors.length} cold store files open in ${dir}, not one`);
+	return fs.fstatSync(Number(descriptors[0])).size;
+}
+
+/** Three records appended to `store` in one synchronous pass, and what `kept` reads before that pass ends. */
+function appendInOnePass(
+	store: ColdEntryStore,
+	kept: () => number,
+): { records: ColdRecord[]; bytes: number; inPass: number } {
+	const data = ["c1", "c2", "c3"].map(id => Buffer.from(JSON.stringify({ type: "custom", id, data: BODY })));
+	const records = data.map(record => store.append(record));
+	return { records, bytes: data.reduce((sum, record) => sum + record.length, 0), inPass: kept() };
+}
+
+/** What `work` returned, or the message of what it threw. */
+function outcomeOf(work: () => string): string {
+	try {
+		return work();
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
+/** A `fs.writeSync` that fails as a full disk does for the writes whose bytes `refuses` picks, and makes the rest. */
+function fillDisk(refuses: (data: Buffer) => boolean): void {
+	const realWrite = fs.writeSync;
+	vi.spyOn(fs, "writeSync").mockImplementation(((...args: Parameters<typeof fs.writeSync>) => {
+		if (Buffer.isBuffer(args[1]) && refuses(args[1])) {
+			throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+		}
+		return Reflect.apply(realWrite, fs, args);
+	}) as typeof fs.writeSync);
+}
+
+/**
+ * Let the current synchronous pass end, and the passes its microtasks start: one event-loop turn, by which every
+ * microtask queued so far has run, and each one those queued. No clock is involved: the sleep is of no length.
+ */
+function endOfPasses(): Promise<void> {
+	return Bun.sleep(0);
 }
 
 /**
@@ -1081,6 +1126,403 @@ describe("cold entry store", () => {
 			store.close();
 		}
 	});
+
+	// If this regresses, the records of the entries a compaction cools stay in memory as their bytes, each
+	// entry's text whole, until later records fill a batch: the turns before the cut stay held after it.
+	it.skipIf(!HAS_PROC_FD || process.getuid === undefined)(
+		"writes the records a pass gathered to the store's file once the pass ends",
+		async () => {
+			using tmp = TempDir.createSync("@omp-cold-pass-");
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+			const coldDir = coldDirIn(tmp.path());
+			const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+			try {
+				const { records, bytes, inPass } = appendInOnePass(store, () => storeFileBytes(coldDir));
+				await endOfPasses();
+				expect({
+					inMemory: store.inMemory,
+					inPass,
+					afterPass: storeFileBytes(coldDir),
+					read: records.map(record => store.parse(record, false).id),
+				}).toEqual({ inMemory: false, inPass: 0, afterPass: bytes, read: ["c1", "c2", "c3"] });
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	// If this regresses, a store kept in memory holds the records of the entries a compaction cools as their
+	// bytes, uncompressed, until later records fill a block.
+	it("compresses the records a pass gathered into one block once the pass ends, when the store keeps them in memory", async () => {
+		using tmp = TempDir.createSync("@omp-cold-pass-");
+		withoutAccountId();
+		const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+		try {
+			const compress = vi.spyOn(Bun, "zstdCompressSync");
+			const { records, bytes, inPass } = appendInOnePass(store, () => compress.mock.calls.length);
+			await endOfPasses();
+			expect({
+				inMemory: store.inMemory,
+				inPass,
+				blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+				read: records.map(record => store.parse(record, false).id),
+			}).toEqual({ inMemory: true, inPass: 0, blocks: [bytes], read: ["c1", "c2", "c3"] });
+		} finally {
+			store.close();
+		}
+	});
+
+	// If this regresses, a record a pass gathered stays unwritten past the pass, until its first read writes it: a
+	// disk that filled meanwhile fails that write, and a warning's sink that closes the store there (one that ends
+	// the session on a full disk) leaves a record its caller already holds (an entry gone cold, a record a store's
+	// rewrite moved) unreadable. Once its pass ends the record must be in the store's file. The control reads the
+	// record in its own pass, so the read writes it into the full disk: the sink closes the store, and the read
+	// fails by name.
+	for (const arm of ["after its pass", "in its pass (control)"] as const) {
+		it.skipIf(process.getuid === undefined)(
+			`reads a record back when the disk fills once the record's pass ended and a warning's sink closes the store (read ${arm})`,
+			async () => {
+				using tmp = TempDir.createSync("@omp-cold-later-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+				const data = Buffer.from(JSON.stringify({ type: "custom", id: "kept", data: BODY }));
+				let warnings = 0;
+				const dropSink = logger.registerLogSink(event => {
+					if (!event.message.includes("writing their store failed")) return;
+					warnings++;
+					store.close();
+				});
+				try {
+					const record = store.append(data);
+					if (arm === "after its pass") await endOfPasses();
+					// The disk fills now: a write of the record from here on fails.
+					fillDisk(written => written.equals(data));
+					const read = outcomeOf(() => String(store.parse(record, false).id));
+					expect({ warnings, read, writable: store.writable, inMemory: store.inMemory }).toEqual(
+						arm === "after its pass"
+							? { warnings: 0, read: "kept", writable: true, inMemory: false }
+							: {
+									warnings: 1,
+									read: "An older session entry was read after its session closed.",
+									writable: false,
+									inMemory: true,
+								},
+					);
+				} finally {
+					dropSink();
+					store.close();
+				}
+			},
+		);
+	}
+
+	// If this regresses, a warning's sink that appends to a store while that store's write fails (a sink that
+	// keeps the warnings as session entries) gets its record indexed over the failed batch: the record of the
+	// failed batch is missing from its store, or a cold entry reads as another one, with no error. A read of a
+	// gathered record writes its batch, as a file store's read does. The control is the same sink appending to
+	// another store.
+	for (const target of ["same", "other"] as const) {
+		it.skipIf(process.getuid === undefined)(
+			`keeps a record a warning's sink appends during a failed write out of the failed batch (sink appends to the ${target} store)`,
+			() => {
+				using tmp = TempDir.createSync("@omp-cold-reenter-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const blobs = new BlobStore(tmp.join("blobs"));
+				const failing = ColdEntryStore.open(blobs);
+				const other = ColdEntryStore.open(blobs);
+				const appendTo = target === "same" ? failing : other;
+				const one = Buffer.from(JSON.stringify({ type: "custom", id: "one" }));
+				const two = Buffer.from(JSON.stringify({ type: "custom", id: "two" }));
+				let refused = 0;
+				fillDisk(data => {
+					if (!data.equals(one)) return false;
+					refused++;
+					return true;
+				});
+				const compress = vi.spyOn(Bun, "zstdCompressSync");
+				let appended: ColdRecord | undefined;
+				const dropSink = logger.registerLogSink(event => {
+					if (event.message.includes("writing their store failed")) appended = appendTo.append(two);
+				});
+				/** The id `record` reads back as, or the message of what the read threw. */
+				const idOf = (store: ColdEntryStore, record: ColdRecord): string =>
+					outcomeOf(() => String(store.parse(record, false).id));
+				try {
+					const first = failing.append(one);
+					// This read writes the gathered batch, whose write fails; the warning's sink appends meanwhile.
+					const firstRead = idOf(failing, first);
+					if (!appended) throw new Error("The warning's sink appended no record");
+					expect({
+						refused,
+						inMemory: [failing.inMemory, other.inMemory],
+						offsets: [first.offset, appended.offset],
+						read: [firstRead, idOf(appendTo, appended), idOf(failing, first)],
+						blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+					}).toEqual({
+						// The write, then the one retry in a new temporary file, both refused.
+						refused: 2,
+						inMemory: [true, false],
+						offsets: [0, target === "same" ? one.length : 0],
+						read: ["one", "two", "one"],
+						blocks: [one.length],
+					});
+				} finally {
+					dropSink();
+					failing.close();
+					other.close();
+				}
+			},
+		);
+	}
+
+	// If this regresses, a warning's sink that appends to a store while that store's write fails at the end of a
+	// pass (a sink that keeps the warnings as session entries) gets its record indexed over the failed batch: the
+	// later cold entry reads as the earlier one, with no error; or the sink's record stays as bytes past the pass
+	// that made it. The control is the same sink appending to another store.
+	for (const target of ["same", "other"] as const) {
+		it.skipIf(process.getuid === undefined)(
+			`keeps a record a warning's sink appends during a failed write out of the failed batch, and writes it when its pass ends (sink appends to the ${target} store)`,
+			async () => {
+				using tmp = TempDir.createSync("@omp-cold-reenter-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const blobs = new BlobStore(tmp.join("blobs"));
+				const failing = ColdEntryStore.open(blobs);
+				const other = ColdEntryStore.open(blobs);
+				const appendTo = target === "same" ? failing : other;
+				const one = Buffer.from(JSON.stringify({ type: "custom", id: "one" }));
+				const two = Buffer.from(JSON.stringify({ type: "custom", id: "two" }));
+				let refused = 0;
+				fillDisk(data => {
+					if (!data.equals(one)) return false;
+					refused++;
+					return true;
+				});
+				const compress = vi.spyOn(Bun, "zstdCompressSync");
+				let appended: ColdRecord | undefined;
+				const dropSink = logger.registerLogSink(event => {
+					if (event.message.includes("writing their store failed")) appended = appendTo.append(two);
+				});
+				try {
+					const first = failing.append(one);
+					await endOfPasses();
+					if (!appended) throw new Error("The warning's sink appended no record");
+					expect({
+						refused,
+						inMemory: [failing.inMemory, other.inMemory],
+						offsets: [first.offset, appended.offset],
+						// The later record first: a lost earlier record cannot hide a wrong later one.
+						read: [appendTo.parse(appended, false).id, failing.parse(first, false).id],
+						blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+					}).toEqual({
+						// The write, then the one retry in a new temporary file, both refused.
+						refused: 2,
+						inMemory: [true, false],
+						offsets: [0, target === "same" ? one.length : 0],
+						read: ["two", "one"],
+						blocks: target === "same" ? [one.length, two.length] : [one.length],
+					});
+				} finally {
+					dropSink();
+					failing.close();
+					other.close();
+				}
+			},
+		);
+	}
+
+	// If this regresses, a warning's sink that closes a store while that store's write fails (a sink that ends the
+	// session on a full disk) lets the append or the read that started the write go on as if nothing happened: the
+	// append hands back a record the closed store cannot read, which the caller learns of only when the entry is
+	// gone. Each must fail by name. The append of "next batch" writes the batch before its record, "own batch" the
+	// batch its record fills; "read" reads a record still gathered, which writes its batch; "entry" makes an entry
+	// cold with that append, and the entry stays whole. The controls are the same sink leaving the store open: the
+	// append returns a record, and both records read back; the entry goes cold and reads back.
+	const closedDuringAppend = "A cold entry store closed while it took a record, so the record was not kept.";
+	const readAfterClose = "An older session entry was read after its session closed.";
+	const arms = ["next batch", "own batch", "read", "entry", "open (control)", "entry, open (control)"] as const;
+	for (const arm of arms) {
+		it.skipIf(process.getuid === undefined)(
+			`fails by name when a warning's sink closes the store inside the failed write it started (${arm})`,
+			() => {
+				using tmp = TempDir.createSync("@omp-cold-close-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+				// "own batch" appends one record past the batch's size; the others two that take it past together.
+				const size = arm === "own batch" ? 1_100_000 : 700_000;
+				const refused = Buffer.from(JSON.stringify({ type: "custom", id: "refused", data: "a".repeat(size) }));
+				const later = Buffer.from(JSON.stringify({ type: "custom", id: "later", data: "b".repeat(610_000) }));
+				fillDisk(data => data.equals(refused));
+				let warnings = 0;
+				const dropSink = logger.registerLogSink(event => {
+					if (!event.message.includes("writing their store failed")) return;
+					warnings++;
+					if (!arm.endsWith("(control)")) store.close();
+				});
+				try {
+					let result: string;
+					if (arm === "own batch") {
+						result = outcomeOf(() => `appended at ${store.append(refused).offset}`);
+					} else if (arm === "read") {
+						const record = store.append(refused);
+						result = outcomeOf(() => String(store.parse(record, false).id));
+					} else if (arm === "entry" || arm === "entry, open (control)") {
+						store.append(refused);
+						const entry: SessionEntry = {
+							type: "message",
+							id: "entry",
+							parentId: null,
+							timestamp: TIMESTAMP,
+							message: { role: "user", content: "b".repeat(610_000), timestamp: 1 },
+						};
+						result = outcomeOf(() => {
+							const converted = convertToColdEntry(entry, () => store, { imagesExternalized: true });
+							const { length } = textOf(entry);
+							return `converted ${converted}, cold ${isColdEntry(entry)}, ${length} characters`;
+						});
+					} else {
+						const first = store.append(refused);
+						result = outcomeOf(() => {
+							const second = store.append(later);
+							return `${store.parse(second, false).id} ${store.parse(first, false).id}`;
+						});
+					}
+					const expected = {
+						"next batch": closedDuringAppend,
+						"own batch": closedDuringAppend,
+						read: readAfterClose,
+						entry: "converted false, cold false, 610000 characters",
+						"open (control)": "later refused",
+						"entry, open (control)": "converted true, cold true, 610000 characters",
+					};
+					expect({ warnings, result, writable: store.writable }).toEqual({
+						warnings: 1,
+						result: expected[arm],
+						writable: arm.endsWith("(control)"),
+					});
+				} finally {
+					dropSink();
+					store.close();
+				}
+			},
+		);
+	}
+
+	// If this regresses, an entry whose marks are read back through its cold accessors (a field the store takes holds
+	// what its JSON text does not give back, here a text block's undefined signature) goes cold with its record still
+	// gathered: the marks' read writes the batch, the failed write's warning lets a sink close the store (one that
+	// ends the session on a full disk), and the read's error escapes the conversion with the entry's content behind
+	// an accessor to the closed store. The conversion must return false and leave the entry as it was: its message
+	// and content the same objects, held as data, in the same key order, and no hidden slot. The control is the same
+	// sink leaving the store open: the entry goes cold and reads back.
+	for (const arm of ["sink closes the store", "open (control)"] as const) {
+		it.skipIf(process.getuid === undefined)(
+			`leaves an entry whole when the read its marks make lets a warning's sink close the store (${arm})`,
+			() => {
+				using tmp = TempDir.createSync("@omp-cold-marks-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+				const content: TextContent[] = [{ type: "text", text: "m".repeat(610_000), textSignature: undefined }];
+				const message: AssistantMessage = { ...assistant(""), content };
+				const entry: SessionEntry = { type: "message", id: "turn", parentId: null, timestamp: TIMESTAMP, message };
+				const keys = [Object.keys(entry).join(), Object.keys(message).join()];
+				// The disk is full: the write of the entry's record, the only one this large, fails.
+				fillDisk(data => data.byteLength > 600_000);
+				const open = arm === "open (control)";
+				let warnings = 0;
+				const dropSink = logger.registerLogSink(event => {
+					if (!event.message.includes("writing their store failed")) return;
+					warnings++;
+					if (!open) store.close();
+				});
+				try {
+					const converted = outcomeOf(() =>
+						String(convertToColdEntry(entry, () => store, { imagesExternalized: true })),
+					);
+					expect({
+						warnings,
+						converted,
+						writable: store.writable,
+						cold: isColdEntry(entry),
+						whole:
+							Object.getOwnPropertyDescriptor(entry, "message")?.value === message &&
+							Object.getOwnPropertyDescriptor(message, "content")?.value === content &&
+							Object.getOwnPropertySymbols(entry).length + Object.getOwnPropertySymbols(message).length === 0,
+						keys: [Object.keys(entry).join(), Object.keys(message).join()],
+						length: outcomeOf(() => String(textOf(entry).length)),
+					}).toEqual({
+						warnings: 1,
+						converted: String(open),
+						writable: open,
+						cold: open,
+						whole: !open,
+						keys,
+						length: "610000",
+					});
+				} finally {
+					dropSink();
+					store.close();
+				}
+			},
+		);
+	}
+
+	// If this regresses, a compression that throws after a failed write whose warning's sink closed the store (a sink
+	// that ends the session on a full disk) escapes the append or the read that started the write as the
+	// compression's error: the caller hears of a compression that left the records gathered, when the closed store
+	// holds none. Each must fail as the closed store's. The control is the same sink leaving the store open: the
+	// compression's error escapes the read, and the record, still gathered, reads back after it.
+	const compressionArms = ["next batch", "own batch", "read", "read, open (control)"] as const;
+	for (const arm of compressionArms) {
+		it.skipIf(process.getuid === undefined)(
+			`fails by name when a warning's sink closes the store inside a failed write whose compression throws (${arm})`,
+			() => {
+				using tmp = TempDir.createSync("@omp-cold-compress-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+				// "own batch" appends one record past the batch's size; "next batch" two that take it past together.
+				const size = arm === "own batch" ? 1_100_000 : 700_000;
+				const refused = Buffer.from(JSON.stringify({ type: "custom", id: "refused", data: "a".repeat(size) }));
+				const later = Buffer.from(JSON.stringify({ type: "custom", id: "later", data: "b".repeat(610_000) }));
+				fillDisk(data => data.equals(refused));
+				vi.spyOn(Bun, "zstdCompressSync").mockImplementation(() => {
+					throw new Error("compression failed");
+				});
+				let warnings = 0;
+				const dropSink = logger.registerLogSink(event => {
+					if (!event.message.includes("writing their store failed")) return;
+					warnings++;
+					if (!arm.endsWith("(control)")) store.close();
+				});
+				try {
+					let result: string;
+					if (arm === "own batch") {
+						result = outcomeOf(() => `appended at ${store.append(refused).offset}`);
+					} else if (arm === "next batch") {
+						store.append(refused);
+						result = outcomeOf(() => `appended at ${store.append(later).offset}`);
+					} else {
+						const record = store.append(refused);
+						const read = () => String(store.parse(record, false).id);
+						result = `${outcomeOf(read)}; ${outcomeOf(read)}`;
+					}
+					const expected = {
+						"next batch": closedDuringAppend,
+						"own batch": closedDuringAppend,
+						read: `${readAfterClose}; ${readAfterClose}`,
+						"read, open (control)": "compression failed; refused",
+					};
+					expect({ warnings, result, writable: store.writable }).toEqual({
+						warnings: 1,
+						result: expected[arm],
+						writable: arm.endsWith("(control)"),
+					});
+				} finally {
+					dropSink();
+					store.close();
+				}
+			},
+		);
+	}
 
 	describe("full rewrites of entries with images", () => {
 		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
