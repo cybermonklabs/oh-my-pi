@@ -65,14 +65,11 @@ step() {
 }
 
 # The targets a `flaky: ` line names: every test of such a target is compared by
-# its final status alone. list_marked reads them, as the rust_test job reads
-# them for Bazel's retries, so a target read here as flaky is one that job
-# gave retries to; a malformed line is UNKNOWN, named.
-# shellcheck source=.github/sami/rust-test-lists.sh
-. "$(dirname "${BASH_SOURCE[0]}")/rust-test-lists.sh"
-list_marked "$list" 'flaky: ' >"$tmp/flaky-entries.tsv" ||
-	unknown "$list has a malformed line (above), so which tests are compared by their final status is not known"
-if ! cut -f1 "$tmp/flaky-entries.tsv" | LC_ALL=C sort -u >"$tmp/flaky-targets.txt"; then
+# its final status alone.
+if ! awk '/^[[:space:]]*(#|$)/ { next }
+	{ i = index($0, " "); rest = substr($0, i + 1); j = index(rest, "  ")
+	  if (j > 0 && substr(rest, j + 2) ~ /^[[:space:]]*flaky: /) print substr($0, 1, i - 1) }' "$list" |
+	LC_ALL=C sort -u >"$tmp/flaky-targets.txt"; then
 	unknown "the flaky entries of $list could not be read, so which tests are compared by their final status is not known"
 fi
 

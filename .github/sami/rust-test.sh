@@ -214,8 +214,10 @@ entries() {
 # sorted, in $tmp/<tsv>: list_marked, which the seed's control
 # (rust-test-results-compare.sh) reads `flaky: ` lines with too.
 marked() {
-	list_marked "$sami/$1" "$2" >"$tmp/$3.read" || stop "$sami/$1 has a malformed line (above)"
-	LC_ALL=C sort -u "$tmp/$3.read" >"$tmp/$3"
+	awk -v m="$2" '/^[[:space:]]*(#|$)/ { next }
+		{ i = index($0, " "); first = substr($0, 1, i - 1); rest = substr($0, i + 1)
+		  j = index(rest, "  "); why = substr(rest, j); sub(/^ +/, "", why)
+		  if (index(why, m) == 1) print first "\t" substr(rest, 1, j - 1) }' "$sami/$1" | LC_ALL=C sort -u >"$tmp/$3"
 }
 entries rust-test-known-failures.txt 2 known-failures.tsv
 # Flaky entries: a known-failure line whose reason starts with `flaky: `.
