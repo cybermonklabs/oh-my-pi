@@ -289,14 +289,14 @@ pub async fn run(invocation: Invocation) -> i32 {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(any(feature = "util.cat", feature = "util.sleep"))]
+	#[cfg(any(feature = "util.cat", feature = "util.grep", feature = "util.sleep"))]
 	use std::time::Duration;
 	use std::{
 		ffi::OsString,
 		io::{PipeReader, PipeWriter, Read as _, Write as _},
 	};
 
-	#[cfg(any(feature = "util.cat", feature = "util.sleep"))]
+	#[cfg(any(feature = "util.cat", feature = "util.grep", feature = "util.sleep"))]
 	use tokio_util::sync::CancellationToken;
 
 	#[cfg(any(feature = "util.cat", feature = "util.ps", feature = "util.xargs"))]
@@ -450,6 +450,301 @@ mod tests {
 		});
 	}
 
+	/// What a thread has drained from a pipe so far.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	#[derive(Clone, Default)]
+	struct Drained(std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::Condvar)>);
+
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	impl Drained {
+		fn start(mut reader: PipeReader) -> Self {
+			let drained = Self::default();
+			let shared = drained.clone();
+			std::thread::spawn(move || {
+				let mut buf = vec![0u8; 1 << 16];
+				while let Ok(n @ 1..) = reader.read(&mut buf) {
+					let (bytes, arrived) = &*shared.0;
+					bytes.lock().unwrap().extend_from_slice(&buf[..n]);
+					arrived.notify_all();
+				}
+			});
+			drained
+		}
+
+		/// Whether at least `len` bytes arrived within `timeout`.
+		fn wait_len(&self, len: usize, timeout: Duration) -> bool {
+			self.wait_for(len, timeout).len() >= len
+		}
+
+		/// What arrived once at least `len` bytes did, or by `timeout`.
+		fn wait_for(&self, len: usize, timeout: Duration) -> Vec<u8> {
+			let (bytes, arrived) = &*self.0;
+			let bytes = bytes.lock().unwrap();
+			let (bytes, _) = arrived
+				.wait_timeout_while(bytes, timeout, |bytes| bytes.len() < len)
+				.unwrap();
+			bytes.clone()
+		}
+	}
+
+	/// Runs `body` on a runtime of its own, whose workers run the utility,
+	/// then drops the runtime without waiting for its threads: a utility that
+	/// blocks a worker or its blocking pool in a read fails the row by its
+	/// timeouts instead of hanging it.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	fn on_runtime<T>(body: impl Future<Output = T>) -> T {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.enable_all()
+			.build()
+			.expect("test runtime");
+		let result = runtime.block_on(body);
+		runtime.shutdown_background();
+		result
+	}
+
+	/// `argv` echoes `line`, queued on its stdin pipe, before end of input,
+	/// and a cancel while it waits on the then-empty pipe (writer open) ends
+	/// it with 130.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	fn echo_then_cancel(argv: &[&str], line: &'static [u8]) -> Result<i32, String> {
+		let what = argv.join(" ");
+		on_runtime(async move {
+			let (mut invocation, mut stdin, stdout, _stderr) = piped(argv);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			stdin.write_all(line).expect("write stdin");
+			let out = Drained::start(stdout);
+			let running = tokio::spawn(run(invocation));
+			let echoed =
+				tokio::task::spawn_blocking(move || out.wait_len(line.len(), Duration::from_secs(10)))
+					.await
+					.expect("wait task");
+			if !echoed {
+				return Err(format!("{what} did not echo its queued line within 10 s"));
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			if running.is_finished() {
+				return Err(format!("{what} ended while its stdin pipe was still open"));
+			}
+			cancel.cancel();
+			let code = tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| format!("{what} still ran 10 s after the cancel"))?
+				.expect("utility task");
+			drop(stdin);
+			Ok(code)
+		})
+	}
+
+	/// Fifty one-line round trips through `argv`: write a line, wait for its
+	/// echo. Each echo comes before the next line is written, so no line
+	/// waits for later input or for the end of input. The first line is
+	/// `x\n` and each later one differs from every other (`x2\n`, `x3\n`,
+	/// ...), and after each round the output is exactly the lines written so
+	/// far, so a late or doubled echo cannot stand in for a later line.
+	#[cfg(any(feature = "util.cat", feature = "util.grep"))]
+	fn round_trips(argv: &[&str]) -> Result<i32, String> {
+		const ROUNDS: usize = 50;
+		let what = argv.join(" ");
+		on_runtime(async move {
+			let (invocation, mut stdin, stdout, _stderr) = piped(argv);
+			let out = Drained::start(stdout);
+			let running = tokio::spawn(run(invocation));
+			let rounds = tokio::task::spawn_blocking(move || {
+				let mut written = Vec::new();
+				for round in 1..=ROUNDS {
+					let line = if round == 1 { "x\n".to_owned() } else { format!("x{round}\n") };
+					stdin.write_all(line.as_bytes()).expect("write stdin");
+					written.extend_from_slice(line.as_bytes());
+					let got = out.wait_for(written.len(), Duration::from_secs(10));
+					if got != written {
+						return Err((round, got, written));
+					}
+				}
+				Ok(())
+			});
+			if let Err((round, got, written)) = rounds.await.expect("round-trip task") {
+				return Err(format!(
+					"{what}: after round {round} within 10 s the output was {:?}, not the lines written, {:?}",
+					String::from_utf8_lossy(&got),
+					String::from_utf8_lossy(&written)
+				));
+			}
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| format!("{what} still ran 10 s after its stdin closed"))
+				.map(|code| code.expect("utility task"))
+		})
+	}
+
+	/// On Windows a pipe's metadata reads as a regular file's, which made
+	/// cat's stdout to a pipe block-buffered: the echo came only at end of
+	/// input.
+	#[cfg(feature = "util.cat")]
+	#[test]
+	fn cat_echoes_queued_input_then_a_cancel_ends_it() {
+		assert_eq!(echo_then_cancel(&["cat"], b"hello\n"), Ok(130));
+	}
+
+	#[cfg(feature = "util.cat")]
+	#[test]
+	fn cat_echoes_each_line_before_the_next() {
+		assert_eq!(round_trips(&["cat"]), Ok(0));
+	}
+
+	/// grep reads stdin through the async reader, which on Windows read a
+	/// pipe inline, on the runtime's thread, where no cancel reached it.
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn line_buffered_grep_echoes_queued_input_then_a_cancel_ends_it() {
+		assert_eq!(echo_then_cancel(&["grep", "--line-buffered", "x"], b"hello x\n"), Ok(130));
+	}
+
+	/// A cancelled grep leaves the input that comes after the cancel to the
+	/// pipe's next reader, as the shell's next command reads it
+	/// (`timeout 4 grep --line-buffered x; cat` in bash prints the `y` sent
+	/// after the timeout). On Windows a cancel once left grep's read running
+	/// on the blocking pool, where it took that input and dropped it.
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn a_cancelled_grep_leaves_later_input_to_the_next_reader() {
+		let (reader, writer) = std::io::pipe().expect("stdin pipe");
+		let next = reader.try_clone().expect("a second read end of stdin");
+		let (mut invocation, _unused, stdout, _stderr) = piped(&["grep", "--line-buffered", "x"]);
+		invocation.stdio[0] = Fd::from(reader);
+		let (code, mut writer) = on_runtime(async move {
+			let mut writer = writer;
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			writer.write_all(b"x\n").expect("write stdin");
+			let out = Drained::start(stdout);
+			let running = tokio::spawn(run(invocation));
+			let echoed =
+				tokio::task::spawn_blocking(move || out.wait_len(2, Duration::from_secs(10)))
+					.await
+					.expect("wait task");
+			assert!(echoed, "grep did not echo its queued line within 10 s");
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			cancel.cancel();
+			let code = tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.expect("grep still ran 10 s after the cancel")
+				.expect("utility task");
+			(code, writer)
+		});
+		assert_eq!(code, 130);
+		writer.write_all(b"y\n").expect("write stdin");
+		let got = Drained::start(next).wait_for(2, Duration::from_secs(5));
+		assert_eq!(
+			got,
+			b"y\n",
+			"the pipe's next reader got {:?}, not the line written after the cancel",
+			String::from_utf8_lossy(&got)
+		);
+	}
+
+	/// grep reads the console's input through the async reader, as in an
+	/// interactive shell with no redirect: a cancel while no key is pressed
+	/// ends it with 130, and a line typed after the cancel goes to the
+	/// console's next reader (the shell). The read on the blocking pool once
+	/// started at once, held on in the console's line editor after the cancel
+	/// ended grep, and took that line.
+	#[cfg(all(windows, feature = "util.grep"))]
+	#[test]
+	fn a_cancelled_grep_leaves_a_later_console_line_to_the_next_reader() {
+		use std::{os::windows::io::AsRawHandle as _, sync::mpsc};
+
+		use windows_sys::Win32::System::Console::{
+			AllocConsole, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, FreeConsole, GetConsoleMode,
+			INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, SetConsoleMode, WriteConsoleInputW,
+		};
+
+		// This test's process gets a console of its own, so no other reader
+		// takes the queued keys.
+		// SAFETY: plain calls without arguments.
+		unsafe { FreeConsole() };
+		// SAFETY: as above.
+		if unsafe { AllocConsole() } == 0 {
+			panic!("UNKNOWN: no console for this test: {}", std::io::Error::last_os_error());
+		}
+		let console = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("open the console input");
+		let mut mode = 0;
+		// SAFETY: `console` owns the handle; only `mode` is written.
+		assert_ne!(unsafe { GetConsoleMode(console.as_raw_handle(), &raw mut mode) }, 0, "console mode");
+		// SAFETY: `console` owns the handle.
+		let set = unsafe {
+			SetConsoleMode(console.as_raw_handle(), mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)
+		};
+		assert_ne!(set, 0, "line input on");
+		let press = |virtual_key: u16, character: u16| {
+			// SAFETY: plain data, for which all zeros is a value.
+			let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+			record.EventType = u16::try_from(KEY_EVENT).expect("KEY_EVENT fits a u16");
+			// SAFETY: as above.
+			let mut key: KEY_EVENT_RECORD = unsafe { std::mem::zeroed() };
+			key.bKeyDown = 1;
+			key.wRepeatCount = 1;
+			key.wVirtualKeyCode = virtual_key;
+			key.uChar.UnicodeChar = character;
+			record.Event.KeyEvent = key;
+			let mut written = 0;
+			// SAFETY: one record, read for the call; `console` owns the handle.
+			let ok = unsafe {
+				WriteConsoleInputW(console.as_raw_handle(), &raw const record, 1, &raw mut written)
+			};
+			assert_eq!((ok != 0, written), (true, 1), "queue a key press");
+		};
+
+		let (mut invocation, _stdin, _stdout, _stderr) = piped(&["grep", "--line-buffered", "x"]);
+		invocation.stdio[0] = Fd::from(console.try_clone().expect("duplicate the console handle"));
+		let code = on_runtime(async move {
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			assert!(!running.is_finished(), "grep ended before the cancel");
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.expect("grep still ran 10 s after the cancel")
+				.expect("grep task")
+		});
+		assert_eq!(code, 130);
+		// Longer than a wait's slice (POLL_SLICE), so a wait that its drop
+		// stops has seen the drop before the line comes.
+		std::thread::sleep(Duration::from_millis(500));
+		press(u16::from(b'Y'), u16::from(b'y'));
+		press(0x0d, 0x0d);
+		let (send, got) = mpsc::channel();
+		let mut next = console;
+		std::thread::spawn(move || {
+			let mut line = [0u8; 16];
+			let read = next.read(&mut line).map(|count| line[..count].to_vec());
+			let _ = send.send(read);
+		});
+		let line = got
+			.recv_timeout(Duration::from_secs(5))
+			.expect("the console's next reader got no line within 5 s")
+			.expect("read the console");
+		assert_eq!(line, b"y\r\n", "the console's next reader got {:?}", String::from_utf8_lossy(&line));
+	}
+
+	/// `grep --line-buffered` echoes each line it reads from a pipe, a first
+	/// line of two bytes (`x\n`) too, before the next is written. It passes
+	/// without this branch's change too and keeps that behavior: grep once
+	/// held back a line that short, looking for a byte-order mark, and the
+	/// join skips that hold for grep's search (grep.rs).
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn line_buffered_grep_echoes_each_line_before_the_next() {
+		assert_eq!(round_trips(&["grep", "--line-buffered", "x"]), Ok(0));
+	}
+
 	#[cfg(feature = "util.sleep")]
 	#[tokio::test]
 	async fn sleep_runs_as_a_process_builtin() {
@@ -551,5 +846,39 @@ mod tests {
 		for removed in ["kill", "timeout", "nohup", "echo", "cd"] {
 			assert_eq!(kind(removed), None, "{removed}");
 		}
+	}
+
+	/// cat reading the console's input, as in an interactive shell with no
+	/// redirect: a cancel while no key is pressed ends it with 130. The read
+	/// blocked in the console until a line ended, where no cancel reached it.
+	#[cfg(all(windows, feature = "util.cat"))]
+	#[test]
+	fn a_cancel_ends_a_read_of_the_console() {
+		let console = match std::fs::OpenOptions::new().read(true).write(true).open("CONIN$") {
+			Ok(console) if std::io::IsTerminal::is_terminal(&console) => console,
+			Ok(_) => panic!("UNKNOWN: CONIN$ is not a console here"),
+			Err(error) => panic!("UNKNOWN: no console to read here: {error}"),
+		};
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("test runtime");
+		let ended = runtime.block_on(async move {
+			let (mut invocation, _stdin, _stdout, _stderr) = piped(&["cat"]);
+			invocation.stdio[0] = Fd::from(console);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			if running.is_finished() {
+				return Err(format!("UNKNOWN: cat ended before the cancel, with {:?}", running.await));
+			}
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| "cat still ran 10 s after the cancel".to_owned())
+				.map(|code| code.expect("cat task"))
+		});
+		assert_eq!(ended, Ok(130));
 	}
 }
