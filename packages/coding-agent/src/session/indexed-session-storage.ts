@@ -2806,10 +2806,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
-			// In the paths' turn, so a later write stays behind this rename, and before the index's look and change,
-			// so a refusal leaves the index as it was. A backend with nothing to compare returns no promise.
-			const refusal = src === dst ? undefined : this.#backend.refuseRename?.(src, dst);
-			if (refusal) await refusal;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
