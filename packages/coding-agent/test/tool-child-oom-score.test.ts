@@ -18,7 +18,23 @@ function hostScoreNow(): string {
 	}
 }
 
-const hostScore = hostScoreNow();
+/**
+ * Put this process below the maximum, so a child at the maximum reads differently from its host. Raising needs no
+ * privilege and lowering reaches the floor a privileged writer last set, which is below the maximum on an ordinary
+ * machine; a floor at the maximum (a container that asks for it) refuses, and then the rows cannot tell the two
+ * apart. The change holds for the rest of this process and only makes it a worse pick for the killer.
+ */
+function hostBelowMaximum(): string {
+	if (process.platform !== "linux" || hostScoreNow() !== "1000") return hostScoreNow();
+	try {
+		fs.writeFileSync("/proc/self/oom_score_adj", "999");
+	} catch {
+		// The floor refuses; the rows say so rather than pass.
+	}
+	return hostScoreNow();
+}
+
+const hostScore = hostBelowMaximum();
 
 /**
  * A program that reports its own `oom_score_adj` after the spawn has settled, so the value it writes is the one the
@@ -36,12 +52,12 @@ function reporter(): { program: string; read: () => string } {
 	return { program, read: () => (fs.existsSync(out) ? fs.readFileSync(out, "utf8").trim() : "") };
 }
 
-// The rows cannot tell the repair from its absence where the host itself already sits at the raised score, and an
-// unprivileged process cannot lower one.
 const runnable = process.platform === "linux" && hostScore !== "" && hostScore !== "1000";
+/** Named in each row, so a skip says what it could not tell rather than only that it did not run. */
+const why = runnable ? "" : " (this host sits at the maximum and cannot be lowered)";
 
 it.skipIf(!runnable)(
-	"runs an interpreter probe at the raised score",
+	`runs an interpreter probe at the raised score${why}`,
 	async () => {
 		const { program, read } = reporter();
 		const result = await runBoundedProbe([program], { cwd: process.cwd(), env: process.env, timeoutMs: 5_000 });
@@ -53,7 +69,7 @@ it.skipIf(!runnable)(
 );
 
 it.skipIf(!runnable)(
-	"runs the rc-file snapshot shell at the raised score",
+	`runs the rc-file snapshot shell at the raised score${why}`,
 	async () => {
 		const { program, read } = reporter();
 		const home = TempDir.createSync("omp-oom-home-");
@@ -66,7 +82,7 @@ it.skipIf(!runnable)(
 );
 
 it.skipIf(!runnable)(
-	"leaves a program that is not run for a tool at the host's score",
+	`leaves a program that is not run for a tool at the host's score${why}`,
 	async () => {
 		const { program, read } = reporter();
 		const child = Bun.spawn([program, path.basename(program)], {
