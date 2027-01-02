@@ -29,6 +29,7 @@ use napi::{
 	},
 };
 use napi_derive::napi;
+use omp_shell::proctree as core_process;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -198,19 +199,64 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 ///   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
 ///   child is then started inside the job.
 ///
-/// Returns the child's pid.
+/// Returns the child's pid. It names the child only while the child runs: a
+/// child that exits at once can be reaped, and its pid given to another
+/// process, before the caller looks the pid up. `spawnBreakawayProcess`
+/// returns the child held instead.
 ///
 /// # Errors
 /// The spawn error, as a JS error whose `code` is errno-style.
 #[napi]
 pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
-	let spawn_error = |error: io::Error| {
-		coded_error(
-			env,
-			&errno_code(&error),
-			format!("spawnBreakaway {}: {error}", options.application),
-		)
-	};
+	breakaway(&options, false)
+		.map(|started| started.pid)
+		.map_err(|error| breakaway_error(env, "spawnBreakaway", &options, &error))
+}
+
+/// Start a process as `spawnBreakaway` does, and return it held as a
+/// `Process`.
+///
+/// The process is pinned before anything could reap it: on Unix the
+/// intermediate child, the new process's parent, stays alive without reaping
+/// it until this process has pinned it, so a process that exited at once is
+/// still there (a zombie) to pin and its pid names no other process yet; on
+/// Windows it is pinned while this process still holds its handle.
+///
+/// # Errors
+/// The spawn error, as a JS error whose `code` is errno-style. When the
+/// process started but could not be pinned (no descriptor left), it is killed
+/// while its pid still names it alone, and this throws.
+#[napi]
+pub fn spawn_breakaway_process(env: &Env, options: SpawnRawOptions) -> Result<crate::ps::Process> {
+	let started = breakaway(&options, true)
+		.map_err(|error| breakaway_error(env, "spawnBreakawayProcess", &options, &error))?;
+	started
+		.pinned
+		.map(crate::ps::Process::from_inner)
+		.ok_or_else(|| {
+			Error::from_reason(format!(
+				"spawnBreakawayProcess {}: pid {} started but could not be pinned, and was killed",
+				options.application, started.pid
+			))
+		})
+}
+
+fn breakaway_error(env: &Env, name: &str, options: &SpawnRawOptions, error: &io::Error) -> Error {
+	coded_error(env, &errno_code(error), format!("{name} {}: {error}", options.application))
+}
+
+/// What [`breakaway`] started.
+struct Breakaway {
+	/// The new process's pid.
+	pid:    u32,
+	/// The new process, pinned before anything could reap it: asked for with
+	/// `pin`, and `None` when it could not be pinned (it was killed then).
+	pinned: Option<core_process::Process>,
+}
+
+/// The detached start of [`spawn_breakaway`]; with `pin`, the new process is
+/// also pinned as [`spawn_breakaway_process`] describes.
+fn breakaway(options: &SpawnRawOptions, pin: bool) -> io::Result<Breakaway> {
 	#[cfg(windows)]
 	{
 		use std::os::windows::process::CommandExt;
@@ -230,24 +276,46 @@ pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
 				.spawn()
 		};
 		let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-		let child = match spawn(detached | CREATE_BREAKAWAY_FROM_JOB) {
+		let mut child = match spawn(detached | CREATE_BREAKAWAY_FROM_JOB) {
 			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => spawn(detached),
 			spawned => spawned,
-		}
-		.map_err(spawn_error)?;
+		}?;
+		let pid = child.id();
+		// While `child` holds its handle, the pid names this process alone,
+		// exited or not.
+		let pinned = if pin {
+			let pinned = i32::try_from(pid)
+				.ok()
+				.and_then(core_process::Process::from_pid);
+			if pinned.is_none() {
+				let _ = child.kill();
+			}
+			pinned
+		} else {
+			None
+		};
 		// Dropping `child` only closes its handles; the process runs on.
-		Ok(child.id())
+		Ok(Breakaway { pid, pinned })
 	}
 	#[cfg(unix)]
 	{
 		use std::{
-			io::Read,
+			io::{Read, Write},
 			os::{fd::AsRawFd, unix::process::CommandExt},
 		};
-		// CLOEXEC: the intermediate child writes the grandchild's pid here before
-		// it exits; the grandchild drops its copy at exec.
-		let (mut reader, writer) = io::pipe().map_err(spawn_error)?;
+		// CLOEXEC: the intermediate child writes the grandchild's pid here; the
+		// grandchild drops its copy at exec.
+		let (mut reader, writer) = io::pipe()?;
 		let pid_fd = writer.as_raw_fd();
+		// With `pin`, the intermediate child reads this pipe after it wrote the
+		// pid, and exits only once this process has pinned the grandchild and
+		// writes to it (or closes it): until then the grandchild keeps a live
+		// parent that does not reap it. The intermediate closes its copy of the
+		// write end before it forks, so the grandchild never holds one.
+		let release = if pin { Some(io::pipe()?) } else { None };
+		let (release_fd, hold_fd) = release
+			.as_ref()
+			.map_or((-1, -1), |(read, write)| (read.as_raw_fd(), write.as_raw_fd()));
 		let mut command = Command::new(&options.application);
 		command
 			.args(&options.args)
@@ -263,34 +331,119 @@ pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
 		// its command the lock without close-on-exec).
 		crate::pty::unix::seal_on_exec(&mut command);
 		// SAFETY: runs in the forked child before exec and calls only
-		// async-signal-safe functions (`setsid`, `fork`, `write`, `_exit`). The
-		// grandchild returns into std's exec path, which reports an exec failure
-		// through std's own CLOEXEC pipe; `spawn` returns only once that pipe
-		// closes, i.e. after the grandchild exec'd.
+		// async-signal-safe functions (`close`, `setsid`, `sigaction`, `fork`,
+		// `write`, `read`, `_exit`). The grandchild returns into std's exec path,
+		// which reports an exec failure through std's own CLOEXEC pipe; `spawn`
+		// returns only once that pipe closes, i.e. after the grandchild exec'd
+		// and the intermediate exited.
 		unsafe {
 			command.pre_exec(move || {
+				if hold_fd >= 0 {
+					libc::close(hold_fd);
+				}
 				if libc::setsid() == -1 {
 					return Err(io::Error::last_os_error());
 				}
+				// With the pin, the grandchild must stay a zombie until this
+				// process has pinned it. The intermediate is a fork of this
+				// process and keeps its SIGCHLD disposition: SIG_IGN or
+				// SA_NOCLDWAIT would have the kernel reap the grandchild at its
+				// exit, and a handler could reap it. So the intermediate takes
+				// the default action, and the grandchild gets back the
+				// disposition it inherited, as without the pin.
+				let mut inherited: libc::sigaction = std::mem::zeroed();
+				if release_fd >= 0 {
+					let mut default: libc::sigaction = std::mem::zeroed();
+					default.sa_sigaction = libc::SIG_DFL;
+					if libc::sigaction(libc::SIGCHLD, &raw const default, &raw mut inherited) == -1 {
+						return Err(io::Error::last_os_error());
+					}
+				}
 				match libc::fork() {
 					-1 => Err(io::Error::last_os_error()),
-					0 => Ok(()),
+					0 => {
+						if release_fd >= 0
+							&& libc::sigaction(libc::SIGCHLD, &raw const inherited, std::ptr::null_mut())
+								== -1
+						{
+							return Err(io::Error::last_os_error());
+						}
+						Ok(())
+					},
 					pid => {
 						let bytes = pid.to_ne_bytes();
 						libc::write(pid_fd, bytes.as_ptr().cast(), bytes.len());
+						if release_fd >= 0 {
+							let mut byte = 0u8;
+							while libc::read(release_fd, (&raw mut byte).cast(), 1) < 0
+								&& io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+							{
+							}
+						}
 						libc::_exit(0)
 					},
 				}
 			});
 		}
-		let mut intermediate = command.spawn().map_err(spawn_error)?;
-		drop(writer);
-		// The intermediate exits right after its fork; reap it so it leaves no
-		// zombie.
-		intermediate.wait().map_err(spawn_error)?;
-		let mut pid = [0; size_of::<libc::pid_t>()];
-		reader.read_exact(&mut pid).map_err(spawn_error)?;
-		Ok(libc::pid_t::from_ne_bytes(pid).cast_unsigned())
+		let Some((release_read, mut hold)) = release else {
+			let mut intermediate = command.spawn()?;
+			drop(writer);
+			// The intermediate exits right after its fork; reap it so it leaves no
+			// zombie.
+			intermediate.wait()?;
+			let mut pid = [0; size_of::<libc::pid_t>()];
+			reader.read_exact(&mut pid)?;
+			return Ok(Breakaway {
+				pid:    libc::pid_t::from_ne_bytes(pid).cast_unsigned(),
+				pinned: None,
+			});
+		};
+		std::thread::scope(|scope| {
+			// `spawn` below returns only once the intermediate exited, which it
+			// does only after this thread read the pid, pinned the grandchild
+			// and let the intermediate go.
+			let holder = std::thread::Builder::new()
+				.name("pi-breakaway".into())
+				.spawn_scoped(scope, move || {
+					let mut bytes = [0; size_of::<libc::pid_t>()];
+					let read = reader.read_exact(&mut bytes);
+					let pid = libc::pid_t::from_ne_bytes(bytes);
+					let pinned = if read.is_ok() {
+						core_process::Process::from_pid(pid)
+					} else {
+						None
+					};
+					if read.is_ok() && pinned.is_none() {
+						// SAFETY: kill with scalar arguments. The intermediate is
+						// alive and has not reaped `pid`, so the pid names the
+						// grandchild alone.
+						unsafe { libc::kill(pid, libc::SIGKILL) };
+					}
+					let _ = hold.write(&[1]);
+					drop(hold);
+					read.map(|()| (pid, pinned))
+				})?;
+			let spawned = command.spawn();
+			// The holder sees end of file if the intermediate failed before it
+			// wrote the pid.
+			drop(writer);
+			// A process that ignores SIGCHLD has its exited children reaped by
+			// the kernel: the wait then finds no child, which is no failure.
+			let waited = spawned.and_then(|mut intermediate| match intermediate.wait() {
+				Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(()),
+				waited => waited.map(drop),
+			});
+			let held = holder
+				.join()
+				.map_err(|_| io::Error::other("the spawnBreakaway holder thread panicked"))?;
+			// Held until the holder wrote its byte: a write to a pipe with no
+			// reader left (an intermediate killed from outside) would raise
+			// SIGPIPE in this process.
+			drop(release_read);
+			waited?;
+			let (pid, pinned) = held?;
+			Ok(Breakaway { pid: pid.cast_unsigned(), pinned })
+		})
 	}
 }
 
@@ -939,5 +1092,122 @@ async fn run_writer(shared: Arc<FdShared>, io: Arc<FdIo>) {
 				},
 			}
 		}
+	}
+}
+
+#[cfg(all(test, unix))]
+mod breakaway_tests {
+	use std::{
+		collections::HashMap,
+		io,
+		time::{Duration, Instant},
+	};
+
+	use omp_shell::proctree::ProcessStatus;
+
+	use super::{SpawnRawOptions, breakaway};
+
+	fn options(application: &str, args: &[&str]) -> SpawnRawOptions {
+		SpawnRawOptions {
+			application: application.to_owned(),
+			args:        args.iter().map(|arg| (*arg).to_owned()).collect(),
+			env:         HashMap::from([(
+				"PATH".to_owned(),
+				std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+			)]),
+			cwd:         "/".to_owned(),
+		}
+	}
+
+	fn wait_exited(pinned: &omp_shell::proctree::Process) {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while pinned.status() != ProcessStatus::Exited {
+			assert!(Instant::now() < deadline, "pid {} was not seen to exit", pinned.pid());
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// The pinned process is the one started, outside this process's tree,
+	/// and the pin follows it to its exit.
+	#[test]
+	fn pins_the_started_process() {
+		let started = breakaway(&options("sleep", &["30"]), true).expect("sleep starts");
+		let pinned = started.pinned.expect("sleep is pinned");
+		assert_eq!(pinned.pid().cast_unsigned(), started.pid);
+		assert_eq!(pinned.status(), ProcessStatus::Running);
+		assert_ne!(pinned.ppid(), Some(std::process::id().cast_signed()));
+		let _ = pinned.kill_tree(None);
+		wait_exited(&pinned);
+	}
+
+	/// A process that exits at once is still pinned: the intermediate child
+	/// holds it unreaped until the pin is taken, so no other process can have
+	/// its pid by then. On macOS a zombie cannot be read to pin it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn pins_a_process_that_exits_at_once() {
+		for _ in 0..50 {
+			let started = breakaway(&options("true", &[]), true).expect("true starts");
+			let pinned = started
+				.pinned
+				.expect("true is pinned although it exits at once");
+			assert_eq!(pinned.pid().cast_unsigned(), started.pid);
+			wait_exited(&pinned);
+		}
+	}
+
+	/// The same when this process ignores SIGCHLD, a disposition the
+	/// intermediate child inherits, under which the kernel would reap the
+	/// process at its exit. The disposition is process-wide, so this test runs
+	/// itself again as a child process, alone, and sets it there.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn pins_a_process_that_exits_at_once_while_sigchld_is_ignored() {
+		const CHILD: &str = "PI_BREAKAWAY_TEST_SIGCHLD_IGNORED";
+		const NAME: &str =
+			"rawproc::breakaway_tests::pins_a_process_that_exits_at_once_while_sigchld_is_ignored";
+		if std::env::var_os(CHILD).is_none() {
+			let status =
+				std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+					.args(["--exact", NAME, "--test-threads=1"])
+					.env(CHILD, "1")
+					.status()
+					.expect("the test binary runs again");
+			assert!(status.success(), "the test failed with SIGCHLD ignored: {status}");
+			return;
+		}
+		// SAFETY: sets a signal disposition with scalar arguments.
+		unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+		for _ in 0..50 {
+			let started = breakaway(&options("true", &[]), true).expect("true starts");
+			let pinned = started
+				.pinned
+				.expect("true is pinned although it exits at once");
+			assert_eq!(pinned.pid().cast_unsigned(), started.pid);
+			wait_exited(&pinned);
+		}
+	}
+
+	/// A program that cannot be started fails the call, with or without the
+	/// pin, and the pinning thread does not hold the intermediate child up.
+	#[test]
+	fn reports_a_program_that_cannot_start() {
+		for pin in [false, true] {
+			let error = breakaway(&options("/nonexistent/omp-breakaway-test", &[]), pin)
+				.err()
+				.expect("a missing program fails");
+			assert_eq!(error.kind(), io::ErrorKind::NotFound, "pin {pin}: {error}");
+		}
+	}
+
+	/// Without the pin the pid alone comes back, as before.
+	#[test]
+	fn returns_the_pid_without_the_pin() {
+		let started = breakaway(&options("sleep", &["30"]), false).expect("sleep starts");
+		assert!(started.pinned.is_none());
+		let pinned = omp_shell::proctree::Process::from_pid(started.pid.cast_signed())
+			.expect("a running sleep can be pinned by its pid");
+		let _ = pinned.kill_tree(None);
+		wait_exited(&pinned);
 	}
 }

@@ -270,6 +270,7 @@ export const shellBuiltins = (...args) => callWasmExport("shellBuiltins", args);
 export const shellReservedCommandNames = (...args) => callWasmExport("shellReservedCommandNames", args);
 export const sliceWithWidth = (...args) => callWasmExport("sliceWithWidth", args);
 export const spawnBreakaway = (...args) => callWasmExport("spawnBreakaway", args);
+export const spawnBreakawayProcess = (...args) => callWasmExport("spawnBreakawayProcess", args);
 export const spawnRaw = (...args) => callWasmExport("spawnRaw", args);
 export const startConsoleInputReader = (...args) => callWasmExport("startConsoleInputReader", args);
 export const structuredPatchHunks = (...args) => callWasmExport("structuredPatchHunks", args);
