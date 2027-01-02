@@ -77,7 +77,7 @@ pub use error::{
 #[cfg(unix)]
 pub use fifo::{FifoOpen, TruncateRegular, on_gvisor};
 #[cfg(windows)]
-pub use file::{ConsoleReads, wait_console_input, wait_pipe_readable};
+pub use file::wait_pipe_readable;
 pub use file::{File, FileHandle, POLL_SLICE};
 #[cfg(unix)]
 pub use file::{fd_reads_can_block, readable_within, reads_can_block, wait_readable};
