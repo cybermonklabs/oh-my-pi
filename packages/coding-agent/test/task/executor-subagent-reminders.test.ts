@@ -94,6 +94,8 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 			return () => listeners.delete(listener);
 		},
 		prompt: async (text: string, options?: PromptOptions) => {
+			// Like AgentSession: the prompt claims the session before its own run starts.
+			options?.onRunClaim?.();
 			await onPrompt({ text, options, promptIndex: ++promptIndex, emit, state });
 			return true;
 		},
