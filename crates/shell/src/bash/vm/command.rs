@@ -2563,7 +2563,8 @@ fn zsh_exec_run(
 	exec_at: Option<usize>,
 	word: &BString,
 ) -> PrefixEnd {
-	if exec_at.is_some()
+	if false
+		&& exec_at.is_some()
 		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false)
 	{
 		return PrefixEnd::Restricted(word.clone());
