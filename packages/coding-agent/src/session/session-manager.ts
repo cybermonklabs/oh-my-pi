@@ -311,9 +311,11 @@ import {
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	type SessionWriterHandle,
 	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	setSessionCoordinationSink,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -438,6 +440,16 @@ export function isSessionExclusive(): boolean {
  * old session that writes after that forks to a session of its own.
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
+/**
+ * The tables and topics the managers of main and of each subagent worker share through a store all of them reach
+ * (`SessionStorage.coordination`): appends still running and move-offs by resolved path, and the copy of each
+ * move-off still running.
+ */
+const APPEND_TABLE = "append";
+const MOVE_OFF_TABLE = "move-off";
+const MOVE_OFF_COPY_TABLE = "move-off-copy";
+/** How often at most a thread tells the others that its store accepted a write. */
+const STORE_ACCEPTED_PUBLISH_MS = 250;
 
 /** How long an `OMP_SESSION_EXCLUSIVE=1` stop waits to learn who holds the session before it ends the process without naming them. */
 const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
@@ -3323,6 +3335,14 @@ export class SessionManager {
 	#moveRollbackDirs?: string[];
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
+	/**
+	 * This manager's writer handle on the session storage thread ({@link #writerHandle}), for the transcript of
+	 * `session` at `file`: `create` when it was attached for a transcript this manager makes, `prefixSent` once an
+	 * accepted entry carried the title slot and header.
+	 */
+	#spoolWriter:
+		| { handle: SessionWriterHandle; file: string; session: string; create: boolean; prefixSent: boolean }
+		| undefined;
 	// A move owns the journal descriptor, not the manager's lifetime claim. Async operations
 	// that retain a path across an await must settle before we can hand that descriptor over.
 	readonly #moveWriter = new ProjectMoveWriter();
@@ -4063,6 +4083,8 @@ export class SessionManager {
 
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
+		// The transcript this manager wrote is not its transcript any more: the storage thread keeps nothing more of it.
+		if (this.#spoolWriter?.file !== this.#sessionFile) this.#detachSpoolWriter();
 		this.#notifyLocationListeners();
 	}
 
@@ -4592,6 +4614,30 @@ export class SessionManager {
 	}
 
 	/**
+	 * The move-off of `from` this process made: this thread's, or one a manager of another thread published through
+	 * the shared store, whose copy ends when that thread clears it.
+	 */
+	async #findMoveOff(from: string): Promise<{ to: string; copied: Promise<void> } | undefined> {
+		const local = sessionMoveOffs.get(from);
+		const coordination = this.#storage.coordination;
+		if (local || !coordination) return local;
+		const to = await coordination.get(MOVE_OFF_TABLE, from);
+		return typeof to === "string" ? { to, copied: coordination.whenClear(MOVE_OFF_COPY_TABLE, from) } : undefined;
+	}
+
+	/** Publish a move-off and its running copy to the managers of the process's other threads. */
+	#shareMoveOff(from: string, to: string, copied: Promise<void>): void {
+		const coordination = this.#storage.coordination;
+		if (!coordination) return;
+		coordination.put(MOVE_OFF_TABLE, from, to);
+		coordination.put(MOVE_OFF_COPY_TABLE, from, true);
+		void copied.then(
+			() => coordination.put(MOVE_OFF_COPY_TABLE, from, undefined),
+			() => coordination.put(MOVE_OFF_COPY_TABLE, from, undefined),
+		);
+	}
+
+	/**
 	 * Wait, briefly, for the parent session `<parentStem>.jsonl` to go on in a
 	 * sibling in this process (it learns of the loss from the same lease, so
 	 * its move-off is recorded by then), follow any further move-offs of that
@@ -4615,17 +4661,17 @@ export class SessionManager {
 	): Promise<void> {
 		const parent = `${parentStem}.jsonl`;
 		const deadline = Date.now() + PARENT_MOVE_WAIT_MS;
-		let moveOff = sessionMoveOffs.get(parent);
+		let moveOff = await this.#findMoveOff(parent);
 		while (!moveOff && Date.now() < deadline) {
 			await Bun.sleep(20);
-			moveOff = sessionMoveOffs.get(parent);
+			moveOff = await this.#findMoveOff(parent);
 		}
 		const copies: Array<Promise<void>> = [];
 		let sibling: string | undefined;
 		for (
 			const seen = new Set<string>();
 			moveOff && !seen.has(moveOff.to);
-			moveOff = sessionMoveOffs.get(moveOff.to)
+			moveOff = await this.#findMoveOff(moveOff.to)
 		) {
 			seen.add(moveOff.to);
 			copies.push(moveOff.copied);
@@ -4817,11 +4863,16 @@ export class SessionManager {
 		const onPublished = (identity: string | undefined): void => {
 			body.identity = identity;
 		};
+		// On a worker's client of the session storage thread, a body of this manager's own transcript names its writer
+		// handle: only then does the thread take the body as that transcript's (its rewrite, or the create it reserved).
+		const writerHandle =
+			target === this.#sessionFile ? this.#writerHandle(target, stored.size === null)?.id : undefined;
+		const named = writerHandle === undefined ? {} : { writerHandle };
 		if (stored.size === null || !this.#keepsStored()) {
-			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished };
+			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished, ...named };
 		}
 		logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
-		return { expectedSize: null, onPublished };
+		return { expectedSize: null, onPublished, ...named };
 	}
 
 	/**
@@ -5788,6 +5839,7 @@ export class SessionManager {
 			: copySessionArtifacts(from, to, this.#storage);
 		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
+		this.#shareMoveOff(path.resolve(from), path.resolve(to), this.#pendingArtifactCopy.done);
 		this.#movedOffFrom.add(path.resolve(from));
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
@@ -6964,8 +7016,58 @@ export class SessionManager {
 		return this.#allEntriesHandedToStorage();
 	}
 
+	/**
+	 * On a subagent worker's client of the session storage thread: this manager's writer handle for `file`'s
+	 * transcript. The one attached serves while it names this file and session; else a new one is attached in its
+	 * place. `create`: this manager makes the transcript (it holds no stored size), so a handle attached for an open
+	 * gives way to one that reserves the transcript it makes (a recreation is a new transcript). `undefined` on every
+	 * other store.
+	 */
+	#writerHandle(file: string, create: boolean): SessionWriterHandle | undefined {
+		const attachWriter = this.#storage.attachWriter;
+		if (!attachWriter) return undefined;
+		const current = this.#spoolWriter;
+		if (current && current.file === file && current.session === this.#sessionId && (current.create || !create)) {
+			return current.handle;
+		}
+		const handle = attachWriter(file, { session: this.#sessionId, create });
+		this.#spoolWriter = { handle, file, session: this.#sessionId, create, prefixSent: false };
+		current?.handle.detach();
+		return handle;
+	}
+
+	/** Leave the attached writer handle's transcript (a switch, a drop, a seal, a close): the thread keeps no more of it. */
+	#detachSpoolWriter(): void {
+		const current = this.#spoolWriter;
+		this.#spoolWriter = undefined;
+		current?.handle.detach();
+	}
+
+	/**
+	 * On a subagent worker's client of the session storage thread: hand `entry` to the thread before it counts as made,
+	 * held or not, so the worker's death loses none of what its session made (the thread writes what its own read of
+	 * the store does not show; `./storage-thread-spool`). The call waits for the thread's acceptance.
+	 *
+	 * The spool gets the bytes this manager's own store write would write ({@link #lineFor}), never the raw entry: what
+	 * a takeover writes is this copy, so an unmasked one would put a held secret into the store in clear text.
+	 */
+	#spoolEntry(entry: SessionEntry, file: string): void {
+		const handle = this.#writerHandle(file, this.#expectedDiskSize === null);
+		const attached = this.#spoolWriter;
+		if (!handle || !attached) return;
+		const prefix = attached.prefixSent ? undefined : this.#titleSlotLine() + this.#lineFor(this.#header);
+		handle.accept(
+			file,
+			[{ id: entry.id, parentId: entry.parentId ?? null, line: this.#lineFor(entry) }],
+			prefix,
+			this.#shouldHaveSessionFile(),
+		);
+		attached.prefixSent = true;
+	}
+
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		this.#spoolEntry(entry, this.#sessionFile);
 		// The delete of this file is running: the entry stays past the frontier.
 		if (this.#pendingDropOfSessionFile()) return;
 		if (this.#atomicEntryBatch && !this.#atomicEntryBatch.appendOnly) {
@@ -8423,6 +8525,7 @@ export class SessionManager {
 		// as the journal's writer: let it land before this switch takes the writer claim, or the two meet, and the
 		// append's session or this one moves to a sibling.
 		await SessionManager.#pendingAppends.get(path.resolve(key));
+		await storage.coordination?.whenClear(APPEND_TABLE, path.resolve(key));
 		const sessionId = await readSessionHeaderId(key, storage);
 		if (!sessionId) return this.#setSessionFile(key, { switched, allowUnleasedResume });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
@@ -8671,7 +8774,10 @@ export class SessionManager {
 			allowUnleasedResume?: boolean;
 		},
 	): Promise<void> {
-		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+		if (!options?.appendsAwaited) {
+			await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+			await this.#storage.coordination?.whenClear(APPEND_TABLE, path.resolve(sessionFile));
+		}
 		await this.#drainBeforeSwitch(sessionFile);
 		const heldEntries = this.#entries;
 		const heldCount = heldEntries.length;
@@ -9756,6 +9862,7 @@ export class SessionManager {
 	/** End the persistence of `sessionFile`, which {@link dropSession} deleted, when it is still the current file. */
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
+		this.#detachSpoolWriter();
 		this.#droppedSessionFile = sessionFile;
 		this.#sessionFile = undefined;
 		this.#durable = undefined;
@@ -11274,6 +11381,8 @@ export class SessionManager {
 				// for an owner that stays open, see seal's `keepEntries`) still reads them: the store then goes when
 				// the hold ends (see #unhold), or when the entries are released (see releaseRetainedEntries).
 				if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+				// A close that landed, or that holds nothing to send later, writes nothing more of this transcript.
+				if (!failed || !this.#heldBasis) this.#detachSpoolWriter();
 				else this.#closeLeftColdStore = true;
 				// Owner closes revoke claims, including in-flight switches, after the final
 				// publish. An internal appender returns only its valid loan; it does not
@@ -11404,6 +11513,25 @@ export class SessionManager {
 		);
 	}
 
+	/** When each store last told the other threads it accepted a write. */
+	static readonly #storeAcceptedPublishedAt = new WeakMap<object, number>();
+
+	/** Tell the managers of the process's other threads the store accepted a write: their refused sessions try again. */
+	static #publishStoreAccepted(storage: SessionStorage): void {
+		const now = performance.now();
+		const last = SessionManager.#storeAcceptedPublishedAt.get(storage);
+		if (last !== undefined && now - last < STORE_ACCEPTED_PUBLISH_MS) return;
+		SessionManager.#storeAcceptedPublishedAt.set(storage, now);
+		storage.coordination?.publish("store-accepted", undefined);
+	}
+
+	static {
+		// What the managers of another thread publish through the shared store reaches this thread's.
+		setSessionCoordinationSink((topic, _payload, storage) => {
+			if (topic === "store-accepted") SessionManager.#storeAccepted(storage, undefined, false);
+		});
+	}
+
 	/**
 	 * A write just landed on `storage`: send the oldest session the store
 	 * refused, other than `sender`, once more, after the landing write returns.
@@ -11414,7 +11542,8 @@ export class SessionManager {
 	 * write lands, when its close lands, or when its held transcript is dropped.
 	 * A session whose close is running is never sent (see {@link close}).
 	 */
-	static #storeAccepted(storage: SessionStorage, sender: SessionManager): void {
+	static #storeAccepted(storage: SessionStorage, sender: SessionManager | undefined, publish = true): void {
+		if (publish && storage.coordination) SessionManager.#publishStoreAccepted(storage);
 		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
 		if (!queue) return;
 		for (const manager of queue) {
@@ -11827,7 +11956,10 @@ export class SessionManager {
 
 	/** Drop this manager's move-offs from `sessionMoveOffs`, and from its own record of files it moved off. */
 	#forgetMoveOffs(): void {
-		for (const from of this.#movedOffFrom) sessionMoveOffs.delete(from);
+		for (const from of this.#movedOffFrom) {
+			sessionMoveOffs.delete(from);
+			this.#storage.coordination?.put(MOVE_OFF_TABLE, from, undefined);
+		}
 		this.#movedOffFrom.clear();
 	}
 
@@ -11990,6 +12122,7 @@ export class SessionManager {
 			this.#rewriteRequired;
 		this.#released = true;
 		this.#bumpDiskEpoch();
+		this.#detachSpoolWriter();
 	}
 
 	/**
@@ -12961,9 +13094,11 @@ export class SessionManager {
 			() => {},
 		);
 		SessionManager.#pendingAppends.set(resolvedPath, settled);
+		storage.coordination?.put(APPEND_TABLE, resolvedPath, true);
 		void settled.then(() => {
-			if (SessionManager.#pendingAppends.get(resolvedPath) === settled)
-				SessionManager.#pendingAppends.delete(resolvedPath);
+			if (SessionManager.#pendingAppends.get(resolvedPath) !== settled) return;
+			SessionManager.#pendingAppends.delete(resolvedPath);
+			storage.coordination?.put(APPEND_TABLE, resolvedPath, undefined);
 		});
 		return appended;
 	}
@@ -15026,7 +15161,10 @@ export class SessionManager {
 			| undefined,
 		awaitPendingAppends: boolean,
 	): Promise<SessionManager> {
-		if (awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
+		if (awaitPendingAppends) {
+			await SessionManager.#pendingAppends.get(path.resolve(filePath));
+			await storage.coordination?.whenClear(APPEND_TABLE, path.resolve(filePath));
+		}
 		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
 		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
 		// Restore through bounded streams before loading. In particular, a moved
