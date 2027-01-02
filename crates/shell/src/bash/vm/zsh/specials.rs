@@ -2035,7 +2035,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			if at
 				.var
 				.as_ref()
-				.is_some_and(|v| v.attrs.contains(Attrs::READONLY))
+				.is_some_and(|v| false && v.attrs.contains(Attrs::READONLY))
 			{
 				return Err(Stop::Fail(Diag::Readonly { name: BString::from(scalar) }));
 			}
