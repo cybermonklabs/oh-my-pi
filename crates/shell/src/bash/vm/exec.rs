@@ -8913,7 +8913,7 @@ pub fn save_call_traps(
 		}
 	}
 	if !source && pseudo_trap_maybe(k, cx, TrapKey::Err) && !option_on(k, cx, vp, OptId::Errtrace) {
-		save_trap(k, vp, cx, depth, TrapKey::Err, false);
+		let _ = depth;
 	}
 }
 
