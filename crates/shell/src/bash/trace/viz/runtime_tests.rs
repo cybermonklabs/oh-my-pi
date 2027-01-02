@@ -459,7 +459,10 @@ async fn executed_script_files_are_drawn_by_their_command() {
 	                    in\n  *CYGWIN*) basedir=`cygpath -w \"$basedir\"`;;\nesac\nif [ -x \
 	                    \"$basedir/node\" ]; then\n  exec \"$basedir/node\" \"$@\"\nelse\n  exec \
 	                    true \"$@\"\nfi\n";
-	let root = tempfile::tempdir().unwrap();
+	let root = tempfile::Builder::new()
+		.prefix("it's dir ")
+		.tempdir()
+		.unwrap();
 	let shim = root.path().join("shim");
 	#[cfg(windows)]
 	std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
