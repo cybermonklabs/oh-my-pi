@@ -590,20 +590,45 @@ export function isShakeRecord(entry: FileEntry): entry is CustomEntry {
 }
 
 /**
+ * The ids the passes of `path`'s shake records look up (an edit's target and the call it pairs with, an anchor's
+ * entry) and the records' own ids; undefined when `path` holds no shake record.
+ */
+function idsShakesRead(path: readonly SessionEntry[]): Set<string> | undefined {
+	let ids: Set<string> | undefined;
+	for (const entry of path) {
+		if (!isShakeRecord(entry)) continue;
+		ids ??= new Set();
+		ids.add(entry.id);
+		if (!isStoredDelta(entry.data)) continue;
+		for (const op of entry.data.ops) {
+			if (!isEdit(op)) continue;
+			ids.add(op.entryId);
+			if (op.kind === "toolExchange") ids.add(op.assistantId);
+		}
+		if (validAnchor(entry.data.anchor)) ids.add(entry.data.anchor.entryId);
+	}
+	return ids;
+}
+
+/**
  * Apply only events encountered on this root-to-leaf path, to their ancestors. An edit of an entry whose body lies in
  * the cold store waits until a reader reads the entry ({@link heldView}): projecting a branch reads no body back.
  */
 export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
-	if (!path.some(isShakeRecord)) return path;
+	const read = idsShakesRead(path);
+	if (!read) return path;
 	const projected = path.slice();
+	// Where the entries the passes read lie, of those before the record being applied. Only these: the model view
+	// projects again at each new record, and an index of every id was most of that projection on a long branch.
 	const indices = new Map<string, number>();
-	for (const [index, event] of path.entries()) {
+	for (let index = 0; index < path.length; index++) {
+		const event = path[index]!;
 		if (isShakeRecord(event)) {
 			// Preserve tree topology but consume this event, so projecting this view again is inert.
 			projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
 			if (!indices.has(event.id) && isStoredDelta(event.data)) applyPass(projected, indices, event.data);
 		}
-		indices.set(event.id, index);
+		if (read.has(event.id)) indices.set(event.id, index);
 	}
 	return projected;
 }
