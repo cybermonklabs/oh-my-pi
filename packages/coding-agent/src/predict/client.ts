@@ -181,6 +181,7 @@ class TextPredictionClient {
 	}
 
 	#open(): Promise<PredictSession> {
+		if (daemonDisabled()) return Promise.reject(new DaemonDisabledError("Text prediction"));
 		if (this.#session) return Promise.resolve(this.#session);
 		if (this.#opening) return this.#opening;
 		if (Date.now() < this.#retryAt) return Promise.reject(new Error("text-predict unavailable"));

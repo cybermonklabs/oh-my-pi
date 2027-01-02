@@ -151,12 +151,16 @@ function createPsTopHost(): PsTopHost {
 }
 
 /**
- * Run the board listing or a unit action; with the daemon turned off, say so and exit 1. `--dir`
- * selects the project whose settings decide `daemon.enabled`.
+ * Run the board listing or a unit action; with the daemon turned off, or settings that cannot be
+ * read, say so in one line and exit 1. `--dir` selects the project whose settings decide
+ * `daemon.enabled`.
  */
 export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
-	await Settings.init(cmd.flags.dir ? { cwd: path.resolve(cmd.flags.dir) } : {});
-	if (daemonDisabled()) {
+	const loaded = await Settings.init(cmd.flags.dir ? { cwd: path.resolve(cmd.flags.dir) } : {}).then(
+		() => true,
+		() => false,
+	);
+	if (!loaded || daemonDisabled()) {
 		console.error(chalk.red(daemonOffMessage("omp ps")));
 		process.exitCode = 1;
 		return;

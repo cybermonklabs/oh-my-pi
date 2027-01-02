@@ -135,9 +135,11 @@ export class ModelWorkerHost<
 	/**
 	 * Sender over the shared worker for the current device/dtype. Reuses the open
 	 * tunnel unless the env changed while idle, in which case the old lease is
-	 * dropped and the matching unit is opened.
+	 * dropped and the matching unit is opened. Throws once the daemon is turned
+	 * off, also over an open tunnel; work already sent on it finishes.
 	 */
 	ensureWorker(): ModelWorkerSender<Inbound> {
+		if (daemonDisabled()) throw new DaemonDisabledError(`Speech worker (${this.#options.name})`);
 		const connection = this.#connect();
 		return {
 			send: message => {

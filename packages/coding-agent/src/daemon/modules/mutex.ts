@@ -21,7 +21,7 @@
  */
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { lineReader } from "../../irc/mesh-protocol";
-import { daemonClient, openTunnel } from "../client";
+import { daemonClient, daemonDisabled, openTunnel } from "../client";
 import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../module";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type UnitPolicy } from "../protocol";
 
@@ -221,6 +221,7 @@ export class DaemonMutex {
 	}
 
 	#attach(): Promise<MutexLink | undefined> {
+		if (daemonDisabled()) return Promise.resolve(undefined);
 		if (this.#link) return Promise.resolve(this.#link);
 		if (this.#attaching) return this.#attaching;
 		if (Date.now() < this.#retryAt) return Promise.resolve(undefined);

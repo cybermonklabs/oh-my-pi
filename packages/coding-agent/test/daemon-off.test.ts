@@ -127,6 +127,8 @@ interface Launch {
 	env?: Record<string, string>;
 	/** Kill the process after this many milliseconds. */
 	timeoutMs?: number;
+	/** Working directory of the process; default the temp dir. */
+	cwd?: string;
 }
 
 /** A clean home whose one model is served at `baseUrl`, and the environment that uses it with a private daemon dir. */
@@ -171,7 +173,7 @@ async function runCli(temp: TempDir, launch: Launch) {
 	const { env, daemonDir } = await prepareHome(temp, launch);
 	const argv = launch.argv ?? ["--no-title", "--no-lsp", "--no-extensions", ...(launch.args ?? ["-p", "go"])];
 	const proc = Bun.spawn([process.execPath, cliEntry, ...argv], {
-		cwd: temp.path(),
+		cwd: launch.cwd ?? temp.path(),
 		env,
 		stdin: "ignore",
 		stdout: "pipe",
@@ -244,6 +246,18 @@ function projectTurnedOff(temp: TempDir): string {
 	fs.mkdirSync(path.join(target, ".omp"), { recursive: true });
 	fs.writeFileSync(path.join(target, ".omp", "config.yml"), JSON.stringify({ daemon: { enabled: false } }));
 	return target;
+}
+
+/** The transcript a run in `project`, with the daemon off by env, recorded there; returns its path. */
+async function seedSession(temp: TempDir, baseUrl: URL, project: string): Promise<string> {
+	const seeded = await runCli(temp, { baseUrl, off: "env", cwd: project });
+	expect(seeded, seeded.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+	const sessions = temp.join("home", ".omp", "agent", "sessions");
+	const [file] = fs
+		.readdirSync(sessions, { recursive: true, encoding: "utf8" })
+		.filter(name => name.endsWith(".jsonl"));
+	if (!file) throw new Error("the seeding run recorded no session");
+	return path.join(sessions, file);
 }
 
 /** An ACP client that allows each permission request once and ignores session updates. */
@@ -628,6 +642,167 @@ describe("omp with daemon.enabled false in config.yml and a --config overlay tha
 			expect(daemons).toHaveLength(1);
 			expect(fs.existsSync(path.join(result.daemonDir, "launch.claim"))).toBe(false);
 		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+});
+
+describe("omp switching into a project that turns the daemon off, from a default-on parent", () => {
+	test("omp --resume of a session in that project serves a limited provider request and leaves no daemon", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-resume-");
+		const { server, requests } = scriptedProvider([]);
+		const target = projectTurnedOff(temp);
+		try {
+			const session = await seedSession(temp, server.url, target);
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				args: ["--resume", session, "--model", "loopback/loopback-model", "-p", "Resume in the recorded workspace"],
+			});
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+			expect(requests).toHaveLength(2);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp --resume of a session in that project dials no running daemon", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-resume-dial-");
+		const { server, requests } = scriptedProvider([]);
+		const target = projectTurnedOff(temp);
+		try {
+			const session = await seedSession(temp, server.url, target);
+			const sentinel = daemonSentinel(temp.join("daemon"));
+			try {
+				const result = await runCli(temp, {
+					baseUrl: server.url,
+					args: [
+						"--resume",
+						session,
+						"--model",
+						"loopback/loopback-model",
+						"-p",
+						"Resume in the recorded workspace",
+					],
+				});
+				expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+				expect(requests).toHaveLength(2);
+				sentinel.expectUntouched();
+			} finally {
+				sentinel.stop();
+			}
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp acp with session/new in that project serves a limited provider request and leaves no daemon", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-acp-new-");
+		const { server, requests } = scriptedProvider([]);
+		const target = projectTurnedOff(temp);
+		const { env, daemonDir } = await prepareHome(temp, { baseUrl: server.url });
+		const proc = Bun.spawn(
+			[process.execPath, cliEntry, "acp", "--no-session", "--no-title", "--no-lsp", "--no-extensions"],
+			{ cwd: temp.path(), env, stdin: "pipe", stdout: "pipe", stderr: "ignore" },
+		);
+		try {
+			const stdin = new WritableStream<Uint8Array>({
+				async write(chunk) {
+					proc.stdin.write(chunk);
+					await proc.stdin.flush();
+				},
+			});
+			const connection = new ClientSideConnection(() => acpClient, ndJsonStream(stdin, proc.stdout));
+			await connection.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await connection.newSession({ cwd: target, mcpServers: [] });
+			await connection.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
+			expect(requests).toHaveLength(1);
+			await proc.stdin.end();
+			expect(await proc.exited).toBe(0);
+			expectNoDaemon(daemonDir);
+		} finally {
+			proc.kill("SIGKILL");
+			await proc.exited;
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp mv of that project moves it and dials no running daemon", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-mv-source-");
+		const { server } = scriptedProvider([]);
+		projectTurnedOff(temp);
+		const sentinel = daemonSentinel(temp.join("daemon"));
+		try {
+			const result = await runCli(temp, { baseUrl: server.url, argv: ["mv", "./target", "./moved"] });
+			expect(result.exitCode, result.stderr).toBe(0);
+			expect(fs.existsSync(temp.join("moved", ".omp", "config.yml"))).toBe(true);
+			expect(fs.existsSync(temp.join("target"))).toBe(false);
+			sentinel.expectUntouched();
+		} finally {
+			sentinel.stop();
+			server.stop(true);
+		}
+	}, 60_000);
+});
+
+describe("omp with settings that cannot be read", () => {
+	test("the daemon worker entry refuses in one line and creates nothing when an explicit overlay is missing", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-worker-overlay-");
+		const { server } = scriptedProvider([]);
+		try {
+			for (const off of ["config", undefined] as const) {
+				const result = await runCli(temp, {
+					baseUrl: server.url,
+					off,
+					argv: ["__omp_worker_daemon"],
+					env: { PI_CONFIG_FILES: temp.join("missing.yml") },
+					timeoutMs: 20_000,
+				});
+				expect({ off, killed: result.killed, exitCode: result.exitCode }).toEqual({
+					off,
+					killed: false,
+					exitCode: 1,
+				});
+				expectOneOffLine(result.stderr);
+				expectNoDaemon(result.daemonDir);
+			}
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp --smoke-test refuses in one line when an explicit overlay is missing", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-smoke-overlay-");
+		const { server } = scriptedProvider([]);
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				argv: ["--smoke-test"],
+				env: { PI_CONFIG_FILES: temp.join("missing.yml") },
+				timeoutMs: 60_000,
+			});
+			expectOneOffLine(result.stderr);
+			expect(result.exitCode).toBe(1);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 90_000);
+
+	test("a run in a project whose settings.json cannot be parsed serves a limited provider request and dials no running daemon", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-broken-layer-");
+		const { server, requests } = scriptedProvider([]);
+		const project = temp.join("project");
+		fs.mkdirSync(path.join(project, ".omp"), { recursive: true });
+		fs.writeFileSync(path.join(project, ".omp", "settings.json"), "{ not json");
+		const sentinel = daemonSentinel(temp.join("daemon"));
+		try {
+			const result = await runCli(temp, { baseUrl: server.url, cwd: project });
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+			expect(requests).toHaveLength(1);
+			sentinel.expectUntouched();
+		} finally {
+			sentinel.stop();
 			server.stop(true);
 		}
 	}, 60_000);

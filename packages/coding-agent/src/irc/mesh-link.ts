@@ -138,7 +138,7 @@ export class AgentMesh {
 	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
 	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
-		const tunnel = this.#tunnel;
+		const tunnel = daemonDisabled() ? undefined : this.#tunnel;
 		if (!tunnel) {
 			const error = daemonDisabled()
 				? daemonOffMessage("Messaging agents in other omp processes")

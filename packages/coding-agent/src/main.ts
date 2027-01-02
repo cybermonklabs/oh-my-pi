@@ -133,6 +133,7 @@ import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import { readSessionHeaderPrefix } from "./session/session-header-id";
 import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
 import {
 	findNewestSessionContinuation,
@@ -1515,6 +1516,7 @@ export async function createSessionManager(
 		const sessionArg = parsed.resume;
 		if (sessionIdTarget) {
 			if (sessionIdTarget.continuation) options.onSessionContinuation?.(sessionIdTarget.continuation);
+			if (!parsed.resumeInCwd) await loadResumedProjectSettings(activeSettings, sessionIdTarget.session.cwd, cwd);
 			return await openSessionIdTarget(
 				sessionArg,
 				sessionIdTarget,
@@ -1532,6 +1534,12 @@ export async function createSessionManager(
 			const local = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
 			const continuation = local && (await newestContinuation(local));
 			if (continuation) options.onSessionContinuation?.(continuation);
+			if (!parsed.resumeInCwd) {
+				const opened = await readSessionHeaderPrefix(continuation?.session.path ?? sessionArg).catch(
+					() => undefined,
+				);
+				await loadResumedProjectSettings(activeSettings, opened?.header.cwd, cwd);
+			}
 			let manager: SessionManager;
 			try {
 				manager = await SessionManager.open(continuation?.session.path ?? sessionArg, sessionDir, undefined, {
@@ -1549,6 +1557,7 @@ export async function createSessionManager(
 				: await resolveResumableSession(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
+		if (!parsed.resumeInCwd) await loadResumedProjectSettings(activeSettings, target.session.cwd, cwd);
 		const manager = parsed.resumeInCwd
 			? await SessionManager.open(target.session.path, sessionDir)
 			: await openResumeTarget(sessionArg, target, cwd, sessionDir, askToMoveSession, options.onStartupNotice);
@@ -1599,6 +1608,23 @@ async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDi
 		`Session ${manager.getSessionId()} holds a departed entry (moved to ${marker.to}); OMP_SESSION_EXCLUSIVE=1 opens it here anyway.\n`,
 	);
 	return manager;
+}
+
+/**
+ * Load the settings of the project a resumed session recorded (`recordedCwd`) before the session is
+ * opened or claimed, so that project's `daemon.enabled` counts before anything claims, leases or
+ * dials the daemon for the session (see `daemon/off.ts`). Nothing to load when the session belongs
+ * to the launch directory `cwd` or its recorded directory is gone (it then opens in `cwd`). A load
+ * that fails turns the daemon off; the resume goes on.
+ */
+async function loadResumedProjectSettings(
+	activeSettings: Settings,
+	recordedCwd: string | undefined,
+	cwd: string,
+): Promise<void> {
+	if (!recordedCwd || normalizePathForComparison(recordedCwd) === normalizePathForComparison(cwd)) return;
+	if (await directoryIsMissing(recordedCwd)) return;
+	await activeSettings.cloneForCwd(recordedCwd).catch(() => undefined);
 }
 
 /**

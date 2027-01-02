@@ -24,6 +24,11 @@ interface OwnerLink {
 }
 
 let shared: OwnerLink | undefined;
+/**
+ * The daemon's owner link after the daemon turned off in this process: kept open, so routes of
+ * steps already running finish on it; new routes go to this process's own broker. Closed at exit.
+ */
+let retired: OwnerLink | undefined;
 let exitCleanup = false;
 
 /** A touch broker this process hosts while the daemon is turned off: its endpoint and token. */
@@ -65,23 +70,38 @@ function releaseStartup(link: OwnerLink): void {
 	link.startup = undefined;
 }
 
+function closeLink(link: OwnerLink): void {
+	link.owner?.close();
+	releaseStartup(link);
+}
+
 function disconnect(): void {
 	if (!shared) return;
-	shared.owner?.close();
-	releaseStartup(shared);
+	closeLink(shared);
 	shared = undefined;
+}
+
+function closeAll(): void {
+	disconnect();
+	if (retired) closeLink(retired);
+	retired = undefined;
 }
 
 /** The owner link for the daemon's broker at `sock`, or for this process's own broker when `sock` is undefined. */
 function getLink(sock: string | undefined): OwnerLink {
 	const local = sock === undefined;
 	if (shared && shared.local === local && (local || shared.sock === sock) && !shared.owner?.closed) return shared;
-	disconnect();
+	if (local && shared && !shared.local && !retired) {
+		retired = shared;
+		shared = undefined;
+	} else {
+		disconnect();
+	}
 	const tokenPath = daemonTokenPath();
 	const link: OwnerLink = { local, sock: sock ?? "", pending: local ? connectLocal() : connect() };
 	shared = link;
 	if (!exitCleanup) {
-		postmortem.register("daemon-touch-owner", disconnect);
+		postmortem.register("daemon-touch-owner", closeAll);
 		exitCleanup = true;
 	}
 	return link;

@@ -287,6 +287,7 @@ function daemonTarget() {
 }
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
+	if (daemonDisabled()) return undefined;
 	if (stalled(endpoint)) return undefined;
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
@@ -295,7 +296,6 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	existing?.close();
 	// A test process must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && testRunnerWithoutDaemonDir()) return undefined;
-	if (daemonDisabled()) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
 	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);

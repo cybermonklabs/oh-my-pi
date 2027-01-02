@@ -1,5 +1,7 @@
+import * as path from "node:path";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { mvHelp } from "../cli/command-help";
+import { Settings } from "../config/settings";
 import { moveProject } from "../session/project-move";
 
 /** Move a directory and relocate its saved OMP history. */
@@ -29,7 +31,18 @@ export default class Move extends Command {
 		if (source === undefined || destination === undefined) {
 			throw new CliUsageError("Usage: omp mv <source> <destination>");
 		}
-		const moved = await moveProject(source, destination, { virtual: flags.virtual ?? false });
+		const virtual = flags.virtual ?? false;
+		await loadMovedProjectSettings(virtual ? destination : source);
+		const moved = await moveProject(source, destination, { virtual });
 		process.stdout.write(`${moved}\n`);
 	}
+}
+
+/**
+ * Load the settings of the project being moved, read-only, so its `daemon.enabled` decides whether
+ * the move asks the daemon to pause that project's session writers. A load that fails turns the
+ * daemon off and the move goes on without it.
+ */
+async function loadMovedProjectSettings(projectDir: string): Promise<void> {
+	await Settings.loadReadOnly({ cwd: path.resolve(projectDir) }).catch(() => undefined);
 }

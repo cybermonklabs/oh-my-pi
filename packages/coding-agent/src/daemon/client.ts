@@ -566,7 +566,9 @@ class DaemonConnection implements DaemonClient {
 		return (await promise) as DaemonResult<O["op"]>;
 	}
 
+	/** Start new work on the daemon; refused once the daemon is turned off, also on a connection opened before. */
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult> {
+		if (daemonDisabled()) return Promise.reject(new DaemonDisabledError());
 		return this.request({ op: "open", ...request }, signal);
 	}
 
@@ -584,7 +586,9 @@ class DaemonConnection implements DaemonClient {
 		return result.result as T;
 	}
 
+	/** Attach a tunnel to a unit: new work, so refused once the daemon is turned off, also on a connection opened before. */
 	async attach(unit: UnitRef, channel?: string, signal?: AbortSignal): Promise<DaemonTunnel> {
+		if (daemonDisabled()) throw new DaemonDisabledError();
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The control connection proves (or brings up) a daemon of the right build.
 		await untilAborted(this.#ensureConnected(), signal, "attach");
@@ -907,7 +911,7 @@ class DaemonConnection implements DaemonClient {
 		this.#upgradeRetryDelayMs = Math.min(delay * 2, UPGRADE_RETRY_MAX_MS);
 		this.#upgradeRetryTimer = setTimeout(() => {
 			this.#upgradeRetryTimer = undefined;
-			if (this.#closed || this.#link !== link || link.conn.closed) return;
+			if (this.#closed || this.#link !== link || link.conn.closed || daemonDisabled()) return;
 			this.#sendRequest(link.conn, { op: "upgrade" }).then(
 				result => {
 					if (result.reexec) {
@@ -1298,10 +1302,13 @@ function unregisterBoardUnit(client: DaemonConnection, unitId: string): void {
  * unit) until {@link BoardEntry.dispose}. Fire-and-forget: it never spawns
  * the daemon or waits for it. It uses the shared {@link daemonClient} only
  * once that is connected, now or later in this process, and re-registers
- * after reconnects. Failures are logged at debug level only.
+ * after reconnects. Failures are logged at debug level only. While the daemon
+ * is turned off ({@link daemonDisabled}) it lists nothing, also on a shared
+ * client connected before.
  */
 export function registerOnBoard(entry: BoardEntryInit): BoardEntry {
 	const registration = new BoardRegistration(entry);
+	if (daemonDisabled()) return registration;
 	boardEntries.add(registration);
 	shared?.then(
 		client => registration.bind(client),

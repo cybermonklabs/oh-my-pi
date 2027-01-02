@@ -14,7 +14,7 @@ import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import type { SentImages } from "../session/sent-images";
-import { daemonClient, daemonDisabled } from "../daemon/client";
+import { DaemonDisabledError, daemonClient, daemonDisabled } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
@@ -292,6 +292,7 @@ class DaemonBlobBackend implements BlobBackend {
 
 	#open(): Promise<DaemonBlobSession> {
 		if (this.#stopped) return Promise.reject(new Error("blob backend stopped"));
+		if (daemonDisabled()) return Promise.reject(new DaemonDisabledError("Image URL backend"));
 		if (!this.#session) {
 			const pending = openBlobUnit(this.#client, this.#projectDir, this.#config);
 			this.#session = pending;

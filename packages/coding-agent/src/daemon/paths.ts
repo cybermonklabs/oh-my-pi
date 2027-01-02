@@ -13,54 +13,46 @@ import {
 	parseFlag,
 } from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV, DAEMON_ENABLED_ENV, DAEMON_TCP_ENV } from "./protocol";
-import { exportDaemonOff } from "./restart-env";
+import { exportDaemonOff, userDaemonFlag } from "./restart-env";
 
-/** How the user turns the daemon off, named in every refusal. */
-const DAEMON_OFF_HOW = `daemon.enabled is false or ${DAEMON_ENABLED_ENV}=off`;
+/** How the daemon gets turned off, named in every refusal. */
+const DAEMON_OFF_HOW = `daemon.enabled is false, a settings file could not be read, or ${DAEMON_ENABLED_ENV}=off`;
 
-/** `daemon.enabled` as this process first applied it; undefined until then. */
-let appliedEnabled: boolean | undefined;
-/** `daemon.enabled` of the settings this process loaded, read at the first daemon use. */
-let recorded: { read: () => boolean; global: boolean } | undefined;
+/** Whether settings this process loaded for a project turned the daemon off, or a settings load failed. */
+let configuredOff = false;
+/** Whether this process recorded `daemon.enabled` of settings it loaded ({@link setDaemonEnabled}). */
+let settingRecorded = false;
 
 /**
- * Apply the `daemon.enabled` setting to this process, once: the first value applied holds until
- * the process exits, and later changes take effect at the next start of omp. Off sets
- * `OMP_DAEMON=off` unless the environment already names a value, so worker threads and child
- * processes (a nested `omp`, an `o2ctl` in a bash step) refuse the daemon too.
+ * Record `daemon.enabled` as this process read it when it loaded settings for a project it acts on
+ * (a snapshot: later changes of that value in this process do not count, and take effect at the next
+ * start of omp). One `false` turns the daemon off until the process exits; a later `true` does not
+ * turn it back on. Off sets `OMP_DAEMON=off` unless the environment already names a value, so worker
+ * threads started later and child processes (a nested `omp`, an `o2ctl` in a bash step) refuse the
+ * daemon too.
  */
 export function setDaemonEnabled(enabled: boolean): void {
-	if (appliedEnabled !== undefined) return;
-	appliedEnabled = enabled;
-	if (enabled || process.env[DAEMON_ENABLED_ENV]) return;
-	exportDaemonOff();
+	settingRecorded = true;
+	if (enabled || configuredOff) return;
+	configuredOff = true;
+	if (!process.env[DAEMON_ENABLED_ENV]) exportDaemonOff();
 }
 
-/**
- * Record the `daemon.enabled` of settings this process loaded (`read` gives its value). The first
- * daemon use applies it ({@link setDaemonEnabled}). The global settings win over read-only loads;
- * among read-only loads the latest wins. Nothing changes once the setting is applied.
- */
-export function recordDaemonSettings(read: () => boolean, global: boolean): void {
-	if (appliedEnabled !== undefined || (recorded?.global && !global)) return;
-	recorded = { read, global };
-}
-
-/** Whether this process applied `daemon.enabled` ({@link setDaemonEnabled}) or loaded settings that hold it. */
+/** Whether this process recorded `daemon.enabled` of settings it loaded ({@link setDaemonEnabled}). */
 export function daemonSettingApplied(): boolean {
-	return appliedEnabled !== undefined || recorded !== undefined;
+	return settingRecorded;
 }
 
 /**
- * Whether the daemon is turned off for this process: a false `OMP_DAEMON` flag, set by the user or
- * by `daemon.enabled: false`. Without `OMP_DAEMON`, the first call applies `daemon.enabled` from the
- * settings this process loaded ({@link recordDaemonSettings}); with none loaded it answers on and
- * applies nothing. While it is off, no client starts, finds or connects to a daemon.
+ * Whether the daemon is turned off for this use. An `OMP_DAEMON` the user set decides. Else the
+ * daemon is off once any settings this process loaded for a project said `daemon.enabled: false`, or
+ * a load failed ({@link setDaemonEnabled}). Asked at every use. While it is off, no client starts,
+ * finds or connects to a daemon.
  */
 export function daemonDisabled(): boolean {
-	if (!process.env[DAEMON_ENABLED_ENV] && appliedEnabled === undefined && recorded) setDaemonEnabled(recorded.read());
-	const raw = process.env[DAEMON_ENABLED_ENV];
-	return !!raw && !parseFlag(raw);
+	const raw = userDaemonFlag();
+	if (raw) return !parseFlag(raw);
+	return configuredOff;
 }
 
 /** One line for a user or tool result: `feature` is unavailable because the daemon is turned off. */

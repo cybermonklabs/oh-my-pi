@@ -71,7 +71,7 @@ import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
-import { recordLoadedSettings, setDaemonSettingsLoader } from "../daemon/off";
+import { recordLoadedSettings, recordSettingsLoadFailed, setDaemonSettingsLoader } from "../daemon/off";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -211,6 +211,12 @@ export interface SettingsOptions {
 	overrides?: Readonly<Record<string, unknown>>;
 	/** Extra config.yml-style overlays loaded after global/project settings */
 	configFiles?: string[];
+	/**
+	 * `loadReadOnly`/`loadIsolated`: whether this load is for a project the process acts on, so its
+	 * `daemon.enabled` (and a failed load) counts in the process's daemon decision (see `daemon/off.ts`).
+	 * Default true; false for a project the process only lists or inspects.
+	 */
+	decidesDaemon?: boolean;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1014,7 +1020,7 @@ export class Settings {
 				globalInstance = instance;
 				clearBoundSettingsMethods();
 				globalInstancePromise = Promise.resolve(instance);
-				recordLoadedSettings(instance, true);
+				recordLoadedSettings(instance);
 				bindEffects(instance);
 				return instance;
 			},
@@ -1022,6 +1028,7 @@ export class Settings {
 				globalInstance = null;
 				globalInstancePromise = null;
 				clearBoundSettingsMethods();
+				recordSettingsLoadFailed();
 				throw error;
 			},
 		);
@@ -1032,14 +1039,16 @@ export class Settings {
 	 * opening agent.db, migrating legacy settings, or writing marker files.
 	 */
 	static loadReadOnly(options: SettingsOptions = {}): Promise<Settings> {
-		return Promise.try(() => new Settings({ ...options, readOnly: true }).#loadReadOnly()).then(recordReadOnlyLoad);
+		const load = Promise.try(() => new Settings({ ...options, readOnly: true }).#loadReadOnly());
+		return options.decidesDaemon === false ? load : load.then(recordDaemonSnapshot, recordFailedLoad);
 	}
 
 	/**
 	 * Load a persisted settings instance without touching the global singleton.
 	 */
 	static loadIsolated(options: SettingsOptions = {}): Promise<Settings> {
-		return Promise.try(() => new Settings(options).#load()).then(recordReadOnlyLoad);
+		const load = Promise.try(() => new Settings(options).#load());
+		return options.decidesDaemon === false ? load : load.then(recordDaemonSnapshot, recordFailedLoad);
 	}
 
 	/**
@@ -1177,6 +1186,8 @@ export class Settings {
 	 * the source; every write and disk operation on the mirror itself goes to `source` (the main
 	 * instance stays the single writer), while overlays created from the mirror keep their writes
 	 * local like any overlay. A mirror of an overlay is an overlay of `parent`, its parent's mirror.
+	 * A worker mirrors the settings of a session it runs, so the mirror counts in this thread's daemon
+	 * decision (see `daemon/off.ts`), as a load would.
 	 */
 	static mirror(source: SettingsMirrorSource, state: SettingsMirrorState, parent?: Settings): Settings {
 		const instance = parent
@@ -1185,6 +1196,7 @@ export class Settings {
 		instance.#mirror = source;
 		if (source.storage !== undefined) instance.#storage = source.storage;
 		instance.applyMirrorState(state);
+		recordLoadedSettings(instance);
 		return instance;
 	}
 
@@ -1784,10 +1796,16 @@ export class Settings {
 	 * Independent instance scoped to `cwd`: same global, `--config` overlay, and runtime layers, the
 	 * project layer re-read for `cwd` (persisted instances). An {@link overlay} clones its parent for
 	 * `cwd` and re-applies its own layers on top, so inherited values carry over.
+	 * A clone is settings for a project this process acts on: its `daemon.enabled` counts in the
+	 * process's daemon decision, and a failed clone turns the daemon off (see `daemon/off.ts`).
 	 *
 	 * @throws Error when a configured value fails its definition's `validate` check.
 	 */
-	async cloneForCwd(cwd: string): Promise<Settings> {
+	cloneForCwd(cwd: string): Promise<Settings> {
+		return this.#cloneForCwd(cwd).then(recordDaemonSnapshot, recordFailedLoad);
+	}
+
+	async #cloneForCwd(cwd: string): Promise<Settings> {
 		if (this.#mirror) return this.#mirror.cloneForCwd(cwd);
 		let cloned: Settings;
 		if (this.#parent) {
@@ -2033,9 +2051,16 @@ export class Settings {
 	 *
 	 * @throws Error when a value configured for the new scope fails its definition's
 	 * `validate` check; the instance then stays on its previous scope.
+	 *
+	 * The new scope is a project this process acts on: its `daemon.enabled` counts in the process's
+	 * daemon decision before listeners run, and a failed reload turns the daemon off (see `daemon/off.ts`).
 	 */
 	async reloadForCwd(cwd: string): Promise<void> {
-		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "reloadForCwd", cwd });
+		if (this.#mirror) {
+			await this.#forwardRefresh(this.#mirror, { op: "reloadForCwd", cwd }).catch(recordFailedLoad);
+			recordLoadedSettings(this);
+			return;
+		}
 		const normalized = path.normalize(cwd);
 		for (let active = this.#activeReload; active; active = this.#activeReload) {
 			await active.promise.catch(() => {});
@@ -2071,9 +2096,11 @@ export class Settings {
 				this.#commitProjectRead(project);
 			}
 			this.#rebuildMerged();
+			recordLoadedSettings(this);
 			this.#fireChangesSince(previous);
 			this.#syncConfigPolls();
 		} catch (error) {
+			recordSettingsLoadFailed();
 			settled.reject(error);
 			throw error;
 		} finally {
@@ -2106,6 +2133,15 @@ export class Settings {
 	/** Whether this instance persists global state to disk (`false` for in-memory and read-only loads). */
 	get isPersisted(): boolean {
 		return this.#persist;
+	}
+
+	/**
+	 * Whether a project settings file of the current scope could not be parsed and was left out of
+	 * the project layer (its warning was logged). An unreadable native `config.yml`, global config or
+	 * explicit overlay fails the load instead.
+	 */
+	get hasUnreadableProjectLayer(): boolean {
+		return this.#projectSettingsWarningsSeen.size > 0;
 	}
 
 	/** Resolved absolute paths of the config overlays supplied to this instance. */
@@ -5107,10 +5143,16 @@ export const settings = new Proxy({} as Settings, {
 
 setDaemonSettingsLoader(() => Settings.loadReadOnly());
 
-/** Record settings loaded beside the global ones as a source of `daemon.enabled` (see `daemon/off.ts`). */
-function recordReadOnlyLoad(instance: Settings): Settings {
-	recordLoadedSettings(instance, false);
+/** Count `instance`, loaded for a project this process acts on, in the daemon decision (see `daemon/off.ts`). */
+function recordDaemonSnapshot(instance: Settings): Settings {
+	recordLoadedSettings(instance);
 	return instance;
+}
+
+/** A settings load for a project this process acts on failed: the daemon decision fails closed (see `daemon/off.ts`). */
+function recordFailedLoad(error: unknown): never {
+	recordSettingsLoadFailed();
+	throw error;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

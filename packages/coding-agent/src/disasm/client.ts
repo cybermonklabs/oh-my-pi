@@ -339,6 +339,7 @@ async function attachUnit(
 	op: "open" | "status",
 	signal?: AbortSignal,
 ): Promise<DisasmDatabase | undefined> {
+	if (daemonDisabled()) throw new ToolError(daemonOffMessage("Disassembly databases"));
 	const cached = handles.get(key);
 	if (cached?.connected) {
 		await cached.refresh(op, signal);
@@ -428,6 +429,7 @@ export async function acquireDatabase(
 	options: AcquireDatabaseOptions = {},
 ): Promise<DisasmDatabase> {
 	const { signal, arch } = options;
+	if (daemonDisabled()) throw new ToolError(daemonOffMessage("Disassembly databases"));
 	const loc = await locateDatabase(DISASM_BACKENDS[backend], sourcePath, { arch });
 	const key = disasmUnitKey(backend, loc.id);
 	const cached = handles.get(key);

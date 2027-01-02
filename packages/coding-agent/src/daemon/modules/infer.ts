@@ -18,7 +18,7 @@
  * contract stay in one file.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { DaemonDisabledError, daemonClient, daemonTurnedOff } from "../client";
+import { DaemonDisabledError, daemonClient, daemonDisabled, daemonTurnedOff } from "../client";
 import type { DaemonModule, ManagedChild, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type UnitPolicy } from "../protocol";
 import { lineReader } from "../../utils/line-reader";
@@ -405,9 +405,13 @@ export class InferConnection<Req extends { id: string }, Res extends { type: str
 		this.#armLinger();
 	}
 
-	/** Queue or send one request; throws once the connection ended (callers open a new one). */
+	/**
+	 * Queue or send one request; throws once the connection ended (callers open a new one), and once the
+	 * daemon is turned off (replies to requests already sent still arrive).
+	 */
 	send(message: Req): void {
 		if (this.#closed) throw new Error(INFER_CONNECTION_CLOSED);
+		if (daemonDisabled()) throw new DaemonDisabledError("Local model workers (tiny models, embeddings)");
 		this.#inFlight.add(message.id);
 		clearTimeout(this.#linger);
 		this.#linger = undefined;

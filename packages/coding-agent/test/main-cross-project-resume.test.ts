@@ -32,7 +32,7 @@ import {
 
 const SESSION_ID = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
 const savedEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"].map(key => [key, process.env[key]] as const);
-const stubSettings = { get: () => undefined } as unknown as Settings;
+const stubSettings = { get: () => undefined, cloneForCwd: async () => stubSettings } as unknown as Settings;
 const tempRoots: string[] = [];
 const samePath = (a: string, b: string) => normalizePathForComparison(a) === normalizePathForComparison(b);
 

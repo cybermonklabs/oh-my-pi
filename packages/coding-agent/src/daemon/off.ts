@@ -1,8 +1,7 @@
 /** Whether the per-user omp daemon is turned off for this process, from the environment or the config. */
-import { logger, toError } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { daemonDisabled, daemonSettingApplied, recordDaemonSettings, setDaemonEnabled } from "./paths";
-import { DAEMON_ENABLED_ENV } from "./protocol";
+import { daemonDisabled, daemonSettingApplied, setDaemonEnabled } from "./paths";
+import { userDaemonFlag } from "./restart-env";
 import { cfgDaemonEnabled } from "./settings";
 
 let loadSettings: (() => Promise<Settings>) | undefined;
@@ -18,36 +17,38 @@ export function setDaemonSettingsLoader(load: () => Promise<Settings>): void {
 }
 
 /**
- * Record `settings`, which this process loaded, as the source of `daemon.enabled` at the first
- * daemon use ({@link recordDaemonSettings}); `global` marks the process's global settings.
+ * Record `settings`, which this process loaded for a project it acts on, in the daemon decision: a
+ * snapshot of its `daemon.enabled` ({@link setDaemonEnabled}). A project settings file that could not
+ * be read counts as off.
  */
-export function recordLoadedSettings(settings: Settings, global: boolean): void {
-	recordDaemonSettings(() => cfgDaemonEnabled.get(settings), global);
+export function recordLoadedSettings(settings: Settings): void {
+	setDaemonEnabled(cfgDaemonEnabled.get(settings) && !settings.hasUnreadableProjectLayer);
+}
+
+/** A settings load for a project this process acts on failed: the daemon is off until the process exits. */
+export function recordSettingsLoadFailed(): void {
+	setDaemonEnabled(false);
 }
 
 /**
- * Whether the daemon is turned off for this process. `OMP_DAEMON` decides when it is set. Else
- * `daemon.enabled` of the settings this process applied or loaded decides ({@link daemonDisabled}).
- * A process that loaded no settings reads the config of its project once, through the installed
- * load or else `fallbackLoad`. Off sets `OMP_DAEMON=off`, so child processes agree. A config that
- * cannot be read leaves the daemon on.
+ * Whether the daemon is turned off for this use. An `OMP_DAEMON` the user set decides. Else the
+ * settings this process loaded decide ({@link daemonDisabled}). A process that loaded no settings
+ * reads the config of its project once, through the installed load or else `fallbackLoad`. A config
+ * that cannot be read turns the daemon off.
  */
 export function daemonTurnedOff(fallbackLoad?: () => Promise<Settings>): Promise<boolean> {
-	if (process.env[DAEMON_ENABLED_ENV] || daemonSettingApplied()) return Promise.resolve(daemonDisabled());
+	if (userDaemonFlag() || daemonSettingApplied()) return Promise.resolve(daemonDisabled());
 	const load = loadSettings ?? fallbackLoad;
-	if (!load) {
-		logger.debug("daemon.enabled not read: the settings module is not loaded; the daemon stays on");
-		return Promise.resolve(false);
-	}
+	if (!load) return Promise.resolve(daemonDisabled());
 	configRead ??= readConfiguredOff(load);
 	return configRead;
 }
 
 async function readConfiguredOff(load: () => Promise<Settings>): Promise<boolean> {
 	try {
-		setDaemonEnabled(cfgDaemonEnabled.get(await load()));
-	} catch (error) {
-		logger.debug("Could not read daemon.enabled; the daemon stays on", { error: toError(error).message });
+		recordLoadedSettings(await load());
+	} catch {
+		recordSettingsLoadFailed();
 	}
 	return daemonDisabled();
 }

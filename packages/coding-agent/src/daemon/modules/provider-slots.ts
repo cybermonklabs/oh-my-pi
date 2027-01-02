@@ -313,6 +313,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 	}
 
 	#attach(): Promise<SlotsLink | undefined> {
+		if (daemonDisabled()) return Promise.resolve(undefined);
 		if (this.#link) return Promise.resolve(this.#link);
 		if (this.#attaching) return this.#attaching;
 		if (Date.now() < this.#retryAt) return Promise.resolve(undefined);
