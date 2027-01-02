@@ -13,6 +13,13 @@ use crate::{
 	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
 };
 
+/// `path` as one shell word: single-quoted, each `'` in it closed, escaped
+/// and opened again, so the backslashes of a Windows path, a space or a
+/// quote reach the command as they are.
+fn word(path: &std::path::Path) -> String {
+	format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
 async fn run(shell: &Shell, script: &str) -> Arc<RunTrace> {
 	let trace = Arc::new(RunTrace::new(script));
 	let result = shell
@@ -347,7 +354,7 @@ async fn only_a_streaming_draft_is_drawn_as_it_will_continue() {
 	// run, nor while earlier lines run, nor after the shell rejected it.
 	let root = tempfile::tempdir().unwrap();
 	let gate = root.path().join("gate");
-	let script = format!("while [ ! -e '{}' ]; do sleep 0.01; done\necho \"b", gate.display());
+	let script = format!("while [ ! -e {} ]; do sleep 0.01; done\necho \"b", word(&gate));
 	let trace = Arc::new(RunTrace::new(script.as_str()));
 	let last = |trace: &RunTrace, options: &Options| {
 		let p = present(trace, options);
@@ -452,22 +459,31 @@ async fn executed_script_files_are_drawn_by_their_command() {
 	                    in\n  *CYGWIN*) basedir=`cygpath -w \"$basedir\"`;;\nesac\nif [ -x \
 	                    \"$basedir/node\" ]; then\n  exec \"$basedir/node\" \"$@\"\nelse\n  exec \
 	                    true \"$@\"\nfi\n";
-	let root = tempfile::tempdir().unwrap();
+	// An apostrophe and a space in the directory make the test prove that
+	// `word` keeps the path one word in the source.
+	let root = tempfile::Builder::new()
+		.prefix("it's dir ")
+		.tempdir()
+		.unwrap();
 	let shim = root.path().join("shim");
 	#[cfg(windows)]
 	std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
 	#[cfg(unix)]
 	crate::testkit::program::write(&shim, SHIM, 0o755);
 	let shell = Shell::new(None);
-	let command = format!("'{}' --version", shim.display());
+	let command = format!("{} --version", word(&shim));
 	let trace = run(&shell, &command).await;
 	for options in [Options::default(), Options { view: View::Raw, ..Options::default() }] {
 		let live = present(&trace, &options);
 		let live_rows = rows(&live);
 		assert_eq!(live_rows.len(), 1, "{live}");
-		// The pseudo view drops the quoting; the row still reads as the
-		// invocation.
-		assert_eq!(live_rows[0].0.replace('\'', ""), command.replace('\'', ""), "{live}");
+		// Raw shows the source as typed; Pseudo shows the decoded words, so
+		// its row holds the path itself, not its quoted spelling.
+		let expected = match options.view {
+			View::Raw => command.clone(),
+			View::Pseudo => format!("{} --version", shim.display()),
+		};
+		assert_eq!(live_rows[0].0, expected, "{live}");
 		assert_eq!(live["watches"], serde_json::json!([]), "{live}");
 		let stored = StoredVisualization::from_snapshot_json(&trace.snapshot_json()).unwrap();
 		let restored: Value =
@@ -743,7 +759,7 @@ async fn an_undrawn_setter_row_shows_its_latest_binding() {
 	std::fs::write(&lib, "native_viz_src() { native_viz_sv=$1; }\n").unwrap();
 	// Each subshell binds anew; at the root both calls would share one global
 	// binding.
-	let script = format!(". '{}'; (native_viz_src one); (native_viz_src two)", lib.display());
+	let script = format!(". {}; (native_viz_src one); (native_viz_src two)", word(&lib));
 	let trace = run(&shell, &script).await;
 	let raw = present(&trace, &Options { view: View::Raw, ..Options::default() });
 	let setters: Vec<_> = rows(&raw)
@@ -1209,8 +1225,8 @@ async fn segmented_and_chain_keeps_pseudo_connectors_while_running_and_after() {
 	std::fs::write(&wait, format!("{}\n", crate::testkit::child::AWAIT_GATE)).unwrap();
 	let command = format!(
 		"echo start && /bin/sh {} 3< {} && echo middle && echo end",
-		wait.display(),
-		gate_link.display()
+		word(&wait),
+		word(&gate_link)
 	);
 	let pending = chain_rows(&present(&RunTrace::new(command.as_str()), &Options::default()));
 	assert_eq!(pending.len(), 4, "{pending:?}");
@@ -1275,7 +1291,7 @@ async fn running_command_keeps_the_script_it_runs_active() {
 		let mut gate = crate::testkit::child::Gate::new();
 		let gate_link = root.path().join(format!("gate{i}"));
 		gate.link(&gate_link);
-		let command = form(&gate_link.display().to_string(), crate::testkit::child::AWAIT_GATE);
+		let command = form(&word(&gate_link), crate::testkit::child::AWAIT_GATE);
 		let trace = Arc::new(RunTrace::new(command.as_str()));
 		let shell = Shell::new(None);
 		let run = shell.run(
@@ -1340,8 +1356,8 @@ async fn a_script_its_command_ran_is_one_frame_under_that_command() {
 	// The engine compiles such a script one command at a time; each is a
 	// unit of its own, none of them in the command text.
 	for (script, runner) in [
-		(format!("bash {} | cat", file.display()), "bash "),
-		(format!(". {}", file.display()), "source("),
+		(format!("bash {} | cat", word(&file)), "bash "),
+		(format!(". {}", word(&file)), "source("),
 		(format!("s='{body}'; eval \"$s\""), "eval "),
 	] {
 		let trace = run(&shell, &script).await;
