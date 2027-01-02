@@ -172,7 +172,7 @@ fn fastest<T>(mut read: impl FnMut() -> T) -> (T, Duration) {
 }
 
 /// Runs `read` and asserts that it does not rescan the pack directory: it
-/// costs under 1/RESCAN_RATIO of a lookup of an absent id, measured next to
+/// costs under 1/`RESCAN_RATIO` of a lookup of an absent id, measured next to
 /// it in the same process.
 fn without_rescan<T>(repo: &GitRepo, what: &str, read: impl FnMut() -> T) -> T {
 	let (out, took) = fastest(read);
@@ -322,8 +322,7 @@ fn assert_reads_match_git(root: &Path, repo: &GitRepo, paths: &[&str]) {
 		let mode = expected
 			.iter()
 			.find(|(listed, _)| listed == path)
-			.map(|(_, mode)| *mode)
-			.unwrap_or_else(|| panic!("{path} is not in HEAD's tree"));
+			.map_or_else(|| panic!("{path} is not in HEAD's tree"), |(_, mode)| *mode);
 		if matches!(mode, 0o100644 | 0o100755 | 0o120000) {
 			assert_eq!(
 				repo.show_blob(&spec, None).unwrap().bytes,
