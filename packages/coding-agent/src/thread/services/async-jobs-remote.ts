@@ -370,6 +370,8 @@ export class RemoteAsyncJobManager
 		isJobResultConsumed: "callSync",
 		transferJobs: "callSync",
 		evictCompletedJobs: "callSync",
+		/** Answered asynchronously: a session bounds its wait for the answer, which a sync call cannot. */
+		releaseOwnerWaves: "call",
 		getEvictedJob: "callSync",
 		getEvictedJobs: "callSync",
 		waitForAll: "call",

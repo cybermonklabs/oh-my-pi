@@ -498,6 +498,7 @@ function serveManager(
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		transferJobs: (manager, fromOwnerId, ownerId) => manager.transferJobs(fromOwnerId, ownerId),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
+		releaseOwnerWaves: (manager, ownerId) => manager.releaseOwnerWaves(ownerId),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),

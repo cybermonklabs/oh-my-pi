@@ -5,7 +5,11 @@
  * being left holds it, the result goes into that one, with no turn. A rewind that does not move, or a move that fails,
  * gives it its one turn where it is, once the move has ended. A result that a `wait` has returned goes nowhere again.
  * A dispose, or a transition that the move starts, before the move's end keeps what the move took in the conversation
- * the session is in then. Read from the session files on disk, the current branch and the model calls.
+ * the session is in then. A result still being formatted when the move starts is waited for a short while; one that
+ * comes after the move's sort is told of. A result that a `wake: "all"` wave holds for a member still running goes by
+ * its launch too. A `task` job's row, which holds its retained artifacts and a hook for its settle, settles once and
+ * releases the artifacts once across a move that carries, holds or cancels it. Read from the session files on disk, the
+ * current branch and the model calls.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -14,6 +18,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import type { RetainedArtifacts } from "@oh-my-pi/pi-coding-agent/async/retained-artifacts";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -58,9 +63,12 @@ interface Fixture {
 
 /**
  * A session whose history is: a prompt, the call that launches the job and its result, a reply, a prompt, a reply.
- * `firstReplyMs`: the first model reply streams that long.
+ * `firstReplyMs`: the first model reply streams that long. `waveHoldMs`: how long a wave holds a finished member.
  */
-async function start({ firstReplyMs }: { firstReplyMs?: number } = {}): Promise<Fixture> {
+async function start({
+	firstReplyMs,
+	waveHoldMs,
+}: { firstReplyMs?: number; waveHoldMs?: number } = {}): Promise<Fixture> {
 	const temp = TempDir.createSync("move-keeps-results-");
 	temps.push(temp);
 	const dir = temp.path();
@@ -90,7 +98,12 @@ async function start({ firstReplyMs }: { firstReplyMs?: number } = {}): Promise<
 	});
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const jobs = new AsyncJobManager({ retentionMs: 60_000 });
+	// No grace before a released row's retained artifacts go: a row shows its release within the test.
+	const jobs = new AsyncJobManager({
+		retentionMs: 60_000,
+		retainedArtifactsCleanupGraceMs: 0,
+		...(waveHoldMs ? { waveHoldMs: () => waveHoldMs } : {}),
+	});
 	AsyncJobManager.setInstance(jobs);
 	const settings = Settings.isolated({ "compaction.enabled": false, "memory.backend": "off", "todo.enabled": false });
 	const live = new AgentSession({
@@ -186,6 +199,49 @@ async function settleTurn(f: Fixture) {
 
 function refuse(): never {
 	throw new Error("fixture refused the move");
+}
+
+/** The words of the warning for a result that missed its conversation, as AgentSession writes them. */
+const MISSED = "Background job job finished, but its result did not reach the conversation it belongs to.";
+
+/** The notices the session gives from now on. */
+function watchNotices(f: Fixture): string[] {
+	const notices: string[] = [];
+	f.live.subscribe(event => {
+		if (event.type === "notice") notices.push(event.message);
+	});
+	return notices;
+}
+
+/**
+ * Start a job that `CALL` launched, which ends once `ended` resolves, with a long result whose artifact takes `ms` to
+ * allocate. Resolves once its format step runs.
+ */
+function formattingResult(f: Fixture, ms: number, ended: Promise<void> = Promise.resolve()): Promise<void> {
+	const manager = f.live.sessionManager;
+	const allocate = manager.allocateArtifactPath.bind(manager);
+	const started = Promise.withResolvers<void>();
+	spyOn(manager, "allocateArtifactPath").mockImplementation(
+		async (...args: Parameters<SessionManager["allocateArtifactPath"]>) => {
+			started.resolve();
+			await Bun.sleep(ms);
+			return allocate(...args);
+		},
+	);
+	f.jobs.register("bash", "launched job", () => ended.then(() => `${MARKER}${"x".repeat(200_000)}`), {
+		id: "job",
+		ownerId: OWNER,
+		toolCallId: CALL,
+	});
+	return started.promise;
+}
+
+/** A /btw branch from the leaf; answers the file of the session it leads to. */
+async function btwBranch(f: Fixture): Promise<string | undefined> {
+	const answer = { ...assistantMsg("btw answer"), model: MODEL.id };
+	const result = await f.live.branchFromBtw("a side question", answer, f.a3, f.live.sessionManager.getSessionId());
+	expect(result.cancelled).toBe(false);
+	return result.sessionFile;
 }
 
 /** Hold the first store flush after a move's sort has taken the queue, until `open`; `entered` once it waits. */
@@ -523,4 +579,470 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 			expect(await keptAtDispose(f)).toBe(0);
 		});
 	}
+
+	// A result whose format step still runs when the move starts is waited for a short while, as at a switch, and then
+	// goes by its launch, as a queued one does.
+	const FORMATTING = {
+		"an entry fork after the launch": {
+			where: "after",
+			move: async (f: Fixture) => (expect(await f.live.fork(f.a3)).toBe(true), f.live.sessionFile),
+		},
+		"an entry fork before the launch": {
+			where: "before",
+			move: async (f: Fixture) => (expect(await f.live.fork(f.u1)).toBe(true), f.live.sessionFile),
+		},
+		"a /btw branch from the leaf": { where: "after", move: btwBranch },
+	} as const;
+	for (const [name, { where, move }] of Object.entries(FORMATTING)) {
+		it(`waits for a result still being formatted at ${name}`, async () => {
+			const f = await start();
+			const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+			await formattingResult(f, 1_000);
+			const copyFile = await move(f);
+			idle.mockRestore();
+			await settle(f);
+			const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
+			expect(seen).toEqual(newSession(where));
+			expect(await keptAtDispose(f)).toBe(0);
+		}, 20_000);
+	}
+
+	// A result that reaches the queue, or starts its format step, while the move waits after its sort comes when the
+	// move no longer sorts: as at a switch, the user is told of it, and where its full output is.
+	const LATE = {
+		"an entry fork": async (f: Fixture) => expect(await f.live.fork(f.a3)).toBe(true),
+		"a /btw branch": btwBranch,
+	} as const;
+	for (const [name, move] of Object.entries(LATE)) {
+		for (const formatting of [false, true]) {
+			const what = formatting ? "whose format step starts" : "that finishes";
+			it(`tells of a result ${what} while ${name} waits after its sort`, async () => {
+				const f = await start();
+				const notices = watchNotices(f);
+				const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+				const ended = Promise.withResolvers<void>();
+				// Formatted at once, the result's full output is in a file of the session left; a format step that still
+				// runs at the move has no file yet.
+				const formatStarted = formattingResult(f, formatting ? 2_000 : 0, ended.promise);
+				const held = holdFlushAfterSort(f);
+				const moving = move(f);
+				await held.entered;
+				ended.resolve();
+				await formatStarted;
+				if (!formatting) {
+					for (let i = 0; i < 200 && !f.live.yieldQueue.has("async-result"); i++) await Bun.sleep(5);
+				}
+				held.open();
+				await moving;
+				idle.mockRestore();
+				await settle(f);
+				const told = notices.filter(notice => notice.startsWith(MISSED));
+				const named = told.flatMap(notice => notice.match(/ Full output: (\S+)\.$/)?.[1] ?? []);
+				expect({
+					all: await allCopies(f),
+					...calls(f.mock),
+					told: told.length,
+					named: named.filter(file => fs.existsSync(file)).length,
+				}).toEqual({ all: 0, calls: 0, seen: 0, told: 1, named: formatting ? 0 : 1 });
+				expect(await keptAtDispose(f)).toBe(0);
+			}, 20_000);
+		}
+	}
+
+	it("gives its one turn to a result still being formatted past the wait when an entry fork fails", async () => {
+		const f = await start();
+		const during = watchStarts(f);
+		const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+		await formattingResult(f, 3_000);
+		spyOn(SessionManager.prototype, "createBranchedSession").mockImplementation(refuse);
+		const outcome = await f.live.fork(f.a3).then(
+			done => (done ? "forked" : "refused"),
+			() => "failed",
+		);
+		idle.mockRestore();
+		await settleTurn(f);
+		const seen = { outcome, old: await copies(f.outgoingFile), ...calls(f.mock), during };
+		expect(seen).toEqual({ outcome: "failed", old: 1, calls: 1, seen: 1, during: [false] });
+		expect(await keptAtDispose(f)).toBe(0);
+	}, 20_000);
+});
+
+/**
+ * A `task` job of the launch, registered as the task tool registers one: with its call, its retained artifacts and a
+ * hook for its settle. Counts the hook's calls and the manager's releases of the artifacts.
+ */
+function registerTaskJob(f: Fixture, run: Parameters<AsyncJobManager["register"]>[2]) {
+	let settled = 0;
+	let released = 0;
+	const artifacts: RetainedArtifacts = {
+		get held() {
+			return released === 0;
+		},
+		release: async () => {
+			released += 1;
+		},
+	};
+	f.jobs.register("task", "launched task", run, {
+		id: "job",
+		ownerId: OWNER,
+		toolCallId: CALL,
+		retainedArtifacts: artifacts,
+		onSettled: () => {
+			settled += 1;
+		},
+	});
+	return { settled: () => settled, released: () => released };
+}
+
+/** A completed `task` job's result of the launch, on the queue, its idle turn held until `release`. */
+async function queueTaskResult(f: Fixture) {
+	const flush = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+	const row = registerTaskJob(f, async () => MARKER);
+	await f.jobs.waitForAll();
+	for (let i = 0; i < 200 && !f.live.yieldQueue.has("async-result"); i++) await Bun.sleep(5);
+	expect(f.live.yieldQueue.has("async-result")).toBe(true);
+	return { ...row, release: () => flush.mockRestore() };
+}
+
+/** Wait a while for the artifacts' release, which runs once the row's delivery has settled. */
+async function releaseSeen(row: { released: () => number }) {
+	for (let i = 0; i < 200 && row.released() === 0; i++) await Bun.sleep(5);
+}
+
+describe("a move of the conversation and a task job's row", () => {
+	it("sends a completed task job's result once with its launch at an entry fork, and settles and releases its row once", async () => {
+		const f = await start();
+		const q = await queueTaskResult(f);
+		expect(await f.live.fork(f.a3)).toBe(true);
+		const copyFile = f.live.sessionFile;
+		q.release();
+		await settle(f);
+		await releaseSeen(q);
+		const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
+		expect({ ...seen, settled: q.settled(), released: q.released() }).toEqual({
+			...newSession("after"),
+			settled: 1,
+			released: 1,
+		});
+		expect(await keptAtDispose(f)).toBe(0);
+		expect({ settled: q.settled(), released: q.released() }).toEqual({ settled: 1, released: 1 });
+	});
+
+	it("keeps once a task job's result that an entry fork holds when a dispose comes, and settles and releases its row once", async () => {
+		const f = await start();
+		const q = await queueTaskResult(f);
+		const held = holdFlushAfterSort(f);
+		const forking = f.live.fork(f.a3).catch(() => false);
+		await held.entered;
+		const disposing = f.live.dispose();
+		await Bun.sleep(100);
+		held.open();
+		await forking;
+		await disposing;
+		q.release();
+		await releaseSeen(q);
+		expect({
+			old: await copies(f.outgoingFile),
+			all: await allCopies(f),
+			...calls(f.mock),
+			settled: q.settled(),
+			released: q.released(),
+		}).toEqual({ old: 1, all: 1, calls: 0, seen: 0, settled: 1, released: 1 });
+	});
+
+	it("settles a running task job that an entry fork cancels once, at the fork, and releases its row once", async () => {
+		const f = await start();
+		const row = registerTaskJob(f, ({ signal }) => {
+			const { promise, reject } = Promise.withResolvers<string>();
+			signal.addEventListener("abort", () => reject(new Error("stopped by the move")), { once: true });
+			return promise;
+		});
+		expect(await f.live.fork(f.a3)).toBe(true);
+		await f.jobs.waitForAll();
+		await settle(f);
+		expect({ settled: row.settled(), all: await allCopies(f), ...calls(f.mock) }).toEqual({
+			settled: 1,
+			all: 0,
+			calls: 0,
+			seen: 0,
+		});
+		expect(await keptAtDispose(f)).toBe(0);
+		await releaseSeen(row);
+		expect({ settled: row.settled(), released: row.released() }).toEqual({ settled: 1, released: 1 });
+	});
+});
+
+/** The wave key a `wake: "all"` task call gives its jobs. */
+const WAVE = "wave:launch";
+
+/** A job body that runs until its job is cancelled. */
+function runUntilCancelled({ signal }: { signal: AbortSignal }): Promise<string> {
+	const { promise, reject } = Promise.withResolvers<string>();
+	signal.addEventListener("abort", () => reject(new Error("stopped by the move")), { once: true });
+	return promise;
+}
+
+/**
+ * Start two jobs of `owner` that `CALL` launched, as a `wake: "all"` task call does: `first` finishes with `text`,
+ * `second` runs until a move stops it. `wave: false`: the same two jobs, with no wave.
+ */
+function registerWave(f: Fixture, owner: string, [first, second]: [string, string], text: string, wave = true) {
+	const group = wave ? { deliveryGroup: WAVE } : {};
+	f.jobs.register("task", second, runUntilCancelled, { id: second, ownerId: owner, toolCallId: CALL, ...group });
+	f.jobs.register("task", first, async () => text, { id: first, ownerId: owner, toolCallId: CALL, ...group });
+}
+
+/**
+ * The result of a finished job of the launch's wave, held by the wave while the other job still runs, its idle turn
+ * held until `release`. `wave: false`: no wave holds it, and it waits on the queue. `windowOver`: the wave's window has
+ * ended (the fixture's `waveHoldMs`), and it waits on the queue.
+ */
+async function heldWaveResult(f: Fixture, { wave = true, windowOver = false } = {}) {
+	const flush = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+	registerWave(f, OWNER, ["t1", "t2"], MARKER, wave);
+	for (let i = 0; i < 200 && f.jobs.getJob("t1")?.status !== "completed"; i++) await Bun.sleep(5);
+	const queued = !wave || windowOver;
+	for (let i = 0; i < 200 && queued && !f.live.yieldQueue.has("async-result"); i++) await Bun.sleep(5);
+	await Bun.sleep(20);
+	expect({
+		held: f.jobs.getJob("t1")?.waveHeldUntil !== undefined,
+		queued: f.live.yieldQueue.has("async-result"),
+	}).toEqual({ held: !queued, queued });
+	return { release: () => flush.mockRestore() };
+}
+
+describe("a move of the conversation keeps a result that a wave holds for a member still running", () => {
+	// Before, the move's cancel of the running member released the wave after the move's sort, and the eviction that
+	// follows the cancel dropped the result: no copy anywhere and no word.
+	const MOVES = {
+		"an entry fork after the launch": {
+			where: "after",
+			move: async (f: Fixture) => expect(await f.live.fork(f.a3)).toBe(true),
+		},
+		"an entry fork before the launch": {
+			where: "before",
+			move: async (f: Fixture) => expect(await f.live.fork(f.u1)).toBe(true),
+		},
+		"a branch after the launch": {
+			where: "after",
+			move: async (f: Fixture) => expect((await f.live.branch(f.u2)).cancelled).toBe(false),
+		},
+		"a branch before the launch": {
+			where: "before",
+			move: async (f: Fixture) => expect((await f.live.branch(f.u1)).cancelled).toBe(false),
+		},
+		"a /btw branch": { where: "after", move: btwBranch },
+	} as const;
+	for (const [name, { where, move }] of Object.entries(MOVES)) {
+		it(`goes by its launch at ${name}`, async () => {
+			const f = await start();
+			const q = await heldWaveResult(f);
+			await move(f);
+			const copyFile = f.live.sessionFile;
+			q.release();
+			await settle(f);
+			const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
+			expect(seen).toEqual(newSession(where));
+			expect(await keptAtDispose(f)).toBe(0);
+		});
+	}
+
+	for (const where of ["after", "before"] as const) {
+		it(`goes by its launch at a rewind in place ${where} the launch`, async () => {
+			const f = await start();
+			const q = await heldWaveResult(f);
+			expect(await f.live.abortForRewind()).toBe(false);
+			expect((await f.live.navigateTree(where === "after" ? f.u2 : f.u1, { requireIdle: true })).cancelled).toBe(
+				false,
+			);
+			q.release();
+			await settle(f);
+			const seen = { file: await copies(f.outgoingFile), onBranch: onBranch(f), ...calls(f.mock) };
+			expect(seen).toEqual(
+				where === "after"
+					? { file: 1, onBranch: 1, calls: 1, seen: 1 }
+					: { file: 1, onBranch: 0, calls: 0, seen: 0 },
+			);
+			expect(await keptAtDispose(f)).toBe(0);
+		});
+	}
+
+	it("gets its one turn where it is when an entry fork after the launch fails", async () => {
+		const f = await start();
+		const during = watchStarts(f);
+		const q = await heldWaveResult(f);
+		spyOn(SessionManager.prototype, "createBranchedSession").mockImplementation(refuse);
+		const outcome = await f.live.fork(f.a3).then(
+			done => (done ? "forked" : "refused"),
+			() => "failed",
+		);
+		q.release();
+		await settleTurn(f);
+		const seen = { outcome, old: await copies(f.outgoingFile), ...calls(f.mock), during };
+		expect(seen).toEqual({ outcome: "failed", old: 1, calls: 1, seen: 1, during: [false] });
+		expect(await keptAtDispose(f)).toBe(0);
+	});
+
+	const CONTROLS = {
+		"control: with no wave": { options: { wave: false }, waveHoldMs: undefined },
+		"control: once the wave's window is over": { options: { windowOver: true }, waveHoldMs: 50 },
+	} as const;
+	for (const [name, { options, waveHoldMs }] of Object.entries(CONTROLS)) {
+		it(`${name}, goes by its launch at an entry fork after the launch`, async () => {
+			const f = await start({ waveHoldMs });
+			const q = await heldWaveResult(f, options);
+			expect(await f.live.fork(f.a3)).toBe(true);
+			const copyFile = f.live.sessionFile;
+			q.release();
+			await settle(f);
+			const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
+			expect(seen).toEqual(newSession("after"));
+			expect(await keptAtDispose(f)).toBe(0);
+		});
+	}
+
+	// A wave is one owner's: another agent's jobs under the same wave key form its own wave, which this session's move
+	// neither releases nor stops.
+	it("leaves the wave of another owner under the same key as it is", async () => {
+		const f = await start();
+		const q = await heldWaveResult(f);
+		registerWave(f, "Peer", ["p1", "p2"], "PEER-JOB-RESULT");
+		for (let i = 0; i < 200 && f.jobs.getJob("p1")?.status !== "completed"; i++) await Bun.sleep(5);
+		expect(await f.live.fork(f.a3)).toBe(true);
+		const copyFile = f.live.sessionFile;
+		q.release();
+		await settle(f);
+		const peer = { held: f.jobs.getJob("p1")?.waveHeldUntil !== undefined, running: f.jobs.getJob("p2")?.status };
+		const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock), peer };
+		expect(seen).toEqual({ ...newSession("after"), peer: { held: true, running: "running" } });
+		expect(await keptAtDispose(f)).toBe(0);
+	});
+
+	// A close stops the jobs too. Before, the wave went to no sink: the close unregisters it first. Any job's warning
+	// that its result missed its conversation counts.
+	for (const wave of [true, false]) {
+		it(`${wave ? "" : "control: with no wave, "}goes into the conversation that a close ends`, async () => {
+			const f = await start();
+			const notices = watchNotices(f);
+			await heldWaveResult(f, { wave });
+			const kept = await keptAtDispose(f);
+			const told = notices.filter(notice => notice.includes("did not reach the conversation")).length;
+			expect({ kept, ...calls(f.mock), told }).toEqual({ kept: 1, calls: 0, seen: 0, told: 0 });
+		});
+	}
+});
+
+/**
+ * Start jobs of a `wake: "all"` call that `CALL` launched, with nothing held yet: each of `ending` finishes with its
+ * text once its end is called; with `runner`, "runner" runs until a move stops it. `wave: false`: the same jobs, with no
+ * wave. Answers the end of each of `ending`, which resolves once that job has settled.
+ */
+function runningWave(
+	f: Fixture,
+	ending: Record<string, string>,
+	{ wave = true, runner = true } = {},
+): Record<string, () => Promise<void>> {
+	const launch = { ownerId: OWNER, toolCallId: CALL, ...(wave ? { deliveryGroup: WAVE } : {}) };
+	if (runner) f.jobs.register("task", "runner", runUntilCancelled, { id: "runner", ...launch });
+	const ends: Record<string, () => Promise<void>> = {};
+	for (const [id, text] of Object.entries(ending)) {
+		const gate = Promise.withResolvers<void>();
+		f.jobs.register("task", id, () => gate.promise.then(() => text), { id, ...launch });
+		ends[id] = async () => {
+			gate.resolve();
+			for (let i = 0; i < 200 && f.jobs.getJob(id)?.status !== "completed"; i++) await Bun.sleep(5);
+		};
+	}
+	return ends;
+}
+
+/** Another job's long result, of no recorded call, whose artifact takes `ms` to allocate; resolves once it formats. */
+function savingResult(f: Fixture, ms: number): Promise<void> {
+	const manager = f.live.sessionManager;
+	const allocate = manager.allocateArtifactPath.bind(manager);
+	const started = Promise.withResolvers<void>();
+	spyOn(manager, "allocateArtifactPath").mockImplementation(
+		async (...args: Parameters<SessionManager["allocateArtifactPath"]>) => {
+			started.resolve();
+			await Bun.sleep(ms);
+			return allocate(...args);
+		},
+	);
+	f.jobs.register("bash", "saving job", async () => "z".repeat(200_000), { id: "saving", ownerId: OWNER });
+	return started.promise;
+}
+
+describe("a move of the conversation keeps the result of a job of a wave that held nothing when it started", () => {
+	// Before, the release ended the batching only of a wave that held a result already: a job of a wave that held
+	// nothing yet and ended during the move was held, and the stop of the jobs dropped it without a word.
+	for (const wave of [true, false]) {
+		const control = wave ? "" : "control: with no wave, ";
+
+		it(`${control}tells of one that ends while an entry fork after the launch waits after its sort`, async () => {
+			const f = await start();
+			const notices = watchNotices(f);
+			const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+			const end = runningWave(f, { job: MARKER }, { wave });
+			const held = holdFlushAfterSort(f);
+			const moving = f.live.fork(f.a3);
+			await held.entered;
+			await end.job!();
+			held.open();
+			expect(await moving).toBe(true);
+			idle.mockRestore();
+			await settle(f);
+			const told = notices.filter(notice => notice.startsWith(MISSED)).length;
+			expect({ all: await allCopies(f), ...calls(f.mock), told }).toEqual({ all: 0, calls: 0, seen: 0, told: 1 });
+			expect(await keptAtDispose(f)).toBe(0);
+		}, 20_000);
+
+		it(`${control}sends by its launch one that ends while a rewind in place waits for another result's save`, async () => {
+			const f = await start();
+			const notices = watchNotices(f);
+			const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+			const end = runningWave(f, { job: MARKER }, { wave });
+			await savingResult(f, 1_000);
+			const rewinding = f.live.abortForRewind();
+			await Bun.sleep(300);
+			await end.job!();
+			expect(await rewinding).toBe(false);
+			expect((await f.live.navigateTree(f.u2, { requireIdle: true })).cancelled).toBe(false);
+			idle.mockRestore();
+			await settle(f);
+			const told = notices.filter(notice => notice.startsWith(MISSED)).length;
+			const seen = { file: await copies(f.outgoingFile), onBranch: onBranch(f), ...calls(f.mock), told };
+			expect(seen).toEqual({ file: 1, onBranch: 1, calls: 1, seen: 1, told: 0 });
+			expect(await keptAtDispose(f)).toBe(0);
+		}, 20_000);
+	}
+
+	// A fork that fails has ended the batching all the same: each job reports alone when it ends, once.
+	it("gives each result of such a wave its own turn, once, after an entry fork fails", async () => {
+		const second = "SECOND-JOB-RESULT";
+		const f = await start();
+		const end = runningWave(f, { job: MARKER, second }, { runner: false });
+		spyOn(SessionManager.prototype, "createBranchedSession").mockImplementation(refuse);
+		const outcome = await f.live.fork(f.a3).then(
+			done => (done ? "forked" : "refused"),
+			() => "failed",
+		);
+		await end.job!();
+		await settleTurn(f);
+		await end.second!();
+		for (let i = 0; i < 200 && f.mock.calls.length < 2; i++) await Bun.sleep(10);
+		await settle(f);
+		const file = (await Bun.file(f.outgoingFile).text()).split(second).length - 1;
+		const inRequest = Math.max(
+			0,
+			...f.mock.calls.map(call => JSON.stringify(call.context.messages).split(second).length - 1),
+		);
+		const seen = { outcome, job: { file: await copies(f.outgoingFile), seen: calls(f.mock).seen } };
+		expect({ ...seen, second: { file, seen: inRequest }, turns: f.mock.calls.length }).toEqual({
+			outcome: "failed",
+			job: { file: 1, seen: 1 },
+			second: { file: 1, seen: 1 },
+			turns: 2,
+		});
+		expect(await keptAtDispose(f)).toBe(0);
+	}, 20_000);
 });
