@@ -29,15 +29,19 @@ function recordManualOutcome(compaction: Promise<unknown>): Promise<void> {
 }
 
 const SUMMARY_SYSTEM_PROMPT_TEXT = "coding-assistant conversations in the exact specified structured format";
+const HANDOFF_PROMPT_TEXT = "Write a handoff document for another instance of yourself";
+const HANDOFF_DOCUMENT = "## Goal\nFix the parser.\n\n## Next Steps\n1. Fix the parser.";
 const firstMethodFails = Bun.env.FIRST_METHOD_FAILS === "1";
 
 const mock = new MockModel({
 	handler: async context => {
 		mock.calls.length = 0;
-		fs.appendFileSync(requests, `${JSON.stringify(context.messages.at(-1) ?? null)}\n`);
+		const request = JSON.stringify(context.messages.at(-1) ?? null);
+		fs.appendFileSync(requests, `${request}\n`);
 		if (firstMethodFails && JSON.stringify(context.systemPrompt ?? null).includes(SUMMARY_SYSTEM_PROMPT_TEXT)) {
 			return { throw: "summary model unavailable" };
 		}
+		if (request.includes(HANDOFF_PROMPT_TEXT)) return { content: [HANDOFF_DOCUMENT], usage };
 		return { content: ["Done."], usage };
 	},
 });
@@ -81,6 +85,7 @@ const { session } = await createAgentSession({
 	modelRegistry: new MockFirstModelRegistry(authStorage),
 	model: mock,
 	settings,
+	...(Bun.env.THRESHOLD_TOKENS ? { systemPrompt: "You are a test agent." } : {}),
 	sessionManager: Bun.env.SESSION_FILE === "1" ? SessionManager.create(cwd, cwd) : SessionManager.inMemory(cwd),
 	toolNames: [],
 	disableExtensionDiscovery: true,
@@ -153,6 +158,16 @@ const { session } = await createAgentSession({
 					await holdUntil("switch-held", "switch-release");
 					return undefined;
 				});
+			}
+			const requestShutdown = (ctx: { shutdown(): void }): void => {
+				ctx.shutdown();
+				fs.writeFileSync(path.join(cwd, "shutdown-requested"), "");
+			};
+			if (Bun.env.SHUTDOWN_HOOK === "auto_compaction_start") {
+				pi.on("auto_compaction_start", async (_event, ctx) => requestShutdown(ctx));
+			}
+			if (Bun.env.SHUTDOWN_HOOK === "auto_compaction_end") {
+				pi.on("auto_compaction_end", async (_event, ctx) => requestShutdown(ctx));
 			}
 			if (Bun.env.SWITCH_OBSERVER === "same") {
 				pi.on("session_before_switch", async () => {

@@ -255,6 +255,10 @@ entry is due for a refresh. The pass sends `auto_compaction_start` (with
   such a compaction at once.
 - When stdin closes during a pass, the normal teardown disposes the session, and
   that aborts the pass.
+- A shutdown that an extension requests while a pass runs, for example from a
+  handler of the pass, takes effect once the pass ends, even if no later command
+  arrives. A serial command in flight, such as one that stopped the pass, is
+  answered first.
 - RPC mode runs no idle recap. It sets `recap.enabled` to `false` as a runtime
   override for its process, which it never writes to `config.yml`: no frame
   carries a recap, and each recap is a model request over the whole context.

@@ -3771,6 +3771,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	session.enableIdleMaintenance({
 		isBlocked: () => !startupComplete || framesInFlightCount > 0 || shutdownState.requested,
 		scheduledTurn: () => goalController.continuationPending || loopController.iterationPending,
+		onCompactionEnd: () => {
+			void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
+		},
 	});
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame

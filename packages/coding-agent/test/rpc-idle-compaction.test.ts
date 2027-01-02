@@ -262,6 +262,48 @@ describe("RPC idle compaction", () => {
 		expect(summarize(run.compactions)).toEqual(stopped);
 	}, 30_000);
 
+	test("a follow-up during a threshold compaction leaves it to finish, then runs", async () => {
+		const run = await start("on", { HOLD_SUMMARY: "1", THRESHOLD_TOKENS: "4000" });
+		const first = run.client.prompt("Read the parser.");
+		first.catch(() => {});
+		await run.reached("summary-held");
+		await run.events(1);
+		expect(summarize(run.compactions)).toEqual([{ type: "auto_compaction_start", reason: "threshold" }]);
+
+		const stopsBefore = (await run.stops()).length;
+		await run.client.followUp("Fix the parser.");
+		expect(await run.stopAfter(stopsBefore)).toBe("none");
+		expect(await run.file("summary-aborted").exists()).toBe(false);
+
+		await run.release("summary-release");
+		const fixRequested = run.until(async () =>
+			(await run.requests()).some(request => request.includes("Fix the parser.")),
+		);
+		expect(await settledWithin(fixRequested, 10_000)).toBe(true);
+		expect(await run.file("summary-aborted").exists()).toBe(false);
+		expect(summarize(run.compactions.slice(0, 2))).toEqual([
+			{ type: "auto_compaction_start", reason: "threshold" },
+			{ type: "auto_compaction_end", aborted: false, committed: true },
+		]);
+	}, 30_000);
+
+	test("after a failed method the pass goes on to the next one, which commits; the session reports compacting in between", async () => {
+		const run = await start("on", { FIRST_METHOD_FAILS: "1" });
+		await run.client.promptAndWait("Read the parser.");
+		await run.reached("fallback-held");
+		expect(await run.file("fallback-state").text()).toBe("isCompacting=true");
+
+		await run.release("fallback-release");
+		expect(await settledWithin(run.events(4), 10_000)).toBe(true);
+		expect(summarize(run.compactions)).toEqual([
+			{ type: "auto_compaction_start", reason: "idle" },
+			{ type: "auto_compaction_end", aborted: false, committed: false },
+			...compacted,
+		]);
+		await run.client.promptAndWait("/compacting-state");
+		expect(await run.file("compacting-state").text()).toBe("isCompacting=false");
+	}, 30_000);
+
 	test("a prompt while a failed method hands over stops the pass without waiting for that method's handler: no later method starts and no summary is written", async () => {
 		const run = await start("on", { FIRST_METHOD_FAILS: "1" });
 		await run.client.promptAndWait("Read the parser.");
@@ -524,6 +566,32 @@ describe("RPC idle compaction", () => {
 		expect(run.compactions).toEqual([]);
 	}, 30_000);
 
+	test.each([
+		["session_before_compact", { type: "auto_compaction_end", aborted: true, committed: false }],
+		["auto_compaction_start", { type: "auto_compaction_end", aborted: true, committed: false }],
+		["session_compact", { type: "auto_compaction_end", aborted: false, committed: true }],
+	] as const)(
+		"an abort during a threshold compaction's %s handler: the compaction still waits for that handler",
+		async (hook, end) => {
+			const run = await start("off", { HOLD_HOOK: hook, THRESHOLD_TOKENS: "4000", BEFORE_COMPACT_OBSERVER: "1" });
+			const first = run.client.prompt("Read the parser.");
+			first.catch(() => {});
+			await run.reached("hook-held");
+			await run.events(1);
+			expect(summarize(run.compactions)).toEqual([{ type: "auto_compaction_start", reason: "threshold" }]);
+
+			const aborted = run.client.abort();
+			aborted.catch(() => {});
+			await run.reached("aborts");
+			expect(await settledWithin(run.events(2), 1_000)).toBe(false);
+			await run.release("hook-release");
+			expect(await settledWithin(run.events(2), 10_000)).toBe(true);
+			expect(summarize(run.compactions)[1]).toEqual(end);
+			expect(await settledWithin(aborted, 10_000)).toBe(true);
+		},
+		30_000,
+	);
+
 	test("a compact read in one chunk ahead of an abort is not reached by the abort: it runs and commits", async () => {
 		const agent = await spawnAgent({ IDLE_COMPACTION: "off", HOLD_SUMMARY: "1" });
 		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
@@ -733,6 +801,42 @@ describe("RPC idle compaction", () => {
 		expect(exit).toBe(0);
 		expect(await Bun.file(path.join(cwd, "summary-aborted")).exists()).toBe(true);
 		expect(frames.some(frame => frame.type === "auto_compaction_end" && frame.result !== undefined)).toBe(false);
+	}, 30_000);
+
+	test("a shutdown that an idle pass's handler requests ends the process once the pass ends, with no further command", async () => {
+		const agent = await spawnAgent({ IDLE_COMPACTION: "on", SHUTDOWN_HOOK: "auto_compaction_end" });
+		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+		await agent.until(() => agent.file("shutdown-requested").exists());
+
+		const exit = await Promise.race([agent.proc.exited, Bun.sleep(5_000).then(() => "still running")]);
+		expect(exit).toBe(0);
+		expect(agent.answered()).toEqual(["source"]);
+	}, 30_000);
+
+	test("a shutdown that an idle pass's handler requests waits for the answer of the command that stopped the pass", async () => {
+		const agent = await spawnAgent({
+			IDLE_COMPACTION: "on",
+			HOLD_SUMMARY: "1",
+			HOLD_STOPPED_PASS: "1",
+			SHUTDOWN_HOOK: "auto_compaction_start",
+		});
+		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+		await agent.until(() => agent.file("summary-held").exists());
+		expect(await agent.file("shutdown-requested").exists()).toBe(true);
+
+		agent.send({ type: "new_session", id: "switch" });
+		await agent.until(() => agent.file("stopped-pass-held").exists());
+		expect(await settledWithin(agent.proc.exited, 1_000)).toBe(false);
+		await agent.release("stopped-pass-release");
+		expect(
+			await settledWithin(
+				agent.until(() => agent.response("switch") !== undefined),
+				10_000,
+			),
+		).toBe(true);
+		expect(agent.response("switch")).toMatchObject({ success: true, command: "new_session" });
+		expect(await Promise.race([agent.proc.exited, Bun.sleep(10_000).then(() => "still running")])).toBe(0);
+		expect(agent.answered()).toEqual(["source", "switch"]);
 	}, 30_000);
 
 	test("keeps the recap off at runtime only: nothing is written to config.yml and the next session reads it on", async () => {

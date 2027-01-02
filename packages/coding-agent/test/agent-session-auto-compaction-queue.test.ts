@@ -781,7 +781,6 @@ describe("AgentSession auto-compaction queue resume", () => {
 		async (_name, start) => {
 			const held = await holdIdleCompaction();
 			const started = start(session);
-			// The idle flush reaches the barrier first; abort() must not wait for the compaction behind it.
 			await scheduler.yield();
 			await settleWhileHeld(held, async () => {
 				await session.abort();
@@ -791,7 +790,6 @@ describe("AgentSession auto-compaction queue resume", () => {
 			await started;
 			await until(() => held.order.includes("agent_start"), "the held work to start its turn");
 			await settleTurn();
-			// The abort cancelled the pass itself too; what matters is that the held work ran once it had ended.
 			expect(held.order).toEqual(["compaction ended", "agent_start"]);
 			expect(held.compactedAtRequest).toHaveLength(1);
 			expect(session.ircWakesPending).toBe(false);
