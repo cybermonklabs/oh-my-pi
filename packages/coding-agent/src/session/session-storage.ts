@@ -1288,6 +1288,13 @@ export interface SessionStorage {
 	 */
 	claimSession?(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null;
 	/**
+	 * Whether `release`, from {@link claimSession}, holds the session's OS lock. File storage grants a claim without
+	 * it when the lock cannot be probed (an ownership directory it refuses to trust, say): that claim does not keep
+	 * out a process that writes the session without the daemon, so a delete must not rely on it. Absent: every claim
+	 * the backend returns is held.
+	 */
+	isSessionClaimVerified?(release: () => void): boolean;
+	/**
 	 * Refresh a held writer's location (including a draft without a journal) in the move broker. Only file storage
 	 * implements it: `omp mv` moves session files, and no other backend registers its claims with the daemon.
 	 */
@@ -3479,6 +3486,11 @@ export class FileSessionStorage implements SessionStorage {
 			held.writerPath !== undefined &&
 			isSameJournalFile(held.writerPath, sessionPath)
 		);
+	}
+
+	/** A claim granted without the session's OS lock ({@link claimSession} could not probe it) is not verified. */
+	isSessionClaimVerified(release: () => void): boolean {
+		return !unverifiedSessionReleases.has(release);
 	}
 
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
