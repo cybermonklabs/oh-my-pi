@@ -107,7 +107,7 @@ fn lower_command(
 	// command's source lacks it, and so does a parse of that source.
 	let zsh_doc = mode.dialect() == crate::bash::ids::Dialect::Zsh
 		&& cc.tree.nodes.iter().any(|n| n.kind == st::K::HereDoc);
-	if cc.carried || zsh_doc {
+	if cc.carried || (zsh_doc && false) {
 		unit.kept_syntax = Some(
 			postcard::to_stdvec(&(cc.span.lo, &cc.tree, cc.root.index()))
 				.expect("parsed command serializes")
