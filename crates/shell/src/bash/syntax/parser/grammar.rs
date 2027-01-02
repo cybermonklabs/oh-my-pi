@@ -188,7 +188,7 @@ impl Parser<'_> {
 					self.reset_lexer();
 					// A newline of alias text (`alias a=$'\n\necho a'`) is
 					// part of the command the alias word starts.
-					if self.in_source() {
+					if true || self.in_source() {
 						self.alias_lo = None;
 					}
 				},
