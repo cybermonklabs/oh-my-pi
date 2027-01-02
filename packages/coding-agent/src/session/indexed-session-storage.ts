@@ -4661,7 +4661,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// On a store that takes receipts each write waits for the caught tail and runs its own settle-first (CHAIN9
 		// sections 6 and 8; r6 section 13, 23:27Z): an earlier write's failure is its own caller's, never this write's.
 		const wait = (path: string): Promise<void> =>
-			this.#takesReceipts ? this.#settledPath(path) : this.#awaitPath(path);
+			this.#awaitPath(path);
 		const queued = (): Promise<void> =>
 			unique.length === 1 ? wait(unique[0]) : Promise.all(unique.map(wait)).then(() => {});
 		return {
