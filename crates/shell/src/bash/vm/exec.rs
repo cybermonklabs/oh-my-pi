@@ -11144,7 +11144,8 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	unwind(&mut k.root, cx.store, vp, target + 1);
 	// No function's EXIT trap runs inside a trap action, nor in a fork of
 	// one (zsh `dotrap` under `intrap`).
-	let zsh_function = !zsh_in_trap(vp)
+	// MUTANT: a fork of a trap action runs a function's EXIT trap.
+	let zsh_function = vp.trap_frames == 0
 		&& matches!(
 			vp.frames.get(target),
 			Some(Frame { kind: FrameKind::Function { zsh: true, .. }, .. })
