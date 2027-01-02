@@ -45,6 +45,7 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
 import { openaiDecisionsWire } from "./openai-decisions";
@@ -666,24 +667,31 @@ export class NativeJudge implements Judge {
 		if (this.provider === "github-copilot") applyCopilotIdentity(headers, requestHeaders);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
-			// Each attempt, retries included, waits on the caller's hold (a process pause) before it is sent.
-			await hold?.();
-			signal?.throwIfAborted();
-			if (this.#catalogModel) assertModelCallAllowed(this.#catalogModel);
-			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
+			let sent = false;
 			try {
-				response = await this.#fetch(
-					target.url,
-					withInferenceUserAgent(target.url, {
-						method: "POST",
-						headers,
-						body,
-						signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-					}),
-				);
+				// Each attempt, retries included, waits on the caller's hold (a process pause) before it is
+				// sent, and goes out in the same step as the last read of that hold: a hold that is only
+				// awaited answers while the gate is open and the request leaves a microtask later, by when
+				// the pause may have engaged. The checkpoint and the timeout are read and armed there too.
+				response = await dispatchWhenOpen(hold, signal, () => {
+					sent = true;
+					if (this.#catalogModel) assertModelCallAllowed(this.#catalogModel);
+					const timeout = AbortSignal.timeout(this.#timeoutMs);
+					return this.#fetch(
+						target.url,
+						withInferenceUserAgent(target.url, {
+							method: "POST",
+							headers,
+							body,
+							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+						}),
+					);
+				});
 			} catch (error) {
-				if (signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				// A hold that failed or was cancelled fails the judgment as itself: nothing was sent, so
+				// there is nothing to retry.
+				if (!sent || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}

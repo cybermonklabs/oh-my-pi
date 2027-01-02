@@ -36,6 +36,7 @@ import {
 	type OpenAIWirePrefix,
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { resolveOpenAIVendorBaseUrl, vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -389,21 +390,32 @@ export async function requestCompactionV2Streaming(
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
-		await options?.beforeDispatch?.();
-		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
+		let sent = false;
 		try {
-			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
-				codexMetadata,
-				providerSessionState: options?.providerSessionState,
-				codexCompaction: options?.codexCompaction,
-				preferWebsockets: options?.preferWebsockets,
-				codexAccessPrograms: options?.codexAccessPrograms,
-				isolateCompactionTransport: options?.isolateCompactionTransport === true,
-				callerSignal: signal,
-				timeoutMs: options?.timeoutMs,
-				onAnswer: options?.onAnswer,
+			// The attempt starts in the same step as the last read of the hold: a
+			// hold that is only awaited answers while the gate is open and the
+			// request leaves a microtask later, by when `/pause` may have engaged.
+			// The timeout is armed there too, so a held attempt is not failed by a
+			// clock that ran while it waited.
+			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
+				sent = true;
+				const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
+				return attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
+					codexMetadata,
+					providerSessionState: options?.providerSessionState,
+					codexCompaction: options?.codexCompaction,
+					preferWebsockets: options?.preferWebsockets,
+					codexAccessPrograms: options?.codexAccessPrograms,
+					isolateCompactionTransport: options?.isolateCompactionTransport === true,
+					callerSignal: signal,
+					timeoutMs: options?.timeoutMs,
+					onAnswer: options?.onAnswer,
+				});
 			});
 		} catch (err) {
+			// A hold that failed or was cancelled fails the compaction as itself:
+			// nothing was sent, so there is nothing to retry.
+			if (!sent) throw err;
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
