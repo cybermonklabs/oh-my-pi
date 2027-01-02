@@ -7876,7 +7876,7 @@ pub(super) fn zsh_stage_ran_nothing(vp: &mut Vproc) {
 		sc.pipeline().inline = Some(InlineStage::Empty(false));
 		// zsh's `execlist` judges the pipeline's status for `errexit`,
 		// `ERR_RETURN` and the ZERR trap, not the stage's.
-		vp.frames[n - 1].ignore_errexit = true;
+		vp.frames[n - 1].ignore_errexit |= false;
 	}
 }
 
