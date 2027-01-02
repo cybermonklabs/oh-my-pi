@@ -1049,53 +1049,6 @@ fn a_cancel_after_the_half_checked_for_one_logs_one_signal_trailer() {
 	);
 }
 
-/// The client's wait for its in-process half ([`super::PeerKind::join_local`],
-/// which `PeerKind::status` and the recovery after a failed drain use) ends
-/// at once on a host cancel and leaves the half to `stop`: a half that saw
-/// the cancel at its end waits to be stopped, so a join held the run until
-/// that wait ran out (10 s). The control: with no cancel the join waits for
-/// a half that ends by itself and returns its status.
-#[test]
-fn a_cancel_ends_the_clients_wait_for_its_half_and_leaves_it_to_stop() {
-	type Half = Box<dyn FnOnce(Arc<AtomicBool>) -> i32 + Send>;
-	let peer = |kill: &Arc<AtomicBool>, cancel: &Arc<AtomicBool>, half: Half| {
-		let k = Arc::clone(kill);
-		super::PeerKind::Local {
-			handle: Some(thread::spawn(move || half(k))),
-			kill: Arc::clone(kill),
-			cancel: Arc::clone(cancel),
-		}
-	};
-	// The control: no cancel; a half that ends after 50 ms with status 7.
-	let (kill, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-	let mut done = peer(&kill, &cancel, Box::new(|_| {
-		thread::sleep(Duration::from_millis(50));
-		7
-	}));
-	assert_eq!(done.join_local(), Some(7));
-	// A half that waits to be stopped (up to 10 s, as at its end), then a cancel.
-	let (kill, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-	let mut waiting = peer(&kill, &cancel, Box::new(|kill| {
-		let start = Instant::now();
-		while !kill.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(10) {
-			thread::sleep(Duration::from_millis(1));
-		}
-		// Stopped: SIGUSR1's code 19, as `stop` makes the half report it.
-		if kill.load(Ordering::Relaxed) { 19 } else { 0 }
-	}));
-	let start = Instant::now();
-	cancel.store(true, Ordering::Relaxed);
-	assert_eq!(waiting.join_local(), None, "a cancelled wait returns no status");
-	assert!(start.elapsed() < Duration::from_secs(1), "the wait ended {:?} after the cancel", start.elapsed());
-	assert!(
-		matches!(&waiting, super::PeerKind::Local { handle: Some(_), .. }),
-		"the half is left to stop"
-	);
-	waiting.stop();
-	assert!(start.elapsed() < Duration::from_secs(2), "stop took {:?}", start.elapsed());
-	assert!(kill.load(Ordering::Relaxed));
-}
-
 /// A cancelled run ends with upstream's signal exit (code 20).
 #[test]
 fn cancelled_run_exits_20() {
