@@ -27,6 +27,35 @@ export function isSameProcess(pid: number, startedAt: number | undefined): boole
 	return observed !== null && Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS;
 }
 
+/** What a recorded pid and start time prove about the process that has the pid now. */
+export type ProcessIdentity =
+	/** The pid names the process that started at the recorded time; `process` pins it. */
+	| { kind: "same"; process: Process }
+	/** No process has the pid, or the one that has it started at another time. */
+	| { kind: "gone" }
+	/** A process has the pid, but no start time was recorded, or it cannot be read now (no descriptor left). */
+	| { kind: "unknown" };
+
+/** Whether `pid` is still the process that started at `startedAt`; only `same` proves it. */
+export function processIdentity(pid: number, startedAt: number | undefined): ProcessIdentity {
+	const ref = Process.fromPid(pid);
+	if (!ref) {
+		// `fromPid` is null both for a pid no process has and when it cannot pin one (no descriptor left). Signal 0
+		// needs no descriptor: only its ESRCH says the pid is free.
+		try {
+			process.kill(pid, 0);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ESRCH") return { kind: "gone" };
+		}
+		return { kind: "unknown" };
+	}
+	if (ref.status() !== "running") return { kind: "gone" };
+	if (startedAt === undefined) return { kind: "unknown" };
+	const observed = ref.startTime();
+	if (observed === null) return { kind: "unknown" };
+	return Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS ? { kind: "same", process: ref } : { kind: "gone" };
+}
+
 /** Output delivered to a sink, buffered until the sink is attached. */
 class OutputChannel {
 	#sink: ((chunk: Uint8Array) => void) | undefined;
