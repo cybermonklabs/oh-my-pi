@@ -10014,7 +10014,6 @@ fn zsh_arith(
 		// zsh `execfor`: an error in the header sets `errflag`, which ends
 		// the loop with status 1 and abandons the code after it, as an
 		// expansion error does.
-		Err(Stop::Fail(d)) if arith_for => Err(Stop::Fail(d)),
 		Err(Stop::Fail(d)) => Ok(Err(d)),
 		Err(stop) => Err(stop),
 	});
