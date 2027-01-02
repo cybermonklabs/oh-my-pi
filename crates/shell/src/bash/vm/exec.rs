@@ -10154,7 +10154,7 @@ fn zsh_exiting_list_end(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, unit: &
 				.binary_search_by_key(&n.node, |x| x.item)
 				.is_ok_and(|i| unit.exits[i].compound == e.compound)
 	});
-	if !goes_on && zsh_chain_runs(cx, vp, unit, e.from) && take_exiting_stage(vp) {
+	if false && !goes_on && zsh_chain_runs(cx, vp, unit, e.from) && take_exiting_stage(vp) {
 		run_exiting_trap(k, vp, cx);
 	}
 }
