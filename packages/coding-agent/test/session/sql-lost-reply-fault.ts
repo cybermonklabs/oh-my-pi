@@ -42,6 +42,9 @@ export const WRITES =
 /** A settle's `void` insert into a receipt table, on every dialect (`INSERT`, `INSERT IGNORE`, `INSERT OR IGNORE`). */
 export const SETTLE_VOID = /^\s*INSERT\b[^(]*_reqs"?`?\s*\(request_id, state\) VALUES \([^,]+, 'void'\)/i;
 
+/** A read of a receipt table, a statement of its own (not part of a PostgreSQL opening). */
+const RECEIPT_READ = /^\s*SELECT\b[^;]*\bFROM\s+\S*_reqs\b/i;
+
 export interface LostReplyOptions {
 	/** On SQLite too, the armed `COMMIT` runs and then its answer is lost (see the module comment). */
 	readonly sqliteAfterCommit?: boolean;
@@ -62,6 +65,8 @@ export interface LostReply {
 	 * the attempt's `admit()` reads at its `COMMIT` hand-off. Cleared when it fires.
 	 */
 	holdWrite: (() => Promise<void>) | undefined;
+	/** While set, each read of a receipt table (a `SELECT` that names `<table>_reqs`) waits for it before it is sent. */
+	holdRead: (() => Promise<void>) | undefined;
 	/** Settle `void` inserts sent to the database. */
 	settles: number;
 	/** Settles `blockSettle` stopped. */
@@ -92,6 +97,7 @@ export function lostReplyFault(
 		loseSettleReply: false,
 		holdSettle: undefined,
 		holdWrite: undefined,
+		holdRead: undefined,
 		settles: 0,
 		blocked: 0,
 		sent: [],
@@ -132,6 +138,10 @@ export function lostReplyClient(
 		if (!hold || !fault.match(query, values ?? [])) return;
 		fault.holdWrite = undefined;
 		await hold();
+	};
+	/** Before a read of a receipt table: held while the fault says so. */
+	const reading = async (query: string): Promise<void> => {
+		if (fault.holdRead && RECEIPT_READ.test(query)) await fault.holdRead();
 	};
 	/** Before a settle's `void` insert: held, or stopped, as the fault says. */
 	const settling = async (query: string): Promise<boolean> => {
@@ -189,6 +199,7 @@ export function lostReplyClient(
 				}
 				if ((await settling(query)) && open) settled = true;
 				await holding(query, values);
+				await reading(query);
 				const rows = await executor.unsafe(query, values);
 				if (ROLLS_BACK.test(query)) {
 					open = wrote = settled = false;
@@ -214,6 +225,7 @@ export function lostReplyClient(
 						fault.sent.push({ query, values: values ?? [] });
 						await settling(query);
 						await holding(query, values);
+						await reading(query);
 						const rows = await transaction.unsafe(query, values);
 						if (note(query, values)) wrote = true;
 						return rows;
