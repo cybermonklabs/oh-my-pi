@@ -505,7 +505,8 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * - `"claim-unanswered"`: the write's claim statement, or the confirmation of its claim, could not finish within its
  *   bound: a lock stayed busy, the row was lapsed again once the claim was confirmed, or the claim stopped waiting for
  *   something that is no lock (this process's earlier release of the session, that release's delete, or a connection
- *   of the pool; `message` says which). A confirmation is asked for when the database found the row lapsed or when
+ *   of the pool; `message` says which). Or the write's lease wait ended while a claim statement of the store was still
+ *   running (`message` says so). A confirmation is asked for when the database found the row lapsed or when
  *   this process's clock did, so the row may have been fresh. The store got no new holder in its answer.
  */
 export type SessionLeaseFenceTimeoutReason = "lock-wait" | "claim-unanswered";
@@ -526,6 +527,20 @@ export type SessionLeaseFenceTimeoutReason = "lock-wait" | "claim-unanswered";
  * time under a new lease check. A SQL directory delete that found a session
  * under a new lease at each of its attempts refuses with it too, `message`
  * saying so and no `reason`: `path` and `sessionId` name the last such session.
+ * A write is refused with it too, `message` saying so and `reason`
+ * `"claim-unanswered"`, when its lease wait ended (one
+ * lease expiry after the write's start, the time it waits behind the writes
+ * queued ahead of it included, or the bound {@link SessionStorage.boundLeaseWait}
+ * set on one of its paths) while a claim statement of the store had not
+ * answered and the write had not begun to commit: its claim's, or any other,
+ * which can hold what the write waits for (the writes ahead of it, or on
+ * PostgreSQL the pool connection the statement holds); `sessionId` then names
+ * that claim's session.
+ * The store throws this error only before it sends the commit that would
+ * change the stored transcript (for a delete, remove a row), so the transcript
+ * is as it was: a caller reads nothing back to learn whether the write landed.
+ * Parts or blobs that a write stored before its last lease check can remain
+ * until their cleanup, as after any failed write.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
@@ -1356,11 +1371,14 @@ export interface SessionStorage {
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**
-	 * End each write to `sessionPath`'s wait for its claim by `until`, a `performance.now()` time, or as before with
-	 * `undefined`. After its wait for a lapsed claim's next heartbeat the lease check in its transaction still decides;
-	 * on PostgreSQL the store first confirms the claim under its advisory lock, and refuses the write while it cannot.
-	 * A lock that keeps an unanswered claim out also refuses the write. A session retrying a refused write can thus
-	 * end by one deadline (see {@link SessionLeaseFenceTimeoutError}). Only backends whose claims can lapse implement it.
+	 * End the lease wait of each write to `sessionPath` by `until`, a `performance.now()` time, or as before with
+	 * `undefined`: a write ends its wait at the soonest such bound on any of its paths (a rename's source or
+	 * destination), and its wait counts from the write's start, the time it waits behind the writes queued ahead of it
+	 * included. After its wait for a lapsed claim's next heartbeat the lease check in its transaction still decides; on
+	 * PostgreSQL the store first confirms the claim under its advisory lock, and refuses the write while it cannot. A
+	 * lock that keeps an unanswered claim out also refuses the write, and so does, past the end, a claim statement of
+	 * the store still running before the write begins to commit. A session retrying a refused write can thus end by
+	 * one deadline (see {@link SessionLeaseFenceTimeoutError}). Only backends whose claims can lapse implement it.
 	 */
 	boundLeaseWait?(sessionPath: string, until: number | undefined): void;
 	/**

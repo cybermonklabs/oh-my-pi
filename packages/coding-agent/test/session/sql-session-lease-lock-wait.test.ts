@@ -1326,12 +1326,19 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 		await manager.close();
 	}, 60_000);
 
-	// If this regresses, each new claim waits 5 s of its own for the lock, and the retry ends that much later.
+	// If this regresses, each new claim waits 5 s of its own for the lock, and the retry ends that much later; or the next
+	// entry's send keeps the ended retry's end, has no wait left, and is refused while the lock is still held.
 	it("reports an entry whose claim that lock keeps out one lease expiry after its write, keeps the id, and stores it with the next entry", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		const lease = { expiryMs: 7000, heartbeatMs: 3000 };
 		const storage = await db.open({ lease });
-		const { file, unlock } = await ownRowLeftLocked(db, storage, 0);
+		const { file, unlock: unlockRow } = await ownRowLeftLocked(db, storage, 0);
+		let unlocked = false;
+		const unlock = async (): Promise<void> => {
+			if (unlocked) return;
+			unlocked = true;
+			await unlockRow();
+		};
 		const { manager, errors, notices } = await opened(storage, file);
 		let flushed: unknown;
 		let waitedMs = Number.NaN;
@@ -1340,20 +1347,28 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 			manager.appendMessage(userTurn(TEXT));
 			flushed = await settled(manager.flush());
 			waitedMs = performance.now() - startedAt;
+			// The last send's claim statement waits for the lock no later than that send's end, where the send stops
+			// waiting for it: refused by the statement's lock timeout when its answer comes first, else as a claim still
+			// being made.
+			const stillBeingMade = flushed instanceof Error && /was still being made/.test(flushed.message);
+			if (!stillBeingMade) expect(flushed).toMatchObject(LOCK_TIMEOUT);
+			expect({
+				afterOneExpiry: waitedMs >= lease.expiryMs,
+				withinOneLeaseCheckOfIt: waitedMs < lease.expiryMs + 2500,
+				reported: errors.length,
+				id: manager.getSessionId(),
+				notices,
+			}).toEqual({ afterOneExpiry: true, withinOneLeaseCheckOfIt: true, reported: 1, id: ID, notices: [] });
+
+			// The next entry comes at once, while the lock is still held: it starts a fresh attempt, with a lease wait of
+			// its own, not the ended retry's, and its claim statement takes the row once the lock ends.
+			manager.appendMessage(userTurn("after the lock"));
+			const unlocking = Bun.sleep(1_000).then(unlock);
+			await manager.flush();
+			await unlocking;
 		} finally {
 			await unlock();
 		}
-		expect(flushed).toMatchObject(LOCK_TIMEOUT);
-		expect({
-			afterOneExpiry: waitedMs >= lease.expiryMs,
-			withinOneLeaseCheckOfIt: waitedMs < lease.expiryMs + 2500,
-			reported: errors.length,
-			id: manager.getSessionId(),
-			notices,
-		}).toEqual({ afterOneExpiry: true, withinOneLeaseCheckOfIt: true, reported: 1, id: ID, notices: [] });
-
-		manager.appendMessage(userTurn("after the lock"));
-		await manager.flush();
 		expect({
 			stored: [await occurrences(db, file, TEXT), await occurrences(db, file, "after the lock")],
 			failure: manager.getPersistenceFailure(),
