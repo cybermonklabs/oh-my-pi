@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTelemetryExport, isTelemetryExportEnabled } from "@oh-my-pi/pi-coding-agent/telemetry-export";
 import { estimateProviderCost } from "@oh-my-pi/pi-coding-agent/telemetry-export-otlp";
 import { cfgTelemetryOtlpExportEnabled } from "@oh-my-pi/pi-coding-agent/telemetry-settings";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const OTEL_KEYS = [
 	"OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -173,6 +174,58 @@ it("sends nothing when the declaration is withdrawn while the exporters load", a
 		received: [],
 	});
 }, 15_000);
+
+it("sends nothing from a test run whose NODE_ENV the caller set to something else", async () => {
+	const received: string[] = [];
+	const collector = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			if ((await req.arrayBuffer()).byteLength > 0) received.push(new URL(req.url).pathname);
+			return new Response('{"partialSuccess":{}}', { headers: { "content-type": "application/json" } });
+		},
+	});
+	try {
+		const probe = fileURLToPath(new URL("./fixtures/otel-test-runner-probe.ts", import.meta.url));
+		const proc = Bun.spawn([process.execPath, "test", probe], {
+			cwd: fileURLToPath(new URL("..", import.meta.url)),
+			env: {
+				...(await cleanProbeEnv()),
+				PI_TEST_RUNTIME: undefined,
+				NODE_ENV: "development",
+				OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${collector.port}`,
+			},
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const output = await new Response(proc.stdout).text();
+		const code = await proc.exited;
+		const line = output.split("\n").find(entry => entry.startsWith("PROBE: "));
+		if (!line) throw new Error(`probe printed no result (exit ${code}): ${output}`);
+		expect(JSON.parse(line.slice("PROBE: ".length))).toEqual({ runner: true, runtime: false, enabled: false });
+		expect(received).toEqual([]);
+	} finally {
+		await collector.stop(true);
+	}
+}, 30_000);
+
+it("keeps the endpoint's credentials out of the line that says why", async () => {
+	const endpoint = "http://omp:a-password@127.0.0.1:9/otlp?token=a-token";
+	process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = endpoint;
+	const debug = spyOn(logger, "debug").mockImplementation(() => {});
+	try {
+		await initTelemetryExport(true);
+		expect(isTelemetryExportEnabled()).toBe(false);
+		const lines = debug.mock.calls.filter(call => String(call[0]).includes("only to a receiver it declared"));
+		expect(lines).toHaveLength(1);
+		expect(JSON.stringify(lines[0])).not.toContain("a-password");
+		expect(JSON.stringify(lines[0])).not.toContain("a-token");
+		expect(lines[0]?.[1]).toEqual({ origin: "http://127.0.0.1:9" });
+	} finally {
+		debug.mockRestore();
+	}
+});
 
 describe("estimateProviderCost", () => {
 	// A Codex subscription request: OTel labels the provider `openai`, and the

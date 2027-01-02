@@ -11,11 +11,11 @@
  *
  * Only the `http/protobuf` transport is supported — an
  * `OTEL_EXPORTER_OTLP*_PROTOCOL` of `grpc` or `http/json` declines rather than
- * misrouting protobuf payloads. Under the test runtime a signal exports only to
- * a receiver the test declared ({@link allowTelemetryReceiverForTests}).
+ * misrouting protobuf payloads. In a test process a signal exports only to a
+ * receiver the test declared ({@link allowTelemetryReceiverForTests}).
  */
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { $otelEnv, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
+import { $otelEnv, isBunTestRunner, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
 
 /** Whether the model registered under a provider id and requested model id has known pricing. */
 export type TelemetryModelPricingResolver = (providerId: string, modelId: string) => boolean;
@@ -172,10 +172,14 @@ function signalEnabled(
 		if (hasSelection && !hasOtlp) return false;
 	}
 	if (!endpoint) return false;
-	// An inherited endpoint is the common case in a test, not a misconfiguration: declining it does not warn.
-	if (isBunTestRuntime() && !testReceiverOrigins.has(URL.parse(endpoint)?.origin ?? "")) {
+	// An inherited endpoint is the common case in a test, not a misconfiguration: declining it does not warn. The
+	// runner answers for a process whose `NODE_ENV` the caller set to something else, and for a worker thread of it,
+	// where the entry name tells nothing.
+	const origin = URL.parse(endpoint)?.origin ?? "";
+	if ((isBunTestRunner() || isBunTestRuntime()) && !testReceiverOrigins.has(origin)) {
+		// The origin only: an endpoint can carry a password and a token, and this line goes to a file others read.
 		logger.debug(`OTEL ${signal} export disabled: a test process exports only to a receiver it declared`, {
-			endpoint,
+			origin,
 		});
 		return false;
 	}
