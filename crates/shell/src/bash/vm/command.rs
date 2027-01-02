@@ -5672,6 +5672,16 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					Poll::Pending => return Some(Flow::Block(WaitKey::Ext { pid })),
 				}
 			};
+			// The host lost the status it reported: say so, naming the
+			// command. Asked before the reap below, which forgets the process.
+			let loss = match &scratch(vp).live {
+				Live::Ext(child) if exit.is_some() => child.lost(),
+				_ => None,
+			};
+			if let Some(msg) = loss {
+				let tool = st(vp).argv.first().cloned().unwrap_or_default();
+				k.diag(cx, vp, line, Diag::Tool { tool, msg: msg.into() });
+			}
 			// Reaped now, before the drop below: what `time` reports.
 			let usage = match &mut scratch(vp).live {
 				Live::Ext(child) if exit.is_some() => child.usage(),

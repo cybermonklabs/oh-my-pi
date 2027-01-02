@@ -58,8 +58,8 @@
 //! side races the other.
 //!
 //! An external of a `zpty` command ([`SpawnSpec::ctty`]) starts through
-//! the leader of the pty's session where the engine started one (Linux,
-//! [`session`]): in that session and the leader's group, with the pty as
+//! the leader of the pty's session where the engine started one (Linux and
+//! macOS, [`session`]): in that session and the leader's group, with the pty as
 //! its controlling terminal, and a `Process` scope as under `Inherit`.
 //! Without a leader it leads a session of its own.
 //!
@@ -1079,7 +1079,7 @@ struct Program<'a> {
 	/// command's, [`session`]): it clones the child, in its session and
 	/// process group (`Place::Inherit`). Where the leader ended, the child
 	/// leads a session of its own instead (`Place::Session`).
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	lead:    Option<&'a session::Leader>,
 }
 
@@ -1163,13 +1163,13 @@ fn try_start(
 	// leader (none on this platform) the process leads a session of its
 	// own, without a controlling terminal: it cannot reach the user's
 	// terminal through `/dev/tty`.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	let lead = ctty
 		.and_then(|h| RawFd::try_from(h.0).ok())
 		.and_then(session::find);
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	let led = lead.is_some();
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	let led = false;
 	let place = match ctty {
 		Some(_) if led => Place::Inherit,
@@ -1225,7 +1225,7 @@ fn try_start(
 		closed: &closed,
 		#[cfg(target_os = "linux")]
 		image: None,
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
 		lead: lead.as_deref(),
 	};
 	let handover = Handover::of(tty);
@@ -1317,7 +1317,7 @@ fn try_start(
 				seccomp,
 				#[cfg(target_os = "linux")]
 				measuring,
-				#[cfg(target_os = "linux")]
+				#[cfg(any(target_os = "linux", target_os = "macos"))]
 				lead.clone(),
 			)
 			.map(|busy| Started::Busy(super::Busy(Box::new(busy))));
@@ -1497,7 +1497,7 @@ pub(super) struct Busy {
 	#[cfg(target_os = "linux")]
 	measuring: bool,
 	/// The pty session's leader ([`Program::lead`]).
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	lead:      Option<Arc<session::Leader>>,
 }
 
@@ -1512,7 +1512,7 @@ impl Busy {
 		kept: Kept,
 		seccomp: Option<Seccomp>,
 		#[cfg(target_os = "linux")] measuring: bool,
-		#[cfg(target_os = "linux")] lead: Option<Arc<session::Leader>>,
+		#[cfg(any(target_os = "linux", target_os = "macos"))] lead: Option<Arc<session::Leader>>,
 	) -> io::Result<Self> {
 		own(&mut fds)?;
 		let tty = prog.tty.map(|tty| dup_above(tty, 3)).transpose()?;
@@ -1533,7 +1533,7 @@ impl Busy {
 			seccomp,
 			#[cfg(target_os = "linux")]
 			measuring,
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			lead,
 		})
 	}
@@ -1602,7 +1602,7 @@ impl Busy {
 			closed: &self.closed,
 			#[cfg(target_os = "linux")]
 			image: None,
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			lead: self.lead.as_deref(),
 		}
 	}
@@ -1641,6 +1641,17 @@ fn best_exec(
 	place: Place,
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
+	// A program of a pty session starts through the session's helper, in
+	// its group (`Place::Inherit`); where the helper ended, the program
+	// leads a session of its own.
+	#[cfg(target_os = "macos")]
+	let place = match prog.lead {
+		Some(lead) => match led_spawn(lead, prog, fds, None, None) {
+			Some(spawned) => return spawned.map(|pid| (pid, Place::Inherit)),
+			None => Place::Session,
+		},
+		None => place,
+	};
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
 	// to the child's group before the exec, nor install a seccomp filter.
 	#[cfg(target_os = "macos")]
@@ -1669,6 +1680,51 @@ fn best_exec(
 		let _ = seccomp;
 		fork_exec(prog, fds, place)
 	}
+}
+
+/// macOS: start `prog` through its pty session's helper ([`leader`]), with
+/// `fds` placed and, on the fork path, its redirections and its report of a
+/// program that stays busy: the pid, the error of its exec (the plain path),
+/// or `None` where the helper ended.
+#[cfg(target_os = "macos")]
+fn led_spawn(
+	lead: &session::Leader,
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	redirs: Option<(&[leader::AskStep<'_>], &[u8])>,
+	busy: Option<(&[u8], i32)>,
+) -> Option<io::Result<i32>> {
+	// The checks the other paths make: no NUL in a C string.
+	if let Err(err) = Exec::new(prog) {
+		return Some(Err(err));
+	}
+	let argv: Vec<&[u8]> = prog.argv.iter().map(|a| a.as_slice()).collect();
+	let env: Vec<Vec<u8>> = prog
+		.env
+		.iter()
+		.map(|(k, v)| [&**k, b"=", &**v].concat())
+		.collect();
+	let env: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+	let ignored = ignored(prog.ign)
+		.iter()
+		.enumerate()
+		.skip(1)
+		.filter(|&(_, &ign)| ign)
+		.fold(0u64, |set, (n, _)| set | (1 << (n - 1)));
+	let limits = limits(prog);
+	lead.spawn(&leader::Ask {
+		path: prog.path,
+		argv: &argv,
+		env: &env,
+		cwd: prog.cwd,
+		umask: prog.umask,
+		ignored,
+		fds,
+		closed: prog.closed,
+		limits: &limits,
+		redirs,
+		busy,
+	})
 }
 
 /// What [`after_exec`] runs.
@@ -2572,7 +2628,34 @@ fn fork_redirs(
 		Some(lead) => (lead.fork(&|| child(Place::Inherit)), Place::Session),
 		None => (None, place),
 	};
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(target_os = "macos")]
+	let (led, place) = match prog.lead {
+		Some(lead) => {
+			let asked: Vec<leader::AskStep<'_>> = steps
+				.iter()
+				.map(|step| match step {
+					ChildStep::Open { fds, path, flags, mode, diag } => leader::AskStep::Open {
+						fds,
+						path: path.as_bytes(),
+						flags: *flags,
+						mode: *mode,
+						diag,
+					},
+					ChildStep::Dup { fd, src, diag } => {
+						leader::AskStep::Dup { fd: *fd, src: *src, diag }
+					},
+					ChildStep::Close { fd } => leader::AskStep::Close { fd: *fd },
+					ChildStep::Fail { text } => leader::AskStep::Fail { text },
+				})
+				.collect();
+			let report = busy
+				.as_ref()
+				.map(|(text, status)| (text.as_slice(), *status));
+			(led_spawn(lead, prog, fds, Some((&asked, &exec_diag)), report), Place::Session)
+		},
+		None => (None, place),
+	};
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	let led: Option<io::Result<i32>> = None;
 	if let Some(forked) = led {
 		return forked.map(|pid| (pid, Place::Inherit));
@@ -3290,6 +3373,11 @@ mod posix {
 /// consumed with a non-reaping `waitid(WSTOPPED | WCONTINUED | WNOHANG)`
 /// (the event reported is the one consumed) and the wait goes on.
 fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
+	// A program of a pty session's helper: the helper waits for it.
+	#[cfg(target_os = "macos")]
+	if let Some(status) = leader::wait(pid, |event| tracker.changed(event)) {
+		return status;
+	}
 	loop {
 		// SAFETY: siginfo_t is plain data, valid zeroed.
 		let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -3436,6 +3524,11 @@ fn signaled(n: i32) -> ExitStatus {
 /// Reap `pid`, which has exited (or is about to: SIGKILL was sent); its
 /// resource usage (zeroed when the reap failed).
 fn reap(pid: i32) -> libc::rusage {
+	// A program of a pty session's helper: the helper reaps it.
+	#[cfg(target_os = "macos")]
+	if let Some(ru) = leader::reap(pid) {
+		return ru;
+	}
 	let mut st = 0;
 	// SAFETY: rusage is plain data, valid zeroed.
 	let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -3811,6 +3904,11 @@ impl ExtProc for UnixProc {
 		Some(usage)
 	}
 
+	#[cfg(target_os = "macos")]
+	fn lost(&self) -> Option<String> {
+		leader::lost(self.pid)
+	}
+
 	/// Drop then releases it as a detached one ([`Self::detached`]). Its
 	/// scope stays recorded: [`kill_leftovers`] (which only the test kit
 	/// calls) still reaches it; nothing else ends it.
@@ -3983,6 +4081,8 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 	Ok(killed)
 }
 
+#[cfg(target_os = "macos")]
+mod leader;
 #[cfg(target_os = "linux")]
 mod measure;
 #[cfg(target_os = "linux")]

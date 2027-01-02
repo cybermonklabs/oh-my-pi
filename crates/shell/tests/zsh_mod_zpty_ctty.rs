@@ -11,10 +11,10 @@
 //! foreground group. Outside zpty it shares obash's session (the process
 //! host keeps externals in its own session and group) and obash leads a
 //! group of its own without a terminal (the test harness gives up the
-//! runner's), so there C and F are 0. Linux: elsewhere the process host
-//! starts no session on the pty.
+//! runner's), so there C and F are 0. Linux and macOS: elsewhere the
+//! process host starts no session on the pty.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod obash_support;
 
@@ -215,7 +215,9 @@ print -r -- \"$(<$F)\"",
 /// same external of a second command, left in its group, logs `HUP` to
 /// `G` (the control). The deletes come once both set their traps (`R`,
 /// `Q`), well within their sleeps (a slow machine takes seconds to start a
-/// program): the control ends at the hangup, not at its 30 s.
+/// program): the control ends at the hangup, not at its 30 s. Linux: macOS
+/// has no `setsid` command.
+#[cfg(target_os = "linux")]
 #[test]
 fn zsh_mod_zpty_delete_spares_an_external_that_left_the_group() {
 	let (dir, log, ready) = logs();
@@ -296,6 +298,66 @@ zpty -d z
 print -r -- \"$(<$F)\"",
 		"B:1:1\nst=3\nA:0:0\nEND\nHUP\n",
 	);
+}
+
+/// macOS: the session's helper, a host process of obash's that forks the
+/// command's externals (zsh's zpty child is the command itself), killed
+/// while the command runs. As when a session's leader exits, the kernel
+/// sends `SIGHUP` to the pty's foreground group, so the external that
+/// killed it gets it (`HUP`, logged apart); its status went with the
+/// helper, whose child it is, so the shell names the loss and the status is
+/// 127; the next external starts in a session of its own, without a
+/// terminal. The command logs to a file: the kernel takes the pty from every
+/// process at the leader's end. Control: the same probe before the kill
+/// reads the pty. The killer's parent is the helper.
+#[cfg(target_os = "macos")]
+#[test]
+fn zsh_mod_zpty_killed_helper_names_the_lost_status() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let path = |name: &str| {
+		dir.path()
+			.join(name)
+			.to_str()
+			.expect("a UTF-8 path")
+			.to_owned()
+	};
+	let (log, hup) = (path("log"), path("hup"));
+	let probes = probe_dir();
+	let script = "zmodload zsh/zpty
+: >$F; : >$H
+zpty z '{ probe B; sh -c \"$KILLER\"; print st=$?; probe A; print END; } >>$F 2>&1'
+for i in {1..100}; do [[ $(<$F) == *END* ]] && break; sleep 0.1; done
+for i in {1..100}; do [[ -s $H ]] && break; sleep 0.1; done
+zpty -d z
+print -r -- \"$(<$F)\"
+print -r -- \"$(<$H)\"";
+	let (out, err, status) = zsh_in(
+		probes.path(),
+		&[
+			("F", &log),
+			("H", &hup),
+			(
+				"KILLER",
+				"trap \"echo HUP >>$H; exit 3\" HUP; kill -KILL $(ps -o ppid= -p $$); sleep 5 & wait; \
+				 echo NOHUP >>$H",
+			),
+		],
+		script,
+	);
+	// The loss, named for the command, with the shell's own prefix.
+	let named = "sh: the helper that led its terminal's session ended: its exit status is lost";
+	let out: String = out
+		.lines()
+		.map(|line| {
+			if line.ends_with(named) {
+				"LOST\n".to_owned()
+			} else {
+				format!("{line}\n")
+			}
+		})
+		.collect();
+	assert_eq!(out, "B:1:1\nLOST\nst=127\nA:0:0\nEND\nHUP\n", "stdout of {script}; stderr {err:?}");
+	assert_eq!((err.as_str(), status), ("", 0), "stderr and status of {script}");
 }
 
 /// `sh -c "$FGP" sh PID` prints 1 where process PID's group is its

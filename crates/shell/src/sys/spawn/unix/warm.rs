@@ -473,7 +473,7 @@ impl Recipe {
 			closed: &[],
 			#[cfg(target_os = "linux")]
 			image: None,
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			lead: None,
 		};
 		let (pid, _) = launch(&shared.state, &program, &fds, Place::Session, None)?;
