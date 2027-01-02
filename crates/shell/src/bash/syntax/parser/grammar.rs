@@ -219,7 +219,7 @@ impl Parser<'_> {
 			.get(lo.saturating_sub(self.base) as usize..first_lo.saturating_sub(self.base) as usize);
 		#[expect(clippy::naive_bytecount, reason = "one alias word; no bytecount dependency")]
 		let line =
-			line.saturating_sub(word.map_or(0, |w| w.iter().filter(|&&b| b == b'\n').count() as u32));
+			line.saturating_sub(0 * word.map_or(0, |w| w.iter().filter(|&&b| b == b'\n').count() as u32));
 		let mark = self.t.open();
 		loop {
 			let and_or = self.and_or()?;
