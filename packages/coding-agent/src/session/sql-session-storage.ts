@@ -1448,17 +1448,24 @@ class UnfencedRows extends Error {
 }
 
 /**
- * A claim statement waited past its lock bound while the lease row still names this store, or the confirmation of a
- * lapsed claim did. Whose lock it was is unknown, so the claim is neither held nor refused. Never leaves the store: a
- * write that meets it fails with {@link SessionLeaseFenceTimeoutError}, with the same `cause`.
+ * A write could not learn within its wait whether its claim lets it go: the claim's statement waited past its lock
+ * bound while the lease row still names this store (whose lock it was is unknown, so the claim is neither held nor
+ * refused), the confirmation of a lapsed claim did, or a claim statement the write waited for had not answered when
+ * the write's lease wait ended. Never leaves the store: a write that meets it fails with
+ * {@link SessionLeaseFenceTimeoutError}, with the same `cause`.
  */
 class OwnLeaseLocked extends Error {
-	constructor(cause: unknown) {
+	/** Set when a claim statement the write waited for had not answered by the end of its wait; the statement goes on. */
+	readonly stillRunning: boolean;
+	constructor(cause: unknown, stillRunning = false) {
 		super("SqlSessionStorage: a claim waited past its bound for a lock of this store's own lease", { cause });
+		this.stillRunning = stillRunning;
 	}
 }
 /** The cause of a refusal by the session's advisory lock, whose try gives no error of its own. */
 const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
+/** The cause of a write's refusal when a claim statement it waited for had not answered by the end of its wait. */
+const CLAIM_STILL_RUNNING = "the claim's statement was still running when the write's lease wait ended";
 
 /**
  * `work`'s outcome, or `"timeout"` once `ms` passed without one: the caller
@@ -1478,6 +1485,39 @@ function withinBound(work: Promise<void>, ms: number): Promise<"done" | "timeout
 			reject(err);
 		},
 	);
+	return promise;
+}
+/** How often a write that waits for a claim statement schedules a read of its wait's end ({@link settledBy}). */
+const CLAIM_WAIT_POLL_MS = 50;
+
+/**
+ * Whether `work` settled, either way, by `end()`: a `performance.now()` time, read again by a timer scheduled every
+ * {@link CLAIM_WAIT_POLL_MS} while the wait goes on (a busy event loop runs it later), and when `work` settles. Only an
+ * earlier end counts: one that moves later does not extend the wait. An outcome the event loop hands over after the
+ * end, before the timer fires, is too late as well. The timer never keeps the process alive, and `work` runs on past
+ * the end.
+ */
+function settledBy(work: Promise<unknown>, end: () => number): Promise<boolean> {
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	let until = end();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const look = (): void => {
+		until = Math.min(until, end());
+		const left = until - performance.now();
+		if (left <= 0) {
+			resolve(false);
+			return;
+		}
+		timer = setTimeout(look, Math.min(left, CLAIM_WAIT_POLL_MS));
+		timer.unref();
+	};
+	const settled = (): void => {
+		clearTimeout(timer);
+		until = Math.min(until, end());
+		resolve(performance.now() <= until);
+	};
+	work.then(settled, settled);
+	look();
 	return promise;
 }
 /** Bytes of a session's head a claim reads to check that the path still holds that session. */
@@ -4362,7 +4402,10 @@ function takeSqlWriterSlot(
 interface LeaseFence {
 	readonly claim: LeaseClaim | undefined;
 	readonly sessionId: string;
+	/** The first of the write's paths under this lease, which a refusal names. */
 	readonly file: string;
+	/** Every path of the write under this lease, in the write's order: a bound on any of them ends its wait. */
+	readonly files: readonly string[];
 	/** `performance.now()` when the write began: its waits for the lease end one expiry later. */
 	readonly startedAt: number;
 }
@@ -4422,6 +4465,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#leaseSweeping = false;
 	/** By session file, when a write to it stops waiting for its claim (see {@link boundLeaseWait}). */
 	readonly #leaseWaitBounds = new Map<string, number>();
+	/** The end of each write's lease wait, by the fences it passes (see {@link #waitEnd}). */
+	readonly #waitEnds = new WeakMap<readonly LeaseFence[], () => number>();
 	/** How this MySQL-family server bounds a lease row's lock wait (see {@link MysqlLockForm}); set at start-up. */
 	#mysqlLocks: MysqlLockForm | undefined;
 	/** The version a MySQL-family server reported at start-up, as a refusal names it. */
@@ -5101,11 +5146,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Whether `claim` holds its session, running its claim statement first when it has not answered. A statement started
-	 * here waits for a lock no later than `until`.
+	 * Whether `claim` holds its session, running its claim statement first when it has not answered. Given `waitEnd`,
+	 * the end of a write's wait for its claims ({@link #waitEnd}), the write waits for the statement no later than
+	 * that end, for one it starts here too. Such a statement waits for locks no later than the end read then (`until`,
+	 * see {@link #runClaim}), but its other steps are not bounded by it (its read of the session's head, a pool
+	 * connection, the read of the lease row after a lock timeout, and on MySQL 8 the insert of a new lease row). One
+	 * already running (started by the claim, or by an earlier write under another end) is not waited for at all once the
+	 * end has passed. An answer the statement gives after the end, a failure as well as a success, is too late too. Then
+	 * the statement goes on within its own bounds, and this throws {@link OwnLeaseLocked}, which refuses a write as a
+	 * lease check that timed out. A failure the statement gives by the end is the write's own. The end is read again
+	 * while the write waits ({@link settledBy}): a bound its session sets meanwhile ({@link boundLeaseWait}) that ends
+	 * the wait sooner ends it then, once the next read sees it. A write whose end has passed before it would start a
+	 * statement has no wait left, as a session's send after the end of its retry, whose failure the session reported:
+	 * the statement it starts makes no lock wait, and the write waits for its answer, as it always did.
 	 */
-	#ensureClaimed(claim: LeaseClaim, until = Number.POSITIVE_INFINITY): Promise<boolean> {
+	#ensureClaimed(claim: LeaseClaim, waitEnd?: () => number): Promise<boolean> {
 		if (claim.state !== "pending") return Promise.resolve(claim.state === "held");
+		const until = waitEnd?.() ?? Number.POSITIVE_INFINITY;
+		const late = performance.now() >= until;
+		if (claim.attempt && waitEnd === undefined && late) { // MUTANT: no refusal once the end has passed
+			return Promise.reject(new OwnLeaseLocked(new Error(CLAIM_STILL_RUNNING), true));
+		}
 		claim.attempt ??= this.#runClaim(claim, until).then(
 			held => {
 				if (claim.state === "pending") {
@@ -5120,7 +5181,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			},
 		);
-		return claim.attempt;
+		const attempt = claim.attempt;
+		return attempt; // MUTANT: a claim statement is joined with no bound
+		// Either outcome ends the wait: a failure is handed over below, with its own error, when it came in time.
+		return settledBy(attempt, waitEnd).then(inTime => {
+			if (!inTime) throw new OwnLeaseLocked(new Error(CLAIM_STILL_RUNNING), true);
+			return attempt;
+		});
 	}
 
 	/**
@@ -5554,16 +5621,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its own path, not the absolute one it resolves to), else the session the
 	 * path belongs to by its name (see {@link sessionLeaseId}), which this
 	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease. `startedAt` is the write's start, which
-	 * bounds the claims' wait ({@link #awaitClaims}).
+	 * artifact) is under no lease. Each fence keeps every path of `files` under
+	 * its lease, whose bounds all end the wait ({@link #claimWaitEnd}), and names
+	 * the first. `startedAt` is the write's start, which bounds the claims' wait
+	 * ({@link #awaitClaims}).
 	 */
 	#fencesOf(files: readonly string[], startedAt = performance.now()): LeaseFence[] {
 		const fences: LeaseFence[] = [];
+		const paths = new Map<string, string[]>();
 		for (const file of files) {
 			const claim = this.#leasedPaths.get(file);
 			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
-			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
-			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file, startedAt });
+			if (sessionId === undefined) continue;
+			const under = paths.get(sessionId);
+			if (under) {
+				if (!under.includes(file)) under.push(file);
+				continue;
+			}
+			const first = [file];
+			paths.set(sessionId, first);
+			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file, files: first, startedAt });
 		}
 		return fences;
 	}
@@ -5573,33 +5650,39 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * a claim another holder has; then, while a claim is lapsed (its last
 	 * answered heartbeat too old to prove it), wait for the next one to be
 	 * answered. The lapse wait ends one expiry after the write's start, or at
-	 * the bound its session set ({@link boundLeaseWait}); a claim statement
+	 * the bound its session set ({@link boundLeaseWait}), whichever of the
+	 * write's paths ends soonest ({@link #waitEnd}); a claim statement
 	 * this write starts gets that deadline for its lock waits, bounded as
 	 * {@link #runClaim} bounds them (on MySQL 8 a new lease row's insert can
-	 * wait past it), and one already running when the write comes (started by
-	 * the claim or by an earlier write) is waited for until it answers, within
-	 * its own bounds. A longer wait would hold the write for an outage; past
-	 * it a held claim's write runs, and the lease row it checks decides, while
-	 * a claim still unanswered behind a lock of this store's own lease refuses
-	 * the write as a timed out fence does. On PostgreSQL the write of a lapsed
-	 * claim confirms it first, after either end of that wait (see
+	 * wait past it), and the write waits for it, as for one already running
+	 * when the write comes (started by the claim or by an earlier write), until
+	 * that deadline, past which it goes on within its own bounds. A bound the
+	 * session sets while the write waits ends that wait when it is sooner
+	 * ({@link #ensureClaimed}). A longer wait would hold the
+	 * write for an outage; past it a held claim's write runs, and the lease row
+	 * it checks decides, while a claim still unanswered (behind a lock of this
+	 * store's own lease, or in a statement still running) refuses the write as
+	 * a timed out fence does. On PostgreSQL the write of a lapsed claim
+	 * confirms it first, after either end of that wait (see
 	 * {@link #confirmClaim}), and is refused the same way while it cannot.
+	 * Before all that it waits, until the same end, for the statements
+	 * already running for the claims after one it cannot decide at once
+	 * ({@link #awaitRunning}): on PostgreSQL such a statement holds a pool
+	 * connection, which the confirmation of an earlier lapsed claim waits for.
 	 */
 	async #awaitClaims(fences: readonly LeaseFence[]): Promise<void> {
+		const end = this.#waitEnd(fences);
+		await this.#awaitRunning(fences);
 		for (const fence of fences) {
-			const { claim, file, startedAt } = fence;
+			const { claim, file } = fence;
 			if (!claim) continue;
-			const until = Math.min(
-				startedAt + this.#expiryMs,
-				this.#leaseWaitBounds.get(file) ?? Number.POSITIVE_INFINITY,
-			);
 			const refuseLocked = (err: unknown): never => {
-				throw err instanceof OwnLeaseLocked ? this.#fenceTimeout(fence, err.cause) : err;
+				throw err instanceof OwnLeaseLocked ? this.#fenceTimeout(fence, err.cause, err.stillRunning) : err;
 			};
-			const held = await this.#ensureClaimed(claim, until).catch(refuseLocked);
+			const held = await this.#ensureClaimed(claim, end).catch(refuseLocked);
 			if (!held) throw new SessionLeaseLostError(file, claim.sessionId);
 			if (this.#gate !== "row") continue;
-			while (claim.state === "held" && performance.now() > claim.validUntil && performance.now() < until) {
+			while (claim.state === "held" && performance.now() > claim.validUntil && performance.now() < end()) {
 				await Bun.sleep(LAPSE_POLL_MS);
 			}
 			if (claim.state === "held" && this.#needsConfirming(claim)) {
@@ -5657,9 +5740,115 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		else this.#leaseWaitBounds.set(file, until);
 	}
 
-	/** A write's refusal by a lease check that waited past its bound: under a claim, `SessionManager` sends it again. */
-	#fenceTimeout({ claim, sessionId, file, startedAt }: LeaseFence, cause: unknown): SessionLeaseFenceTimeoutError {
-		return new SessionLeaseFenceTimeoutError(file, sessionId, cause, claim && startedAt + this.#expiryMs);
+	/**
+	 * The end of a write's wait for `fence`'s claim: one expiry after the write's start, or the bound its session set on
+	 * any of the write's paths under that lease ({@link boundLeaseWait}), whichever is sooner.
+	 */
+	#claimWaitEnd({ files, startedAt }: LeaseFence): number {
+		let end = startedAt + this.#expiryMs;
+		for (const file of files) end = Math.min(end, this.#leaseWaitBounds.get(file) ?? Number.POSITIVE_INFINITY);
+		return end;
+	}
+
+	/**
+	 * The end of a write's wait for the claims of `fences`, a `performance.now()` time: the soonest of their ends
+	 * ({@link #claimWaitEnd}), as the write writes each of their paths. It is read again while the write waits, so a
+	 * bound set meanwhile counts, and the soonest end read stays the end, so a bound cleared meanwhile does not move it
+	 * later. Every wait of the write that passes the same `fences` shares it.
+	 */
+	#waitEnd(fences: readonly LeaseFence[]): () => number {
+		let end = this.#waitEnds.get(fences);
+		if (!end) {
+			let soonest = Number.POSITIVE_INFINITY;
+			end = () => {
+				for (const fence of fences) soonest = Math.min(soonest, this.#claimWaitEnd(fence));
+				return soonest;
+			};
+			this.#waitEnds.set(fences, end);
+		}
+		return end;
+	}
+
+	/**
+	 * {@link SessionStorageBackend.awaitPendingClaims}: {@link #awaitRunning} for a write of `files` starting now.
+	 */
+	async awaitPendingClaims(files: readonly string[]): Promise<void> {
+		await this.#awaitRunning(this.#fencesOf(files));
+	}
+
+	/**
+	 * The part of {@link #awaitClaims} that waits for claim statements already running, for the write that `fences`
+	 * fence, until its end ({@link #waitEnd}). In that check's order of the claims and with its outcomes, it decides
+	 * each claim it can: a claim lost refuses the write, a statement's failure refuses it with the statement's error,
+	 * and the end refuses it as a lease check that timed out. It starts no statement, so it decides no claim after one
+	 * with none running, or one whose lapse that check waits for. It still waits until the end for the statements
+	 * already running for the claims after that one, as such a statement can hold the pool connection that the write's
+	 * own reads need, and that check's confirmation of a lapsed claim too, and leaves their outcomes to the check. When
+	 * the end passes before one of them answers, a claim before it that is lost by then refuses the write, as the check
+	 * would; else the write is refused as that claim's lease check that timed out.
+	 */
+	async #awaitRunning(fences: readonly LeaseFence[]): Promise<void> {
+		const end = this.#waitEnd(fences);
+		let deciding = true;
+		for (const [at, fence] of fences.entries()) {
+			const { claim, file } = fence;
+			if (!claim) continue;
+			if (!deciding) {
+				const running = claim.state === "pending" ? claim.attempt : undefined;
+				if (!running || (await settledBy(running, end))) continue;
+				for (const before of fences.slice(0, at)) {
+					if (before.claim?.state === "lost") throw new SessionLeaseLostError(before.file, before.claim.sessionId);
+				}
+				throw this.#fenceTimeout(fence, new Error(CLAIM_STILL_RUNNING), true);
+			}
+			if (claim.state === "pending" && !claim.attempt) {
+				deciding = false;
+				continue;
+			}
+			const held = await this.#ensureClaimed(claim, end).catch((err: unknown) => {
+				throw err instanceof OwnLeaseLocked ? this.#fenceTimeout(fence, err.cause, err.stillRunning) : err;
+			});
+			if (!held) throw new SessionLeaseLostError(file, claim.sessionId);
+			const lapseAhead =
+				claim.state !== "held" || performance.now() > claim.validUntil || this.#needsConfirming(claim);
+			if (this.#gate === "row" && lapseAhead) deciding = false;
+		}
+	}
+
+	/**
+	 * {@link SessionStorageBackend.awaitWriteTurn}: wait for `turn`, the turn of a write of `files` behind the writes
+	 * ahead of it, until that write's end ({@link #waitEnd}), and past it for as long as no claim statement runs for a
+	 * path in `queue`. Such a statement, which a write ahead can wait for until its own later end, then refuses the write
+	 * as a lease check that timed out, naming that claim's session; the writes ahead go on.
+	 */
+	async awaitWriteTurn(files: readonly string[], queue: readonly string[], turn: Promise<void>): Promise<void> {
+		const fences = this.#fencesOf(files);
+		if (await settledBy(turn, this.#waitEnd(fences))) return;
+		for (;;) {
+			const running = this.#fencesOf(queue).find(({ claim }) => claim?.state === "pending" && claim.attempt);
+			const own = running && (fences.find(({ sessionId }) => sessionId === running.sessionId) ?? fences[0]);
+			if (running && own) {
+				throw this.#fenceTimeout({ ...own, sessionId: running.sessionId }, new Error(CLAIM_STILL_RUNNING), true);
+			}
+			if (await settledBy(turn, () => performance.now() + CLAIM_WAIT_POLL_MS)) return;
+		}
+	}
+
+	/**
+	 * A write's refusal by a lease check that waited past its bound: under a claim, `SessionManager` sends it again.
+	 * `stillRunning`: it waited for a claim statement that had not answered, not for a lock it saw, and says so.
+	 */
+	#fenceTimeout(
+		{ claim, sessionId, file, startedAt }: LeaseFence,
+		cause: unknown,
+		stillRunning = false,
+	): SessionLeaseFenceTimeoutError {
+		const retryUntil = claim && startedAt + this.#expiryMs;
+		if (!stillRunning) return new SessionLeaseFenceTimeoutError(file, sessionId, cause, retryUntil);
+		const message =
+			`The claim of session ${sessionId} was still being made when the write's lease wait ended, so the write ` +
+			`to ${file} was refused. Nothing was written.`;
+		return new SessionLeaseFenceTimeoutError(file, sessionId, cause, retryUntil, message);
 	}
 
 	/**
@@ -7510,11 +7699,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		expectedSize?: number | null,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
+		// A claim whose statement has not answered is waited for first, within this write's lease wait: the blob land
+		// below needs pool connections, and on PostgreSQL the claim's statement holds one while it waits for a lock.
+		const fences = this.#fencesOf([path]);
+		await this.#awaitRunning(fences);
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(content);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
 		// PostgreSQL: the stored parts at the session's end that this content leaves as they are stay (see
@@ -7561,7 +7753,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that timed out is the write's last: the removal after it makes none.
 	 *
 	 * On PostgreSQL, given `again`, which yields the same bytes as `chunks`
-	 * from a pass of its own, the write first reads the session's stored
+	 * from a pass of its own, the write, once it has waited for its claims
+	 * ({@link #awaitClaims}), reads the session's stored
 	 * layout and the body from `again`, to find the stored parts at the
 	 * session's end that the body leaves as they are ({@link #keptRun}). Only
 	 * the bytes before them are staged; the swap keeps those parts, moved by
@@ -7587,12 +7780,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// A write that creates the session is part of opening it (see pgTransactionLane): its staging, its swap
 		// and its cleanup alike.
 		const lane = expectedSize === null ? "interactive" : undefined;
+		// Whether a transaction of this write began: before one, nothing is staged.
+		let begun = false;
 		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
 			await this.#awaitClaims(fences);
+			begun = true;
 			await this.#fencedTransaction("writeFullStream", fences, work, lane);
 		};
 		let landed = false;
 		try {
+			// As in writeFull, a claim that has not answered is waited for before the layout read below: that read
+			// needs a pool connection, which on PostgreSQL the claim's statement holds while it waits for a lock.
+			await this.#awaitClaims(fences);
 			// PostgreSQL: the kept parts, and the SHA-256 of the body as the pass over `again` that found them read it.
 			let body: string | undefined;
 			const kept =
@@ -7679,6 +7878,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}),
 			);
 		} catch (err) {
+			// Before a transaction of this write began nothing was staged, and nothing is removed: a cleanup would check
+			// the claims again, and could start a claim's statement that the caller's read after this failure waits for.
+			if (!begun) throw err;
 			const removeStaged = (transaction: SqlSessionStorageTransaction) => this.#deleteParts(transaction, staging);
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
@@ -7897,11 +8099,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
+		// As in writeFull, a claim whose statement has not answered is waited for before the blobs land.
+		const fences = this.#fencesOf([path]);
+		await this.#awaitRunning(fences);
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(line);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		await this.#withBlobRefs(named, allowGone =>
 			this.#appendTransaction("append", fences, async transaction => {
@@ -8598,11 +8802,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
 	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
+		// As in append, a claim whose statement has not answered is waited for before the blobs land.
+		const fences = this.#fencesOf([path]);
+		await this.#awaitRunning(fences);
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		let len = 0;
 		for (const line of lines) len += Buffer.byteLength(line, "utf8");
@@ -8716,7 +8922,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// takes its fences before any session row, as every other write does (a claim, a heartbeat and the lease sweep
 		// lock lease rows alone), and waits for a claim of this store's before its transaction, never while it holds a
 		// row (#awaitClaims: a claim statement it starts gets the delete's deadline, counted from its start, for its
-		// lock waits, as #runClaim bounds them; one already running keeps its own bounds). A directory that gains a
+		// lock waits, as #runClaim bounds them; one already running is waited for until then). A directory that gains a
 		// session under a new lease before every one of WRITE_ATTEMPTS attempts refuses the delete, as a lease check
 		// that could not finish, with a message that says so.
 		const startedAt = performance.now();
