@@ -4550,10 +4550,6 @@ fn zsh_noexec_skip(vp: &mut Vproc, unit: &Unit, at: usize, end: usize, complex: 
 				// process substitutions (parse.c:1882).
 				Opcode::Exec => unit.cmds.get(op.a as usize).is_some_and(|cmd| {
 					cmd.redirs.is_some()
-						|| cmd
-							.assigns
-							.iter()
-							.any(|a| matches!(a.value, crate::bash::ir::AssignVal::Array(_)))
 						|| unit
 							.lists
 							.get(cmd.words as usize)
