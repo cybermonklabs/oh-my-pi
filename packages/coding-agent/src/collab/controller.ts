@@ -139,11 +139,12 @@ export class CollabController {
 		// A write that finds the session file open in another omp process (or
 		// replaced/contested on disk) moves the session to a sibling file under a
 		// new id without an AgentSession transition; rotate the room for it too.
-		// Moves replayed at subscription predate every room this controller hosts.
+		// Moves replayed at subscription predate every room this controller hosts. A damaged file the session saves
+		// again under its id (`from` is `to`) moves nothing.
 		if (this.#unsubscribeSessionMove) return;
 		let live = false;
-		this.#unsubscribeSessionMove = this.#ctx.sessionManager.onPersistenceNotice(() => {
-			if (live) this.#onSessionChanged();
+		this.#unsubscribeSessionMove = this.#ctx.sessionManager.onPersistenceNotice(notice => {
+			if (live && notice.from !== notice.to) this.#onSessionChanged();
 		});
 		live = true;
 	}

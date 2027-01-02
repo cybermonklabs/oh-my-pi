@@ -368,6 +368,13 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/**
+ * Reads a close makes of a session file whose read-back got no answer ({@link SessionManager.close}) before it leaves the
+ * file: the close is the last read this process makes, and a store that did not answer once often answers the next read.
+ */
+const CLOSE_READ_ATTEMPTS = 3;
+/** The pause before a close's second read of such a file; each later read waits that much longer again. */
+const CLOSE_READ_RETRY_MS = 100;
 /** The pause between two sends of a write that a lock of the session's lease row refused (see {@link LeaseLockWait}). */
 const LOCK_RESEND_MS = 250;
 
@@ -2585,6 +2592,44 @@ function transcriptByteChunksSync(filePath: string, storage: SessionStorage): It
 	return undefined;
 }
 
+/** The bytes one read of a stored transcript gave, copied out of the reader's buffers, and how many there are. */
+interface StoredCopy {
+	chunks: Uint8Array[];
+	size: number;
+}
+
+/** {@link StoredCopy} of the stored transcript at `filePath` from one synchronous read; see {@link transcriptByteChunksSync}. */
+function readStoredCopySync(filePath: string, storage: SessionStorage): StoredCopy | undefined {
+	const chunks = transcriptByteChunksSync(filePath, storage);
+	if (!chunks) return undefined;
+	const copy: StoredCopy = { chunks: [], size: 0 };
+	for (const chunk of chunks) {
+		// A file reader hands each window in one reused Buffer, whose slice() is a view of it: copy the bytes out.
+		copy.chunks.push(new Uint8Array(chunk));
+		copy.size += chunk.byteLength;
+	}
+	return copy;
+}
+
+/** {@link StoredCopy} of the stored transcript at `filePath` from one read of its stored bytes ({@link storedTranscriptChunks}). */
+async function readStoredCopy(filePath: string, storage: SessionStorage): Promise<StoredCopy> {
+	const copy: StoredCopy = { chunks: [], size: 0 };
+	for await (const item of storedTranscriptChunks(filePath, storage)) {
+		if (!(item instanceof Uint8Array)) continue;
+		copy.chunks.push(new Uint8Array(item));
+		copy.size += item.byteLength;
+	}
+	return copy;
+}
+
+/**
+ * Where the bytes of a session file that held no session header are kept, beside it: its name with
+ * `.damaged-<time>` after it, which ends in no `.jsonl`, so no listing reads it as a session.
+ */
+function damagedCopyPath(sessionFile: string): string {
+	return `${sessionFile}.damaged-${fileSafeTimestamp(nowIso())}`;
+}
+
 /**
  * {@link textRangeWindows}, then the same windows read again and compared by
  * SHA-256 with what was yielded: a storage that reads by range holds nothing
@@ -2786,25 +2831,37 @@ function errorCodesIn(error: unknown, depth: number): string[] {
 }
 
 /**
- * This session moved to a new file and keeps saving there. Not a failure:
- * nothing is latched. Delivered through {@link SessionManager.onPersistenceNotice}.
+ * This session moved to a new file and keeps saving there, or kept its file and id and saves its whole transcript
+ * there (`"damaged"`). Not a failure: nothing is latched. Delivered through {@link SessionManager.onPersistenceNotice}.
  */
 export interface SessionPersistenceNotice {
 	/**
 	 * `"open-elsewhere"`: another live omp process wrote `from` first and still
 	 * has it open, so this process saves its entries elsewhere instead of mixing
-	 * them into that file. `"replaced"`: `from` changed on disk and no longer
-	 * reads as this session's journal, or a close could not read it, so it is
-	 * left untouched. `"contested"`: a writer without the ownership lease kept
+	 * them into that file. `"replaced"`: `from` now holds another session's
+	 * journal (its first record is another session's header), or a path this
+	 * session cannot write (a directory, or a path under a file), so it is left
+	 * untouched. `"contested"`: a writer without the ownership lease kept
 	 * changing `from` through every read-back-and-retry pass, so this session
-	 * stops racing it.
+	 * stops racing it. `"damaged"`: a read-back found no session header in `from`
+	 * (no record at all, or a first record that is not a session's header): its
+	 * bytes are copied to `keptCopy`, and the session keeps its id and saves its
+	 * whole transcript to `from`, which is also `to`.
 	 */
-	reason: "open-elsewhere" | "replaced" | "contested";
+	reason: "open-elsewhere" | "replaced" | "contested" | "damaged";
 	/** The session file this session was saving to. */
 	from: string;
-	/** The fresh sibling it saves to from now on: same directory, a new session id whose `parentSession` is the old one. */
+	/**
+	 * The file it saves to from now on: for a move, a fresh sibling in the same directory under a new session id whose
+	 * `parentSession` is the old one; for `"damaged"`, `from` itself, under the same id.
+	 */
 	to: string;
+	/** For `"damaged"`: where the bytes the read-back found are kept, beside `from`, under a name no listing reads as a session. */
+	keptCopy?: string;
 }
+
+/** Why a session leaves its file: every {@link SessionPersistenceNotice} reason but `"damaged"`, which keeps it. */
+export type SessionMoveReason = Exclude<SessionPersistenceNotice["reason"], "damaged">;
 
 /** The transcript is readable; these artifact sources remain protected until recovery completes. */
 export interface SessionArchiveRestoreNotice {
@@ -2829,7 +2886,7 @@ type SessionStorageWarningOptions = { includeArchive?: boolean; includeColdStore
 export class SessionExclusiveStopError extends Error {
 	constructor(
 		readonly sessionId: string,
-		readonly reason: SessionPersistenceNotice["reason"],
+		readonly reason: SessionMoveReason,
 		readonly why: string,
 		consequence = "the entries its storage does not hold are not saved",
 	) {
@@ -3477,6 +3534,8 @@ export class SessionManager {
 	 * write, flush or close reads it again.
 	 */
 	#unreadFile: string | undefined;
+	/** The last read failure {@link #noteUnreadFile} wrote to the log, so a failure that repeats at each write says so once. */
+	#unreadFileSaid: string | undefined;
 	/**
 	 * The session file while a reload that read another session in it settles. Its size can be the one this manager
 	 * expects, so nothing else keeps a write out of that session: one now goes to a sibling.
@@ -3696,6 +3755,7 @@ export class SessionManager {
 		this.#diskFailureLogged = false;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
+		this.#unreadFileSaid = undefined;
 		this.#endLockWait();
 		if (!this.#heldBasis) this.#leaveUnsent(end === "stored" ? "stored" : undefined);
 		if (end !== "stored" || !told || this.#diskFailureLeftUnstored) return;
@@ -4051,7 +4111,14 @@ export class SessionManager {
 	}
 
 	#notifyPersistenceNotice(notice: SessionPersistenceNotice): void {
-		logger.warn("Session moved to a new file", { ...notice });
+		if (notice.reason === "damaged") {
+			logger.error("Session file held no session header: kept a copy of it and saving the whole transcript there", {
+				...notice,
+				sessionId: this.#sessionId,
+			});
+		} else {
+			logger.warn("Session moved to a new file", { ...notice });
+		}
 		this.#persistenceNotices.push(notice);
 		for (const [observer] of this.#persistenceNoticeCallbacks) this.#invokePersistenceObserver(observer, notice);
 	}
@@ -4725,7 +4792,7 @@ export class SessionManager {
 	 * process ends, a flush or close that finds an entry storage does not
 	 * hold rejects with the stop instead of reporting it saved.
 	 */
-	#stopExclusive(reason: SessionPersistenceNotice["reason"], detail: ExclusiveStopDetail): void {
+	#stopExclusive(reason: SessionMoveReason, detail: ExclusiveStopDetail): void {
 		if (this.#exclusiveStop) return;
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
@@ -4963,7 +5030,10 @@ export class SessionManager {
 	 * count its malformed records and the bytes it read (`bytes()`: the stored
 	 * size once it read the whole transcript). `found()` is `undefined` when the
 	 * transcript is not this session's journal (its first entry is not this
-	 * session's header), and the visit stops there. `at` is where they go in
+	 * session's header), and the visit stops there; `holdsAnotherSession()` then
+	 * tells whether that first entry is another session's header, the one case
+	 * in which the file is another session's and not a damaged one of this
+	 * session's. `at` is where they go in
 	 * `#entries` to keep the file's order: after the last entry both hold, so
 	 * this manager's entries the file lacks still follow them.
 	 * `extendsFrontier` reports that the file is this manager's first
@@ -4977,8 +5047,10 @@ export class SessionManager {
 		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk">;
 		bytes: () => number;
 		found: () => ForeignEntries | undefined;
+		holdsAnotherSession: () => boolean;
 	} {
 		let ownJournal: boolean | undefined;
+		let anotherSession = false;
 		let malformedRecords = 0;
 		let bytes = 0;
 		let sharedInOrder = true;
@@ -4998,6 +5070,7 @@ export class SessionManager {
 			visit: raw => {
 				if (ownJournal === undefined) {
 					ownJournal = raw.type === "session" && raw.id === this.#sessionId;
+					anotherSession = raw.type === "session" && typeof raw.id === "string" && !ownJournal;
 					return ownJournal;
 				}
 				const entry = raw as SessionEntry;
@@ -5042,6 +5115,7 @@ export class SessionManager {
 				},
 			},
 			bytes: () => bytes,
+			holdsAnotherSession: () => anotherSession,
 			found: () => {
 				if (!ownJournal) return undefined;
 				for (const { entry, loaded, base } of patchTargets.splice(0)) {
@@ -5136,6 +5210,7 @@ export class SessionManager {
 		this.#renoteEntries();
 		this.#expectFile(diskSize, identity);
 		this.#unreadFile = undefined;
+		this.#unreadFileSaid = undefined;
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
 		const hydrated: SessionEntry[] = [];
@@ -5462,8 +5537,10 @@ export class SessionManager {
 	 * bounded windows parsed as they arrive, so the transcript is not held
 	 * whole; a storage with only `readTextSync` gives its whole text at once
 	 * (see `transcriptByteChunksSync`). A deleted file is recreated; a file that
-	 * no longer reads as this session is left untouched and the session moves
-	 * to a sibling. A read that another writer's full write changed between
+	 * now holds another session's journal is left untouched and the session
+	 * moves to a sibling; a file that holds no session header is read once
+	 * more, whole, and kept as this session's damaged journal
+	 * ({@link #takeDamagedFile}). A read that another writer's full write changed between
 	 * two windows (`SessionReadConflictError`, see {@link checkedTextRangeWindows})
 	 * is read again from the start, at most {@link MAX_WRITE_CONFLICT_RECOVERIES}
 	 * reads in all as {@link #recoverFromWriteConflict} does, then the session
@@ -5477,19 +5554,27 @@ export class SessionManager {
 	 *
 	 * Returns the path to retry, or `undefined` to report the conflict as before.
 	 * A read that got no answer ({@link #readUnanswered}) is thrown, and the
-	 * session stays at the file ({@link #unreadFile}).
+	 * session stays at the file ({@link #noteUnreadFile}).
 	 */
 	#recoverFromWriteConflictSync(error: unknown, recoveries: number): string | undefined {
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
+		let keep = false;
 		for (let reads = 1; ; reads++) {
 			const identity = sessionFileIdentity(this.#storage, contested);
-			const chunks = transcriptByteChunksSync(contested, this.#storage);
-			if (!chunks) return undefined;
 			const scan = this.#foreignEntryScan();
+			let copy: StoredCopy | undefined;
 			try {
-				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
+				if (keep) {
+					copy = readStoredCopySync(contested, this.#storage);
+					if (!copy) return undefined;
+					visitEntriesFromChunksSync(copy.chunks, scan.visit, scan.options);
+				} else {
+					const chunks = transcriptByteChunksSync(contested, this.#storage);
+					if (!chunks) return undefined;
+					visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
+				}
 			} catch (readError) {
 				if (readError instanceof SessionReadConflictError) {
 					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
@@ -5497,7 +5582,7 @@ export class SessionManager {
 				}
 				if (!isEnoent(readError)) {
 					if (!this.#readUnanswered(readError)) return this.#moveOffSessionFile("replaced");
-					this.#unreadFile = contested;
+					this.#noteUnreadFile(contested, readError);
 					throw readError;
 				}
 				this.#unreadFile = undefined;
@@ -5507,7 +5592,24 @@ export class SessionManager {
 				return contested;
 			}
 			const found = scan.found();
-			if (!found) return this.#moveOffSessionFile("replaced");
+			if (!found) {
+				if (scan.holdsAnotherSession()) return this.#moveOffSessionFile("replaced");
+				// Read it once more, whole, and decide on that read: it holds the bytes the copy keeps.
+				if (!copy) {
+					keep = true;
+					continue;
+				}
+				if (this.#keepsStored()) throw new SessionWriteConflictError(contested, this.#expectedDiskSize, null);
+				const keptCopy = damagedCopyPath(contested);
+				try {
+					this.#storage.writeTextSync(keptCopy, Buffer.concat(copy.chunks).toString("utf8"));
+				} catch (writeError) {
+					this.#noteUnreadFile(contested, writeError);
+					throw writeError;
+				}
+				this.#takeDamagedFile(contested, keptCopy, copy.size, identity);
+				return contested;
+			}
 			resolveBlobRefsInEntriesSync(
 				[...found.foreign, ...(found.changed ?? []).map(each => each.stored)],
 				this.#blobs,
@@ -5553,13 +5655,53 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether `error`, a session file's failed read, says nothing of the file: a store that writes to a server (one that
-	 * defers its publishes) may not have answered whatever it threw, and any other store says so by an outage. A path
-	 * that holds a directory or lies under a file is an answer: no session is there.
+	 * Whether `error`, a session file's failed read, says nothing of the file: every failure but one that found a
+	 * directory at the path or a file above it, which says no session can be there. An outage, a store that did not
+	 * answer, too many open files, an I/O error, a cut read or a refused permission all leave the file as it may be:
+	 * the session keeps its id and reads it again ({@link #noteUnreadFile}).
 	 */
 	#readUnanswered(error: unknown): boolean {
-		if (isEisdir(error) || isEnotdir(error)) return false;
-		return this.#storage.defersSyncPublish === true || isSessionStoreOutage(error);
+		return !isEisdir(error) && !isEnotdir(error);
+	}
+
+	/**
+	 * Stay at `file`, which a recovery could not read or whose kept copy it could not write, and say why in the log,
+	 * once until the failure changes: the next write, flush or close reads it again ({@link #unreadFile}).
+	 */
+	#noteUnreadFile(file: string, error: unknown): void {
+		this.#unreadFile = file;
+		const failure = toError(error);
+		const codes = errorCodesIn(error, 0);
+		const said = `${file}\0${codes.join(",")}\0${failure.message}`;
+		if (this.#unreadFileSaid === said) return;
+		this.#unreadFileSaid = said;
+		logger.warn(
+			"Could not read a session file back after a write conflict; the session keeps its id and reads it again",
+			{
+				sessionFile: file,
+				sessionId: this.#sessionId,
+				code: codes[0],
+				error: failure.message,
+			},
+		);
+	}
+
+	/**
+	 * Take `file`, whose read-back found no session header (no record, or a first record that is not a session's
+	 * header), as this session's damaged journal: its `size` stored bytes, already kept at `keptCopy`, are what the
+	 * retry's whole publish of this session's transcript replaces, under this session's id. That publish is checked
+	 * against `size` and `identity`, so a writer that changed the file since meets a conflict and the recovery reads the
+	 * file again. Says so loudly: a `"damaged"` notice, and an error in the log.
+	 */
+	#takeDamagedFile(file: string, keptCopy: string, size: number, identity: string | undefined): void {
+		this.#unreadFile = undefined;
+		this.#unreadFileSaid = undefined;
+		this.#expectFile(size, identity);
+		this.#oversizedLines = new Set();
+		this.#durable = undefined;
+		this.#fileIsCurrent = false;
+		this.#rewriteRequired = true;
+		this.#notifyPersistenceNotice({ reason: "damaged", from: file, to: file, keptCopy });
 	}
 
 	/** On a store that queues its writes, let this manager's own to `file` settle, then load its stored size again. */
@@ -5571,9 +5713,11 @@ export class SessionManager {
 
 	/**
 	 * Read `contested`, the session file, whole and take what it holds: another writer's entries are kept beside this
-	 * manager's ({@link #adoptForeignEntries}), and its size is the one the next write states. Returns the path to write,
+	 * manager's ({@link #adoptForeignEntries}), and its size is the one the next write states. A file that now holds
+	 * another session's journal is left, and the session moves to a sibling; one that holds no session header is read
+	 * once more, whole, and kept as this session's damaged journal ({@link #takeDamagedFile}). Returns the path to write,
 	 * or `undefined` for a session that stops. A read that got no answer ({@link #readUnanswered}) rejects, and the
-	 * session stays at the file ({@link #unreadFile}).
+	 * session stays at the file ({@link #noteUnreadFile}).
 	 */
 	async #readSessionFileBack(contested: string): Promise<string | undefined> {
 		this.#unreadFile = contested;
@@ -5582,15 +5726,22 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
 		let identity: string | undefined;
+		let found: ForeignEntries | undefined;
+		let copy: StoredCopy | undefined;
+		let keep = false;
 		for (let reads = 1; ; reads++) {
 			identity = sessionFileIdentity(this.#storage, contested);
 			try {
-				await visitEntriesFromFileStream(contested, scan.visit, {
-					...scan.options,
-					storage: this.#storage,
-					throwIfMissing: true,
-				});
-				break;
+				if (keep) {
+					copy = await readStoredCopy(contested, this.#storage);
+					visitEntriesFromChunksSync(copy.chunks, scan.visit, scan.options);
+				} else {
+					await visitEntriesFromFileStream(contested, scan.visit, {
+						...scan.options,
+						storage: this.#storage,
+						throwIfMissing: true,
+					});
+				}
 			} catch (readError) {
 				// A synchronous rewrite during the read already recovered; retry against its result.
 				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
@@ -5609,8 +5760,9 @@ export class SessionManager {
 					continue;
 				}
 				if (!isEnoent(readError)) {
-					if (this.#readUnanswered(readError)) throw readError;
-					return this.#moveOffSessionFile("replaced");
+					if (!this.#readUnanswered(readError)) return this.#moveOffSessionFile("replaced");
+					this.#noteUnreadFile(contested, readError);
+					throw readError;
 				}
 				this.#unreadFile = undefined;
 				this.#expectFile(null);
@@ -5618,10 +5770,30 @@ export class SessionManager {
 				this.#durable = undefined;
 				return contested;
 			}
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+			found = scan.found();
+			if (found || keep || scan.holdsAnotherSession()) break;
+			// No session header: read it once more, whole, and decide on that read, whose bytes the copy keeps.
+			keep = true;
+			scan = this.#foreignEntryScan();
 		}
-		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		const found = scan.found();
-		if (!found) return this.#moveOffSessionFile("replaced");
+		// A file with no session header was read whole into `copy` before the loop ended.
+		if (!found) {
+			if (scan.holdsAnotherSession() || !copy) return this.#moveOffSessionFile("replaced");
+			if (this.#keepsStored()) throw new SessionWriteConflictError(contested, this.#expectedDiskSize, null);
+			const keptCopy = damagedCopyPath(contested);
+			try {
+				await this.#storage.writeText(keptCopy, Buffer.concat(copy.chunks).toString("utf8"));
+			} catch (writeError) {
+				// A recovery a later write or switch overtook leaves the file to that one, as a stale success does.
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+				this.#noteUnreadFile(contested, writeError);
+				throw writeError;
+			}
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+			this.#takeDamagedFile(contested, keptCopy, copy.size, identity);
+			return contested;
+		}
 		await resolveBlobRefsInEntries(
 			[...found.foreign, ...(found.changed ?? []).map(each => each.stored)],
 			this.#blobs,
@@ -5753,7 +5925,7 @@ export class SessionManager {
 	 * switch that loaded a session another process holds never had it, so nothing of its own is there.
 	 */
 	#moveOffSessionFile(
-		reason: SessionPersistenceNotice["reason"],
+		reason: SessionMoveReason,
 		detail: ExclusiveStopDetail = {},
 		place?: { dir: string; parentSession: string },
 		{ recordLeft = true }: { recordLeft?: boolean } = {},
@@ -11240,7 +11412,7 @@ export class SessionManager {
 	 * {@link #storeAccepted}). A close that rejects while the store refuses
 	 * this session's writes keeps the transcript (see {@link #hold}). A close
 	 * that cannot read a file another writer changed ({@link #unreadFile})
-	 * leaves it and goes on in a sibling, or stops under
+	 * in {@link CLOSE_READ_ATTEMPTS} reads leaves it and goes on in a sibling, or stops under
 	 * `OMP_SESSION_EXCLUSIVE=1` ({@link #moveOffSessionFile}). A close
 	 * that lands takes this session out of that store's queue of refused
 	 * sessions, so a content change it still owes is dropped, then sends the
@@ -11919,13 +12091,25 @@ export class SessionManager {
 			(this.#hasUnsavedEntries() || this.#sealSupersededRewrite || this.#closeOwesPublish);
 		let unreadable = false;
 		if (readsAgain) {
-			await this.#scheduleDiskWork(() => this.#readSessionFileBack(unread)).catch((error: unknown) => {
-				if (this.#sessionFile !== unread || this.#entriesReleased) return;
+			let failure: { error: unknown } | undefined;
+			for (let reads = 1; reads <= CLOSE_READ_ATTEMPTS; reads++) {
+				if (reads > 1) await scheduler.wait(CLOSE_READ_RETRY_MS * (reads - 1));
+				failure = await this.#scheduleDiskWork(() => this.#readSessionFileBack(unread)).then(
+					() => undefined,
+					(error: unknown) => ({ error }),
+				);
+				if (!failure || failure.error instanceof SessionWriteConflictError) break;
+				if (this.#sessionFile !== unread || this.#entriesReleased) break;
+			}
+			if (failure && this.#sessionFile === unread && !this.#entriesReleased) {
+				const { error } = failure;
 				// Nothing reads the file again after a close, and a held send would take the other writer's entries for
 				// what the close left there. A copy the close holds stays: its send appends only what the file lacks.
+				// The process ends after its close, so the sibling carries the transcript on under its new id only for a
+				// later resume; a session that goes on never moves for a read that got no answer (see #readUnanswered).
 				unreadable = this.#appendsOnly() && (this.#waitsForStore() || error instanceof SessionWriteConflictError);
 				if (!unreadable) this.#moveOffSessionFile("replaced");
-			});
+			}
 		}
 		// A deferring backend rejected an append while closing: append the
 		// missing tail again, which needs no full rewrite.

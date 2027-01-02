@@ -81,6 +81,9 @@ export function formatPersistenceNotice(notice: SessionStorageNotice | ColdStore
 			case "contested":
 				message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
 				break;
+			case "damaged":
+				message = `Session ${from} held no session header; its bytes are kept in ${shortenPath(notice.keptCopy ?? "")}. This session keeps its id and saves its whole conversation to ${from} again.`;
+				break;
 		}
 	}
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
