@@ -5,7 +5,9 @@ import {
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { streamSimpleWithPolicy } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { type SendPolicy, SendRefusedError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ResponsesWireEvent, sse, textEvents } from "./fixtures/openai-responses-server";
 import { withEnv } from "./helpers";
@@ -304,5 +306,78 @@ describe("pollOpenAIResponsesResultForCompletion", () => {
 		const { fetch, bodies } = scriptedFetch(status(404));
 		expect(await poll(fetch, { signal: AbortSignal.abort() })).toBeUndefined();
 		expect(bodies).toHaveLength(0);
+	});
+});
+
+describe("a dropped guarded request's resume poll under its send policy", () => {
+	const REFUSAL = "a route that cannot read the run joined";
+
+	/**
+	 * A muse-code turn through `streamSimpleWithPolicy` whose POST drops mid-body, as in {@link runDrop}: the owned
+	 * transport calls the global fetch, which answers the POST with the dying body, the first GET with a 404 and the
+	 * next with the completed result. The policy lets the POST go; with `refuse`, it refuses each later send, as when
+	 * a route that cannot read the run joins while it streams. Counts each ask of the policy, each request and each
+	 * wait.
+	 */
+	async function guardedDrop(refuse: boolean) {
+		const responseId = "resp_resume";
+		let asks = 0;
+		let refusal: SendRefusedError | undefined;
+		const policy: SendPolicy = {
+			admit: () => {
+				asks++;
+				if (refusal) throw refusal;
+				if (refuse && asks > 1) policy.refuse(new SendRefusedError(REFUSAL));
+			},
+			admitCredential: () => {},
+			refuse: error => {
+				refusal ??= error;
+				throw refusal;
+			},
+			refusal: () => refusal,
+		};
+		const requests: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+			const target = input instanceof Request ? input.url : String(input);
+			requests.push(`${init?.method ?? (input instanceof Request ? input.method : "GET")} ${target}`);
+			if (target.endsWith("/responses")) {
+				const body = dyingSseBody(responseId, { completedReasoning: true });
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			}
+			const polls = requests.filter(request => request.startsWith("GET ")).length;
+			return polls === 1 ? status(404)() : ok(completedResult(responseId))();
+		}) as unknown as typeof fetch);
+		const waits: number[] = [];
+		// The stored muse-code credential: the provider's request preparation reads the Model API key from it.
+		const apiKey = JSON.stringify({ oauthAccessToken: "test-token", apiKey: "test-key" });
+		const result = await streamSimpleWithPolicy(policy, bundledModel("muse-code"), context, {
+			apiKey,
+			storeResponses: true,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+		return { result, asks, requests, waits };
+	}
+
+	it("a refused poll rejects at once: no poll is sent, nothing waits, and the turn is not replayed", async () => {
+		const run = await guardedDrop(true);
+		// The POST's ask, then the first poll's, which is refused: no later send asks again.
+		expect(run.asks).toBe(2);
+		expect(run.requests).toEqual(["POST https://api.meta.ai/v1/responses"]);
+		expect(run.waits).toEqual([]);
+		expect(run.result.stopReason).toBe("error");
+		expect(run.result.errorMessage).toContain(REFUSAL);
+	});
+
+	it("control: with no refusal the poll waits out the 404 and adopts the stored result after one POST", async () => {
+		const run = await guardedDrop(false);
+		expect(run.requests).toEqual([
+			"POST https://api.meta.ai/v1/responses",
+			...Array(2).fill("GET https://api.meta.ai/v1/responses/resp_resume"),
+		]);
+		expect(run.asks).toBe(3);
+		expect(run.waits).toHaveLength(1);
+		expect(run.result).toMatchObject({ stopReason: "stop", responseId: "resp_resume" });
 	});
 });

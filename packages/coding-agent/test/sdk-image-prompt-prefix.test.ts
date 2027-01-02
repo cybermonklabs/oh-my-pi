@@ -179,6 +179,17 @@ function captureAnthropicRequests(calls: Reply[] = [], onRequest?: () => void): 
 			// Every request in full: a message thread would send only the turns after an unchanged prefix.
 			(model, context, options) => streamSimple(model, context, { ...options, statefulResponses: false, fetch }),
 			slowMode,
+			// The guarded form of that base, as production pairs streamSimple with its guarded entry (a cache refresh
+			// goes through it): the policy is asked at the send, as the owned transport asks it, then the fake answers.
+			(policy, model, context, options) =>
+				streamSimple(model, context, {
+					...options,
+					statefulResponses: false,
+					fetch: ((input, init) => {
+						policy.admit();
+						return fetch(input, init);
+					}) as typeof fetch,
+				}),
 		),
 	);
 	vi.spyOn(globalThis, "fetch").mockImplementation(

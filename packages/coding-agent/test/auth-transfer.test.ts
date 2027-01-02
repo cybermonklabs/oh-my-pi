@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { type AuthCredential, AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	type AuthExportEntry,
 	AuthTransferError,
@@ -171,4 +171,35 @@ it("lets a login from an alias this omp knows replace one of the account, as bef
 	const result = await importOver([entry(codex, "openai-codex")], [entry(deviceLogin, "openai-codex")]);
 	expect(result.stored).toEqual([entry(deviceLogin, "openai-codex")]);
 	expect(result.summary.skipped).toEqual([]);
+});
+
+it("(P-auth-reimport) re-importing a stored account moves it after the others, for a fresh handle and a fresh pool", async () => {
+	using dir = TempDir.createSync("omp-auth-transfer-");
+	// Two accounts of one provider: an import replaces only the account it names (an API key would replace every key).
+	const first = login;
+	const second: OAuthCredential = { ...other, access: "other-access", refresh: "other-refresh" };
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const reopened = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const storage = new AuthStorage(reopened, { usageProviderResolver: () => undefined });
+	const account = (credential: AuthCredential | undefined) =>
+		credential?.type === "oauth" ? credential.accountId : credential?.type;
+	try {
+		await store.upsertAuthCredential("anthropic", first);
+		await store.upsertAuthCredential("anthropic", second);
+		const ids = store.listAuthCredentials("anthropic").map(row => row.id);
+		expect(ids).toHaveLength(2);
+		const doc = parseAuthExport(JSON.stringify({ version: 1, credentials: [entry(first, "anthropic")] }));
+		expect((await importAuthCredentials(store, doc)).imported).toBe(1);
+		await storage.credentials.reload();
+		const rows = reopened.listAuthCredentials("anthropic");
+		expect({
+			order: rows.map(row => account(row.credential)),
+			ids: rows.map(row => row.id),
+			pool: account(storage.credentials.get("anthropic")),
+			peek: await storage.keys.peek("anthropic"),
+		}).toEqual({ order: ["acct-2", "acct-1"], ids: [ids[1], ids[0]], pool: "acct-2", peek: "other-access" });
+	} finally {
+		store.close();
+		storage.close();
+	}
 });

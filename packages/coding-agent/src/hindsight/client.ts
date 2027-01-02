@@ -10,6 +10,8 @@
 
 import { agentPauseGate, type DispatchHold } from "@oh-my-pi/pi-agent-core";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { isSendRefusal, type SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
+import { ownedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { USER_AGENT, truncate, tryParseJson } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import type { HindsightConfig } from "./config";
@@ -52,6 +54,12 @@ export interface HindsightApiOptions {
 /** Caller cancellation shared by Hindsight request option bags. */
 export interface HindsightRequestOptions {
 	signal?: AbortSignal;
+	/**
+	 * A guarded operation's send policy (a remote compaction attempt's): it admits the request as the last step before
+	 * it goes out, after the /pause hold, and its refusal is thrown as it is. The local client only: it does not cross
+	 * to another thread.
+	 */
+	policy?: SendPolicy;
 }
 
 export interface RecallResult {
@@ -306,6 +314,8 @@ interface RequestOptions {
 	timeoutMs?: number;
 	/** The server answers with work of its models, so `/pause` holds the request. */
 	modelWork?: true;
+	/** Admits the request as its last step ({@link HindsightRequestOptions.policy}); `/pause` holds it first. */
+	policy?: SendPolicy;
 }
 
 /** Public surface of {@link HindsightApi}; a subagent worker holds a remote implementation of main's client. */
@@ -445,6 +455,7 @@ export class HindsightApi implements HindsightClientApi {
 				signal: options?.signal,
 				timeoutMs: this.#recallTimeoutMs,
 				modelWork: true,
+				policy: options?.policy,
 			},
 		);
 	}
@@ -693,16 +704,20 @@ export class HindsightApi implements HindsightClientApi {
 			init.body = JSON.stringify(pruneUndefined(opts.body));
 		}
 
-		// The deadline bounds the server, not a human's /pause, so it starts as the request goes out.
+		// The deadline bounds the server, not a human's /pause, so it starts as the request goes out. Under a send
+		// policy the request goes through the owned fetch, which asks the policy as its last step and follows no
+		// redirect: a redirect cannot send the request's history again without admission.
 		const send = (): Promise<Response> => {
 			init.signal = withTimeoutSignal(timeoutMs, opts?.signal);
-			return fetch(url, init);
+			return opts?.policy ? ownedFetch(opts.policy)(url, init) : fetch(url, init);
 		};
 
 		let response: Response;
 		try {
-			response = await (opts?.modelWork ? dispatchWhenOpen(this.#hold, opts.signal, send) : send());
+			response = await (opts?.modelWork || opts?.policy ? dispatchWhenOpen(this.#hold, opts.signal, send) : send());
 		} catch (err) {
+			// A refused request sent nothing: the guarded operation reads its refusal as it is.
+			if (opts?.policy && isSendRefusal(err)) throw err;
 			const message = isTimeoutError(err)
 				? `${operation} request timed out after ${Math.round(timeoutMs / 1000)}s`
 				: `${operation} request failed: ${err instanceof Error ? err.message : String(err)}`;

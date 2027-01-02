@@ -15,6 +15,7 @@ import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages"
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import toolResultNote from "../src/prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
+import type { SnapcompactFrameSink } from "@oh-my-pi/pi-coding-agent/blob-broker/service";
 import {
 	estimateInlineSavings,
 	planInlineSwaps,
@@ -451,6 +452,84 @@ describe("SnapcompactInlineTransformer", () => {
 		const framesOf = (context: Context) => (context.messages[1] as ToolResultMessage).content.slice(1);
 		expect(framesOf(second)).toHaveLength(framesOf(first).length);
 		framesOf(first).forEach((frame, i) => expect(framesOf(second)[i]).toBe(frame));
+	});
+
+	describe("a guarded request's inline frames beside a frame sink with no generation", () => {
+		const LAZY_ORIGIN = "https://frames.example.invalid/";
+
+		/**
+		 * A lazy frame sink with no generation, as the broker's own sink is: each frame a data-empty URL placeholder,
+		 * and each text it is asked for recorded (its registration).
+		 */
+		function lazySink() {
+			const registered: string[] = [];
+			const sink: SnapcompactFrameSink = {
+				async framesFor(text, shape, maxFrames): Promise<ImageContent[]> {
+					registered.push(text);
+					const count = Math.min(await snapcompact.frames(text, { shape }), maxFrames ?? Number.POSITIVE_INFINITY);
+					return Array.from({ length: count }, (_, index) => ({
+						type: "image",
+						data: "",
+						mimeType: "image/png",
+						url: `${LAZY_ORIGIN}${registered.length}-${index}.png`,
+					}));
+				},
+			};
+			return { registered, sink };
+		}
+
+		/** The frames a request carries: lazy ones from the sink, and inline ones rendered here. */
+		function frameKinds(context: Context) {
+			let lazy = 0;
+			let inline = 0;
+			for (const message of context.messages) {
+				if (typeof message.content === "string") continue;
+				for (const block of message.content) {
+					if (block.type !== "image") continue;
+					if (block.url?.startsWith(LAZY_ORIGIN)) lazy++;
+					else inline++;
+				}
+			}
+			return { lazy, inline };
+		}
+
+		/** The same tool results and system prompt, large enough that both render: one transformer serves both kinds. */
+		const sharedContent = (): Context => ({ ...makeContext(), systemPrompt: [LARGE] });
+
+		it("(P9n) a guarded request first, then an ordinary one: the ordinary request registers and sends its own lazy frames", async () => {
+			const { registered, sink } = lazySink();
+			const inline = new SnapcompactInlineTransformer(withTestShape(EVERYTHING), undefined, sink);
+			const model = makeModel();
+			// A guarded request's publisher has no frame sink; the ordinary one's is the sink with no generation.
+			const guarded = frameKinds(await inline.transform(sharedContent(), model, undefined, {}));
+			const registeredByGuarded = registered.length;
+			const ordinary = frameKinds(await inline.transform(sharedContent(), model, undefined, { frameSink: sink }));
+			expect(guarded.inline).toBeGreaterThan(0);
+			expect(ordinary.lazy).toBeGreaterThan(0);
+			expect({ guardedLazy: guarded.lazy, registeredByGuarded, ordinaryInline: ordinary.inline }).toEqual({
+				guardedLazy: 0,
+				registeredByGuarded: 0,
+				ordinaryInline: 0,
+			});
+			expect(registered.length).toBeGreaterThan(0);
+		});
+
+		it("(P10n) an ordinary request first, then a guarded one: the guarded request gets no lazy frame and renders its own", async () => {
+			const { registered, sink } = lazySink();
+			const inline = new SnapcompactInlineTransformer(withTestShape(EVERYTHING), undefined, sink);
+			const model = makeModel();
+			const ordinary = frameKinds(await inline.transform(sharedContent(), model, undefined, { frameSink: sink }));
+			const registeredByOrdinary = registered.length;
+			const guarded = frameKinds(await inline.transform(sharedContent(), model, undefined, {}));
+			expect(ordinary.lazy).toBeGreaterThan(0);
+			expect(registeredByOrdinary).toBeGreaterThan(0);
+			expect(guarded.inline).toBeGreaterThan(0);
+			expect({ ordinaryInline: ordinary.inline, guardedLazy: guarded.lazy, registered: registered.length }).toEqual({
+				ordinaryInline: 0,
+				guardedLazy: 0,
+				registered: registeredByOrdinary,
+			});
+		});
 	});
 
 	it("compacts text in mixed tool results while preserving every source image and the input context", async () => {

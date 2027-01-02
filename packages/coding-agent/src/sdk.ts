@@ -15,6 +15,7 @@ import {
 	type AgentToolResult,
 	filterProviderReplayMessages,
 	resolveTelemetry,
+	type SideRequestGuard,
 	type StreamFn,
 	type ThinkingLevel,
 	telemetrySessionId,
@@ -47,6 +48,7 @@ import { reportsSend } from "@oh-my-pi/pi-ai/stream";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { type SendPolicy, UnownedTransportError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import {
 	isRefusedTextToolCall,
 	textToolCallRefusal,
@@ -354,6 +356,7 @@ import {
 } from "./session/cache-warmer";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
+import type { GuardedStreamFn } from "./session/session-maintenance";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
 import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
@@ -5748,10 +5751,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			// Journal the tokens each imaged tool result keeps off the wire
 			// (frames never reach session.jsonl, so this is their only trace).
-			createSnapcompactSavingsRecorder(() => sessionManager.getSessionFile() ?? null),
-			// With a serving blob broker, frames become lazy URLs: rasterized
+			// With a serving blob broker, frames become lazy URLs through the request's publisher: rasterized
 			// only when a provider fetches them, never held as pixels here.
-			blobBroker,
+			createSnapcompactSavingsRecorder(() => sessionManager.getSessionFile() ?? null),
 		);
 		const sentFormEpoch = (model: Model) => session?.sentFormEpochFor(model) ?? 0;
 		const sentImages = new SentImages({
@@ -5778,9 +5780,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sent = new SentImages({ epoch: sentFormEpoch }),
 			heldTurns?: (model: Model) => (() => readonly HeldTurn[]) | undefined,
 		) => {
-			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
+			return async (
+				context: Context,
+				transformModel: Model,
+				signal?: AbortSignal,
+				guard?: SideRequestGuard,
+			): Promise<Context> => {
+				// The request's one image authority, chosen before anything awaits: under a guard (a remote compaction
+				// attempt's), the guarded publisher, which reads only what the broker holds and has no frame sink.
+				const publisher = blobBroker.publisher(guard?.policy);
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				let transformed = await imageDescriptions.transform(context, transformModel, signal, guard);
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
@@ -5788,7 +5798,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const archived = countImageBlocks(transformed, true) > 0;
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				const archiveFrames = archived ? countImageBlocks(transformed, true) : 0;
-				transformed = await snapcompactInline.transform(transformed, transformModel, sent);
+				transformed = await snapcompactInline.transform(transformed, transformModel, sent, publisher);
 				const images = archived ? countImageBlocks(transformed) : 0;
 				const evictedImages = sent.evictedFor(transformModel);
 				transformed = clampProviderContextImages(
@@ -5814,7 +5824,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
 				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
-				transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
+				transformed = await publisher.decorateContext(transformed, transformModel, sent);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clampProviderContextImageBytes(
 					transformed,
@@ -5920,77 +5930,93 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Every attempt this session sends (primary, side-channel, advisor, cache warming,
 		// image-source retries) passes the session tree's cost gate once it holds its
 		// concurrency slot, and adds its cost to the gate before releasing the slot.
-		const settingsBoundStreamFn = wrapStreamFnWithBlobUrlFallback(
-			wrapStreamFnWithProviderConcurrency(
-				settings,
-				guardStreamFn(
-					createSettingsAwareStreamFn(settings, undefined, {
-						canAutoAccept: streamModel =>
-							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
-						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
-						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
-					}),
-					currentCostGate,
-				),
-			),
-			() => blobBroker.current,
-			() => cfgImagesEvictionStep.get(settings),
-		);
+		// A request under a send policy (a remote compaction attempt's, a cache refresh's) takes the same layers on the
+		// settings chain's guarded form, built per request, so none of them can drop the policy: the concurrency slot,
+		// the cost gate and the settings' per-model state are shared with the plain chain. A settings chain built
+		// without a guarded form (a test's) refuses each guarded request.
+		const settingsStreamFn = createSettingsAwareStreamFn(settings, undefined, {
+			canAutoAccept: streamModel =>
+				anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+			notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+			onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+			disableServerSideFallback: options.disableServerSideFallback,
+		});
+		const guardedSettingsStreamFn: GuardedStreamFn =
+			settingsStreamFn.guarded ??
+			(policy => policy.refuse(new UnownedTransportError("a settings stream built without a guarded form")));
+		// Recovery goes through the publisher of the request's own authority: a guarded request's recovers locally.
+		const boundStreamFn = (base: StreamFn, policy?: SendPolicy): StreamFn =>
+			wrapStreamFnWithBlobUrlFallback(
+				wrapStreamFnWithProviderConcurrency(settings, guardStreamFn(base, currentCostGate)),
+				() => (blobBroker.current ? blobBroker.publisher(policy) : undefined),
+				() => cfgImagesEvictionStep.get(settings),
+			);
+		const settingsBoundStreamFn = boundStreamFn(settingsStreamFn);
+		const guardedBoundStreamFn = (policy: SendPolicy): StreamFn =>
+			boundStreamFn(
+				(streamModel, context, streamOptions) =>
+					guardedSettingsStreamFn(policy, streamModel, context, streamOptions),
+				policy,
+			);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
 		// sessions in one process each keep their own policy.
 		const secretWireNumbers = new SecretWireNumbers();
-		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
-			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
-				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
-			}
-			const obfuscator = secrets.obfuscator?.obfuscates() ? secrets.obfuscator : undefined;
-			const secretWire =
-				obfuscator && !streamModel.requiresGlyphTokenization
-					? new SecretWireRequest(obfuscator, secretWireNumbers, context)
-					: undefined;
-			// Custom APIs take Context directly. Provider hooks and pi-native routing
-			// win before that registry lookup; those paths require payload proof.
-			const directContext =
-				secretWire !== undefined &&
-				streamModel.transport !== "pi-native" &&
-				!getProviderHooks(streamModel.provider)?.stream &&
-				getCustomApi(streamModel.api) !== undefined;
-			const outbound = directContext ? (secretWire?.projectContext(context) ?? context) : context;
-			const stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
-				settingsBoundStreamFn(streamModel, outbound, {
-					...streamOptions,
-					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
-					onPayload:
-						secretWire && !directContext
-							? async (payload, model, signal) => {
-									const project = secretWire.projectPayload(payload);
-									const replacement = await streamOptions?.onPayload?.(payload, model, signal);
-									const final = replacement === undefined ? payload : replacement;
-									const projected = project(final);
-									return projected === final ? replacement : projected;
-								}
-							: streamOptions?.onPayload,
-					// An attempt a replay-safe retry discarded was sent and may be billed: journal it as its
-					// own call so its tokens, cost and credits count, apart from the reply that replaced it.
-					onDiscardedAttempt:
-						streamOptions?.onDiscardedAttempt ??
-						((message, reason) =>
-							journalCompletion(sessionManager, { purpose: `stream-retry:${reason}`, usageOnly: true })?.(
-								message,
-							)),
-				}),
-			);
-			if (!obfuscator) return stream;
-			const scrub = (inner: AssistantMessageEventStream) =>
-				obfuscator.withOutputRedaction(() => obfuscateProviderStream(obfuscator, inner, secretWire?.canonicalize));
-			return stream instanceof Promise
-				? stream.then(scrub, error => {
-						throw obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error));
-					})
-				: scrub(stream);
-		};
+		const redactedStreamFn =
+			(bound: StreamFn): StreamFn =>
+			(streamModel, context, streamOptions) => {
+				if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
+					return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
+				}
+				const obfuscator = secrets.obfuscator?.obfuscates() ? secrets.obfuscator : undefined;
+				const secretWire =
+					obfuscator && !streamModel.requiresGlyphTokenization
+						? new SecretWireRequest(obfuscator, secretWireNumbers, context)
+						: undefined;
+				// Custom APIs take Context directly. Provider hooks and pi-native routing
+				// win before that registry lookup; those paths require payload proof.
+				const directContext =
+					secretWire !== undefined &&
+					streamModel.transport !== "pi-native" &&
+					!getProviderHooks(streamModel.provider)?.stream &&
+					getCustomApi(streamModel.api) !== undefined;
+				const outbound = directContext ? (secretWire?.projectContext(context) ?? context) : context;
+				const stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
+					bound(streamModel, outbound, {
+						...streamOptions,
+						thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+						onPayload:
+							secretWire && !directContext
+								? async (payload, model, signal) => {
+										const project = secretWire.projectPayload(payload);
+										const replacement = await streamOptions?.onPayload?.(payload, model, signal);
+										const final = replacement === undefined ? payload : replacement;
+										const projected = project(final);
+										return projected === final ? replacement : projected;
+									}
+								: streamOptions?.onPayload,
+						// An attempt a replay-safe retry discarded was sent and may be billed: journal it as its
+						// own call so its tokens, cost and credits count, apart from the reply that replaced it.
+						onDiscardedAttempt:
+							streamOptions?.onDiscardedAttempt ??
+							((message, reason) =>
+								journalCompletion(sessionManager, { purpose: `stream-retry:${reason}`, usageOnly: true })?.(
+									message,
+								)),
+					}),
+				);
+				if (!obfuscator) return stream;
+				const scrub = (inner: AssistantMessageEventStream) =>
+					obfuscator.withOutputRedaction(() =>
+						obfuscateProviderStream(obfuscator, inner, secretWire?.canonicalize),
+					);
+				return stream instanceof Promise
+					? stream.then(scrub, error => {
+							throw obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error));
+						})
+					: scrub(stream);
+			};
+		const settingsAwareStreamFn: StreamFn = redactedStreamFn(settingsBoundStreamFn);
 		// The main turn and the requests that share its prompt cache already sent the
 		// full settings budget table, including levels the user never set. Advisors
 		// call `settingsAwareStreamFn` directly so those unset levels stay off the
@@ -6000,6 +6026,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				...streamOptions,
 				thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
 			});
+		// A guarded request's own scope, which the async work of its stream inherits: a hook the stream reaches late (a
+		// payload hook as the request goes out, the cache warmer's refresh included) cannot start an ephemeral side turn.
+		const guardedConversationStreamFn: GuardedStreamFn = (policy, streamModel, context, streamOptions) =>
+			extensionRunner.duringGuardedRequest(() =>
+				redactedStreamFn(guardedBoundStreamFn(policy))(streamModel, context, {
+					...streamOptions,
+					thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
+				}),
+			);
 		const persistentThinking = new PersistentThinking({ root: !isSubagentSession, deadline: options.deadline });
 		if (options.persistentThinkingSource)
 			persistentThinking.inherit(options.persistentThinkingSource, providerSessionId);
@@ -6014,6 +6049,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? undefined
 				: new CacheWarmer({
 						stream: (model, context, streamOptions) => conversationStreamFn(model, context, streamOptions),
+						guardedStream: (policy, model, context, streamOptions) =>
+							guardedConversationStreamFn(policy, model, context, streamOptions),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
@@ -6082,6 +6119,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// they add to the images stays theirs.
 			transformSideProviderContext: (context, model, signal) =>
 				createTransformProviderContext(mainReminder, sentImages.fork(), mainHeldTurns)(context, model, signal),
+			// A remote compaction attempt's build of the live context: each request the transform makes answers to the
+			// attempt's guard.
+			transformGuardedSideProviderContext: (guard, context, model, signal) => {
+				const transform = createTransformProviderContext(mainReminder, sentImages.fork(), mainHeldTurns);
+				return transform(context, model, signal, guard);
+			},
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
@@ -6732,6 +6775,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// an unset level keeps the model's own budget. Both get Kimi format from
 			// the shared wrapper.
 			sideStreamFn: conversationStreamFn,
+			guardedSideStreamFn: guardedConversationStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,

@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { isSendRefusal } from "@oh-my-pi/pi-ai/utils/send-policy";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -105,7 +106,9 @@ export function createGeminiProviderFileClient(
 					body: JSON.stringify(request.filename ? { file: { display_name: request.filename } } : { file: {} }),
 					signal: request.signal,
 				});
-			} catch {
+			} catch (error) {
+				// A send policy's refusal stays typed: the guarded request ends, and no destination is tried next.
+				if (isSendRefusal(error)) throw error;
 				throw new Error("Gemini Files API upload initialization request failed");
 			}
 			if (!startResponse.ok) {
@@ -128,7 +131,8 @@ export function createGeminiProviderFileClient(
 					body: request.bytes,
 					signal: request.signal,
 				});
-			} catch {
+			} catch (error) {
+				if (isSendRefusal(error)) throw error;
 				throw new Error("Gemini Files API upload finalization request failed");
 			}
 			if (!finalizeResponse.ok) {

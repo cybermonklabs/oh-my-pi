@@ -15,7 +15,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream";
+import { completeSimpleSideStream, guardedCompleteSimpleSideStream } from "./helpers/complete-simple-side-stream";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
@@ -62,6 +62,7 @@ async function createSession(
 		modelRegistry,
 		// Compaction requests go through the session's side transport; recovery tests stub `completeSimple`.
 		sideStreamFn: completeSimpleSideStream,
+		guardedSideStreamFn: guardedCompleteSimpleSideStream,
 	});
 	session = created;
 	created.subscribe(() => {});
@@ -425,12 +426,17 @@ describe("compaction candidate fallback after native and auth failures", () => {
 		},
 	];
 
-	/** The current model's remote call hits a fetch returning `rejection`; its local call fails with 401. */
+	/**
+	 * The current model's remote call hits a fetch returning `rejection`; its local call fails with 401. The remote
+	 * call is a guarded request, which goes out over the global fetch as in production: a fetch given in the options
+	 * would be refused.
+	 */
 	function stubRejectedRemote(rejection: (typeof REJECTIONS)[number], current: Model, fallback?: Model) {
 		const originalCompact = compactionModule.compact;
 		const fetchMock = vi.fn(async () =>
 			Response.json(rejection.body, { status: rejection.status, statusText: rejection.statusText }),
 		);
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof fetch);
 		const compactSpy = vi
 			.spyOn(compactionModule, "compact")
 			.mockImplementation(async (preparation, model, apiKey, customInstructions, signal, options) => {
@@ -444,7 +450,7 @@ describe("compaction candidate fallback after native and auth failures", () => {
 						apiKey,
 						customInstructions,
 						signal,
-						{ ...options, fetch: fetchMock },
+						options,
 					);
 				}
 				if (!fallback || key(model) !== key(fallback)) throw unexpected(model);

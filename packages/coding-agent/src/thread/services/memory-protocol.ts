@@ -51,6 +51,7 @@ import type {
 	MnemopiRememberOptions,
 	MnemopiScopedMemoryHit,
 	MnemopiSessionStateApi,
+	ScopedRecallOptions,
 } from "../../mnemopi/state";
 import type { RpcMethod } from "../rpc";
 
@@ -130,7 +131,7 @@ export type MnemopiSessionStateProtocol = {
 		[op: MnemopiMemoryEditOperation, id: string, options?: MnemopiMemoryEditOptions],
 		MnemopiMemoryEditResult
 	>;
-	collectScopedRecallResults: RpcMethod<[query: string], RecallResult[]>;
+	collectScopedRecallResults: RpcMethod<[query: string, options?: ScopedRecallOptions], RecallResult[]>;
 	formatScopedRecallContext: RpcMethod<
 		[results: readonly RecallResult[], format?: "bullet" | "json"],
 		string | undefined
