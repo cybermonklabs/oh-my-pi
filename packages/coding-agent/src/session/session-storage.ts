@@ -1486,15 +1486,7 @@ export interface SessionStorage {
 	 * omit it and callers keep the window evidence.
 	 */
 	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
-	/**
-	 * Replace `path` with `content`. On a storage that takes receipts, `options.retry` is the handle an earlier call of
-	 * the same write gave, as for {@link writeTextAtomic} (CHAIN9 section 2).
-	 */
-	writeText(
-		path: string,
-		content: string,
-		options?: Pick<SessionWriteOwner, "retry">,
-	): Promise<SessionWriteAnswer | void>;
+	writeText(path: string, content: string): Promise<SessionWriteAnswer | void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<SessionWriteAnswer | void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(
