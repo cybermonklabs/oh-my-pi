@@ -4200,7 +4200,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			case "move": {
 				const held = before(effect.src);
 				if (holds(effect.src)) this.#setPin(effect.src, owner, undefined);
-				if (holds(effect.dst))
+				if (holds(effect.src))
 					this.#setPin(effect.dst, owner, authority(held, result.dst, held?.stored?.copy(), undefined));
 				return;
 			}
