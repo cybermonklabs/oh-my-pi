@@ -522,13 +522,6 @@ export function checkServerLog(
 			if (!own) lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
 			lastLogged.set(line.pid, logged.trim());
 		}
-		if (line.level === "STATEMENT" && afterError.has(line.pid)) {
-			const failed = message.trim();
-			if (failed !== lastLogged.get(line.pid) && !failed.startsWith(marker)) {
-				lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
-				lastLogged.set(line.pid, failed);
-			}
-		}
 		if (line.level === "ERROR") {
 			afterError.add(line.pid);
 			errors.push(line);
