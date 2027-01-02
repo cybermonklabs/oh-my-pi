@@ -1,0 +1,2 @@
+ts-ca	coding-agent	packages/coding-agent	--isolate	./test/interactive-mode-tray.test.ts
+ts-ca	coding-agent	packages/coding-agent	--isolate	./test/session/session-manager-indexed-durability.test.ts
