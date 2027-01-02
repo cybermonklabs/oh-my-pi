@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
+import { shellJobController } from "../../src/exec/shell-job-controller";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { ArtifactManager, spillIdSource } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
@@ -215,6 +216,29 @@ describe("runtime thread services: async jobs", () => {
 				{ kind: "agent", id: second, status: "completed", text: "second done" },
 			],
 		});
+	});
+
+	it("asks the worker whose shell runs a handed-off job when its programs are gone, from main and from a worker", async () => {
+		const manager = newManager();
+		const worker = await startWorker();
+		const parent = await startWorker();
+		const id = await worker("registerGone", manager, "Worker");
+		if (typeof id !== "string") throw new Error("expected a registered job");
+		expect(manager.transferJobs("Worker", "Main").map(job => job.id)).toEqual([id]);
+		const row = manager.getJob(id)!;
+		await worker("setGone", false);
+		const notYet = await row.process?.waitGone?.(40);
+		await worker("setGone", true);
+		const fromMain = await row.process?.waitGone?.(50);
+		const fromWorker = await parent("waitGone", manager, id, 60);
+		const finished = await shellJobController(manager).terminate({ ownerId: "Main" });
+		const calls = await worker("goneCalls");
+		expect(notYet).toBe(false);
+		expect(fromMain).toBe(true);
+		expect(fromWorker).toBe(true);
+		expect(finished).toBe(true);
+		expect(Array.isArray(calls) && calls.slice(0, 3)).toEqual([40, 50, 60]);
+		expect(Array.isArray(calls) && calls.length).toBe(4);
 	});
 
 	it("cancels the worker body from main and keeps the shutdown reason a symbol", async () => {

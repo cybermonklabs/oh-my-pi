@@ -7313,6 +7313,13 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						}
 						k.bangs
 							.push(Bang { vproc: vpid, job: vpid, stage, held: SigSet::EMPTY });
+						// Its host may report it by that program's pid once the
+						// decision comes; a pipeline's `$!` is its last stage's.
+						if stage != BangStage::Pipeline
+							&& let Some(unit) = k.units.get(&vpid)
+						{
+							cx.host.unit_deciding(unit.token, true);
+						}
 					}
 					// zsh `&|` / `&!`: disowned at once (no job entry).
 					if op.flags & Op::DISOWN == 0 {

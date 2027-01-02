@@ -36,7 +36,7 @@ use omp_shell::{
 	},
 	execute_shell as core_execute_shell, minimizer,
 	taps::{self, StreamKind},
-	units::{UnitEvent, UnitExit, UnitExitKind, UnitInfo, UnitListener},
+	units::{UnitEvent, UnitExit, UnitExitKind, UnitInfo, UnitListener, UnitPid},
 };
 
 use self::{
@@ -1205,6 +1205,36 @@ impl Shell {
 		self.inner.job_exit(job_token(token)?).map(Into::into)
 	}
 
+	/// How the unit is known by pid now: a unit a run reported before its lone
+	/// program's launch ended (its `pid` then absent) has the program's pid
+	/// here once the launch does. Null when unknown or released (`releaseJob`).
+	/// Sync, never waits for a running command.
+	#[napi]
+	pub fn job_pid(&self, token: f64) -> Option<ShellJobPid> {
+		self.inner.job_pid(job_token(token)?).map(|pid| match pid {
+			UnitPid::Program(pid) => ShellJobPid { pid: Some(pid), pending: false },
+			UnitPid::Deciding => ShellJobPid { pid: None, pending: true },
+			UnitPid::Virtual => ShellJobPid { pid: None, pending: false },
+		})
+	}
+
+	/// Wait until each job of `tokens`, and each job started in one of them
+	/// (also one that outlived it), has settled, every process they started
+	/// is reaped (gone, its pid free) and no launch of theirs is in flight,
+	/// for up to `timeoutMs`: whether they all are. A job settles once its
+	/// shell is done with its programs, which can be before they are gone
+	/// (the program a `nohup` runs, one the shell let go of that gets TERM
+	/// and, after the grace, KILL). An unknown job counts as settled. False
+	/// once the session is gone. Works during another run.
+	#[napi]
+	pub async fn wait_jobs_gone(&self, tokens: Vec<f64>, timeout_ms: u32) -> bool {
+		let tokens: Vec<JobToken> = tokens.into_iter().filter_map(job_token).collect();
+		self
+			.inner
+			.wait_jobs_gone(&tokens, Duration::from_millis(u64::from(timeout_ms)))
+			.await
+	}
+
 	/// TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
 	/// False when unknown or already settled. Works during another run.
 	#[napi]
@@ -1265,6 +1295,19 @@ pub struct HeldProcess {
 	pub detached: bool,
 	/// Token of the tracked unit this process belongs to.
 	pub job:      Option<f64>,
+}
+
+/// How a tracked unit is known by pid ([`Shell::job_pid`]).
+#[napi(object)]
+pub struct ShellJobPid {
+	/// OS pid of the lone program the unit runs, as `$!` names it; absent
+	/// while pending, and for a unit known by its virtual pid (more than one
+	/// program, none, or a pipeline).
+	pub pid:     Option<u32>,
+	/// The pid is still to be decided: the unit's lone command may still
+	/// start the program that gives it (its launch may wait, as on the URLs
+	/// its spawn resolves first).
+	pub pending: bool,
 }
 
 /// Run the shell engine as a process shell in this process (`omp zsh`,

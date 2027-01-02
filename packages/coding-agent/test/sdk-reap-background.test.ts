@@ -425,9 +425,10 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await root.newSession();
 			expect(await stillMarks(loop.count)).toBe(true);
 			// `adoptService`'s own steps around the daemon's acknowledgement of the pid.
-			const retire = shellJobController(jobs).prepareAdoption(pid, { ownerId: "Sub" });
+			const adoption = await shellJobController(jobs).prepareAdoption(pid, { ownerId: "Sub" });
+			adoption?.confirm();
 			vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([pid]);
-			const id = retire?.();
+			const id = adoption?.retire();
 			expect(id).toBeDefined();
 			expect(jobs.getJob(id!)).toBeUndefined();
 			await expectAlive(pid);

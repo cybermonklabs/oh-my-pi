@@ -333,6 +333,10 @@ impl ExtProc for CountedExt {
 	fn release(&mut self) {
 		self.ext.release();
 	}
+
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		self.ext.on_reaped(hook)
+	}
 }
 
 impl Drop for CountedExt {

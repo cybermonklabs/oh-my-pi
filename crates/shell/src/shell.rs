@@ -616,6 +616,31 @@ impl Shell {
 		self.units()?.exit(token)
 	}
 
+	/// How the unit is known by pid now: a unit reported before its lone
+	/// program's launch ended gets that program's pid here once it does.
+	/// `None` when unknown or released.
+	pub fn job_pid(&self, token: JobToken) -> Option<crate::units::UnitPid> {
+		self.units()?.pid(token)
+	}
+
+	/// Wait until each job of `tokens`, and each job started in one of them,
+	/// has ended and every process they started is gone (reaped: its pid
+	/// free), with no launch of theirs in flight, for up to `timeout`: whether
+	/// they all are ([`crate::session::units_gone`]). An unknown job counts
+	/// as ended. False once the session is gone: its jobs cannot be told
+	/// then.
+	pub async fn wait_jobs_gone(&self, tokens: &[JobToken], timeout: Duration) -> bool {
+		let Some(children) = self
+			.active
+			.lock()
+			.as_ref()
+			.map(|active| active.children.clone())
+		else {
+			return false;
+		};
+		crate::session::units_gone(&children, tokens, timeout).await
+	}
+
 	pub fn job_streams(&self, token: JobToken) -> Option<Arc<PipeTaps>> {
 		self.units()?.streams(token)
 	}

@@ -564,6 +564,36 @@ fn a_released_external_outlives_its_spawner() {
 	assert!(!exited, "the released external died with its spawner");
 }
 
+/// A spawn's reap hook runs once its process is gone (the waiter saw its
+/// handle signalled), not as the spawn's handle drops: a released external
+/// outlives its handle, and its pid stays its own until it exits.
+#[test]
+fn the_reap_hook_runs_once_the_process_is_gone() {
+	let s = spawner(Sessions::Detach, LONG);
+	let mut p = spawn(&s, &ping(), RELEASED);
+	assert_running(&mut p);
+	let pid = p.pid();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let unreaped = p.on_reaped(Box::new(move || {
+		let _ = tx.send(());
+	}));
+	assert!(unreaped.is_none(), "the spawner handed the hook back");
+	drop(p);
+	let early = rx.recv_timeout(Duration::from_millis(500)).is_ok();
+	// SAFETY: plain call with scalar arguments.
+	let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+	assert!(!h.is_null(), "the released external is gone");
+	// SAFETY: an open process handle; closed once.
+	unsafe {
+		TerminateProcess(h, 1);
+		CloseHandle(h);
+	}
+	let reaped = rx.recv_timeout(LONG).is_ok();
+	drop(s);
+	assert!(!early, "the hook ran as the handle dropped");
+	assert!(reaped, "the hook did not run once the process was gone");
+}
+
 /// TERM hangs up an owned external's pseudoconsole: it ends by `CTRL_CLOSE`,
 /// long before the grace's KILL, even when it inherited an ignored Ctrl-C
 /// (a host started in a new process group), which `CTRL_C` would not reach.

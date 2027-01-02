@@ -53,12 +53,18 @@ registerRpcError("AsyncJobError", message => new AsyncJobError(message));
 
 /** Main-side mirror of a worker job's process. */
 class MirroredProcess implements AsyncJobProcess {
+	/** Asks the worker's process; a closed link or a dead worker reads as not gone. */
+	readonly waitGone?: (timeoutMs: number) => Promise<boolean>;
+
 	constructor(
 		readonly command: string,
 		readonly cwd: string,
 		readonly mirror: JobFeedMirror,
 		readonly adoptablePid?: number,
-	) {}
+		waitGone?: NonNullable<WireJobFeed["process"]>["waitGone"],
+	) {
+		if (waitGone) this.waitGone = timeoutMs => waitGone(timeoutMs).catch(() => false);
+	}
 
 	pids(): readonly number[] {
 		this.mirror.refresh();
@@ -91,7 +97,13 @@ class JobFeedMirror implements JobWidgetInputs {
 		this.#pull = feed.pull;
 		this.#brief = feed.brief;
 		this.process = feed.process
-			? new MirroredProcess(feed.process.command, feed.process.cwd, this, feed.process.adoptablePid)
+			? new MirroredProcess(
+					feed.process.command,
+					feed.process.cwd,
+					this,
+					feed.process.adoptablePid,
+					feed.process.waitGone,
+				)
 			: undefined;
 		this.widgetInputs = feed.brief ? this : undefined;
 	}
@@ -287,6 +299,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 					command: process.command,
 					cwd: process.cwd,
 					adoptablePid: process.adoptablePid,
+					waitsGone: process.waitGone !== undefined,
 					// A mirror's cached pids: projecting must not pull from the worker that runs the job.
 					pids:
 						job.status !== "running"
@@ -553,6 +566,11 @@ function serveManager(
 			);
 		},
 		widgetForget: (manager, jobId) => manager.widgets?.forget(jobId),
+		waitJobGone: async (manager, jobId, generation, timeoutMs) => {
+			const job = manager.getJob(jobId);
+			if (job?.generation !== generation || !job.process?.waitGone) return false;
+			return await job.process.waitGone(timeoutMs).catch(() => false);
+		},
 	};
 }
 

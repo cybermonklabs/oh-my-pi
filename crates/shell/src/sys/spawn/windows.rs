@@ -1105,7 +1105,9 @@ pub(crate) fn break_console_groups(pgid: u32) -> bool {
 }
 
 /// Wait for the exit; meanwhile fire a due KILL. After the exit, a pending
-/// KILL (TERM or abandon) still sweeps stragglers left in the job.
+/// KILL (TERM or abandon) still sweeps stragglers left in the job. The exit
+/// tells the tracker the process is gone ([`Tracker::reaped`]); a wait that
+/// fails does not, as nothing says so.
 fn wait_loop(inner: &Inner, tracker: &Tracker) {
 	let handles = [raw(&inner.process), raw(&inner.wake)];
 	loop {
@@ -1128,6 +1130,7 @@ fn wait_loop(inner: &Inner, tracker: &Tracker) {
 				job::exit_status(code, inner.job.killed.load(Ordering::Acquire), console)
 			};
 			tracker.exited(status);
+			tracker.reaped();
 			if let Some(due) = due {
 				thread::sleep(due.saturating_duration_since(Instant::now()));
 				if inner.job.active().unwrap_or(0) > 0 {
@@ -1276,6 +1279,13 @@ impl ExtProc for WinProc {
 	/// Drop then leaves the job alone, as a detached one's ([`Self::detached`]).
 	fn release(&mut self) {
 		self.detached = true;
+	}
+
+	/// The waiter of the process handle calls it at the exit ([`wait_loop`]),
+	/// also after this handle is gone.
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		self.tracker.on_reaped(hook);
+		None
 	}
 }
 

@@ -317,6 +317,12 @@ export interface AsyncJobProcess {
 	 * poll, and always with the shell visualization off.
 	 */
 	trace?(): ShellTrace | undefined;
+	/**
+	 * Resolves once every process the command started is gone (reaped, so no pid of theirs can name another process),
+	 * or once `timeoutMs` passed: whether they all were. Set where the shell that runs the command can tell, also for
+	 * a row whose shell runs in another thread.
+	 */
+	waitGone?(timeoutMs: number): Promise<boolean>;
 }
 
 /** Delivery callback for a settled job's result text. */

@@ -1215,6 +1215,24 @@ export declare class Shell {
    */
   jobExit(token: number): ShellJobExit | null
   /**
+   * How the unit is known by pid now: a unit a run reported before its lone
+   * program's launch ended (its `pid` then absent) has the program's pid
+   * here once the launch does. Null when unknown or released (`releaseJob`).
+   * Sync, never waits for a running command.
+   */
+  jobPid(token: number): ShellJobPid | null
+  /**
+   * Wait until each job of `tokens`, and each job started in one of them
+   * (also one that outlived it), has settled, every process they started
+   * is reaped (gone, its pid free) and no launch of theirs is in flight,
+   * for up to `timeoutMs`: whether they all are. A job settles once its
+   * shell is done with its programs, which can be before they are gone
+   * (the program a `nohup` runs, one the shell let go of that gets TERM
+   * and, after the grace, KILL). An unknown job counts as settled. False
+   * once the session is gone. Works during another run.
+   */
+  waitJobsGone(tokens: Array<number>, timeoutMs: number): Promise<boolean>
+  /**
    * TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
    * False when unknown or already settled. Works during another run.
    */
@@ -6271,6 +6289,22 @@ export interface ShellJobInfo {
   detached: boolean
   /** ms since the UNIX epoch. */
   startedAt: number
+}
+
+/** How a tracked unit is known by pid ([`Shell::job_pid`]). */
+export interface ShellJobPid {
+  /**
+   * OS pid of the lone program the unit runs, as `$!` names it; absent
+   * while pending, and for a unit known by its virtual pid (more than one
+   * program, none, or a pipeline).
+   */
+  pid?: number
+  /**
+   * The pid is still to be decided: the unit's lone command may still
+   * start the program that gives it (its launch may wait, as on the URLs
+   * its spawn resolves first).
+   */
+  pending: boolean
 }
 
 /** Options for configuring a persistent shell session. */
