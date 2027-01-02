@@ -224,6 +224,30 @@ describe("ACP event mapper", () => {
 		expect(note("other", "<system-notice>\nA < b\n</system-notice>")).toEqual([{ type: "text", text: "A < b" }]);
 	});
 
+	it("gives the line of finished background jobs what each job was and the notice the model got", () => {
+		const metas = (message: object) =>
+			map({
+				type: "message_end",
+				message: { role: "custom", display: true, timestamp: 0, ...message },
+			}).map(update => update.update._meta);
+		const first = { jobId: "sh-1", type: "bash", status: "completed", label: "make all", durationMs: 25_034 };
+		const second = { jobId: "sh-2", type: "bash", status: "failed", label: "make test", exitCode: 2 };
+		const details = { jobs: [first, { ...second, meta: { minimized: true } }] };
+		const notice = "2 background jobs have completed.\n── Job sh-1 ──\n5893\n── Job sh-2 ──\nA < b";
+		const content = `<system-notice>\n${notice}\n</system-notice>`;
+		const result = { omp: { backgroundResult: { jobs: [first, second], text: notice } } };
+		expect(metas({ customType: "async-result", content, details })).toEqual([result]);
+		// A picture of the result is a chunk of its own; the line alone carries the result.
+		const blocks = [
+			{ type: "text", text: content },
+			{ type: "image", data: "aGk=", mimeType: "image/png" },
+		];
+		expect(metas({ customType: "async-result", content: blocks, details })).toEqual([result, undefined]);
+		// A note that names no job, as older sessions wrote it, and any other note carry nothing.
+		expect(metas({ customType: "async-result", content })).toEqual([undefined]);
+		expect(metas({ customType: "other", content, details })).toEqual([undefined]);
+	});
+
 	it("forwards displayed custom messages live as they replay, and only once", () => {
 		const advisor = {
 			role: "custom",

@@ -78,7 +78,8 @@ const SessionUpdate = type({
 	.or({ sessionUpdate: "'config_option_update'", configOptions: "unknown[]" })
 	.or({ sessionUpdate: "'session_info_update'", "title?": "string | null | undefined" })
 	.or({ sessionUpdate: "'usage_update'", size: "number", used: "number" })
-	.or({ sessionUpdate: "'cursor_update'", cursorId: "string", capabilities: "object" });
+	.or({ sessionUpdate: "'cursor_update'", cursorId: "string", capabilities: "object" })
+	.or({ sessionUpdate: "'compaction_update'", compactionId: "string" });
 
 /** Validator for new-session responses. */
 export const zNewSessionResponse = validator<NewSessionResponse>(IdentifiedSessionResponse, "new session response");

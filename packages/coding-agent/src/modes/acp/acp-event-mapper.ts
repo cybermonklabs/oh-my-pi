@@ -218,7 +218,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			// Displayed custom notes (advisor, extension `display: true`) render as user-side
 			// chunks, matching `session/load` replay; hidden ones stay model-only.
 			if ((message.role === "custom" || message.role === "hookMessage") && message.display) {
-				return buildUserMessageChunks(sessionId, displayedNoteContent(message), options.resolveImageData);
+				return buildDisplayedNoteChunks(sessionId, message, options.resolveImageData);
 			}
 			return mapAssistantMessageEnd(event, sessionId, options);
 		}
@@ -455,6 +455,70 @@ export function displayedNoteContent(message: { customType?: unknown; content?: 
 	if (typeof content === "string") return summary || (HARNESS_WRAPPER.exec(content)?.[2] ?? content);
 	if (!summary || !Array.isArray(content)) return content;
 	return [{ type: "text", text: summary }, ...content.filter(block => getContentType(block) !== "text")];
+}
+
+/**
+ * What the line of finished background jobs leaves out, in `_meta.omp.backgroundResult` of its chunk: what each
+ * job was, and the notice the model got, without its harness tags. A client can show the result with the tool, the
+ * exact time and the output of each job.
+ */
+export interface AcpBackgroundResult {
+	jobs: Array<{
+		jobId?: string;
+		/** The tool that started the job, such as `bash` or `task`. */
+		type?: string;
+		status?: string;
+		exitCode?: number;
+		durationMs?: number;
+		label?: string;
+	}>;
+	text: string;
+}
+
+function backgroundResult(message: {
+	customType?: unknown;
+	content?: unknown;
+	details?: unknown;
+}): AcpBackgroundResult | undefined {
+	if (message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return undefined;
+	const jobs = (message.details as AsyncResultDetails | undefined)?.jobs;
+	if (!jobs?.length) return undefined;
+	const { content } = message;
+	const text =
+		typeof content === "string"
+			? content
+			: Array.isArray(content)
+				? content.map(block => extractStringProperty<TextLikeContent>(block, "text") ?? "").join("")
+				: "";
+	return {
+		// Undefined members drop out of the JSON-RPC payload.
+		jobs: jobs.map(({ jobId, type, status, exitCode, durationMs, label }) => ({
+			jobId,
+			type,
+			status,
+			exitCode,
+			durationMs,
+			label,
+		})),
+		text: HARNESS_WRAPPER.exec(text)?.[2] ?? text,
+	};
+}
+
+/**
+ * The `user_message_chunk`s of a displayed custom message, live and in `session/load` replay: what
+ * {@link displayedNoteContent} shows of it, and on the line of finished background jobs their
+ * {@link AcpBackgroundResult}.
+ */
+export function buildDisplayedNoteChunks(
+	sessionId: string,
+	message: { customType?: unknown; content?: unknown; details?: unknown },
+	resolveImageData?: AcpEventMapperOptions["resolveImageData"],
+): SessionNotification[] {
+	const chunks = buildUserMessageChunks(sessionId, displayedNoteContent(message), resolveImageData);
+	const result = backgroundResult(message);
+	const line = chunks[0];
+	if (result && line) line.update = { ...line.update, _meta: { omp: { backgroundResult: result } } };
+	return chunks;
 }
 
 /**

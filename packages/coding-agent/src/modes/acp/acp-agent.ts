@@ -159,8 +159,8 @@ import {
 } from "./acp-cursors";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
+	buildDisplayedNoteChunks,
 	buildUserMessageChunks,
-	displayedNoteContent,
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
@@ -514,15 +514,17 @@ function persistenceErrorCode(error: Error): string {
 	return WIRE_ERROR_CODE.test(cause.name) ? cause.name : "Error";
 }
 
-type AcpLifetimeNotification = {
-	method:
-		| "_omp/compaction/start"
-		| "_omp/compaction/end"
-		| "_omp/retry/start"
-		| "_omp/retry/end"
-		| "_omp/session/persistence";
-	params: Record<string, unknown>;
-};
+type AcpLifetimeNotification =
+	| {
+			method:
+				| "_omp/compaction/start"
+				| "_omp/compaction/end"
+				| "_omp/retry/start"
+				| "_omp/retry/end"
+				| "_omp/session/persistence";
+			params: Record<string, unknown>;
+	  }
+	| { method: "session/update"; params: SessionNotification };
 
 type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
@@ -570,6 +572,8 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	/** The compaction that runs, as a client that takes `compaction_update` was told of its start. */
+	compactionId: string | undefined;
 	/** Stops observing the store's failures and recoveries: subscribed at registration, held through the close. */
 	persistenceUnsubscribe: (() => void) | undefined;
 	/** The state the client was last sent or will be sent in `_omp/session/persistence`: each change goes out once. */
@@ -1246,6 +1250,8 @@ export class AcpAgent implements Agent {
 	#agentMessageCalls = false;
 	/** The client asked in `initialize` (`clientCapabilities.session.cursors`) for the cursors `_session/rewind` takes. */
 	#sessionCursors = false;
+	/** The client asked in `initialize` (`clientCapabilities.session.compaction`) to be told of each compaction. */
+	#sessionCompaction = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 	readonly #persistSessions: boolean;
@@ -1285,6 +1291,8 @@ export class AcpAgent implements Agent {
 			requestedOmp.agentMessageCalls === true;
 		const requestedCursors: unknown = params.clientCapabilities?.session?.cursors;
 		this.#sessionCursors = typeof requestedCursors === "object" && requestedCursors !== null;
+		const requestedCompaction: unknown = params.clientCapabilities?.session?.compaction;
+		this.#sessionCompaction = typeof requestedCompaction === "object" && requestedCompaction !== null;
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -2774,6 +2782,7 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
+			compactionId: undefined,
 			persistenceUnsubscribe: undefined,
 			persistenceFailed: false,
 			persistenceOpen: false,
@@ -2781,8 +2790,62 @@ export class AcpAgent implements Agent {
 		};
 	}
 
+	/**
+	 * What a client that takes `compaction_update` is told of a compaction, one the session starts itself or one
+	 * asked for with `/compact`: its start, and its end with the summary that the conversation now begins with.
+	 * Each pass is one compaction: a pass that did not run, or that a person stopped, ends as `cancelled`.
+	 */
+	#compactionUpdate(record: ManagedSessionRecord, event: AgentSessionEvent): SessionNotification | undefined {
+		const sessionId = record.protocolSessionId;
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			record.compactionId ??= crypto.randomUUID();
+			return {
+				sessionId,
+				update: { sessionUpdate: "compaction_update", compactionId: record.compactionId, status: "in_progress" },
+			};
+		}
+		if (event.type !== "auto_compaction_end" && event.type !== "manual_compaction_end") return undefined;
+		const compactionId = record.compactionId ?? crypto.randomUUID();
+		record.compactionId = undefined;
+		const { result, errorMessage } = event;
+		if (result) {
+			return {
+				sessionId,
+				update: {
+					sessionUpdate: "compaction_update",
+					compactionId,
+					status: "completed",
+					...(result.summary ? { summary: [{ type: "text", text: result.summary }] } : {}),
+				},
+			};
+		}
+		if (event.aborted || event.skipped) {
+			return { sessionId, update: { sessionUpdate: "compaction_update", compactionId, status: "cancelled" } };
+		}
+		// A pass that keeps no summary, such as one that only drops old tool output, ends without a result.
+		if (errorMessage === undefined) {
+			return { sessionId, update: { sessionUpdate: "compaction_update", compactionId, status: "completed" } };
+		}
+		return {
+			sessionId,
+			update: {
+				sessionUpdate: "compaction_update",
+				compactionId,
+				status: "failed",
+				error: stripRawHttpRequestDiagnostics(errorMessage),
+			},
+		};
+	}
+
+	#sendLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
+		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
+		else (record.pendingLifetimeNotifications ??= []).push(notification);
+	}
+
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const sessionId = record.protocolSessionId;
+		const compaction = this.#sessionCompaction ? this.#compactionUpdate(record, event) : undefined;
+		if (compaction) this.#sendLifetimeNotification(record, { method: "session/update", params: compaction });
 		let notification: AcpLifetimeNotification;
 		if (event.type === "auto_compaction_start") {
 			notification = {
@@ -2834,12 +2897,14 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
-		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
-		else (record.pendingLifetimeNotifications ??= []).push(notification);
+		this.#sendLifetimeNotification(record, notification);
 	}
 
 	#deliverLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
-		const delivery = this.#connection.extNotification(notification.method, notification.params);
+		const delivery =
+			notification.method === "session/update"
+				? this.#connection.sessionUpdate(notification.params)
+				: this.#connection.extNotification(notification.method, notification.params);
 		if (notification.method === "_omp/session/persistence") record.persistenceDelivery = delivery;
 		this.#trackLifetimeDelivery(record, notification.method, delivery);
 	}
@@ -4074,7 +4139,7 @@ export class AcpAgent implements Agent {
 		// Keep model-only instructions out of the replay without changing the loaded context.
 		if (message.role === "user") return buildUserMessageChunks(sessionId, message.content);
 		if ((message.role === "custom" || message.role === "hookMessage") && message.display === true) {
-			return buildUserMessageChunks(sessionId, displayedNoteContent(message));
+			return buildDisplayedNoteChunks(sessionId, message);
 		}
 		if (
 			message.role === "toolResult" &&
