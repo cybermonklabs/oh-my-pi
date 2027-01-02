@@ -494,6 +494,45 @@ describe("the transcript of a killed subagent", () => {
 			errorMessage: AGENT_KILL_LABEL,
 		});
 	}, 30_000);
+
+	it("records the call still running and the turn's stop when the drain ends before the tool does", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		const worker = AgentRegistry.global().get("Worker");
+		const file = worker?.sessionFile;
+		if (!worker?.session || !file) throw new Error("Worker has no live session or transcript");
+
+		// The dispose a kill starts, with a drain of 0.2 s in place of its 10 minutes.
+		await worker.session.dispose({ drainTimeoutMs: 200, stoppedTurnReason: AGENT_KILL_LABEL });
+
+		const messages = transcriptMessages(file);
+		const result = stuckResult(messages);
+		expect(result).toMatchObject({ isError: true });
+		expect(JSON.stringify(result?.content)).toContain("The session closed while this tool call was still running");
+		expect(messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: AGENT_KILL_LABEL,
+		});
+	}, 30_000);
+
+	it("is refused a new message while its transcript waits for the tool, with how long that may last", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		expect(await host.kill("Worker")).not.toBe("no answer");
+
+		const sent = await host.root
+			.getToolByName("write")!
+			.execute("again", { path: "agent://Worker", content: "Reply." });
+
+		expect(JSON.stringify(sent.content)).toMatch(
+			/still shutting down after its kill: its transcript waits for the tool calls it still runs, for at most 9m\d+s more/,
+		);
+		host.stuck.finish();
+		await closed(host, "Worker");
+	}, 30_000);
 });
 
 describe("the parent of a killed subagent", () => {
@@ -509,6 +548,33 @@ describe("the parent of a killed subagent", () => {
 
 		expect(outcome.status).toBe("cancelled");
 		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		host.stuck.finish();
+		await closed(host, "Worker");
+		await pastDeliveryWindow();
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		expect(jobNotices(root, parent.messages)).toEqual([]);
+		expect(host.mainRequests()).toBe(parent.requests);
+	}, 30_000);
+
+	it("hears nothing of a proc kill whose caller stops waiting before the answer, and runs no turn", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		const root = host.root;
+		const parent = { messages: root.messages.length, requests: host.mainRequests() };
+		const caller = new AbortController();
+
+		const killing = root
+			.getToolByName("write")!
+			.execute("kill", { path: "proc://Worker/kill", content: "" }, caller.signal)
+			.catch((error: unknown) => error);
+		// The kill's first step ended the job; its answer still waits for the stopped run. The caller's turn stops
+		// then, not by the user.
+		await until(() => root.asyncJobManager?.getJob("Worker")?.status === "cancelled");
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		caller.abort(new Error("the turn's tool-call deadline passed"));
+		await killing;
+
 		host.stuck.finish();
 		await closed(host, "Worker");
 		await pastDeliveryWindow();

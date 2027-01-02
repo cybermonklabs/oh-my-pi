@@ -708,8 +708,8 @@ export async function executeCancel(
 		.filter(stillRunning)
 		.map(job => job.id);
 	manager.watchJobs(watchedIds);
-	// Jobs this call cancelled: if its caller stops waiting before the report, their owner is told of them instead.
-	const cancelledHere: string[] = [];
+	// Agent jobs this call cancelled, for their owner if the caller stops waiting for the report.
+	const cancelledHere: CancelledAgentJob[] = [];
 	try {
 		// One deadline for the whole call: every kill starts now and the report waits for them together, so a kill of
 		// several jobs answers as soon as a kill of one.
@@ -749,6 +749,9 @@ export async function executeCancel(
 			// live and idle, and the next message queued for it starts it again. Kill
 			// the agent too, as an explicit kill, before its run observes the abort.
 			const runAgent = agentRunOf(existing);
+			// Read before the kill detaches it: whether the agent's tool calls still run tells, if the caller stops
+			// waiting, a run that ended from one the kill cut short ({@link tellOwnerOfRunsEndedFirst}).
+			const agentSession = runAgent ? (session.agentRegistry?.get(runAgent)?.session ?? null) : null;
 			const killing = runAgent
 				? cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL, killOptions)
 				: undefined;
@@ -756,7 +759,7 @@ export async function executeCancel(
 			// the stopped run settles it as failed. This call's report tells the owner of it, so the job delivers nothing.
 			// A job with no agent ends here as before.
 			const cancelled = manager.cancel(id, { ownerId }, runAgent ? { by: "you" } : undefined);
-			if (cancelled && runAgent) cancelledHere.push(id);
+			if (cancelled && runAgent && killing) cancelledHere.push({ id, agentId: runAgent, agentSession, killing });
 			outcomes.push(
 				(async (): Promise<CancelOutcome> => {
 					const agentKill = await killing;
@@ -792,12 +795,56 @@ export async function executeCancel(
 			killedJobs,
 		});
 	} catch (error) {
-		// No report reaches the owner: each job this call cancelled tells the owner how it ended, as a job does that
-		// ends while nobody waits for it.
-		if (options.signal?.aborted) for (const id of cancelledHere) manager.tellOwnerOfCancel(id);
+		if (options.signal?.aborted) tellOwnerOfRunsEndedFirst(session, manager, cancelledHere);
 		throw error;
 	} finally {
 		manager.unwatchJobs(watchedIds);
+	}
+}
+
+/** A job that a kill cancelled in its first step: the agent whose run it is, that agent's session, the kill's outcome. */
+interface CancelledAgentJob {
+	id: string;
+	agentId: string;
+	agentSession: KillableSession | null;
+	killing: Promise<unknown>;
+}
+
+/**
+ * The caller of a kill stopped waiting for its report, so the report does not reach the owner. Each of `jobs`, which
+ * the kill cancelled, tells the owner how it ended if its run ended before the agent's close did (the release of its
+ * registration, or the kill itself where no lifecycle releases it): the job settled with no tool call of the agent
+ * still running. A kill that cancelled jobs only after the agent's close found such a job settled, with the result the
+ * owner then got once the kill's watch ended. A run that the kill cut short, with a tool call still running when its
+ * job settles, or one that goes on past the close, tells nothing, as such a job that kill cancelled did not.
+ */
+function tellOwnerOfRunsEndedFirst(
+	session: ToolSession,
+	manager: AsyncJobManagerApi,
+	jobs: readonly CancelledAgentJob[],
+): void {
+	const lifecycle = session.agentLifecycle?.();
+	for (const { id, agentId, agentSession, killing } of jobs) {
+		const job = manager.getJob(id);
+		if (!job) continue;
+		const runEnded = (): boolean => !agentSession || runningToolCalls(agentSession).length === 0;
+		if (job.endTime !== undefined) {
+			if (runEnded()) manager.tellOwnerOfCancel(id);
+			continue;
+		}
+		const closed = lifecycle ? lifecycle.whenReleased(agentId) : killing;
+		void Promise.race([
+			job.promise.then(
+				() => true,
+				() => true,
+			),
+			closed.then(
+				() => false,
+				() => false,
+			),
+		]).then(settledFirst => {
+			if (settledFirst && runEnded()) manager.tellOwnerOfCancel(id);
+		});
 	}
 }
 
