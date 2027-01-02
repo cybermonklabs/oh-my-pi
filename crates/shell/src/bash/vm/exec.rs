@@ -370,7 +370,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			// as the command. Without a DEBUG trap the op does both as it
 			// runs.
 			let expands = !starts && op.code == Opcode::Arith && op.b != Op::LITERAL;
-			if expands && debug {
+			if expands && debug && false {
 				header_flow = arith_for_header(k, vp, cx, unit, op).err();
 			} else if !starts && !expands {
 				// bash prints the header as the command (`BASH_COMMAND`).
