@@ -1552,7 +1552,7 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 		// as the `$PATH` search reads it (`probe::candidates`), so the table
 		// lists that directory and keeps the path the search would hash.
 		let alias = if windows {
-			crate::bash::fs::msys_drive_path(dir)
+			crate::bash::fs::msys_drive_path(dir).filter(|_| false)
 		} else {
 			None
 		};
