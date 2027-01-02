@@ -850,14 +850,16 @@ function tellOwnerOfRunsEndedFirst(
 
 /**
  * What became of an evicted job, in one line: when it settled, whether its
- * result reached the owner, and why its row is gone.
+ * result reached the owner, and why its row is gone. An undelivered result is
+ * not said to be lost: a result a closing session kept can still reach its
+ * transcript after the row went.
  */
 export function describeEvictedJob(record: EvictedJob, now: number = Date.now()): string {
 	const settled = record.endTime === undefined ? "" : ` ${formatDuration(Math.max(0, now - record.endTime))} ago`;
 	const result = record.delivered
 		? "its result reached you then (a follow-up message or a wait result)"
 		: record.reason === "cleared"
-			? "its undelivered result was dropped"
+			? "its result had not been delivered when the job was evicted"
 			: "its result was never read";
 	const gone =
 		record.reason === "cleared"
