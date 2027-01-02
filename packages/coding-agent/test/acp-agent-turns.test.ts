@@ -326,7 +326,9 @@ describe("ACP agentTurns capability", () => {
 		const always = { steering: { supported: true }, "dev.theorem.legion/messageId": true };
 		const asked = await initialize({ _meta: { omp: { agentTurns: true, unknownFlag: true } } });
 		expect(asked._meta).toEqual({ ...always, omp: { agentTurns: true } });
-		const malformed = await initialize({ _meta: { omp: { agentTurns: "yes" } } });
+		const calls = await initialize({ _meta: { omp: { agentTurns: true, agentMessageCalls: true } } });
+		expect(calls._meta).toEqual({ ...always, omp: { agentTurns: true, agentMessageCalls: true } });
+		const malformed = await initialize({ _meta: { omp: { agentTurns: "yes", agentMessageCalls: "yes" } } });
 		expect(malformed._meta).toEqual({ ...always, omp: { agentTurns: false } });
 		const silent = await initialize({});
 		expect(silent._meta).toEqual(always);
