@@ -13123,8 +13123,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Bound the wait for a just-fired sharpshooter extraction before dropping
 		// its subscriptions, so print-mode exits don't cut queued-delta writes.
 		const sharpshooterFlushed = flushSharpshooterExtraction(this, options.mnemopiConsolidateTimeoutMs);
+		// The release ends the consolidation passes this session owns; each charges what it already spent to this
+		// session's journal. The teardown waits for that (bounded as the flush) before the seal below drops writes.
+		let sharpshooterReleased: Promise<void> = Promise.resolve();
 		try {
-			releaseSharpshooterSession(this);
+			sharpshooterReleased = withTimeout(
+				releaseSharpshooterSession(this),
+				options.mnemopiConsolidateTimeoutMs ?? 5_000,
+				"Timed out waiting for Sharpshooter passes to charge the session's journal",
+			);
 		} catch (error) {
 			logger.warn("Session dispose: Sharpshooter release failed", { error: String(error) });
 		}
@@ -13141,6 +13148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
 			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
 			sharpshooterFlushed,
+			sharpshooterReleased,
 		]);
 		for (const result of results) {
 			if (result.status === "rejected") {

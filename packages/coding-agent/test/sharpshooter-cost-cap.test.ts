@@ -9,7 +9,10 @@
  * again after the tick's disk read: a capped holder's tick starts no pass, nor does one for a holder released or
  * capped meanwhile, and once a holder is released the next holder's tick sends. Under `/pause`, a held continuation
  * whose owner goes away ends at once and keeps the cut attempt's spend, and a pass held as it is dispatched reads its
- * timer after it waits for its provider slot, on a custom api as over HTTP.
+ * timer after it waits for its provider slot, on a custom api as over HTTP. A scheduled pass lives as long as the hold
+ * it works for: a holder's release, the last one's or one that leaves another holder, ends its continuation, in a
+ * `/pause` wait or in a wait for a busy provider slot, and settles once the cut spend is charged to its journal; a
+ * session's dispose seals that journal only after it.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -28,6 +31,8 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as consolidate from "@oh-my-pi/pi-coding-agent/sharpshooter/consolidate";
@@ -806,6 +811,193 @@ describe("the sharpshooter scheduler reads its holder after the tick's disk read
 		} finally {
 			tick.releaseA();
 			tick.releaseB();
+		}
+	});
+});
+
+describe("a scheduled pass lives as long as the hold it works for", () => {
+	/**
+	 * The bank's model: the first request reasons in a loop that the loop guard cuts, at $0.10, and turns `/pause` on
+	 * while it streams, so the continuation waits; the continuation answers, at $0.25. Returns each request's context
+	 * length.
+	 */
+	function loopThenPause(): number[] {
+		const requests: number[] = [];
+		registerCustomApi(API, (_model, context, options) => {
+			requests.push(context.messages.length);
+			if (requests.length === 1) agentPauseGate.pause();
+			const events = requests.length > 1 ? toolCallReply(API, PASS_COST) : loopingReply(API, 0.1);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				for (const event of events) {
+					if (options?.signal?.aborted) return;
+					stream.push(event);
+				}
+			});
+			return stream;
+		});
+		return requests;
+	}
+
+	/** What `manager`'s journal holds, each entry's cost. */
+	function journaled(manager: SessionManager): number[] {
+		return manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "model_usage" ? [Number(entry.usage.cost.total.toFixed(10))] : []));
+	}
+
+	/**
+	 * One request to the provider at a time, through a broker. The first request's slot and the continuation's are
+	 * granted; the continuation gives its slot up for the pause, and the one it asks for after the pause stays with
+	 * another request, so that wait ends only with its signal, `endsAfterMs` after the abort.
+	 */
+	function busySlotAfterPause(endsAfterMs = 0) {
+		const asked = Promise.withResolvers<void>();
+		let slots = 0;
+		const broker = ai.__providerInFlightForTesting.getBroker();
+		ai.configureProviderMaxInFlightRequests({ [PROVIDER]: 1 });
+		ai.configureProviderSlotBroker({
+			acquire: async (_provider, _limit, signal) => {
+				slots += 1;
+				if (slots < 3) return () => {};
+				asked.resolve();
+				const busy = Promise.withResolvers<() => void>();
+				const end = (): void => void setTimeout(() => busy.reject(signal?.reason), endsAfterMs);
+				if (signal?.aborted) end();
+				else signal?.addEventListener("abort", end, { once: true });
+				return busy.promise;
+			},
+		});
+		return {
+			asked: asked.promise,
+			restore(): void {
+				ai.configureProviderSlotBroker(broker);
+				ai.configureProviderMaxInFlightRequests(undefined);
+			},
+		};
+	}
+
+	it.each(["waits out /pause", "waits for the slot"])(
+		"the last holder's release ends its continuation that a busy provider slot keeps, and charges the cut spend first (continuation %s)",
+		async where => {
+			using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+			const harness = await createHarness(temp.path());
+			const manager = SessionManager.inMemory(temp.path());
+			const running = gate(0.5);
+			const requests = loopThenPause();
+			const slot = busySlotAfterPause();
+			const wait = observeGateWait();
+			const release = startSharpshooterScheduler({ ...harness, usageLedger: manager, costGate: () => running });
+			try {
+				await wait.parked;
+				if (where === "waits for the slot") {
+					agentPauseGate.resume();
+					await slot.asked;
+				}
+				// The session closes: its release settles once the pass has charged what it spent to the journal, which
+				// the session seals next.
+				await release();
+
+				expect({
+					requests: requests.length,
+					spent: Number(running.spent.toFixed(10)),
+					journaled: journaled(manager),
+				}).toEqual({ requests: 1, spent: 0.6, journaled: [0.1] });
+			} finally {
+				wait.restore();
+				agentPauseGate.resume();
+				await release();
+				slot.restore();
+			}
+		},
+		30_000,
+	);
+
+	it("a session's dispose seals its journal after its scheduled pass charged what it spent", async () => {
+		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+		const harness = await createHarness(temp.path());
+		fs.mkdirSync(harness.cwd, { recursive: true });
+		const model = harness.modelRegistry.find(PROVIDER, MODEL_ID);
+		if (!model) throw new Error("Expected the test model in the registry");
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		const requests = loopThenPause();
+		// The busy slot's wait ends a second after the abort: a dispose that did not wait for the pass would seal first.
+		const slot = busySlotAfterPause(1_000);
+		const atSeal: number[][] = [];
+		const seal = sessionManager.seal.bind(sessionManager);
+		vi.spyOn(sessionManager, "seal").mockImplementation(options => {
+			atSeal.push(journaled(sessionManager));
+			seal(options);
+		});
+		const wait = observeGateWait();
+		let session: AgentSession | undefined;
+		let disposed = false;
+		try {
+			// The session starts Sharpshooter as its memory backend: it holds the bank's timer, which ticks at once.
+			({ session } = await createAgentSession({
+				cwd: harness.cwd,
+				agentDir: harness.agentDir,
+				sessionManager,
+				authStorage: harness.modelRegistry.authStorage,
+				modelRegistry: harness.modelRegistry,
+				settings: Settings.isolated({
+					"memory.backend": "sharpshooter",
+					"sharpshooter.model": `${PROVIDER}/${MODEL_ID}`,
+					"sharpshooter.intervalMinutes": 5,
+					"compaction.enabled": false,
+				}),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			}));
+			await wait.parked;
+			agentPauseGate.resume();
+			await slot.asked;
+			disposed = true;
+			await session.dispose();
+
+			expect({ requests: requests.length, atSeal }).toEqual({ requests: 1, atSeal: [[0.1]] });
+		} finally {
+			wait.restore();
+			agentPauseGate.resume();
+			if (session && !disposed) await session.dispose();
+			slot.restore();
+		}
+	}, 30_000);
+
+	it("a holder's release ends its paused continuation while another holder of the bank stays", async () => {
+		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+		const a = await createHarness(temp.path());
+		const b: Harness = { ...a, sessionId: SESSION_B };
+		const managerA = SessionManager.inMemory(temp.path());
+		const gateA = gate(0.5);
+		const gateB = gate(0.5);
+		const requests = loopThenPause();
+		const wait = observeGateWait();
+		// A starts the bank's timer, which ticks at once for A; B joins and holds on after A goes.
+		const releaseA = startSharpshooterScheduler({ ...a, usageLedger: managerA, costGate: () => gateA });
+		const releaseB = startSharpshooterScheduler({ ...b, costGate: () => gateB });
+		try {
+			await wait.parked;
+			await releaseA();
+
+			expect({
+				requests: requests.length,
+				spentA: Number(gateA.spent.toFixed(10)),
+				journaledA: journaled(managerA),
+				spentB: gateB.spent,
+			}).toEqual({ requests: 1, spentA: 0.6, journaledA: [0.1], spentB: 0.5 });
+		} finally {
+			wait.restore();
+			agentPauseGate.resume();
+			await releaseA();
+			await releaseB();
 		}
 	});
 });
