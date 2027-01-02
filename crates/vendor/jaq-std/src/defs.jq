@@ -102,7 +102,7 @@ def sub($re; s; $flags):
       | .[-1].rest as $tail
       | . as $steps
       | range(0; [.[].pieces | length] | max) as $ix
-      | [$steps[].pieces | select(length > $ix) | .[$ix]] + [$tail] | add )
+      | [$steps[].pieces | select(length > $ix) | .[$ix]] | add )
       // $in;
 def sub($re; s): sub($re; s; "");
 def gsub($re; s; flags): sub($re; s; flags + "g");
