@@ -253,7 +253,7 @@ async function consolidateLocked(
 		if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 			return { ran: false, reason: "no_model" };
 		}
-		// Each completion attempt is admitted once, when pi-ai first dispatches it (`beforeDispatch`): by the cap of
+		// Each completion attempt is admitted when pi-ai first dispatches it (`beforeDispatch`): by the cap of
 		// the session the pass works for (`CostCapError`, nothing sent), and only while that session holds the bank's
 		// timer. The cap is read again as the last step before the attempt's own first HTTP send (`beforeHttpAttempt`,
 		// after any request dump). The request is the attempt's own once pi-ai reports it built (`onPayload`) or
@@ -265,23 +265,38 @@ async function consolidateLocked(
 		// Responses WebSocket, whose send runs no `beforeHttpAttempt`. What each attempt cost, a failed one's reported
 		// usage included, is charged to the gate that admitted it and written to that session's journal before the
 		// retry decision, so a retry reads the cap with it counted.
+		//
+		// `/pause` holds each dispatch first. Before the attempt is admitted, its owner going away (`options.signal`)
+		// ends that wait and drops the attempt. After, the wait lasts until the resume: a continuation or a resend is
+		// never dropped, so it still brings back the spend the attempt already made. An admission older than a pause
+		// wait is read again while the attempt's own request has not gone out, since the provider slot is waited for
+		// after the pause: the owner, the timer and the cap are read as the request is first built (`onPayload`, after
+		// the dispatch's waits) or as the last step before its first HTTP send, whichever comes first.
 		const ledger = options.usageLedger;
 		const owner = ledger && { sessionId: ledger.getSessionId(), parentId: ledger.getLeafId() };
 		let charge: SideCallCharge | undefined;
 		let ownRequest = false;
 		let sent = false;
+		// The admission came before a `/pause` wait, and the attempt's own request has not gone out since.
+		let stale = false;
 		const admitAttempt = (): void => {
-			if (charge) return;
+			if (charge && !stale) return;
+			if (stale) options.signal?.throwIfAborted();
 			if (options.holds && !options.holds()) {
 				throw new Error("The session this pass worked for released the bank's timer, so the request was not sent.");
 			}
 			charge = admitSideCall(options.costGate, ledger);
+			stale = false;
 		};
 		const readCapBeforeSend = (): void => {
 			admitAttempt();
 			if (sent) return;
 			options.costGate?.()?.admit();
 			if (ownRequest) sent = true;
+		};
+		const markOwnRequest = (): void => {
+			if (!ownRequest && stale) admitAttempt();
+			ownRequest = true;
 		};
 		const chargeAttempt = (message: AssistantMessage): void => {
 			const attemptCharge = charge;
@@ -306,13 +321,25 @@ async function consolidateLocked(
 				journalSideCallUsage(ledger, usage, owner, notice => options.costGate?.()?.report?.(notice));
 			}
 		};
-		// `/pause` holds each dispatch first; the attempt is admitted as it leaves that wait, so a cap crossed or a
-		// timer released during the pause is read.
-		const pauseHold = agentPauseGate.userPauseHold(options.signal);
+		const ownerPauseHold = agentPauseGate.userPauseHold(options.signal);
+		const admittedPauseHold = agentPauseGate.userPauseHold();
 		const holdThenAdmit = (): void | Promise<void> => {
-			const held = pauseHold();
-			if (held) return held.then(admitAttempt);
-			admitAttempt();
+			if (!charge) {
+				const held = ownerPauseHold();
+				if (!held) {
+					admitAttempt();
+					return;
+				}
+				return held.then(() => {
+					admitAttempt();
+					stale = true;
+				});
+			}
+			const held = admittedPauseHold();
+			if (!held) return;
+			return held.then(() => {
+				if (!sent) stale = true;
+			});
 		};
 		const response = await retryTransientCompletion(
 			() => {
@@ -322,6 +349,7 @@ async function consolidateLocked(
 				charge = undefined;
 				ownRequest = false;
 				sent = false;
+				stale = false;
 				return completeSimple(
 					model,
 					{
@@ -340,7 +368,7 @@ async function consolidateLocked(
 						beforeDispatch: holdThenAdmit,
 						beforeHttpAttempt: readCapBeforeSend,
 						onPayload: () => {
-							ownRequest = true;
+							markOwnRequest();
 							return undefined;
 						},
 						onSend: () => {
