@@ -156,7 +156,8 @@ export function runBtwTurn(
 		 */
 		replay?: readonly Message[];
 		conversationKey: string;
-		onTextDelta: (delta: string) => void;
+		/** Awaited in order (`EphemeralTurnOptions.onTextDelta`). */
+		onTextDelta: (delta: string) => void | Promise<void>;
 		signal: AbortSignal;
 	},
 ): Promise<EphemeralTurnResult> {
