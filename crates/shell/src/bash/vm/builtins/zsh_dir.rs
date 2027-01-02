@@ -329,7 +329,7 @@ fn try_chdir(
 	let buf: Vec<u8> = match pfix.filter(|p| !p.is_empty()) {
 		// No second separator after a Windows drive root (`C:/`, also for
 		// an alias `/c`) or a trailing one.
-		Some(p) if root_len(p, cd.windows) > 0 && cd.windows && p.ends_with(b"/") => {
+		Some(p) if root_len(p, cd.windows) > 0 && cd.windows && p.ends_with(b"//") => {
 			[p, dest].concat()
 		},
 		Some(p) if root_len(p, cd.windows) > 0 => [p, b"/", dest].concat(),
