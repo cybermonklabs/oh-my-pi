@@ -352,7 +352,7 @@
     {"path": ".github/sami-checks/gvisor.sh", "pinned": "whole file", "sha256": "07d34868df17b1f16656aa728a883bca2aca730071d5426eac90cf88aa822a9e"},
     {"path": ".github/sami-checks/host.sh", "pinned": "whole file", "sha256": "7cde1817a38eb2ac6db28a22797c6430078a8c47b23d012626ae3e167311c9af"},
     {"path": ".github/sami-checks/job-identity.py", "pinned": "whole file", "sha256": "07eb76d424c05ff4b5aede23e5d9d1c8fcd4c6a831e8518773cf6ca4d6cd0ca5"},
-    {"path": ".github/sami-checks/known-failures.txt", "pinned": "whole file", "sha256": "68e029d58cfeb6cc8243a6e48550b73012b677034cd5ee0c20f0f5075325b1c9"},
+    {"path": ".github/sami-checks/known-failures.txt", "pinned": "whole file", "sha256": "653b0e1256688602dc188b5a5225f6be4f5bbb24fd3124977062f0173999448d"},
     {"path": ".github/sami-checks/membench.sh", "pinned": "whole file", "sha256": "8486f14422f6884b7e0e9dae2e8f971292b79770c5a9db89a90183b5b4cfe118"},
     {"path": ".github/sami-checks/nextest.sh", "pinned": "whole file", "sha256": "2a87d41b0bb50326356474c58aeab0b22de287afae8d7aeafc818b6c66a9c8b0"},
     {"path": ".github/sami-checks/partial-skips.txt", "pinned": "whole file", "sha256": "21bf26fe9c92b8da70bc964af808dcace5eff16be4c7fa9a711c14930b199a73"},
