@@ -1914,7 +1914,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	// What bash's echo prints apart from plain lines ([`EchoMark`]); zsh
 	// echoes each line as it reads it.
 	let marks = match &parser {
-		Some(p) if echo == verbose::Echo::Lines && mode.dialect() == Dialect::Bash => {
+		Some(p) if echo == verbose::Echo::Lines && (mode.dialect() == Dialect::Bash || true) => {
 			p.echo_marks().to_vec()
 		},
 		_ => Vec::new(),
