@@ -466,14 +466,15 @@ own_default() {
 # nodev, ro or noreset; see its stubs), IGNORED_LINE (a line written to
 # rust-test-ignored.txt as it is), UNRUNNABLE
 # (rust-test-unrunnable.txt lines, each citing an #[ignore]) and
-# UNRUNNABLE_LINE (a line written there as it is).
+# UNRUNNABLE_LINE (a line written there as it is), and KNOWN_LINE (a line
+# written to rust-test-known-failures.txt as it is).
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
 	# The XV* cases are the Linux job's display step, which reads
 	# /proc/<pid>/stat and uses GNU stat (-c), getfacl and setfacl. Only XV6,
-	# XV11, XV11b and XV12 stop before it, in the lists every job reads.
-	if [ "$os" != Linux ] && [[ "$name" == XV* && "$name" != XV@(6|11|11b|12)-* ]]; then
+	# XV11, XV11b, XV11c and XV12 stop before it, in the lists every job reads.
+	if [ "$os" != Linux ] && [[ "$name" == XV* && "$name" != XV@(6|11|11b|11c|12)-* ]]; then
 		skip=$((skip + 1))
 		printf 'SKIP %-44s the display step runs on Linux only; this is %s\n' "$name" "$os"
 		return 0
@@ -487,6 +488,7 @@ run() {
 	}
 	if [ "$entries" != MISSING ]; then list rust-test-known-failures.txt "$entries" "owner fix: reason"; fi
 	if [ -n "${FLAKY:-}" ]; then printf '%s\n' "$FLAKY" | while read -r a b; do printf '%s %s  flaky: a race\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-known-failures.txt"; fi
+	if [ -n "${KNOWN_LINE:-}" ]; then printf '%s\n' "$KNOWN_LINE" >>"$w/repo/.github/sami/rust-test-known-failures.txt"; fi
 	list rust-test-root-targets.txt "${ROOTS:+$ROOTS ${ROOT_COUNT:-2}}" "why"
 	list rust-test-known-skips.txt "${KNOWN_SKIPS:-}" "reason"
 	list rust-test-known-output.txt "${KNOWN_OUTPUT:-}" "prints a summary; no skip"
@@ -1334,6 +1336,9 @@ UINPUT_MODE=missing IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_u
 UINPUT_MODE=nodev IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVUNOT" ONCE_MSG="$XVUONCE" run XV10b-no-uinput-device-node-fails-once-and-does-not-run 1 "$D d::needs_uinput did not run: [^ ]+/dev/uinput is not writable by [^ ]+: no device node at [^ ]+/dev/uinput, though sudo modprobe uinput exited 0" '' "$XVUMAIN"
 UINPUT_MODE=ro IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVUNOT" ONCE_MSG="$XVUONCE" run XV10c-uinput-device-still-not-writable-fails-once-and-does-not-run 1 "$D d::needs_uinput did not run: [^ ]+/dev/uinput is not writable by [^ ]+: still not writable after sudo setfacl -m u:[^ ]+:rw [^ ]+/dev/uinput \\(exit 1: setfacl: [^ ]+/dev/uinput: Operation not supported\\); sudo modprobe uinput exited 0" '' "$XVUMAIN"
 IGNORED_LINE="$D d::needs_uinput  uinput: a device" OWN_TESTS="d::one d::needs_uinput" run XV11-uinput-marker-without-display-stops 1 "$D d::needs_uinput has \`uinput: \` other than right after \`display: \`, and the job gives /dev/uinput only to a \`display: uinput: \` run" '' "$XVUMAIN"
+# A blank before the why is a space or a tab, as every reader of the lists
+# takes it (list_whys): a tab before a misplaced marker stops as well.
+IGNORED_LINE="$D d::needs_uinput  "$'\t'"uinput: a device" OWN_TESTS="d::one d::needs_uinput" run XV11c-uinput-marker-after-a-tab-stops 1 "$D d::needs_uinput has \`uinput: \` other than right after \`display: \`, and the job gives /dev/uinput only to a \`display: uinput: \` run" '' "$XVUMAIN"
 IGNORED_LINE="$D d::needs_uinput  opt: uinput: a sweep" OWN_TESTS="d::one d::needs_uinput" run XV11b-uinput-marker-after-opt-stops 1 "$D d::needs_uinput has \`uinput: \` other than right after \`display: \`" '' "$XVUMAIN"
 CARGO_MODE=ignored IGNORED_UINPUT="sdk/rust/demo:test:wire a::slow" run XV12-uinput-marker-on-a-cargo-target-stops 1 'sdk/rust/demo:test:wire a::slow is a cargo target, and `display: uinput: ` \(an X server of its own and a writable /dev/uinput\) is for a Bazel one' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 XVU2MAIN="{ $P; rt $D PASSED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 3 }\n{ \"type\": \"test\", \"name\": \"d::one\", \"event\": \"ok\" }\n{ \"type\": \"test\", \"name\": \"d::needs_uinput\", \"event\": \"ignored\" }\n{ \"type\": \"test\", \"name\": \"d::needs_uinput_b\", \"event\": \"ignored\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 2, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
@@ -1640,6 +1645,9 @@ NOT_MSG='bazel test exited|reported \[' IGNORED_RUN="//crates/vcs:gone_test x::y
 # every attempt, it is new (J157); passed on the first, it passes with a
 # notice (J158). A plain known failure on a retried attempt stays as J17b.
 FLAKY="$B x::f" MAIN_MUST_FLAKY="$B" run J156-flaky-listed-failed-then-passed 0 "Known flaky test, failed on 1 of 2 attempts and passed on another: $B x::f" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FLAKY \"\$a\" \"\$f\"; } >\"\$bep\"; exit 0"
+# A tab before `flaky: ` is a blank before the why (list_marked): the target
+# gets its retries, as the seed's control reads it flaky (Z5b).
+KNOWN_LINE="$B x::f  "$'\t'"flaky: a race" MAIN_MUST_FLAKY="$B" run J156b-flaky-reason-after-a-tab 0 "Known flaky test, failed on 1 of 2 attempts and passed on another: $B x::f" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FLAKY \"\$a\" \"\$f\"; } >\"\$bep\"; exit 0"
 NOT_MSG='Known flaky test, failed on' FLAKY="$B x::f" run J157-flaky-listed-failed-every-attempt 1 "$B x::f is listed flaky in .github/sami/rust-test-known-failures.txt, but failed on every attempt \\(2 of 2\\): NEW" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_fail x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FAILED \"\$a \$f\"; } >\"\$bep\"; exit 3"
 NOT_MSG='Known failure did not happen|failed and is not in' FLAKY="$B x::f" run J158-flaky-listed-passed-first 0 "$B x::f is listed flaky in .github/sami/rust-test-known-failures.txt and did not fail" '' "f=\"\$(tpath $B)\"; mkdir -p \"\$(dirname \"\$f\")\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B PASSED '' \"\$f\"; } >\"\$bep\"; exit 0"
 
@@ -4294,7 +4302,7 @@ SEED_MODE=warm NOT_MSG='::error|disk_cache' srun G13-a-mode-that-is-no-mode-is-c
 # the compare job's script on two results files, each line written as
 # `<target>|<test>|<final>|<per invocation>`; `none` writes no file and `empty`
 # an empty one. The flaky targets are written as `flaky: ` lines of a
-# known-failure list.
+# known-failure list, and KNOWN_LINE, if set, as it is after them.
 compare_sh="${RUST_TEST_COMPARE_SH:-$repo/.github/sami/rust-test-results-compare.sh}"
 zrun() {
 	local name="$1" want="$2" msg="$3" w out rc side body
@@ -4314,6 +4322,7 @@ zrun() {
 		echo '# known failures'
 		echo
 		[ -z "${6:-}" ] || printf '%s\n' "$6" | while read -r t n; do printf '%s %s  flaky: a race\n' "$t" "$n"; done
+		[ -z "${KNOWN_LINE:-}" ] || printf '%s\n' "$KNOWN_LINE"
 	} >"$w/known-failures.txt"
 	out="$(bash --noprofile --norc "$compare_sh" "$w/cold" "$w/seeded" "$w/known-failures.txt" 2>&1)"
 	rc=$?
@@ -4335,6 +4344,12 @@ zrun Z4-a-test-only-the-cold-run-ran-fails 1 'diff_test a::three ran in the cold
 # test's may not.
 NOT_MSG='::error' zrun Z5-a-flaky-target-is-compared-by-its-final-status 0 'The seeded run.s results are the cold run.s' "//crates/diff:diff_test|a::one|ok|main=failed,main=ok" "//crates/diff:diff_test|a::one|ok|main=ok" "//crates/diff:diff_test a::one"
 zrun Z6-attempts-that-differ-elsewhere-fail 1 'diff_test a::one is ok in both runs, and ran \[main=failed,main=ok\] cold and \[main=ok\] seeded' "//crates/diff:diff_test|a::one|ok|main=failed,main=ok" "//crates/diff:diff_test|a::one|ok|main=ok"
+# The list is read as the rust_test job reads it (list_marked): a tab before
+# `flaky: ` is a blank before the why (Z5b, as J156b); another why after a
+# tab is no flaky one (Z6b); a malformed line is UNKNOWN, named (Z13).
+NOT_MSG='::error' KNOWN_LINE="//crates/diff:diff_test a::one  "$'\t'"flaky: a race" zrun Z5b-a-flaky-reason-after-a-tab 0 'targets listed flaky: 1$' "//crates/diff:diff_test|a::one|ok|root=failed,root=ok" "//crates/diff:diff_test|a::one|ok|root=ok"
+KNOWN_LINE="//crates/diff:diff_test a::one  "$'\t'"a reason" zrun Z6b-another-reason-after-a-tab-is-no-flaky-one 1 'diff_test a::one is ok in both runs, and ran \[root=failed,root=ok\] cold and \[root=ok\] seeded' "//crates/diff:diff_test|a::one|ok|root=failed,root=ok" "//crates/diff:diff_test|a::one|ok|root=ok"
+KNOWN_LINE="//crates/diff:diff_test a::one flaky: a race" zrun Z13-a-malformed-list-line-is-unknown 1 'UNKNOWN: .*known-failures.txt has a malformed line \(above\)' "$ZA" "$ZA"
 zrun Z7-no-results-file-is-unknown 1 'UNKNOWN: .*/seeded/results.tsv is not there' "$ZA" none
 zrun Z8-an-empty-results-file-is-unknown 1 'UNKNOWN: .*/cold/results.tsv is empty' empty "$ZA"
 zrun Z9-a-line-that-is-no-result-is-unknown 1 'UNKNOWN: .*cold/results.tsv has a line that is not' "//crates/diff:diff_test|a::one|ok" "$ZA"
