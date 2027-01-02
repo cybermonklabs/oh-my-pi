@@ -1707,7 +1707,8 @@ mod tests {
 	}
 
 	/// Waits in the kernel's lock queue. These tests read `/proc/locks`, whose
-	/// `->` lines are the requests waiting there, so they run on Linux.
+	/// `->` lines are the requests waiting there, so they run on Linux, and
+	/// only where that file exists (`locks_absent`).
 	#[cfg(target_os = "linux")]
 	mod queue {
 		use std::{
@@ -1731,6 +1732,26 @@ mod tests {
 				path.display()
 			);
 			None
+		}
+
+		/// Whether `/proc/locks` is missing, as under gVisor, whose `/proc`
+		/// has no such file: then `test` (its function's name) records the
+		/// absence with the probe's line, or prints it where nothing records
+		/// it, and runs nothing, as no other view of a process shows that it
+		/// waits in `flock(2)`. Any other error reading the file fails the
+		/// test.
+		fn locks_absent(test: &str) -> bool {
+			match std::fs::read_to_string("/proc/locks") {
+				Ok(_) => false,
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+					let line = format!("ABSENT: /proc/locks: {e}");
+					if !omp_shell::testkit::absent::record(test, &line) {
+						eprintln!("{line}");
+					}
+					true
+				},
+				Err(e) => panic!("/proc/locks: {e}"),
+			}
 		}
 
 		/// The process of each request that waits in the kernel's queue for a
@@ -1878,6 +1899,9 @@ mod tests {
 		/// wins a handover only by luck.
 		#[tokio::test]
 		async fn a_waiter_takes_its_turn_among_blocked_system_flocks() {
+			if locks_absent("a_waiter_takes_its_turn_among_blocked_system_flocks") {
+				return;
+			}
 			let Some(system) = system_flock() else { return };
 			let dir = tempfile::tempdir().expect("tempdir");
 			let holder = other_handle(dir.path());
@@ -1939,6 +1963,9 @@ mod tests {
 		/// descriptors.
 		#[tokio::test]
 		async fn a_cancelled_wait_leaves_the_queue() {
+			if locks_absent("a_cancelled_wait_leaves_the_queue") {
+				return;
+			}
 			let Some(_) = system_flock() else { return };
 			let dir = tempfile::tempdir().expect("tempdir");
 			let shell_fd = other_handle(dir.path());
@@ -1978,6 +2005,9 @@ mod tests {
 		/// request out of the queue, in both forms.
 		#[tokio::test]
 		async fn a_timed_out_wait_leaves_the_queue() {
+			if locks_absent("a_timed_out_wait_leaves_the_queue") {
+				return;
+			}
 			let Some(_) = system_flock() else { return };
 			let dir = tempfile::tempdir().expect("tempdir");
 			let shell_fd = other_handle(dir.path());
@@ -2018,6 +2048,9 @@ mod tests {
 		/// when cancelled.
 		#[tokio::test]
 		async fn fifty_waits_leave_the_runtime_free() {
+			if locks_absent("fifty_waits_leave_the_runtime_free") {
+				return;
+			}
 			let Some(_) = system_flock() else { return };
 			let threads = || std::fs::read_dir("/proc/self/task").expect("/proc/self/task").count();
 			let dir = tempfile::tempdir().expect("tempdir");
@@ -2058,6 +2091,9 @@ mod tests {
 		/// lock is free again.
 		#[tokio::test]
 		async fn a_dead_process_leaves_the_lock_free_after_its_turn() {
+			if locks_absent("a_dead_process_leaves_the_lock_free_after_its_turn") {
+				return;
+			}
 			let Some(_) = system_flock() else { return };
 			const WAITING_IN: &str = "OMP_FLOCK_TEST_WAITING_IN";
 			if let Some(dir) = std::env::var_os(WAITING_IN) {
@@ -2097,6 +2133,9 @@ mod tests {
 		/// runs once the lock is free.
 		#[tokio::test]
 		async fn a_wait_outlives_its_killed_flock() {
+			if locks_absent("a_wait_outlives_its_killed_flock") {
+				return;
+			}
 			let Some(_) = system_flock() else { return };
 			let dir = tempfile::tempdir().expect("tempdir");
 			let holder = other_handle(dir.path());
