@@ -44,6 +44,8 @@ export function sessionResolveContext(
 	session: ToolSession,
 	options: {
 		signal?: AbortSignal;
+		steeringSignal?: AbortSignal;
+		onWaitNote?: (note: string) => void;
 		elicit?: MCPElicitHandler;
 		skipDirectoryListing?: boolean;
 		containSkillPaths?: boolean;
@@ -54,6 +56,8 @@ export function sessionResolveContext(
 		activeRepoRoot: session.getActiveRepoRoot?.(),
 		settings: session.settings,
 		signal: options.signal,
+		steeringSignal: options.steeringSignal,
+		onWaitNote: options.onWaitNote,
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
 		sessionStorage: session.sessionManager?.getStorage?.(),

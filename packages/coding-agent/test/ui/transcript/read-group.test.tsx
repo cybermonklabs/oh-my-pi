@@ -58,6 +58,31 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(propsOf(row).target).toBe("Read");
 	});
 
+	test("a running read shows what it waits for until its result comes, alone and in a group", () => {
+		const group = new ReadGroup();
+		const block = mountBlock(group);
+		const note = "history://Child: building Child's whole transcript (3 s so far).";
+		type Term = { single?: { waitNote?: string }; tree?: { waitNote?: string }[] };
+		const shown = () => {
+			const props = propsOf(block());
+			const term = props.term as Term;
+			return {
+				meta: JSON.stringify(props.meta ?? null),
+				notes: [term.single, ...(term.tree ?? [])].flatMap(row => (row ? [row.waitNote] : [])),
+			};
+		};
+		group.updateArgs({ path: "history://Child" }, "a");
+		group.updateResult(result(note), true, "a");
+		expect(shown().meta).toContain(note);
+		expect(shown().notes).toEqual([note]);
+		group.updateArgs({ path: "src/b.ts" }, "b");
+		group.updateResult(result("ok"), false, "b");
+		expect(shown().notes).toEqual([note, undefined]);
+		group.updateResult(result("# Child\n\nthe text"), false, "a");
+		expect(shown().notes).toEqual([undefined, undefined]);
+		expect(shown().meta).not.toContain(note);
+	});
+
 	test("opening a grouped Markdown preview leaves the other read folded", async () => {
 		const group = new ReadGroup({ showContentPreview: true });
 		for (const id of ["a", "b"]) {

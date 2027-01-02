@@ -451,12 +451,14 @@ describe("a history read of a long session", () => {
 	/**
 	 * One read with `interrupt` run in an event-loop turn after it parsed its first record and before it ended; with
 	 * `everySlice`, in every such turn. Returns its text or error and how many times `interrupt` ran mid-read.
+	 * `writesLimit` is the read's limit for its waits for the session's writes.
 	 */
 	async function readWith(
 		session: AgentSession,
 		interrupt: () => unknown,
 		everySlice = false,
 		view = BARE,
+		writesLimit?: AbortSignal,
 	): Promise<{ outcome: ReadOutcome; interruptions: number }> {
 		const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
 		const started = parses.mock.calls.length;
@@ -467,7 +469,7 @@ describe("a history read of a long session", () => {
 			interruptions++;
 			void interrupt();
 		});
-		const outcome = await session.renderTranscript(view).then(
+		const outcome = await session.renderTranscript(view, undefined, writesLimit).then(
 			text => ({ text }),
 			(error: unknown) => ({ error: String(error) }),
 		);
@@ -682,6 +684,77 @@ describe("a history read of a long session", () => {
 		const before = parses.mock.calls.length;
 		await expect(session.renderTranscript(BARE, AbortSignal.abort(new Error("gone")))).rejects.toThrow("gone");
 		expect(parses.mock.calls.length).toBe(before);
+	});
+
+	it("leaves its first wait for the session's writes once its time for them has run out, while a reader without a limit waits on", async () => {
+		const { session } = await start(longSession());
+		const expected = onePassText(session);
+		const writes = Promise.withResolvers<void>();
+		vi.spyOn(session, "settleInFlightMessagePersistence").mockImplementation(() => writes.promise);
+		const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
+		const started = parses.mock.calls.length;
+		const limit = new AbortController();
+		let limited: ReadOutcome | undefined;
+		void session.renderTranscript(BARE, undefined, limit.signal).then(
+			text => {
+				limited = { text };
+			},
+			(error: unknown) => {
+				limited = { error: String(error) };
+			},
+		);
+		const unlimited = session.renderTranscript(BARE);
+		await nextTurn();
+		expect(limited).toBeUndefined();
+		limit.abort(new Error("out of time for the writes"));
+		for (let turn = 0; turn < 5 && !limited; turn++) await nextTurn();
+		expect(limited).toEqual({ error: "Error: out of time for the writes" });
+		expect(parses.mock.calls.length).toBe(started);
+		writes.resolve();
+		expect(await unlimited).toBe(expected);
+	});
+
+	it("builds on once its time for the session's writes has run out while it builds", async () => {
+		const { session } = await start(longSession());
+		const before = onePassText(session);
+		const limit = new AbortController();
+		const { outcome, interruptions } = await readWith(
+			session,
+			() => limit.abort(new Error("out of time for the writes")),
+			false,
+			BARE,
+			limit.signal,
+		);
+		expect(interruptions).toBe(1);
+		expect(outcome).toEqual({ text: before });
+	});
+
+	it("leaves the wait for the session's writes at a start over once its time for them has run out", async () => {
+		const { session, manager } = await start(longSession());
+		// The first wait for the writes ends at once; the start over's wait does not end.
+		const writes = Promise.withResolvers<void>();
+		let settles = 0;
+		vi.spyOn(session, "settleInFlightMessagePersistence").mockImplementation(() =>
+			settles++ === 0 ? Promise.resolve() : writes.promise,
+		);
+		const limit = new AbortController();
+		const { outcome, interruptions } = await readWith(
+			session,
+			() => {
+				limit.abort(new Error("out of time for the writes"));
+				manager.updateEntryBody("u2", entry => {
+					if (entry.type === "message" && entry.message.role === "user")
+						entry.message.content = "changed in place";
+				});
+			},
+			false,
+			BARE,
+			limit.signal,
+		);
+		expect(interruptions).toBe(1);
+		expect(settles).toBe(2);
+		expect(outcome).toEqual({ error: "Error: out of time for the writes" });
+		writes.resolve();
 	});
 
 	it("renders every kind of message as the one-pass read does, for every option", async () => {

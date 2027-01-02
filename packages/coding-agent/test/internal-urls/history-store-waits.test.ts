@@ -17,6 +17,7 @@ import { HistoryProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -247,19 +248,73 @@ async function ioTurns(t: Tree): Promise<void> {
 	}
 }
 
-function watch<T>(promise: Promise<T>): { settled: () => boolean; error: () => unknown } {
+function watch<T>(promise: Promise<T>): { settled: () => boolean; error: () => unknown; value: () => T | undefined } {
 	let done = false;
 	let failure: unknown;
+	let result: T | undefined;
 	promise.then(
-		() => {
+		value => {
 			done = true;
+			result = value;
 		},
 		(error: unknown) => {
 			done = true;
 			failure = error;
 		},
 	);
-	return { settled: () => done, error: () => failure };
+	return { settled: () => done, error: () => failure, value: () => result };
+}
+
+/** A live handle for the child whose wait for its writes in flight and whose build are the case's. */
+function registerHandle(
+	t: Tree,
+	handle: {
+		settle?: () => Promise<void>;
+		render: (options: unknown, signal?: AbortSignal, writesLimit?: AbortSignal) => Promise<string | null>;
+	},
+): void {
+	AgentRegistry.global().register({
+		id: "Child",
+		displayName: "task",
+		kind: "sub",
+		session: {
+			messages: [],
+			...(handle.settle ? { settleInFlightMessagePersistence: handle.settle } : {}),
+			renderTranscript: handle.render,
+		} as never,
+		sessionFile: CHILD,
+		sessionStorage: t.storage,
+		status: "running",
+	});
+}
+
+/** A build the case ends: it keeps the signals the read gave it. */
+function heldBuild() {
+	const text = Promise.withResolvers<string | null>();
+	const seen: { signal?: AbortSignal; writesLimit?: AbortSignal; calls: number } = { calls: 0 };
+	const render = (_options: unknown, signal?: AbortSignal, writesLimit?: AbortSignal) => {
+		seen.calls++;
+		seen.signal = signal;
+		seen.writesLimit = writesLimit;
+		return text.promise;
+	};
+	return { text, seen, render };
+}
+
+/** The tree's read context, with the caller's stop, its steering signal, and the notes the read gives. */
+function readContext(t: Tree) {
+	const notes: string[] = [];
+	const stop = new AbortController();
+	const steering = new AbortController();
+	const context = {
+		...t.context,
+		signal: stop.signal,
+		steeringSignal: steering.signal,
+		onWaitNote: (note: string) => {
+			notes.push(note);
+		},
+	};
+	return { notes, stop, steering, context };
 }
 
 describe("history:// reads while the session store has writes queued", () => {
@@ -313,13 +368,14 @@ describe("history:// reads while the session store has writes queued", () => {
 		registerParked(t);
 		const held = watch(holdWrite(t, SIBLING));
 		vi.useFakeTimers();
-		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		// No agent of the registry is named Sibling, so the read lists the caller's agents.
+		const read = watch(InternalUrlRouter.instance().resolve("history://Sibling", t.context));
 		const index = watch(InternalUrlRouter.instance().resolve("history://", t.context));
 		await drain();
 		vi.advanceTimersByTime(STORE_WAIT_MS);
 		await drain();
 		expect(String(read.error())).toContain(
-			"history://Child: the session store has not finished writing this session's agent transcripts, which the read lists first, 10 s after the read started.",
+			"history://Sibling: the session store has not finished writing this session's agent transcripts, which the read lists first, 10 s after the read started.",
 		);
 		expect(String(index.error())).toContain("history://: the session store has not finished writing");
 		expect(held.settled()).toBe(false);
@@ -596,4 +652,317 @@ describe("history:// reads while the session store has writes queued", () => {
 		expect(copy).toContain("exit=1");
 		await expect(fs.stat(path.join(t.dir.path(), "out.txt"))).rejects.toThrow("ENOENT");
 	}, 30_000);
+});
+
+describe("history:// reads within one time limit, with a note after 3 s, ended by a message", () => {
+	const LISTING =
+		"the session store has not finished writing this session's agent transcripts, which the read lists first";
+
+	it("reads a closed agent of the caller's tree that the registry names, and the one agent a name matches in another letter case, while the agent list waits", async () => {
+		const t = await tree();
+		registerParked(t);
+		const held = watch(holdWrite(t, SIBLING));
+		vi.useFakeTimers();
+		const exact = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		const miscased = watch(InternalUrlRouter.instance().resolve("history://child", t.context));
+		await ioTurns(t);
+		expect(exact.error()).toBeUndefined();
+		expect(exact.value()?.content).toContain("Child: second answer");
+		expect(miscased.error()).toBeUndefined();
+		expect(miscased.value()?.content).toContain("Child: second answer");
+		expect(held.settled()).toBe(false);
+	});
+
+	it("waits for the agent list for a name two agents match in another letter case, and for a nested name", async () => {
+		const t = await tree();
+		registerParked(t);
+		AgentRegistry.global().register({
+			id: "CHILD",
+			displayName: "other",
+			kind: "sub",
+			session: null,
+			sessionFile: "/sessions/root/CHILD.jsonl",
+			sessionStorage: t.storage,
+			status: "parked",
+		});
+		watch(holdWrite(t, SIBLING));
+		vi.useFakeTimers();
+		const twice = watch(InternalUrlRouter.instance().resolve("history://child", t.context));
+		const nested = watch(InternalUrlRouter.instance().resolve("history://Child.Sub", t.context));
+		await ioTurns(t);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 1);
+		await drain();
+		expect(twice.settled()).toBe(false);
+		expect(nested.settled()).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(String(twice.error())).toContain(`history://child: ${LISTING}, 10 s after the read started.`);
+		expect(String(nested.error())).toContain(`history://Child.Sub: ${LISTING}, 10 s after the read started.`);
+	});
+
+	it("reads the root session's direct child by its exact name while the agent list waits", async () => {
+		const t = await tree();
+		const held = watch(holdWrite(t, SIBLING));
+		const page = readText(await new ReadTool(t.tools).execute("read", { path: "history://Child" }));
+		expect(page).toContain("Child: second answer");
+		expect(held.settled()).toBe(false);
+	}, 30_000);
+
+	it("fails a live agent's read 10 s after it started when its session has not recorded its latest messages, and says so at 3 s", async () => {
+		const t = await tree();
+		const build = heldBuild();
+		registerHandle(t, { settle: () => new Promise<void>(() => {}), render: build.render });
+		const r = readContext(t);
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", r.context));
+		await drain();
+		vi.advanceTimersByTime(2_999);
+		await drain();
+		expect(r.notes).toEqual([]);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(r.notes).toEqual([
+			"history://Child: Child's session has not finished recording its latest messages; the read waits for it up to 10 s (3 s so far).",
+		]);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 3_000 - 1);
+		await drain();
+		expect(read.settled()).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(String(read.error())).toContain(
+			"history://Child: Child's session has not finished recording its latest messages, 10 s after the read started. Nothing was read; a later try may work.",
+		);
+		expect(build.seen.calls).toBe(0);
+	});
+
+	it("says at 3 s that a lookup waits for the agent list", async () => {
+		const t = await tree();
+		registerParked(t);
+		watch(holdWrite(t, SIBLING));
+		const r = readContext(t);
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Sibling", r.context));
+		await ioTurns(t);
+		vi.advanceTimersByTime(3_000);
+		await drain();
+		expect(r.notes).toEqual([`history://Sibling: ${LISTING}; the read waits for it up to 10 s (3 s so far).`]);
+		expect(read.settled()).toBe(false);
+	});
+
+	it("says at 3 s that it builds a whole transcript and names the read of the newest turns, and builds on past the read's time", async () => {
+		const t = await tree();
+		const build = heldBuild();
+		registerHandle(t, { settle: async () => {}, render: build.render });
+		const r = readContext(t);
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", r.context));
+		await drain();
+		vi.advanceTimersByTime(3_000);
+		await drain();
+		expect(r.notes).toEqual([
+			"history://Child: building Child's whole transcript (3 s so far); `?turns=-2` reads the newest turns without building the rest.",
+		]);
+		vi.advanceTimersByTime(STORE_WAIT_MS);
+		await drain();
+		expect(read.settled()).toBe(false);
+		// The build's own waits for the session's writes end with the read's time; the build does not.
+		expect(build.seen.signal?.aborted).toBe(false);
+		expect(String(build.seen.writesLimit?.reason)).toContain(
+			"history://Child: Child's session has not finished recording its latest messages, 10 s after the read started.",
+		);
+		build.text.resolve("live text");
+		await drain();
+		expect(read.value()?.content).toContain("live text");
+	});
+
+	it("says at 3 s that it builds a range of turns, with no cheaper read to name", async () => {
+		const t = await tree();
+		const build = heldBuild();
+		registerHandle(t, { settle: async () => {}, render: build.render });
+		const r = readContext(t);
+		vi.useFakeTimers();
+		watch(InternalUrlRouter.instance().resolve("history://Child?turns=-2", r.context));
+		await drain();
+		vi.advanceTimersByTime(3_000);
+		await drain();
+		expect(r.notes).toEqual(["history://Child: building Child's transcript (3 s so far)."]);
+	});
+
+	for (const source of ["user", "agent", "irc"]) {
+		const sender = source === "irc" ? "a peer over IRC" : source === "user" ? "the user" : "another agent";
+		it(`ends a read when a message comes in from ${sender}, while it builds and while it waits for the store`, async () => {
+			const t = await tree();
+			const build = heldBuild();
+			// No agent is named Sibling, so its read lists the caller's agents, which the sibling's write holds.
+			registerHandle(t, { settle: async () => {}, render: build.render });
+			watch(holdWrite(t, SIBLING));
+			const building = readContext(t);
+			const listing = readContext(t);
+			vi.useFakeTimers();
+			const built = watch(InternalUrlRouter.instance().resolve("history://Child", building.context));
+			const listed = watch(InternalUrlRouter.instance().resolve("history://Sibling", listing.context));
+			await ioTurns(t);
+			vi.advanceTimersByTime(4_000);
+			await drain();
+			building.steering.abort(source);
+			listing.steering.abort(source);
+			await drain();
+			expect(String(built.error())).toContain(
+				"history://Child: the read stopped after 4 s because a message came in. Nothing was read; read again once it is answered.",
+			);
+			expect(build.seen.signal?.aborted).toBe(true);
+			expect(String(listed.error())).toContain(
+				"history://Sibling: the read stopped after 4 s because a message came in.",
+			);
+		});
+	}
+
+	for (const source of ["system", "unknown"]) {
+		it(`goes on when steering of source "${source}" comes in`, async () => {
+			const t = await tree();
+			const build = heldBuild();
+			registerHandle(t, { settle: async () => {}, render: build.render });
+			const r = readContext(t);
+			vi.useFakeTimers();
+			const read = watch(InternalUrlRouter.instance().resolve("history://Child", r.context));
+			await drain();
+			r.steering.abort(source);
+			await drain();
+			vi.advanceTimersByTime(4_000);
+			await drain();
+			expect(read.settled()).toBe(false);
+			expect(build.seen.signal?.aborted).toBe(false);
+			build.text.resolve("live text");
+			await drain();
+			expect(read.value()?.content).toContain("live text");
+		});
+	}
+
+	it("does not end a read of half a second on a message that came before it started or 0.2 s after", async () => {
+		const t = await tree();
+		vi.useFakeTimers();
+		// The build takes half a second.
+		registerHandle(t, {
+			settle: async () => {},
+			render: () => new Promise(resolve => setTimeout(() => resolve("live text"), 500)),
+		});
+		const before = readContext(t);
+		before.steering.abort("user");
+		const after = readContext(t);
+		const early = watch(InternalUrlRouter.instance().resolve("history://Child", before.context));
+		const late = watch(InternalUrlRouter.instance().resolve("history://Child", after.context));
+		await drain();
+		vi.advanceTimersByTime(200);
+		after.steering.abort("agent");
+		await drain();
+		vi.advanceTimersByTime(300);
+		await drain();
+		expect(early.error()).toBeUndefined();
+		expect(early.value()?.content).toContain("live text");
+		expect(late.error()).toBeUndefined();
+		expect(late.value()?.content).toContain("live text");
+	});
+
+	it("ends a read that still runs at 3 s on a message that came 0.2 s after it started, at 3 s", async () => {
+		const t = await tree();
+		const build = heldBuild();
+		registerHandle(t, { settle: async () => {}, render: build.render });
+		const r = readContext(t);
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", r.context));
+		await drain();
+		vi.advanceTimersByTime(200);
+		r.steering.abort("irc");
+		await drain();
+		vi.advanceTimersByTime(2_799);
+		await drain();
+		expect(read.settled()).toBe(false);
+		expect(build.seen.signal?.aborted).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(String(read.error())).toContain(
+			"history://Child: the read stopped after 3 s because a message came in. Nothing was read; read again once it is answered.",
+		);
+		expect(build.seen.signal?.aborted).toBe(true);
+		// No note: the read ended when it would have given one.
+		expect(r.notes).toEqual([]);
+	});
+
+	it("gives up at the read's limit, saying what it waited for, while the start's scan of the tree hangs in the store, and ends on a message", async () => {
+		const t = await tree();
+		watch(holdWrite(t, SIBLING));
+		// The start's scan registers the tree's stored agents in the registry's queue of scans; its read of the
+		// sibling's head waits for the held write, so a listing queued behind it waits too.
+		const start = watch(
+			registerPersistedSubagents(AgentRegistry.global(), ROOT, { hydrateHistory: true, storage: t.storage }),
+		);
+		await ioTurns(t);
+		expect(start.settled()).toBe(false);
+		const steered = readContext(t);
+		vi.useFakeTimers();
+		// No agent is named Nobody, so both reads list the caller's agents.
+		const read = watch(InternalUrlRouter.instance().resolve("history://Nobody", t.context));
+		const ended = watch(InternalUrlRouter.instance().resolve("history://Nobody", steered.context));
+		await ioTurns(t);
+		vi.advanceTimersByTime(4_000);
+		await drain();
+		steered.steering.abort("user");
+		await drain();
+		expect(String(ended.error())).toContain(
+			"history://Nobody: the read stopped after 4 s because a message came in. Nothing was read; read again once it is answered.",
+		);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 4_000 - 1);
+		await drain();
+		expect(read.settled()).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(String(read.error())).toContain(
+			`history://Nobody: ${LISTING}, 10 s after the read started. Nothing was read; a later try may work.`,
+		);
+		expect(start.settled()).toBe(false);
+	});
+
+	it("ends a read when the caller stops it, while it builds", async () => {
+		const t = await tree();
+		const build = heldBuild();
+		registerHandle(t, { settle: async () => {}, render: build.render });
+		const r = readContext(t);
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", r.context));
+		await drain();
+		r.stop.abort(new Error("stopped by the caller"));
+		await drain();
+		expect(String(read.error())).toContain("stopped by the caller");
+		expect(build.seen.signal?.aborted).toBe(true);
+	});
+
+	it("shows the read tool's note while a read waits, and ends the read tool's read when a message comes in", async () => {
+		const t = await tree();
+		const build = heldBuild();
+		registerHandle(t, { settle: async () => {}, render: build.render });
+		const updates: string[] = [];
+		const steering = new AbortController();
+		vi.useFakeTimers();
+		const read = watch(
+			new ReadTool(t.tools).execute(
+				"read",
+				{ path: "history://Child" },
+				undefined,
+				update => {
+					updates.push(readText(update));
+				},
+				{ toolCall: { id: "read", steeringSignal: steering.signal } } as never,
+			),
+		);
+		await ioTurns(t);
+		vi.advanceTimersByTime(3_000);
+		await ioTurns(t);
+		expect(updates).toEqual([
+			"history://Child: building Child's whole transcript (3 s so far); `?turns=-2` reads the newest turns without building the rest.",
+		]);
+		steering.abort("user");
+		await ioTurns(t);
+		const ended = read.settled() ? (read.error() ?? readText(read.value()!)) : "still running";
+		expect(String(ended)).toContain("the read stopped after 3 s because a message came in");
+		expect(build.seen.signal?.aborted).toBe(true);
+	});
 });

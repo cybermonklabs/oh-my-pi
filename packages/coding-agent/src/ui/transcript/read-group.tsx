@@ -66,6 +66,8 @@ export interface ReadEntry {
 	readonly codeStartLine?: number;
 	readonly codeLineNumbers?: readonly (number | null)[];
 	readonly result?: ReadResult;
+	/** What the read, still running, says it waits for: its latest partial result's text (`history://`). */
+	readonly waitNote?: string;
 	/** The user opened it: it draws in full, its preview unclamped. */
 	readonly expanded: boolean;
 	/** Wall-clock ms the model made the call (its concise row's clock). */
@@ -292,6 +294,11 @@ function rowError(row: SummaryRow): string {
 	return entryError(row.targets.find(target => target.entry.status === "error")?.entry);
 }
 
+/** What a row's running read says it waits for ({@link ReadEntry.waitNote}). */
+function rowWaitNote(row: SummaryRow): string | undefined {
+	return row.targets.find(target => target.entry.status === "pending" && target.entry.waitNote)?.entry.waitNote;
+}
+
 /** The failure message of a failed read, `Error:` dropped. */
 function entryError(entry: ReadEntry | undefined): string {
 	return (entry?.contentText ?? "").replace(/^Error:\s*/, "").trim() || "Read failed";
@@ -499,9 +506,19 @@ export class ReadGroup {
 		return rest.length === 0;
 	}
 
-	/** A read's final result (partial results are ignored). */
+	/**
+	 * A read's result. A partial one only says what the read, still running, waits for ({@link ReadEntry.waitNote});
+	 * the final one replaces that.
+	 */
 	updateResult(result: ReadResult, isPartial: boolean, id: string): void {
-		if (isPartial) return;
+		if (isPartial) {
+			const note = result.content.find(block => block.type === "text")?.text?.trim();
+			if (!this.#repair && note) {
+				const waitNote = sanitizeText(note);
+				this.#update(id, entry => (entry.status === "pending" ? { ...entry, waitNote } : entry));
+			}
+			return;
+		}
 		if (this.#repair) {
 			const read = this.#repair.reads.get(id);
 			if (read) {
@@ -562,6 +579,7 @@ export class ReadGroup {
 			codeStartLine: _start,
 			codeLineNumbers: _numbers,
 			linkPath: _link,
+			waitNote: _note,
 			contentType: _type,
 			...rest
 		} = entry;
@@ -786,6 +804,8 @@ export interface ReadTermRow {
 	readonly selectors: string;
 	readonly correctedFrom?: string;
 	readonly conflicts?: number;
+	/** What the row's running read says it waits for. */
+	readonly waitNote?: string;
 	readonly usage: readonly string[];
 	/** Where the path links: the file read (at its first selected line), else a web URL. */
 	readonly link?: { readonly file?: string; readonly url?: string; readonly line?: number };
@@ -865,11 +885,13 @@ function termRow(row: SummaryRow, usage: readonly ReadUsageRow[]): ReadTermRow {
 	const corrected = rowCorrectedFrom(row);
 	const conflicts = rowConflicts(row);
 	const link = termLink(row);
+	const waitNote = rowWaitNote(row);
 	return {
 		status: rowStatus(row),
 		...pathParts(row),
 		...(corrected ? { correctedFrom: shortenPath(corrected) } : {}),
 		...(conflicts ? { conflicts } : {}),
+		...(waitNote ? { waitNote } : {}),
 		usage: usage.map(usageLine),
 		...(link ? { link } : {}),
 	};
@@ -897,12 +919,15 @@ function FileRow(props: { readonly row: SummaryRow }): JSXNode {
 	);
 	if (split.sel) spans.push({ s: "muted", t: `:${split.sel}` });
 	const tone = STATUS_TONE[status];
+	const waitNote = rowWaitNote(row);
 	const detail: TspText | undefined =
 		error !== undefined
 			? [{ s: "error", t: `— ${error.split("\n", 1)[0]}` }]
 			: corrected
 				? [{ s: "muted", t: `corrected from ${shortenPath(corrected)}` }]
-				: undefined;
+				: waitNote
+					? [{ s: "muted", t: `— ${waitNote}` }]
+					: undefined;
 	return (
 		<row key={row.targetPath} role="omp.tool.file" tone={tone} hovercard={rowPeek(row)}>
 			<icon name={status === "error" ? "x-circle" : filePath.endsWith("/") ? "folder" : "file"} tone={tone} />
@@ -1101,6 +1126,8 @@ function groupView(
 					collapsible = true;
 				}
 			}
+			const waitNote = rowWaitNote(row);
+			if (waitNote) head = { ...head, meta: [...(head.meta ?? []), [{ s: "muted", t: `— ${waitNote}` }]] };
 		}
 		for (const entry of previews) body.push(<Preview entry={entry} group={group} />);
 		(group.usageFor(rows).get(0) ?? []).forEach((usage, i) => {

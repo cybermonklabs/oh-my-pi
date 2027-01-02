@@ -270,4 +270,68 @@ describe("history reads shared between readers", () => {
 		void shared.read(owner, "bare", state(0), run);
 		expect(signals).toHaveLength(2);
 	});
+
+	/** A pass that waits for writes through the shared read's `waitForWrites` when the test asks it to. */
+	function waitingPasses() {
+		const signals: AbortSignal[] = [];
+		const waits: Array<(writes: Promise<void>) => Promise<void>> = [];
+		const settlers: Array<PromiseWithResolvers<TranscriptPass>> = [];
+		const run = (
+			signal: AbortSignal,
+			_moved: (state: TranscriptReadState) => void,
+			waitForWrites: (writes: Promise<void>) => Promise<void>,
+		): Promise<TranscriptPass> => {
+			signals.push(signal);
+			waits.push(waitForWrites);
+			const settler = Promise.withResolvers<TranscriptPass>();
+			settlers.push(settler);
+			return settler.promise;
+		};
+		return { run, signals, waits, settlers };
+	}
+
+	it("lets a reader out of time for the session's writes leave while the pass waits for them, and not while it builds", async () => {
+		const shared = new SharedTranscriptReads();
+		const owner = {};
+		const { run, signals, waits, settlers } = waitingPasses();
+		const limit = new AbortController();
+		let limited: { text: string } | { error: string } | undefined;
+		void outcome(shared.read(owner, "bare", state(), run, undefined, limit.signal)).then(result => {
+			limited = result;
+		});
+		const unlimited = outcome(shared.read(owner, "bare", state(), run));
+		// Out of time while the pass builds: the reader stays.
+		limit.abort(new Error("out of time for the writes"));
+		await Promise.resolve();
+		expect(limited).toBeUndefined();
+		// The pass starts over and waits for the writes: the reader out of time leaves, the pass goes on.
+		const writes = Promise.withResolvers<void>();
+		const waited = outcome(waits[0]!(writes.promise).then(() => ""));
+		for (let step = 0; step < 5 && !limited; step++) await Promise.resolve();
+		expect(limited).toEqual({ error: "out of time for the writes" });
+		expect(signals[0]!.aborted).toBe(false);
+		writes.resolve();
+		expect(await waited).toEqual({ text: "" });
+		settlers[0]!.resolve({ text: "text", keep: true });
+		expect(await unlimited).toEqual({ text: "text" });
+	});
+
+	it("stops a pass that waits for the session's writes when its last reader runs out of time, and lets a reader out of time that joins it leave", async () => {
+		const shared = new SharedTranscriptReads();
+		const owner = {};
+		const { run, signals, waits } = waitingPasses();
+		const first = new AbortController();
+		const read = outcome(shared.read(owner, "bare", state(), run, undefined, first.signal));
+		const writes = Promise.withResolvers<void>();
+		const waited = outcome(waits[0]!(writes.promise).then(() => ""));
+		// A reader whose time for the writes ran out before it joined leaves at once.
+		const late = outcome(shared.read(owner, "bare", state(), run, undefined, AbortSignal.abort(new Error("late"))));
+		expect(await late).toEqual({ error: "late" });
+		expect(signals).toHaveLength(1);
+		expect(signals[0]!.aborted).toBe(false);
+		first.abort(new Error("out of time for the writes"));
+		expect(await read).toEqual({ error: "out of time for the writes" });
+		expect(signals[0]!.aborted).toBe(true);
+		expect(await waited).toEqual({ error: "No reader waits for this history read" });
+	});
 });

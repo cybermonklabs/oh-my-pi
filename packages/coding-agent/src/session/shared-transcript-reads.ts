@@ -47,12 +47,40 @@ export interface TranscriptPass {
 
 /**
  * Runs one pass. It stops at its next pause once `signal` aborts, and calls `moved` with the state it starts over
- * at when the session changed under it.
+ * at when the session changed under it. It waits for the session's writes in flight only through `waitForWrites`,
+ * which rejects once `signal` aborts: a reader whose time for such waits has run out leaves while the pass waits there.
  */
 export type RunTranscriptPass = (
 	signal: AbortSignal,
 	moved: (state: TranscriptReadState) => void,
+	waitForWrites: (writes: Promise<void>) => Promise<void>,
 ) => Promise<TranscriptPass>;
+
+/** `work`, or the reason of the first of `signals` that aborts before it settles. */
+export function untilSignalled<T>(work: Promise<T>, ...signals: (AbortSignal | undefined)[]): Promise<T> {
+	const live = signals.filter(signal => signal !== undefined);
+	const aborted = live.find(signal => signal.aborted);
+	if (aborted) {
+		work.catch(() => {});
+		return Promise.reject(aborted.reason);
+	}
+	if (live.length === 0) return work;
+	const { promise, resolve, reject } = Promise.withResolvers<T>();
+	const removals: (() => void)[] = [];
+	const done = () => {
+		for (const remove of removals.splice(0)) remove();
+	};
+	for (const signal of live) {
+		const onAbort = () => {
+			done();
+			reject(signal.reason);
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		removals.push(() => signal.removeEventListener("abort", onAbort));
+	}
+	work.then(resolve, reject).finally(done);
+	return promise;
+}
 
 /** How long a finished text serves later reads of its state, counted from its last reader. */
 export const KEPT_TRANSCRIPT_MS = 60_000;
@@ -73,6 +101,10 @@ interface SharedRead {
 	finished: boolean;
 	readonly controller: AbortController;
 	text: Promise<string>;
+	/** Waits of the pass for the session's writes in flight, now. */
+	writesWaits: number;
+	/** Each reader's check, run when such a wait starts, of whether its time for them has run out. */
+	readonly overdue: Set<() => void>;
 	/** Set while the finished text serves later reads. */
 	kept?: { readonly bytes: number; timer: NodeJS.Timeout };
 }
@@ -102,8 +134,9 @@ export class SharedTranscriptReads {
 	/**
 	 * The text of `owner`'s transcript in `state` with the view options `options`: a kept text of that key, else the
 	 * pass in flight for it, else a new pass that `run` starts. A reader whose `signal` aborts leaves at once with the
-	 * signal's reason; the pass stops when its last reader left. A pass's error goes to each of its readers, and no
-	 * later read gets it.
+	 * signal's reason; one whose `writesLimit` has aborted leaves with its reason while the pass waits for the session's
+	 * writes, and not while it builds. The pass stops when its last reader left. A pass's error goes to each of its
+	 * readers, and no later read gets it.
 	 */
 	read(
 		owner: object,
@@ -111,6 +144,7 @@ export class SharedTranscriptReads {
 		state: TranscriptReadState,
 		run: RunTranscriptPass,
 		signal?: AbortSignal,
+		writesLimit?: AbortSignal,
 	): Promise<string> {
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		// A text read from a manager or entries list the owner no longer has (a session switch) serves no later read,
@@ -129,7 +163,7 @@ export class SharedTranscriptReads {
 			this.#use(shared);
 			return shared.text;
 		}
-		return this.#wait(shared ?? this.#start(owner, options, state, run), signal);
+		return this.#wait(shared ?? this.#start(owner, options, state, run), signal, writesLimit);
 	}
 
 	/** Drops `owner`'s kept texts and keeps none of its passes finish later; passes in flight go on. */
@@ -147,11 +181,17 @@ export class SharedTranscriptReads {
 			finished: false,
 			controller: new AbortController(),
 			text: Promise.resolve(""),
+			writesWaits: 0,
+			overdue: new Set(),
 		};
 		this.#reads.push(read);
-		read.text = run(read.controller.signal, moved => {
-			read.state = moved;
-		}).then(
+		read.text = run(
+			read.controller.signal,
+			moved => {
+				read.state = moved;
+			},
+			writes => this.#waitForWrites(read, writes),
+		).then(
 			pass => {
 				read.finished = true;
 				this.#finish(read, pass);
@@ -168,16 +208,47 @@ export class SharedTranscriptReads {
 		return read;
 	}
 
-	#wait(read: SharedRead, signal: AbortSignal | undefined): Promise<string> {
+	/** `writes` awaited by `read`'s pass; its readers out of time for such waits leave, and the pass stops with the last. */
+	async #waitForWrites(read: SharedRead, writes: Promise<void>): Promise<void> {
+		read.writesWaits++;
+		try {
+			// Each check deletes only itself from the set when its reader leaves.
+			for (const leaveIfOverdue of read.overdue) leaveIfOverdue();
+			await untilSignalled(writes, read.controller.signal);
+		} finally {
+			read.writesWaits--;
+		}
+	}
+
+	#wait(read: SharedRead, signal: AbortSignal | undefined, writesLimit: AbortSignal | undefined): Promise<string> {
 		read.readers++;
-		if (!signal) return read.text;
+		if (!signal && !writesLimit) return read.text;
 		const { promise, resolve, reject } = Promise.withResolvers<string>();
-		const leave = () => {
-			reject(signal.reason);
+		const stop = () => leave(signal?.reason);
+		const overdue = () => {
+			if (writesLimit?.aborted && read.writesWaits > 0) leave(writesLimit.reason);
+		};
+		const unlisten = () => {
+			signal?.removeEventListener("abort", stop);
+			writesLimit?.removeEventListener("abort", overdue);
+			read.overdue.delete(overdue);
+		};
+		let left = false;
+		const leave = (reason: unknown) => {
+			if (left) return;
+			left = true;
+			unlisten();
+			reject(reason);
 			this.#leave(read);
 		};
-		signal.addEventListener("abort", leave, { once: true });
-		void read.text.then(resolve, reject).finally(() => signal.removeEventListener("abort", leave));
+		signal?.addEventListener("abort", stop, { once: true });
+		if (writesLimit) {
+			writesLimit.addEventListener("abort", overdue, { once: true });
+			read.overdue.add(overdue);
+		}
+		void read.text.then(resolve, reject).finally(unlisten);
+		// A reader out of time that joins a pass waiting for writes leaves at once.
+		overdue();
 		return promise;
 	}
 
