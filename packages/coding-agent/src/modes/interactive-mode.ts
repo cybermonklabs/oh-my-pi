@@ -18,7 +18,13 @@ import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
-import { isModelClientShutdownOnly, ModelClientShutdownError, sessionEndFailures } from "../registry/session-close";
+import {
+	isModelClientShutdownOnly,
+	ModelClientShutdownError,
+	runEachStep,
+	sessionEndFailures,
+	throwStepErrors,
+} from "../registry/session-close";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
 import { type TanDispatch, TangentFeed } from "./tangents";
@@ -2586,8 +2592,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			disposeSession: async reason => {
 				// A refused end leaves the aside controller up too.
 				this.session.assertEndable();
-				await this.#btwController.dispose();
-				await this.#disposeSession(reason);
+				// An aside whose end fails (its history's last write) does not keep the session from ending.
+				throwStepErrors(
+					await runEachStep([() => this.#btwController.dispose(), () => this.#disposeSession(reason)]),
+					"Ending the session failed",
+				);
 			},
 			isDisposed: () => this.session.isDisposed,
 		});

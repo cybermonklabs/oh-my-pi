@@ -11,6 +11,7 @@ import { LspSession, lspSessionOwners } from "@oh-my-pi/pi-coding-agent/lsp/sess
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { mnemopiEmbedClient } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -435,6 +436,80 @@ describe("interactive mode's signal teardown when marking the session disposing 
 			}
 		});
 	}
+});
+
+// The shared teardown ends the aside controller (its history's last write) before the session. An aside whose end fails
+// must not keep the session from ending: the transcript still closes, and the teardown rejects with that error. A
+// project move that refuses the session's end leaves the aside controller up.
+describe("interactive mode's signal teardown and its aside controller", () => {
+	/** The signal teardown the initialized mode of `h` registers. */
+	const initWithTeardown = async (h: ModeHarness) => {
+		let teardown: Parameters<typeof postmortem.register>[1] | undefined;
+		const register = postmortem.register;
+		vi.spyOn(postmortem, "register").mockImplementation((id, handler, options) => {
+			if (id !== "session-teardown") return register(id, handler, options);
+			teardown = handler;
+			return () => {};
+		});
+		await h.mode.init({ suppressWelcomeIntro: true });
+		if (!teardown) throw new Error("Expected the mode to register its signal teardown");
+		return teardown;
+	};
+
+	for (const faulty of [false, true]) {
+		it(`closes the transcript when the aside's end ${faulty ? "fails" : "works"}`, async () => {
+			const h = await createModeHarness({ sessionManager: dir => SessionManager.inMemory(dir) });
+			try {
+				const teardown = await initWithTeardown(h);
+				const close = vi.spyOn(h.session.sessionManager, "close");
+				const failure = new Error("the aside history's last write failed");
+				const flush = BtwController.prototype.flush;
+				vi.spyOn(BtwController.prototype, "flush").mockImplementation(function (this: BtwController, timeoutMs) {
+					// The aside's end flushes once the session is marked disposing.
+					if (faulty && h.session.isDisposed) return Promise.reject(failure);
+					return flush.call(this, timeoutMs);
+				});
+
+				const error = await rejectionOf(Promise.resolve(teardown(postmortem.Reason.SIGTERM)));
+
+				expect(error).toBe(faulty ? failure : undefined);
+				expect({ closes: close.mock.calls.length, disposed: h.session.isDisposed }).toEqual({
+					closes: 1,
+					disposed: true,
+				});
+			} finally {
+				vi.restoreAllMocks();
+				await h.dispose();
+				resetSettingsForTest();
+			}
+		});
+	}
+
+	it("leaves the aside controller up when a project move refuses the session's end", async () => {
+		const h = await createModeHarness({ sessionManager: dir => SessionManager.inMemory(dir) });
+		try {
+			const teardown = await initWithTeardown(h);
+			const close = vi.spyOn(h.session.sessionManager, "close");
+			const asideEnd = vi.spyOn(BtwController.prototype, "dispose");
+			h.session.holdProjectMoveInput();
+			let error: unknown;
+			try {
+				error = await rejectionOf(Promise.resolve(teardown(postmortem.Reason.SIGTERM)));
+			} finally {
+				h.session.releaseProjectMoveInput();
+			}
+
+			expect(String(error)).toContain("Writer is frozen for a project move");
+			expect({ asideEnds: asideEnd.mock.calls.length, closes: close.mock.calls.length }).toEqual({
+				asideEnds: 0,
+				closes: 0,
+			});
+		} finally {
+			vi.restoreAllMocks();
+			await h.dispose();
+			resetSettingsForTest();
+		}
+	});
 });
 
 // A project move that holds the session's writers refuses the session's end. An initialized interactive mode's quit
