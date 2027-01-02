@@ -6850,13 +6850,6 @@ export class SessionManager {
 			const release = this.#storage.holdWriteTurn?.(appendedTo);
 			if (release) calls.turns.set(appendedTo, release);
 		}
-		const last = calls.waiting.at(-1);
-		if (last?.writer === writer && last.end === start && last.bytes + bytes <= SESSION_TAIL_APPEND_CHUNK_BYTES) {
-			last.chunk += chunk;
-			last.end = end;
-			last.bytes += bytes;
-			return;
-		}
 		const answered = Promise.withResolvers<void>();
 		calls.waiting.push({
 			start,
