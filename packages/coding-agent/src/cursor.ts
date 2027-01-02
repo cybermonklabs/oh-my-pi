@@ -99,8 +99,10 @@ interface CursorExecBridgeOptions {
 	getExecutableTool?: (name: string) => AgentTool | undefined;
 	/**
 	 * Why a call to the tool `name` must not run, or undefined when it may: a tool the session took out while the
-	 * request still declares it. Asked before any lookup, so the frame gets the reason and not "not available", and
-	 * before a native todo completion is mirrored ({@link CursorExecHandlers.todoSync}).
+	 * request still declares it. Asked before any lookup, so the frame gets the reason and not "not available"; for a
+	 * native StrReplace or Write, as `edit` before its read and its write; for a frame that mutates files without a
+	 * registry tool, as `write` and `edit` once {@link allowDirectFileMutation} denies it; and before a native todo
+	 * completion is mirrored ({@link CursorExecHandlers.todoSync}).
 	 */
 	refuseToolCall?: (name: string) => string | undefined;
 	/**
@@ -444,9 +446,32 @@ function forEditRead(options: CursorExecBridgeOptions): CursorExecBridgeOptions 
 
 /**
  * Writes a native StrReplace or Write back as its `edit` card's result: the
- * diff against the file as it was, not a `write` call of its own.
+ * diff against the file as it was, not a `write` call of its own. The write
+ * runs for the native edit call, so while the host refuses `edit` nothing is
+ * written and the card settles with the refusal; `write`'s own checks still
+ * apply when it runs.
  */
 async function materializeEdit(
+	options: CursorExecBridgeOptions,
+	toolCallId: string,
+	pathArg: string,
+	content: string,
+): Promise<ToolResultMessage> {
+	const result =
+		buildRefusedToolResult(options, toolCallId, "edit") ??
+		(await writeEditBack(options, toolCallId, pathArg, content));
+	options.emitEvent?.({
+		type: "tool_execution_end",
+		toolCallId,
+		toolName: "edit",
+		result: { content: sanitizedContent(result.content), details: result.details },
+		isError: result.isError,
+	});
+	return result;
+}
+
+/** The write behind {@link materializeEdit}, through the `write` tool, with the edit's diff as its details. */
+async function writeEditBack(
 	options: CursorExecBridgeOptions,
 	toolCallId: string,
 	pathArg: string,
@@ -496,19 +521,21 @@ async function materializeEdit(
 			result.content = [...result.content, { type: "text", text: checkoutNotice }];
 		}
 	}
-	options.emitEvent?.({
-		type: "tool_execution_end",
-		toolCallId,
-		toolName: "edit",
-		result: { content: sanitizedContent(result.content), details: result.details },
-		isError: result.isError,
-	});
 	return result;
 }
 
 function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
 	const grant = options.allowDirectFileMutation;
 	return typeof grant === "function" ? grant() : grant !== false;
+}
+
+/**
+ * The host's refusal of a frame that mutates files without a registry tool, when {@link allowsDirectFileMutation}
+ * denies it because the session took out the file-writing tools that granted it: `write`'s refusal, else `edit`'s.
+ * Undefined when the host refuses neither (the session was never granted one).
+ */
+function refuseDirectFileMutation(options: CursorExecBridgeOptions): string | undefined {
+	return options.refuseToolCall?.("write") ?? options.refuseToolCall?.("edit");
 }
 
 /**
@@ -582,7 +609,11 @@ async function executeDelete(
 	const toolName = "delete";
 
 	if (!allowsDirectFileMutation(options)) {
-		return buildUnavailableToolResult(options, toolCallId, toolName);
+		// The session took out the tools that granted it: the model reads why, not that delete is unavailable.
+		const withdrawn = refuseDirectFileMutation(options);
+		return withdrawn === undefined
+			? buildUnavailableToolResult(options, toolCallId, toolName)
+			: createToolResultMessage(toolCallId, toolName, buildToolErrorResult(withdrawn), true);
 	}
 
 	// Unlike every other frame, this one mutates the filesystem directly instead
@@ -773,6 +804,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async read(args: Parameters<NonNullable<ICursorExecHandlers["read"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
+		// The read behind a native StrReplace runs for its edit call: while the host refuses `edit`, it does not run.
+		const refusedEdit = frame?.editMaterialization
+			? buildRefusedToolResult(this.options, toolCallId, "edit")
+			: undefined;
+		if (refusedEdit) return refusedEdit;
 		const composed = piReadPath(
 			args.path,
 			await resolveCursorReadOffset(this.options, args.path, args.offset),
@@ -1155,7 +1191,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	): Promise<CursorMcpResourceContent | null> {
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
-				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
+				throw new Error(
+					refuseDirectFileMutation(this.options) ??
+						'Tool "write" not available: this session cannot download resources to disk.',
+				);
 			}
 			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
 			if (refusal) throw new Error(refusal);

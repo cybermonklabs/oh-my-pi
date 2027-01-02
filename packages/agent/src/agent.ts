@@ -590,7 +590,7 @@ export class Agent {
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#systemPromptReplacedAt?: () => number | undefined;
-	#onModelCallDispatch?: () => void;
+	#onModelCallDispatch?: (declaredToolNames: readonly string[] | undefined) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#routeHook?: AgentRouteHook;
@@ -1710,8 +1710,11 @@ export class Agent {
 		this.#systemPromptReplacedAt = fn;
 	}
 
-	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
-	setOnModelCallDispatch(fn: (() => void) | undefined): void {
+	/**
+	 * Called right before each model request is handed to the stream function, once nothing can cancel it, with the
+	 * names of the tools the request declares ({@link AgentLoopConfig.onModelCallDispatch}).
+	 */
+	setOnModelCallDispatch(fn: ((declaredToolNames: readonly string[] | undefined) => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
 	}
 
@@ -2825,9 +2828,9 @@ export class Agent {
 			refuseToolCall: this.#refuseToolCall,
 			intentDescription: this.#intentDescription,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			onModelCallDispatch: context => {
+			onModelCallDispatch: (context, declaredTools) => {
 				this.#noteDispatchedContext(context);
-				this.#onModelCallDispatch?.();
+				this.#onModelCallDispatch?.(declaredTools?.map(tool => tool.name));
 			},
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);

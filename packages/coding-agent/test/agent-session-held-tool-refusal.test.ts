@@ -9,8 +9,10 @@
  * blamed on no setting). Behind a gateway that carries tool changes, a call from the request sent before the removal
  * is refused too, though the committed head no longer lists `todo`. A call refused when prepared hears that its tool
  * is back only once a presentation enables it. A call to a tool the prompt never declared is still not found.
- * Cursor's exec bridge refuses the same tools: its frames run them outside the agent loop, and a native todo update
- * it completes is not mirrored.
+ * Cursor's exec bridge refuses the same tools: its frames run them outside the agent loop, a native todo update it
+ * completes is not mirrored, a native edit neither reads nor writes while `edit` is refused, and a native delete or
+ * resource download answers with the refusal once the tools that granted it are out. A Cursor request declares the
+ * tool commands Cursor merges in, so a frame for one deselected while its reply streams is refused and does not run.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -19,9 +21,16 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentEvent, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
-import { ShellArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import {
+	DeleteArgsSchema,
+	ReadArgsSchema,
+	ShellArgsSchema,
+	WriteArgsSchema,
+} from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -478,10 +487,15 @@ it("still answers a call to a tool the prompt never declared as not found", asyn
 
 describe("Cursor's exec bridge", () => {
 	const REFUSAL = "`bash` is disabled; do not call it.";
+	const refusalOf = (name: string) => `\`${name}\` is disabled; do not call it.`;
 
-	/** A bridge over `tools` whose host refuses `bash`; records each tool run. */
-	function bridge(tools: string[]) {
+	/** A bridge over `tools` whose host refuses `bash`, or the tools `refuse` names; records each tool run and event. */
+	function bridge(
+		tools: string[],
+		refuse: (name: string) => string | undefined = name => (name === "bash" ? REFUSAL : undefined),
+	) {
 		const ran: string[] = [];
+		const events: AgentEvent[] = [];
 		const map = new Map<string, AgentTool>(
 			tools.map(name => [
 				name,
@@ -489,7 +503,7 @@ describe("Cursor's exec bridge", () => {
 					name,
 					label: name,
 					description: name,
-					parameters: type({ "command?": "string" }),
+					parameters: type({ "command?": "string", "path?": "string", "content?": "string" }),
 					async execute() {
 						ran.push(name);
 						return { content: [{ type: "text", text: `ran ${name}` }] };
@@ -500,9 +514,10 @@ describe("Cursor's exec bridge", () => {
 		const handlers = new CursorExecHandlers({
 			cwd: root,
 			tools: map,
-			refuseToolCall: name => (name === "bash" ? REFUSAL : undefined),
+			refuseToolCall: refuse,
+			emitEvent: event => void events.push(event),
 		});
-		return { handlers, ran };
+		return { handlers, ran, events };
 	}
 
 	it("refuses a streamed shell frame for a bash the session took out, not 'not available'", async () => {
@@ -562,4 +577,144 @@ describe("Cursor's exec bridge", () => {
 		expect(result.details).toBeUndefined();
 		expect(events).toMatchObject([{ type: "tool_execution_end", toolName: "todo", isError: true }]);
 	});
+
+	it("refuses a native edit's read and write while the session refuses `edit`, and runs neither; a refused `write` still stops the write", async () => {
+		await Bun.write(path.join(root, "notes.txt"), "the notes file\n");
+		const materialize = async (refused: string | undefined) => {
+			const { handlers, ran, events } = bridge(["read", "write"], name =>
+				name === refused ? refusalOf(name) : undefined,
+			);
+			const frame = { editMaterialization: true };
+			const read = await handlers.read(create(ReadArgsSchema, { toolCallId: "e", path: "notes.txt" }), frame);
+			const write = await handlers.write(
+				create(WriteArgsSchema, { toolCallId: "e", path: "notes.txt", fileText: "changed\n" }),
+				frame,
+			);
+			return { read, write, ran, events };
+		};
+		// Control: with edit allowed, the native edit reads and writes through the registry's tools.
+		expect((await materialize(undefined)).ran).toEqual(["read", "write"]);
+		const edit = await materialize("edit");
+		for (const result of [edit.read, edit.write]) {
+			expect(result.isError).toBe(true);
+			expect(textOf(result.content)).toBe(refusalOf("edit"));
+		}
+		expect(edit.ran).toEqual([]);
+		expect(edit.write.toolName).toBe("edit");
+		// The edit card settles with the refusal.
+		expect(edit.events).toMatchObject([{ type: "tool_execution_end", toolName: "edit", isError: true }]);
+		// `write`'s own check stays: a refused `write` stops the native edit's write.
+		const write = await materialize("write");
+		expect(write.ran).toEqual(["read"]);
+		expect(write.write.isError).toBe(true);
+		expect(textOf(write.write.content)).toBe(refusalOf("write"));
+	});
+
+	it("answers a native delete and a resource download with the refusal once the session took out the tools that granted them, and changes no file", async () => {
+		await Bun.write(path.join(root, "keep.txt"), "kept\n");
+		const frames = async (refuse: (name: string) => string | undefined) => {
+			const handlers = new CursorExecHandlers({
+				cwd: root,
+				tools: new Map(),
+				refuseToolCall: refuse,
+				// Neither file-writing tool is enabled now.
+				allowDirectFileMutation: () => false,
+			});
+			const deleted = await handlers.delete(create(DeleteArgsSchema, { toolCallId: "d", path: "keep.txt" }));
+			const downloaded = await handlers
+				.readMcpResource({ server: "files", uri: "files://x", downloadPath: "out.txt" })
+				.then(
+					() => "downloaded",
+					(error: Error) => error.message,
+				);
+			return { deleted, downloaded };
+		};
+		// Control: a session never granted a file-writing tool still hears that the frames are not available.
+		const never = await frames(() => undefined);
+		expect(textOf(never.deleted.content)).toContain('Tool "delete" not available');
+		expect(never.downloaded).toContain('Tool "write" not available');
+		for (const name of ["write", "edit"]) {
+			const { deleted, downloaded } = await frames(asked => (asked === name ? refusalOf(name) : undefined));
+			expect(deleted.isError).toBe(true);
+			expect(textOf(deleted.content)).toBe(refusalOf(name));
+			expect(downloaded).toBe(refusalOf(name));
+		}
+		expect(await Bun.file(path.join(root, "keep.txt")).text()).toBe("kept\n");
+		expect(await Bun.file(path.join(root, "out.txt")).exists()).toBe(false);
+	});
+});
+
+describe("a Cursor session", () => {
+	it("refuses an MCP frame for a tool command its request declared once a deselect took the command out, and does not run it", async () => {
+		const overlayPath = path.join(root, "overlay.yml");
+		await Bun.write(overlayPath, "compaction:\n  enabled: false\nretry:\n  enabled: false\n");
+		await Bun.write(path.join(root, "models.yml"), modelsYml(false));
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+			throw new Error(`Unexpected request to ${String(input)}`);
+		}) as unknown as typeof fetch);
+		const settings = await Settings.loadIsolated({ cwd: root, agentDir: root, configFiles: [overlayPath] });
+		const authStorage = createInMemoryAuthStorage();
+		const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"));
+		const model = getBundledModel("cursor", "composer-1.5");
+		if (!model) throw new Error("Expected the bundled Cursor model");
+		// `prompt` refuses a provider with no configured auth.
+		authStorage.keys.setRuntime("cursor", "test-key");
+		const { session } = await createAgentSession({
+			cwd: root,
+			agentDir: root,
+			authStorage,
+			modelRegistry,
+			model,
+			settings,
+			sessionManager: SessionManager.create(root, path.join(root, "sessions")),
+			disableExtensionDiscovery: true,
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			contextFiles: [],
+			skills: [],
+		});
+		const command = "ast_edit";
+		let declaredByRequest: string[] = [];
+		let enabledAtFrame: string[] = [];
+		let frame: ToolResultMessage | undefined;
+		try {
+			// Precondition: the command is mounted, not top-level, so only Cursor's merge puts it on the request.
+			expect(session.getMountedToolCommandNames()).toContain(command);
+			expect(session.getActiveToolNames()).not.toContain(command);
+			const tool = session.getToolByName(command);
+			if (!tool) throw new Error(`Expected ${command} in the registry`);
+			const execute = vi.spyOn(tool, "execute");
+			session.agent.streamFn = createMockModel({
+				handler: async (context, options) => {
+					declaredByRequest = (context.tools ?? []).map(entry => entry.name);
+					// The reply streams: a deselect takes the command out, then Cursor's MCP frame for it arrives.
+					await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== command));
+					enabledAtFrame = session.getEnabledToolNames();
+					const handlers = (options as { cursorExecHandlers?: CursorExecHandlers } | undefined)
+						?.cursorExecHandlers;
+					frame = await handlers?.mcp({
+						name: command,
+						toolName: command,
+						providerIdentifier: "pi-agent",
+						toolCallId: "m",
+						args: { ops: [{ pat: "foo()", out: "bar()" }], paths: ["missing.ts"] },
+						rawArgs: {},
+					});
+					return { content: ["done"] };
+				},
+			}).stream;
+			await session.prompt("rewrite");
+			expect(declaredByRequest).toContain(command);
+			expect(enabledAtFrame).not.toContain(command);
+			expect(frame?.isError).toBe(true);
+			expect(textOf(frame?.content)).toContain(`\`${command}\` is disabled`);
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	}, 60_000);
 });

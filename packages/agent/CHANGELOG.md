@@ -16,6 +16,7 @@
 - `AgentContinueOptions.onNoTurn` hears that `Agent.continue()` ended without starting a turn: a `queuedOnly` drain found nothing to deliver (a dequeue hook can take the queue back as the drain starts), an `accept` wake found no batch it accepts, or an abort came first.
 - `Agent.setSystemPromptReplacedAt(reader)` gives the time of a deliberate system prompt replacement to every model call, as `AgentContext.systemPromptReplacedAt` and `Context.systemPromptReplacedAt`. Side requests and remote compaction carry it too.
 - `retireRemoteCompaction(preserveData, model)` marks a stored OpenAI compaction as one that `model` reads no more, and `canReplayRemoteCompaction` and `remotePreserveReusable` honour the mark: the context is built on the history behind it, as for a model of another provider.
+- `refuseToolCall(name, refusedAtPreparation)` (an `Agent` and `AgentLoopConfig` option) refuses a call to a tool the host switched off while the request that made the call still declares it: the loop asks it when it prepares the call, before argument checks and `beforeToolCall`, and again right before the call runs, and its answer is the call's result. `AgentLoopConfig.onModelCallDispatch` receives the tools the request declares, and the `Agent.setOnModelCallDispatch` callback their names, the tools merged in for Cursor included.
 
 ### Fixed
 

@@ -2734,8 +2734,8 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
-			config.onModelCallDispatch?.(llmContext);
 			const sentTools = promptToolWireTools ?? llmContext.tools;
+			config.onModelCallDispatch?.(llmContext, sentTools);
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
 				lacksInjectedIntent(name, args, sentTools, context.tools);
 			let response = await streamFunction(model, llmContext, {

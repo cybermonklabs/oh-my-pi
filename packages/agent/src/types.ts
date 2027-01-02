@@ -660,9 +660,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after
 	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
-	 * actually dispatched. `context` is the provider context the request is built from.
+	 * actually dispatched. `context` is the provider context the request is built from; `declaredTools`
+	 * are the tools it declares to the model: its native tool list, or the list an in-band dialect's prompt
+	 * renders, tools merged for Cursor included. Undefined when the request declares no tool list.
 	 */
-	onModelCallDispatch?: (context: Context) => void;
+	onModelCallDispatch?: (context: Context, declaredTools: readonly Tool[] | undefined) => void;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model

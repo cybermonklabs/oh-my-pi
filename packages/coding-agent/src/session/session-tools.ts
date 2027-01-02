@@ -1054,12 +1054,15 @@ export class SessionTools {
 	 */
 	#settingRemovals = new Map<string, readonly string[]>();
 	/**
-	 * The tools declared by the head the latest request that went out captured ({@link markHeadSent}): the calls its
-	 * reply makes were emitted against them, even after a carry replaced that head. Unset before this process's first
-	 * request.
+	 * The tools the latest request that went out declared ({@link markHeadSent}): its payload's list as the agent sent
+	 * it, tool commands a Cursor request adds included; the calls its reply makes were emitted against them, even after
+	 * a carry replaced the head. Unset before this process's first request.
 	 */
 	#requestToolNames: readonly string[] | undefined;
-	/** The tools declared by the head the request in flight captured ({@link noteHeadInFlight}), until it goes out. */
+	/**
+	 * The tools declared by the head the request in flight captured ({@link noteHeadInFlight}), until it goes out: what
+	 * it declares when the agent reports no tool list.
+	 */
 	#inFlightToolNames: readonly string[] | undefined;
 	/** The tool-gating settings' values the last built-in reconcile applied ({@link reconcileBuiltinTools}). */
 	#appliedToolGateValues: Map<string, string>;
@@ -2982,7 +2985,7 @@ export class SessionTools {
 		// A warm revival renders the parked listing's hides until its first request captured it.
 		this.#restoredPromptHiddenSkillNames = undefined;
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		// The tools this request declares: once it goes out, a call its reply makes to one taken out meanwhile is refused.
+		// What this request declares when the agent reports no tool list as it goes out ({@link markHeadSent}).
 		this.#inFlightToolNames = head?.activeToolNames;
 		this.#inFlightHead =
 			head && !head.sent
@@ -3001,8 +3004,11 @@ export class SessionTools {
 		};
 	}
 
-	/** The request that captured the head went out: from now on replacing it changes sent bytes. */
-	markHeadSent(): void {
+	/**
+	 * The request that captured the head went out: from now on replacing it changes sent bytes. `declaredToolNames` are
+	 * the tools it declares, as the agent sent them: a call its reply makes to one taken out meanwhile is refused.
+	 */
+	markHeadSent(declaredToolNames?: readonly string[]): void {
 		const inFlight = this.#inFlightHead;
 		this.#inFlightHead = undefined;
 		const head = inFlight && this.#heads.get(inFlight.modelKey);
@@ -3016,7 +3022,8 @@ export class SessionTools {
 		if (sentHead && sentHead.promptHash === sent.promptHash && sentHead.foldedAtSeq === sent.foldedAtSeq) {
 			this.#sentPrompts.set(sent.modelKey, sent);
 		}
-		if (this.#inFlightToolNames) this.#requestToolNames = this.#inFlightToolNames;
+		const declared = declaredToolNames ?? this.#inFlightToolNames;
+		if (declared) this.#requestToolNames = declared;
 		this.#inFlightToolNames = undefined;
 	}
 
@@ -3163,12 +3170,13 @@ export class SessionTools {
 	/**
 	 * Why a call to `name` must not run, for a tool the request that made the call declared while the session no
 	 * longer enables it in any presentation (taken out since): the setting change that took it out when one did
-	 * ({@link #settingRemovals}), and, while the committed head still declares it (a held change), that it stays
-	 * listed until the prompt is rebuilt. The request's declarations are those of the head the latest request that
-	 * went out captured ({@link #requestToolNames}), so a carry that replaced that head meanwhile does not let the
-	 * call run; before this process's first request over the transcript (calls replayed on resume) the committed head
-	 * stands in. Undefined for every other tool, a tool moved into a tool command included. Read from live state at
-	 * each call, so it holds when asked.
+	 * ({@link #settingRemovals}), and, while the committed head still declares it (a held change; its pinned tool list
+	 * counts, which holds the tool commands a Cursor head adds), that it stays listed until the prompt is rebuilt. The
+	 * request's declarations are the tools the latest request that went out declared ({@link #requestToolNames}), so a
+	 * carry that replaced the head meanwhile does not let the call run, nor does a tool command deselected after a
+	 * Cursor request declared it; before this process's first request over the transcript (calls replayed on resume)
+	 * the committed head stands in. Undefined for every other tool, a tool moved into a tool command included. Read
+	 * from live state at each call, so it holds when asked.
 	 *
 	 * `refusedAtPreparation`: the call was refused when prepared and does not run whatever the answer. The answer is
 	 * its result: the refusal while the tool is still off, or that it is back, only when a presentation enables it.
@@ -3177,7 +3185,10 @@ export class SessionTools {
 		if (this.getEnabledToolNames().includes(name)) {
 			return refusedAtPreparation ? prompt.render(heldToolRefusalPrompt, { tool: name, back: true }) : undefined;
 		}
-		const held = this.#currentHead()?.activeToolNames.includes(name) === true;
+		const head = this.#currentHead();
+		const held =
+			head !== undefined &&
+			(head.activeToolNames.includes(name) || head.wire?.tools.some(tool => tool.name === name) === true);
 		if (!(this.#requestToolNames?.includes(name) ?? held)) return undefined;
 		const changes = this.#settingRemovals.get(name) ?? [];
 		return prompt.render(heldToolRefusalPrompt, {

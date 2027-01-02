@@ -2,10 +2,12 @@
  * `refuseToolCall`: the host's answer for a tool it switched off while the request that emitted the call still
  * declares it. The refusal is asked when the call is prepared and again right before it runs, so it comes before
  * argument validation and `beforeToolCall`, reaches a tool the request's snapshot still holds, and is never stale.
- * A call refused at preparation never runs; only the host's answer says its tool is back.
+ * A call refused at preparation never runs; only the host's answer says its tool is back. The host learns what a
+ * request declares as it goes out: the agent reports the tool names it sent, those it merges in for Cursor included.
  */
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Agent } from "@oh-my-pi/pi-agent-core/agent";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type {
 	AgentContext,
@@ -16,6 +18,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createUserMessage } from "./helpers";
 
 const REFUSAL = "`echo` is disabled; do not call it.";
@@ -210,5 +213,42 @@ describe("refuseToolCall", () => {
 		expect(textOf(results.get("c-gone"))).toBe("`gone` is disabled.");
 		expect(textOf(results.get("c-nope"))).toContain("Tool nope not found");
 		expect(turnEnd?.unresolvedToolCallIds).toEqual(["c-nope"]);
+	});
+});
+
+describe("the tools a request declares", () => {
+	it("reaches the dispatch hook as the names the request sent, the tools merged in for Cursor included", async () => {
+		const executed: string[] = [];
+		const cursorModel = buildModel({
+			id: "cursor-test",
+			name: "Cursor Test",
+			api: "cursor-agent",
+			provider: "cursor",
+			baseUrl: "https://example.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8_192,
+			maxTokens: 2_048,
+		});
+		const reported: Array<readonly string[] | undefined> = [];
+		let sent: string[] | undefined;
+		const mock = createMockModel({
+			handler: context => {
+				sent = context.tools?.map(tool => tool.name);
+				return DONE;
+			},
+		});
+		const agent = new Agent({
+			initialState: { model: cursorModel, systemPrompt: ["system"], tools: [recordingTool("echo", executed)] },
+			streamFn: mock.stream,
+			// A tool command Cursor's request declares beside the top-level tools.
+			getCursorTools: () => [recordingTool("command", executed)],
+		});
+		agent.setOnModelCallDispatch(names => void reported.push(names));
+		await agent.prompt("go");
+		// Precondition: the request sent both.
+		expect(sent).toEqual(["echo", "command"]);
+		expect(reported).toEqual([["echo", "command"]]);
 	});
 });
