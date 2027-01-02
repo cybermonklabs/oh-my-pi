@@ -14,6 +14,8 @@ use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
 use super::{Scope, State, Sweep, process_umask};
+#[cfg(target_os = "linux")]
+use crate::sys::spawn::SpawnChanges;
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, CmdTag, EnvView, ExitStatus, ExtProc, File, FileKind, JobId, OnBusy,
@@ -21,7 +23,7 @@ use crate::{
 	},
 	sys::{
 		proc::{self, ProcState},
-		spawn::{NativeSpawner, Sessions, SpawnChanges, SpawnConfig},
+		spawn::{NativeSpawner, Sessions, SpawnConfig},
 	},
 };
 

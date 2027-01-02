@@ -163,7 +163,7 @@ fn first_reads(engines: &[(i32, u64)], running: &mut Vec<Running>) -> Vec<(i32, 
 
 /// [`first_reads`] on macOS, which sets no engine apart ([`look_itself`]).
 #[cfg(target_os = "macos")]
-fn first_reads(_engines: &[(i32, u64)], _running: &mut Vec<Running>) -> Vec<(i32, u64)> {
+const fn first_reads(_engines: &[(i32, u64)], _running: &mut Vec<Running>) -> Vec<(i32, u64)> {
 	Vec::new()
 }
 
