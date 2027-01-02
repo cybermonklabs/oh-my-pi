@@ -845,6 +845,77 @@ describe("AgentSession queued messages fit the window", () => {
 		});
 	}
 
+	it("settles each background result a wake takes along by its digest when the wake's turn is refused (busy)", async () => {
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		const { session, mock } = createSession({ during: async () => {} });
+		await session.prompt("go");
+		await session.waitForIdle();
+		const prompt = Agent.prototype.prompt;
+		let refused = 0;
+		spyOn(Agent.prototype, "prompt").mockImplementation(async function (this: Agent, ...args: never[]) {
+			if (refused++ === 0) throw new AgentBusyError();
+			return (prompt as (...all: never[]) => Promise<void>).apply(this, args);
+		});
+		// A peer's message opens the idle window; the results that finish in it ride the wake's turn.
+		await session.deliverIrcMessage({ id: "irc-wake", from: "Peer", to: "Main", body: "WAKE_BODY", ts: Date.now() });
+		const receipts = new Map<number, string>();
+		for (const index of ids) {
+			const kind = `test-result-${index}`;
+			session.yieldQueue.register<string>(kind, {
+				build: entries =>
+					({
+						role: "custom",
+						customType: "async-result",
+						content: entries.join("\n"),
+						display: true,
+						details: { event_id: `job-${index}` },
+						attribution: "agent",
+						timestamp: Date.now(),
+					}) as AgentMessage,
+			});
+			receipts.set(index, "pending");
+			session.yieldQueue.enqueueWithReceipt(kind, `EVENT_${index}_START ${noise(120_000)}`).then(
+				() => receipts.set(index, "delivered"),
+				() => receipts.set(index, "rejected"),
+			);
+		}
+		const settled = async () => {
+			while ([...receipts.values()].includes("pending")) await Bun.sleep(20);
+			await session.waitForIdle();
+		};
+		expect(await ends(settled())).toBe(true);
+		await Bun.sleep(100);
+
+		expect(refused).toBeGreaterThan(1);
+		const requests = mock.calls.map(call => call.context.messages.map(textOf).join("\n")).join("\n");
+		const urls = [...new Set([...requests.matchAll(new RegExp(READ_URL, "g"))].map(match => match[0]))];
+		const named = (await Promise.all(urls.map(url => readQueued(session.sessionManager, tempDir.path(), url)))).join(
+			"\n",
+		);
+		const storedIds: number[] = [];
+		for (const entry of session.sessionManager.getEntries()) {
+			if (entry.type !== "custom_message" || entry.customType !== "async-result" || !entry.excludeFromContext)
+				continue;
+			storedIds.push(Number(((entry.details as { event_id?: string } | undefined)?.event_id ?? "").slice(4)));
+		}
+		expect(storedIds.length).toBeGreaterThan(0);
+		// Each stored result is refused or named in a request, never both, never neither.
+		const wrong = storedIds.filter(index => {
+			const rejected = receipts.get(index) === "rejected";
+			const inRequest = named.includes(`EVENT_${index}_START`) || requests.includes(`EVENT_${index}_START`);
+			return rejected === inRequest;
+		});
+		expect(wrong).toEqual([]);
+		// A result delivered is in a request, whole or named by a digest.
+		const unaccounted = ids.filter(
+			index =>
+				receipts.get(index) === "delivered" &&
+				!requests.includes(`EVENT_${index}_START`) &&
+				!named.includes(`EVENT_${index}_START`),
+		);
+		expect(unaccounted).toEqual([]);
+	});
+
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
 		const answer = {
 			customType: "envoy-message",
