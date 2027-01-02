@@ -3079,7 +3079,7 @@ impl Shell {
 			if !retry {
 				ops = spent;
 			}
-			let again = waited.is_some_and(|w| w.is_some() && w == retried_at(&self.procs[i]));
+			let again = waited.is_some_and(|w| w.is_none());
 			if !again {
 				self.ops += u64::from(used);
 			}
