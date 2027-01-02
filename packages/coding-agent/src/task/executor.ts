@@ -2772,7 +2772,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 				// The rejected yields of a run this drive's prompt waits out count toward none of this drive's limit, and
 				// its calls spend none of this drive's requests.
-				if (event.toolName === "yield" && !foreignRunOpen) {
+				if (event.toolName === "yield") {
 					if (event.isError && !abortSent) {
 						consecutiveYieldToolErrors++;
 						const yieldErrorText = toolResultText(event.result);
