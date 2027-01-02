@@ -584,6 +584,38 @@ fn two_judges_of_one_line_end_every_search() {
 	assert_eq!(sunk(true), [2, 5, 8]);
 }
 
+/// Failure mode: after an empty match, grep-searcher's multi-line search
+/// stepped past the whole character there, so a byte-mode match that starts
+/// inside that character was never searched for and its line was lost:
+/// `rg -U '\b{start}|(?-u:\xb8\xad\n---)'` over `中\n---\n` reported line 1
+/// alone. It steps one byte, as upstream does. Control: a byte-mode match
+/// that starts at a character start is found either way.
+#[test]
+fn a_multi_line_search_finds_a_byte_match_inside_a_character() {
+	use grep_searcher::{SearcherBuilder, sinks::UTF8};
+	for pattern in [r"\b{start}|(?-u:\xb8\xad\n---)", r"\b{start}|(?-u:\n---)"] {
+		let matcher = grep_regex::RegexMatcherBuilder::new()
+			.multi_line(true)
+			.build(pattern)
+			.expect("pattern");
+		let mut found = Vec::new();
+		SearcherBuilder::new()
+			.multi_line(true)
+			.line_number(true)
+			.build()
+			.search_slice(
+				&matcher,
+				"中\n---\n".as_bytes(),
+				UTF8(|line, text| {
+					found.push((line, text.to_owned()));
+					Ok(true)
+				}),
+			)
+			.expect("search");
+		assert_eq!(found, [(1, "中\n---\n".to_owned())], "{pattern}");
+	}
+}
+
 // ----- file roots -----------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]

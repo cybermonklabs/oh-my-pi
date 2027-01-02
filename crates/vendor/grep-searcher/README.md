@@ -50,13 +50,6 @@ can be fed bytes as they come.
   buffer refilled at the same address is checked again; the number is unique
   in the process because the matcher's match-data blocks, which keep such an
   answer, move between threads.
-- `src/searcher/glue.rs`: after an empty match, `MultiLine::advance` steps
-  past the whole character there when its bytes are valid UTF-8, where
-  upstream steps one byte. Upstream hands the matcher a slice that starts
-  inside the character; omp's PCRE2 matcher must search such a slice as
-  invalid UTF-8, which is slower and, for `^` and `\A` at the slice start,
-  gives another answer than at a character start. Both steps stay on the
-  line of the empty match, so only the slices searched after it differ.
 - `src/lines.rs` (and its export in `src/lib.rs`): `LineLocator` finds the
   lines that hold each match of one buffer, for matches in order, and reads
   each byte at most twice. Upstream's `MultiLine` looks back to the line

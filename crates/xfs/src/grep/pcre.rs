@@ -2221,22 +2221,36 @@ mod tests {
 	}
 
 	/// Failure mode: after an empty match, grep-searcher's multi-line search
-	/// stepped one byte into the next character and handed the matcher a
-	/// slice that starts inside it. Such a slice is not valid UTF-8, so
-	/// valid CJK text searched for `\b` went to the slow code. The search
-	/// now steps past the character.
+	/// steps one byte, into the next character when that is not ASCII, and
+	/// hands the matcher a slice that starts inside it, which is not valid
+	/// UTF-8. The second code checked such a slice from the start offset to
+	/// its end on every search, so valid CJK text searched for `\b` with
+	/// `rg -U -P` took 10.1 s over 400 KB. The stretch searches it now: over
+	/// 1 MiB, a bounded number of bytes checked per byte. Control: without
+	/// the stretch, as before, the count exceeds the bound on 64 KiB, with
+	/// the same blocks found.
 	#[test]
-	fn valid_cjk_text_stays_on_the_main_code() {
-		let text = "中文 字 \n".repeat(64);
-		let matcher = ucp(r"\b", false);
+	fn valid_cjk_text_after_empty_matches_is_linear() {
+		let matcher = ucp(r"\b", true);
+		let cjk = |len: usize| "中文 字 \n".repeat(len / 12).into_bytes();
+		let buf = cjk(1 << 20);
+		CHECKED.set(0);
 		ROUTES.set([0; 3]);
-		assert!(run(Caller::MultiLine, &matcher, text.as_bytes()) > 0);
-		let [main, stretch, second] = ROUTES.get();
-		assert!(main > 64, "main {main}");
-		assert_eq!((stretch, second), (0, 0), "main {main}");
-		// Control: a slice that starts inside a character takes another route.
-		ROUTES.set([0; 3]);
-		grep_searcher::region::record(text.as_bytes(), || span(&matcher, &text.as_bytes()[1..], 0));
-		assert_eq!(ROUTES.get()[Route::Main as usize], 0);
+		let found = run(Caller::MultiLine, &matcher, &buf);
+		let (checked, routes) = (CHECKED.get(), ROUTES.get());
+		eprintln!("1 MiB: {checked} bytes checked, {found} blocks, routes {routes:?}");
+		assert!(found > 0, "nothing found");
+		assert!(routes[Route::Stretch as usize] > 0, "routes {routes:?}");
+		assert!(checked <= WORK_PER_BYTE * buf.len(), "{checked} bytes checked");
+		let small = cjk(64 << 10);
+		let with = run(Caller::MultiLine, &matcher, &small);
+		NO_STRETCH.set(true);
+		CHECKED.set(0);
+		let without = run(Caller::MultiLine, &matcher, &small);
+		NO_STRETCH.set(false);
+		let checked = CHECKED.get();
+		eprintln!("64 KiB without the stretch: {checked} bytes checked");
+		assert_eq!(with, without, "blocks with the stretch and without");
+		assert!(checked > 20 * WORK_PER_BYTE * small.len(), "control: {checked} bytes checked");
 	}
 }
