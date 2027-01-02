@@ -3838,7 +3838,7 @@ function buildLeaseQueries(
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	// A write without a claim takes the session's lock exclusively, waiting within its fence's bound (see
 	// `LeaseQueries.foreignLock`).
-	const foreignLock = sessionLock("pg_advisory_xact_lock");
+	const foreignLock = sessionLock("pg_advisory_xact_lock_shared");
 	// The held fence's read, after the session's shared lock in a statement of its own (see `LeaseQueries.held`).
 	const heldFence = `${heldRow} FOR KEY SHARE`;
 	const heldOf = (holder: string, sids: string): string =>
