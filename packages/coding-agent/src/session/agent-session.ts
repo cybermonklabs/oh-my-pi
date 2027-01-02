@@ -3722,6 +3722,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
+		// The deliveries as the wake took them along: fitted, with the digest of any it stored.
+		let takenAlong: readonly AgentMessage[] | undefined;
 		let promptChangeNotice: AgentMessage | undefined;
 		/** Takes the turn's system prompt off the agent again, until the turn starts. */
 		let returnSystemPrompt: (() => void) | undefined;
@@ -3840,6 +3842,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
 				const delivered = delivery.messages.length > 0 ? this.#fitAlongside(records, delivery.messages) : [];
+				takenAlong = delivered;
 				const turnMessages =
 					delivered.length > 0 ? [...records, ...this.#withPreludeGuide([...delivered])] : records;
 				// The turn takes the records from here: a dispose during it leaves the records the turn wrote to it.
@@ -3859,7 +3862,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// and the deliveries the turn took along leave with the session. The completed results among them
 					// are kept or the user is told, and the rest return to their senders ({@link #leaveWithDisposedSession}).
 					if (this.#isDisposed) {
-						this.#leaveWithDisposedSession([...records, ...(delivery?.messages ?? [])], sessionGeneration);
+						this.#leaveWithDisposedSession(
+							[...records, ...(takenAlong ?? delivery?.messages ?? [])],
+							sessionGeneration,
+						);
 						return;
 					}
 					// The loop commits its prompt messages as it starts: deliveries of a turn that never
@@ -20255,28 +20261,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			commitRecordReceipts(stored);
+			// A stored record's receipt follows its digest: delivered when a turn takes the digest; when a step or a
+			// turn drops it, the digest waits again in this session, or the records are refused where the session is gone.
+			const bind = (digest: CustomMessage): CustomMessage =>
+				Object.defineProperties(digest, {
+					[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: () => commitRecordReceipts(stored) },
+					[ASIDE_MESSAGE_DISCARD]: {
+						configurable: true,
+						value: (error: Error) => {
+							if (!this.#isDisposed && this.sessionId === sessionId) this.#irc.queueAside([digest]);
+							else discardRecordReceipts(stored, error);
+						},
+					},
+				});
 			const done = new Set(stored);
 			if (indexId === undefined) {
 				// A refused write: what is stored stays stored and is named by its entries; the rest goes as before.
 				const rest = [...fresh, ...notices].filter(record => !done.has(record));
 				if (stored.length === 0) return [...fitted, ...rest];
-				return [...fitted, ...rest, queuedDigestMessage(stored, 0, undefined, entryIds)];
+				return [...fitted, ...rest, bind(queuedDigestMessage(stored, 0, undefined, entryIds))];
 			}
 			const url = queuedReadUrl(indexId);
 			const delivered = plan.deliver.map(({ record, cutTo }) =>
 				cutTo === undefined ? record : cutQueuedRecord(record, cutTo, url),
 			);
 			const cutCount = plan.deliver.length - plan.deliver.filter(({ cutTo }) => cutTo === undefined).length;
-			const digest = queuedDigestMessage(plan.surplus, cutCount, indexId);
-			// A step that ends before it sends the digest leaves it queued for the next, in this session only.
-			Object.defineProperty(digest, ASIDE_MESSAGE_DISCARD, {
-				configurable: true,
-				value: () => {
-					if (!this.#isDisposed && this.sessionId === sessionId) this.#irc.queueAside([digest]);
-				},
-			});
-			return fit([...delivered, digest]);
+			return fit([...delivered, bind(queuedDigestMessage(plan.surplus, cutCount, indexId))]);
 		};
 		if (idle) return store();
 		return this.#messageEndPersistenceTail.then(() =>
