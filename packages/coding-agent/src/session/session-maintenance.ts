@@ -862,6 +862,7 @@ export interface SessionMaintenanceHost {
 			triggerContextTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
+			oneAttempt?: boolean;
 		},
 	): Promise<CompactionCheckResult>;
 	parseRetryAfterMsFromError(errorMessage: string): number | undefined;
@@ -5039,6 +5040,7 @@ export class SessionMaintenance {
 					autoContinue,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
 					suppressContinuation: providerRequiresCompaction,
+					oneAttempt: this.#compactionFailed() && preTurnFailure === this.#failedCompactionKey,
 				});
 				if (providerRequiresCompaction && !compactionResult.continuationScheduled) {
 					// A failed pass can restore the rejected turn; keep it visible out of context.

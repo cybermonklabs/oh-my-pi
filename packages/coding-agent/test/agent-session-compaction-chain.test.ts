@@ -679,5 +679,52 @@ describe("automatic compaction method chain", () => {
 			expect(state.passesBefore).toEqual([0, 1, 2]);
 			expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, ONE_EACH, FULL_PASS]);
 		});
+
+		describe("when the model rejects that turn's request as too long", () => {
+			const TOO_LONG: MockResponse = {
+				stopReason: "error",
+				errorMessage: "prompt is too long: 410000 tokens > 400000 maximum",
+			};
+
+			/** Finished turns of two long messages each, which a soft summary shortens. */
+			const history = (turns: number) => (manager: SessionManager) => {
+				for (let i = 0; i < turns; i++) {
+					manager.appendMessage({ role: "user", content: words(3_000), timestamp: Date.now() });
+					manager.appendMessage(assistantMessage(words(3_000)));
+				}
+			};
+
+			it("sends each request of the recovery once after a first pass that spent the retries", async () => {
+				const state = await unavailable([TOO_LONG, { content: ["done"] }], largeLastTurn);
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, ONE_EACH]);
+				expect(state.passes[1].waitedMs).toBeLessThan(1_000);
+			});
+
+			it("compacts with that one request once the provider is back", async () => {
+				// Fourteen turns are over the ceiling, so the pass before the turn runs and fails.
+				const state = await unavailable([TOO_LONG, { content: ["done"] }], history(14));
+				state.summaries.mockImplementation(async preparation => {
+					if (state.mock.calls.length === 0) throw new Error("503 upstream unavailable");
+					return compactionResult(preparation);
+				});
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, 1]);
+				expect(state.sessionManager.getLatestCompaction()?.summary).toBe("compacted");
+			});
+
+			it("keeps every retry of the recovery in a turn whose first pass did not fail", async () => {
+				// Four turns are under the ceiling, so no pass runs before the turn.
+				const state = await unavailable([TOO_LONG, { content: ["done"] }], history(4));
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS]);
+			});
+		});
 	});
 });
