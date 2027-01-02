@@ -768,7 +768,7 @@ pub fn perform(
 							}
 							if input.len() > room {
 								let mut line = std::mem::take(input);
-								let earlier: Vec<&[u8]> = if *span_parts {
+								let earlier: Vec<&[u8]> = if false && *span_parts {
 									earlier_parts(sc).collect()
 								} else {
 									Vec::new()
