@@ -146,6 +146,40 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(availableApi(registry, model => model.id === cached.id)).toBe("typesafe");
 	});
 
+	// A credential-named provider behind a pi-native gateway takes its roster from the gateway. The gateway's stored
+	// list is the one its listing names (`rosterPlan`): its address and the configured literal key in force that it
+	// sends (decision D1). The startup catalog reads that list and the startup check reads the same source
+	// (`#storedRosterSource`). neuralwatt bundles no native judge, so only that list can hold one. If this regresses,
+	// the check rules out a native judge that the startup catalog offers.
+	test("counts the stored gateway list of a credential-named provider it offers", async () => {
+		const { dir, authStorage } = await fixtureDir("startup-judge-gateway");
+		const source = authStorage.keys.source.bind(authStorage.keys);
+		track(
+			spyOn(authStorage.keys, "source").mockImplementation((provider, authOptions) => {
+				const auth = source(provider, authOptions);
+				return auth?.kind === "env" ? undefined : auth;
+			}),
+		);
+		const provider = "neuralwatt";
+		const gateway = { baseUrl: "https://startup-judge-gateway.example.invalid", apiKey: "startup-judge-gateway-key" };
+		const modelsPath = path.join(dir, "models.yml");
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({ providers: { [provider]: { ...gateway, transport: "pi-native" } } }),
+		);
+		const cacheDbPath = path.join(dir, "models.db");
+		const make = () => new ModelRegistry(authStorage, modelsPath, { settings: Settings.isolated(), cacheDbPath });
+		// Control: with no stored list at the gateway, the check rules a native judge out.
+		expect(await canRuleOut(make())).toBe(true);
+		const cached = nativeJudgeFixture(provider);
+		const plan = make().rosterPlan(provider);
+		expect(plan.map(source => source.kind)).toEqual(["gateway"]);
+		writeModelCache(plan[0]?.list ?? "", Date.now(), [cached], true, "", cacheDbPath);
+		const registry = make();
+		expect(await canRuleOut(registry)).toBe(false);
+		expect(availableApi(registry, model => model.provider === provider && model.id === cached.id)).toBe("typesafe");
+	});
+
 	test("leaves native-judge API overrides and unreadable cache contents to the full resolver", async () => {
 		const overridden = await startupJudgeFixture({ nativeOverride: true });
 		expect(await canRuleOut(overridden.registry)).toBe(false);
@@ -404,8 +438,9 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const findFirst = await createRegistry("find-first");
 		const foundBeforeAll = findFirst.find("anthropic", "claude-sonnet-4-5");
 		const availableBeforeAll = findFirst.getAvailable();
+		// getAvailable composes the full catalog once and then returns the same array while nothing changes.
 		const availableAgain = findFirst.getAvailable();
-		expect(availableAgain).not.toBe(availableBeforeAll);
+		expect(availableAgain).toBe(availableBeforeAll);
 		availableAgain.forEach((model, index) => expect(model).toBe(availableBeforeAll[index]));
 		expect(availableAgain).toHaveLength(availableBeforeAll.length);
 		const allAfterSelective = findFirst.getAll();

@@ -1329,12 +1329,45 @@ function pruneOtherPolicies(db: Database, providerId: string, policy: string): v
 /**
  * What one snapshot write did: `written` replaced the payload row; `refreshed`
  * found the payload unchanged and advanced only its freshness or authority;
- * `skipped` found the stored row already equal and wrote nothing;
+ * `skipped` found the stored row already equal and left it as it was;
  * `superseded` lost to a later write for the same provider before landing;
  * `aborted` was cancelled by the caller's signal before landing and wrote nothing;
+ * `rejected` found the caller's `proof` false and wrote nothing;
  * `failed` hit a storage error (cache writes are best-effort).
  */
-export type ModelCacheWriteOutcome = "written" | "refreshed" | "skipped" | "superseded" | "aborted" | "failed";
+export type ModelCacheWriteOutcome =
+	| "written"
+	| "refreshed"
+	| "skipped"
+	| "superseded"
+	| "aborted"
+	| "rejected"
+	| "failed";
+
+/** What a caller binds to one {@link writeModelCache} or {@link writeModelCacheAsync} call besides its rows. */
+export interface ModelCacheWriteGuard {
+	/**
+	 * Exact namespaces (never prefixes) this write replaces. A write that lands (`written`,
+	 * `refreshed` or `skipped`) deletes their payload rows of every materialization policy and
+	 * their freshness rows in its own transaction, then drops their read memos. The write's own
+	 * namespace is ignored. A write that does not land retires nothing.
+	 */
+	supersedes?: readonly string[];
+	/**
+	 * True while the caller's answer is still current; synchronous and free of side effects.
+	 * Checked before the unchanged-row shortcut and again inside the write transaction, just
+	 * before any row changes. False at either point changes nothing: the write is `rejected`.
+	 */
+	proof?: () => boolean;
+}
+
+const noRetiredIds: readonly string[] = Object.freeze([]);
+
+/** `supersedes` without the write's own namespace or repeats. */
+function retiredIds(providerId: string, supersedes: readonly string[] | undefined): readonly string[] {
+	if (!supersedes?.length) return noRetiredIds;
+	return [...new Set(supersedes)].filter(id => id !== providerId);
+}
 
 /** A provider snapshot serialized for storage as one payload row. */
 interface CacheRowWrite {
@@ -1522,6 +1555,40 @@ function applyCacheRowWrite(db: Database, write: CacheRowWrite): "skipped" | "re
 	return "written";
 }
 
+/** Whether any namespace in `ids` still has a payload row (of any policy) or a freshness row. */
+function hasRetiredRows(db: Database, ids: readonly string[]): boolean {
+	if (ids.length === 0) return false;
+	const stmt = db.prepare<{ found: number }, [string]>(`
+		SELECT 1 AS found WHERE
+			EXISTS (SELECT 1 FROM model_cache WHERE provider_id IN (SELECT value FROM json_each(?1)))
+			OR EXISTS (SELECT 1 FROM model_cache_freshness WHERE provider_id IN (SELECT value FROM json_each(?1)))`);
+	try {
+		return stmt.get(JSON.stringify(ids)) !== null;
+	} finally {
+		stmt.finalize();
+	}
+}
+
+/**
+ * Store `write` inside the caller's write transaction, unless `proof` no longer
+ * holds, and retire `retired` with it: exact ids, every policy, freshness rows too.
+ */
+function landCacheRowWrite(
+	db: Database,
+	write: CacheRowWrite,
+	retired: readonly string[],
+	proof: (() => boolean) | undefined,
+): "skipped" | "refreshed" | "written" | "rejected" {
+	if (proof && !proof()) return "rejected";
+	const outcome = applyCacheRowWrite(db, write);
+	if (retired.length > 0) {
+		const ids = JSON.stringify(retired);
+		db.run("DELETE FROM model_cache WHERE provider_id IN (SELECT value FROM json_each(?))", [ids]);
+		db.run("DELETE FROM model_cache_freshness WHERE provider_id IN (SELECT value FROM json_each(?))", [ids]);
+	}
+	return outcome;
+}
+
 function recordWriteOutcome(write: CacheRowWrite, outcome: ModelCacheWriteOutcome): void {
 	if (outcome === "skipped") {
 		writeStats.skippedWrites++;
@@ -1578,6 +1645,9 @@ function recordLandedClaim(key: string, claim: number, landed: Map<string, numbe
  * policies. Every model persisted here is validated with the reader's own
  * predicate, so a row this writes is never rejected (and deleted) by
  * `readModelCache`. Synchronous: refreshes use {@link writeModelCacheAsync}.
+ * `write` retires superseded namespaces with the row and binds it to the
+ * caller's proof ({@link ModelCacheWriteGuard}): an unchanged row still takes
+ * the write lock while a superseded namespace has rows left to retire.
  */
 export function writeModelCache<TApi extends Api>(
 	providerId: string,
@@ -1588,20 +1658,29 @@ export function writeModelCache<TApi extends Api>(
 	dbPath?: string,
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
+	write?: ModelCacheWriteGuard,
 ): ModelCacheWriteOutcome {
 	try {
+		const proof = write?.proof;
+		if (proof && !proof()) return "rejected";
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const key = readCacheKey(resolvedPath, providerId);
+		const retired = retiredIds(providerId, write?.supersedes);
 		const claim = claimWrite();
 		readRowCache.delete(key);
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		for (const model of models) builder.add(model);
-		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
+		const row = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
 		const outcome = runModelCacheDb(resolvedPath, shared, db =>
-			storedRowUnchanged(db, write) ? "skipped" : db.transaction(() => applyCacheRowWrite(db, write)).immediate(),
+			storedRowUnchanged(db, row) && !hasRetiredRows(db, retired)
+				? "skipped"
+				: db.transaction(() => landCacheRowWrite(db, row, retired, proof)).immediate(),
 		);
+		if (outcome === "rejected") return outcome;
+		// The retired rows are gone; a memo of this connection's data version would still serve them.
+		for (const id of retired) readRowCache.delete(readCacheKey(resolvedPath, id));
 		recordLandedClaim(key, claim);
-		recordWriteOutcome(write, outcome);
+		recordWriteOutcome(row, outcome);
 		return outcome;
 	} catch {
 		// Cache writes are best-effort; failures should not break model resolution.
@@ -1621,7 +1700,9 @@ export function writeModelCache<TApi extends Api>(
  * aborted or fails leaves this one to land. Once `signal` aborts,
  * the row is never stored: a write still serializing resolves `aborted` when
  * serialization ends, and one queued behind another connection's write lock
- * resolves `aborted` at once.
+ * resolves `aborted` at once. A `write.proof` found false, before the
+ * unchanged-row check or inside the transaction after a wait for the lock,
+ * resolves `rejected` and stores nothing.
  */
 export async function writeModelCacheAsync<TApi extends Api>(
 	providerId: string,
@@ -1634,6 +1715,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	restorableHeaderFallback?: Record<string, string>,
 	signal?: AbortSignal,
 	sharedClaim?: number,
+	write?: ModelCacheWriteGuard,
 ): Promise<ModelCacheWriteOutcome> {
 	if (signal?.aborted) return "aborted";
 	let target: { resolvedPath: string; shared: boolean };
@@ -1645,21 +1727,25 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	const { resolvedPath, shared } = target;
 	const key = readCacheKey(resolvedPath, providerId);
 	const claim = sharedClaim ?? claimWrite();
+	const proof = write?.proof;
+	const retired = retiredIds(providerId, write?.supersedes);
 	// Keeps one connection to a non-default path for the comparison and the write.
 	using _connection = retainModelCacheConnection(dbPath);
 	try {
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		await forEachInSlices(models, model => builder.add(model));
 		if (signal?.aborted) return "aborted";
-		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
+		const row = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
+		// Serializing yields, so the caller's answer may no longer be current.
+		if (proof && !proof()) return "rejected";
 		if (isSuperseded(key, claim)) return "superseded";
-		if (runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, write))) {
+		if (runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, row) && !hasRetiredRows(db, retired))) {
 			recordLandedClaim(key, claim);
-			recordWriteOutcome(write, "skipped");
+			recordWriteOutcome(row, "skipped");
 			return "skipped";
 		}
 		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteOutcome>();
-		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, settle: resolve });
+		enqueueCacheWrite({ resolvedPath, shared, key, claim, write: row, retired, proof, signal, settle: resolve });
 		return await promise;
 	} catch {
 		return "failed";
@@ -1673,6 +1759,10 @@ interface QueuedCacheWrite {
 	key: string;
 	claim: number;
 	write: CacheRowWrite;
+	/** Exact namespaces the row retires in its own transaction when it lands. */
+	retired: readonly string[];
+	/** The caller's proof, checked again in the transaction just before the row changes anything. */
+	proof?: () => boolean;
 	/** Cancels the row while it waits; it settles `aborted` and is never stored. */
 	signal?: AbortSignal;
 	/** Removes the abort listener `enqueueCacheWrite` attached to `signal`. */
@@ -1704,7 +1794,10 @@ function settleQueuedWrite(job: QueuedCacheWrite, outcome: ModelCacheWriteOutcom
 	const index = writeQueue.indexOf(job);
 	if (index >= 0) writeQueue.splice(index, 1);
 	job.detachAbort?.();
-	if (outcome === "written" || outcome === "refreshed" || outcome === "skipped") recordLandedClaim(job.key, job.claim);
+	if (outcome === "written" || outcome === "refreshed" || outcome === "skipped") {
+		recordLandedClaim(job.key, job.claim);
+		for (const id of job.retired) readRowCache.delete(readCacheKey(job.resolvedPath, id));
+	}
 	if (outcome === "written" || outcome === "refreshed") readRowCache.delete(job.key);
 	recordWriteOutcome(job.write, outcome);
 	job.settle(outcome);
@@ -1774,9 +1867,11 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		for (const job of writeQueue) {
 			if (job.resolvedPath !== resolvedPath) continue;
 			failing = job;
-			const outcome = isSuperseded(job.key, job.claim, landedNow) ? "superseded" : applyCacheRowWrite(db, job.write);
+			const outcome = isSuperseded(job.key, job.claim, landedNow)
+				? "superseded"
+				: landCacheRowWrite(db, job.write, job.retired, job.proof);
 			failing = undefined;
-			if (outcome !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
+			if (outcome !== "superseded" && outcome !== "rejected") recordLandedClaim(job.key, job.claim, landedNow);
 			landed.push({ job, outcome });
 			if (sliceSpent()) break;
 		}

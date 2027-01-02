@@ -171,8 +171,16 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 	}
 }
 
-/** Resolve an Ollama model-cache namespace scoped to the normalized discovery endpoint. */
-export function resolveOllamaModelCacheProviderId(providerId: string, baseUrl?: string): string {
+/**
+ * Resolve an Ollama model-cache namespace scoped to the normalized discovery endpoint. Literal headers that change
+ * the listing, or the full-key scope of a bound key, move it to the exclusive `ollama-models-v2` namespace, so the
+ * address-only `ollama-models-v1` row never answers for them.
+ */
+export function resolveOllamaModelCacheProviderId(
+	providerId: string,
+	baseUrl?: string,
+	scope: { headerScope?: string; credentialScope?: string } = {},
+): string {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("ollama")!;
 	let endpoint = defaultBaseUrl;
 	try {
@@ -183,7 +191,10 @@ export function resolveOllamaModelCacheProviderId(providerId: string, baseUrl?: 
 	} catch {
 		// Malformed URLs fall back during discovery, so share the default endpoint's cache.
 	}
-	return `${providerId}:ollama-models-v1:${Bun.hash(endpoint).toString(36)}`;
+	const hash = Bun.hash(endpoint).toString(36);
+	if (!scope.headerScope && !scope.credentialScope) return `${providerId}:ollama-models-v1:${hash}`;
+	const credential = scope.credentialScope ? `:${scope.credentialScope}` : "";
+	return `${providerId}:ollama-models-v2${scope.headerScope ?? ""}:${hash}${credential}`;
 }
 
 /**
@@ -435,6 +446,255 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 				return providerId;
 			}
 			return `${providerId}:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
+	}
+}
+
+/**
+ * The part of a stored list's name that follows the configured (unresolved) literal headers its request carries:
+ * empty without headers, else `:headers=<hash>` over the lower-cased names and their values in name order.
+ */
+export function configuredHeaderScope(headers: Readonly<Record<string, string>> | undefined): string {
+	const entries = Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]);
+	if (entries.length === 0) return "";
+	entries.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+	return `:headers=${Bun.hash(JSON.stringify(entries)).toString(36)}`;
+}
+
+/**
+ * One listing route as the adapter requests it: scheme, host, port and path, without userinfo, query, fragment or a
+ * trailing slash. Text that is not a URL keeps its trimmed form without query, fragment or trailing slash.
+ */
+export function normalizeListingRoute(route: string): string {
+	const trimmed = route.trim();
+	try {
+		const url = new URL(trimmed);
+		return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
+	} catch {
+		return trimmed.replace(/[?#].*$/, "").replace(/\/+$/, "");
+	}
+}
+
+/** What a configured non-vendor listing's stored list follows (`resolveConfiguredListCacheProviderId`). */
+export interface ConfiguredListScope {
+	/** The listing routes in the order the adapter requests them, fallbacks included. */
+	readonly routes: readonly string[];
+	/** The serving base the rows carry, when the adapter bakes one into them. */
+	readonly servingBase?: string;
+	/** The effective API or endpoint type the adapter builds the rows with. */
+	readonly api?: string;
+	/** `configuredHeaderScope` of the literal headers the listing sends. */
+	readonly headerScope?: string;
+	/** `fullKeyCredentialScope` of the bound key, only for a proven keyed listing. */
+	readonly credentialScope?: string;
+}
+
+/**
+ * Cache namespace of a configured non-vendor listing: `<namespace>:cfg-v1<header scope>:<hash>[:<credential scope>]`.
+ * The hash covers the ordered normalized routes, the serving base and the API, so a list stored for one route order,
+ * serving base or API never answers for another. No key reference text (env name or `!command`) is an input.
+ */
+export function resolveConfiguredListCacheProviderId(namespace: string, scope: ConfiguredListScope): string {
+	const inputs = [
+		scope.routes.map(normalizeListingRoute),
+		scope.servingBase === undefined ? null : normalizeListingRoute(scope.servingBase),
+		scope.api ?? null,
+	];
+	const credential = scope.credentialScope ? `:${scope.credentialScope}` : "";
+	return `${namespace}:cfg-v1${scope.headerScope ?? ""}:${Bun.hash(JSON.stringify(inputs)).toString(36)}${credential}`;
+}
+
+/** The reference-named stored-list classes, at the versions that no longer hash a key reference text. */
+export type ReferenceClassTag = "runtime-v4" | "endpoint-v4" | "pi-native-v2" | `vendor-${string}-v2`;
+
+/** What a reference-named class's stored list follows (`referenceClassCacheProviderId`). */
+export interface ReferenceClassScope {
+	/** The exact listing route the request goes to. */
+	readonly route: string;
+	/** The extension that supplies the list (`runtime-v4`). */
+	readonly source?: string;
+	/** The sorted API scope of a Google endpoint listing (`endpoint-v4`). */
+	readonly apis?: readonly string[];
+	/** `configuredHeaderScope` of the literal headers the listing sends. */
+	readonly headerScope?: string;
+	/**
+	 * A supported literal key that is the actual selection and is sent: the prior kind of literal scope. Never an env
+	 * name or `!command` text.
+	 */
+	readonly pinnedLiteral?: string;
+	/** `fullKeyCredentialScope` of an unpinned bound key. */
+	readonly credentialScope?: string;
+}
+
+/**
+ * Cache namespace of a reference-named class (an extension's fetcher, a redirected endpoint, a non-Stencil pi-native
+ * gateway, a configured vendor-protocol entry): `<namespace>:<tag><apis><header scope>:<hash>[:<credential scope>]`.
+ * The hash covers the source, the normalized route and a pinned literal only; an unpinned key adds its full-key scope
+ * or nothing.
+ */
+export function referenceClassCacheProviderId(
+	namespace: string,
+	tag: ReferenceClassTag,
+	scope: ReferenceClassScope,
+): string {
+	const apis = scope.apis === undefined ? "" : `:apis=${[...scope.apis].sort().join(",")}`;
+	const inputs = [scope.source ?? null, normalizeListingRoute(scope.route), scope.pinnedLiteral ?? null];
+	const hash = Bun.hash(JSON.stringify(inputs)).toString(36);
+	const credential = scope.credentialScope ? `:${scope.credentialScope}` : "";
+	return `${namespace}:${tag}${apis}${scope.headerScope ?? ""}:${hash}${credential}`;
+}
+
+/** Providers whose namespace helper scopes the whole key with its route, so a non-native listing may borrow it. */
+const FULL_KEY_SCOPE_PROVIDERS: Readonly<Record<string, true>> = {
+	subq: true,
+	"muse-code": true,
+	otari: true,
+	arkanecloud: true,
+	neuralwatt: true,
+	bifrost: true,
+	refuseless: true,
+	verda: true,
+	"fireworks-nexus": true,
+	"singularityapi-dev": true,
+	"singularityapi-tech": true,
+	modal: true,
+	litellm: true,
+	"opencode-go": true,
+	"opencode-zen": true,
+	"github-copilot": true,
+	openrouter: true,
+};
+
+/** Whether `providerId` has a full-key helper that a non-native listing may borrow (`fullKeyCredentialScope`). */
+export function hasFullKeyCredentialScope(providerId: string): boolean {
+	return FULL_KEY_SCOPE_PROVIDERS[providerId] === true;
+}
+
+/**
+ * The credential scope a non-native listing that sends `resolvedKey` to `route` may persist: the hash segment the
+ * provider's full-key helper computes for the same key and route. Undefined without a key and for every provider
+ * without a full-key helper; a subject or login scope (Stencil, Kimi Code, Kiro, Cursor) never authorizes a
+ * non-native list, so the caller stores nothing (`none`).
+ */
+export function fullKeyCredentialScope(providerId: string, resolvedKey: string, route: string): string | undefined {
+	if (!resolvedKey || !hasFullKeyCredentialScope(providerId)) return undefined;
+	const id = resolveModelCacheProviderId(providerId, { apiKey: resolvedKey, baseUrl: route });
+	return id.slice(id.lastIndexOf(":") + 1);
+}
+
+/** A configured `discovery:` entry as the earlier namespace builder read it (`legacyConfiguredCacheProviderIds`). */
+export interface LegacyConfiguredEntry {
+	readonly provider: string;
+	readonly discoveryType: string;
+	readonly injectV1?: boolean;
+	readonly advertisedReasoning?: boolean;
+	/** Set for an inferred vendor-protocol entry, whose old list is `legacyReferenceClassCacheProviderIds`' kind. */
+	readonly vendorProtocol?: string;
+}
+
+/**
+ * The exact namespace the earlier builder gave a configured non-vendor entry, as the one-element list a retiring
+ * write supersedes. Empty where the old namespace is still shared or current: the bare provider id, every Ollama id,
+ * and a vendor-protocol entry.
+ */
+export function legacyConfiguredCacheProviderIds(entry: LegacyConfiguredEntry): string[] {
+	if (entry.vendorProtocol) return [];
+	const reasoning = entry.advertisedReasoning === false ? "advertised-off-" : "";
+	switch (entry.discoveryType) {
+		case "openai-models-list": {
+			const bare = entry.injectV1 === false ? "bare-" : "";
+			return [`${entry.provider}:openai-models-list-${bare}${reasoning}context-v10`];
+		}
+		case "proxy":
+			return [`${entry.provider}:proxy-v2-${reasoning}context-v8`];
+		case "lm-studio":
+			return [`${entry.provider}:lm-studio-${reasoning}context-v2`];
+		case "litellm":
+			return [`${entry.provider}:litellm-rich-v13`];
+		default:
+			return [];
+	}
+}
+
+/** A reference-named class's stored list as the earlier builders named it (`legacyReferenceClassCacheProviderIds`). */
+export type LegacyReferenceClassEntry =
+	| {
+			readonly kind: "runtime";
+			readonly provider: string;
+			readonly baseUrl: string;
+			readonly configuredKey: string;
+			/** The extension that supplied the list; an unnamed source added no part to the old name. */
+			readonly source?: string;
+	  }
+	| {
+			readonly kind: "endpoint";
+			readonly namespace: string;
+			readonly baseUrl: string;
+			readonly configuredKey: string;
+			readonly apis?: readonly string[];
+			readonly headers?: Readonly<Record<string, string>>;
+	  }
+	| {
+			readonly kind: "pi-native";
+			readonly provider: string;
+			readonly baseUrl: string;
+			readonly configuredKey?: string;
+	  }
+	| {
+			readonly kind: "vendor";
+			readonly provider: string;
+			readonly vendorProtocol: string;
+			readonly baseUrl: string;
+			readonly configuredKey: string;
+			readonly injectV1?: boolean;
+			readonly advertisedReasoning?: boolean;
+			readonly headers?: Readonly<Record<string, string>>;
+	  };
+
+/**
+ * The exact `runtime-v3`, `endpoint-v3`, `pi-native-v1` or `vendor-<p>-v1` namespace the earlier builders gave a
+ * reference-named class, as the one-element list a retiring write supersedes. Stencil's gateway namespace is still
+ * current, so it gives none.
+ */
+export function legacyReferenceClassCacheProviderIds(entry: LegacyReferenceClassEntry): string[] {
+	switch (entry.kind) {
+		case "runtime":
+			return [
+				resolveEndpointModelCacheProviderId(entry.provider, "runtime-v3", {
+					baseUrl: entry.baseUrl,
+					apiKey: entry.configuredKey,
+					source: entry.source,
+				}),
+			];
+		case "endpoint": {
+			const apis = entry.apis === undefined ? "" : `:apis=${[...entry.apis].sort().join(",")}`;
+			const tag = `endpoint-v3${apis}${configuredHeaderScope(entry.headers)}`;
+			return [
+				resolveEndpointModelCacheProviderId(entry.namespace, tag, {
+					baseUrl: entry.baseUrl,
+					apiKey: entry.configuredKey,
+				}),
+			];
+		}
+		case "pi-native":
+			if (entry.provider === "stencil") return [];
+			return [
+				resolveEndpointModelCacheProviderId(entry.provider, "pi-native-v1", {
+					baseUrl: entry.baseUrl,
+					apiKey: entry.configuredKey,
+				}),
+			];
+		case "vendor": {
+			const bare = entry.injectV1 === false ? "bare-" : "";
+			const reasoning = entry.advertisedReasoning === false ? "advertised-off-" : "";
+			const namespace = `${entry.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			const tag = `vendor-${entry.vendorProtocol}-v1${configuredHeaderScope(entry.headers)}`;
+			return [
+				resolveEndpointModelCacheProviderId(namespace, tag, {
+					baseUrl: entry.baseUrl,
+					apiKey: entry.configuredKey,
+				}),
+			];
 		}
 	}
 }

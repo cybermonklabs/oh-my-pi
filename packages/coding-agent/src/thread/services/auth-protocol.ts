@@ -214,6 +214,8 @@ export type AuthStorageProtocol = {
 		[provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }],
 		ApiKeyResolver
 	>;
+	/** Returns a sync unsubscribe (`rpcSync`). */
+	"keys.onSelectionChange": RpcMethod<[listener: (provider: string) => void], () => void>;
 
 	"oauth.login": RpcMethod<[provider: OAuthProviderId, ctrl: OAuthLoginController], OAuthLoginIdentity | undefined>;
 	"oauth.access": RpcMethod<

@@ -45,7 +45,10 @@ test("Kiro discovery lists every login's models and routes each to a login servi
 	expect(await kiro.getApiKey(opus, "kiro-opus-session")).toContain('"token":"token-pro"');
 });
 
-test("an offline ModelRegistry restores only the Kiro cache keyed by the stored login", async () => {
+// Kiro's roster is the union its own pass lists for the prepared logins, and keeps no stored list: a stored union
+// cannot say which login gave an entry. An offline registry reads no Kiro list, the one keyed by the stored login
+// included, and offers the bundled rows until its own pass.
+test("an offline ModelRegistry restores no stored Kiro list, not even the one keyed by the stored login", async () => {
 	const cacheDbPath = fx.dir.join("models.db");
 	const apiKey = (region: string) => encodeKiroCredential({ kind: "api_key", token: "ksk_key", region });
 	const discovered = { modelId: "kiro-discovered", supportedInputTypes: ["TEXT"], tokenLimits: LIMITS };
@@ -74,6 +77,6 @@ test("an offline ModelRegistry restores only the Kiro cache keyed by the stored 
 		await kiro.refreshProvider("kiro", "offline");
 		return providerIds(kiro, "kiro");
 	};
-	expect(await restore(apiKey("eu-central-1"))).toEqual(["kiro-discovered"]);
+	expect(await restore(apiKey("eu-central-1"))).toEqual([]);
 	expect(await restore(apiKey("us-east-1"))).toEqual([]);
 });

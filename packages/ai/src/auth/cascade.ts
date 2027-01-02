@@ -17,6 +17,7 @@ import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from ".
 import type { CredentialPool } from "./pool";
 import type { ApiKeySelection } from "./rank";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
+import type { SelectionChangeListener, SelectionSignal } from "./selection-signal";
 import type {
 	ApiKeyCredential,
 	AuthApiKeyOptions,
@@ -44,15 +45,21 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 	return envValue || config;
 }
 
-/** Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver. */
+/**
+ * Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver.
+ * Each mutator that changes a provider's runtime value, config value or config tier tells
+ * the {@link SelectionSignal} after the change; a call that changes none of them tells no one.
+ */
 export class KeyOverrides {
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	readonly #selection: SelectionSignal;
 
-	constructor(resolver?: (config: string) => Promise<string | undefined>) {
+	constructor(resolver: ((config: string) => Promise<string | undefined>) | undefined, selection: SelectionSignal) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
+		this.#selection = selection;
 	}
 
 	has(provider: string): boolean {
@@ -93,14 +100,17 @@ export class KeyOverrides {
 	 * Used for CLI --api-key flag.
 	 */
 	setRuntime(provider: string, apiKey: string): void {
+		if (this.#runtimeOverrides.has(provider) && this.#runtimeOverrides.get(provider) === apiKey) return;
 		this.#runtimeOverrides.set(provider, apiKey);
+		this.#selection.emit(provider);
 	}
 
 	/**
 	 * Remove a runtime API key override.
 	 */
 	removeRuntime(provider: string): void {
-		this.#runtimeOverrides.delete(provider);
+		if (!this.#runtimeOverrides.delete(provider)) return;
+		this.#selection.emit(provider);
 	}
 
 	/**
@@ -119,30 +129,34 @@ export class KeyOverrides {
 	 * resolves to its literal text) cannot shadow the key the user logged in with.
 	 */
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
-		if (options?.fallback) {
-			this.#configOverrides.delete(provider);
-			this.#configFallbacks.set(provider, apiKeyConfig);
-		} else {
-			this.#configFallbacks.delete(provider);
-			this.#configOverrides.set(provider, apiKeyConfig);
-		}
+		const tier = options?.fallback ? this.#configFallbacks : this.#configOverrides;
+		const other = options?.fallback ? this.#configOverrides : this.#configFallbacks;
+		if (tier.has(provider) && tier.get(provider) === apiKeyConfig && !other.has(provider)) return;
+		other.delete(provider);
+		tier.set(provider, apiKeyConfig);
+		this.#selection.emit(provider);
 	}
 
 	/**
 	 * Remove a single config-sourced API key (override or fallback).
 	 */
 	removeConfig(provider: string): void {
-		this.#configOverrides.delete(provider);
-		this.#configFallbacks.delete(provider);
+		const removedOverride = this.#configOverrides.delete(provider);
+		const removedFallback = this.#configFallbacks.delete(provider);
+		if (removedOverride || removedFallback) this.#selection.emit(provider);
 	}
 
 	/**
 	 * Drop every config-sourced API key. Called by `ModelRegistry` before
-	 * re-parsing `models.yml` so removed entries actually disappear.
+	 * re-parsing `models.yml` so removed entries actually disappear. Tells the
+	 * selection listeners once for each provider that had one, after both maps
+	 * are empty.
 	 */
 	clearConfig(): void {
+		const changed = new Set([...this.#configOverrides.keys(), ...this.#configFallbacks.keys()]);
 		this.#configOverrides.clear();
 		this.#configFallbacks.clear();
+		for (const provider of changed) this.#selection.emit(provider);
 	}
 
 	/**
@@ -167,6 +181,8 @@ export interface KeyCascadeDeps {
 	rotate: LimitsApi["rotate"];
 	/** Learns a resolved key's unknown account billing mode in the background (GitHub Copilot). */
 	learnBillingMode: (provider: string, resolved: ResolvedApiKey) => void;
+	/** The listeners {@link KeyCascade.onSelectionChange} subscribes to; shared with the overrides and the pool. */
+	selection: SelectionSignal;
 	sourceLabel?: string;
 }
 
@@ -812,5 +828,9 @@ export class KeyCascade implements KeysApi {
 
 	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
 		this.#deps.overrides.setResolver(resolver);
+	}
+
+	onSelectionChange(listener: SelectionChangeListener): () => void {
+		return this.#deps.selection.subscribe(listener);
 	}
 }

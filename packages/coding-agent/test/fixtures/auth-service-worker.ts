@@ -19,6 +19,11 @@ export interface AuthProbe {
 	watchGenerations(): Promise<void>;
 	generations(): Promise<number[]>;
 	unwatchGenerations(): Promise<void>;
+	/** Subscribe the worker's `keys.onSelectionChange`, recording each provider it is told. */
+	watchSelections(): Promise<void>;
+	selections(): Promise<string[]>;
+	/** Run the worker's selection unsubscribe twice. */
+	unwatchSelections(): Promise<void>;
 	credentialBlocks(provider: string, modelId: string): Promise<CredentialBlockStatus[]>;
 	/** `keys.source(provider)?.kind` of each provider, read through the worker's storage. */
 	sourceKinds(providers: string[]): Promise<Array<string | undefined>>;
@@ -50,7 +55,9 @@ function isTestGlobals(value: unknown): value is AuthTestGlobals {
 function buildProbe(storage: AuthStorage): AuthProbe {
 	const leases: SessionRestrictionLease[] = [];
 	const seen: number[] = [];
+	const selections: string[] = [];
 	let unwatch: (() => void) | undefined;
+	let unwatchSelection: (() => void) | undefined;
 	let firstRegistry: ModelRegistry | undefined;
 	return {
 		key: (provider, sessionId) => storage.keys.get(provider, sessionId),
@@ -85,6 +92,17 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 		unwatchGenerations: async () => {
 			unwatch?.();
 			unwatch = undefined;
+		},
+		watchSelections: async () => {
+			unwatchSelection = storage.keys.onSelectionChange(provider => {
+				selections.push(provider);
+			});
+		},
+		selections: async () => [...selections],
+		unwatchSelections: async () => {
+			unwatchSelection?.();
+			unwatchSelection?.();
+			unwatchSelection = undefined;
 		},
 		registry: async registry => {
 			firstRegistry ??= registry;

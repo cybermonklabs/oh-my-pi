@@ -294,6 +294,9 @@ class RemoteKeys
 		this.invalidate();
 		this.#remote.notify("keys.clearConfig");
 	}
+	onSelectionChange(listener: (provider: string) => void): () => void {
+		return remoteUnsubscribe(this.#remote.callSync("keys.onSelectionChange", listener));
+	}
 }
 
 class RemoteOAuth

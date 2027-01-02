@@ -4,6 +4,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
+import type { SelectionSignal } from "./selection-signal";
 import type { CredentialSources } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
@@ -80,6 +81,10 @@ export function authCredentialEquals(left: AuthCredential, right: AuthCredential
 	);
 }
 
+/**
+ * Whether a cached row list already holds `right`, field for field, so a change to any
+ * stored field (a learned billing mode, a region, an organization) reaches the pool's readers.
+ */
 function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCredential[]): boolean {
 	if (left.length !== right.length) return false;
 	for (let index = 0; index < left.length; index += 1) {
@@ -87,9 +92,44 @@ function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCred
 		const rightEntry = right[index];
 		if (!leftEntry || !rightEntry) return false;
 		if (leftEntry.id !== rightEntry.id) return false;
-		if (!authCredentialEquals(leftEntry.credential, rightEntry.credential)) return false;
+		if (!Bun.deepEquals(leftEntry.credential, rightEntry.credential)) return false;
 	}
 	return true;
+}
+
+/** OAuth fields a token refresh or usage read rewrites while the row stays the same account. */
+const REFRESHED_OAUTH_FIELDS: Record<string, true> = {
+	access: true,
+	refresh: true,
+	expires: true,
+	refreshExpires: true,
+	dpopNonce: true,
+	tokenBasedBilling: true,
+};
+
+/** What of one credential decides which login a selection takes at `now`; compared in memory, never emitted. */
+function selectionView(credential: AuthCredential, now: number): Record<string, unknown> {
+	if (credential.type === "api_key") return { type: credential.type, key: credential.key, source: credential.source };
+	const view: Record<string, unknown> = {
+		unexpired: Number.isFinite(credential.expires) && credential.expires > now,
+	};
+	for (const [field, value] of Object.entries(credential)) {
+		if (!Object.hasOwn(REFRESHED_OAUTH_FIELDS, field)) view[field] = value;
+	}
+	return view;
+}
+
+/** Whether two row lists select alike at `now`: same rows in the same order, differing at most in refreshed tokens. */
+function sameSelection(left: StoredCredential[], right: StoredCredential[], now: number): boolean {
+	if (left.length !== right.length) return false;
+	return left.every((entry, index) => {
+		const other = right[index];
+		return (
+			other !== undefined &&
+			entry.id === other.id &&
+			Bun.deepEquals(selectionView(entry.credential, now), selectionView(other.credential, now))
+		);
+	});
 }
 
 /** Dependencies for credential validation, corruption handling, and assignment reset. */
@@ -100,6 +140,11 @@ export interface CredentialPoolOptions {
 	sources: CredentialSources;
 	/** Called whenever a provider's credential set changed locally. */
 	onReset: (provider: string) => void;
+	/**
+	 * Told which provider's selection changed (see `KeysApi.onSelectionChange`). A pool
+	 * that loads to replace another starts without it and takes it in {@link CredentialPool.adoptSubscribers}.
+	 */
+	selection?: SelectionSignal;
 }
 
 /** In-memory credential snapshot over an AuthCredentialStore: CRUD, change detection, events. */
@@ -126,6 +171,8 @@ export class CredentialPool implements CredentialsApi {
 	readonly #unusedLogins = new Set<number>();
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
+	/** Selection listeners; unset while this pool loads to replace another. */
+	#selection: SelectionSignal | undefined;
 	#closed = false;
 	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
 	#externalReload: Promise<boolean> | undefined;
@@ -136,6 +183,7 @@ export class CredentialPool implements CredentialsApi {
 	constructor(store: AuthCredentialStore, options: CredentialPoolOptions) {
 		this.#store = store;
 		this.#options = options;
+		this.#selection = options.selection;
 	}
 
 	get closed(): boolean {
@@ -248,9 +296,10 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/**
-	 * Take over the subscribers, buffered disable events, and generation counter of
-	 * the pool this one replaces (store swap). Listener sets are shared, so
-	 * unsubscribe functions handed out by `previous` keep working.
+	 * Take over the subscribers, buffered disable events, generation counter and
+	 * selection listeners of the pool this one replaces (store swap). Listener sets
+	 * are shared, so unsubscribe functions handed out by `previous` keep working;
+	 * `previous` tells the selection listeners nothing more.
 	 */
 	adoptSubscribers(previous: CredentialPool): void {
 		this.#credentialDisabledListeners = previous.#credentialDisabledListeners;
@@ -258,6 +307,24 @@ export class CredentialPool implements CredentialsApi {
 		this.#pendingDisabledEvents = previous.#pendingDisabledEvents;
 		previous.#pendingDisabledEvents = [];
 		this.#generation = previous.#generation;
+		this.#selection = previous.#selection;
+		previous.#selection = undefined;
+	}
+
+	/**
+	 * After a store swap, tell the selection listeners of each provider whose usable
+	 * logins here select differently from those `previous` served.
+	 */
+	announceSelectionChanges(previous: CredentialPool): void {
+		const selection = this.#selection;
+		if (!selection) return;
+		const now = Date.now();
+		const providers = new Set([...previous.#data.keys(), ...this.#data.keys()]);
+		for (const provider of providers) {
+			if (!sameSelection(previous.#data.get(provider) ?? [], this.#data.get(provider) ?? [], now)) {
+				selection.emit(provider);
+			}
+		}
 	}
 
 	onGeneration(listener: (generation: number) => void): () => void {
@@ -400,7 +467,10 @@ export class CredentialPool implements CredentialsApi {
 		for (const [provider, stored] of this.#loaded) this.#cache(provider, stored);
 	}
 
-	/** Caches the logins of `stored` this omp can use for `provider`, none while it is paused, bumping the generation on change. */
+	/**
+	 * Caches the logins of `stored` this omp can use for `provider`, none while it is paused, bumping the generation on
+	 * change, then tells the selection listeners when the change is more than a refreshed token.
+	 */
 	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
 		const credentials =
 			providerPauseReason(provider) === undefined
@@ -408,6 +478,7 @@ export class CredentialPool implements CredentialsApi {
 				: [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
+		const selectionChanged = this.#selection !== undefined && !sameSelection(current, credentials, Date.now());
 		const trackedBearerFingerprints = this.#oauthBearerFingerprints.get(provider);
 		if (trackedBearerFingerprints) {
 			const activeOAuthIds = new Set(
@@ -424,6 +495,7 @@ export class CredentialPool implements CredentialsApi {
 			this.#data.set(provider, credentials);
 		}
 		this.bump("credentials", localMutation);
+		if (selectionChanged) this.#selection?.emit(provider);
 	}
 
 	noteBearer(provider: string, bearer: string, credentialId: number | undefined): void {

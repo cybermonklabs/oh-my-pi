@@ -12,12 +12,15 @@ describe("startup model cache header restoration (#5780)", () => {
 	const fx = useRegistryFixture("pi-test-cache-headers-");
 	const open = (modelsPath: string, fetch: FetchImpl = offlineFetch, cacheDbPath?: string) =>
 		new ModelRegistry(fx.auth, modelsPath, { fetch, cacheDbPath });
-	const bearer = (registry: ModelRegistry) => modelHeader(registry, "probe", "probe-model", "Authorization");
+	// The probe is a provider with a full-key helper: a keyed configured entry of a provider without one keeps no
+	// stored list (decision D1(b)), so it has no cached rows to restore.
+	const probe = "bifrost";
+	const bearer = (registry: ModelRegistry) => modelHeader(registry, probe, "probe-model", "Authorization");
 
 	/** Writes a discovering probe provider and primes its cache with one online refresh. */
 	async function primeProbe(provider: Record<string, unknown>, cacheDbPath?: string) {
 		const modelsPath = await writeProviders(fx.dir.join("config", "models.json"), {
-			probe: {
+			[probe]: {
 				baseUrl: "https://example.invalid/v1/",
 				api: "openai-completions",
 				apiKey: "test-key",
@@ -34,7 +37,7 @@ describe("startup model cache header restoration (#5780)", () => {
 			},
 			cacheDbPath,
 		);
-		await primed.refreshProvider("probe", "online");
+		await primed.refreshProvider(probe, "online");
 		return { modelsPath, primed };
 	}
 
@@ -82,6 +85,6 @@ describe("startup model cache header restoration (#5780)", () => {
 
 		// The discovery bearer used to be copied into every model's headers, so
 		// the cache flagged each row header-omitted and startup dropped them all.
-		expect(providerIds(open(modelsPath, offlineFetch, cacheDbPath), "probe")).toEqual(["probe-model"]);
+		expect(providerIds(open(modelsPath, offlineFetch, cacheDbPath), probe)).toEqual(["probe-model"]);
 	});
 });

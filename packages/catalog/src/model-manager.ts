@@ -8,6 +8,7 @@ import {
 	type CacheEntry,
 	claimModelCacheWrite,
 	forEachInSlices,
+	type ModelCacheWriteOutcome,
 	newestModelCacheNamespace,
 	readCacheForHeaderRestore,
 	writeModelCacheAsync,
@@ -80,8 +81,34 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/**
 	 * Serve the last list discovered with any credential, as stale, when
 	 * `cacheProviderId` has none: it is closer to the truth than the bundled list.
+	 * It is never authoritative, so it never stands in as a retained roster.
 	 */
 	cacheFallback?: ModelCacheFallback;
+	/**
+	 * Whether stored lists take part. `"scoped"` (the default) reads and writes
+	 * `cacheProviderId` as described here. `"none"` is for a listing whose stored
+	 * rows nothing proves current: no stored row is read (of `cacheProviderId`,
+	 * `cacheFallback` or an offline batch), no freshness or authority comes from
+	 * storage, and nothing is written. A failed or skipped fetch then resolves to
+	 * the static models, stale; a successful one resolves as usual, including the
+	 * pruning an authoritative list does to this result.
+	 */
+	reuse?: "scoped" | "none";
+	/**
+	 * Exact cache namespaces (never prefixes) `cacheProviderId` replaces. The
+	 * persist of a successful endpoint listing deletes their rows in its own
+	 * transaction when it lands (`written`, `refreshed` or `skipped`). A failed
+	 * refresh's re-persist, a retained roster, or a `superseded`, `aborted` or
+	 * `rejected` write retires nothing. `cacheProviderId` itself is ignored.
+	 */
+	supersedes?: readonly string[];
+	/**
+	 * True while the caller's binding is still current; synchronous and free of
+	 * side effects. Each cache write of this resolution checks it before the
+	 * unchanged-row shortcut and inside the write transaction; false stores
+	 * nothing and the write is `rejected` (see `ModelCacheWriteGuard`).
+	 */
+	proof?: () => boolean;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -196,6 +223,11 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	 * (`dynamicModelsAuthoritative`). The result stays `stale`.
 	 */
 	retainedRoster?: boolean;
+	/**
+	 * What the cache write of this call's successful refresh did (for a retained
+	 * roster's two rows, the payload row's). Absent when this call stored no list.
+	 */
+	writeOutcome?: ModelCacheWriteOutcome;
 }
 
 /**
@@ -328,6 +360,7 @@ function restoreCachedModelHeaders<TApi extends Api>(
  * are misses); live refreshes always read their own current row. Aborting
  * `signal` cancels the in-flight fetches and any cache write not yet stored, and
  * rejects with its reason (an `AbortError` when the reason is not an `Error`).
+ * With `reuse: "none"` no stored row is read or written (see `ModelManagerOptions.reuse`).
  */
 export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPayload = unknown>(
 	options: ModelManagerOptions<TApi, TModelsDevPayload>,
@@ -342,14 +375,19 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const dbPath = options.cacheDbPath;
 	const restorableHeaderFallback = options.restorableHeaderFallback;
 	const staticOverride = options.staticModels ? materializeStaticModels<TApi>(options.staticModels) : undefined;
-	const ownCache = readCacheForHeaderRestore<TApi>(
-		cacheProviderId,
-		ttlMs,
-		now,
-		dbPath,
-		strategy === "offline" ? offlineSnapshots : undefined,
-	);
-	const cache = ownCache ?? readFallbackCache<TApi>(options.cacheFallback, ttlMs, now, dbPath);
+	const reusesStorage = options.reuse !== "none";
+	const ownCache = reusesStorage
+		? readCacheForHeaderRestore<TApi>(
+				cacheProviderId,
+				ttlMs,
+				now,
+				dbPath,
+				strategy === "offline" ? offlineSnapshots : undefined,
+			)
+		: null;
+	const cache = reusesStorage
+		? (ownCache ?? readFallbackCache<TApi>(options.cacheFallback, ttlMs, now, dbPath))
+		: null;
 	// A matching cache needs bundled rows only to restore omitted headers. Use
 	// the generator's digest for the comparison; decode on the merge path instead.
 	const bundledHash =
@@ -541,13 +579,15 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
-	if (shouldFetchFromNetwork && (options.shouldWriteCache?.() ?? true)) {
+	let writeOutcome: ModelCacheWriteOutcome | undefined;
+	if (reusesStorage && shouldFetchFromNetwork && (options.shouldWriteCache?.() ?? true)) {
 		throwIfAborted(signal);
 		const persist = (
 			updatedAt: number,
 			snapshot: readonly Model<TApi>[],
 			authoritative: boolean,
 			sharedClaim?: number,
+			supersedes?: readonly string[],
 		) =>
 			writeModelCacheAsync(
 				cacheProviderId,
@@ -560,6 +600,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				signal,
 				sharedClaim,
+				{ supersedes, proof: options.proof },
 			);
 		// A retained roster is still the endpoint's last authoritative answer, also
 		// where re-merging it with today's static catalog changed its payload: the
@@ -567,14 +608,25 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		// the freshness side row records the failed refresh. Both rows take one claim,
 		// so a newer list another refresh stores between them is never replaced. Another
 		// credential's list (`cacheFallback`) is no answer to this one and gains no authority.
+		// A rejected payload row leaves the freshness row nothing to describe.
 		const persistRetained = async (snapshot: readonly Model<TApi>[], storedAt: number, failedAt: number) => {
 			const claim = claimModelCacheWrite();
-			await persist(storedAt, snapshot, true, claim);
-			await persist(failedAt, snapshot, false, claim);
+			const stored = await persist(storedAt, snapshot, true, claim);
+			if (stored !== "rejected") await persist(failedAt, snapshot, false, claim);
+			return stored;
 		};
 		if (anyRemoteFetchSucceeded) {
-			if (retainedRoster && ownCache) await persistRetained(models, ownCache.updatedAt, remoteUpdatedAt!);
-			else await persist(remoteUpdatedAt!, models, cacheAuthoritative);
+			// Only the endpoint's own successful list replaces the namespaces it supersedes.
+			writeOutcome =
+				retainedRoster && ownCache
+					? await persistRetained(models, ownCache.updatedAt, remoteUpdatedAt!)
+					: await persist(
+							remoteUpdatedAt!,
+							models,
+							cacheAuthoritative,
+							undefined,
+							dynamicFetchSucceeded && !retainedRoster ? options.supersedes : undefined,
+						);
 		} else {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
@@ -663,10 +715,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				: {}),
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
 		...(retainedRoster ? { retainedRoster } : {}),
+		...(writeOutcome !== undefined ? { writeOutcome } : {}),
 	};
 }
 
-/** The last list another credential discovered on the same origin, marked stale so an online pass refetches. */
+/**
+ * The last list another credential discovered on the same origin, marked stale so an online pass refetches.
+ * It holds no authority, the payload's included, so it is never retained as this credential's roster.
+ */
 function readFallbackCache<TApi extends Api>(
 	fallback: ModelCacheFallback | undefined,
 	ttlMs: number,
@@ -680,7 +736,7 @@ function readFallbackCache<TApi extends Api>(
 	const entry = readCacheForHeaderRestore<TApi>(namespace, ttlMs, now, dbPath);
 	// Rows carry their endpoint: another deployment's would receive this credential.
 	if (!entry?.models.length || entry.models.some(model => URL.parse(model.baseUrl)?.origin !== origin)) return null;
-	return { ...entry, fresh: false, authoritative: false };
+	return { ...entry, fresh: false, authoritative: false, payloadAuthoritative: false };
 }
 
 /**
