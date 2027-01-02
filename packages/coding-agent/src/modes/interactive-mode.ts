@@ -1214,12 +1214,24 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#scheduleTraySync(): void {
 		if (this.#traySyncTimer) return;
+		// PLANT for a RED run only, never for release: the first build at once (before a subagent registers),
+		// every later one 3 s late (a slow run).
+		if (!this.#trayPlantBuilt && this.#trayShown()) {
+			this.#trayPlantBuilt = true;
+			this.#syncTray();
+			return;
+		}
+		const delay = this.#trayPlantBuilt ? 3_000 : SUBAGENT_OBSERVER_UI_COALESCE_MS;
 		this.#traySyncTimer = setTimeout(() => {
 			this.#traySyncTimer = undefined;
-			if (this.#trayShown()) this.#syncTray();
-		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
+			if (this.#trayShown()) {
+				this.#trayPlantBuilt = true;
+				this.#syncTray();
+			}
+		}, delay);
 		this.#traySyncTimer.unref?.();
 	}
+	#trayPlantBuilt = false;
 	#syncTray(): void {
 		batch(() => {
 			this.#tray.refresh();
