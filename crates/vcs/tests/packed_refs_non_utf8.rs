@@ -12,6 +12,8 @@
 //! same file without the extra line. The last row reads a packed branch whose
 //! name ends in U+00A0, a space that is not ASCII, by every byte of its name.
 
+mod common;
+
 use std::{fs, path::Path, process::Command};
 
 use omp_vcs::{HeadState, git::GitRepo};

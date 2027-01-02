@@ -850,6 +850,7 @@ mod tests {
 		/// configuration but what `env` names.
 		fn run_in_child(test: &str, env: &[(&str, &OsStr)]) {
 			let output = Command::new(std::env::current_exe().unwrap())
+				.args(crate::test_common::KEEP_ENV)
 				.args(["--exact", test])
 				.env("GIT_CONFIG_NOSYSTEM", "1")
 				.env_remove("GIT_CONFIG_GLOBAL")

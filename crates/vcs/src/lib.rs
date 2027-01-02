@@ -18,6 +18,10 @@
 pub mod error;
 pub mod git;
 pub mod jj;
+// Isolates the unit tests from the runner's git and jj configuration.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
 #[cfg(all(test, unix))]
 mod testprog;
 pub mod types;
@@ -380,6 +384,79 @@ mod tests {
 		let jj = detect(jj_dir.path()).unwrap().unwrap();
 		assert!(!jj.supports(Feature::StagedDiff));
 		assert!(!jj.supports(Feature::RevDiff));
+	}
+
+	/// From a fresh temporary directory, the crate's discovery finds no
+	/// repository: `detect`, and the walks up it runs (`git::discover_info`,
+	/// which reads a found repository's `config`, and jj's).
+	#[test]
+	fn discovery_finds_no_repository_above_a_temp_dir() {
+		let temp = tempfile::tempdir().unwrap();
+		let found = [
+			("detect", detect(temp.path()).map(|repo| repo.map(|repo| repo.root().to_owned()))),
+			(
+				"git::discover_info",
+				git::discover_info(temp.path()).map(|info| info.map(|info| info.repo_root)),
+			),
+			(
+				"jj::JjWorkspace::discover",
+				jj::JjWorkspace::discover(temp.path()).map(|jj| jj.map(|jj| jj.root().to_owned())),
+			),
+		];
+		let report = found
+			.iter()
+			.map(|(walk, result)| format!("{walk}: {result:?}"))
+			.collect::<Vec<_>>();
+		assert!(
+			found.iter().all(|(_, result)| matches!(result, Ok(None))),
+			"discovery from {} found:\n{}",
+			temp.path().display(),
+			report.join("\n")
+		);
+	}
+
+	/// A repository above the temporary directory stops a launch of this
+	/// binary before any test starts. The control: a copy that keeps its
+	/// environment runs the test above, and each of the crate's walks finds
+	/// that repository from the fixture directory.
+	#[test]
+	fn a_repository_above_the_temp_dir_stops_in_process_discovery() {
+		use crate::test_common::{run_test, test_name};
+		let decoy = tempfile::tempdir().unwrap();
+		run_git(decoy.path(), &["init", "-q"]);
+		fs::create_dir_all(decoy.path().join(".jj/repo")).unwrap();
+		let temp = decoy.path().join("tmp");
+		fs::create_dir(&temp).unwrap();
+		let set =
+			[("TMPDIR", temp.as_os_str()), ("TMP", temp.as_os_str()), ("TEMP", temp.as_os_str())];
+		let probe = test_name(module_path!(), "discovery_finds_no_repository_above_a_temp_dir");
+		let launched = run_test(&probe, false, &set, &[]);
+		assert!(
+			launched.refused_below(&decoy.path().join(".git")),
+			"a launch below {} started its tests:\n{}",
+			decoy.path().display(),
+			launched.text()
+		);
+		let kept = run_test(&probe, true, &set, &[]);
+		let name = decoy
+			.path()
+			.file_name()
+			.unwrap()
+			.to_string_lossy()
+			.into_owned();
+		let text = kept.text();
+		let missed = ["detect", "git::discover_info", "jj::JjWorkspace::discover"]
+			.into_iter()
+			.filter(|walk| {
+				!text.lines().any(|line| {
+					line.starts_with(&format!("{walk}: Ok(Some(")) && line.contains(name.as_str())
+				})
+			})
+			.collect::<Vec<_>>();
+		assert!(
+			!kept.output.status.success() && missed.is_empty(),
+			"control: {missed:?} did not find the repository above the temporary directory:\n{text}"
+		);
 	}
 
 	#[test]

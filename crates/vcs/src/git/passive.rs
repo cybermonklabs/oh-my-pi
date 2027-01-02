@@ -485,6 +485,7 @@ mod tests {
 	fn rerun(test: &str, root: &Path, env: &[(&str, &str)]) {
 		let module = module_path!().split_once("::").expect("crate path").1;
 		let child = Command::new(std::env::current_exe().expect("test binary"))
+			.args(crate::test_common::KEEP_ENV)
 			.args(["--exact", &format!("{module}::{test}"), "--nocapture"])
 			.env(CHILD_ROOT, root)
 			.envs(env.iter().copied())

@@ -34,6 +34,7 @@ thread_local! {
 /// Writes `text` to `path`, mode 0755, through a re-executed test binary.
 pub(crate) fn write(path: &Path, text: &str) {
 	let writer = Command::new(env::current_exe().expect("test binary"))
+		.args(crate::test_common::KEEP_ENV)
 		.args(["--exact", WRITE_TEST, "--nocapture", "--test-threads=1"])
 		.env(ENV_WRITE_PATH, path)
 		.env(ENV_WRITE_TEXT, text)

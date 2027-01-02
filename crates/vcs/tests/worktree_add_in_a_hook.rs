@@ -15,6 +15,8 @@
 //! the hook and the `git` that says it is older are shell scripts.
 #![cfg(unix)]
 
+mod common;
+
 use std::{
 	fs,
 	os::unix::fs::PermissionsExt as _,
@@ -118,14 +120,15 @@ impl Fixture {
 		let script = format!(
 			"#!/bin/sh\n{when} || exit 0\nmkdir '{ran}' 2>/dev/null || exit 0\nprintf 'hook %s \
 			 holder=%s\\n' \"$(basename \"$0\")\" \"${{OMP_WORKTREE_REGISTRATION_HOLDER:+set}}\" \
-			 >>'{log}'\n{HOOK_REPO}='{source}' {HOOK_TREE}='{hooked}' '{exe}' --exact add_in_a_hook \
-			 --ignored --nocapture --test-threads=1 >>'{log}' 2>&1\ncode=$?\nprintf 'add exit %s\\n' \
-			 \"$code\" >>'{log}'\nexit \"$code\"\n",
+			 >>'{log}'\n{HOOK_REPO}='{source}' {HOOK_TREE}='{hooked}' '{exe}' {keep} --exact \
+			 add_in_a_hook --ignored --nocapture --test-threads=1 >>'{log}' 2>&1\ncode=$?\nprintf \
+			 'add exit %s\\n' \"$code\" >>'{log}'\nexit \"$code\"\n",
 			ran = ran.display(),
 			log = log.display(),
 			source = source.display(),
 			hooked = hooked.display(),
 			exe = exe.display(),
+			keep = common::KEEP_ENV.join(" "),
 		);
 		let path = source.join(".git").join("hooks").join(hook);
 		fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -200,6 +203,7 @@ fn a_post_checkout_hook_that_runs_omp_add_during_a_start_on_a_git_without_hook_r
 	path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
 	let merged = f.temp.path().join("merged");
 	let output = Command::new(std::env::current_exe().unwrap())
+		.args(common::KEEP_ENV)
 		.args(["--exact", "start_in_a_child", "--ignored", "--nocapture", "--test-threads=1"])
 		.env("PATH", std::env::join_paths(path).unwrap())
 		.env(CHILD_LOWER, &f.source)

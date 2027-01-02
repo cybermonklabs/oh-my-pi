@@ -6033,6 +6033,7 @@ mod tests {
 		use std::os::unix::process::CommandExt;
 		let mut child = std::process::Command::new(std::env::current_exe().unwrap());
 		child
+			.args(crate::test_common::KEEP_ENV)
 			.args([
 				"--exact",
 				"git::mutate::tests::wide_tree_under_a_low_descriptor_limit",
@@ -7032,6 +7033,7 @@ mod tests {
 		const TEST: &str = "git::mutate::tests::commit_hooks_see_hook_session_env";
 		if std::env::var_os("OMP_VCS_HOOK_ENV_CHILD").is_none() {
 			let output = Command::new(std::env::current_exe().unwrap())
+				.args(crate::test_common::KEEP_ENV)
 				.args(["--exact", TEST])
 				.env("OMP_VCS_HOOK_ENV_CHILD", "1")
 				.env("OMPCODE", "parent")
@@ -7102,6 +7104,7 @@ mod tests {
 			for exec_path in [None, Some(relative), Some(non_utf8)] {
 				let mut command = Command::new(std::env::current_exe().unwrap());
 				command
+					.args(crate::test_common::KEEP_ENV)
 					.args(["--exact", TEST])
 					.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
 					.env(NATIVE_GIT, &native_git)
@@ -7657,6 +7660,7 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		if std::env::var_os("OMP_VCS_HOOKS_PATH_HOME_CHILD").is_none() {
 			let home = tempfile::tempdir().unwrap();
 			let output = Command::new(std::env::current_exe().unwrap())
+				.args(crate::test_common::KEEP_ENV)
 				.args(["--exact", TEST])
 				.env("OMP_VCS_HOOKS_PATH_HOME_CHILD", "1")
 				.env("HOME", home.path())
@@ -9503,10 +9507,12 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		let tree = add_tree(&temp, trees.path(), "a");
 		let log = trees.path().join("filter.log");
 		let command = format!(
-			"{FILTER_REPO}='{root}' '{exe}' --exact git::mutate::tests::prune_in_a_clean_filter \
-			 --ignored --nocapture --test-threads=1 >>\"{log}\" 2>&1; cat",
+			"{FILTER_REPO}='{root}' '{exe}' {keep} --exact \
+			 git::mutate::tests::prune_in_a_clean_filter --ignored --nocapture --test-threads=1 \
+			 >>\"{log}\" 2>&1; cat",
 			root = temp.path().display(),
 			exe = std::env::current_exe().unwrap().display(),
+			keep = crate::test_common::KEEP_ENV.join(" "),
 			log = log.display(),
 		);
 		git(temp.path(), &["config", "filter.omp=prune.clean", &command]);

@@ -4,6 +4,8 @@
 //! cannot prove is still what the dead add left. Built from a reviewer's probe
 //! of a sweep that every add ran.
 
+mod common;
+
 use std::{fs, path::Path, process::Command};
 
 use omp_vcs::{

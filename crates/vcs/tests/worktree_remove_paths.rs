@@ -8,6 +8,8 @@
 //! repository or the target otherwise, and its control shows the spelling is
 //! what the row says.
 
+mod common;
+
 use std::{
 	fs,
 	path::{Path, PathBuf},

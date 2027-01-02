@@ -13,6 +13,8 @@
 //! the start runs. The start must finish with its registration whole, and the
 //! prune must take away a dead registration, which shows it ran.
 
+mod common;
+
 use std::{
 	fs,
 	path::{Path, PathBuf},
@@ -112,11 +114,13 @@ impl Fixture {
 			format!(
 				"#!/bin/sh\n{when} || exit 0\nprintf 'hook %s holder=%s\\n' \"$(basename \"$0\")\" \
 				 \"${{OMP_WORKTREE_REGISTRATION_HOLDER:+set}}\" >>'{log}'\n{HOOK_REPO}='{source}' \
-				 '{exe}' --exact prune_in_a_hook --ignored --nocapture --test-threads=1 >>'{log}' \
-				 2>&1\ncode=$?\nprintf 'prune exit %s\\n' \"$code\" >>'{log}'\nexit \"$code\"\n",
+				 '{exe}' {keep} --exact prune_in_a_hook --ignored --nocapture --test-threads=1 \
+				 >>'{log}' 2>&1\ncode=$?\nprintf 'prune exit %s\\n' \"$code\" >>'{log}'\nexit \
+				 \"$code\"\n",
 				log = log.display(),
 				source = source.display(),
 				exe = exe.display(),
+				keep = common::KEEP_ENV.join(" "),
 			)
 		} else {
 			use std::fmt::Write as _;
@@ -131,12 +135,13 @@ impl Fixture {
 			for n in 1..=prunes {
 				writeln!(
 					script,
-					"({HOOK_REPO}='{source}' '{exe}' --exact prune_in_a_hook --ignored --nocapture \
-					 --test-threads=1 >'{log}.{n}' 2>&1; printf 'prune exit %s\\n' \"$?\" \
+					"({HOOK_REPO}='{source}' '{exe}' {keep} --exact prune_in_a_hook --ignored \
+					 --nocapture --test-threads=1 >'{log}.{n}' 2>&1; printf 'prune exit %s\\n' \"$?\" \
 					 >>'{log}.{n}') &",
 					log = log.display(),
 					source = source.display(),
 					exe = exe.display(),
+					keep = common::KEEP_ENV.join(" "),
 				)
 				.unwrap();
 			}
@@ -238,6 +243,7 @@ fn a_post_checkout_hook_that_runs_omp_prune_during_a_start_on_a_git_without_hook
 	path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
 	let merged = f.temp.path().join("merged");
 	let output = Command::new(std::env::current_exe().unwrap())
+		.args(common::KEEP_ENV)
 		.args(["--exact", "start_in_a_child", "--ignored", "--nocapture", "--test-threads=1"])
 		.env("PATH", std::env::join_paths(path).unwrap())
 		.env(CHILD_LOWER, &f.source)

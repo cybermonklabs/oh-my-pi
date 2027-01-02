@@ -9,6 +9,8 @@
 //! registration of it may be in `worktrees/`; once the lock is let go, the add
 //! finishes with its registration whole.
 
+mod common;
+
 use std::{fs, path::Path, process::Command, thread, time::Duration};
 
 use omp_iso::worktree_registration::{lock_worktree_registrations, threads_waiting_for};

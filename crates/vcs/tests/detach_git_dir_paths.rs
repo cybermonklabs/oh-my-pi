@@ -7,6 +7,8 @@
 //! source through a symlink or a share of the drive. Each row's control shows
 //! the spelling is what the row says.
 
+mod common;
+
 use std::{
 	fs,
 	path::{Path, PathBuf},

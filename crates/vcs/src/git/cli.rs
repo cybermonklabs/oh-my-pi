@@ -1642,6 +1642,7 @@ mod tests {
 				.1
 		);
 		let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.args(crate::test_common::KEEP_ENV)
 			.args(["--exact", &name, "--nocapture", "--test-threads=1"])
 			.env(ENV_PROBE_REPO, dir.path())
 			.env("LC_ALL", "fr_FR.UTF-8")

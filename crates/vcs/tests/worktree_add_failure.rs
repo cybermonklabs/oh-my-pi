@@ -1,6 +1,8 @@
 //! A `worktree add` that fails leaves what `git worktree add` leaves when it
 //! fails: no tree, no registration and no lock.
 
+mod common;
+
 use std::{
 	fs,
 	path::{Path, PathBuf},
