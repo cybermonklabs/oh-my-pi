@@ -1948,7 +1948,7 @@ impl Vproc {
 										.is_some_and(|exec| exec.stage == Stage::Redirect)
 									|| super::exec::subshell_redirection(frame)
 							},
-							Some(PendingSub::Fork { .. }) => comsub,
+							Some(PendingSub::Fork { .. }) => forks,
 							Some(_) => true,
 							None => false,
 						}
