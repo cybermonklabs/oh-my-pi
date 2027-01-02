@@ -47,7 +47,8 @@ const MACOS_SIGNALS: &str = "EXIT HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SE
 
 /// `$signals`, `kill -l` and `trap` name the signals as zsh after 5.9 does
 /// on Linux; zsh's alternate names (`CLD`, `IO`, `IOT`) are taken as
-/// input.
+/// input, and a trap set under one lists under it (`alt_sigs`,
+/// `ZSIG_ALIAS`; zsh 5.9, whose own name for 6 is `IOT`, lists `IOT` too).
 #[test]
 fn zsh_names_the_signals_on_linux() {
 	let (out, err) = zsh_on(
@@ -64,7 +65,7 @@ fn zsh_names_the_signals_on_linux() {
 		(
 			format!(
 				"{LINUX_SIGNALS}\n{kill_l}\nABRT\nPOLL\nCHLD\n6\n29\n29\n17\n6\n6\nst=0\ntrap -- \
-				 'print x' ABRT\ntrap -- 'print y' POLL\nst=0\n"
+				 'print x' IOT\ntrap -- 'print y' POLL\nst=0\n"
 			),
 			""
 		)

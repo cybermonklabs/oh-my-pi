@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 59;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -286,6 +286,9 @@ struct ProcImage {
 	restore_opts:  Vec<BString>,
 	/// [`super::proc::VprocRare::chld_unreaped`].
 	chld_unreaped: Vec<Vpid>,
+	/// [`super::proc::VprocRare::trap_run`].
+	#[serde(default)]
+	trap_run:      super::proc::TrapRun,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
@@ -736,6 +739,7 @@ impl Shell {
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
 				chld_unreaped: p.rare().chld_unreaped.clone(),
+				trap_run: p.trap_run(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -1093,6 +1097,7 @@ impl Shell {
 				rare.restore_opts = p.restore_opts;
 				rare.chld_unreaped = p.chld_unreaped;
 			}
+			vp.set_trap_run(p.trap_run);
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
 			vp.outer_loops = p.outer_loops;
