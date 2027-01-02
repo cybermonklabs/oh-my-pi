@@ -245,10 +245,13 @@ import {
 	MAIN_AGENT_ID,
 } from "./registry/agent-registry";
 import {
+	combineErrors,
 	type ModelClient,
 	ModelClientShutdownError,
+	runEachStep,
 	setProcessExitTeardown,
 	setSessionClose,
+	throwStepErrors,
 } from "./registry/session-close";
 import {
 	deobfuscateToolArguments,
@@ -2304,37 +2307,6 @@ async function tearDownProcessState(): Promise<void> {
 }
 
 /**
- * Runs teardown steps in order, each whatever the steps before it threw, and returns what they threw, in step order.
- * A step that fails must not keep the later ones from releasing what they hold. `steps` is read one step at a time,
- * each once the step before it is done.
- */
-async function runEachStep(steps: Iterable<() => unknown>): Promise<unknown[]> {
-	const errors: unknown[] = [];
-	for (const step of steps) {
-		try {
-			await step();
-		} catch (error) {
-			errors.push(error);
-		}
-	}
-	return errors;
-}
-
-/** `errors` (one or more) as one value to throw: a single error as it is, several in one AggregateError. */
-function combineErrors(errors: readonly unknown[], summary: string): unknown {
-	if (errors.length === 1) return errors[0];
-	return new AggregateError(errors, `${summary}: ${errors.map(safeErrorMessage).join("; ")}`);
-}
-
-/**
- * Throws what teardown steps threw (`errors`, in step order), so the caller gets every error: a single error as it is,
- * several in one AggregateError whose message names each. Returns when there is none.
- */
-function throwStepErrors(errors: readonly unknown[], summary: string): void {
-	if (errors.length > 0) throw combineErrors(errors, summary);
-}
-
-/**
  * What a failed startup rejects with: its error `error`, carrying what the cleanup after it threw (`cleanupErrors`) as
  * its `cause`, one error as it is, several in one AggregateError. The caller still gets the startup error itself, so a
  * check on it holds (`instanceof AgentIdOwnedError` in the task executor, a message match). A SuppressedError or an
@@ -2413,25 +2385,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const extensionRoots = buildSessionExtensionRoots();
 	setInvocationConfiguredExtensions(extensionRoots.configured, extensionRoots.configuredLevel);
 
+	// Auth storage and a registry made here belong to the session. Each is released once, from the moment it exists:
+	// by a startup that fails (`startupCleanup`), or else by the session's end, the registry as its disposal begins
+	// and the storage once the end is done (`closeOwnedAuthStorage` in the dispose wrapper's releases).
+	let ownedAuthStorage: AuthStorage | undefined;
+	const closeOwnedAuthStorage = (): void => {
+		const storage = ownedAuthStorage;
+		ownedAuthStorage = undefined;
+		storage?.close();
+	};
+	const discoverOwnedAuthStorage = async (): Promise<AuthStorage> => {
+		const storage = await logger.time("discoverModels", discoverAuthStorage, agentDir, { settings, cwd });
+		ownedAuthStorage = storage;
+		startupCleanup.defer(closeOwnedAuthStorage);
+		return storage;
+	};
 	// Pin authStorage to modelRegistry.authStorage: ModelRegistry.getApiKey() routes refresh
 	// failures through that instance, so any divergent storage handed to the bridge / mcpManager
 	// / session would silently miss credential_disabled events.
 	let modelRegistry =
 		options.modelRegistry ??
-		new ModelRegistry(
-			options.authStorage ?? (await logger.time("discoverModels", discoverAuthStorage, agentDir, { settings, cwd })),
-			path.join(agentDir, "models.yml"),
-			{
-				settings,
-				cacheDbPath: getModelDbPath(agentDir),
-			},
-		);
-	// A registry built here belongs to the session: disposing the session disposes it.
-	const ownedModelRegistry = options.modelRegistry ? undefined : modelRegistry;
+		new ModelRegistry(options.authStorage ?? (await discoverOwnedAuthStorage()), path.join(agentDir, "models.yml"), {
+			settings,
+			cacheDbPath: getModelDbPath(agentDir),
+		});
+	let ownedModelRegistry = options.modelRegistry ? undefined : modelRegistry;
+	const disposeOwnedModelRegistry = (): void => {
+		const registry = ownedModelRegistry;
+		ownedModelRegistry = undefined;
+		registry?.dispose();
+	};
+	startupCleanup.defer(disposeOwnedModelRegistry);
 	let prewalk = options.prewalk;
 	let deferredPrewalk = options.deferredPrewalk;
-	// Track whether we internally created the authStorage so we can close it
-	// if construction fails before the session takes ownership.
 	const ownsAuthStorage = !options.authStorage && !options.modelRegistry;
 	const authStorage = modelRegistry.authStorage;
 	if (options.authStorage && options.authStorage !== authStorage) {
@@ -6926,7 +6912,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
 		if (ownsAuthStorage) createAuthStorageSettingsSync(session, authStorage, modelRegistry);
-		if (ownedModelRegistry) session.addDisposer(() => ownedModelRegistry.dispose());
+		session.addDisposer(disposeOwnedModelRegistry);
 		// Prompt inputs (rule bucketing, the `tools.format` dialect, personality, …) reach the
 		// head through the settings-wide head refresh below; security settings fold at once (further down).
 		// Privacy applies at once: sent messages re-render without images from the next request.
@@ -7547,59 +7533,57 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// process goes on serving other sessions (`closeSession`). Only the process exit tears process-wide state down.
 			const endSession = async (processExit: boolean, disposeOptions?: AgentSessionDisposeOptions) => {
 				const errors: unknown[] = [];
-				let disposalRefused = false;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
 				} catch (error) {
-					errors.push(error);
 					// `beginDispose` refuses to begin a disposal only at its first statement, the project-move write fence
 					// (`this.#independentMoveWriter.assertWritable()` in session/agent-session.ts; the refusals are
 					// `ProjectMoveWriter.assertWritable`'s, session/project-move-writer.ts): a live project move froze the
 					// session's writers, or a failed one left their location unknown. A disposal writes the transcript, so
-					// none starts: the session stays undisposed and the steps below are skipped. Anything else it throws (a
-					// disposer's error) comes once it has marked the session disposed, and the disposal goes on.
-					disposalRefused = !session.isDisposed;
+					// none starts, and a refused end ends nothing: the session stays whole and live, with all it bound, and
+					// an end once the move has settled releases each thing once. Anything else it throws (a disposer's
+					// error) comes once it has marked the session disposed, and the disposal goes on.
+					if (!session.isDisposed) throw error;
+					errors.push(error);
 				}
 				// Once disposal has begun, each step runs whatever the steps before it threw, the session's own dispose
 				// (the extensions' shutdown, the agent's detach, the transcript's close) last.
-				if (!disposalRefused) {
-					const disposeSteps: Array<() => unknown> = [() => lspSession.dispose()];
-					if (agentKind === "main") {
-						// The global agent lifecycle (park timers, adopted subagent sessions,
-						// revivers) holds every session's agents. The process exit tears it
-						// down while shared resources (kernels, MCP, LSP) are still live.
-						// Subagent disposal must NOT touch the global lifecycle.
-						disposeSteps.push(
-							() => {
-								const vibeRegistry = VibeSessionRegistry.global();
-								const vibeParentSession = {
-									getAgentId: () => resolvedAgentId,
-									getSessionId: () => sessionManager.getSessionId(),
-									getSessionFile: () => sessionManager.getSessionFile() ?? null,
-									sessionManager,
-									asyncJobManager: scopedAsyncJobManager,
-									settings,
-									getActiveModelString,
-								};
-								return vibeRegistry.suspendScope(
-									vibeRegistry.ownerScope(vibeParentSession),
-									scopedAsyncJobManager,
-								);
-							},
-							// A helper session ends before its host, and a closed session before the others the process
-							// serves: their subagents must stay.
-							() => {
-								const lifecycle = AgentLifecycleManager.global();
-								return processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId);
-							},
-						);
-					}
-					disposeSteps.push(() => originalDispose(disposeOptions));
-					errors.push(...(await runEachStep(disposeSteps)));
+				const disposeSteps: Array<() => unknown> = [() => lspSession.dispose()];
+				if (agentKind === "main") {
+					// The global agent lifecycle (park timers, adopted subagent sessions,
+					// revivers) holds every session's agents. The process exit tears it
+					// down while shared resources (kernels, MCP, LSP) are still live.
+					// Subagent disposal must NOT touch the global lifecycle.
+					disposeSteps.push(
+						() => {
+							const vibeRegistry = VibeSessionRegistry.global();
+							const vibeParentSession = {
+								getAgentId: () => resolvedAgentId,
+								getSessionId: () => sessionManager.getSessionId(),
+								getSessionFile: () => sessionManager.getSessionFile() ?? null,
+								sessionManager,
+								asyncJobManager: scopedAsyncJobManager,
+								settings,
+								getActiveModelString,
+							};
+							return vibeRegistry.suspendScope(
+								vibeRegistry.ownerScope(vibeParentSession),
+								scopedAsyncJobManager,
+							);
+						},
+						// A helper session ends before its host, and a closed session before the others the process
+						// serves: their subagents must stay.
+						() => {
+							const lifecycle = AgentLifecycleManager.global();
+							return processExit ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId);
+						},
+					);
 				}
+				disposeSteps.push(() => originalDispose(disposeOptions));
+				errors.push(...(await runEachStep(disposeSteps)));
 				// The releases of what the session bound run whatever the disposal did, each whatever the ones before it
 				// threw; each dispose callback is a step of its own. `runEachStep` reads them one at a time, so a one-shot
 				// release is taken (read, then cleared) when its turn comes, in one synchronous step: an end that overlaps
@@ -7633,6 +7617,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					disposeCallbacks.clear();
 					yield* callbacks;
 					yield () => releaseDsmReferences(toolSession);
+					// Last, once the session's own dispose and the releases above no longer ask for credentials.
+					yield closeOwnedAuthStorage;
 				}
 				errors.push(...(await runEachStep(releaseSteps())));
 				// The caller gets every error, in step order: one as it is, several in one AggregateError.
@@ -7647,8 +7633,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// A close leaves the process-wide state up, so the process exit's teardown is due until a process-exit
 					// dispose runs it; a host whose sessions all close runs it when it ends (`runProcessExitTeardown`).
 					// Due once the close is done: an exit that ran while it closed came before what the close's own dispose
-					// opened since (an embedding tunnel).
-					if (bindsProcessState) setProcessExitTeardown(tearDownProcessState);
+					// opened since (an embedding tunnel). A close that the session refused closed nothing, and leaves the
+					// process-wide state to the session's own end.
+					if (bindsProcessState && session.isDisposed) setProcessExitTeardown(tearDownProcessState);
 				}
 			});
 		}
@@ -8119,14 +8106,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				() => releaseComputerSessionsForOwner(evalKernelOwnerId),
 				() => disposeKernelSessionsByOwner(evalKernelOwnerId),
 				() => disposeVmContextsByOwner(evalKernelOwnerId),
-				() => ownedModelRegistry?.dispose(),
-				() => {
-					if (ownsAuthStorage) authStorage.close();
-				},
 			);
 		}
-		// The holds the startup took, which its `using` would release once this throws: released here, so what they
-		// throw joins the cleanup errors, where the `using` would throw a SuppressedError in place of the startup error.
+		// The holds the startup took, and the auth storage and registry made here, which its `using` would release once
+		// this throws: released here, so what they throw joins the cleanup errors, where the `using` would throw a
+		// SuppressedError in place of the startup error.
 		cleanupSteps.push(() => startupCleanup.dispose());
 		const cleanupErrors = await runEachStep(cleanupSteps);
 		for (const cleanupError of cleanupErrors) {
