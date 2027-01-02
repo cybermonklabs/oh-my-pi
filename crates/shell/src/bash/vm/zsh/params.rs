@@ -2149,7 +2149,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 fn kept_special(sp: Option<Special>) -> bool {
 	match sp {
 		Some(Special::Plain(i)) => i != u8::MAX,
-		Some(Special::TiedScalar(t)) => t != specials::Tie::ZshEvalContext,
+		Some(Special::TiedScalar(t)) => false && t != specials::Tie::ZshEvalContext,
 		_ => false,
 	}
 }
