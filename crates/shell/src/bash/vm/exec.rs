@@ -4242,7 +4242,7 @@ fn zsh_pending(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 	if vp.frames.len() == depth {
 		match arith_at(top_frame(vp)) {
 			ArithAt::Header => return false,
-			ArithAt::Test => return zsh_arith_test_takes(k, vp, cx, p, true),
+			ArithAt::Test => {},
 			ArithAt::Failed => return zsh_arith_test_takes(k, vp, cx, p, false),
 			ArithAt::None => {},
 		}
