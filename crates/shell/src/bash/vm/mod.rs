@@ -3679,7 +3679,6 @@ impl Shell {
 					// `update_job` also takes the stop's status for
 					// `lastval2` (jobs.c:526-527).
 					p.zsh_note_stop(vpid, shown, sig.exit_status(platform));
-					p.zsh_lastval2(sig.exit_status(platform));
 					chld = true;
 				}
 			},
