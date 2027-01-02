@@ -513,6 +513,16 @@ const probe: OffMainProbe = async (op, ...args) => {
 			await current().runIdleCompaction();
 			return true;
 		// This worker's agent in main's registry, with its session, as a subagent homed on a worker is.
+		// One leg of an `all` broadcast to this worker's session, as the bus delivers it: the session's answer.
+		case "deliverBroadcast":
+			return await current().deliverIrcMessage({
+				id: `broadcast-${String(args[0])}`,
+				from: "Peer",
+				to: WORKER_AGENT_ID,
+				body: "to all",
+				ts: Date.now(),
+				broadcast: true,
+			});
 		case "register":
 			AgentRegistry.global().register({
 				id: WORKER_AGENT_ID,

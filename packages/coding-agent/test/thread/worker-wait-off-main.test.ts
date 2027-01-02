@@ -229,6 +229,34 @@ describe("a subagent worker's cancel and proc:// calls while main's event loop i
 		);
 	}
 
+	it(
+		"kills a jobless agent registration without waiting for main's registry reads or its unregister",
+		async () => {
+			const { probe, gate } = await startWorker();
+			AgentRegistry.global().register({
+				id: "Idle",
+				displayName: "Idle",
+				kind: "sub",
+				parentId: WORKER_AGENT_ID,
+				session: null,
+				status: "idle",
+				runsElsewhere: true,
+			});
+			const blocking = gate.blocking.length;
+			const reads = gate.count("list");
+			gate.holdEvery("get");
+			gate.holdEvery("list");
+			gate.holdEvery("unregister");
+			const { value, longestGapMs } = await measured(probe, () => probe("cancel", "Idle"));
+			expect(value).toContain("Idle");
+			expect(value).not.toContain("not found");
+			expect(gate.count("list")).toBeGreaterThan(reads);
+			expect(gate.blocking.slice(blocking)).toEqual([]);
+			expect(longestGapMs).toBeLessThan(WAITED_MS);
+		},
+		ROW_TIMEOUT_MS,
+	);
+
 	for (const method of ["getAllJobs", "list", "staleAcceptedRuns", "getJob", "cancel"]) {
 		it(
 			`kills its job through proc:// without waiting for main's answer to ${method}`,

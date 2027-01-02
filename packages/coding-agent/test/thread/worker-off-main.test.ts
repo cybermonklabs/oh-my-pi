@@ -429,6 +429,24 @@ describe("a subagent worker's reads of main while main's event loop is held", ()
 	);
 
 	it(
+		"refuses a broadcast leg once its agent parked, without waiting for main's registry",
+		async () => {
+			const { probe, gate } = await startWorker();
+			await probe("register");
+			expect(AgentRegistry.global().setStatus(WORKER_AGENT_ID, "parked")).toBe(true);
+			const reads = gate.count("get");
+			const blocking = gate.blocking.length;
+			gate.hold("get");
+			const { value, longestGapMs } = await measured(probe, () => probe("deliverBroadcast", "parked"));
+			expect(value).toBe("stopped");
+			expect(gate.count("get")).toBe(reads + 1);
+			expect(gate.blocking.slice(blocking)).toEqual([]);
+			expect(longestGapMs).toBeLessThan(WAITED_MS);
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	it(
 		"ends a kept-alive run without waiting for main: its ref read and its idle status",
 		async () => {
 			const { probe, gate } = await startWorker();
