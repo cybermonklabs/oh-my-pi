@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type BedrockOptions, streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { streamBedrock as streamBedrockWatched } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { completeSimple } from "@oh-my-pi/pi-ai/stream";
-import type { FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { withEnv } from "./helpers";
@@ -606,6 +607,80 @@ describe("Bedrock native compaction transport", () => {
 				controller.abort();
 				expect((await pending.result()).stopReason).toBe("aborted");
 			});
+		}));
+
+	it.each([
+		["compaction", 120_000, { anthropicCompaction: {} }],
+		["compaction", 900_000, { anthropicCompaction: {} }],
+		["a Converse turn", 120_000, {}],
+		["a Converse turn", 900_000, {}],
+	] as const)(
+		"ends the pre-header wait of %s at a %d ms first-event bound in the model's compat",
+		(_case, boundMs, options) =>
+			withFakeTimers(async () => {
+				// The 60 s idle window floors neither bound; the built-in 300 s default lies between them.
+				const model = bedrockTestModel({
+					compat: {
+						supportsServerCompaction: true,
+						streamFirstEventTimeoutMs: boundMs,
+						streamIdleTimeoutMs: 60_000,
+					},
+				});
+				const { fetch, requestSignal } = gatedFetch([], { respond: false });
+				const pending = streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+					bearerToken: "bedrock-test-token",
+					fetch,
+					...options,
+				});
+				expectAbortsAfter(await requestSignal, boundMs);
+				expect((await pending.result()).stopReason).toBe("error");
+			}),
+	);
+
+	// The shared watchdog ends the stream once a promise race settles, so each check first runs pending microtasks.
+	it("ends a silent Converse body at the model's first-event compat through the shared stream watchdog", () =>
+		withFakeTimers(async () => {
+			const model = bedrockTestModel({
+				compat: { streamFirstEventTimeoutMs: 120_000, streamIdleTimeoutMs: 60_000 },
+			});
+			const stalled = gatedFetch();
+			const pending = streamBedrockWatched(model, BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: stalled.fetch,
+			});
+			const signal = await stalled.requestSignal;
+			await stalled.idleRead;
+			let settled: AssistantMessage | undefined;
+			void pending.result().then(message => {
+				settled = message;
+			});
+			vi.advanceTimersByTime(119_999);
+			for (let i = 0; i < 100; i++) await Promise.resolve();
+			expect(settled).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			for (let i = 0; i < 1000 && settled === undefined; i++) await Promise.resolve();
+			expect(settled?.stopReason).toBe("error");
+			expect(signal.aborted).toBe(true);
+		}));
+
+	// Control: the 120 s above comes from the compat bound. With none, the watchdog keeps the built-in 300 s default.
+	it("keeps the built-in first-event default for a Converse model whose compat sets no bound", () =>
+		withFakeTimers(async () => {
+			const model = bedrockTestModel({ compat: { streamIdleTimeoutMs: 60_000 } });
+			const controller = new AbortController();
+			const stalled = gatedFetch();
+			const pending = streamBedrockWatched(model, BEDROCK_TEST_CONTEXT, {
+				bearerToken: "bedrock-test-token",
+				fetch: stalled.fetch,
+				signal: controller.signal,
+			});
+			const signal = await stalled.requestSignal;
+			await stalled.idleRead;
+			vi.advanceTimersByTime(120_000);
+			for (let i = 0; i < 100; i++) await Promise.resolve();
+			expect(signal.aborted).toBe(false);
+			controller.abort();
+			expect((await pending.result()).stopReason).toBe("aborted");
 		}));
 
 	it.each([

@@ -47,23 +47,25 @@ export function getOpenAIStreamIdleTimeoutMs(fallbackMs: number = DEFAULT_STREAM
  * The first token can legitimately take longer than later inter-event gaps,
  * so the default never undershoots the steady-state idle timeout.
  *
- * Set `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=0` to disable the watchdog.
+ * Set `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=0` to disable the watchdog. The result is
+ * then `0`, the disable sentinel, whatever the fallback: an iterator given
+ * `undefined` would put the idle timeout in its place.
  *
  * Providers whose first response can legitimately take longer (heavy reasoning,
  * slow cold-start proxies) can pass `fallbackMs` to widen the floor used when
  * neither env var nor caller option is set. Caller options still take precedence;
  * env overrides still trump the fallback. A per-model fallback of `0` (a
  * catalog rule or models.yml `compat.streamFirstEventTimeoutMs: 0`) waits
- * without a deadline unless a positive env override is set, and returns the
- * `0` sentinel, as {@link getOpenAIStreamFirstEventTimeoutMs} does.
+ * without a deadline unless a positive env override is set. Both disables
+ * return `0`, as {@link getOpenAIStreamFirstEventTimeoutMs} does.
  */
 export function getStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
 	fallbackMs: number = DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS,
 ): number | undefined {
-	if (fallbackMs <= 0) return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, 0) ?? 0;
-	const fallback = idleTimeoutMs === undefined ? fallbackMs : Math.max(fallbackMs, idleTimeoutMs);
-	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback);
+	const fallback =
+		fallbackMs <= 0 ? 0 : idleTimeoutMs === undefined ? fallbackMs : Math.max(fallbackMs, idleTimeoutMs);
+	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback) ?? 0;
 }
 
 /**
@@ -157,14 +159,15 @@ export function reportRequestHeld(signal: AbortSignal | null | undefined, wait: 
 /**
  * Runs `onTimeout` once the requests that carry `signal` have waited `timeoutMs` for a response. The time a dispatch
  * hold keeps one back does not count: the timer bounds the provider's silence, and nothing was sent yet. `onHeld`
- * hears of each such wait. Returns the disarm.
+ * hears of each such wait. Returns the disarm, which returns the budget left at the first disarm: `timeoutMs` less
+ * the time counted so far, never below 0.
  */
 export function armRequestTimer(
 	signal: AbortSignal,
 	timeoutMs: number,
 	onTimeout: () => void,
 	onHeld?: HeldRequestListener,
-): () => void {
+): () => number {
 	let remainingMs = timeoutMs;
 	let startedAt = 0;
 	let holds = 0;
@@ -182,15 +185,19 @@ export function armRequestTimer(
 	start();
 	onRequestHeld(signal, wait => {
 		onHeld?.(wait);
-		if (holds++ === 0) {
+		if (holds++ === 0 && !disarmed) {
 			clearTimeout(timer);
 			remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt));
 		}
 		wait.then(release, release);
 	});
 	return () => {
+		if (disarmed) return remainingMs;
 		disarmed = true;
 		clearTimeout(timer);
+		// During a hold the count is already stopped and `remainingMs` holds what is left.
+		if (holds === 0) remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt));
+		return remainingMs;
 	};
 }
 

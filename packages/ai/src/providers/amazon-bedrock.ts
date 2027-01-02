@@ -303,13 +303,17 @@ async function sendBedrockRequest(
 	// watchdog) still need this pre-response timer, otherwise an endpoint that
 	// accepts the POST and never sends headers would hang forever. Converse keeps
 	// the global default; a compaction request summarizes a whole history before
-	// streaming, so it waits as long as the model's idle window allows.
+	// streaming, so it waits as long as the model's idle window allows. A
+	// first-event bound in the model's compat applies to both, floored by the idle
+	// window as the shared watchdog floors it.
+	const compatFirstEventTimeoutMs = model.compat.streamFirstEventTimeoutMs;
 	const firstEventTimeoutMs =
 		options.streamFirstEventTimeoutMs ??
-		(endpoint === "converse-stream"
+		(endpoint === "converse-stream" && compatFirstEventTimeoutMs === undefined
 			? getStreamFirstEventTimeoutMs()
 			: getStreamFirstEventTimeoutMs(
 					options.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs),
+					compatFirstEventTimeoutMs,
 				));
 	const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
 	let response: Response;

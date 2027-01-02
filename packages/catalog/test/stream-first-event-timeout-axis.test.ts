@@ -37,7 +37,16 @@ describe("stream-first-event-timeout-ms axis", () => {
 		expect(resolvedCompat("openai-completions", provider, { compat }).streamFirstEventTimeoutMs).toBe(expected);
 	});
 
-	it("does not add the bound to a bedrock-converse-stream record", () => {
-		expect("streamFirstEventTimeoutMs" in resolvedCompat("bedrock-converse-stream", "vllm")).toBe(false);
+	it("keeps a models.yml first-event bound on a bedrock-converse-stream entry", () => {
+		const compat = { streamFirstEventTimeoutMs: 120_000 };
+		expect(resolvedCompat("bedrock-converse-stream", "amazon-bedrock", { compat }).streamFirstEventTimeoutMs).toBe(
+			120_000,
+		);
+	});
+
+	it("carries the first-event key, unset, on a bedrock-converse-stream entry that sets none", () => {
+		const resolved = resolvedCompat("bedrock-converse-stream", "amazon-bedrock");
+		expect("streamFirstEventTimeoutMs" in resolved).toBe(true);
+		expect(resolved.streamFirstEventTimeoutMs).toBeUndefined();
 	});
 });

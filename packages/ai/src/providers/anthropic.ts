@@ -2216,10 +2216,14 @@ const streamAnthropicOnce = (
 				getStreamIdleTimeoutMs(
 					transport?.sourceModel.compat.streamIdleTimeoutMs ?? model.compat.streamIdleTimeoutMs,
 				);
-			// Bedrock's Converse compat has no first-event key: its projected Messages model resolves the catalog value.
+			// A projected Bedrock compaction takes both bounds from its Converse model's compat first, as the transport's
+			// own timers do; a catalog rule on the Messages projection fills a key the Converse entry leaves unset.
 			const firstEventTimeoutMs =
 				options?.streamFirstEventTimeoutMs ??
-				getStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
+				getStreamFirstEventTimeoutMs(
+					idleTimeoutMs,
+					transport?.sourceModel.compat.streamFirstEventTimeoutMs ?? model.compat.streamFirstEventTimeoutMs,
+				);
 			const requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
 
@@ -2471,21 +2475,25 @@ const streamAnthropicOnce = (
 				let requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
 				// Per-request betas follow body fields; a refused one stays withheld regardless.
 				if (requestHeaders) requestHeaders = stripHeaderBetas(requestHeaders, rejectedBetas);
-				const requestOptions = {
-					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
-					// A first-event bound of 0 waits for the response headers without a deadline too, not the client's
-					// 600 s default. The longest timer stands for none, as an SDK-style client takes only a number.
-					...(firstEventTimeoutMs !== undefined && firstEventTimeoutMs <= 0
-						? { timeout: MAX_TIMER_DELAY_MS }
-						: {}),
+				const sharedRequestOptions = {
 					// The provider loop owns retries.
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
 				};
-				const createMessage = (body: MessageCreateParams): unknown =>
+				const requestOptions = {
+					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
+					// A first-event bound of 0 waits for the response headers with no deadline of ours, not the client's
+					// 600 s default. An SDK-style client takes only a finite number, so the request carries the longest
+					// timer delay (about 24.8 days).
+					...(firstEventTimeoutMs !== undefined && firstEventTimeoutMs <= 0
+						? { timeout: MAX_TIMER_DELAY_MS }
+						: {}),
+					...sharedRequestOptions,
+				};
+				const createMessage = (body: MessageCreateParams, messageOptions = requestOptions): unknown =>
 					isOAuthToken && client.beta
-						? client.beta.messages.create(body, requestOptions)
-						: client.messages.create(body, requestOptions);
+						? client.beta.messages.create(body, messageOptions)
+						: client.messages.create(body, messageOptions);
 				if (
 					!cacheKeepalive &&
 					options?.sessionId &&
@@ -2504,7 +2512,16 @@ const streamAnthropicOnce = (
 					}
 					const prewarmBody = { ...wireParams, max_tokens: 0, stream: false };
 					if (rawRequestDump) rawRequestDump.body = prewarmBody;
-					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody));
+					// A pre-warm is one non-streaming request that answers once the server has read the whole prompt, so
+					// the stream compat's first-event bound does not apply to it: it keeps the caller's option, else the
+					// environment, else the built-in default floored by the idle timeout.
+					const prewarmTimeoutMs =
+						options.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
+					const prewarmRequestOptions = {
+						...createSdkStreamRequestOptions(requestSignal, prewarmTimeoutMs),
+						...sharedRequestOptions,
+					};
+					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody, prewarmRequestOptions));
 					await notifyProviderResponse(options, prewarmed.response, sourceModel, prewarmed.requestId);
 					applyAnthropicPrewarmResponse(output, prewarmed.message, sourceModel);
 					// Zero output tokens always stop at the cap.
@@ -2542,7 +2559,10 @@ const streamAnthropicOnce = (
 						markUnusableEnvelope();
 						reportAnthropicEnvelopeAnomaly(detail);
 					};
-					let disarmRequestTimer: (() => void) | undefined;
+					// One budget bounds the wait for the response headers and then for the first event: the event
+					// iterator gets what the headers left, not a fresh budget, and drops it at the first progress event.
+					let firstEventBudgetMs = firstEventTimeoutMs;
+					let disarmRequestTimer: (() => number) | undefined;
 					if (requestTimeoutMs !== undefined) {
 						disarmRequestTimer = armRequestTimer(
 							activeAbortTracker.requestSignal,
@@ -2566,7 +2586,9 @@ const streamAnthropicOnce = (
 						}
 						throw error;
 					} finally {
-						disarmRequestTimer?.();
+						const leftMs = disarmRequestTimer?.();
+						// Never 0, which the iterator reads as no deadline: a spent budget ends the wait at the next tick.
+						if (leftMs !== undefined) firstEventBudgetMs = Math.max(1, leftMs);
 					}
 					const { response, requestId, recordsRawSseEvents } = streamResponse;
 					capture = streamResponse.capture;
@@ -2671,7 +2693,7 @@ const streamAnthropicOnce = (
 							: undefined;
 					const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
 						idleTimeoutMs,
-						firstItemTimeoutMs: firstEventTimeoutMs,
+						firstItemTimeoutMs: firstEventBudgetMs,
 						errorMessage: idleTimeoutAbortError.message,
 						firstItemErrorMessage: firstEventTimeoutAbortError.message,
 						onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),

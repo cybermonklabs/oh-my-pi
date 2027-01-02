@@ -1024,6 +1024,15 @@ export interface BedrockCompat {
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
+	 * Stream-watchdog first-event timeout in ms, floored by the idle timeout; `0`
+	 * waits for the first event without a deadline. It bounds Converse turns and
+	 * the side-compaction request alike: their pre-response timers, the shared
+	 * stream watchdog, and the Anthropic Messages consumer that runs compaction.
+	 * Undefined keeps the built-in bounds. `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and
+	 * the `streamFirstEventTimeoutMs` option win over this value.
+	 */
+	streamFirstEventTimeoutMs?: number;
+	/**
 	 * Whether the served model accepts explicit sampling parameters
 	 * (`temperature`, `topP`, …). Class rules set `false` for model lines that
 	 * reject them on every host. Unassigned: accepted.
@@ -1076,6 +1085,8 @@ export interface ResolvedBedrockCompat {
 	 * `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS` alias, then the 300s default.
 	 */
 	streamIdleTimeoutMs?: number;
+	/** See {@link BedrockCompat.streamFirstEventTimeoutMs}. */
+	streamFirstEventTimeoutMs?: number;
 }
 
 /**

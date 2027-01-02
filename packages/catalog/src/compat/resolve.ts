@@ -999,6 +999,8 @@ function resolveBedrockPolicy(spec: ModelSpec<"bedrock-converse-stream">, axes: 
 		// Opt-out: every prefix-bound Claude line on Converse takes the controls,
 		// including custom Bedrock-wire providers; KDL or models.yml sets `false`.
 		supportsThinkingBindingControls: true,
+		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		streamFirstEventTimeoutMs: undefined,
 	};
 	// Reasoning capability is a mechanism gate; adaptive-lineage duration is rule-owned.
 	compat.streamIdleTimeoutMs = compatReasoning(spec, axes) ? BEDROCK_REASONING_STREAM_IDLE_TIMEOUT_MS : undefined;

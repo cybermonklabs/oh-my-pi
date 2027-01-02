@@ -55,7 +55,10 @@ describe("stream timeout precedence", () => {
 		["fallback is the floor", 50_000, 300_000, {}, 300_000],
 		["steady state is the floor", 500_000, 300_000, {}, 500_000],
 		["environment override", undefined, 300_000, { [firstEnv]: "42" }, 42],
-		["environment disable", undefined, 300_000, { [firstEnv]: "0" }, undefined],
+		["environment disable", undefined, 300_000, { [firstEnv]: "0" }, 0],
+		["environment disable over a zero fallback", 50_000, 0, { [firstEnv]: "0" }, 0],
+		["environment override over a zero fallback", 50_000, 0, { [firstEnv]: "42" }, 42],
+		["zero fallback disables", 50_000, 0, {}, 0],
 		["global default", undefined, undefined, {}, 300_000],
 	] as const)("resolves first event timeout: %s", (_label, idle, fallback, env, expected) => {
 		Object.assign(Bun.env, env);

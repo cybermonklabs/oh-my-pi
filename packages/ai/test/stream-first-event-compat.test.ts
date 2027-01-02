@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessagesClient } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { getStreamFirstEventTimeoutMs } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { MAX_TIMER_DELAY_MS } from "@oh-my-pi/pi-utils";
@@ -104,6 +104,97 @@ async function heldRequestEndedWithin(testModel: Model<"anthropic-messages">, ms
 	return ended;
 }
 
+const FIRST_EVENT_TIMEOUT = "Anthropic stream timed out while waiting for the first event";
+
+/** The bytes of `events` as the Messages API streams them. */
+function sseBytes(events: readonly Record<string, unknown>[]): Uint8Array {
+	return new TextEncoder().encode(
+		events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+	);
+}
+
+interface LateHeadersServer {
+	/** When the server sends its response headers, in ms after the request. */
+	headersAtMs: number;
+	/** What it sends at `eventsAtMs`, then it ends the body; without events the body stays open and silent. */
+	events?: readonly Record<string, unknown>[];
+	eventsAtMs?: number;
+}
+
+/**
+ * Sends one request (no provider retry) through the real client to a server that answers as `server` says, on a fake
+ * clock. `headers()` moves the clock to the headers and waits until the stream reads the body; `at(ms)` moves it to
+ * `ms` after the request and returns the stream result once it has settled; `end()` aborts and returns the result.
+ */
+async function lateHeadersRequest(testModel: Model<"anthropic-messages">, server: LateHeadersServer) {
+	vi.useFakeTimers();
+	const controller = new AbortController();
+	let fetches = 0;
+	let bodyRead = false;
+	const abortError = () => new DOMException("The operation was aborted.", "AbortError");
+	const fetch: FetchImpl = (_input, init) => {
+		fetches++;
+		const signal = init?.signal ?? undefined;
+		const { promise, resolve, reject } = Promise.withResolvers<Response>();
+		signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+		setTimeout(() => {
+			const body = new ReadableStream<Uint8Array>(
+				{
+					start(stream) {
+						const { events, eventsAtMs } = server;
+						if (!events || eventsAtMs === undefined) return;
+						setTimeout(() => {
+							stream.enqueue(sseBytes(events));
+							stream.close();
+						}, eventsAtMs - server.headersAtMs);
+					},
+					pull() {
+						bodyRead = true;
+					},
+				},
+				{ highWaterMark: 0 },
+			);
+			const headers = { "content-type": "text/event-stream", "request-id": "req_late" };
+			resolve(new Response(body, { status: 200, headers }));
+		}, server.headersAtMs);
+		return promise;
+	};
+	const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 0, fetch });
+	let settled: AssistantMessage | undefined;
+	const resultPromise = streamAnthropic(testModel, context, {
+		client,
+		signal: controller.signal,
+		maxHttpAttempts: 1,
+	}).result();
+	void resultPromise.then(message => {
+		settled = message;
+	});
+	for (let i = 0; i < 1000 && fetches === 0; i++) await Promise.resolve();
+	expect(fetches).toBe(1);
+
+	let clockMs = 0;
+	const advanceTo = (ms: number): void => {
+		if (ms > clockMs) vi.advanceTimersByTime(ms - clockMs);
+		clockMs = ms;
+	};
+	return {
+		async headers(): Promise<void> {
+			advanceTo(server.headersAtMs);
+			for (let i = 0; i < 10_000 && !bodyRead; i++) await Promise.resolve();
+			expect(bodyRead).toBe(true);
+		},
+		async at(ms: number): Promise<AssistantMessage | undefined> {
+			advanceTo(ms);
+			for (let i = 0; i < 10_000 && settled === undefined; i++) await Promise.resolve();
+			return settled;
+		},
+		async end(): Promise<AssistantMessage> {
+			controller.abort();
+			return resultPromise;
+		},
+	};
+}
+
 describe("anthropic first-event bound from compat", () => {
 	it("takes a 300 s bound from a gateway entry's 300 s first-event and idle compat", async () => {
 		// A model-gateway provider entry's whole compat block, as its models.yml gives it.
@@ -182,6 +273,80 @@ describe("anthropic first-event bound from compat", () => {
 	] as const)("lets PI_STREAM_FIRST_EVENT_TIMEOUT_MS win over %s", async (_case, compat) => {
 		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "120000";
 		expect(await anthropicFirstEventBound(configuredAnthropic(compat))).toBe(120_000);
+	});
+});
+
+describe("anthropic first-event budget across late response headers", () => {
+	const compat = { streamFirstEventTimeoutMs: 120_000, streamIdleTimeoutMs: 60_000 };
+
+	it("ends an attempt whose headers come 1 ms before a 120 s bound and whose body stays silent at the bound", async () => {
+		const request = await lateHeadersRequest(configuredAnthropic(compat), { headersAtMs: 119_999 });
+		await request.headers();
+		expect(await request.at(119_999)).toBeUndefined();
+		const result = await request.at(120_000);
+		expect(result?.stopReason).toBe("error");
+		expect(result?.errorMessage).toBe(FIRST_EVENT_TIMEOUT);
+	});
+
+	// Control: what the headers leave of the budget still covers a first event inside the bound.
+	it("streams an answer whose first event comes inside the bound after late headers", async () => {
+		const request = await lateHeadersRequest(configuredAnthropic(compat), {
+			headersAtMs: 60_000,
+			events: textEvents("in time"),
+			eventsAtMs: 119_999,
+		});
+		await request.headers();
+		const result = await request.at(119_999);
+		expect(result?.stopReason).toBe("stop");
+	});
+});
+
+describe("PI_STREAM_FIRST_EVENT_TIMEOUT_MS=0", () => {
+	const positiveCompat = { streamFirstEventTimeoutMs: 120_000, streamIdleTimeoutMs: 60_000 };
+
+	it.each([
+		["a positive compat bound", 120_000],
+		["a compat bound of 0", 0],
+	] as const)("returns the disable value 0 over %s", (_case, compatMs) => {
+		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "0";
+		expect(getStreamFirstEventTimeoutMs(60_000, compatMs)).toBe(0);
+	});
+
+	it.each([
+		["a positive compat bound", positiveCompat],
+		["a compat bound of 0", { streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 60_000 }],
+	] as const)("sends the longest timer as the request timeout over %s", async (_case, entryCompat) => {
+		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "0";
+		expect(await anthropicFirstEventBound(configuredAnthropic(entryCompat))).toBe(MAX_TIMER_DELAY_MS);
+	});
+
+	it("leaves a silent body pending past the 60 s idle timeout over a positive compat bound", async () => {
+		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "0";
+		const request = await lateHeadersRequest(configuredAnthropic(positiveCompat), { headersAtMs: 1 });
+		await request.headers();
+		expect(await request.at(1_000_000)).toBeUndefined();
+		expect((await request.end()).stopReason).toBe("aborted");
+	});
+});
+
+describe("anthropic prompt-cache pre-warm bound", () => {
+	it.each([
+		["a 30 s compat bound", { streamFirstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 20_000 }, 30_000],
+		["a compat bound of 0", { streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 20_000 }, MAX_TIMER_DELAY_MS],
+	] as const)("keeps the built-in bound for the pre-warm over %s", async (_case, entryCompat, streamBound) => {
+		const testModel = configuredAnthropic(entryCompat);
+		const { client, calls } = fakeClient(() => ({
+			withResponse: async () => ({
+				data: { id: "msg_prewarm", type: "message", role: "assistant", content: [], usage: { input_tokens: 3 } },
+				response: new Response(null, { status: 200 }),
+				request_id: "req_prewarm",
+			}),
+		}));
+		const result = await streamAnthropic(testModel, context, { client, prewarm: true }).result();
+		expect(result.stopReason).toBe("length");
+		expect(calls.map(call => [call.params.stream, call.options?.timeout])).toEqual([[false, builtInFirstEventMs()]]);
+		// The streaming request of the same entry keeps the compat bound.
+		expect(await anthropicFirstEventBound(testModel)).toBe(streamBound);
 	});
 });
 

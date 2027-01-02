@@ -315,7 +315,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * mid-stream retirement is attempted, not whether it is safe.
 	 */
 	"stream-revision": wire("streamRevision", [...OAI, "bedrock"], "scalar", ["none", "possible"]),
-	"stream-first-event-timeout-ms": wire("streamFirstEventTimeoutMs", [...OAI, "anthropic", "google"]),
+	"stream-first-event-timeout-ms": wire("streamFirstEventTimeoutMs", [...OAI, "anthropic", "bedrock", "google"]),
 	"stream-idle-timeout-ms": wire("streamIdleTimeoutMs", [...OAI, "anthropic", "bedrock", "google"]),
 	"strip-image-input": wire("stripImageInput", [...OAI, "anthropic", "google"]),
 	"supports-forced-tool-choice": wire("supportsForcedToolChoice", [...OAI, "anthropic", "bedrock"]),

@@ -275,6 +275,9 @@ loopback base URL alone does not lift the first-event deadline.
 
 A pre-response timer is cleared once the HTTP attempt settles; it is not an
 absolute deadline on an actively streaming body. Retries arm a fresh timer.
+The Anthropic Messages adapter gives the budget its pre-response timer did not
+use to the event iterator, so the response headers and the first event share
+one first-event bound; the iterator drops it at the first progress event.
 
 ## Backpressure boundaries
 

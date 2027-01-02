@@ -15,6 +15,7 @@
 - Fixed Responses requests to an `openai` provider model at an address other than `api.openai.com` sending `stream_options.include_obfuscation`. A gateway that translates the call to chat completions keeps `stream_options`, drops `stream`, and the upstream answers 400. The opt-out now goes only to the `openai` provider at exactly `api.openai.com`, so other providers at that host and OpenAI's regional hosts, such as `eu.api.openai.com`, no longer send it; this costs stream bandwidth only, and `compat.supportsObfuscationOptOut: true` in models.yml keeps it. The model cache is invalidated, so discovered models are fetched again once; an offline start before that shows only the bundled models for those providers.
 - Model discovery for `openai` and `anthropic` asks the address in `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` or, in Foundry mode, `FOUNDRY_BASE_URL` (with Foundry's client certificate) in place of the vendor's own; before, it sent the key to the vendor.
 - An `anthropic-messages` entry keeps `compat.streamFirstEventTimeoutMs` (`AnthropicCompat.streamFirstEventTimeoutMs`): the `stream-first-event-timeout-ms` axis covers the anthropic record, so a models.yml value or a provider rule reaches the model. Before, the value was dropped.
+- A `bedrock-converse-stream` entry keeps `compat.streamFirstEventTimeoutMs` (`BedrockCompat.streamFirstEventTimeoutMs`) too: the `stream-first-event-timeout-ms` axis covers the bedrock record. Before, the value was dropped.
 
 ## [19.9.0] - 2026-12-29
 

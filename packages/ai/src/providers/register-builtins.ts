@@ -70,6 +70,11 @@ interface StreamLimits {
 	 * with `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`.
 	 */
 	openAIIdleEnvFloorsFirstEvent?: boolean;
+	/**
+	 * The model's `compat.streamFirstEventTimeoutMs` is the first-event fallback, as the provider's own request
+	 * timers read it. Caller options and env overrides still win; the idle timeout stays the floor.
+	 */
+	compatFirstEventTimeout?: boolean;
 }
 
 /**
@@ -90,6 +95,10 @@ const PROVIDER_HANDLED_STREAM_TIMEOUTS: StreamLimits = {
 
 const OPENAI_IDLE_FLOORED_STREAM_LIMITS: StreamLimits = {
 	openAIIdleEnvFloorsFirstEvent: true,
+};
+
+const BEDROCK_STREAM_LIMITS: StreamLimits = {
+	compatFirstEventTimeout: true,
 };
 
 function forwardStream<TApi extends Api>(
@@ -120,6 +129,10 @@ function forwardStream<TApi extends Api>(
 			const compatIdleTimeoutMs =
 				compat !== undefined && "streamIdleTimeoutMs" in compat ? compat.streamIdleTimeoutMs : undefined;
 			const idleTimeoutFallbackMs = compatIdleTimeoutMs ?? limits?.defaultIdleTimeoutMs;
+			const compatFirstEventTimeoutMs =
+				limits?.compatFirstEventTimeout && compat !== undefined && "streamFirstEventTimeoutMs" in compat
+					? compat.streamFirstEventTimeoutMs
+					: undefined;
 			const idleTimeoutMs = providerHandlesStreamTimeouts
 				? undefined
 				: (options.streamIdleTimeoutMs ??
@@ -131,7 +144,10 @@ function forwardStream<TApi extends Api>(
 				: (options.streamFirstEventTimeoutMs ??
 					(limits?.openAIIdleEnvFloorsFirstEvent
 						? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, limits.defaultFirstEventTimeoutMs)
-						: getStreamFirstEventTimeoutMs(idleTimeoutMs, limits?.defaultFirstEventTimeoutMs)));
+						: getStreamFirstEventTimeoutMs(
+								idleTimeoutMs,
+								compatFirstEventTimeoutMs ?? limits?.defaultFirstEventTimeoutMs,
+							)));
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).
@@ -354,4 +370,5 @@ export const streamBedrock = createLazyProviderStream(
 	(builtin): ProviderStream<"bedrock-converse-stream"> =>
 		(model, context, options) =>
 			(bedrockStreamOverride ?? builtin.streamBedrock)(model, context, options),
+	BEDROCK_STREAM_LIMITS,
 );
