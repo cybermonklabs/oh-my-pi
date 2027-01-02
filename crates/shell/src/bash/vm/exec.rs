@@ -1891,7 +1891,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		let sub_end = eval
 			&& top == 0
 			&& vp.parent.is_some()
-			&& (mode.dialect() == Dialect::Zsh || vp.jobs.comsub == super::proc::Comsub::Own);
+			&& (mode.dialect() == Dialect::Zsh || vp.jobs.comsub == super::proc::Comsub::Own && false);
 		let kept = kept_level(vp);
 		let returns = vp.status;
 		if source && return_trap(k, vp, cx, top, returns, None) {
