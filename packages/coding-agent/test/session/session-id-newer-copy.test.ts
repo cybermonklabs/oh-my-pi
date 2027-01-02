@@ -45,6 +45,7 @@ import {
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getProjectDir, getSessionsDir, logger, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { requireSqliteLocksForDsn } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 import { tuiSlash } from "../helpers/codingagen-29";
 import { useAgentDir } from "../helpers/settings-test-state";
@@ -535,6 +536,9 @@ describe("6. the startup picker (omp --resume with no argument)", () => {
 	it("opens the newer copy of the session picked", async () => {
 		// The launch installs the configured store itself: a SQLite file named by the connection-string file.
 		const database = `sqlite:${tempDir.join("sessions.db")}`;
+		// The store the launch installs refuses a SQLite database this process opened before lock protection, so the
+		// test turns protection on before its own connection, as a host must (examples/sdk/README.md).
+		requireSqliteLocksForDsn(database);
 		const client = new SQL(database);
 		cleanup.defer(() => client.end());
 		const { cwd, local, other } = await storeTwoCopies(
@@ -741,6 +745,9 @@ describe("14. omp share <id>", () => {
 	it("shares the newer copy, and nothing reaches the network", async () => {
 		// `omp share` installs the configured store itself: a SQLite file named by the connection-string file.
 		const database = `sqlite:${tempDir.join("sessions.db")}`;
+		// The store the launch installs refuses a SQLite database this process opened before lock protection, so the
+		// test turns protection on before its own connection, as a host must (examples/sdk/README.md).
+		requireSqliteLocksForDsn(database);
 		const client = new SQL(database);
 		cleanup.defer(() => client.end());
 		const { cwd, other } = await storeTwoCopies("another machine's sessions root", OLDER_TURNS, NEWER_TURNS, client);
