@@ -275,6 +275,12 @@ interface Statement {
 	readonly params: readonly string[];
 }
 
+/** PostgreSQL: the nondeterministic `path` collations, quoted with their schemas, and a statement comparing under each. */
+interface PathCollationTest {
+	readonly collations: readonly string[];
+	readonly statement: Statement;
+}
+
 type StatementValues = Readonly<
 	Record<string, string | number | bigint | boolean | Uint8Array | readonly string[] | null>
 >;
@@ -2445,6 +2451,21 @@ const PG_TABLE_COLUMNS = statement(
 		"AND NOT a.attisdropped",
 );
 /**
+ * The collation of the `path` column of one of the store's PostgreSQL tables, as its schema and name, when it is
+ * nondeterministic (`collisdeterministic` false: a case-insensitive ICU collation, say), so that two paths that
+ * differ in bytes can compare equal; no row for a deterministic one, or for a table with no `path` column. Read once
+ * at start-up by {@link SqlSessionStorageBackend}'s table check, for the rename's refusal (see
+ * {@link SessionRenameCollationError}).
+ */
+const PG_ND_PATH_COLLATION = statement(
+	"postgres",
+	"SELECT n.nspname::text AS schema, c.collname::text AS name FROM pg_catalog.pg_attribute a " +
+		"JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation " +
+		"JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace " +
+		"WHERE a.attrelid = pg_catalog.to_regclass(@table) AND a.attname = 'path' AND a.attnum > 0 " +
+		"AND NOT a.attisdropped AND NOT c.collisdeterministic",
+);
+/**
  * Everything on one of the store's PostgreSQL tables, or above it, that runs
  * code on its writes and is not the store's: a trigger, a rule, a row-level
  * security policy or the security itself, a relation that is not an ordinary
@@ -3709,6 +3730,32 @@ export class SessionRenameRaceError extends Error {
 	}
 }
 
+/**
+ * PostgreSQL: a rename whose two paths differ in bytes but compare equal under
+ * `collation`, the nondeterministic collation of a `path` column of the
+ * store's tables (a change of letter case alone, under a case-insensitive
+ * ICU collation), was refused before it changed anything. Under that
+ * collation a table finds the two paths one key, while the rename's
+ * statements take each path as spelled, so such a rename could delete the
+ * session's parts, or fail with `ENOENT`.
+ */
+export class SessionRenameCollationError extends Error {
+	readonly src: string;
+	readonly dst: string;
+	readonly collation: string;
+
+	constructor(src: string, dst: string, collation: string) {
+		super(
+			`Session rename of ${src} to ${dst} refused: the two paths compare equal under the nondeterministic ` +
+				`collation ${collation} of a path column of the session tables; nothing changed.`,
+		);
+		this.name = "SessionRenameCollationError";
+		this.src = src;
+		this.dst = dst;
+		this.collation = collation;
+	}
+}
+
 /** Concatenate a window's pieces in byte-offset order; the session row's own bytes come first. */
 function joinSliceBytes(first: Uint8Array | null, pieces: Array<{ offset: number; bytes: Uint8Array | null }>): Buffer {
 	pieces.sort((a, b) => a.offset - b.offset);
@@ -4645,6 +4692,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * directory then stays, and an id read passes over it (its file is gone).
 	 */
 	#idsPathIndexed = false;
+	/**
+	 * PostgreSQL: the nondeterministic collations of the `path` columns of the
+	 * store's tables ({@link PG_ND_PATH_COLLATION}, read at start-up by
+	 * {@link #checkTables}), each quoted and qualified by its schema for a
+	 * refusal's message, and the statement that compares a rename's two paths
+	 * under each of them (`same<i>` for the i-th): through a `path` column that
+	 * has it, which the statement reads no row of, so no statement names the
+	 * collation (a name needs `USAGE` on its schema, a column does not). A
+	 * rename whose paths differ in bytes but compare equal under one is
+	 * refused ({@link refuseRename}). Unset where every such column is
+	 * deterministic, and off PostgreSQL.
+	 */
+	#pathCollationTest: PathCollationTest | undefined;
 	/**
 	 * Whether this store keeps the id table, `<table>_ids` ({@link IdQueries}):
 	 * set at start-up, once the table is found or made. Unset is no-ids mode:
@@ -6927,7 +6987,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `#assertSchema`'s to report, or one this store never reads. It also reads
 	 * whether the session table has an index on `path COLLATE "C"`
 	 * ({@link PG_CPATH_INDEXES}), which sets {@link scopeReads}; without one the
-	 * store says so here, once.
+	 * store says so here, once. And it reads which `path` columns of the
+	 * tables have a nondeterministic collation ({@link #pathCollationTest}).
 	 */
 	async #checkTables(): Promise<void> {
 		if (this.#adapter !== "postgres") {
@@ -6944,9 +7005,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
 		const problems: string[] = [];
 		let pathIndexed = true;
+		// Each nondeterministic collation, by its quoted name, and the first table whose `path` column has it.
+		const collations = new Map<string, string>();
 		await this.#read("open", async executor => {
 			// An idle-ended attempt may have seen a schema the successful retry no longer sees.
 			problems.length = 0;
+			collations.clear();
 			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;
@@ -6955,6 +7019,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const relation = this.#relation(name);
 				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
 				if (columns.length === 0) continue;
+				if ("path" in declared) {
+					const nondeterministic = (await run(executor, PG_ND_PATH_COLLATION, { table: relation })) as Array<{
+						schema: string;
+						name: string;
+					}>;
+					for (const { schema, name } of nondeterministic) {
+						const collation = `${quoteIdentifier(schema)}.${quoteIdentifier(name)}`;
+						if (!collations.has(collation)) collations.set(collation, relation);
+					}
+				}
 				const found: string[] = [];
 				for (const [column, type] of Object.entries(declared)) {
 					const row = columns.find(candidate => candidate.name === column);
@@ -7039,6 +7113,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		});
 		this.#scopeReads = pathIndexed ? "range" : "scan";
+		const compared = [...collations.entries()];
+		this.#pathCollationTest =
+			compared.length === 0
+				? undefined
+				: {
+						collations: compared.map(([collation]) => collation),
+						// Fixed placeholders, not statement(), whose markers would be read inside a quoted name.
+						statement: {
+							sql: `SELECT ${compared
+								.map(
+									([, relation], index) =>
+										`COALESCE((SELECT c.path FROM ${relation} AS c WHERE false), CAST($1 AS text)) = ` +
+										`CAST($2 AS text) AS same${index}`,
+								)
+								.join(", ")}`,
+							params: ["src", "dst"],
+						},
+					};
 		if (!pathIndexed) {
 			logger.warn(
 				'SqlSessionStorage: the session table has no index on path COLLATE "C", so a directory load reads every row',
@@ -9443,6 +9535,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The content moved whole, and so does where its scan stopped.
 		this.#setOpenLine(dst, this.#openLines.get(src) ?? []);
 		this.#openLines.delete(src);
+	}
+
+	/**
+	 * {@link SessionStorageBackend.refuseRename}. PostgreSQL: refuse a rename
+	 * whose two paths differ in bytes but compare equal under the
+	 * nondeterministic collation of a `path` column of the store's tables, as
+	 * `current.jsonl` and `CURRENT.jsonl` do under a case-insensitive ICU
+	 * collation ({@link #pathCollationTest}). A table with that collation
+	 * finds both one key, while the rename's statements take each path as
+	 * spelled: on a session table with it `rename` deleted the source's own
+	 * row as the destination's and failed with `ENOENT`, and on a parts table
+	 * with it a rename that moved the session row then deleted the session's
+	 * parts as the destination's. Every `path` column counts: a statement on
+	 * any column with the collation finds the source's rows by the
+	 * destination's spelling. One statement, which reads no row, compares the
+	 * paths under every such collation; none runs, and no promise comes back,
+	 * where there is none, or for one path given twice.
+	 */
+	refuseRename(src: string, dst: string): Promise<void> | undefined {
+		const test = this.#pathCollationTest;
+		if (!test || src === dst) return undefined;
+		return this.#refuseCollationEqual(test, src, dst);
+	}
+
+	/** {@link refuseRename} where there is a comparison: reject when `test` finds `src` and `dst` equal. */
+	async #refuseCollationEqual(test: PathCollationTest, src: string, dst: string): Promise<void> {
+		const [row] = (await this.#readOne("move", test.statement, { src, dst })) as Array<Record<string, unknown>>;
+		const collation = test.collations.find((_collation, index) => row?.[`same${index}`] === true);
+		if (collation !== undefined) throw new SessionRenameCollationError(src, dst, collation);
 	}
 
 	async #moveOnce(
