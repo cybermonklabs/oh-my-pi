@@ -31,6 +31,7 @@ import { CfgProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	cfgMarketplaceAutoUpdate,
 	cfgStartupChangelogMode,
@@ -77,7 +78,7 @@ interface ControllerContextState {
 	firstStatus: PromiseWithResolvers<string>;
 	sessionChangeCallbacks: Set<() => void>;
 	/** Persistence-notice observers registered by the controller under test. */
-	sessionMoveCallbacks: Set<() => void>;
+	sessionMoveCallbacks: Set<(notice: SessionPersistenceNotice) => void>;
 	/** Each resolves when a host clears its status-line segment (tore down). */
 	tornDown: (() => void)[];
 	prompts: string[];
@@ -108,7 +109,7 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 			getSessionId: () => state.sessionId,
 			getCwd: () => CWD,
 			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId, CWD), entries: [] }),
-			onPersistenceNotice: (cb: () => void) => {
+			onPersistenceNotice: (cb: (notice: SessionPersistenceNotice) => void) => {
 				state.sessionMoveCallbacks.add(cb);
 				return () => state.sessionMoveCallbacks.delete(cb);
 			},
@@ -155,7 +156,7 @@ function switchSession(state: ControllerContextState, sessionId = `sess-next-${c
 /** The session moved to a sibling file (open in another omp): re-id, then a persistence notice only. */
 function moveSessionFile(state: ControllerContextState): void {
 	state.sessionId = `sess-moved-${crypto.randomUUID()}`;
-	for (const cb of state.sessionMoveCallbacks) cb();
+	for (const cb of state.sessionMoveCallbacks) cb({ reason: "open-elsewhere", from: "/s/a.jsonl", to: "/s/b.jsonl" });
 }
 
 /** Join `host`'s room as a writer; resolves after `welcome`. */

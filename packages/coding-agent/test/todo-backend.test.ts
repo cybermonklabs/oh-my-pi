@@ -411,8 +411,11 @@ describe("todo backend", () => {
 
 		if (how === "forked") expect(await session.fork()).toBe(true);
 		else {
-			// The file no longer reads as this session: the next rewrite moves to a sibling under a new id.
-			fs.writeFileSync(manager.getSessionFile()!, "not a session\n");
+			// The file now holds another session's journal: the next rewrite moves to a sibling under a new id.
+			fs.writeFileSync(
+				manager.getSessionFile()!,
+				`${JSON.stringify({ type: "session", version: 3, id: "01a1f200-0000-7000-8000-00000000abcd", timestamp: "2026-11-17T00:00:00.000Z", cwd: dir.path() })}\n`,
+			);
 			await manager.rewriteEntries();
 		}
 		await settled(session);
