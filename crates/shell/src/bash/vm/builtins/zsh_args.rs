@@ -224,6 +224,7 @@ pub fn builtin(name: &str) -> Option<Builtin> {
 		"suspend" => b(0, 0, Some(0), Func::None, Some(b"f"), b""),
 		"test" => b(HANDLES_OPTS, 0, None, Func::Test, None, b""),
 		"true" => b(0, 0, None, Func::None, None, b""),
+		"ttyctl" => b(0, 0, Some(0), Func::None, Some(b"fu"), b""),
 		"type" => b(0, 0, None, Func::None, Some(b"ampfsSw"), b"v"),
 		"typeset" => {
 			b(TYPESET, 0, None, Func::None, Some(b"AE:%F:%HL:%R:%TUZ:%afghi:%klp:%rtuxmz"), b"")
@@ -395,10 +396,12 @@ pub fn run(id: IntrinsicId, ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> Option<R
 	use IntrinsicId as I;
 	let args = tail(argv, 1);
 	match id {
-		I::Break => return Some(Ok(super::flow::zsh_break(ctx, args, false))),
-		I::Continue => return Some(Ok(super::flow::zsh_break(ctx, args, true))),
-		I::Return => return Some(Ok(super::flow::zsh_return(ctx, args))),
-		I::Exit => return Some(super::flow::zsh_exit(ctx, args)),
+		I::Break => return Some(super::flow::zsh_break(ctx, args, false)),
+		I::Continue => return Some(super::flow::zsh_break(ctx, args, true)),
+		I::Return => return Some(super::flow::zsh_return(ctx, args)),
+		// `bye` is `exit` under another name (zsh `bin_break`'s `BIN_EXIT`).
+		I::Exit | I::Bye => return Some(super::flow::zsh_exit(ctx, args)),
+		I::Logout => return Some(super::flow::zsh_logout(ctx, args)),
 		I::ModuleStub => return Some(super::zsh_module::run_stub(ctx, argv)),
 		I::Source | I::Dot => return Some(super::flow::zsh_source(ctx, args)),
 		I::Trap => return Some(super::trap::zsh_trap(ctx, args)),
@@ -540,6 +543,7 @@ pub fn run(id: IntrinsicId, ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> Option<R
 		I::Bg => super::zsh_jobs::bin_fg(ctx, &ops, rest, super::zsh_jobs::JobFunc::Bg),
 		I::Disown => super::zsh_jobs::bin_fg(ctx, &ops, rest, super::zsh_jobs::JobFunc::Disown),
 		I::Suspend => super::zsh_jobs::suspend(ctx, &ops),
+		I::Ttyctl => super::zsh_jobs::ttyctl(ctx, &ops),
 		I::Fc | I::History | I::R => super::history::zfc::zsh_fc(ctx, &ops, rest),
 		_ => return None,
 	})

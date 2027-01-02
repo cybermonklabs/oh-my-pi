@@ -131,8 +131,11 @@ impl Tty {
 	/// modes are those without canonical input and echo, the quit,
 	/// discard, suspend and literal-next characters disabled (start/stop
 	/// too without `flowcontrol`), one byte at a time, CR and NL swapped
-	/// on input (undone byte by byte when reading).
-	pub fn zsetterm(&mut self, k: &mut Kernel, cx: &mut Cx<'_>, flowcontrol: bool) {
+	/// on input (undone byte by byte when reading). After `zle -I`
+	/// ([`Self::fetch`]) the normal modes are read from the terminal first,
+	/// unless `ttyctl -f` froze them (`frozen`,
+	/// [`crate::bash::vm::jobctl::tty_frozen`]).
+	pub fn zsetterm(&mut self, k: &mut Kernel, cx: &mut Cx<'_>, flowcontrol: bool, frozen: bool) {
 		let Some(h) = self.file.os_handle() else {
 			return;
 		};
@@ -140,7 +143,7 @@ impl Tty {
 			return;
 		};
 		if self.fetch {
-			if let Ok(now) = term.attrs(h) {
+			if !frozen && let Ok(now) = term.attrs(h) {
 				self.set_modes(k, now);
 			}
 			self.fetch = false;

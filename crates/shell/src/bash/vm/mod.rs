@@ -801,6 +801,10 @@ pub struct Kernel {
 	/// ([`exec::jump_out`]); the arm that takes the op's flow reads and
 	/// clears it. Not imaged: set and read within one op.
 	pub top_level_cleanup:  bool,
+	/// The running op's zsh `Flow::Exit` is a fork's `_exit`
+	/// (`exec::stop_flow`); the arm that takes the flow reads and clears it.
+	/// Not imaged: set and read within one op.
+	pub zsh_quick_exit:     bool,
 	/// Re-parsed `${ ;}` bodies ([`exec::NoforkUnits`]); not imaged.
 	pub nofork_units:       exec::NoforkUnits,
 	/// The functions each zsh word code digest (`.zwc`) holds, by path,
@@ -1151,6 +1155,7 @@ impl Kernel {
 			forward: crate::bash::SigSet::EMPTY,
 			program_in_place: false,
 			top_level_cleanup: false,
+			zsh_quick_exit: false,
 			nofork_units: HashMap::new(),
 			zsh_dumps: parking_lot::Mutex::new(HashMap::new()),
 			spare_tree: crate::bash::syntax::Tree::default(),
@@ -3142,7 +3147,13 @@ impl Shell {
 						continue;
 					}
 				}
-				let p = self.procs.remove(i);
+				let mut p = self.procs.remove(i);
+				// zsh keeps `$?` a whole `int` to the end (`exit 300`: the
+				// EXIT trap sees 300); the parent sees the process's exit
+				// status, its low 8 bits (`(exit 300)` is 44).
+				if p.mode.dialect() == Dialect::Zsh {
+					p.status &= 0xff;
+				}
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
 				jobctl::forget_vproc(&mut self.k, p.vpid);
@@ -5929,6 +5940,12 @@ impl Vproc {
 		vpid: Option<Vpid>,
 	) -> Self {
 		let vpid = vpid.unwrap_or_else(|| k.vpid(store));
+		// zsh's trace output is the parent's: closed in a fork of a
+		// `command_not_found_handler` process
+		// ([`proc::ErrFlags::xtrerr_closed`]).
+		frame
+			.err
+			.set_xtrerr_closed(self.frames.first().is_some_and(|f| f.err.xtrerr_closed()));
 		let (image, locale_gen) = state::fork_image(&k.root, store, self).unwrap_or_else(|err| {
 			k.fail(err);
 			(Image::default(), None)
@@ -5979,6 +5996,14 @@ impl Vproc {
 			let z = vp.zsh.get_or_insert_with(Box::default);
 			z.site = Some(site);
 			z.context = zsh::specials::eval_context(self);
+			zsh::zexit::fork(self, z);
+			// zsh's `intrap` is the fork's too ([`exec::zsh_in_trap`]): made
+			// while a trap action runs, it runs no DEBUG trap, and the end of
+			// its list runs no `EXIT` trap; only its `zexit` does.
+			if exec::zsh_in_trap(self) {
+				frame.flags.set_no_debug_trap(true);
+				z.not_exiting = true;
+			}
 			if let Some(parent) = self.zsh.as_deref() {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);

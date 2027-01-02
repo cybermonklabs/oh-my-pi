@@ -142,11 +142,12 @@ pub fn emit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32, body: &[
 }
 
 /// Queue `bytes` (a whole trace line, or zsh's pieces of one) for the
-/// trace output.
+/// trace output; nothing while zsh's is closed ([`zsh_trace_fd`]).
 pub fn write(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, bytes: Vec<u8>) {
-	let fd = trace_fd(k, cx, vp);
-	vp.out
-		.push_back(PendingWrite::new(fd, BString::from(bytes)));
+	if let Some(fd) = trace_fd(k, cx, vp) {
+		vp.out
+			.push_back(PendingWrite::new(fd, BString::from(bytes)));
+	}
 }
 
 /// The trace prefix for a command on `line`: `PS4` expanded (zsh
@@ -230,18 +231,21 @@ pub fn quote_tokenized(s: &[u8]) -> Vec<u8> {
 
 /// Where trace output goes. bash: `BASH_XTRACEFD` when it names an open
 /// descriptor, else 2. zsh ([`zsh_trace_fd`]): the standard error the
-/// command running a `.`/`eval` had before its redirections.
-fn trace_fd(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> i32 {
+/// command running a `.`/`eval` had before its redirections, `None` when
+/// that is closed.
+fn trace_fd(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<i32> {
 	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		return zsh_trace_fd(vp);
 	}
-	state::lookup(&k.root, cx.store, vp, b"BASH_XTRACEFD")
-		.ok()
-		.flatten()
-		.and_then(|v| v.as_scalar())
-		.and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok())
-		.filter(|&fd| fd >= 0 && vp.fds.get(fd).is_some_and(|h| h.is_open()))
-		.unwrap_or(2)
+	Some(
+		state::lookup(&k.root, cx.store, vp, b"BASH_XTRACEFD")
+			.ok()
+			.flatten()
+			.and_then(|v| v.as_scalar())
+			.and_then(|s| std::str::from_utf8(s).ok()?.parse::<i32>().ok())
+			.filter(|&fd| fd >= 0 && vp.fds.get(fd).is_some_and(|h| h.is_open()))
+			.unwrap_or(2),
+	)
 }
 
 /// zsh's `xtrerr`: a simple command run with redirections keeps a copy of
@@ -249,8 +253,14 @@ fn trace_fd(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> i32 {
 /// (`.`, `eval`), the outermost such command since the innermost function
 /// call (`execshfunc` resets it to the standard error). The copy is put at
 /// a free descriptor ≥ 10 (zsh `movefd`, `FDT_XTRACE`), closed with the
-/// command's own redirections.
-fn zsh_trace_fd(vp: &mut Vproc) -> i32 {
+/// command's own redirections. `None`: the trace goes nowhere (a write to
+/// -1 would be [`super::zle::tty::FD`], the editor's terminal).
+fn zsh_trace_fd(vp: &mut Vproc) -> Option<i32> {
+	// Closed as the process forked for `command_not_found_handler`
+	// ([`super::proc::ErrFlags::xtrerr_closed`]): the trace goes nowhere.
+	if vp.frames.first().is_some_and(|f| f.err.xtrerr_closed()) {
+		return None;
+	}
 	let mut found = None;
 	for i in (0..vp.frames.len().saturating_sub(1)).rev() {
 		if matches!(vp.frames[i + 1].kind, FrameKind::Function { .. }) {
@@ -266,7 +276,7 @@ fn zsh_trace_fd(vp: &mut Vproc) -> i32 {
 		}
 	}
 	let Some(io) = found.and_then(|i| vp.frames[i].scratch.as_mut()?.io.as_mut()) else {
-		return 2;
+		return Some(2);
 	};
 	// Closed before the redirections: the trace goes nowhere.
 	let Some(prev) = io
@@ -275,19 +285,19 @@ fn zsh_trace_fd(vp: &mut Vproc) -> i32 {
 		.find(|s| s.fd == 2)
 		.and_then(|s| s.prev.clone())
 	else {
-		return -1;
+		return None;
 	};
 	if let Some(s) = io
 		.saved
 		.iter()
 		.find(|s| s.fd >= 10 && s.prev.is_none() && vp.fds.get(s.fd).is_some_and(|h| h.same(&prev)))
 	{
-		return s.fd;
+		return Some(s.fd);
 	}
 	let fd = vp.fds.lowest_free(10);
 	vp.fds.set(fd, Some(prev));
 	io.saved.push(Saved { fd, prev: None });
-	fd
+	Some(fd)
 }
 
 /// `PS4` expanded as a prompt (`${PS4@P}`; as it is when the expansion

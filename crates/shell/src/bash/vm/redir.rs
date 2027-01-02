@@ -552,6 +552,20 @@ pub(super) fn null_forks(list: &[RedirIr]) -> bool {
 	})
 }
 
+/// Whether zsh redirection `r` is a `< <(…)` (zsh `REDIR_INPIPE`, parse.c
+/// 2297-2300): a `<` whose word starts with an unquoted `<(`. zsh reads the
+/// process substitution through a pipe, so the redirection is no plain
+/// `< file`: not `$(< file)`'s read in the shell, and no `$READNULLCMD`
+/// (exec.c picks it only for a `REDIR_READ`).
+pub(super) fn zsh_input_pipe(unit: &Unit, r: &RedirIr) -> bool {
+	use crate::bash::syntax::zsh::tok::{INANG, INPAR};
+	r.op == RedirKind::In
+		&& matches!(
+			unit.words.get(word_of(r)).map(|w| w.parts.as_slice()),
+			Some([crate::bash::ir::Part::Zsh(t), ..]) if t.starts_with(&[INANG, INPAR])
+		)
+}
+
 /// The text bash stores for word `w`, which `ambiguous redirect` names:
 /// command substitutions re-printed by the parser, `$'…'` decoded in
 /// single quotes and `$"…"` as `"…"`. Reparse only on this error path;
