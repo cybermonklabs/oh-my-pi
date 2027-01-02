@@ -7737,7 +7737,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						k.emit_op(cx, vp, op.node, EventData::Pipeline { stages: &children });
 						let line_shift = top_frame(vp).line_shift;
 						// zsh's `last1` under sh emulation ([`last_stage_here`]).
-						let last1 = unit.mode.dialect() == Dialect::Zsh && vp.mode == ModeId::ZshSh;
+						let last1 = false;
 						let sc = scratch(vp);
 						sc.children = children.into_iter().map(|v| (v, None)).collect();
 						sc.pipeline().inline = Some(if last1 {
