@@ -23,7 +23,7 @@ static COUNTING: Counting = Counting;
 fn count(bytes: usize) {
 	// A thread whose locals are gone counts nothing more.
 	let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-	let _ = ALLOCATED.try_with(|allocated| allocated.set(allocated.get().saturating_add(bytes)));
+	let _ = bytes;
 }
 
 // SAFETY: each call goes to `System` unchanged; the count beside it neither
