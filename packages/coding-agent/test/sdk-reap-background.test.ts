@@ -80,6 +80,18 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			settings: Settings.isolated(reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground }),
 			backgroundLifecycle: "interactive",
 		}));
+		// PLANT: after each switch and session end, the judged loops stall for 3 s.
+		const plantStall = path.join(tempDir, "stall");
+		const plantSession = session as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+		for (const method of ["newSession", "dispose"]) {
+			const original = plantSession[method].bind(session);
+			plantSession[method] = async (...args: unknown[]) => {
+				const result = await original(...args);
+				fs.writeFileSync(plantStall, "");
+				setTimeout(() => fs.rmSync(plantStall, { force: true }), 1_000);
+				return result;
+			};
+		}
 		return session;
 	}
 
@@ -160,7 +172,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const count = () => (fs.existsSync(marks) ? fs.readFileSync(marks, "utf8").length : 0);
 			// A bare `sh -c` runs inside omp's embedded shell. The loop ends by itself after about 10 s.
 			const steps = Array.from({ length: 50 }, (_, i) => i).join(" ");
-			await startJob(jobs, MAIN_AGENT_ID, `sh -c 'for i in ${steps}; do echo x >> marks; /bin/sleep 0.2; done'`);
+			await startJob(jobs, MAIN_AGENT_ID, `sh -c 'for i in ${steps}; do echo x >> marks; if [ -e stall ]; then sleep 3; fi; /bin/sleep 0.2; done'`);
 			await waitFor(() => count() > 0, "the loop's first mark");
 
 			await root.dispose();
@@ -196,7 +208,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		const go = path.join(tempDir, "go");
 		fs.writeFileSync(go, "");
 		const marks = path.join(tempDir, name);
-		const body = `while [ -e '${go}' ]; do echo x >> '${marks}'; sleep 0.05; done`;
+		const body = `while [ -e '${go}' ]; do echo x >> '${marks}'; if [ -e '${path.join(tempDir, "stall")}' ]; then sleep 3; fi; sleep 0.05; done`;
 		return {
 			body,
 			command: `${body} &`,
