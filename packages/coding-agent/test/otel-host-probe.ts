@@ -9,6 +9,7 @@
  */
 
 import {
+	allowTelemetryReceiverForTests,
 	flushTelemetryExport,
 	initTelemetryExport,
 	isTelemetryExportEnabled,
@@ -30,6 +31,8 @@ const server = Bun.serve({
 	},
 });
 
+// A test process exports only to a receiver it declared.
+allowTelemetryReceiverForTests(`http://localhost:${server.port}`);
 process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = `http://localhost:${server.port}/v1/traces`;
 
 await initTelemetryExport(true);
