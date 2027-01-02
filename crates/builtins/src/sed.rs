@@ -9486,7 +9486,6 @@ fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
 fn held_apart(context: &ProcessingContext) -> usize {
 	context
 		.input_held
-		.saturating_add(queue_held(context))
 		.saturating_add(context.io_held)
 }
 
