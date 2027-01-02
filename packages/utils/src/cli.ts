@@ -422,8 +422,6 @@ export interface RunOptions {
 	help?: (config: CliConfig) => Promise<void> | void;
 	/** Lightweight help renderer backed by static command metadata. */
 	metadataHelp?: (config: CliConfig<CommandMetadata>) => Promise<void> | void;
-	/** Runs after the chosen command's module loads and before the command runs (not for help or version). */
-	beforeRun?: (command: string, argv: readonly string[]) => Promise<void> | void;
 }
 
 /** Find a command entry by exact name or alias. */
@@ -488,7 +486,6 @@ export async function run(opts: RunOptions): Promise<void> {
 	}
 
 	const Cmd = await loadEntry(entry);
-	await opts.beforeRun?.(entry.name, commandArgv);
 	const config: CliConfig = { bin, version, commands: new Map([[entry.name, Cmd]]) };
 	const instance = new Cmd(commandArgv, config);
 	try {

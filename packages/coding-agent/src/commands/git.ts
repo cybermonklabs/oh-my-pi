@@ -3,6 +3,7 @@
  * staging sidebar, and generated or manual commit composer.
  */
 
+import * as path from "node:path";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { gitHelp as commandHelp } from "../cli/command-help";
@@ -36,7 +37,7 @@ export default class Git extends Command {
 		}
 		// Load settings first so the user's configured theme/symbol preset apply
 		// exactly like interactive mode (bare initTheme falls back to built-ins).
-		await Settings.init({ cwd: getProjectDir() });
+		await Settings.init({ cwd: flags.dir ? path.resolve(flags.dir) : getProjectDir() });
 		initTheme(themePreferences(settings));
 		await runGitTui({ cwd: flags.dir, revision: args.revision });
 	}

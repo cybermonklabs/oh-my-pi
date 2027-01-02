@@ -71,7 +71,7 @@ import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
-import { setDaemonSettingsLoader } from "../daemon/off";
+import { recordLoadedSettings, setDaemonSettingsLoader } from "../daemon/off";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -1014,6 +1014,7 @@ export class Settings {
 				globalInstance = instance;
 				clearBoundSettingsMethods();
 				globalInstancePromise = Promise.resolve(instance);
+				recordLoadedSettings(instance, true);
 				bindEffects(instance);
 				return instance;
 			},
@@ -1031,14 +1032,14 @@ export class Settings {
 	 * opening agent.db, migrating legacy settings, or writing marker files.
 	 */
 	static loadReadOnly(options: SettingsOptions = {}): Promise<Settings> {
-		return Promise.try(() => new Settings({ ...options, readOnly: true }).#loadReadOnly());
+		return Promise.try(() => new Settings({ ...options, readOnly: true }).#loadReadOnly()).then(recordReadOnlyLoad);
 	}
 
 	/**
 	 * Load a persisted settings instance without touching the global singleton.
 	 */
 	static loadIsolated(options: SettingsOptions = {}): Promise<Settings> {
-		return Promise.try(() => new Settings(options).#load());
+		return Promise.try(() => new Settings(options).#load()).then(recordReadOnlyLoad);
 	}
 
 	/**
@@ -5104,7 +5105,13 @@ export const settings = new Proxy({} as Settings, {
 	},
 });
 
-setDaemonSettingsLoader(configFiles => Settings.loadReadOnly({ configFiles: [...configFiles] }));
+setDaemonSettingsLoader(() => Settings.loadReadOnly());
+
+/** Record settings loaded beside the global ones as a source of `daemon.enabled` (see `daemon/off.ts`). */
+function recordReadOnlyLoad(instance: Settings): Settings {
+	recordLoadedSettings(instance, false);
+	return instance;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Helpers

@@ -13,6 +13,7 @@
  * --session <id>` reports what the configured PostgreSQL session store reached
  * and that session's lease row, writing nothing.
  */
+import * as path from "node:path";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
@@ -66,6 +67,14 @@ const DISK_ONLY_REASONS: Partial<Record<DiskAction, string>> = {
 
 function isSessionAction(value: string): value is SessionAction {
 	return ACTIONS.some(action => action === value);
+}
+
+/**
+ * Load the settings of the project a session continues in, so its `daemon.enabled` decides how the
+ * session is claimed, the same way as the agents that resume it there.
+ */
+async function loadDestinationSettings(cwd: string): Promise<void> {
+	await Settings.loadReadOnly({ cwd: path.resolve(cwd) });
 }
 
 /**
@@ -181,6 +190,7 @@ export default class Session extends Command {
 				}
 				case "unpack": {
 					if (!flags.cwd) throw new CliUsageError(`Missing --cwd <dir>. Usage: ${usage}`);
+					await loadDestinationSettings(flags.cwd);
 					const result = await unpackSession(source, { cwd: flags.cwd });
 					process.stderr.write(`${chalk.dim(`${UNPACK_NOTE[result.mode]} (${result.id}).`)}\n`);
 					process.stdout.write(`${result.sessionFile}\n`);

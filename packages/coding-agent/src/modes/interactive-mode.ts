@@ -59,7 +59,7 @@ import {
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
-import { restartEnvironment } from "../daemon/paths";
+import { restartEnvironment } from "../daemon/restart-env";
 import type {
 	AutocompleteProviderFactory,
 	ContextUsage,

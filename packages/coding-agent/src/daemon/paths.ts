@@ -13,14 +13,15 @@ import {
 	parseFlag,
 } from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV, DAEMON_ENABLED_ENV, DAEMON_TCP_ENV } from "./protocol";
+import { exportDaemonOff } from "./restart-env";
 
 /** How the user turns the daemon off, named in every refusal. */
 const DAEMON_OFF_HOW = `daemon.enabled is false or ${DAEMON_ENABLED_ENV}=off`;
 
 /** `daemon.enabled` as this process first applied it; undefined until then. */
 let appliedEnabled: boolean | undefined;
-/** Whether this process set `OMP_DAEMON=off` from `daemon.enabled: false`, not the user. */
-let exportedOff = false;
+/** `daemon.enabled` of the settings this process loaded, read at the first daemon use. */
+let recorded: { read: () => boolean; global: boolean } | undefined;
 
 /**
  * Apply the `daemon.enabled` setting to this process, once: the first value applied holds until
@@ -32,36 +33,32 @@ export function setDaemonEnabled(enabled: boolean): void {
 	if (appliedEnabled !== undefined) return;
 	appliedEnabled = enabled;
 	if (enabled || process.env[DAEMON_ENABLED_ENV]) return;
-	process.env[DAEMON_ENABLED_ENV] = "off";
-	exportedOff = true;
+	exportDaemonOff();
 }
 
 /**
- * The environment for the omp that replaces this one (`/restart`): `env` without the
- * `OMP_DAEMON=off` this process set from its config, so the new omp reads `daemon.enabled` again.
- * An `OMP_DAEMON` the user set stays.
+ * Record the `daemon.enabled` of settings this process loaded (`read` gives its value). The first
+ * daemon use applies it ({@link setDaemonEnabled}). The global settings win over read-only loads;
+ * among read-only loads the latest wins. Nothing changes once the setting is applied.
  */
-export function restartEnvironment(env: Record<string, string | undefined>): Record<string, string> {
-	const result: Record<string, string> = {};
-	for (const key in env) {
-		const value = env[key];
-		if (value !== undefined) result[key] = value;
-	}
-	if (exportedOff && result[DAEMON_ENABLED_ENV] === "off") delete result[DAEMON_ENABLED_ENV];
-	return result;
+export function recordDaemonSettings(read: () => boolean, global: boolean): void {
+	if (appliedEnabled !== undefined || (recorded?.global && !global)) return;
+	recorded = { read, global };
 }
 
-/** Whether this process already applied `daemon.enabled` ({@link setDaemonEnabled}). */
+/** Whether this process applied `daemon.enabled` ({@link setDaemonEnabled}) or loaded settings that hold it. */
 export function daemonSettingApplied(): boolean {
-	return appliedEnabled !== undefined;
+	return appliedEnabled !== undefined || recorded !== undefined;
 }
 
 /**
  * Whether the daemon is turned off for this process: a false `OMP_DAEMON` flag, set by the user or
- * by `daemon.enabled: false` ({@link setDaemonEnabled}). While it is off, no client starts, finds or
- * connects to a daemon.
+ * by `daemon.enabled: false`. Without `OMP_DAEMON`, the first call applies `daemon.enabled` from the
+ * settings this process loaded ({@link recordDaemonSettings}); with none loaded it answers on and
+ * applies nothing. While it is off, no client starts, finds or connects to a daemon.
  */
 export function daemonDisabled(): boolean {
+	if (!process.env[DAEMON_ENABLED_ENV] && appliedEnabled === undefined && recorded) setDaemonEnabled(recorded.read());
 	const raw = process.env[DAEMON_ENABLED_ENV];
 	return !!raw && !parseFlag(raw);
 }

@@ -1,5 +1,6 @@
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
+import { restartEnvironment } from "../daemon/restart-env";
 import { OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 
 // The child is started from the physical binary, but /restart must still follow
@@ -48,11 +49,14 @@ export function restartLauncherArgv0(): string {
 	return launcherArgv0 ?? process.argv0;
 }
 
-/** Hand the resume command to the supervisor before the interactive runtime exits. */
+/**
+ * Hand the resume command to the supervisor before the interactive runtime exits. The replacement
+ * gets {@link restartEnvironment}: no `OMP_DAEMON=off` this process set from its config.
+ */
 export function requestSupervisedRestart(cmd: string[], resumeToken: string | undefined): Promise<void> | undefined {
 	if (launcherArgv0 === undefined) return undefined;
 	if (!process.send || !process.connected) throw new Error("Restart launcher disconnected");
-	const env = { ...process.env };
+	const env: NodeJS.ProcessEnv = restartEnvironment(process.env);
 	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	const request: Restart = { type: "restart", cmd, cwd: process.cwd(), env };
 	const { promise, resolve, reject } = Promise.withResolvers<void>();

@@ -35,8 +35,6 @@ import { isGuardError, keepGuardFields } from "@oh-my-pi/pi-utils/held-file";
 import { requireSqliteLocksForDsn, SqliteLegacyConnectionError } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import { setDaemonEnabled } from "../daemon/paths";
-import { cfgDaemonEnabled } from "../daemon/settings";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
 import {
 	isPostgresUrl,
@@ -434,7 +432,6 @@ export function serverSqlState(error: Error): string | undefined {
  */
 export async function installConfiguredSessionStorage(cwd: string = process.cwd()): Promise<SessionStorage> {
 	const settings = await Settings.loadReadOnly({ cwd });
-	setDaemonEnabled(cfgDaemonEnabled.get(settings));
 	const storage = await resolveSessionStorage({ settings, env: process.env });
 	setDefaultSessionStorage(storage);
 	return storage;

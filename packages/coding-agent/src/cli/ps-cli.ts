@@ -7,6 +7,7 @@
  * which starts the daemon so it can re-adopt detached units before acting.
  */
 
+import * as path from "node:path";
 import { truncateToWidth } from "../utils/text-width";
 import {
 	daemonHeader,
@@ -149,9 +150,12 @@ function createPsTopHost(): PsTopHost {
 	};
 }
 
-/** Run the board listing or a unit action; with the daemon turned off, say so and exit 1. */
+/**
+ * Run the board listing or a unit action; with the daemon turned off, say so and exit 1. `--dir`
+ * selects the project whose settings decide `daemon.enabled`.
+ */
 export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
-	await Settings.init();
+	await Settings.init(cmd.flags.dir ? { cwd: path.resolve(cmd.flags.dir) } : {});
 	if (daemonDisabled()) {
 		console.error(chalk.red(daemonOffMessage("omp ps")));
 		process.exitCode = 1;

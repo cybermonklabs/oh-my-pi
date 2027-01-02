@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { type Client, ClientSideConnection, ndJsonStream } from "@oh-my-pi/pi-utils/acp";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
@@ -115,17 +116,21 @@ afterEach(() => {
 
 interface Launch {
 	baseUrl: URL;
-	/** `env`: `OMP_DAEMON=off`; `config`: `daemon.enabled: false` in the user's config.yml. */
-	off: "env" | "config";
+	/** `env`: `OMP_DAEMON=off`; `config`: `daemon.enabled: false` in the user's config.yml; unset: the default. */
+	off?: "env" | "config";
 	/** Configure the `probe` MCP server, with its tool offered top-level (`tools.commands: false`) rather than as a bash command. */
 	mcp?: boolean;
 	args?: string[];
 	/** The whole argument list after the CLI entry, in place of the agent flags and `args`. */
 	argv?: string[];
+	/** More environment for the process. */
+	env?: Record<string, string>;
+	/** Kill the process after this many milliseconds. */
+	timeoutMs?: number;
 }
 
-/** Runs `omp -p` in a clean home whose one model is served at `baseUrl`, with a private daemon dir. */
-async function runCli(temp: TempDir, launch: Launch) {
+/** A clean home whose one model is served at `baseUrl`, and the environment that uses it with a private daemon dir. */
+async function prepareHome(temp: TempDir, launch: Launch) {
 	const home = temp.join("home");
 	const daemonDir = temp.join("daemon");
 	daemonDirs.push(daemonDir);
@@ -155,8 +160,15 @@ async function runCli(temp: TempDir, launch: Launch) {
 		OMP_DAEMON_DIR: daemonDir,
 		NO_COLOR: "1",
 		NODE_ENV: "test",
+		...launch.env,
 	};
 	if (launch.off === "env") env.OMP_DAEMON = "off";
+	return { env, daemonDir };
+}
+
+/** Runs `omp -p` in a clean home whose one model is served at `baseUrl`, with a private daemon dir. */
+async function runCli(temp: TempDir, launch: Launch) {
+	const { env, daemonDir } = await prepareHome(temp, launch);
 	const argv = launch.argv ?? ["--no-title", "--no-lsp", "--no-extensions", ...(launch.args ?? ["-p", "go"])];
 	const proc = Bun.spawn([process.execPath, cliEntry, ...argv], {
 		cwd: temp.path(),
@@ -165,12 +177,13 @@ async function runCli(temp: TempDir, launch: Launch) {
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	const timer = launch.timeoutMs === undefined ? undefined : setTimeout(() => proc.kill("SIGKILL"), launch.timeoutMs);
 	const [exitCode, stdout, stderr] = await Promise.all([
 		proc.exited,
 		new Response(proc.stdout).text(),
 		new Response(proc.stderr).text(),
-	]);
-	return { exitCode, stdout, stderr, daemonDir };
+	]).finally(() => clearTimeout(timer));
+	return { exitCode, stdout, stderr, daemonDir, killed: proc.signalCode === "SIGKILL" };
 }
 
 /** The run left no daemon: no process that carries its dir, and no daemon dir at all. */
@@ -216,6 +229,30 @@ function expectOneOffLine(stderr: string) {
 	expect(stderr.trim().split("\n")).toHaveLength(1);
 	expect(stderr).toContain(OFF_NOTICE);
 }
+
+/** A named pipe no one writes: a process that opens it to read blocks. */
+function namedPipe(temp: TempDir): string {
+	const pipe = temp.join("unwritten.pipe");
+	const made = Bun.spawnSync(["mkfifo", pipe]);
+	if (made.exitCode !== 0) throw new Error(`mkfifo failed: ${made.stderr.toString()}`);
+	return pipe;
+}
+
+/** A project dir under `temp` whose own `.omp/config.yml` turns the daemon off. */
+function projectTurnedOff(temp: TempDir): string {
+	const target = temp.join("target");
+	fs.mkdirSync(path.join(target, ".omp"), { recursive: true });
+	fs.writeFileSync(path.join(target, ".omp", "config.yml"), JSON.stringify({ daemon: { enabled: false } }));
+	return target;
+}
+
+/** An ACP client that allows each permission request once and ignores session updates. */
+const acpClient: Client = {
+	requestPermission: async ({ options }) => ({
+		outcome: { outcome: "selected", optionId: options.find(option => option.kind === "allow_once")?.optionId ?? "" },
+	}),
+	sessionUpdate: async () => {},
+};
 
 describe("omp with the daemon turned off", () => {
 	test("a bash step runs and the run leaves no daemon", async () => {
@@ -435,6 +472,139 @@ describe("omp commands with daemon.enabled false in config.yml only", () => {
 			sentinel.expectUntouched();
 		} finally {
 			sentinel.stop();
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp session lease reads no config from the session ids after --", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-lease-ids-");
+		const { server } = scriptedProvider([]);
+		const sentinel = daemonSentinel(temp.join("daemon"));
+		const overlay = temp.join("enable.yml");
+		await Bun.write(overlay, JSON.stringify({ daemon: { enabled: true } }));
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				off: "config",
+				argv: ["session", "lease", "--json", "--", "--config", overlay],
+			});
+			expect(result.exitCode, result.stderr).toBe(0);
+			expect(JSON.parse(result.stdout)).toMatchObject({ held: [] });
+			sentinel.expectUntouched();
+		} finally {
+			sentinel.stop();
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp session lease does not open a pipe named as a session id after --", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-lease-pipe-");
+		const { server } = scriptedProvider([]);
+		const pipe = namedPipe(temp);
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				off: "config",
+				argv: ["session", "lease", "--json", "--", "--config", pipe],
+				timeoutMs: 20_000,
+			});
+			expect({ killed: result.killed, exitCode: result.exitCode }, result.stderr).toEqual({
+				killed: false,
+				exitCode: 0,
+			});
+			expect(JSON.parse(result.stdout)).toMatchObject({ held: [] });
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+});
+
+describe("omp commands that select another project decide from that project's config", () => {
+	test("omp images status --dir starts no daemon when the target project turns it off", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-images-dir-");
+		const { server } = scriptedProvider([]);
+		const target = projectTurnedOff(temp);
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				argv: ["images", "status", "--dir", target, "--json"],
+				timeoutMs: 30_000,
+			});
+			expect(result.killed, result.stderr).toBe(false);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp ps --dir says the daemon is off when the target project turns it off", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-ps-dir-");
+		const { server } = scriptedProvider([]);
+		const target = projectTurnedOff(temp);
+		try {
+			const result = await runCli(temp, { baseUrl: server.url, argv: ["ps", "--dir", target, "--json"] });
+			expect(result.stderr).toContain(`omp ps: unavailable, ${OFF_NOTICE}`);
+			expect(result.exitCode).toBe(1);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp acp --cwd serves a limited provider request and leaves no daemon when the target project turns it off", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-acp-cwd-");
+		const { server, requests } = scriptedProvider([]);
+		const target = projectTurnedOff(temp);
+		const { env, daemonDir } = await prepareHome(temp, { baseUrl: server.url });
+		const proc = Bun.spawn([process.execPath, cliEntry, "acp", "--cwd", target], {
+			cwd: temp.path(),
+			env,
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		try {
+			const stdin = new WritableStream<Uint8Array>({
+				async write(chunk) {
+					proc.stdin.write(chunk);
+					await proc.stdin.flush();
+				},
+			});
+			const connection = new ClientSideConnection(() => acpClient, ndJsonStream(stdin, proc.stdout));
+			await connection.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await connection.newSession({ cwd: target, mcpServers: [] });
+			await connection.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
+			expect(requests).toHaveLength(1);
+			await proc.stdin.end();
+			expect(await proc.exited).toBe(0);
+			expectNoDaemon(daemonDir);
+		} finally {
+			proc.kill("SIGKILL");
+			await proc.exited;
+			server.stop(true);
+		}
+	}, 60_000);
+});
+
+describe("omp commands that make no daemon decision", () => {
+	test("omp tiny-models list reads no config overlay", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-tiny-list-");
+		const { server } = scriptedProvider([]);
+		const pipe = namedPipe(temp);
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				argv: ["tiny-models", "list", "--json"],
+				env: { PI_CONFIG_FILES: pipe },
+				timeoutMs: 20_000,
+			});
+			expect({ killed: result.killed, exitCode: result.exitCode }, result.stderr).toEqual({
+				killed: false,
+				exitCode: 0,
+			});
+			expect(JSON.parse(result.stdout)).toBeTruthy();
+			expectNoDaemon(result.daemonDir);
+		} finally {
 			server.stop(true);
 		}
 	}, 60_000);
