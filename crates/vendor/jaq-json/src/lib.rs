@@ -24,7 +24,7 @@ mod tests;
 
 use alloc::{borrow::ToOwned, boxed::Box, string::String, vec::Vec};
 use bstr::{BStr, ByteSlice};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -33,6 +33,8 @@ use jaq_core::{load, ops, path, val};
 
 pub use funs::{bytes_valrs, funs};
 pub use num::Num;
+/// The buffer of a string value ([`Val::BStr`], [`Val::TStr`]).
+pub use bytes::Bytes;
 
 #[cfg(not(feature = "sync"))]
 pub use alloc::rc::Rc;
@@ -130,9 +132,9 @@ impl ArrData {
 
 impl Drop for ArrData {
     fn drop(&mut self) {
-        if let Some(v) = Rc::get_mut(&mut self.0) {
+        if let Some(v) = take_unique(&mut self.0) {
             if !v.is_empty() {
-                drop_values(Work::Arr(core::mem::take(v)));
+                drop_values(Work::Arr(v));
             }
         }
     }
@@ -170,9 +172,9 @@ impl ObjData {
 
 impl Drop for ObjData {
     fn drop(&mut self) {
-        if let Some(m) = Rc::get_mut(&mut self.0) {
+        if let Some(m) = take_unique(&mut self.0) {
             if !m.is_empty() {
-                drop_values(Work::Obj(core::mem::take(m)));
+                drop_values(Work::Obj(m));
             }
         }
     }
@@ -180,13 +182,22 @@ impl Drop for ObjData {
 
 /// Moves uniquely owned contents out without allocating a replacement `Rc`.
 fn take_contents<T: Clone + Default>(storage: &mut Rc<T>) -> T {
+    take_unique(storage).unwrap_or_else(|| (**storage).clone())
+}
+
+/// The contents of `storage` when no other value holds them, or `None`.
+/// Weak references do not count: a host may hold them as its record of
+/// the values it counts (omp's jq records the arrays and objects of each
+/// input), and with them `Rc::get_mut` refuses, so contents left in place
+/// would free by recursion, one call for each level. Taking them past weak
+/// references allocates the replacement `Rc` that `storage` then holds.
+fn take_unique<T: Default>(storage: &mut Rc<T>) -> Option<T> {
     if let Some(contents) = Rc::get_mut(storage) {
-        core::mem::take(contents)
+        Some(core::mem::take(contents))
     } else if Rc::strong_count(storage) == 1 {
-        // Weak references prevent get_mut but need not force a full copy.
-        Rc::unwrap_or_clone(core::mem::take(storage))
+        Rc::try_unwrap(core::mem::take(storage)).ok()
     } else {
-        (**storage).clone()
+        None
     }
 }
 
@@ -223,16 +234,16 @@ fn drop_values(mut w: Work) {
 fn take_container(v: Val, stack: &mut Vec<Work>) {
     match v {
         Val::Arr(mut a) => {
-            if let Some(vs) = Rc::get_mut(&mut a.0) {
+            if let Some(vs) = take_unique(&mut a.0) {
                 if !vs.is_empty() {
-                    stack.push(Work::Arr(core::mem::take(vs)));
+                    stack.push(Work::Arr(vs));
                 }
             }
         }
         Val::Obj(mut o) => {
-            if let Some(m) = Rc::get_mut(&mut o.0) {
+            if let Some(m) = take_unique(&mut o.0) {
                 if !m.is_empty() {
-                    stack.push(Work::Obj(core::mem::take(m)));
+                    stack.push(Work::Obj(m));
                 }
             }
         }
@@ -329,9 +340,42 @@ fn str_offset(b: &[u8], utf8: bool, cp: usize) -> usize {
 
 /// Byte range of the codepoints of a string between slice bounds.
 fn str_bounds(b: &[u8], utf8: bool, start: Option<&Val>, end: Option<&Val>) -> Result<core::ops::Range<usize>, Error> {
+    if utf8 {
+        if let Some(range) = str_bounds_from_start(b, start, end) {
+            return Ok(range);
+        }
+    }
     let (s, e) = parse_slice(str_len(b, utf8), start, end)?;
     let s = str_offset(b, utf8, s);
     Ok(s..str_offset(b, utf8, e).max(s))
+}
+
+/// [`str_bounds`] of a UTF-8 string when each bound is `null` or a number
+/// at least 0, as [`parse_slice`] resolves them, without the string's
+/// length: the offsets walk only the characters before them, so a slice
+/// near the start of a long string (`sub` slices the rest of its input at
+/// each match) does not count all of it. `None` for other bounds.
+fn str_bounds_from_start(b: &[u8], start: Option<&Val>, end: Option<&Val>) -> Option<core::ops::Range<usize>> {
+    let bound = |v: Option<&Val>| match v {
+        Some(Val::Null) => Some(None),
+        Some(Val::Num(n)) if n.as_f64() >= 0.0 => Some(Some(n.as_f64())),
+        _ => None,
+    };
+    let (ds, de) = (bound(start)?, bound(end)?);
+    // The start rounds down, and the end up; past the end, either is the
+    // end, which `str_offset` stops at.
+    let s = str_offset(b, true, ds.map_or(0, |ds| ds as usize));
+    let e = match de {
+        None => b.len(),
+        Some(de) => {
+            let mut e = if de > f64::from(i32::MAX) { i32::MAX as usize } else { de as usize };
+            if (e as f64) < de {
+                e += 1;
+            }
+            str_offset(b, true, e)
+        }
+    };
+    Some(s..e.max(s))
 }
 
 /// Resolve slice bounds to `start..end` within `len` elements, as jq's
