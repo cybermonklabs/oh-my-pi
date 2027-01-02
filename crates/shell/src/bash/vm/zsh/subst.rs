@@ -4531,7 +4531,7 @@ fn arith_in(ex: &mut Expander<'_, '_>, src: &[u8], trace: Option<bool>) -> X<Num
 	} else {
 		src.to_vec()
 	};
-	if let Some(for_part) = trace {
+	if let Some(for_part) = trace.filter(|&f| !f) {
 		effect(ex, |ex| {
 			let mut shown = e.clone();
 			untokenize(&mut shown);
