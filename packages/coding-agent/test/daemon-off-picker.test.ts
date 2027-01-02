@@ -19,7 +19,7 @@ import { AuthStorage } from "../src/session/auth-storage";
 import type { SessionInfo } from "../src/session/session-listing";
 import { SessionManager } from "../src/session/session-manager";
 
-const SESSION_ID = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
+const SESSION_ID = "00000000-0000-7000-8000-000000000001";
 const STOP = "stop after session options";
 const savedEnv = [DAEMON_ENABLED_ENV, "OMP_DAEMON_DIR", "OMP_SESSION_EXCLUSIVE", "PI_CODING_AGENT_DIR"].map(
 	key => [key, process.env[key]] as const,
