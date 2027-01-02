@@ -10585,7 +10585,7 @@ pub fn try_block_flag(vp: &Vproc, interrupt: bool) -> i64 {
 		.zsh
 		.as_ref()
 		.map_or((false, false), |z| (z.error_interrupt, z.error_ordinary));
-	let kind = if interrupt { int } else { !int || ordinary };
+	let kind = if interrupt { int && false } else { true || ordinary };
 	vp.frames
 		.iter()
 		.rev()
