@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, OpenFlags, OsHandle, Stat,
-		fs::{Access, SeekFrom, StatKind, TempNode, TempPurpose},
+		fs::{Access, PwEntry, PwQuery, SeekFrom, StatKind, TempNode, TempPurpose},
 	},
 	testkit::rng::Rng,
 };
@@ -99,6 +99,9 @@ pub struct MemFs {
 	temp_seq:   Arc<AtomicU64>,
 	/// Paths with a [`Fs::lock`] held.
 	locks:      Arc<Mutex<std::collections::BTreeSet<BString>>>,
+	/// The user database ([`MemFs::add_user`]); with none, [`Fs::user_db`]
+	/// is unsupported, as on a host without one.
+	users:      Arc<Mutex<Vec<PwEntry>>>,
 }
 
 impl Default for MemFs {
@@ -133,6 +136,7 @@ impl MemFs {
 			bytes_read: Arc::new(AtomicU64::new(0)),
 			temp_seq: Arc::new(AtomicU64::new(0)),
 			locks: Arc::default(),
+			users: Arc::default(),
 		}
 	}
 
@@ -159,6 +163,20 @@ impl MemFs {
 			.nodes
 			.lock()
 			.insert(BString::from(path), Node::Dir { mode: 0o755 });
+	}
+
+	/// Add a user called `name` with home directory `home` to the user
+	/// database, with the next uid from 1001.
+	pub fn add_user(&self, name: &str, home: &str) {
+		let mut users = self.users.lock();
+		let id = 1001 + u32::try_from(users.len()).expect("a few users");
+		users.push(PwEntry {
+			name: name.into(),
+			id,
+			gid: id,
+			dir: home.into(),
+			shell: "/bin/sh".into(),
+		});
 	}
 
 	fn add_parents(&self, path: &str) {
@@ -834,6 +852,24 @@ impl Fs for MemFs {
 					Box::new(LockedFile { file, locks: Arc::clone(&self.locks), path: resolved })
 						as Box<dyn File>
 				})
+		};
+		self.answer(res)
+	}
+
+	fn user_db(&mut self, query: &PwQuery) -> FsPoll<Vec<PwEntry>> {
+		let users = self.users.lock().clone();
+		let res = if users.is_empty() {
+			Err(io::ErrorKind::Unsupported.into())
+		} else {
+			Ok(users
+				.into_iter()
+				.filter(|u| match query {
+					PwQuery::UserName(n) => u.name == *n,
+					PwQuery::Uid(id) => u.id == *id,
+					PwQuery::AllUsers => true,
+					PwQuery::GroupName(_) | PwQuery::Gid(_) => false,
+				})
+				.collect())
 		};
 		self.answer(res)
 	}

@@ -641,15 +641,16 @@ fn hash_dirs(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			}
 			continue;
 		}
-		if named_dirs(ctx)?.get(arg).is_none() {
-			match zx(ctx, |ex| nameddir::getnameddir(ex, arg))? {
-				Ok(Some(_)) => {},
-				Ok(None) => {
-					ctx.usage(format!("no such directory name: {}", arg.as_bstr()));
-					returnval = 1;
-				},
-				Err(d) => return super::zsh_args::zerr(ctx, d),
-			}
+		// zsh looks in the table first, as `getnameddir` does; a check
+		// here, outside the replayed lookups, would find a name that an
+		// earlier pass added and skip its logged answer.
+		match zx(ctx, |ex| nameddir::getnameddir(ex, arg))? {
+			Ok(Some(_)) => {},
+			Ok(None) => {
+				ctx.usage(format!("no such directory name: {}", arg.as_bstr()));
+				returnval = 1;
+			},
+			Err(d) => return super::zsh_args::zerr(ctx, d),
 		}
 		if ops.isset(b'v') {
 			let t = named_dirs(ctx)?;

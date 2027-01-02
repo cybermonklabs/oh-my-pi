@@ -25,7 +25,8 @@ use crate::{
 };
 
 /// The ops [`run_bounded`] gives a row, over every step: about twenty
-/// times the 43 the longest correct row runs (`exec`, the table filled).
+/// times the 43 the longest correct row runs (`exec`, the table filled;
+/// a named-directory row runs at most 23).
 const MAX_OPS: u64 = 1_000;
 
 /// The ops of one step of [`run_bounded`].
@@ -54,18 +55,20 @@ fn world(p_pending: f64) -> MemFs {
 
 /// How many times a row's command substitution ran: the lines it wrote.
 #[expect(clippy::naive_bytecount, reason = "a few short lines; no bytecount dependency")]
-fn runs(fs: &MemFs, row: &str) -> usize {
+pub(super) fn runs(fs: &MemFs, row: &str) -> usize {
 	let text = fs.read(&format!("/runs/{row}")).unwrap_or_default();
 	text.iter().filter(|&&c| c == b'\n').count()
 }
 
-/// Run `src` in zsh over `fs`: its output, or `None` when it was not done
-/// after [`MAX_OPS`] ops. An op that parks (on the substitution's output,
-/// on a pending answer) ends the step with every vproc blocked; the ops
-/// count on across the steps, and no clock is read, so a run that never
-/// ends fails after the same work on every machine.
-fn run_bounded(fs: &MemFs, src: &str) -> Option<(String, String)> {
-	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+/// Run `src` in zsh over `fs` (an interactive shell if `interactive`): its
+/// output, or `None` when it was not done after [`MAX_OPS`] ops. An op
+/// that parks (on the substitution's output, on a pending answer) ends the
+/// step with every vproc blocked; the ops count on across the steps, and
+/// no clock is read, so a run that never ends fails after the same work on
+/// every machine.
+pub(super) fn run_bounded(fs: &MemFs, src: &str, interactive: bool) -> Option<(String, String)> {
+	let init =
+		ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), interactive, ..skeleton_init(&[]) };
 	let mut rig = Rig::new(FakeHost::new().with_fs(fs.clone()), init);
 	let (shell, host, store) = rig.parts();
 	let id = shell.submit(Script::command(src.as_bytes().to_vec()));
@@ -242,7 +245,7 @@ fn a_commands_read_beside_a_parked_word_replays_in_order() {
 			for (table, pre, out) in [("empty", "", empty), ("filled", ": ${#commands}; ", filled)] {
 				let fs = world(p_pending);
 				let src = format!("PATH=/bin1:/bin2\n{pre}{code}");
-				let ran = run_bounded(&fs, &src);
+				let ran = run_bounded(&fs, &src, false);
 				let subs = usize::from(code.contains("/runs/"));
 				got.push((p_pending, row, table, ran, runs(&fs, row)));
 				want.push((p_pending, row, table, Some((out.to_owned(), String::new())), subs));
