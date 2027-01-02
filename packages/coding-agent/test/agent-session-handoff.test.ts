@@ -1048,4 +1048,121 @@ describe("AgentSession handoff", () => {
 			expect(session.isBackgroundCompacting).toBe(false);
 		});
 	});
+
+	describe("with a handoff model whose document runs past its output limit", () => {
+		let requests: { maxTokens?: number; sessionId?: string; asksShorter: boolean; prompt: string }[];
+		/** Whether a request that asks for a shorter document gets one. */
+		let obeys: boolean;
+
+		/** Ends at its output limit, unless {@link obeys} and the request asks for under half of that limit. */
+		const verboseSideStreamFn: StreamFn = (requestModel, context, options) => {
+			const half = Math.floor((options?.maxTokens ?? 0) / 2);
+			const prompt = JSON.stringify(context.messages);
+			const asksShorter = half > 0 && prompt.includes(`under ${half} tokens`);
+			requests.push({ maxTokens: options?.maxTokens, sessionId: options?.sessionId, asksShorter, prompt });
+			const stream = new AssistantMessageEventStream();
+			const done = obeys && asksShorter;
+			const text = done ? "## Goal\nThe shorter document" : "## Goal\nA document that never ends";
+			const reason = done ? "stop" : "length";
+			const message = assistantMessage(requestModel, [{ type: "text", text }], { stopReason: reason });
+			queueMicrotask(() => stream.push({ type: "done", reason, message }));
+			return stream;
+		};
+
+		beforeEach(async () => {
+			requests = [];
+			obeys = true;
+			await rebuild({
+				settings: {
+					"compaction.methodOrder": ["handoff", "soft"],
+					"compaction.idleMethodOrder": ["handoff", "soft"],
+				},
+				config: { sideStreamFn: verboseSideStreamFn },
+			});
+		});
+
+		it("asks once more for a shorter document by itself, says so in one line, and commits it", async () => {
+			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			const compactSpy = mockCompact("## Goal\nSoft summary");
+
+			await session.runIdleCompaction();
+
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(requests[1]!.maxTokens).toBe(requests[0]!.maxTokens);
+			expect(requests[1]!.sessionId).not.toBe(requests[0]!.sessionId);
+			const notices = events.flatMap(event => (event.type === "notice" ? [event.message] : []));
+			expect(notices).toEqual([expect.stringContaining(`${requests[0]!.maxTokens}-token output limit`)]);
+			expect(notices[0]).not.toContain("\n");
+			expect(compactSpy).not.toHaveBeenCalled();
+			expect(lastCompaction().method).toBe("handoff");
+			expect(lastCompaction().summary).toContain("The shorter document");
+		});
+
+		it("keeps the focus a manual handoff was given in the shorter request", async () => {
+			await session.compact("keep the release plan", { mode: "handoff" });
+
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(requests.map(request => request.prompt.includes("keep the release plan"))).toEqual([true, true]);
+			expect(lastCompaction().summary).toContain("The shorter document");
+		});
+
+		it("asks only once, then moves on to the next method", async () => {
+			obeys = false;
+			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			const compactSpy = mockCompact("## Goal\nSoft summary");
+
+			await session.runIdleCompaction();
+
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(lastCompaction().method).toBe("soft");
+		});
+
+		it("asks for the shorter document over the conversation the first request read", async () => {
+			const lateNote = "a message that came in while the first request ran";
+			await rebuild({
+				settings: {
+					"compaction.methodOrder": ["handoff", "soft"],
+					"compaction.idleMethodOrder": ["handoff", "soft"],
+				},
+				config: {
+					sideStreamFn: (requestModel, context, options) => {
+						if (requests.length === 0)
+							session.agent.appendMessage({ role: "user", content: lateNote, timestamp: 2 });
+						return verboseSideStreamFn(requestModel, context, options);
+					},
+				},
+			});
+			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			mockCompact("## Goal\nSoft summary");
+
+			await session.runIdleCompaction();
+
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(requests.map(request => request.prompt.includes(lateNote))).toEqual([false, false]);
+			expect(lastCompaction().summary).toContain("The shorter document");
+		});
+
+		it("commits the shorter document when a low trigger leaves the handoff only a summary's room", async () => {
+			await rebuild({
+				settings: {
+					"compaction.methodOrder": ["handoff", "soft"],
+					"compaction.idleMethodOrder": ["handoff", "soft"],
+					"compaction.thresholdTokens": 20_000,
+				},
+				config: { sideStreamFn: verboseSideStreamFn },
+			});
+			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			const compactSpy = mockCompact("## Goal\nSoft summary");
+
+			await session.runIdleCompaction();
+
+			const bound = compactionModule.MAX_SUMMARY_TOKENS;
+			expect(requests.map(request => request.maxTokens)).toEqual([bound, bound]);
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(compactSpy).not.toHaveBeenCalled();
+			expect(lastCompaction().method).toBe("handoff");
+			expect(lastCompaction().summary).toContain("The shorter document");
+		});
+	});
 });

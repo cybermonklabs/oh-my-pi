@@ -18,6 +18,7 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SPECULATION_LEAD_MIN_TOKENS } from "@oh-my-pi/pi-coding-agent/session/speculation-lead";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -29,6 +30,8 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const CONTEXT_WINDOW = 100_000;
@@ -104,6 +107,7 @@ describe("async speculative compaction", () => {
 			| "generateHandoffDocument"
 			| "extensionRunner"
 			| "nonMessageTokenSource"
+			| "shake"
 		>
 	>;
 
@@ -761,6 +765,126 @@ describe("async speculative compaction", () => {
 		expect(compactions()).toHaveLength(0);
 	});
 
+	/** An assistant turn whose reported usage puts the context at `tokens`. */
+	function boundaryAt(tokens: number): AssistantMessage {
+		const boundary = assistantMessage("tool boundary", model);
+		boundary.usage = { ...boundary.usage, input: tokens, output: 0, totalTokens: tokens };
+		return boundary;
+	}
+
+	/** A shake that frees a little, as a long session's does between requests: never enough to get under the ceiling. */
+	const shakeFreeingALittle = () =>
+		vi.fn(async () => ({ mode: "elide" as const, toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 500 }));
+
+	/**
+	 * A session whose every summary grows the context and whose shake frees too little: a dead end. With a
+	 * `window`, the model has that window and the default trigger; otherwise a 50% trigger on the default model.
+	 */
+	function deadEndSession(
+		overrides: Partial<Pick<SessionMaintenanceHost, "shake">> & { barrier?: () => void; window?: number } = {},
+	) {
+		const { window } = overrides;
+		if (window) model = { ...model, contextWindow: window };
+		const trigger = window
+			? compactionModule.resolveThresholdTokens(window, compactionModule.DEFAULT_COMPACTION_SETTINGS)
+			: THRESHOLD;
+		const first = boundaryAt(trigger + 1_000);
+		appendShortConversation(first);
+		maintenance = createMaintenance({
+			asyncEnabled: false,
+			methodOrder: ["soft", "shake"],
+			persistTurnMessagesForMidRunCompaction: async () => {
+				overrides.barrier?.();
+				return true;
+			},
+			shake: overrides.shake ?? shakeFreeingALittle(),
+		});
+		if (window) cfgCompactionThresholdPercent.override(maintenanceSettings, -1);
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		const activeMessages = agent.state.messages;
+		const compactSpy = stubCompact(() => ({ summary: "expanding summary ".repeat(20_000) }));
+		const midRun = (message: AssistantMessage) =>
+			maintenance.maintainContextMidRun(activeMessages, undefined, { message, toolResults: [], willContinue: true });
+		const turnAt = (tokens: number) => {
+			const next = boundaryAt(tokens);
+			sessionManager.appendMessage(next);
+			activeMessages.push(next);
+			return midRun(next);
+		};
+		return { first: () => midRun(first), turnAt, compactSpy, trigger };
+	}
+
+	it("tries every method again once the context has grown well past a failed pass", async () => {
+		const session = deadEndSession();
+		await session.first();
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		// Some growth is not enough: the same methods would fail the same way.
+		await session.turnAt(THRESHOLD + 5_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		// A quarter of the ceiling past the failed pass, the summary gets another try.
+		await session.turnAt(THRESHOLD + 1_000 + THRESHOLD / 4 + 1_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ window: 200_000, quarterPastWindow: true },
+		{ window: 400_000, quarterPastWindow: true },
+		{ window: 1_000_000, quarterPastWindow: false },
+	])("tries again before a $window-token window at the default trigger", async ({ window, quarterPastWindow }) => {
+		const session = deadEndSession({ window });
+		await session.first();
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		// Whether a quarter of the trigger past the failure lies beyond the window; the retry comes before it either way.
+		expect(session.trigger + 1_000 + session.trigger / 4 > window).toBe(quarterPastWindow);
+		await session.turnAt(session.trigger + 5_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		await session.turnAt(window - 10_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("tries a pass that failed at the window again once per minimum lead, not at every step", async () => {
+		let barriers = 0;
+		const shake = shakeFreeingALittle();
+		const window = 200_000;
+		const session = deadEndSession({ window, barrier: () => barriers++, shake });
+		await session.first();
+		await session.turnAt(window - 10_000);
+		// The second retry lands just under the window and fails there too: a dead end at 199,000.
+		const deadEnd = window - 1_000;
+		await session.turnAt(deadEnd);
+		expect(session.compactSpy).toHaveBeenCalledTimes(3);
+		// The context goes on past the window in steps of 500, as a provider that cuts the input short lets it.
+		const retriedAt: number[] = [];
+		const end = deadEnd + 3 * (SPECULATION_LEAD_MIN_TOKENS + 500);
+		for (let tokens = deadEnd + 500; tokens <= end; tokens += 500) {
+			const before = [session.compactSpy.mock.calls.length, barriers, shake.mock.calls.length];
+			await session.turnAt(tokens);
+			const after = [session.compactSpy.mock.calls.length, barriers, shake.mock.calls.length];
+			// A step that retries nothing neither waits for the store nor shakes.
+			if (after[0] > before[0]) retriedAt.push(tokens);
+			else expect(after).toEqual(before);
+		}
+		expect(retriedAt).toHaveLength(3);
+		const gaps = retriedAt.map((tokens, i) => tokens - (i === 0 ? deadEnd : retriedAt[i - 1]!));
+		for (const gap of gaps) {
+			expect(gap).toBeGreaterThanOrEqual(SPECULATION_LEAD_MIN_TOKENS);
+			expect(gap).toBeLessThan(SPECULATION_LEAD_MIN_TOKENS + 500);
+		}
+	});
+
+	it("neither waits for the store nor trims before each request after a dead end", async () => {
+		let barriers = 0;
+		const shake = shakeFreeingALittle();
+		const session = deadEndSession({ barrier: () => barriers++, shake });
+		await session.first();
+		const [barriersAtDeadEnd, shakesAtDeadEnd] = [barriers, shake.mock.calls.length];
+		expect(shakesAtDeadEnd).toBeGreaterThan(0);
+		for (let turn = 1; turn <= 5; turn++) await session.turnAt(THRESHOLD + 1_000 + turn * 1_000);
+		expect(barriers - barriersAtDeadEnd).toBe(0);
+		expect(shake.mock.calls.length - shakesAtDeadEnd).toBe(0);
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+	});
+
 	/** A short conversation ending in a tool call whose result has not arrived. */
 	function appendPendingToolCall(): AssistantMessage {
 		return appendShortConversation({
@@ -1111,6 +1235,50 @@ describe("async speculative compaction", () => {
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
 	});
 
+	/** A threshold handoff pass on a `window`-token model; `trigger` undefined keeps the default trigger. */
+	async function handoffPassAt(window: number, trigger: number | undefined) {
+		model = { ...model, contextWindow: window };
+		const requested: (number | undefined)[] = [];
+		// A document as long as the request allows, as a long session's is: 64,000 tokens when nothing else bounds it.
+		const generateHandoffDocument = vi.fn<SessionMaintenanceHost["generateHandoffDocument"]>(
+			async (_focus, options) => {
+				requested.push(options.maxTokens);
+				const length = Math.min(options.maxTokens ?? Infinity, compactionModule.MAX_HANDOFF_TOKENS);
+				return `## Goal\n${" the".repeat(length - 100)}`;
+			},
+		);
+		maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["handoff"], generateHandoffDocument });
+		if (trigger === undefined) cfgCompactionThresholdPercent.override(maintenanceSettings, -1);
+		else cfgCompactionThresholdTokens.override(maintenanceSettings, trigger);
+		cfgCompactionKeepRecentTokens.override(maintenanceSettings, 20_000);
+		await runThreshold(
+			(trigger ?? compactionModule.resolveThresholdTokens(window, compactionModule.DEFAULT_COMPACTION_SETTINGS)) +
+				1_000,
+		);
+		const entry = lastCompaction();
+		if (entry?.type !== "compaction") throw new Error("Expected the handoff to commit");
+		return { requested, entry };
+	}
+
+	it("gives a handoff on a low trigger over a large window only the room the recovery band leaves", async () => {
+		const trigger = 80_000;
+		const { requested, entry } = await handoffPassAt(1_000_000, trigger);
+		expect(requested).toHaveLength(1);
+		expect(requested[0]).toBeGreaterThanOrEqual(compactionModule.MAX_SUMMARY_TOKENS);
+		expect(entry.method).toBe("handoff");
+		expect(entry.tokensAfter).toBeLessThanOrEqual(0.8 * trigger);
+	});
+
+	it.each([400_000, 1_000_000])(
+		"leaves a handoff its full cap at the default trigger on a %d-token window",
+		async window => {
+			const { requested, entry } = await handoffPassAt(window, undefined);
+			expect(requested).toHaveLength(1);
+			expect(requested[0]).toBeGreaterThanOrEqual(compactionModule.MAX_HANDOFF_TOKENS);
+			expect(entry.method).toBe("handoff");
+		},
+	);
+
 	describe("handoff speculation", () => {
 		let generateHandoffDocument: Mock<() => Promise<string>>;
 
@@ -1262,6 +1430,26 @@ describe("async speculative compaction", () => {
 			await runThreshold(THRESHOLD + 2_000);
 			expect(lastCompaction()?.method).toBe("handoff");
 			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
+		});
+
+		it("sends a handoff that failed for good again once the context grew well past the failure", async () => {
+			generateHandoffDocument.mockRejectedValueOnce(
+				new Error("Handoff generation failed: model output ended incomplete (stopReason: length)"),
+			);
+			const shake = shakeFreeingALittle();
+			maintenance = createMaintenance({ methodOrder: ["handoff", "shake"], generateHandoffDocument, shake });
+
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			// Close to the failure, the threshold pass skips the handoff for shake, which frees nothing.
+			await runThreshold(THRESHOLD + 2_000);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalled();
+			// A quarter of the ceiling past the failure, the handoff gets another try and commits.
+			await runThreshold(THRESHOLD + 1_000 + THRESHOLD / 4 + 1_000);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()?.method).toBe("handoff");
 		});
 	});
 

@@ -38,6 +38,7 @@ import {
 	effectiveReserveTokens,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
+	MAX_SUMMARY_TOKENS,
 	NativeCompactionError,
 	planProgressiveShake,
 	prepareCompaction,
@@ -568,6 +569,14 @@ interface SpeculationRun {
 
 const NO_METHODS: ReadonlySet<CompactionMethod> = new Set();
 
+/**
+ * Share of the compaction ceiling the context must grow past a failed pass (or a speculation that failed for
+ * good) before automatic compaction tries every configured method again. Below it the same methods would fail
+ * the same way; past it the summary has a new history to work from, and without a retry a session whose first
+ * summary failed never compacts again until it reaches its window.
+ */
+const COMPACTION_RETRY_GROWTH = 0.25;
+
 /** Summary output a bridge compaction is priced at (measured remote summaries run ~3–5k tokens). */
 const BRIDGE_SUMMARY_TOKENS = 5_000;
 
@@ -999,10 +1008,13 @@ export class SessionMaintenance {
 	#autoCompactionAbortController: AbortController | undefined;
 	/**
 	 * {@link #compactionKey} of the last threshold pass that could not get context under the ceiling. While it still
-	 * matches, only the end of a turn or a request the model rejects as too long starts another full pass. A
-	 * configured `shake` still runs at every step: it is local, and skips itself while there is too little to remove.
+	 * matches, a mid-run step runs no pass at all, and only the end of a turn, a request the model rejects as too
+	 * long, or a context grown {@link COMPACTION_RETRY_GROWTH} of the ceiling past {@link #failedCompactionTokens}
+	 * starts another full pass.
 	 */
 	#failedCompactionKey: string | undefined;
+	/** Context tokens the failed pass of {@link #failedCompactionKey} left. */
+	#failedCompactionTokens = 0;
 	/** Bumped by whatever makes another pass worthwhile; part of {@link #compactionKey}. */
 	#compactionEpoch = 0;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
@@ -1014,11 +1026,12 @@ export class SessionMaintenance {
 	 * again (a native request's exhausted output budget, tool call or refusal, a
 	 * `compaction.remoteEndpoint` rejection such as a 404 for a model it does
 	 * not serve, an unusable or timed-out handoff document), with the
-	 * {@link #speculationKey} of the session and model they failed on. Until a
-	 * compaction commits, speculation does not re-send the request and the
-	 * threshold pass falls back to the next method instead.
+	 * {@link #speculationKey} of the session and model they failed on and the context tokens of the latest
+	 * failure. Until a compaction commits, or the context grows {@link COMPACTION_RETRY_GROWTH} of the ceiling
+	 * past that failure, speculation does not re-send the request and the threshold pass falls back to the next
+	 * method instead.
 	 */
-	#failedSpeculations: { key: string; methods: Set<CompactionMethod> } | undefined;
+	#failedSpeculations: { key: string; methods: Set<CompactionMethod>; tokens: number } | undefined;
 	#skipPostTurnMaintenanceAssistantTimestamp: number | undefined;
 	/**
 	 * Consecutive no-progress `response.incomplete` (length-stop) recoveries in
@@ -2457,6 +2470,7 @@ export class SessionMaintenance {
 					model: (held && (await this.#withKey(held))) ?? activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
+					maxTokens: this.#handoffRoom(preparation),
 				});
 				if (document === undefined) throw new Error("Handoff generation returned no document");
 				({ summary, details } = handoffSummaryFromDocument(document, preparation));
@@ -3297,6 +3311,7 @@ export class SessionMaintenance {
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
+		this.#expireCompactionFailures(contextTokens, contextWindow);
 		if (this.#compactionFailed()) {
 			if (contextTokens > COMPACTION_RECOVERY_BAND * resolveThresholdTokens(contextWindow, settings)) return;
 			this.clearCompactionFailure();
@@ -3384,8 +3399,11 @@ export class SessionMaintenance {
 						AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
 					))
 			) {
-				if (this.#failedSpeculations?.key !== key) this.#failedSpeculations = { key, methods: new Set() };
+				if (this.#failedSpeculations?.key !== key) {
+					this.#failedSpeculations = { key, methods: new Set(), tokens: contextTokens };
+				}
 				this.#failedSpeculations.methods.add(method);
+				this.#failedSpeculations.tokens = contextTokens;
 			}
 		});
 		return run;
@@ -3466,6 +3484,44 @@ export class SessionMaintenance {
 	#failedSpeculationMethods(model: Model): ReadonlySet<CompactionMethod> {
 		const failed = this.#failedSpeculations;
 		return failed?.key === this.#speculationKey(model) ? failed.methods : NO_METHODS;
+	}
+
+	/**
+	 * Once the context has grown {@link COMPACTION_RETRY_GROWTH} of the ceiling past a failed pass or a speculation
+	 * that failed for good, forget those failures: every configured method gets another try on the larger context.
+	 * Where that lies past the window (the default trigger leaves less than a quarter of itself above it below a
+	 * window of about 860k), the try comes halfway from the failure to the window instead, but no nearer the failure
+	 * than {@link SPECULATION_LEAD_MIN_TOKENS} (or the quarter, when that is less): a pass that failed at or past the
+	 * window is not tried again at every step.
+	 */
+	#expireCompactionFailures(contextTokens: number, contextWindow: number): void {
+		if (contextWindow <= 0 || !Number.isFinite(contextTokens)) return;
+		const growth = Math.ceil(
+			COMPACTION_RETRY_GROWTH * resolveThresholdTokens(contextWindow, this.#compactionSettings),
+		);
+		const grownPast = (failedAt: number) =>
+			contextTokens >=
+			failedAt +
+				Math.max(
+					1,
+					Math.min(growth, Math.max(SPECULATION_LEAD_MIN_TOKENS, Math.floor((contextWindow - failedAt) / 2))),
+				);
+		const speculations = this.#failedSpeculations;
+		if (speculations && grownPast(speculations.tokens)) {
+			logger.debug("Retrying compaction methods whose speculation failed: the context grew past the failure", {
+				methods: [...speculations.methods],
+				failedAtTokens: speculations.tokens,
+				contextTokens,
+			});
+			this.#failedSpeculations = undefined;
+		}
+		if (this.#compactionFailed() && grownPast(this.#failedCompactionTokens)) {
+			logger.debug("Retrying every compaction method: the context grew past the failed pass", {
+				failedAtTokens: this.#failedCompactionTokens,
+				contextTokens,
+			});
+			this.clearCompactionFailure();
+		}
 	}
 
 	/**
@@ -3570,6 +3626,7 @@ export class SessionMaintenance {
 					...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
 					onAttempt,
 					silence: run.silence,
+					maxTokens: this.#handoffRoom(preparation),
 				}),
 			);
 			if (!document) throw new Error("Speculative handoff returned no usable document");
@@ -4184,6 +4241,8 @@ export class SessionMaintenance {
 		if (!shouldCompact(tokens, contextWindow, settings)) return { ...result, automaticContinuationBlocked: false };
 		const ceiling = resolveThresholdTokens(contextWindow, settings);
 		this.#failedCompactionKey = key;
+		// Growth is measured from the pass that first failed, not from the turn-end passes that fail again after it.
+		if (!alreadyShown) this.#failedCompactionTokens = tokens;
 		if (alreadyShown) return result;
 		logger.warn("Automatic compaction failed to get context under the ceiling; continuing", {
 			model: `${this.#model?.provider}/${this.#model?.id}`,
@@ -4597,6 +4656,7 @@ export class SessionMaintenance {
 				coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage),
 				this.#estimateStoredContextTokens(),
 			);
+		this.#expireCompactionFailures(contextTokens, contextWindow);
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
 		// the threshold says. One still summarizing leaves this turn on the old, still warm, context.
 		if (this.#speculation?.bridge && this.#speculation.armed && !this.#compactionFailed()) {
@@ -4625,11 +4685,13 @@ export class SessionMaintenance {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
-		const shakeOnly = this.#compactionFailed();
-		if (shakeOnly && !resolveCompactionMethodOrder(compactionSettings.methodOrder).includes("shake")) return;
+		// After a pass that could not get under the ceiling, a pass before every request only repeats it: the same
+		// summary fails again, and a shake frees a few thousand tokens for a rewrite of the whole prompt cache, with
+		// a store wait first. The next one waits for the end of the turn or for the context to grow well past it.
+		if (this.#compactionFailed()) return;
 		// Grace band: keep the tool loop moving while a background speculation
 		// (live or started here) produces the summary. Deferred boundaries never await the journal.
-		if (!shakeOnly && this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
+		if (this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
 			logger.debug("Mid-run threshold deferred to speculative compaction", {
 				contextTokens,
 				contextWindow,
@@ -4661,7 +4723,6 @@ export class SessionMaintenance {
 			triggerContextTokens: contextTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
-			...(shakeOnly && { methodsOverride: ["shake"] }),
 		});
 		if (signal?.aborted) return;
 		this.#replaceActiveMessages(activeMessages);
@@ -6120,6 +6181,33 @@ export class SessionMaintenance {
 			this.#tokenizer.countMessage(summaryMessage);
 		tokens += this.#tokenizer.countMessages(preparation.recentMessages, options);
 		return tokens;
+	}
+
+	/**
+	 * Most output a handoff document may take: what the recovery band leaves once the compacted context holds
+	 * `preparation`'s kept tail and its framing, and never less than a history summary may take
+	 * ({@link MAX_SUMMARY_TOKENS}). `prepareCompaction` sizes the tail for a summary no larger than the reserve
+	 * floor, while a handoff may run to 64,000 tokens: on a low trigger over a large window a document that long
+	 * would land the compacted context over the band, or over the trigger.
+	 *
+	 * An estimate from what the preparation holds (the system prompt and tools, the kept messages and an empty
+	 * summary's wrapper), with no build of the compacted context: that build walks the whole model branch, which on a
+	 * session of some 380,000 entries held the thread 90 to 160 ms before each handoff request. The floor and the
+	 * recovery check after the commit take what the estimate misses.
+	 */
+	#handoffRoom(preparation: CompactionPreparation): number | undefined {
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		if (contextWindow <= 0) return undefined;
+		const band = Math.floor(
+			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
+		);
+		const wrapper = createCompactionSummaryMessage("", preparation.tokensBefore, new Date(0).toISOString(), {
+			method: "handoff",
+		});
+		const framing =
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) +
+			this.#countProjectedMessages([wrapper, ...preparation.recentMessages]);
+		return Math.max(MAX_SUMMARY_TOKENS, band - framing);
 	}
 
 	/**
@@ -7592,6 +7680,10 @@ export class SessionMaintenance {
 
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
 			if (deadEnd) return deadEnd;
+			// A method whose speculation failed for good gets another try once the context grew well past it.
+			if (options.triggerContextTokens !== undefined) {
+				this.#expireCompactionFailures(options.triggerContextTokens, this.#model?.contextWindow ?? 0);
+			}
 		}
 		if (this.#usesExperimentalContextManagement()) {
 			return await this.#runExperimentalContextRollover(reason, willRetry, options);
@@ -8180,6 +8272,7 @@ export class SessionMaintenance {
 				const held = this.#heldHandoffModel(AUTO_HANDOFF_THRESHOLD_FOCUS);
 				const model = (held && (await this.#withKey(held))) ?? this.#model;
 				if (!model) throw new Error("No model selected for handoff");
+				const maxTokens = this.#handoffRoom(preparation);
 				handoffDocument = await silence.bound(autoCompactionSignal, signal =>
 					this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 						model,
@@ -8187,6 +8280,7 @@ export class SessionMaintenance {
 						betweenTurns,
 						signal,
 						silence,
+						maxTokens,
 					}),
 				);
 				if (autoCompactionSignal.aborted) {
