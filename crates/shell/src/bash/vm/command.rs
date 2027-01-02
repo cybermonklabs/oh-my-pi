@@ -309,6 +309,18 @@ pub fn exec(
 				s.stage = Stage::Finish;
 			},
 			Stage::Redirect => {
+				// zsh looks a word after `builtin` up before it opens
+				// anything ([`zsh_builtin_miss`]).
+				if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+					&& let Some(name) = zsh_builtin_miss(k, cx, vp)
+				{
+					let diag = zsh_no_such_builtin(k, cx, vp, &name);
+					k.diag(cx, vp, line, diag);
+					let s = st(vp);
+					s.status = 1;
+					s.stage = Stage::Finish;
+					continue;
+				}
 				// A take-in builtin (`jobs`, `fg`, `bg`, `disown`) resolves its
 				// job states ([`take_in_before_redirect`]) before its
 				// redirections are applied: a snapshot while it waits for the
@@ -1780,6 +1792,149 @@ fn zsh_precommands(vp: &mut Vproc) {
 	}
 }
 
+/// zsh `execcmd_exec`'s precommand walk (exec.c): a word after `builtin`
+/// that names no enabled builtin, an option word such as `--` included,
+/// warns and returns before the command's redirections are opened. The
+/// walk takes zsh's `BINF_PREFIX` builtins in turn: `-` and `noglob`;
+/// `builtin`, after which the next word is looked up among the builtins
+/// alone; `command`, which ends the walk unless `POSIX_BUILTINS` is set;
+/// `exec`, whose option words (`-a NAME`, `-c`, `-l`, up to `--`) zsh also
+/// takes after each later modifier. The NAME, or None for any other
+/// command.
+fn zsh_builtin_miss(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<BString> {
+	// Most commands start with no modifier: no lookup for them.
+	let first = st(vp)
+		.argv
+		.iter()
+		.position(|w| !matches!(w.as_slice(), b"-" | b"noglob"))?;
+	if !matches!(st(vp).argv[first].as_slice(), b"builtin" | b"command" | b"exec") {
+		return None;
+	}
+	let argv = st(vp).argv.clone();
+	let mode = exec::mode_of(vp);
+	let posix = state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false);
+	let (mut builtin, mut command, mut exec) = (false, false, false);
+	let mut at = 0;
+	loop {
+		let word = argv.get(at)?;
+		if posix && exec {
+			return None;
+		}
+		let modifier =
+			matches!(word.as_slice(), b"-" | b"noglob" | b"builtin" | b"command" | b"exec");
+		// A word that is no modifier ends the walk; so does a function of
+		// the name, which runs (zsh looks functions up unless `builtin` or
+		// `command` came before).
+		if !builtin
+			&& (!modifier
+				|| (!command
+					&& !matches!(state::record(cx.store, vp, Key::Func(BStr::new(word))), Ok(None))))
+		{
+			return None;
+		}
+		let id = match word.as_slice() {
+			b"-" | b"noglob" => None,
+			_ => {
+				let via = if builtin { Via::Builtin } else { Via::Plain };
+				let rctx = ResolveCtx { has_slash: names_path(k, word), via };
+				match resolve(k, cx, vp, word, mode, rctx) {
+					Ok(Resolved::Intrinsic(
+						id @ (IntrinsicId::Builtin | IntrinsicId::Command | IntrinsicId::Exec),
+					)) => Some(id),
+					Ok(Resolved::Intrinsic(_)) | Err(_) => return None,
+					Ok(_) => return builtin.then(|| word.clone()),
+				}
+			},
+		};
+		builtin = id == Some(IntrinsicId::Builtin);
+		command = id == Some(IntrinsicId::Command);
+		exec |= id == Some(IntrinsicId::Exec);
+		at += 1;
+		if command {
+			if !posix {
+				return None;
+			}
+			at = zsh_command_options(&argv, at)?;
+		} else if exec {
+			at = zsh_exec_options(&argv, at)?;
+		}
+	}
+}
+
+/// zsh's options of the `command` modifier at `argv[at..]`: a lone `-p`
+/// (then `--`) drops out. The index of the next word, or None when the
+/// options leave `command` to run (`-v`, `-V`, any other option, or more
+/// than one option word).
+fn zsh_command_options(argv: &[BString], at: usize) -> Option<usize> {
+	let mut i = at;
+	while let Some(w) = argv.get(i)
+		&& w.len() > 1
+		&& w[0] == b'-'
+		&& w.as_slice() != b"--"
+	{
+		if w[1..].iter().any(|&c| c != b'p') {
+			return None;
+		}
+		i += 1;
+	}
+	if i > at + 1 {
+		return None;
+	}
+	Some(if argv.get(i).is_some_and(|w| w.as_slice() == b"--") {
+		i + 1
+	} else {
+		i
+	})
+}
+
+/// zsh's options of the `exec` modifier at `argv[at..]`: words of two or
+/// more characters starting with `-`, up to `--`; `-a` takes the next
+/// word unless a name follows it in the same word. The index of the next
+/// word, or None where zsh reports an error (an unknown flag, no command).
+fn zsh_exec_options(argv: &[BString], at: usize) -> Option<usize> {
+	let mut i = at;
+	while let Some(w) = argv.get(i)
+		&& w.len() > 1
+		&& w[0] == b'-'
+	{
+		argv.get(i + 1)?;
+		i += 1;
+		if w.as_slice() == b"--" {
+			break;
+		}
+		for (j, &c) in w.iter().enumerate().skip(1) {
+			match c {
+				b'a' if j + 1 < w.len() => break,
+				b'a' => {
+					argv.get(i + 1)?;
+					i += 1;
+				},
+				b'c' | b'l' => {},
+				_ => return None,
+			}
+		}
+	}
+	Some(i)
+}
+
+/// zsh's warning for a word after `builtin` that names no builtin
+/// (`zwarn`: no command name), a disabled builtin included. `zerrmsg`
+/// shows the word as `nicezputs` does: by the locale alone, with the
+/// bytes above 0x7f as they are under `PRINT_EIGHT_BIT`.
+fn zsh_no_such_builtin(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> Diag {
+	use super::builtins::zsh_quote::{Charset, niceformat};
+	let cs = Charset {
+		utf8:         super::locale::is_utf8(k, cx.store, vp),
+		print_eight:  state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Printeightbit)
+			.unwrap_or(false),
+		bang:         0,
+		bang_special: false,
+	};
+	let mut msg = b"no such builtin: ".to_vec();
+	msg.extend_from_slice(&niceformat(name, false, cs));
+	Diag::Warning { msg: msg.into() }
+}
+
 /// zsh `execcmd`'s `AUTO_RESUME`: a command of one word that starts the
 /// text of a job runs `fg WORD`.
 fn zsh_autoresume(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
@@ -2380,10 +2535,30 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					}
 					via = Via::Builtin;
 				},
+				// zsh's `-` and `noglob` are builtins too (precommand
+				// modifiers): after `builtin` the next word is an ordinary
+				// command again (`execcmd_exec`).
+				_ if zsh
+					&& via == Via::Builtin
+					&& argv.len() > 1
+					&& matches!(argv[0].as_slice(), b"-" | b"noglob") =>
+				{
+					if argv[0].as_slice() == b"-" {
+						exec_as.get_or_insert_with(Box::default).login = true;
+					}
+					argv.remove(0);
+					shift_arrayref(arrayref);
+					via = Via::Plain;
+				},
 				_ if via == Via::Builtin && !matches!(resolved, Resolved::Intrinsic(_)) => {
 					let name = argv[0].clone();
 					let line = line_of(vp, op.node);
-					k.diag(cx, vp, line, Diag::NotABuiltin { name }.by("builtin"));
+					let diag = if zsh {
+						zsh_no_such_builtin(k, cx, vp, &name)
+					} else {
+						Diag::NotABuiltin { name }.by("builtin")
+					};
+					k.diag(cx, vp, line, diag);
 					let s = st(vp);
 					s.status = 1;
 					s.stage = Stage::Finish;
@@ -2790,9 +2965,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		},
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
 			// bash's `exec`: a nonempty name not found that is a directory
-			// "cannot execute" (126); an empty name never names the cwd.
+			// "cannot execute" (126); an empty name never names the cwd. zsh
+			// looks a name with no slash up in the path alone.
 			let name = argv0(vp);
-			let dir = !name.is_empty() && {
+			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+			let dir = !name.is_empty() && (!zsh || name.contains(&b'/')) && {
 				let path = absolute(&vp.cwd, &name);
 				match command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
 					Err(key) => return Some(Flow::Block(key)),
@@ -2816,12 +2993,17 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				exec_failed(k, cx, vp);
 				return None;
 			}
-			let (msg, status) = if dir {
-				(format!("{name}: cannot execute: Is a directory"), 126)
+			// zsh's `exec`, `exec -l` and `-` report a name not found as
+			// any other command does (`execute`: "command not found").
+			let (diag, status) = if dir {
+				let msg = format!("{name}: cannot execute: Is a directory");
+				(Diag::Usage { msg: msg.into() }.by("exec"), 126)
+			} else if zsh {
+				(Diag::CommandNotFound { name }, 127)
 			} else {
-				(format!("{name}: not found"), 127)
+				(Diag::Usage { msg: format!("{name}: not found").into() }.by("exec"), 127)
 			};
-			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() }.by("exec"));
+			k.diag(cx, vp, line, diag);
 			let s = st(vp);
 			s.status = status;
 			s.stage = Stage::Output;

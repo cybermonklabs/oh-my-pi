@@ -136,8 +136,9 @@ const fn is_cond_binary_op(s: &[u8]) -> bool {
 enum Res {
 	/// A zsh condition status (0 true, 1 false, 2 error, 3 bad option).
 	St(i32),
-	/// A zsh `zerr` (a math or parameter error): the command is abandoned.
-	Zerr(Diag),
+	/// A zsh `zerr` (a math or parameter error) and the condition's
+	/// status: the command is abandoned.
+	Zerr(Diag, i32),
 }
 
 /// zsh `zwarnnam(fromtest, …)`: under the builtin's name for `test`/`[`,
@@ -292,8 +293,11 @@ fn module_cond(
 		n >= min && max.is_none_or(|max| n <= max)
 	};
 	let bare = name.get(1..).unwrap_or_default();
+	// A `zerr` of an autoload (`invalid module name`): `getconddef` finds
+	// no condition, and `evalcond` returns 2 (its `unknown condition`
+	// muted by the error).
 	match conddef(ctx, bare, infix)? {
-		Err(d) => return Ok(Res::Zerr(d)),
+		Err(d) => return Ok(Res::Zerr(d, 2)),
 		Ok(Some(module)) => {
 			if !infix && !fits(bare) {
 				warn(ctx, fromtest, unknown(&name));
@@ -306,13 +310,13 @@ fn module_cond(
 	if regex {
 		// The standard regex condition is missing: a hard error.
 		let d = Diag::Usage { msg: format!("{} not available for regex", name.as_bstr()).into() };
-		return Ok(Res::Zerr(if fromtest { d.by(ctx.name) } else { d }));
+		return Ok(Res::Zerr(if fromtest { d.by(ctx.name) } else { d }, 2));
 	}
 	if let Some(first) = args.first()
 		&& let Some(cond) = first.strip_prefix(b"-")
 	{
 		match conddef(ctx, cond, false)? {
-			Err(d) => return Ok(Res::Zerr(d)),
+			Err(d) => return Ok(Res::Zerr(d, 2)),
 			Ok(Some(module)) => {
 				if !fits(cond) {
 					warn(ctx, fromtest, unknown(&name));
@@ -354,7 +358,7 @@ fn run_module_cond(
 	};
 	Ok(match r {
 		Ok(b) => Res::St(i32::from(!b)),
-		Err(d) => Res::Zerr(d),
+		Err(d) => Res::Zerr(d, 1),
 	})
 }
 
@@ -384,7 +388,7 @@ fn pattern_match(
 			warn(ctx, fromtest, d);
 			Res::St(2)
 		},
-		Err(d) => Res::Zerr(d),
+		Err(d) => Res::Zerr(d, 1),
 	})
 }
 
@@ -433,7 +437,7 @@ fn primary(
 				let v = with_ex(ctx, |ex| Ok((arith::matheval(ex, &lt)?, arith::matheval(ex, &rt)?)))?;
 				match v {
 					Ok(v) => v,
-					Err(d) => return Ok(Res::Zerr(d)),
+					Err(d) => return Ok(Res::Zerr(d, 1)),
 				}
 			};
 			if let (Number::Int(a), Number::Int(b)) = (a, b) {
@@ -523,14 +527,14 @@ fn primary(
 					let name = l.to_vec();
 					match with_ex(ctx, |ex| subscript::issetvar(ex, &name))? {
 						Ok(b) => st(b),
-						Err(d) => Ok(Res::Zerr(d)),
+						Err(d) => Ok(Res::Zerr(d, 1)),
 					}
 				},
 				b't' => {
 					let text = tok::metafy(l);
 					let fd = match with_ex(ctx, |ex| arith::mathevali(ex, &text))? {
 						Ok(fd) => fd,
-						Err(d) => return Ok(Res::Zerr(d)),
+						Err(d) => return Ok(Res::Zerr(d, 1)),
 					};
 					st(i32::try_from(fd)
 						.ok()
@@ -830,10 +834,10 @@ fn eval_primary(
 				// unchanged, so it is final here.
 				return if s == 2 { Flow::Discard(2) } else { Flow::Next };
 			},
-			Ok(Res::Zerr(d)) => {
+			Ok(Res::Zerr(d, s)) => {
 				report(k, cx, vp, line, chunks);
 				k.diag(cx, vp, line, d);
-				return Flow::Discard(1);
+				return Flow::Discard(s);
 			},
 			Err(Need::Probe(p)) => match probe::perform(k, cx, vp, &mut sc, &p) {
 				Ok(_) => park(vp, sc),
@@ -1279,9 +1283,9 @@ pub fn test(ctx: &mut Ctx<'_, '_>, args: &[BString], bracket: bool) -> R {
 	}
 	match evalcond(ctx, &node)? {
 		Res::St(s) => done(if s < 2 && sense { 1 - s } else { s }),
-		Res::Zerr(d) => {
+		Res::Zerr(d, s) => {
 			ctx.diag(d);
-			Ok(Outcome { status: 1, control: crate::bash::vm::builtins::Control::DiscardAll })
+			Ok(Outcome { status: s, control: crate::bash::vm::builtins::Control::DiscardAll })
 		},
 	}
 }

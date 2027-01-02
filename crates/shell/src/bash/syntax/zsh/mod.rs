@@ -18,7 +18,7 @@ pub use self::{
 		CS_MATH, CS_MATHSUBST, CS_PIPE, CS_QUOTE, CS_REPEAT, CS_SELECT, CS_SUBSH, CS_UNTIL, CS_WHILE,
 		IN_MATH, LEXFLAGS_ACTIVE, LEXFLAGS_COMMENTS_KEEP, LEXFLAGS_COMMENTS_STRIP, LEXFLAGS_NEWLINE,
 		LEXFLAGS_ZLE, T as LexTok, ZleLex, ZleWords, bufferwords, bufferwords_zle, cmdname,
-		ctxtlex_ends, ident_end, iident, isident, mb_metacharlenconv, parse_subscript,
+		ctxtlex_ends, ident_end, iident, isident, iswalnum, mb_metacharlenconv, parse_subscript,
 		parse_subst_string, parsestr, skipparens, tokstring, zle_curcmd,
 	},
 	text::{

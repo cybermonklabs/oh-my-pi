@@ -9,14 +9,21 @@ use crate::{
 
 /// Run `src` in zsh mode on `host` and return `(stdout, stderr, status)`.
 fn zsh_on(host: FakeHost, src: &str) -> (String, String, i32) {
+	let (out, err, status) = zsh_raw_on(host, src);
+	(String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned(), status)
+}
+
+/// [`zsh_on`] with the output bytes as they are.
+fn zsh_raw_on(host: FakeHost, src: &str) -> (Vec<u8>, Vec<u8>, i32) {
 	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
 	let mut rig = Rig::new(host, init);
 	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
-	(
-		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
-		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
-		status,
-	)
+	(rig.host.stdout.bytes(), rig.host.stderr.bytes(), status)
+}
+
+/// [`zsh`] with the output bytes as they are.
+fn zsh_raw(src: &str) -> (Vec<u8>, Vec<u8>, i32) {
+	zsh_raw_on(FakeHost::new(), src)
 }
 
 /// Run `src` in zsh mode on a fresh [`FakeHost`].

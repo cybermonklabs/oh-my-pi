@@ -809,6 +809,10 @@ fn zsh_message(diag: &Diag, utf8: bool, out: &mut Vec<u8>) {
 			out.extend_from_slice(b": parameter not set");
 		},
 		Diag::BadSubst { .. } => out.extend_from_slice(b"bad substitution"),
+		// zsh-dialect warnings carry text already as zsh prints it
+		// (`nicezputs` output, raw bytes above 0x7f under
+		// `PRINT_EIGHT_BIT`): no conversion.
+		Diag::Warning { msg } => out.extend_from_slice(msg),
 		_ => write!(out, "{diag}").expect("writing to a Vec cannot fail"),
 	}
 }

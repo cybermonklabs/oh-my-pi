@@ -64,6 +64,9 @@ pub struct PmFlags(pub u32);
 impl PmFlags {
 	/// `PM_ARRAY`.
 	pub const ARRAY: Self = Self(1);
+	/// `PM_AUTOLOAD`: an autoload stub whose module did not load; its
+	/// value is the module it loads.
+	pub const AUTOLOAD: Self = Self(1 << 26);
 	/// `PM_DECLARED`: named by `typeset` (an unset declared parameter).
 	pub const DECLARED: Self = Self(1 << 22);
 	/// `PM_EFLOAT`.
@@ -787,6 +790,30 @@ pub fn getparam_lazy(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Param>>
 	getparam_in(ex, name, Defer::Keyed)
 }
 
+/// [`getparam`] without autoloading (zsh `gethashnode2`, as `typeset`
+/// looks a name up): the autoload stub of a parameter no module of the
+/// engine defines is a [`PmFlags::AUTOLOAD`] scalar of its module.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn getparam_noload(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Param>> {
+	if specials::lookup(name).is_none()
+		&& read_var(ex, name)?.0.is_none()
+		&& let Some(module) = zsh_module::param_stub_module(ex.cx.store, ex.vp, name)?
+	{
+		return Ok(Some(stub_param(name, module)));
+	}
+	getparam(ex, name)
+}
+
+/// zsh `loadparamnode`'s stub: a [`PmFlags::AUTOLOAD`] scalar holding its
+/// module's name (what a failed load leaves).
+fn stub_param(name: &[u8], module: BString) -> Param {
+	let mut p = Param::new(name, PmFlags::SCALAR.with(PmFlags::AUTOLOAD));
+	p.value = PValue::Scalar(module);
+	p
+}
+
 /// The value of key `key` of the ordinary association `name` as stored,
 /// without reading the rest of it; `None` when the key (or the
 /// association) is absent.
@@ -846,9 +873,15 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 	// A module's parameter exists while its module provides it (and
 	// autoloads the module when it is an autoload stub).
 	let mut pstate = zsh_module::ParamState::default();
+	// The module of an autoload stub failed to load: the stub stays.
+	let mut stub = None;
 	if sp.is_some_and(|s| s.module().is_some()) {
 		match zsh_module::param_state(ex, name)? {
-			Some(s) => pstate = s,
+			Some(zsh_module::ModParam::Present(s)) => pstate = s,
+			Some(zsh_module::ModParam::Stub(module)) => {
+				sp = None;
+				stub = Some(module);
+			},
 			None => sp = None,
 		}
 	}
@@ -880,9 +913,21 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 	};
 	// An autoload stub of a parameter no module of the engine defines
 	// (`zmodload -ap`): loading its module fails to define it.
-	if sp.is_none() && attrs.is_none() && zsh_module::param_stub(ex.cx.store, ex.vp, name)? {
-		zsh_module::param_present(ex, name)?;
-		return Ok(None);
+	if sp.is_none()
+		&& attrs.is_none()
+		&& stub.is_none()
+		&& zsh_module::param_stub(ex.cx.store, ex.vp, name)?
+	{
+		match zsh_module::param_state(ex, name)? {
+			Some(zsh_module::ModParam::Stub(module)) => stub = Some(module),
+			_ => return Ok(None),
+		}
+	}
+	// zsh `loadparamnode` gives the stub a failed load leaves.
+	if let Some(module) = stub
+		&& attrs.is_none()
+	{
+		return Ok(Some(stub_param(name, module)));
 	}
 	if let Some(sp) = sp
 		&& !sp.is_plain()
@@ -1775,6 +1820,14 @@ fn store_param(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 // committed value remains an assignment even when a later tie/prompt hook
 // fails.
 fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) -> X<()> {
+	// zsh's autoload stub is the parameter itself: a scalar value is the
+	// module its next use loads; a value of another type replaces it.
+	if pm.flags.contains(PmFlags::AUTOLOAD) {
+		if let PValue::Scalar(module) = &pm.value {
+			return zsh_module::set_param_stub_module(ex, &pm.name, module);
+		}
+		zsh_module::remove_param_stub(ex, &pm.name)?;
+	}
 	if let Some(sp) = pm.special
 		&& !sp.is_plain()
 	{
@@ -2086,6 +2139,11 @@ fn create_new(ex: &mut Expander<'_, '_>, name: &[u8], flags: PmFlags) -> X<Param
 fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	if pm.flags.contains(PmFlags::READONLY) {
 		return Err(readonly(&pm.name));
+	}
+	// zsh `unsetparam_pm` of an autoload stub: the stub goes.
+	if pm.flags.contains(PmFlags::AUTOLOAD) {
+		zsh_module::remove_param_stub(ex, &pm.name)?;
+		return Ok(());
 	}
 	if let Some(sp) = pm.special
 		&& !sp.is_plain()
@@ -3157,6 +3215,11 @@ pub(super) fn assignaparam_meta(
 					let old = v.getstrvalue(ex)?;
 					val.insert(0, old);
 				}
+				// An array replaces an autoload stub (zsh: the stub is the
+				// parameter).
+				if v.pm.flags.contains(PmFlags::AUTOLOAD) {
+					zsh_module::remove_param_stub(ex, &v.pm.name)?;
+				}
 				drop_shadowing_privates(ex, &v.pm)?;
 				let scope = v.pm.scope;
 				let mut pm = create(ex, name, PmFlags::ARRAY.with(uniq))?;
@@ -3338,6 +3401,9 @@ pub(super) fn sethparam_meta(ex: &mut Expander<'_, '_>, s: &[u8], kv: Vec<Vec<u8
 			}
 			if v.pm.flags.contains(PmFlags::READONLY) {
 				return Err(readonly(s));
+			}
+			if v.pm.flags.contains(PmFlags::AUTOLOAD) {
+				zsh_module::remove_param_stub(ex, &v.pm.name)?;
 			}
 			drop_shadowing_privates(ex, &v.pm)?;
 			let scope = v.pm.scope;
@@ -3781,6 +3847,11 @@ pub fn set_flags(
 	width: u16,
 	base: u8,
 ) -> X<()> {
+	// `typeset` of an autoload stub (no value yet): its value goes to the
+	// stub ([`store_param_assignment`]); no variable, no load here.
+	if flags.contains(PmFlags::AUTOLOAD) {
+		return Ok(());
+	}
 	let Some(mut pm) = getparam(ex, name)? else {
 		createparam(ex, name, flags, width, base, Level::Dynamic);
 		return Ok(());

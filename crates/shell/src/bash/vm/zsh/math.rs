@@ -1141,7 +1141,7 @@ fn ident_end(s: &[u8], mut i: usize, wide: bool) -> usize {
 					chr <= 127 && is_ident_byte(chr)
 				},
 				Some(_) if len == 1 && c.is_ascii() => is_ident_byte(c),
-				Some(w) => char::from_u32(w).is_some_and(char::is_alphanumeric),
+				Some(w) => char::from_u32(w).is_some_and(crate::bash::syntax::zsh::iswalnum),
 			};
 			if !ok {
 				break;
