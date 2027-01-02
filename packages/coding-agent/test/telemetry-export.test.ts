@@ -113,6 +113,28 @@ it("exits promptly when the collector accepts logs but never responds", async ()
 	expect((await runProbe("./fixtures/otel-shutdown-probe.ts", { ...process.env })).code).toBe(0);
 }, 15_000);
 
+// A collector that tags spans by machine reads host.name from the resource. A process whose
+// environment names no host must still say which machine it ran on, and a host.name that the
+// environment gives (a pod template's OTEL_RESOURCE_ATTRIBUTES) must win over the detected one.
+it("names the OS hostname as host.name unless OTEL_RESOURCE_ATTRIBUTES names a host", async () => {
+	const resource = async (attributes: string) => {
+		const { code, output } = await runProbe(
+			"./otel-host-probe.ts",
+			{ ...(await cleanProbeEnv()), OTEL_RESOURCE_ATTRIBUTES: attributes },
+			true,
+		);
+		expect(code).toBe(0);
+		return JSON.parse(output ?? "") as Record<string, string>;
+	};
+	const [detected, given] = await Promise.all([
+		resource("tenant.id=acme,k8s.pod.name=pod-from-env"),
+		resource("tenant.id=acme,host.name=host-from-env"),
+	]);
+	expect(os.hostname()).not.toBe("");
+	expect(detected).toMatchObject({ "tenant.id": "acme", "k8s.pod.name": "pod-from-env", "host.name": os.hostname() });
+	expect(given).toMatchObject({ "tenant.id": "acme", "host.name": "host-from-env" });
+}, 20_000);
+
 describe("estimateProviderCost", () => {
 	// A Codex subscription request: OTel labels the provider `openai`, and the
 	// response may name a served model rather than the requested one.

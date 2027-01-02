@@ -11,6 +11,7 @@
  * family validated under Bun by the real-export tests; the 1.x OTLP line
  * deadlocks when its `req.on("close")` handler fires after a successful export.
  */
+import * as os from "node:os";
 import type {
 	AgentRunCoverage,
 	AgentRunSummary,
@@ -185,9 +186,9 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 	withOmpOtelEnv(() => {
 		// `envDetector` parses OTEL_RESOURCE_ATTRIBUTES (percent-decoded, per spec) and
 		// OTEL_SERVICE_NAME; merged last so both take precedence over the fallback
-		// service.name — with OTEL_SERVICE_NAME still winning service.name inside the
-		// detector itself.
-		const resource = resourceFromAttributes({ "service.name": SERVICE_NAME }).merge(
+		// service.name and host.name — with OTEL_SERVICE_NAME still winning service.name
+		// inside the detector itself.
+		const resource = resourceFromAttributes({ "service.name": SERVICE_NAME, ...hostAttributes() }).merge(
 			detectResources({ detectors: [envDetector] }),
 		);
 
@@ -254,6 +255,17 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 			logger.warn("OTLP export did not finish before process exit", { timeoutMs: SHUTDOWN_EXPORT_BUDGET_MS });
 		}
 	});
+}
+
+/**
+ * `host.name` from the OS hostname, so a span says which machine it ran on when
+ * OTEL_RESOURCE_ATTRIBUTES names none. Only the name: OTel's `hostDetector` would
+ * also read a machine id for `host.id` at every start (spawning `ioreg` on macOS,
+ * a registry query on Windows).
+ */
+function hostAttributes(): Attributes {
+	const name = os.hostname();
+	return name ? { "host.name": name } : {};
 }
 
 class AgentMetricRecorder {
