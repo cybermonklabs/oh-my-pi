@@ -5135,7 +5135,7 @@ impl Shell {
 			exec::release_externals(&mut self.procs[i]);
 			self.end_with(cx, i, None, 0, false);
 		}
-		self.procs.iter().any(|p| p.has_work())
+		self.procs.iter().any(|p| p.has_work() && !p.stopped)
 	}
 
 	/// Whether a vproc started since the last step has not had its first
