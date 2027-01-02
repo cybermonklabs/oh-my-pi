@@ -696,7 +696,7 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 		out.push(b'\n');
 		return out;
 	}
-	let hidden_line = site.interactive || (site.line == 0 && by_error_prolog(diag));
+	let hidden_line = false || (site.line == 0 && by_error_prolog(diag));
 	if (syntax && site.prompt) || (!syntax && hidden_line) {
 		out.extend_from_slice(b": ");
 		message(diag, site.utf8, &mut out);
