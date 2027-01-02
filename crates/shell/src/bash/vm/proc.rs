@@ -2058,7 +2058,7 @@ impl Vproc {
 				// A zsh pipeline's forked stages: the last process of its job is
 				// the one its last stage forked, once that one ended, though a
 				// stage before it ends later.
-				let last = pipeline.and_then(|p| p.stage_forked).unwrap_or(status);
+				let last = status;
 				ended = (sc.children.last().map(|&(v, _)| v) == Some(vpid)).then_some(last);
 				stage = i.checked_sub(1);
 				break;
