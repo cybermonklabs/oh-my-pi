@@ -34,7 +34,7 @@ use crate::bash::{
 	vm::{
 		exec::Jump,
 		expand::Expander,
-		proc::{Probe, ProbeResult, Vproc},
+		proc::{OnLimit, Probe, ProbeResult, Vproc},
 		zsh::{
 			params::{self, PValue},
 			terminfo_db::{self, TermEnv, TermInfo},
@@ -967,6 +967,8 @@ impl Reader {
 			squeeze_nul: false,
 			escapes: None,
 			span_parts: false,
+			on_limit: OnLimit::Drain,
+			refused: false,
 		};
 		self.part += 1;
 		Ok(match ctx.probe(p)? {

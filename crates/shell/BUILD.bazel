@@ -110,8 +110,9 @@ rust_binary(
 )
 
 # obash with omp-shell's test-support feature: it publishes its engine's work
-# counts (PI_SHELL_WORK), which :obash, the product build, does not. Only
-# zle_pty_test's ctrl_c test runs it.
+# counts (PI_SHELL_WORK) and takes its input limit from PI_SHELL_INPUT_LIMIT,
+# which :obash, the product build, does not. zle_pty_test's ctrl_c test and
+# the rows past the input limit (tests/obash_support) run it.
 rust_binary(
     name = "obash_test_support",
     testonly = True,
@@ -208,7 +209,12 @@ rust_test(
 # no such main.rs), such as tests/*_support and tests/zsh_oracle. Many start
 # obash: Cargo and these targets name its runtime path in CARGO_BIN_EXE_obash
 # (test `env`, not `rustc_env`: the shared executable helper reads it when the
-# test runs and makes the runfiles-relative path absolute).
+# test runs and makes the runfiles-relative path absolute). These targets also
+# name :obash_test_support in CARGO_BIN_EXE_obash_test_support, for the tests
+# that need omp-shell's test-support feature in obash: the rows past the input
+# limit run it at a small limit (tests/obash_support, PI_SHELL_INPUT_LIMIT),
+# and zle_pty.rs's ctrl_c test reads the counts it publishes. Cargo builds one
+# obash, with the workspace's features, which on Linux include test-support.
 # The integration suite and its long-running targets pass the same attributes
 # by name: Bazel does not permit **kwargs in BUILD files.
 _INTEGRATION_SHARED_SRCS = glob(
@@ -219,11 +225,17 @@ _INTEGRATION_SHARED_SRCS = glob(
 _INTEGRATION_DATA = glob([
     "src/testkit/fixtures/**",
     "tests/fixtures/**",
-]) + [":obash"]
+]) + [
+    ":obash",
+    ":obash_test_support",
+]
 
 _INTEGRATION_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True)
 
-_INTEGRATION_ENV = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"}
+_INTEGRATION_ENV = {
+    "CARGO_BIN_EXE_obash": "$(rootpath :obash)",
+    "CARGO_BIN_EXE_obash_test_support": "$(rootpath :obash_test_support)",
+}
 
 _INTEGRATION_RUSTC_FLAGS = select({
     # As shell_test: the engine runs in some of these test processes.
@@ -323,8 +335,9 @@ rust_test(
 # zle_pty.rs's ctrl_c test needs omp-shell's test-support feature: the library through
 # :shell_test_support, the test crate's own feature for its check that the
 # feature is on, and obash through :obash_test_support (the counts it reads
-# exist only there), which only that test runs, from its own variable. The
-# file's other tests run :obash, the product build, as the suite's do.
+# exist only there), which only that test runs, from its own variable
+# (_INTEGRATION_ENV). The file's other tests run :obash, the product build, as
+# the suite's do.
 rust_test(
     name = "shell_integration_tests_tests/zle_pty_test",
     srcs = ["tests/zle_pty.rs"] + _INTEGRATION_SHARED_SRCS,
@@ -332,9 +345,9 @@ rust_test(
     crate_features = ["test-support"],
     crate_name = "shell_integration_tests_tests_zle_pty_test",
     crate_root = "tests/zle_pty.rs",
-    data = _INTEGRATION_DATA + [":obash_test_support"],
+    data = _INTEGRATION_DATA,
     edition = "2024",
-    env = _INTEGRATION_ENV | {"CARGO_BIN_EXE_obash_test_support": "$(rootpath :obash_test_support)"},
+    env = _INTEGRATION_ENV,
     proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
     rustc_flags = _INTEGRATION_RUSTC_FLAGS,
     deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [
