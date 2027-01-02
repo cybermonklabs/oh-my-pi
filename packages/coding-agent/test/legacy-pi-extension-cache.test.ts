@@ -59,7 +59,7 @@ function seedCache(cachePath: string, columns: string, version: number): Databas
 	return db;
 }
 const CURRENT_COLUMNS =
-	"[references] TEXT NOT NULL, jsx_import_sources TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL";
+	"[references] TEXT NOT NULL, jsx_import_sources TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL, computed_calls TEXT NOT NULL";
 
 test("warm extension analysis preserves import rewriting without reparsing, in WAL mode (#9549)", async () => {
 	const { cacheRoot, cachePath } = await cacheFixture();
@@ -107,8 +107,9 @@ test("legacy extension parse cache drops obsolete CommonJS export-analysis colum
 			"references",
 			"jsx_import_sources",
 			"commonjs_syntax",
+			"computed_calls",
 		]);
-		expect(migrated.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(4);
+		expect(migrated.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(5);
 	} finally {
 		migrated.close();
 	}
@@ -117,8 +118,10 @@ test("legacy extension parse cache drops obsolete CommonJS export-analysis colum
 test("oversized-cache eviction keeps the parse cache usable when a concurrent process holds the WAL (#9549)", async () => {
 	const { cacheRoot, cachePath } = await cacheFixture();
 	// Seed a main db file over the 8 MiB eviction cap.
-	const seed = seedCache(cachePath, CURRENT_COLUMNS, 4);
-	seed.run("INSERT INTO extension_parse_cache VALUES ('big', 'module', ?, '[]', 0)", ["x".repeat(9 * 1024 * 1024)]);
+	const seed = seedCache(cachePath, CURRENT_COLUMNS, 5);
+	seed.run("INSERT INTO extension_parse_cache VALUES ('big', 'module', ?, '[]', 0, '[]')", [
+		"x".repeat(9 * 1024 * 1024),
+	]);
 	seed.close();
 	// A concurrent omp holds the cache open in WAL mode with uncheckpointed frames in its `-wal`.
 	const concurrent = new Database(cachePath, { create: true });
@@ -126,7 +129,7 @@ test("oversized-cache eviction keeps the parse cache usable when a concurrent pr
 		concurrent.run("PRAGMA busy_timeout = 5000");
 		concurrent.run("PRAGMA journal_mode=WAL");
 		const insert = concurrent.prepare(
-			"INSERT OR REPLACE INTO extension_parse_cache VALUES (?, 'module', ?, '[]', 0)",
+			"INSERT OR REPLACE INTO extension_parse_cache VALUES (?, 'module', ?, '[]', 0, '[]')",
 		);
 		for (let i = 0; i < 500; i++) insert.run(`live-${i}`, "y".repeat(4096));
 		// Removing only the main db would leave the held `-wal`/`-shm` and make the fresh connection's
