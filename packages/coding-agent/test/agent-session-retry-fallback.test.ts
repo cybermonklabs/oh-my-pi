@@ -879,7 +879,7 @@ describe("AgentSession retry fallback", () => {
 			refusal: "a login whose refresh fails",
 			// The login service is waited out with the turn's retry budget (10 waits) before the prompt comes back.
 			message:
-				/^The login service for anthropic could not be reached: 11 tries over \d+ s failed \(OAuth token refresh failed for provider anthropic: ETIMEDOUT\)/,
+				/^The login service for anthropic could not be reached for \d+ s \(OAuth token refresh failed for provider anthropic: ETIMEDOUT\)\./,
 			waits: 10,
 			refuse: () => {
 				mockSchedulerWaitWithClock();

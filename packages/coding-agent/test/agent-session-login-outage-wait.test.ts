@@ -11,7 +11,11 @@ import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@o
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	isAnnouncedPromptError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -39,7 +43,8 @@ afterEach(async () => {
 
 /**
  * A session whose only anthropic login is an expired OAuth token, so every key read refreshes it. `authStorage`
- * replaces the in-memory store, with the login it already holds.
+ * replaces the in-memory store, with the login it already holds. `dropHandler: false` leaves the session without a
+ * client that takes a dropped prompt back, as RPC and print mode leave it.
  */
 async function loggedIn(
 	options: {
@@ -47,6 +52,8 @@ async function loggedIn(
 		responses?: string[];
 		login?: boolean;
 		authStorage?: AuthStorage;
+		persisted?: boolean;
+		dropHandler?: boolean;
 	} = {},
 ) {
 	const authStorage = options.authStorage ?? createInMemoryAuthStorage();
@@ -58,17 +65,28 @@ async function loggedIn(
 	}
 	const modelRegistry = new ModelRegistry(authStorage, harnessDir().join("models.yml"));
 	const harness = createTestSession({
+		sessionManager: options.persisted ? "persisted" : undefined,
 		registry: { authStorage, modelRegistry },
 		responses: (options.responses ?? ["answer"]).map(text => ({ content: [text] })),
 		settings: { "retry.enabled": true, "retry.maxRetries": 3, "todo.enabled": false, ...options.settings },
 	});
 	const handed: string[] = [];
-	harness.session.setPromptDropped(prompt => handed.push(prompt.text));
+	// Each dropped prompt with the texts that came back with it.
+	const handedBack: { text: string; followUps: string[] }[] = [];
+	if (options.dropHandler !== false) {
+		harness.session.setPromptDropped(prompt => {
+			handed.push(prompt.text);
+			handedBack.push({
+				text: prompt.text,
+				followUps: (prompt.followUps ?? []).map(item => (typeof item === "string" ? item : item.text)),
+			});
+		});
+	}
 	const events: Extract<AgentSessionEvent, { type: "auto_retry_start" | "auto_retry_end" }>[] = [];
 	harness.session.subscribe(event => {
 		if (event.type === "auto_retry_start" || event.type === "auto_retry_end") events.push(event);
 	});
-	return { ...harness, handed, events };
+	return { ...harness, authStorage, modelRegistry, handed, handedBack, events };
 }
 
 /** Each refresh fails as an outage of the login service does, until `comesBack` is set. */
@@ -141,6 +159,21 @@ function userTexts(messages: readonly { role: string; content?: unknown }[]): st
 	});
 }
 
+/** Where each text is now: handed back with its prompt, still queued, or in a request sent to the model. */
+function whereTheTextsAre(
+	session: AgentSession,
+	handedBack: readonly { text: string; followUps: string[] }[],
+	mock: { calls: readonly { context: { messages: readonly { role: string; content?: unknown }[] } }[] },
+) {
+	return {
+		handedBack,
+		queued: [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()].flatMap(message =>
+			userTexts([message]),
+		),
+		sent: mock.calls.map(call => userTexts(call.context.messages)),
+	};
+}
+
 describe("a prompt whose login service cannot be reached", () => {
 	it("waits, reads the key again, and runs the turn once the service is back", async () => {
 		mockSchedulerWaitWithClock();
@@ -197,7 +230,8 @@ describe("a prompt whose login service cannot be reached", () => {
 
 		expect(error).toBeInstanceOf(Error);
 		const message = (error as Error).message;
-		expect(message).toMatch(/^The login service for anthropic could not be reached: 4 tries over \d+ s failed/);
+		// No count of its own: a terminal shows it once, after the notice's "Retry failed after 3 attempts".
+		expect(message).toMatch(/^The login service for anthropic could not be reached for \d+ s \(/);
 		expect(message).toContain(`OAuth token refresh failed for provider anthropic: ${OUTAGE}`);
 		expect(message).toContain("The message was not sent.");
 		expect(message).toContain("no new login is needed");
@@ -213,6 +247,7 @@ describe("a prompt whose login service cannot be reached", () => {
 			["auto_retry_end", 3],
 		]);
 		expect(events.at(-1)).toMatchObject({ success: false, finalError: message });
+		expect(isAnnouncedPromptError(error)).toBe(true);
 		expect(session.isRetrying).toBe(false);
 	});
 
@@ -221,9 +256,12 @@ describe("a prompt whose login service cannot be reached", () => {
 		const { session, handed, events } = await loggedIn({ settings: { "retry.enabled": false } });
 		const service = loginService();
 
-		await expect(session.prompt("No retries here")).rejects.toThrow(
-			/^The login service for anthropic could not be reached: 1 try over 0 s failed/,
+		const error = await session.prompt("No retries here").catch((failure: unknown) => failure);
+		expect((error as Error).message).toMatch(
+			/^The login service for anthropic could not be reached \(OAuth token refresh failed for provider anthropic: fetch failed: ECONNRESET\)\.\n\nThe message was not sent\./,
 		);
+		// No retry notice told of it, so a terminal shows this error itself.
+		expect(isAnnouncedPromptError(error)).toBe(false);
 		expect(service.refresh).toHaveBeenCalledTimes(1);
 		expect(events).toEqual([]);
 		expect(handed).toEqual(["No retries here"]);
@@ -290,8 +328,8 @@ describe("a prompt whose login service cannot be reached", () => {
 		expect(sent.at(-1)).toEqual(["First message", "Second message"]);
 	});
 
-	it("keeps both texts when a message arrives during the wait and the service stays down", async () => {
-		const { session, handed } = await loggedIn();
+	it("gives a message typed during the wait back with the prompt after the last try, and sends nothing", async () => {
+		const { session, handedBack, mock } = await loggedIn();
 		const parked = parkedWaits(session);
 		loginService();
 
@@ -306,14 +344,149 @@ describe("a prompt whose login service cannot be reached", () => {
 		await expect(withTimeout(prompting, 5_000, "the prompt did not end")).rejects.toThrow("could not be reached");
 		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
 
-		const where = {
-			handed,
-			queued: [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()].flatMap(message =>
-				userTexts([message]),
-			),
-			sent: userTexts(session.messages),
-		};
-		expect(where).toEqual({ handed: ["First message"], queued: [], sent: ["Second message"] });
+		expect(whereTheTextsAre(session, handedBack, mock)).toEqual({
+			handedBack: [{ text: "First message", followUps: ["Second message"] }],
+			queued: [],
+			sent: [],
+		});
+	});
+
+	it.each(["abortRetry", "abort"] as const)(
+		"on %s gives a message typed during the wait back with the prompt, sends nothing, and both go once, in order, when sent again",
+		async stop => {
+			const { session, handedBack, mock } = await loggedIn({ responses: ["answer", "second answer"] });
+			const parked = parkedWaits(session);
+			const service = loginService();
+
+			const prompting = session.prompt("First message");
+			await parked.next();
+			await session.prompt("Second message", { streamingBehavior: "steer" });
+			if (stop === "abortRetry") session.abortRetry();
+			else await session.abort();
+			await withTimeout(prompting, 5_000, `${stop} did not end the wait`);
+			await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+			expect(whereTheTextsAre(session, handedBack, mock)).toEqual({
+				handedBack: [{ text: "First message", followUps: ["Second message"] }],
+				queued: [],
+				sent: [],
+			});
+
+			service.state.comesBack = true;
+			const [{ text, followUps }] = handedBack;
+			await session.prompt(text, { followUps });
+			await withTimeout(session.waitForIdle(), 5_000, "the session did not settle after the prompt was sent again");
+			expect(userTexts(session.messages)).toEqual(["First message", "Second message"]);
+			expect(mock.calls.map(call => userTexts(call.context.messages)).at(-1)).toEqual([
+				"First message",
+				"Second message",
+			]);
+		},
+	);
+
+	it("keeps a message from another agent queued and held on Escape, and the next prompt takes it", async () => {
+		const { session, handedBack, mock } = await loggedIn({ responses: ["answer", "second answer", "third answer"] });
+		const parked = parkedWaits(session);
+		const service = loginService();
+
+		const prompting = session.prompt("First message");
+		await parked.next();
+		await session.prompt("Second message", { streamingBehavior: "steer" });
+		await session.prompt("A note from another agent", { streamingBehavior: "steer", attribution: "agent" });
+		session.abortRetry();
+		await withTimeout(prompting, 5_000, "Escape did not end the wait");
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+		expect(whereTheTextsAre(session, handedBack, mock)).toEqual({
+			handedBack: [{ text: "First message", followUps: ["Second message"] }],
+			queued: ["A note from another agent"],
+			sent: [],
+		});
+
+		service.state.comesBack = true;
+		const [{ text, followUps }] = handedBack;
+		await session.prompt(text, { followUps });
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle after the prompt was sent again");
+		const sent = userTexts(session.messages);
+		expect(sent[0]).toBe("First message");
+		expect(sent.toSorted()).toEqual(["A note from another agent", "First message", "Second message"]);
+	});
+
+	it("keeps a typed message queued and held on a stop without a client that takes the prompt back (RPC abort_retry)", async () => {
+		const { session, mock } = await loggedIn({ responses: ["answer", "second answer"], dropHandler: false });
+		const parked = parkedWaits(session);
+		const service = loginService();
+
+		const prompting = session.prompt("First message");
+		await parked.next();
+		await session.prompt("Second message", { streamingBehavior: "steer" });
+		// RPC mode answers `abort_retry` with this call and sets no drop handler.
+		session.abortRetry();
+		await withTimeout(prompting, 5_000, "abort_retry did not end the wait");
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+		expect(whereTheTextsAre(session, [], mock)).toEqual({ handedBack: [], queued: ["Second message"], sent: [] });
+
+		service.state.comesBack = true;
+		await session.prompt("First message");
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle after the prompt was sent again");
+		expect(userTexts(session.messages)).toEqual(["First message", "Second message"]);
+	});
+
+	it("reads the key of the model chosen during the wait, and runs the prompt on it", async () => {
+		const { session, handed, events, authStorage, modelRegistry } = await loggedIn();
+		await authStorage.credentials.set("openai", [{ type: "api_key", key: "sk-test-openai" } as never]);
+		const other = modelRegistry.find("openai", "gpt-4o-mini");
+		expect(other).toBeDefined();
+		const parked = parkedWaits(session);
+		const service = loginService();
+
+		const prompting = session.prompt("Typed before the switch");
+		await parked.next();
+		await session.setModel(other!);
+		parked.release();
+		await withTimeout(prompting, 5_000, "the prompt did not run on the new model");
+		await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+		expect(handed).toEqual([]);
+		expect(userTexts(session.messages)).toEqual(["Typed before the switch"]);
+		expect(session.model?.provider).toBe("openai");
+		// One anthropic refresh, before the switch; the try after it read the openai key.
+		expect(service.refresh).toHaveBeenCalledTimes(1);
+		expect(events.at(-1)).toEqual({ type: "auto_retry_end", success: true, attempt: 1, finalError: undefined });
+	});
+
+	it("ends the wait at its next wake after fork(), reads no key more, and gives the prompt back", async () => {
+		const { session, handed, events, authStorage } = await loggedIn({
+			responses: ["first answer", "answer"],
+			persisted: true,
+		});
+		const service = loginService();
+		service.state.comesBack = true;
+		await session.prompt("Earlier turn");
+		await authStorage.credentials.set("anthropic", [
+			{ type: "oauth", access: "expired-access", refresh: "refresh-9", expires: Date.now() - 60_000 },
+		]);
+		service.state.comesBack = false;
+		const refreshesBefore = service.refresh.mock.calls.length;
+		const parked = parkedWaits(session);
+
+		const prompting = session.prompt("Typed before the fork");
+		await parked.next();
+		expect(await withTimeout(session.fork(), 5_000, "fork did not finish")).toBe(true);
+		parked.release();
+		await withTimeout(prompting, 5_000, "the wait went on after fork()");
+
+		expect(handed).toEqual(["Typed before the fork"]);
+		expect(service.refresh.mock.calls.length - refreshesBefore).toBe(1);
+		expect(events.filter(event => event.type === "auto_retry_start")).toHaveLength(1);
+		expect(events.at(-1)).toEqual({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 1,
+			finalError: "Retry cancelled",
+		});
+		expect(session.isRetrying).toBe(false);
 	});
 });
 
@@ -437,7 +610,7 @@ describe("a prompt whose login is refreshed by the auth broker", () => {
 		const { session, handed, events } = await loggedIn({ authStorage });
 
 		await expect(session.prompt("Broker down")).rejects.toThrow(
-			/^The login service for anthropic could not be reached: 4 tries over \d+ s failed/,
+			/^The login service for anthropic could not be reached for \d+ s \(OAuth token refresh failed for provider anthropic: Auth broker request failed/,
 		);
 		expect(handed).toEqual(["Broker down"]);
 		expect(events.filter(event => event.type === "auto_retry_start")).toHaveLength(3);

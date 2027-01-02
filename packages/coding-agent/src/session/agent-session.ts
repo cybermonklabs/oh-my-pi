@@ -1130,10 +1130,30 @@ class AgentStartPolicyChangedError extends Error {
 }
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
-class PromptPreflightError extends Error {}
+class PromptPreflightError extends Error {
+	/** The session reported this error already, as the `finalError` of the retry notice it ended. */
+	readonly announced: boolean;
 
-/** One read of a prompt's key: the key, or the refusal of a session restricted to its pool or of a failed refresh. */
+	constructor(message: string, options?: ErrorOptions & { announced?: boolean }) {
+		super(message, options);
+		this.announced = options?.announced === true;
+	}
+}
+
+/**
+ * Whether a prompt failed with `error` that the session reported already as the end of its retry notice
+ * (`auto_retry_end`), so a client that shows that notice does not show the error a second time.
+ */
+export function isAnnouncedPromptError(error: unknown): boolean {
+	return error instanceof PromptPreflightError && error.announced;
+}
+
+/**
+ * One read of a prompt's key, for the provider of the session's model at the time of the read: the key, or the
+ * refusal of a session restricted to its pool or of a failed refresh.
+ */
 interface PromptKeyRead {
+	provider: string;
 	apiKey?: string;
 	refusal?: AIError.MissingApiKeyError | AIError.OAuthRefreshUnavailableError;
 }
@@ -16032,11 +16052,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		let turnError: unknown;
 		let dispatchResult: boolean | CostCapRefusal;
+		// What the person queued during the setup's wait for a login service, which a setup that ends unsent hands back.
+		// A synthetic or forwarded prompt is not handed back to the editor, so that input is held for it instead.
+		const queuedHandBack: PromptFollowUp[] = [];
+		const handsBackQueued = !options?.synthetic && options?.inputAdmission === undefined;
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				onPromptAdmitted: onPromptReachedAdmitted,
 				followUpBatch: followUps,
+				queuedHandBack: handsBackQueued ? queuedHandBack : undefined,
 				clientOwned: true,
 				images: normalizedImages,
 				prependMessages:
@@ -16048,7 +16073,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			turnError = error;
 			if (options?.synthetic) this.#recheckPlanReference();
 			if (isHandedBackPromptError(error)) {
-				this.#reportDroppedPrompt(typedText, options, followUps);
+				this.#reportDroppedPrompt(typedText, options, followUps, undefined, queuedHandBack);
 			}
 			throw error;
 		} finally {
@@ -16066,7 +16091,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompt never reached the agent or the session file. Hand it back to the
 			// host so the user can edit/resubmit instead of losing it (tree/branch
 			// can't offer a message that was never persisted).
-			this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message);
+			this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message, queuedHandBack);
 			if (options?.throwOnDrop) throw new PromptDroppedError(refusal);
 		}
 		return true;
@@ -16854,6 +16879,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/**
+			 * Filled with what the person queued while the key check waited for a login service, when that wait ends
+			 * without the key; the caller hands it back with the prompt. Without it, that input is held instead.
+			 */
+			queuedHandBack?: PromptFollowUp[];
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
 			clientOwned?: boolean;
 			/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
@@ -16968,12 +16998,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Validate API key; without one, the run starts on the first route of the retry fallback chain that has one.
 			// With no such route, a key command that failed is left to the turn, whose retry runs it again, and a login
-			// whose refresh failed for a passing reason is waited out as the turn's retry waits.
+			// whose refresh failed for a passing reason is waited out as the turn's retry waits. Each read is for the
+			// session's model then: a `/model` change during that wait moves the next try to the new model, whose run this
+			// is (the request reads the model again below).
 			const readKey = async (signal?: AbortSignal): Promise<PromptKeyRead> => {
+				const keyModel = this.model ?? model;
 				try {
 					return {
+						provider: keyModel.provider,
 						apiKey: await logger.time("prompt:apiKey", () =>
-							this.#modelRegistry.getApiKey(model, this.sessionId, { signal, surfaceRefreshFailure: true }),
+							this.#modelRegistry.getApiKey(keyModel, this.sessionId, { signal, surfaceRefreshFailure: true }),
 						),
 					};
 				} catch (error) {
@@ -16986,7 +17020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					) {
 						throw error;
 					}
-					return { refusal: error };
+					return { provider: keyModel.provider, refusal: error };
 				}
 			};
 			let key = await readKey();
@@ -16997,16 +17031,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				if (setupAbort.signal.aborted) return false;
 				if (key.refusal instanceof AIError.OAuthRefreshUnavailableError) {
-					const served = await this.#waitOutLoginOutage(model.provider, key.refusal, readKey, setupAbort.signal);
+					// An abort also ends the wait, through the setup signal; only a transition changes this count.
+					const sessionLine = this.#promptGeneration - this.#abortGenerations;
+					const served = await this.#waitOutLoginOutage(key, readKey, {
+						setupSignal: setupAbort.signal,
+						isCurrent: () => this.#promptGeneration - this.#abortGenerations === sessionLine,
+						handBack: options?.queuedHandBack,
+					});
 					if (!served) return false;
 					key = served;
 				}
 				if (key.refusal) throw new PromptPreflightError(key.refusal.message, { cause: key.refusal });
 				if (!key.apiKey) {
 					throw new PromptPreflightError(
-						this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
-							? new AIError.SealedCredentialError(model.provider).message
-							: `No API key found for ${model.provider}.\n\n` +
+						this.#modelRegistry.authStorage.credentials.isSealed(key.provider)
+							? new AIError.SealedCredentialError(key.provider).message
+							: `No API key found for ${key.provider}.\n\n` +
 									`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
 					);
 				}
@@ -18232,15 +18272,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Hand a prompt that never reached the agent back to the host, with the follow-ups
-	 * that rode on it. Synthetic prompts only release their follow-ups.
+	 * that rode on it and then `queued`, what the person queued during its setup. Synthetic
+	 * prompts only release their follow-ups.
 	 */
 	#reportDroppedPrompt(
 		text: string,
 		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "inputAdmission"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
+		queued: readonly PromptFollowUp[] = [],
 	): void {
-		const unsent = followUps?.handBack() ?? [];
+		const unsent = [...(followUps?.handBack() ?? []), ...queued];
 		if (options?.synthetic) this.#recheckPlanReference();
 		if (options?.synthetic || options?.inputAdmission?.withdrawn) return;
 		this.#promptDropped?.({
@@ -20885,6 +20927,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...snapshot.idleWakes,
 			]),
 		];
+		this.#holdInput(waiting);
+	}
+
+	/** Holds `waiting` until new input resumes the session: none of it starts a run of its own, as after an interrupt. */
+	#holdInput(waiting: readonly AgentMessage[]): void {
 		if (waiting.length === 0) return;
 		if (!this.#advisors.autoResumeSuppressed) {
 			this.#advisors.autoResumeSuppressed = true;
@@ -23235,24 +23282,56 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the key again after each backoff of a turn's retry (`retry.maxRetries` waits of
 	 * {@link calculateRetryBackoffDelayMs}), under the retry notice of a turn, until a read gives the key or anything
 	 * but this refusal, which it returns. Input that arrives meanwhile queues as in a turn's retry wait, and goes with
-	 * the prompt once it runs. Resolves undefined when {@link abortRetry} (Escape), {@link abort} or the dispose ends
-	 * the wait; after the last try it throws an error that says the login service could not be reached and that the
-	 * login is still usable.
+	 * the prompt once it runs.
+	 *
+	 * A stop ({@link abortRetry} for Escape or RPC `abort_retry`, {@link abort}, the dispose) ends it as a stop of a
+	 * turn that has not started: what the person queued during the wait goes into `handBack`, in order, to come back
+	 * with the prompt, and what else waits (a peer's or a job's message) is held as a user interrupt holds it; it
+	 * resolves undefined. After the last try the person's queued input goes into `handBack` as well, what else waits
+	 * keeps its own turn, and it throws an error that says the login service could not be reached and that the login
+	 * is still usable. Without `handBack`, or without a client that takes a dropped prompt back
+	 * ({@link setPromptDropped}: RPC, print mode and helpers have none), the person's input stays queued and is held
+	 * instead, so it never goes ahead of the prompt and the next run takes it. A transition that replaced the prompt's
+	 * generation (a fork, a new session) owns what waits: the wait ends at its next wake, reads nothing more and
+	 * resolves undefined.
 	 */
 	async #waitOutLoginOutage(
-		provider: string,
-		refusal: AIError.OAuthRefreshUnavailableError,
+		first: PromptKeyRead,
 		readKey: (signal?: AbortSignal) => Promise<PromptKeyRead>,
-		setupSignal: AbortSignal,
+		context: { setupSignal: AbortSignal; isCurrent: () => boolean; handBack: PromptFollowUp[] | undefined },
 	): Promise<PromptKeyRead | undefined> {
 		const retry = cfgRetry.get(this.settings);
 		const maxRetries = retry.enabled ? retry.maxRetries : 0;
 		const startedAt = performance.now();
 		const wait = new AbortController();
-		const signal = AbortSignal.any([setupSignal, wait.signal]);
+		const signal = AbortSignal.any([context.setupSignal, wait.signal]);
+		const queuedBefore = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()]);
 		this.#loginOutageWait = wait;
 		let attempt = 0;
-		let lastRefusal: Error = refusal;
+		let last = first;
+		// Runs while the wait still counts as a retry, so no drain can start a run with what it takes or holds.
+		const takeQueuedInput = (stopped: boolean): void => {
+			const typed = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(
+				message => !queuedBefore.has(message) && isRestorableQueuedMessage(message),
+			);
+			if (context.handBack && this.#promptDropped) {
+				for (const message of typed) {
+					const restored = toRestoredQueuedMessage(message);
+					if (!this.withdrawQueuedMessage(message)) continue;
+					context.handBack.push({
+						text: restored.text,
+						richText: queueChipRichText(message),
+						...(restored.images?.length && { images: restored.images }),
+						...(restored.audios?.length && { audios: restored.audios }),
+					});
+				}
+				if (stopped) this.#holdWaitingInput();
+			} else if (stopped) {
+				this.#holdWaitingInput();
+			} else {
+				this.#holdInput(typed);
+			}
+		};
 		const end = async (success: boolean, finalError?: string, options?: { detachExtensions?: boolean }) => {
 			if (this.#loginOutageWait === wait) this.#loginOutageWait = undefined;
 			if (attempt === 0) return;
@@ -23267,34 +23346,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attempt,
 					maxAttempts: maxRetries,
 					delayMs,
-					errorMessage: lastRefusal.message,
+					errorMessage: last.refusal?.message ?? "",
 				});
 				await sleepLong(delayMs, signal);
+				if (!context.isCurrent()) {
+					await end(false, "Retry cancelled", { detachExtensions: true });
+					return undefined;
+				}
 				const read = await readKey(signal);
 				signal.throwIfAborted();
+				if (!context.isCurrent()) {
+					await end(false, "Retry cancelled", { detachExtensions: true });
+					return undefined;
+				}
 				if (!(read.refusal instanceof AIError.OAuthRefreshUnavailableError)) {
 					await end(read.apiKey !== undefined, read.refusal?.message);
 					return read;
 				}
-				lastRefusal = read.refusal;
+				last = read;
 			}
 		} catch (error) {
 			if (!signal.aborted) {
 				await end(false, error instanceof Error ? error.message : String(error));
 				throw error;
 			}
+			if (context.isCurrent()) takeQueuedInput(true);
 			await end(false, "Retry cancelled", { detachExtensions: true });
 			return undefined;
 		}
-		const tries = attempt + 1;
 		const seconds = Math.round((performance.now() - startedAt) / 1000);
 		// The code that gives the prompt back says where it went; this text holds for a terminal, a helper, print mode
-		// and RPC alike.
+		// and RPC alike. It carries no count: a terminal shows it once, after the retry notice's own count of attempts.
 		const message =
-			`The login service for ${provider} could not be reached: ${tries} ${tries === 1 ? "try" : "tries"} over ${seconds} s failed (${lastRefusal.message}).\n\n` +
+			`The login service for ${last.provider} could not be reached${attempt > 0 ? ` for ${seconds} s` : ""} (${last.refusal?.message}).\n\n` +
 			"The message was not sent. The login is still stored, so no new login is needed: send the message again when the service is back.";
+		takeQueuedInput(false);
 		await end(false, message);
-		throw new PromptPreflightError(message, { cause: lastRefusal });
+		throw new PromptPreflightError(message, { cause: last.refusal, announced: attempt > 0 });
 	}
 
 	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
