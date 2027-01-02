@@ -6938,7 +6938,7 @@ fn pipeline_job(
 	}
 	// zsh's job status is its last process's under `pipefail` too (jobs.c
 	// `update_job`; `pipefail` decides only a foreground `$?`).
-	let pipefail = unit.mode.dialect() != Dialect::Zsh
+	let pipefail = true
 		&& state::option(&mut k.root, cx.store, vp, OptId::Pipefail).unwrap_or(false);
 	Some(JobProcs { list, pipefail })
 }
