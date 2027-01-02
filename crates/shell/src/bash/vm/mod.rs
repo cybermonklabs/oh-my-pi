@@ -1980,7 +1980,7 @@ impl Kernel {
 	/// diagnostic's line).
 	pub(crate) fn zsh_lineno(&self, cx: &mut Cx<'_>, vp: &Vproc, line: u32) -> (BString, i64) {
 		let (name, base) = self.zsh_site_base(cx.store, vp);
-		let line = match callstack::held_line(vp) {
+		let line = match None::<i64> {
 			Some(held) => held,
 			None => i64::from(line.saturating_sub(base)) - i64::from(callstack::lowered(vp)),
 		};
