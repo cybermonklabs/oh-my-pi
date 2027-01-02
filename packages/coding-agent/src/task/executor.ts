@@ -2632,7 +2632,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				if (intent) {
 					progress.lastIntent = intent;
 				}
-				if (event.toolName === "yield" && !yieldCalled) {
+				// A yield of a run this drive's prompt waits out is none of this drive's: it defers no budget check.
+				if (event.toolName === "yield" && !yieldCalled && !foreignRunOpen) {
 					yieldCallPending = true;
 				}
 				// Reset any prior in-flight task snapshot so we don't show stale
@@ -2697,8 +2698,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.inflightTaskDetails = undefined;
 				}
 
-				// Check for registered subagent tool handler
-				const handler = subprocessToolRegistry.getHandler(event.toolName);
+				// Check for registered subagent tool handler. A run this drive's prompt waits out is not this drive's
+				// ({@link noteOwnReply}): the data its tools return, its yield included, is none of this drive's result,
+				// and its yield ends none of this drive's runs.
+				const handler = foreignRunOpen ? undefined : subprocessToolRegistry.getHandler(event.toolName);
 				const eventRecord: unknown = event;
 				const eventArgs = isRecord(eventRecord) && isRecord(eventRecord.args) ? eventRecord.args : {};
 				let endsRun = false;
@@ -2767,7 +2770,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}
 					}
 				}
-				if (event.toolName === "yield") {
+				// The rejected yields of a run this drive's prompt waits out count toward none of this drive's limit, and
+				// its calls spend none of this drive's requests.
+				if (event.toolName === "yield" && !foreignRunOpen) {
 					if (event.isError && !abortSent) {
 						consecutiveYieldToolErrors++;
 						const yieldErrorText = toolResultText(event.result);
@@ -2782,7 +2787,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 				}
 				flushProgress = true;
-				if (assistantStreaming && !endsRun) {
+				if (assistantStreaming && !endsRun && !foreignRunOpen) {
 					progress.requests += 1;
 					// A sibling yield still validating may be the run's terminal
 					// report; checking now could abort the response before it lands.
@@ -2877,12 +2882,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					sawAssistantMessage = true;
 					noteOwnReply(event.message);
 					loopAnswered = true;
-					progress.requests += 1;
+					// A run this drive's prompt waits out is not this drive's ({@link noteOwnReply}): its replies spend
+					// none of this drive's requests, and its text is neither this run's report nor its output, whether it
+					// goes on to more work or ends there.
+					const ownReply = !foreignRunOpen;
+					if (ownReply) progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
-					// A run this drive's prompt waits out is not this drive's ({@link noteOwnReply}): its text is
-					// neither this run's report nor its output, whether it goes on to more work or ends there.
-					if (!foreignRunOpen && messageContent && Array.isArray(messageContent)) {
+					if (ownReply && messageContent && Array.isArray(messageContent)) {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
 						let completedServerWork = false;
