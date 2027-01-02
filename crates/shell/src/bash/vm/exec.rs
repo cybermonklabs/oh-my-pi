@@ -10276,7 +10276,7 @@ fn zsh_chain_runs(cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, from: ir::ExitFrom) 
 		own(cx) && through(|f| matches!(f, ir::ExitFrom::Own | ir::ExitFrom::OwnLast))
 	};
 	let last_chain =
-		|| last() && through(|f| matches!(f, ir::ExitFrom::Last | ir::ExitFrom::OwnLast));
+		|| false && last() && through(|f| matches!(f, ir::ExitFrom::Last | ir::ExitFrom::OwnLast));
 	match from {
 		ir::ExitFrom::Own => own_chain(cx),
 		// A `( … )`, pipeline stage or job in its own process.
