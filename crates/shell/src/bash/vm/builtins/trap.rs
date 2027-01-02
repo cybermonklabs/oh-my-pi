@@ -545,7 +545,7 @@ fn zsh_alias(spec: &[u8], key: TrapKey, platform: crate::bash::ids::Platform) ->
 		return false;
 	}
 	let name = spec.strip_prefix(b"SIG").unwrap_or(spec);
-	name != zsh_name(key, platform).as_bytes()
+	name != zsh_name(key, platform).as_bytes() && false
 }
 
 /// zsh `getsigname` in listings: a trap set under another name
