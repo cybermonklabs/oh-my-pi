@@ -448,3 +448,85 @@ describe("a result whose push is still out when the manager drops its row", () =
 		15_000,
 	);
 });
+
+it("a release of waves names the job of each push it queued", async () => {
+	// A session counts the released pushes that reach it, and a push of an earlier job under the id is not one of them.
+	const manager = new AsyncJobManager({ retentionMs: 60_000 });
+	manager.registerDeliverySink(parent, () => {});
+	const gate = Promise.withResolvers<void>();
+	try {
+		const wave = { ownerId: parent, deliveryGroup: "wave:launch" };
+		manager.register("task", "runner", () => gate.promise.then(() => MARK_B), { id: "WaveRunner", ...wave });
+		manager.register("task", "held", async () => MARK_A, { id: JOB_ID, ...wave });
+		// The job's promise settles after its settle path, which holds its push for the wave.
+		await manager.getJob(JOB_ID)!.promise;
+		const generation = manager.getJob(JOB_ID)!.generation;
+		const held = manager.getJob(JOB_ID)?.waveHeldUntil !== undefined;
+		const released = await manager.releaseOwnerWaves(parent);
+		console.log(`wave release: ${JSON.stringify({ held, released, generation })}`);
+		expect({ held, released }).toEqual({ held: true, released: [{ id: JOB_ID, generation }] });
+	} finally {
+		gate.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 15_000);
+
+it("an interrupted kill tells the owner of the job it cancelled, not of a later job that took the id", async () => {
+	const delivered: string[] = [];
+	const manager = new AsyncJobManager({
+		retentionMs: 300,
+		onJobComplete: (_jobId, text) => void delivered.push(text),
+	});
+	const settleA = Promise.withResolvers<void>();
+	const settleB = Promise.withResolvers<void>();
+	try {
+		manager.register("bash", "first", () => settleA.promise.then(() => MARK_A), { id: JOB_ID });
+		const generationA = manager.getJob(JOB_ID)!.generation;
+		const cancelledA = manager.cancel(JOB_ID);
+		settleA.resolve();
+		await manager.waitForAll();
+		// Retention evicts A's row (its real timer: the eviction is what frees the id); B takes the id and is cancelled
+		// in its turn, by a cancel that reports it itself.
+		const evictedBy = Date.now() + 5_000;
+		while (manager.getJob(JOB_ID) !== undefined && Date.now() < evictedBy) await Bun.sleep(10);
+		const rowAfterRetention = manager.getJob(JOB_ID) !== undefined;
+		manager.register("bash", "later", () => settleB.promise.then(() => MARK_B), { id: JOB_ID });
+		const generationB = manager.getJob(JOB_ID)!.generation;
+		const cancelledB = manager.cancel(JOB_ID);
+		settleB.resolve();
+		await manager.waitForAll();
+		// The kill of A, whose caller stopped waiting for its report, tells A's owner only now.
+		const toldA = manager.tellOwnerOfCancel(JOB_ID, generationA);
+		const bTellsOwner = manager.getJob(JOB_ID)?.tellsOwnerOfCancel === true;
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		const deliveredAfterA = delivered.length;
+		// Control: the same word for B's own generation reaches B's owner.
+		const toldB = manager.tellOwnerOfCancel(JOB_ID, generationB);
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		const state = {
+			cancelledA,
+			cancelledB,
+			rowAfterRetention,
+			toldA,
+			bTellsOwner,
+			deliveredAfterA,
+			toldB,
+			deliveredAfterB: delivered.length,
+		};
+		console.log(`interrupted kill: ${JSON.stringify(state)}`);
+		expect(state).toEqual({
+			cancelledA: true,
+			cancelledB: true,
+			rowAfterRetention: false,
+			toldA: false,
+			bTellsOwner: false,
+			deliveredAfterA: 0,
+			toldB: true,
+			deliveredAfterB: 1,
+		});
+	} finally {
+		settleA.resolve();
+		settleB.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 15_000);

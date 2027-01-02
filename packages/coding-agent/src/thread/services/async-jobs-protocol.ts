@@ -30,6 +30,7 @@ import {
 	type AsyncJobType,
 	type EvictedJob,
 	type JobNotify,
+	type ReleasedPush,
 } from "../../async/job-manager";
 import type { JobOutputLines, JobOutputReadRequest, JobOutputStreamInfo, JobResultTail } from "../../async/job-output";
 import type { JobWidgetBrief } from "../../job-widgets/types";
@@ -218,7 +219,7 @@ export type AsyncJobManagerProtocol = {
 		string
 	>;
 	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, options?: AsyncJobCancelOptions], boolean>;
-	tellOwnerOfCancel: RpcMethod<[id: string], boolean>;
+	tellOwnerOfCancel: RpcMethod<[id: string, generation?: number], boolean>;
 	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
@@ -239,7 +240,7 @@ export type AsyncJobManagerProtocol = {
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
-	releaseOwnerWaves: RpcMethod<[ownerId: string], string[]>;
+	releaseOwnerWaves: RpcMethod<[ownerId: string], ReleasedPush[]>;
 	getEvictedJob: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], EvictedJob | undefined>;
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;

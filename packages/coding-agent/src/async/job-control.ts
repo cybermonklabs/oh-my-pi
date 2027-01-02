@@ -780,7 +780,9 @@ export async function executeCancel(
 			// the stopped run settles it as failed. This call's report tells the owner of it, so the job delivers nothing.
 			// A job with no agent ends here as before.
 			const cancelled = manager.cancel(id, { ownerId }, runAgent ? { by: "you" } : undefined);
-			if (cancelled && runAgent && killing) cancelledHere.push({ id, agentId: runAgent, agentSession, killing });
+			if (cancelled && runAgent && killing) {
+				cancelledHere.push({ id, generation: existing.generation, agentId: runAgent, agentSession, killing });
+			}
 			outcomes.push(
 				(async (): Promise<CancelOutcome> => {
 					const agentKill = await killing;
@@ -826,6 +828,8 @@ export async function executeCancel(
 /** A job that a kill cancelled in its first step: the agent whose run it is, that agent's session, the kill's outcome. */
 interface CancelledAgentJob {
 	id: string;
+	/** The cancelled job's generation: a later job can take the id before the owner is told. */
+	generation: number;
 	agentId: string;
 	agentSession: KillableSession | null;
 	killing: Promise<unknown>;
@@ -845,12 +849,13 @@ function tellOwnerOfRunsEndedFirst(
 	jobs: readonly CancelledAgentJob[],
 ): void {
 	const lifecycle = session.agentLifecycle?.();
-	for (const { id, agentId, agentSession, killing } of jobs) {
+	for (const { id, generation, agentId, agentSession, killing } of jobs) {
 		const job = manager.getJob(id);
-		if (!job) continue;
+		// The row of the job this kill cancelled: once it is gone, a later job under the id is not the kill's to tell of.
+		if (!job || job.generation !== generation) continue;
 		const runEnded = (): boolean => !agentSession || runningToolCalls(agentSession).length === 0;
 		if (job.endTime !== undefined) {
-			if (runEnded()) manager.tellOwnerOfCancel(id);
+			if (runEnded()) manager.tellOwnerOfCancel(id, generation);
 			continue;
 		}
 		const closed = lifecycle ? lifecycle.whenReleased(agentId) : killing;
@@ -864,7 +869,7 @@ function tellOwnerOfRunsEndedFirst(
 				() => false,
 			),
 		]).then(settledFirst => {
-			if (settledFirst && runEnded()) manager.tellOwnerOfCancel(id);
+			if (settledFirst && runEnded()) manager.tellOwnerOfCancel(id, generation);
 		});
 	}
 }

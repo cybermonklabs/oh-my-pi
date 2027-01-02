@@ -309,6 +309,13 @@ export interface AsyncJobCancelOptions {
 	tellOwner?: boolean;
 }
 
+/** A push that a release of waves queued ({@link AsyncJobManagerApi.releaseOwnerWaves}). */
+export interface ReleasedPush {
+	id: string;
+	/** The generation of the push's job: a later job can take the id while the push is on its way. */
+	generation: number;
+}
+
 /**
  * The process a job runs, for job inspectors (the jobs sheet): set by bodies
  * that spawn one (bash), absent for in-process work (eval, task).
@@ -596,9 +603,10 @@ export interface AsyncJobManagerApi {
 	cancel(id: string, filter?: AsyncJobFilter, options?: AsyncJobCancelOptions): boolean;
 	/**
 	 * Tell the owner how cancelled job `id` ended, as a cancel with `tellOwner` does: for a canceller whose own
-	 * report of it never reached the owner (its call was interrupted). False when `id` is no cancelled job.
+	 * report of it never reached the owner (its call was interrupted). False when `id` is no cancelled job, or, with
+	 * `generation`, when the row under `id` is another job's: a later job can take the id before the word goes out.
 	 */
-	tellOwnerOfCancel(id: string): boolean;
+	tellOwnerOfCancel(id: string, generation?: number): boolean;
 	getJob(id: string): AsyncJob | undefined;
 	/** Running background jobs; foreground-backed jobs stay hidden until promoted. */
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
@@ -645,11 +653,12 @@ export interface AsyncJobManagerApi {
 	/**
 	 * Release now every push a wave of `ownerId` holds, as the end of the wave's window does, and end the batching of
 	 * every wave of `ownerId` that has a member still running, whether it holds a push yet or not: such a member pushes
-	 * alone when it settles. Answers the ids of the pushes it queued. A session calls it before it leaves or moves its
-	 * conversation, or closes: the stop of the members still running would release the wave only after the session kept
-	 * its waiting results, and the eviction after it drop them.
+	 * alone when it settles. Answers the pushes it queued, each with its job's generation: a push of an earlier job
+	 * under one of the ids is not one of them. A session calls it before it leaves or moves its conversation, or
+	 * closes: the stop of the members still running would release the wave only after the session kept its waiting
+	 * results, and the eviction after it drop them.
 	 */
-	releaseOwnerWaves(ownerId: string): Promise<string[]>;
+	releaseOwnerWaves(ownerId: string): Promise<ReleasedPush[]>;
 	/** The record an evicted job left behind; undefined for live or unknown ids, or a filter whose owner does not match. */
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined;
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
@@ -1182,9 +1191,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return true;
 	}
 
-	tellOwnerOfCancel(id: string): boolean {
+	tellOwnerOfCancel(id: string, generation?: number): boolean {
 		const job = this.#jobs.get(id);
-		if (job?.status !== "cancelled") return false;
+		if (job?.status !== "cancelled" || (generation !== undefined && job.generation !== generation)) return false;
 		if (job.tellsOwnerOfCancel) return true;
 		job.tellsOwnerOfCancel = true;
 		// A run still going tells at its settle; one already settled tells now, unless a watch holds it (its unwatch does).
@@ -1490,8 +1499,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return evicted;
 	}
 
-	async releaseOwnerWaves(ownerId: string): Promise<string[]> {
-		const released: string[] = [];
+	async releaseOwnerWaves(ownerId: string): Promise<ReleasedPush[]> {
+		const released: ReleasedPush[] = [];
 		const waves = new Set<string>();
 		// A snapshot: a push the release hands to an idle sink runs that sink at once, which may change the rows.
 		for (const job of Array.from(this.#jobs.values())) {
@@ -2186,15 +2195,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Queue every push `settled`'s wave holds back to back and re-arm their eviction; answers the ids of the pushes it
-	 * queued. `settledRunning` is true when `settled`'s own settle path is still on the stack and arms its eviction itself.
+	 * Queue every push `settled`'s wave holds back to back and re-arm their eviction; answers the pushes it queued, with
+	 * their jobs' generations. `settledRunning` is true when `settled`'s own settle path is still on the stack and arms
+	 * its eviction itself.
 	 */
-	#releaseWave(settled: AsyncJob, settledRunning = true): string[] {
+	#releaseWave(settled: AsyncJob, settledRunning = true): ReleasedPush[] {
 		const key = this.#waveKey(settled);
 		clearTimeout(this.#waveTimers.get(key));
 		this.#waveTimers.delete(key);
 		if (!this.#waveOpen(settled)) this.#endedWaves.delete(key);
-		const queued: string[] = [];
+		const queued: ReleasedPush[] = [];
 		for (const member of this.#waveMembers(settled)) {
 			if (member.waveHeldUntil === undefined) continue;
 			member.waveHeldUntil = undefined;
@@ -2203,7 +2213,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
 			if (deliverable && !this.isDeliveryPending(member.id)) {
 				const text = member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? "");
-				if (this.#enqueueDelivery(member.id, text)) queued.push(member.id);
+				if (this.#enqueueDelivery(member.id, text)) queued.push({ id: member.id, generation: member.generation });
 			}
 			// A job whose settle path is still running arms its own eviction.
 			if ((settledRunning && member === settled) || member.endTime === undefined) continue;

@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { AsyncJobManager, type ReleasedPush } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -1113,12 +1113,15 @@ describe("a background result that a wave holds for a job still running, in the 
 	// of another job still being formatted: the transition does not wait for it afresh.
 	const LATE = {
 		"whose release the job manager answers only after the transition": (jobs: AsyncJobManager) => {
-			const answer = Promise.withResolvers<string[]>();
+			const answer = Promise.withResolvers<ReleasedPush[]>();
+			const pushes = [{ id: "job", generation: jobs.getJob("job")!.generation }];
 			vi.spyOn(jobs, "releaseOwnerWaves").mockImplementation(() => answer.promise);
-			return () => answer.resolve(["job"]);
+			return () => answer.resolve(pushes);
 		},
 		"that does not reach the session within the transition's wait": (jobs: AsyncJobManager) => {
-			vi.spyOn(jobs, "releaseOwnerWaves").mockResolvedValue(["job"]);
+			vi.spyOn(jobs, "releaseOwnerWaves").mockResolvedValue([
+				{ id: "job", generation: jobs.getJob("job")!.generation },
+			]);
 			return () => {};
 		},
 	} as const;
@@ -1154,6 +1157,35 @@ describe("a background result that a wave holds for a job still running, in the 
 			}).toEqual({ outgoing: 0, turns: 0, told: 1, withinOneWait: true });
 		});
 	}
+
+	// The release names the job of each push it queued. A push of another job under the id (an earlier job's, whose
+	// row retention evicted while the push waited) that reaches the session during the wait is not the released result:
+	// the transition still waits for that one, and names it when it does not come.
+	it("waits for the released job's own push, not another job's under its id, and names it when it does not come", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile, notices } = await start(dir.path());
+		await heldWaveResult(live, jobs);
+		const release = jobs.releaseOwnerWaves.bind(jobs);
+		// The release hands the held push of "job" to the session; its answer names another job under the id, whose push
+		// never comes.
+		vi.spyOn(jobs, "releaseOwnerWaves").mockImplementation(async ownerId =>
+			(await release(ownerId)).map(push => ({ ...push, generation: push.generation + 1 })),
+		);
+
+		const started = Date.now();
+		expect(await live.newSession()).toBe(true);
+		const waited = Date.now() - started;
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+
+		expect({
+			outgoing: await copies(outgoingFile),
+			turns: mock.calls.length,
+			told: notices.filter(notice => notice === MISSED).length,
+			waitedOutTheBound: waited >= 1_500,
+		}).toEqual({ outgoing: 1, turns: 0, told: 1, waitedOutTheBound: true });
+	});
 
 	it("stays before a clear and out of the conversation that follows it", async () => {
 		using dir = TempDir.createSync("leave-result-");

@@ -193,6 +193,7 @@ import {
 	type AsyncJobManagerApi,
 	type JobNotify,
 	type NotifyBatch,
+	type ReleasedPush,
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
@@ -1060,7 +1061,11 @@ interface AsyncDeliveryInFlight {
  * its jobs.
  */
 interface WaveRelease {
-	ids: readonly string[] | undefined;
+	pushes: readonly ReleasedPush[] | undefined;
+	/**
+	 * The pushes that reached the sink, by {@link releasedPushKey}: a push of an earlier job under one of the ids (its
+	 * row evicted while the push waited) is not the one the release queued.
+	 */
 	readonly arrived: Set<string>;
 	/**
 	 * Set when the session stops its jobs: a result that reaches the sink from then on, the stop's own release of the
@@ -1069,6 +1074,11 @@ interface WaveRelease {
 	closed: boolean;
 	/** Settles once every result the release queued has reached the sink. */
 	readonly allArrived: PromiseWithResolvers<void>;
+}
+
+/** The key of a push in {@link WaveRelease.arrived}: its job's id and generation. */
+function releasedPushKey(id: string, generation: number | undefined): string {
+	return `${id}\0${generation ?? ""}`;
 }
 
 /** A disposal's write of completed background results to the transcript, until storage confirms or refuses it. */
@@ -6781,7 +6791,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		text: string,
 		job?: AsyncJob,
 	): Promise<void> {
-		const released = this.#heardReleasedResult(jobId);
+		const released = this.#heardReleasedResult(jobId, job?.generation);
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
 		if (manager.isDeliverySuppressed(jobId, job?.generation)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
@@ -7075,21 +7085,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const ownerId = this.#agentId;
 		if (!manager || !ownerId) return;
 		const release: WaveRelease = {
-			ids: undefined,
+			pushes: undefined,
 			arrived: new Set(),
 			closed: false,
 			allArrived: Promise.withResolvers(),
 		};
 		this.#waveReleases.add(release);
-		let answer: Promise<string[]>;
+		let answer: Promise<ReleasedPush[]>;
 		try {
 			answer = manager.releaseOwnerWaves(ownerId);
 		} catch (error) {
 			answer = Promise.reject(error);
 		}
 		void answer.then(
-			ids => {
-				release.ids = ids;
+			pushes => {
+				release.pushes = pushes;
 				// The leave stopped the jobs before the answer came: what had not arrived by then was dropped.
 				if (release.closed) this.#tellWaveResultsMissed(manager, release);
 				else this.#settleWaveRelease(release);
@@ -7115,7 +7125,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		} catch (error) {
 			logger.warn("Results released from a wave had not reached the session at the deadline of their wait", {
-				jobIds: release.ids?.filter(id => !release.arrived.has(id)),
+				jobIds: release.pushes
+					?.filter(push => !release.arrived.has(releasedPushKey(push.id, push.generation)))
+					.map(push => push.id),
 				error: String(error),
 			});
 		}
@@ -7124,15 +7136,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Note that `jobId`'s result reached the delivery sink for each wave release ({@link #releaseHeldWaves}) that waits
-	 * for it and is not closed; answers whether one of them released it.
+	 * Note that the push of `jobId`'s job of `generation` reached the delivery sink for each wave release
+	 * ({@link #releaseHeldWaves}) that waits for it and is not closed; answers whether one of them released it. A push of
+	 * an earlier job under the id, whose row retention evicted, is not the one a release queued.
 	 */
-	#heardReleasedResult(jobId: string): boolean {
+	#heardReleasedResult(jobId: string, generation: number | undefined): boolean {
+		const key = releasedPushKey(jobId, generation);
 		let released = false;
 		for (const release of this.#waveReleases) {
 			if (release.closed) continue;
-			if (release.ids !== undefined && !release.ids.includes(jobId)) continue;
-			release.arrived.add(jobId);
+			if (
+				release.pushes !== undefined &&
+				!release.pushes.some(push => releasedPushKey(push.id, push.generation) === key)
+			)
+				continue;
+			release.arrived.add(key);
 			released = true;
 			this.#settleWaveRelease(release);
 		}
@@ -7141,7 +7159,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Once every result `release` queued has reached the sink, nothing of it is owed a notice. */
 	#settleWaveRelease(release: WaveRelease): void {
-		if (release.ids === undefined || release.ids.some(id => !release.arrived.has(id))) return;
+		if (
+			release.pushes === undefined ||
+			release.pushes.some(push => !release.arrived.has(releasedPushKey(push.id, push.generation)))
+		)
+			return;
 		this.#waveReleases.delete(release);
 		release.allArrived.resolve();
 	}
@@ -7156,17 +7178,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const missed: string[] = [];
 		for (const release of only ? [only] : [...this.#waveReleases]) {
 			release.closed = true;
-			if (release.ids === undefined) continue;
+			if (release.pushes === undefined) continue;
 			this.#waveReleases.delete(release);
 			release.allArrived.resolve();
-			for (const id of release.ids) {
-				if (release.arrived.has(id)) continue;
+			for (const push of release.pushes) {
+				if (release.arrived.has(releasedPushKey(push.id, push.generation))) continue;
 				try {
-					if (!only && manager.isJobResultConsumed(id)) continue;
+					// The result of the job the release queued: a later job may hold the id by now, with marks of its own.
+					if (!only && manager.isJobResultConsumed(push.id, push.generation)) continue;
 				} catch {
 					// A manager read failed (a worker's RPC can time out): name it rather than stay silent.
 				}
-				missed.push(id);
+				missed.push(push.id);
 			}
 		}
 		if (missed.length === 0) return;
