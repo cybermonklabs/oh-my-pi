@@ -300,6 +300,11 @@ const CONNECTION_CODES: Record<string, string> = {
 /** SQLSTATE 25P03: the server ended a transaction that sat idle past `idle_in_transaction_session_timeout`. */
 const IDLE_IN_TRANSACTION_ENDED = "25P03";
 
+/** Whether `error` is a server's error that ends its connection: severity `FATAL` or `PANIC`. */
+function endsConnection(error: unknown): error is PostgresError {
+	return error instanceof PostgresError && (error.severity === "FATAL" || error.severity === "PANIC");
+}
+
 /** The SQLSTATE of a server's error, before or after {@link storeError} gave it Bun's shape. */
 function sqlState(error: PostgresError): string | undefined {
 	if (SQLSTATE_RE.test(error.code)) return error.code;
@@ -324,15 +329,17 @@ function sqlState(error: PostgresError): string | undefined {
  * (see {@link closeUncertain}): `true` when the `FATAL` came while a
  * `COMMIT`, `END`, `ROLLBACK` or `PREPARE TRANSACTION` was in flight, so
  * whether the transaction committed is unknown. Such a close is
- * `ERR_POSTGRES_CONNECTION_CLOSED`, the `FATAL` as its `cause`, like a
- * connection that closed with no error, unless the `FATAL` is 25P03: the
- * server ends only a transaction that waits for its client, so nothing of
- * it committed. A `CONNECTION_CLOSED` whose close postgres.js's reading is
- * not known for (`undefined`) is left closed too.
+ * `ERR_POSTGRES_CONNECTION_CLOSED`, the server's error as its `cause`, like
+ * a connection that closed with no error, when that error ends the
+ * connection (a `FATAL`, or a `PANIC` the connection kept first, see
+ * {@link firstFatal}), unless it is 25P03: the server ends only a
+ * transaction that waits for its client, so nothing of it committed. A
+ * `CONNECTION_CLOSED` whose close postgres.js's reading is not known for
+ * (`undefined`) is left closed too.
  */
 export function storeError(error: unknown, uncertain?: boolean): unknown {
 	if (error instanceof PostgresError) {
-		if (uncertain === true && error.severity === "FATAL" && sqlState(error) !== IDLE_IN_TRANSACTION_ENDED) {
+		if (uncertain === true && endsConnection(error) && sqlState(error) !== IDLE_IN_TRANSACTION_ENDED) {
 			const message = `${error.message} (while the transaction was ending: whether it committed is unknown)`;
 			return Object.assign(new Error(message, { cause: storeError(error) }), {
 				code: "ERR_POSTGRES_CONNECTION_CLOSED",
@@ -388,11 +395,6 @@ function closeUncertain(connection: object | undefined): boolean | undefined {
 
 /** The connections {@link keepFirstFatal} made keep their first `FATAL`. */
 const keepingFirstFatal = new WeakSet<object>();
-
-/** Whether `error` is a server's error that ends its connection: severity `FATAL` or `PANIC`. */
-function endsConnection(error: unknown): error is PostgresError {
-	return error instanceof PostgresError && (error.severity === "FATAL" || error.severity === "PANIC");
-}
 
 /**
  * Make `connection` keep the first `FATAL` (or `PANIC`) the server sent it

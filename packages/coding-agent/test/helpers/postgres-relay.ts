@@ -6,7 +6,7 @@
 import * as net from "node:net";
 
 /** A backend ErrorResponse of `severity` with `sqlstate` and `text`. */
-export function errorResponse(severity: "ERROR" | "FATAL", sqlstate: string, text: string): Buffer {
+export function errorResponse(severity: "ERROR" | "FATAL" | "PANIC", sqlstate: string, text: string): Buffer {
 	const body = Buffer.from(`S${severity}\0V${severity}\0C${sqlstate}\0M${text}\0\0`);
 	const head = Buffer.alloc(5);
 	head.write("E", 0);
@@ -25,6 +25,8 @@ function isFatal(message: Buffer): boolean {
 export interface PostgresRelayOptions {
 	/** Sent to the client right before the server's FATAL. */
 	beforeFatal?: Buffer;
+	/** Sent to the client instead of the server's FATAL. */
+	replaceFatal?: Buffer;
 	/**
 	 * What the relay does once it passed the server's FATAL on: `pooler` sends {@link POOLER_SERVER_ENDED} and closes
 	 * at once; `pooler-at-next-request` closes the server's side only, and sends {@link POOLER_SERVER_ENDED} and
@@ -71,7 +73,7 @@ export async function postgresRelay(url: string, options: PostgresRelayOptions):
 					continue;
 				}
 				if (options.beforeFatal) client.write(options.beforeFatal);
-				client.write(message);
+				client.write(options.replaceFatal ?? message);
 				fatalPassed.resolve();
 				if (options.afterFatal === "pooler-at-next-request") {
 					holding = true;

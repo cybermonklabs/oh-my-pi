@@ -49,6 +49,17 @@ describe.skipIf(!RELAYED)("the SQL session store's PostgreSQL client behind a po
 		return { relay, client };
 	}
 
+	/** Terminate the backend of `reserved` from the admin login, as an administrator's `pg_terminate_backend` does. */
+	async function terminateBackend(reserved: { unsafe(query: string): Promise<unknown> }) {
+		const [row] = (await reserved.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{ pid: number }>;
+		const admin = postgres(ADMIN_URL as string, { max: 1, onnotice: () => {} });
+		try {
+			await admin`SELECT pg_terminate_backend(${row?.pid ?? 0})`;
+		} finally {
+			await admin.end();
+		}
+	}
+
 	it("gives a COMMIT sent after the server ended its idle transaction, and answered by the pooler's FATAL, the server's 25P03", async () => {
 		const { relay, client } = await relayedClient({ afterFatal: "pooler-at-next-request" });
 		const reserved = await client.reserve();
@@ -86,16 +97,39 @@ describe.skipIf(!RELAYED)("the SQL session store's PostgreSQL client behind a po
 		});
 		const reserved = await client.reserve();
 		cleanup.push(() => reserved.release());
-		const [row] = (await reserved.unsafe("SELECT pg_backend_pid() AS pid")) as unknown as Array<{ pid: number }>;
-		const admin = postgres(ADMIN_URL as string, { max: 1, onnotice: () => {} });
-		try {
-			await admin`SELECT pg_terminate_backend(${row?.pid ?? 0})`;
-		} finally {
-			await admin.end();
-		}
+		await terminateBackend(reserved);
 		await relay.fatalPassed;
 		await Bun.sleep(READ_MS);
 		const error = await rejection(reserved.unsafe("SELECT 1"));
 		expect(shape(error)).toEqual({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "57P01" });
+	});
+
+	it("reports a COMMIT the pooler's FATAL answers after the connection kept a PANIC as a closed connection: whether it committed is unknown", async () => {
+		const { relay, client } = await relayedClient({
+			replaceFatal: errorResponse("PANIC", "XX000", "could not write to file"),
+			afterFatal: "pooler-at-next-request",
+		});
+		const reserved = await client.reserve();
+		cleanup.push(() => reserved.release());
+		await reserved.unsafe("BEGIN");
+		await terminateBackend(reserved);
+		await relay.fatalPassed;
+		await Bun.sleep(READ_MS);
+		const error = await rejection(reserved.unsafe("COMMIT"));
+		expect({
+			error: shape(error),
+			unknown: String((error as Error | undefined)?.message).includes("whether it committed is unknown"),
+			causeSeverity: ((error as Error | undefined)?.cause as { severity?: unknown } | undefined)?.severity,
+			commitHeld: relay.heldBytes() > 0,
+		}).toEqual({
+			error: {
+				code: "ERR_POSTGRES_CONNECTION_CLOSED",
+				errno: undefined,
+				cause: { code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" },
+			},
+			unknown: true,
+			causeSeverity: "PANIC",
+			commitHeld: true,
+		});
 	});
 });
