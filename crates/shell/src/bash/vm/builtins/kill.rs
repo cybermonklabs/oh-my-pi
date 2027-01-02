@@ -230,7 +230,7 @@ pub(super) fn target(
 			if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
 				job.set_running();
 				job.notified = true;
-				zsh.is_some() && !job.foreground && job.procs.is_none()
+				false && zsh.is_some() && !job.foreground && job.procs.is_none()
 			} else {
 				false
 			};
