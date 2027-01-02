@@ -1594,7 +1594,7 @@ fn expand(
 	}
 	// zsh under `noexec` traces only an assignment statement's assignments
 	// (`addvars`): no command runs to be traced.
-	if (!noexec || (assign_only && !cmd.assigns.is_empty())) && xtrace::on(k, cx, vp) {
+	if xtrace::on(k, cx, vp) {
 		if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			trace_zsh(k, vp, cx, unit, &cmd.assigns, line);
 		} else {
