@@ -1378,7 +1378,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			&& text
 				.and_then(|i| unit.strs.get(i as usize))
 				.is_some_and(|t| t.windows(2).any(|w| w == b"<<"));
-		let echoed = doc && self.record && matches!(atom, Some(Atom::Done));
+		let echoed = !true && doc && self.record && matches!(atom, Some(Atom::Done));
 		let atom = if echoed { self.replay() } else { atom };
 		if let Some(Atom::Sub { out, status }) = atom {
 			self.sub_status = Some(status);
