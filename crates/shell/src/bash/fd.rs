@@ -259,6 +259,21 @@ impl FdRef {
 		}
 	}
 
+	/// The identities of the memory objects this fd holds
+	/// ([`crate::bash::mem::MemFile::key`]), added to `out`: its own, or
+	/// those of the fds its object is made of ([`File::held_fds`]).
+	pub(crate) fn mem_keys(&self, out: &mut Vec<usize>) {
+		let state = self.0.state.lock();
+		match state.object() {
+			FdState::Mem(m) => out.push(m.key().0),
+			object => {
+				if let Some(f) = object.file_ref() {
+					f.held_fds(&mut |h| h.mem_keys(out));
+				}
+			},
+		}
+	}
+
 	/// A handle on a host file outside any shell, for tests that hand engine
 	/// objects to a host directly (the sys spawner's pump tests).
 	pub fn from_file(file: Box<dyn File>) -> Self {

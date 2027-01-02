@@ -170,6 +170,23 @@ zpty -d o",
 	);
 }
 
+/// A `DEBUG` trap in the command leaves its `EXIT` trap to run: zsh runs
+/// the command with `execode`'s `exiting` 0 and leaves through `zexit`
+/// (zpty.c:433-436). The `$( )` body after it is a list zsh runs with
+/// `exiting` set, which the `DEBUG` trap clears: it leaves without the trap.
+#[test]
+fn zsh_mod_zpty_debug_trap_keeps_the_exit_trap() {
+	check(
+		"zmodload zsh/zpty
+zpty d \"trap 'print SE' EXIT; trap true DEBUG; print in\"
+zpty -r d l; zpty -r d m; print -r -- ${(q+)l} ${(q+)m}
+zpty -d d
+x=$( trap 'print SE' EXIT; trap true DEBUG; print in ); print -r -- $x",
+		"$'in\\C-M\\n' $'SE\\C-M\\n'\nin\n",
+		"",
+	);
+}
+
 /// Errors of the command's text report under `(zpty)` with the script's
 /// line numbers running on into the text.
 #[test]

@@ -984,14 +984,17 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 					if f.is_empty() {
 						continue;
 					}
-					let at_entry = match state::scope_zsh(ex.cx.store, ex.vp, i)? {
+					let zsh = state::scope_zsh(ex.cx.store, ex.vp, i)?;
+					let at_entry = match &zsh {
 						Some(z) if !z.restore_sticky => z.opts.get(ZshOpt::Functionargzero),
 						_ => {
 							state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Functionargzero)?
 						},
 					};
 					if at_entry {
-						return scalar(f);
+						// The call's first word when not the name
+						// (`command_not_found_handler`'s command).
+						return scalar(zsh.and_then(|z| z.argzero).unwrap_or(f));
 					}
 				}
 			}
@@ -1070,9 +1073,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		Special::Ttyidle => scalar(BString::from("-1")),
 		Special::ZshSubshell => scalar(num(crate::bash::vm::subshell_depth(ex.vp))),
 		Special::TryBlockError => scalar(num(crate::bash::vm::exec::try_block_error(ex.vp))),
-		Special::TryBlockInterrupt => {
-			scalar(num(crate::bash::vm::exec::try_block_error(ex.vp).min(0)))
-		},
+		Special::TryBlockInterrupt => scalar(num(crate::bash::vm::exec::try_block_interrupt(ex.vp))),
 		Special::Pipestatus => {
 			Ok(Some(PValue::Array(ex.vp.pipestatus.iter().map(|s| num(*s)).collect())))
 		},
@@ -1764,7 +1765,10 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 			let v = super::params::parse_int(&as_scalar(&value));
 			crate::bash::vm::exec::set_try_block_error(ex.vp, v);
 		},
-		Special::TryBlockInterrupt => {},
+		Special::TryBlockInterrupt => {
+			let v = super::params::parse_int(&as_scalar(&value));
+			crate::bash::vm::exec::set_try_block_interrupt(ex.vp, v);
+		},
 		Special::Histsize | Special::Savehist => {
 			let v = super::params::parse_int(&as_scalar(&value));
 			let save = sp == Special::Savehist;

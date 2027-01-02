@@ -506,6 +506,8 @@ pub enum IntrinsicId {
 	Zsocket,
 	Ztcp,
 	Zftp,
+	Bye,
+	Ttyctl,
 	/// A zsh autoload stub (`zmodload -ab`/`-aF b:NAME`) naming a builtin
 	/// no module of the engine defines: running it loads the module, which
 	/// fails to define it. Never looked up by name (no command word has a
@@ -638,6 +640,8 @@ impl IntrinsicId {
 			| Self::Zsocket
 			| Self::Ztcp
 			| Self::Zftp
+			| Self::Bye
+			| Self::Ttyctl
 			| Self::Zdelattr
 			| Self::Zlistattr => matches!(dialect, Dialect::Zsh),
 			_ => true,

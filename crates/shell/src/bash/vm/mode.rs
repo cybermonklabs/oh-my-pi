@@ -325,6 +325,7 @@ pub fn enter_call(
 		keep_underscore,
 		underscore,
 		specials: Vec::new(),
+		argzero: None,
 	});
 	match sticky {
 		Some(s) if switch_sticky => apply_sticky(root, store, vp, s)?,
@@ -435,6 +436,7 @@ pub fn save_for_emulate(
 		keep_underscore: false,
 		underscore:      None,
 		specials:        Vec::new(),
+		argzero:         None,
 	}))
 }
 

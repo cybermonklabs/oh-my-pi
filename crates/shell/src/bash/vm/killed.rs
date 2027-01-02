@@ -388,6 +388,68 @@ pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op)
 	}
 }
 
+/// Whether zsh runs the external or the `( … )` of `op` (whose ops end
+/// before `after`, else the external's next op) in the process of a fork (`vp`,
+/// in its base frame): the whole command of a pipeline stage or a background
+/// job (`execcmd_exec` forks it as the process), or its last command (`last1`,
+/// exec.c 3571-3573) while no trap counts ([`counts_a_trap`]) and no `=( )`
+/// file or process substitution is to clean up (`files`, zsh `havefiles`):
+/// the command that ends the list of a `( … )` or a command substitution
+/// ([`Unit::tails`]; in a `for` on its last word, [`zsh_last_pass`]; in a
+/// fork that runs text, once no text is left). The process is then the
+/// program's or the subshell's, and its status the fork's.
+pub(super) fn zsh_fork_exec(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	op: Op,
+	after: Option<u32>,
+	files: bool,
+) -> bool {
+	let [f] = vp.frames.as_slice() else {
+		return false;
+	};
+	let Some(u) = f.unit.as_deref() else {
+		return false;
+	};
+	if vp.mode.dialect() != Dialect::Zsh || vp.parent.is_none() {
+		return false;
+	}
+	// The stage's first op is the command's own, and only the command's
+	// end (its `Leave`, `PopRedir`) comes before the stage's `SubExit`.
+	let whole = matches!(
+		base_spawn(u, f.pc),
+		Some((s, i)) if matches!(s.kind, SpawnKind::Background | SpawnKind::Pipeline)
+			&& u.ops.get(s.stages[i].entry as usize).is_some_and(|o| o.node == op.node)
+	) && u
+		.ops
+		.get(after.unwrap_or(f.pc + 1) as usize..)
+		.is_some_and(|rest| {
+			rest
+				.iter()
+				.find(|o| !(o.node == op.node && matches!(o.code, Opcode::Leave | Opcode::PopRedir)))
+				.is_some_and(|o| o.code == Opcode::SubExit)
+		});
+	// A fork that runs text (`$( )`, `<( )`) parses it a complete command at
+	// a time: a tail is its last command only once no text is left.
+	let text_left = matches!(&f.kind, FrameKind::Script { src, pos, aux, .. }
+		if (pos.0 as usize) < src.len() || aux.as_ref().is_some_and(|a| a.pending.is_some()));
+	whole
+		|| (u.tails.binary_search(&op.node).is_ok()
+			&& !text_left
+			&& !files
+			&& f.loops.iter().all(zsh_last_pass)
+			&& !counts_a_trap(k, cx, vp, false).unwrap_or(true))
+}
+
+/// zsh `havefiles`: a process substitution or `=( )` file of the op
+/// running is open, which keeps the shell to clean up after the command
+/// ([`zsh_fork_exec`]; an external's count as its words leave them,
+/// [`super::proc::NoFork::arg_files`]).
+pub(super) fn zsh_files(vp: &Vproc) -> bool {
+	!vp.procsubs().is_empty() || vp.zsh.as_ref().is_some_and(|z| !z.tempfiles.is_empty())
+}
+
 /// Whether a trap makes bash fork a `( … )`'s last command
 /// (`should_optimize_fork`): a signal trap with an action set in the
 /// subshell (an inherited one is reset there, an ignoring one does not
@@ -1226,7 +1288,7 @@ fn no_fork(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
 /// ([`Unit::tails`]), passes `last1` on: a `for` on its last word (its
 /// variables took the last), and a `try`'s always-list. A tail is only ever
 /// in those.
-const fn zsh_last_pass(rec: &LoopRec) -> bool {
+pub(super) const fn zsh_last_pass(rec: &LoopRec) -> bool {
 	match &rec.kind {
 		LoopKind::For { items, next, .. } | LoopKind::ForMulti { items, next, .. } => {
 			*next as usize >= items.len()

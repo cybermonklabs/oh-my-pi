@@ -1,8 +1,9 @@
 //! Job control of `obash` invoked as an interactive `zsh -f -i`, against the
 //! real `/bin/zsh` on the same pty sessions: `^Z` on a foreground external,
-//! `jobs`, `bg`, `fg` and `^C`, the terminal modes after a suspension, and
-//! `exit` with a stopped job. Only the job lines are compared (`zsh: …`,
-//! `[n] …`) with pids masked: the prompts are the line editor's.
+//! `jobs`, `bg`, `fg` and `^C`, the terminal modes after a suspension and
+//! under `ttyctl -f`, and `exit` with a stopped job. Only the job lines are
+//! compared (`zsh: …`, `[n] …`) with pids masked: the prompts are the line
+//! editor's.
 //!
 //! A key that signals a job is typed once the job's processes run in the
 //! terminal's foreground process group ([`Pty::wait_job_running`]), not a
@@ -285,6 +286,49 @@ fn a_suspended_job_does_not_leave_its_terminal_modes() -> io::Result<()> {
 		let seen = pty.read_until("\nmode=", TIMEOUT)?;
 		let rest = pty.read_until("\n", TIMEOUT)?;
 		assert_eq!(rest.trim_end(), "echo", "real zsh: {real}; {seen}");
+	}
+	Ok(())
+}
+
+/// `ttyctl -f` freezes the terminal modes the shell keeps. Unfrozen, the
+/// shell takes the modes a foreground command left (zsh `jobs.c`
+/// `gettyinfo` after the job) and the modes a widget set before `zle -I`
+/// (zsh `zle_main.c`, `fetchttyinfo`); frozen, it keeps its own. A widget
+/// without `zle -I` changes nothing either way (the control). Each case
+/// sets `tostop` and the next command reads it.
+#[test]
+fn ttyctl_f_keeps_the_shells_terminal_modes() -> io::Result<()> {
+	const PROBE: &str = "stty -a | tr ' ' '\\n' | grep -x -e tostop -e -tostop | sed 's/^/mode=/'";
+	const WIDGET: &str = "w() { zle -I; stty tostop </dev/tty; }; zle -N w; bindkey '^Xw' w";
+	const NO_INVALIDATE: &str = "w() { stty tostop </dev/tty; }; zle -N w; bindkey '^Xw' w";
+	let cases: [(&str, &[&str], bool, &str); 6] = [
+		("a command", &["stty tostop"], false, "tostop"),
+		("a command, frozen", &["ttyctl -f", "stty tostop"], false, "-tostop"),
+		("a command, unfrozen", &["ttyctl -f", "ttyctl -u", "stty tostop"], false, "tostop"),
+		("a widget", &[WIDGET], true, "tostop"),
+		("a widget, frozen", &["ttyctl -f", WIDGET], true, "-tostop"),
+		("a widget without zle -I", &[NO_INVALIDATE], true, "-tostop"),
+	];
+	for real in [false, true] {
+		if real && !have_real_zsh() {
+			continue;
+		}
+		let who = if real { "zsh" } else { "obash" };
+		for (name, lines, widget, want) in cases {
+			let mut pty = shell(real)?;
+			for text in lines {
+				line(&mut pty, text)?;
+			}
+			if widget {
+				pty.zle_sync(TIMEOUT)?;
+				pty.write("\x18w")?;
+				line(&mut pty, "")?;
+			}
+			line(&mut pty, PROBE)?;
+			let seen = pty.read_until("\nmode=", TIMEOUT)?;
+			let rest = pty.read_until("\n", TIMEOUT)?;
+			assert_eq!(rest.trim_end(), want, "{who}, {name}: {seen}");
+		}
 	}
 	Ok(())
 }

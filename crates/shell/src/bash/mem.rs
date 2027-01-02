@@ -732,6 +732,16 @@ impl MemObj {
 		}
 	}
 
+	/// Identity of the shared state, as [`MemFile::key`] gives it for every
+	/// end this object hands out.
+	pub fn key(&self) -> usize {
+		match self {
+			Self::Pipe(s) => Arc::as_ptr(s).addr(),
+			Self::Buf(b) => Arc::as_ptr(&b.pos).addr(),
+			Self::Capture(c) => c.key(),
+		}
+	}
+
 	/// The capture this object is, if it is one.
 	pub fn capture(&self) -> Option<Capture> {
 		match self {

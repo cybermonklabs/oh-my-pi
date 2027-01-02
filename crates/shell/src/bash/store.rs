@@ -568,6 +568,12 @@ pub struct ZshScope {
 	/// ([`Attrs::ZSH_LOCAL_SPECIAL`]), whose values come back on return.
 	#[serde(default)]
 	pub specials:        Vec<BString>,
+	/// `$0` under FUNCTION_ARGZERO when it is not the function's name: zsh
+	/// `doshfunc` takes it from the call's first word, which for
+	/// `command_not_found_handler` is the command's name (`commandnotfound`);
+	/// `$funcstack` and diagnostics keep the function's name.
+	#[serde(default)]
+	pub argzero:         Option<BString>,
 }
 
 /// Kinds of lossy mode crossing (`Diag::ModeLossy`), as bits
@@ -1877,6 +1883,11 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// zsh `ttyctl -f` froze the terminal modes (zsh's `ttyfrozen`;
+	/// `Record::Misc` `1`; absent: not frozen): the shell keeps its own
+	/// modes when a foreground job ends or the line editor reads them again
+	/// (`crate::bash::vm::jobctl::tty_frozen`).
+	ZshTtyFrozen,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1969,7 +1980,8 @@ impl MiscKey {
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked
 			| Self::Profile
-			| Self::HeldIgnored => true,
+			| Self::HeldIgnored
+			| Self::ZshTtyFrozen => true,
 		}
 	}
 }

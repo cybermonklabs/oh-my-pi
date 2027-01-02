@@ -95,9 +95,13 @@ use crate::bash::{
 	ids::{AstNodeId, ModeId, UnitId},
 };
 
-/// IR version; part of the frames header. Raised with every change to a
-/// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+/// IR version; part of the frames header and of every unit id. Raised with
+/// every change to a serialized IR type and to the code a source lowers to
+/// (37: a zsh `( … )` records the commands its `last1` reaches in
+/// [`Unit::tails`]; 38: zsh list markers carry [`Op::EXITING`], an empty
+/// list gets its own marker, and a background job's last pipeline runs
+/// with `exiting`).
+pub const IR_VERSION: u32 = 38;
 
 /// Opcodes.
 #[derive(
@@ -215,6 +219,20 @@ impl Op {
 	/// Flag on a background `Spawn`: zsh `&!`/`&|`, the job is disowned at
 	/// once (not in the job table).
 	pub const DISOWN: u8 = 1 << 7;
+	/// Flag on the list markers (`Nop`) of the items of a list zsh runs
+	/// with `execlist`'s `exiting` when the list its chain starts from runs
+	/// so (`lower::zsh_exiting`), and on the `Spawn` of a pipeline whose
+	/// last stage, which the shell runs itself, goes on with it. zsh units
+	/// only. Shares its bit with the `ForIn`-only [`Self::SELECT`].
+	pub const EXITING: u8 = 1 << 3;
+	/// `Nop` operand `a` of a [`Self::LIST_END`] or [`Self::LIST_EMPTY`]
+	/// flagged [`Self::EXITING`]: the marker ends the last item of its list
+	/// (or the empty list), where zsh runs the `EXIT` trap (exec.c:1597).
+	pub const LAST_ITEM: u32 = 1;
+	/// `Nop` operand `b` in a zsh unit: the end of an empty list (`{ }`)
+	/// zsh runs with `exiting` (flagged [`Self::EXITING`]): the `EXIT`
+	/// trap's point, not a DEBUG trap's (`execlist` runs no sublist).
+	pub const LIST_EMPTY: u32 = 3;
 	/// `Nop` operand `b` in a zsh unit: the end of a list (the DEBUG trap
 	/// point after it).
 	pub const LIST_END: u32 = 2;
