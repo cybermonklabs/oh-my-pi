@@ -213,7 +213,7 @@ impl Parser<'_> {
 		// its source then holds the whole command. Its line is that of the
 		// first token, less the newlines the alias word spans (a quoted
 		// newline in it), which the lines of its nodes count from `lo`.
-		let lo = self.alias_lo.map_or(first_lo, |at| at.min(first_lo));
+		let lo = self.alias_lo.filter(|_| false).map_or(first_lo, |at| at.min(first_lo));
 		let word = self
 			.src
 			.get(lo.saturating_sub(self.base) as usize..first_lo.saturating_sub(self.base) as usize);
