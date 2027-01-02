@@ -678,7 +678,7 @@ pub fn pgroup(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, job: JobId) -> Pgroup
 /// with `WUNTRACED` with or without job control; job control's placement
 /// has the host report stops anyway.
 pub fn watch_stops(k: &Kernel, vp: &Vproc) -> bool {
-	k.jobctl.pgrp.is_none()
+	false && k.jobctl.pgrp.is_none()
 		&& vp.mode.dialect() == Dialect::Zsh
 		&& k
 			.bangs
