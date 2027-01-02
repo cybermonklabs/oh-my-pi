@@ -7,6 +7,7 @@
  *   with its own change of the first turn; the session appends its last turn, and its agent session disposes. The
  *   child writes `DIR/closed.json` and exits, as `/exit` does.
  * - MODE `signal`: as `other`, but the process then stops on a SIGTERM.
+ * - MODE `unkept`: as `other`, in a process that keeps no exit records (an SDK caller that never turns them on).
  * - MODE `lost`: no other writer. The session appends its last turn and stops request capture; that whole write
  *   lands, but its reply is lost and every read fails, and the close's whole write does not land: the store took
  *   everything, and the close ends without knowing it.
@@ -87,8 +88,8 @@ function agentSession(sessionManager: SessionManager): AgentSession {
 	});
 }
 
-if (mode === "other" || mode === "signal" || mode === "lost") {
-	SessionManager.keepUnsentAtExit(records);
+if (mode === "other" || mode === "signal" || mode === "lost" || mode === "unkept") {
+	if (mode !== "unkept") SessionManager.keepUnsentAtExit(records);
 	const table = store === "file" ? "" : `ic_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
 	const storage = store === "file" ? new FileSessionStorage() : await sqlStore(table, true);
 	const lost = { on: false };

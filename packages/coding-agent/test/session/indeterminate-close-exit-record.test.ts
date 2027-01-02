@@ -14,7 +14,12 @@ import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 
-async function runChild(dir: string, mode: "other" | "signal" | "lost" | "reopen", store: string, dsn?: string) {
+async function runChild(
+	dir: string,
+	mode: "other" | "signal" | "lost" | "unkept" | "reopen",
+	store: string,
+	dsn?: string,
+) {
 	const script = path.join(import.meta.dir, "indeterminate-close-child.ts");
 	const child = Bun.spawn([process.execPath, script, dir, mode, store, ...(dsn ? [dsn] : [])], {
 		stdout: "pipe",
@@ -172,6 +177,20 @@ describe("a close that ends without knowing what the store holds", () => {
 			});
 			const records = path.join(dir, "unsent-sessions");
 			expect(fs.existsSync(records) ? fs.readdirSync(records) : []).toEqual([]);
+		});
+	}, 120_000);
+
+	it("releases the entries as before in a process that keeps no exit records (control)", async () => {
+		await inDir(undefined, async dir => {
+			const exited = await runChild(dir, "unkept", "sqlite");
+			const closed = closedOf(dir, exited);
+			expect({ code: exited.code, rejected: closed.closed.startsWith("rejected"), keeps: closed.keeps }).toEqual({
+				code: 0,
+				rejected: true,
+				keeps: false,
+			});
+			expect(closed.entries).toBe(0);
+			expect(fs.existsSync(path.join(dir, "unsent-sessions"))).toBe(false);
 		});
 	}, 120_000);
 

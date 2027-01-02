@@ -2490,9 +2490,12 @@ function heldAction(reason: string): string {
 	return Object.hasOwn(HELD_ACTIONS, reason) ? HELD_ACTIONS[reason as keyof typeof HELD_ACTIONS] : HELD_ACTIONS.open;
 }
 
+/** How a session's unsent entries end if the process ends first: `kept`, exit records are on ({@link keepUnsentAtExit}). */
+const atExit = (kept: boolean): string => `${kept ? "are kept in an exit record" : "are lost"} if this process ends`;
+
 /** What the line that counts every unsent session says: true of each, whatever sends its entries again. */
-const UNSENT_ACTION =
-	"The entries are in memory, and are lost if this process ends before the store takes them. The line that " +
+const unsentSummary = (kept: boolean): string =>
+	`The entries are in memory, and ${atExit(kept)} before the store takes them. The line that ` +
 	"names each session says what sends its entries again.";
 
 /**
@@ -2500,14 +2503,14 @@ const UNSENT_ACTION =
  * on its store sends them again (an outage's refusal, see {@link isSessionStoreOutage}); `writesAgain`, the session
  * is not sealed, so its own next write sends them. A sealed session whose refusal is no outage has neither.
  */
-function unsentAction(queued: boolean, writesAgain: boolean): string {
+function unsentAction(queued: boolean, writesAgain: boolean, kept: boolean): string {
 	if (queued && writesAgain)
-		return "The entries are in memory. They are sent again when a write to this store lands or the session writes again, and are lost if this process ends first.";
+		return `The entries are in memory. They are sent again when a write to this store lands or the session writes again, and ${atExit(kept)} first.`;
 	if (queued)
-		return "The entries are in memory. They are sent again when a write to this store lands, and are lost if this process ends first.";
+		return `The entries are in memory. They are sent again when a write to this store lands, and ${atExit(kept)} first.`;
 	if (writesAgain)
-		return "The entries are in memory. They are sent again when the session writes again, and are lost if this process ends first.";
-	return "The entries are in memory, and nothing sends them again: the session is sealed, and this refusal does not end when the store takes another write. They are lost when the session is released or this process ends.";
+		return `The entries are in memory. They are sent again when the session writes again, and ${atExit(kept)} first.`;
+	return `The entries are in memory, and nothing sends them again: the session is sealed, and this refusal does not end when the store takes another write. They are lost when the session is released, and ${atExit(kept)} first.`;
 }
 
 /**
@@ -4089,7 +4092,7 @@ export class SessionManager {
 				manager.#unsentNamed = true;
 				logger.warn("A session's entries have not reached the store", {
 					...status,
-					action: unsentAction(manager.#waitsForStore(), !manager.#released),
+					action: unsentAction(manager.#waitsForStore(), !manager.#released, !!SessionManager.#unsentRecordsDir),
 				});
 			}
 			const reason = String(status.reason);
@@ -4102,7 +4105,7 @@ export class SessionManager {
 			sessions,
 			oldestMs,
 			reasons,
-			action: UNSENT_ACTION,
+			action: unsentSummary(!!SessionManager.#unsentRecordsDir),
 		});
 	}
 
@@ -11575,7 +11578,8 @@ export class SessionManager {
 			} catch (error) {
 				failed = true;
 				const unknown = error instanceof SessionPersistenceIndeterminateError ? error : this.#diskFailure;
-				if (unknown instanceof SessionPersistenceIndeterminateError)
+				// Only an exit that keeps records writes the entries down; without one, the close releases them as before.
+				if (unknown instanceof SessionPersistenceIndeterminateError && SessionManager.#unsentRecordsDir)
 					this.#closeUnknown = [unknown.operationError, ...unknown.recoveryErrors].some(
 						inner => inner instanceof SessionWriteConflictError,
 					)
