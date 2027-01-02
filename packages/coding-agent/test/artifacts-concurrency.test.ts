@@ -25,9 +25,9 @@ it("does not clobber a model-written spill name created after the last spill", a
 	const occupied = "0mjlwa3k2-q7z0x4m1p9b2c";
 	const next = "0mjlwa3k2-q7z0x4m1p9b2d";
 	const draws = ["0mjlwa3k2-q7z0x4m1p9b2b", occupied, next];
-	const manager = new ArtifactManager(dir.path(), null, undefined, () => draws.shift()!);
+	const manager = new ArtifactManager(dir.join("local"), null, undefined, () => draws.shift()!);
 	await manager.save("first");
-	const modelFile = dir.join(spillFileName(occupied));
+	const modelFile = dir.join("local", spillFileName(occupied));
 	await Bun.write(modelFile, "model notes");
 
 	const second = await manager.save("second");

@@ -15,7 +15,7 @@ describe("spill id source", () => {
 		using tempDir = TempDir.createSync("@omp-spill-id-source-");
 		const clock = [WHEN, WHEN, WHEN - 1];
 		let byte = 0;
-		const manager = new ArtifactManager(tempDir.path(), null, undefined, () => idAt(clock.shift()!, byte++));
+		const manager = new ArtifactManager(tempDir.join("local"), null, undefined, () => idAt(clock.shift()!, byte++));
 		const first = await manager.save("first");
 		const second = await manager.save("second");
 		const third = await manager.save("third");
@@ -29,12 +29,13 @@ describe("spill id source", () => {
 		using tempDir = TempDir.createSync("@omp-spill-id-source-");
 		const [start, end] = ARTIFACT_ID_TIME_RANGE;
 		const clock = [start, end, end - 1];
-		const manager = new ArtifactManager(tempDir.path(), null, undefined, () => idAt(clock.shift()!, 0));
+		const root = tempDir.join("local");
+		const manager = new ArtifactManager(root, null, undefined, () => idAt(clock.shift()!, 0));
 		const first = await manager.save("first");
 		await expect(manager.save("refused")).rejects.toThrow("clock must read");
 		const last = await manager.save("last");
 		expect(first).not.toBe(last);
-		expect((await fs.readdir(tempDir.path())).sort()).toEqual([".spills", spillFileName(first), spillFileName(last)]);
+		expect((await fs.readdir(root)).sort()).toEqual([spillFileName(first), spillFileName(last)].sort());
 	});
 
 	it("gives ids from the same clock to separate managers even if one folder has far-ahead numbered files", async () => {
@@ -51,11 +52,12 @@ describe("spill id source", () => {
 
 	it("keeps a missing spill unresolved when the same millisecond is seen by another manager", async () => {
 		using tempDir = TempDir.createSync("@omp-spill-id-source-");
+		const root = tempDir.join("local");
 		let byte = 0;
-		const first = new ArtifactManager(tempDir.path(), null, undefined, () => idAt(WHEN, byte++));
+		const first = new ArtifactManager(root, null, undefined, () => idAt(WHEN, byte++));
 		const ids = [await first.save("a"), await first.save("b"), await first.save("c")];
-		await fs.unlink(tempDir.join(spillFileName(ids[1]!)));
-		const second = new ArtifactManager(tempDir.path(), null, undefined, () => idAt(WHEN, 3));
+		await fs.unlink(path.join(root, spillFileName(ids[1]!)));
+		const second = new ArtifactManager(root, null, undefined, () => idAt(WHEN, 3));
 		expect(ids).not.toContain(await second.save("new output"));
 		expect(await second.getPath(ids[1]!)).toBeNull();
 	});

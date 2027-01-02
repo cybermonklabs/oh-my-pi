@@ -13,7 +13,7 @@ describe("artifact ids of both forms", () => {
 		using dir = TempDir.createSync("@omp-artifact-id-forms-");
 		await Bun.write(dir.join("local", "7.log"), "numbered output\n");
 		await Bun.write(dir.join("local", `${NEW_ID}.log`), "new output\n");
-		await Bun.write(dir.join("local", ".spills"), `${NEW_ID}\n`);
+		await Bun.write(dir.join(".local.spills"), `${NEW_ID}\n`);
 		await Bun.write(dir.join("investigation.md"), "a subagent's report\n");
 
 		const handler = new LocalProtocolHandler();

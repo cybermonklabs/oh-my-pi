@@ -5,7 +5,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
-import { spillCopyFilter, SPILL_RECORD } from "../session/spill-record";
+import { spillCopyFilter } from "../session/spill-record";
 import {
 	buildDirectoryResource,
 	containedRealPath,
@@ -143,7 +143,6 @@ async function listFilesRecursively(rootPath: string): Promise<string[]> {
 		const entries = await fs.readdir(path.join(rootPath, relativeDir), { withFileTypes: true });
 		const subdirs: Promise<void>[] = [];
 		for (const entry of entries) {
-			if (relativeDir === "" && entry.name === SPILL_RECORD && entry.isFile()) continue;
 			const entryPath = path.join(relativeDir, entry.name);
 			if (entry.isDirectory()) {
 				subdirs.push(walk(entryPath));

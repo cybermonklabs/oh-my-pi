@@ -43,7 +43,14 @@ import {
 } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
-import { isSpillRootPath, pruneSpillRecord, recordedSpillIds, recordSpillIds, SPILL_RECORD } from "./spill-record";
+import {
+	carrySpillRecord,
+	isSpillRootPath,
+	pruneSpillRecord,
+	recordedSpillIds,
+	recordSpillIds,
+	spillRootOfRecord,
+} from "./spill-record";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -136,8 +143,14 @@ async function mergeDirectoryInto(
 	const isSpillDirectory = isSpillRootPath(prefix);
 	const recordedIds = isSpillDirectory ? await recordedSpillIds(source) : undefined;
 	const movedSpillIds: string[] = [];
+	const recordedRoots: string[] = [];
+	const renamedEntries = new Set<string>();
 	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
-		if (isSpillDirectory && entry.name === SPILL_RECORD && entry.isFile()) continue;
+		const recordedRoot = entry.isFile() ? spillRootOfRecord(prefix, entry.name) : undefined;
+		if (recordedRoot !== undefined) {
+			recordedRoots.push(recordedRoot);
+			continue;
+		}
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
@@ -154,6 +167,7 @@ async function mergeDirectoryInto(
 				if (entry.isDirectory()) {
 					try {
 						await moveEntryWithoutReplacing(from, to, true);
+						renamedEntries.add(entry.name);
 					} catch (err) {
 						if (!isFsError(err) || err.code !== "EXDEV") throw err;
 						await fs.promises.mkdir(to);
@@ -174,6 +188,10 @@ async function mergeDirectoryInto(
 		}
 	}
 	await recordSpillIds(destination, movedSpillIds);
+	for (const root of recordedRoots) {
+		if (renamedEntries.has(root)) await carrySpillRecord(path.join(source, root), path.join(destination, root));
+		else await pruneSpillRecord(path.join(source, root));
+	}
 	try {
 		if (isSpillDirectory) await pruneSpillRecord(source);
 		await fs.promises.rmdir(source);

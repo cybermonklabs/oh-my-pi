@@ -2,15 +2,19 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { copyLocalArtifacts, listLocalFiles } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { spillFileName, TempDir } from "@oh-my-pi/pi-utils";
 
-const SPILL_RECORD = ".spills";
-async function recordedSpillIds(dir: string): Promise<Set<string>> {
+function spillRecordPath(localRoot: string): string {
+	return path.join(path.dirname(localRoot), `.${path.basename(localRoot)}.spills`);
+}
+
+async function recordedSpillIds(localRoot: string): Promise<Set<string>> {
 	try {
-		const text = await fs.readFile(path.join(dir, SPILL_RECORD), "utf8");
+		const text = await fs.readFile(spillRecordPath(localRoot), "utf8");
 		return new Set(text.split("\n").filter(line => line.length > 0));
 	} catch {
 		return new Set();
@@ -120,7 +124,7 @@ describe("ArtifactManager", () => {
 	it("claims each id's file before content lands, and draws again while an id names an existing file", async () => {
 		using tempDir = TempDir.createSync("@omp-artifact-ids-unique-");
 		const drawn = ["0mjlwa3k2-q7z0x4m1p9b2c", "0mjlwa3k2-q7z0x4m1p9b2c", "0mjlwa3k2-q7z0x4m1p9b2d"];
-		const manager = new ArtifactManager(tempDir.path(), null, undefined, () => drawn.shift()!);
+		const manager = new ArtifactManager(tempDir.join("local"), null, undefined, () => drawn.shift()!);
 		const first = await manager.allocatePath();
 		expect(first.id).toBe("0mjlwa3k2-q7z0x4m1p9b2c");
 		expect(await Bun.file(first.path).exists()).toBe(true);
@@ -130,10 +134,11 @@ describe("ArtifactManager", () => {
 
 	it("gives up after 16 ids that each name an existing file", async () => {
 		using tempDir = TempDir.createSync("@omp-artifact-ids-unique-");
-		const taken = path.join(tempDir.path(), "0mjlwa3k2-q7z0x4m1p9b2c.log");
+		const root = tempDir.join("local");
+		const taken = path.join(root, "0mjlwa3k2-q7z0x4m1p9b2c.log");
 		await Bun.write(taken, "taken");
 		let draws = 0;
-		const manager = new ArtifactManager(tempDir.path(), null, undefined, () => {
+		const manager = new ArtifactManager(root, null, undefined, () => {
 			if (++draws > 16) throw new Error("Allocation exceeded the retry limit");
 			return "0mjlwa3k2-q7z0x4m1p9b2c";
 		});
@@ -144,28 +149,27 @@ describe("ArtifactManager", () => {
 
 	it("names each id it wrote in the directory's record, and keeps an artifact whose record could not be written", async () => {
 		using dir = TempDir.createSync("@omp-artifact-record-");
-		const manager = new ArtifactManager(dir.path(), null);
+		const root = dir.join("local");
+		const manager = new ArtifactManager(root, null);
 		const first = await manager.save("one");
 		const second = await manager.save("two");
-		expect((await fs.readFile(path.join(dir.path(), SPILL_RECORD), "utf8")).split("\n").filter(Boolean)).toEqual([
-			first,
-			second,
-		]);
+		expect((await fs.readFile(spillRecordPath(root), "utf8")).split("\n").filter(Boolean)).toEqual([first, second]);
 
-		await fs.rm(path.join(dir.path(), SPILL_RECORD));
-		await fs.mkdir(path.join(dir.path(), SPILL_RECORD));
+		await fs.rm(spillRecordPath(root));
+		await fs.mkdir(spillRecordPath(root));
 		const third = await manager.save("three");
 		expect(await manager.exists(third)).toBe(true);
 		expect(await Bun.file((await manager.getPath(third))!).text()).toBe("three");
-		expect(await recordedSpillIds(dir.path())).toEqual(new Set());
+		expect(await recordedSpillIds(root)).toEqual(new Set());
 	});
 
 	it("records an id it saves after a record whose last line was cut short", async () => {
 		using dir = TempDir.createSync("@omp-artifact-record-");
-		await Bun.write(path.join(dir.path(), SPILL_RECORD), "0mjlwa3k2-q7z0");
-		const manager = new ArtifactManager(dir.path(), null);
+		const root = dir.join("local");
+		await Bun.write(spillRecordPath(root), "0mjlwa3k2-q7z0");
+		const manager = new ArtifactManager(root, null);
 		const id = await manager.save("output");
-		expect((await recordedSpillIds(dir.path())).has(id)).toBe(true);
+		expect((await recordedSpillIds(root)).has(id)).toBe(true);
 	});
 
 	it("gives a session and the clone it hands its journal to different ids", async () => {
@@ -197,11 +201,56 @@ it("copies a user's files in a folder named local inside the local:// root, a .s
 	const nested = path.join("local", "research", "local");
 	const tagged = "0mjlwa3k2-q7z0x4m1p9b2c.log";
 	await Bun.write(`${source}.jsonl`, "{}\n");
-	await Bun.write(path.join(source, nested, SPILL_RECORD), "user notes\n");
+	await Bun.write(path.join(source, nested, ".spills"), "user notes\n");
 	await Bun.write(path.join(source, nested, tagged), "research log");
 
 	await copySessionArtifacts(`${source}.jsonl`, `${destination}.jsonl`);
 
-	expect(await Bun.file(path.join(destination, nested, SPILL_RECORD)).text()).toBe("user notes\n");
+	expect(await Bun.file(path.join(destination, nested, ".spills")).text()).toBe("user notes\n");
 	expect(await Bun.file(path.join(destination, nested, tagged)).text()).toBe("research log");
+});
+
+const USER_SPILLS_FILE = "Project notes\nSecond line without a newline";
+
+async function sessionWithUserSpillsFile(dir: TempDir) {
+	const session = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+	session.appendMessage({ role: "user", content: "run it", timestamp: Date.now() });
+	session.appendMessage(assistant("done"));
+	await session.flush();
+	const localRoot = path.join(session.getArtifactsDir()!, "local");
+	await Bun.write(path.join(localRoot, ".spills"), USER_SPILLS_FILE);
+	return { session, localRoot };
+}
+
+describe("a user's local://.spills file", () => {
+	it("keeps its bytes and stays listed when the session saves a new spill", async () => {
+		using dir = TempDir.createSync("@omp-artifact-ids-unique-");
+		const { session, localRoot } = await sessionWithUserSpillsFile(dir);
+		try {
+			const id = await session.saveArtifact("new output");
+			expect(await Bun.file((await session.getArtifactPath(id!))!).text()).toBe("new output");
+			expect(await Bun.file(path.join(localRoot, ".spills")).text()).toBe(USER_SPILLS_FILE);
+			const listed = await listLocalFiles({ getArtifactsDir: () => session.getArtifactsDir() });
+			expect(listed.map(entry => entry.name)).toContain(".spills");
+		} finally {
+			await session.close();
+		}
+	});
+
+	it("is copied byte for byte with the session's files and with its local:// root", async () => {
+		using dir = TempDir.createSync("@omp-artifact-ids-unique-");
+		const { session, localRoot } = await sessionWithUserSpillsFile(dir);
+		try {
+			const id = await session.saveArtifact("new output");
+			await copySessionArtifacts(session.getSessionFile()!, dir.join("copy.jsonl"));
+			expect(await Bun.file(dir.join("copy", "local", ".spills")).text()).toBe(USER_SPILLS_FILE);
+			expect(await Bun.file(dir.join("copy", "local", spillFileName(id!))).text()).toBe("new output");
+			const handedOff = dir.join("handed-off", "local");
+			await copyLocalArtifacts(localRoot, handedOff);
+			expect(await Bun.file(path.join(handedOff, ".spills")).text()).toBe(USER_SPILLS_FILE);
+			expect(await Bun.file(path.join(handedOff, spillFileName(id!))).text()).toBe("new output");
+		} finally {
+			await session.close();
+		}
+	});
 });

@@ -384,7 +384,7 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		expect(allocate).toHaveBeenCalledTimes(80);
 		const next = (await artifacts.allocatePath()).id;
 		expect(all.has(next)).toBe(false);
-		const record = await Bun.file(path.join(artifacts.dir, ".spills")).text();
+		const record = await Bun.file(path.join(sessionDir, ".local.spills")).text();
 		expect(new Set(record.trim().split("\n"))).toEqual(new Set([...all, next]));
 
 		const saved = await first("save", artifacts, "worker content");

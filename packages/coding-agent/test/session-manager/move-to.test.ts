@@ -631,7 +631,7 @@ describe("SessionManager.moveTo", () => {
 		expect(fs.existsSync(away)).toBe(false);
 		expect(await session.getArtifactPath(firstId)).toBe(spillPath(home, firstId));
 		expect(await session.getArtifactPath(secondId)).toBe(spillPath(home, secondId));
-		const record = await fsp.readFile(path.join(home, "local", ".spills"), "utf8");
+		const record = await fsp.readFile(path.join(home, ".local.spills"), "utf8");
 		expect(new Set(record.trim().split("\n"))).toEqual(new Set([firstId, secondId]));
 		expect(await fsp.readFile(path.join(home, "local", "notes.md"), "utf8")).toBe("model notes");
 		expect((await fsp.readdir(path.join(home, "Sub"))).sort()).toEqual(["away.md", "home.md"]);
@@ -649,10 +649,9 @@ describe("SessionManager.moveTo", () => {
 
 		expect(await session.getArtifactPath(id)).toBe(spillPath(home, id));
 		expect(await fsp.readFile(spillPath(home, id), "utf8")).toBe("written by a stale writer");
-		expect(await Bun.file(path.join(home, "local", ".spills")).exists()).toBe(false);
 		expect((await fsp.readdir(home)).sort()).toEqual(["Sub", "local", "unique.md"]);
 		expect(await fsp.readFile(path.join(home, "Sub", "same.md"), "utf8")).toBe("home copy");
-		expect((await fsp.readdir(away)).sort()).toEqual(["Sub", "local"]);
+		expect((await fsp.readdir(away)).sort()).toEqual([".local.spills", "Sub", "local"]);
 		expect(await fsp.readFile(spillPath(away, id), "utf8")).toBe("written while away");
 		expect(await fsp.readdir(path.join(away, "Sub"))).toEqual(["same.md"]);
 	});
@@ -667,6 +666,19 @@ describe("SessionManager.moveTo", () => {
 
 		expect(await fsp.readFile(path.join(home, nested, ".spills"), "utf8")).toBe("user notes\n");
 		expect(await fsp.readFile(path.join(home, nested, "home.md"), "utf8")).toBe("home notes");
+	});
+
+	it("keeps a user's local://.spills file through a merge into an existing local folder", async () => {
+		const { session, homeArtifactsDir: home, awayArtifactsDir: away, id } = await sessionAwayFromHome();
+		const notes = "Project notes\nSecond line without a newline";
+		await Bun.write(path.join(away, "local", ".spills"), notes);
+		await Bun.write(path.join(home, "local", "stale.md"), "already here");
+
+		await session.moveTo(cwdA);
+
+		expect(await fsp.readFile(path.join(home, "local", ".spills"), "utf8")).toBe(notes);
+		expect(await session.getArtifactPath(id)).toBe(spillPath(home, id));
+		expect(await fsp.readFile(path.join(home, "local", "stale.md"), "utf8")).toBe("already here");
 	});
 
 	it("finishes the merge and keeps the session at the destination when one entry cannot move", async () => {
@@ -691,6 +703,7 @@ describe("SessionManager.moveTo", () => {
 
 		expect(artifactsOf(session)).toBe(home);
 		expect(await session.getArtifactPath(id)).toBe(spillPath(home, id));
+		expect(await fsp.readFile(path.join(home, ".local.spills"), "utf8")).toBe(`${id}\n`);
 		expect(await fsp.readFile(path.join(home, "stale.md"), "utf8")).toBe("already here");
 		expect(await fsp.readdir(away)).toEqual(["stuck.md"]);
 	});
@@ -756,7 +769,7 @@ describe("SessionManager.moveTo", () => {
 		expect(artifactsOf(session)).toBe(home);
 		expect((await fsp.readdir(home)).sort()).toEqual(["local", "unique.md"]);
 		expect(await fsp.readdir(homeLocal)).toEqual(["stale.md"]);
-		expect((await fsp.readdir(path.join(away, "local"))).sort()).toEqual([".spills", spillFileName(id)]);
+		expect(await fsp.readdir(path.join(away, "local"))).toEqual([spillFileName(id)]);
 	});
 
 	it("keeps the no-replace guarantee when hard links are unavailable", async () => {

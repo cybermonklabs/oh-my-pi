@@ -55,9 +55,7 @@ describe("SessionManager artifact terminal release", () => {
 		expect(secondId).not.toBe(firstId);
 		expect(await readArtifact(child, firstId)).toBe("completed child output");
 		expect(await readArtifact(sibling, secondId)).toBe("sibling output");
-		expect((await fs.readdir(shared.dir)).sort()).toEqual(
-			[".spills", spillFileName(firstId!), spillFileName(secondId!)].sort(),
-		);
+		expect((await fs.readdir(shared.dir)).sort()).toEqual([spillFileName(firstId!), spillFileName(secondId!)].sort());
 		await sibling.close();
 	});
 

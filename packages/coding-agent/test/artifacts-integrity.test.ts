@@ -16,7 +16,7 @@ function injectShortWrite() {
 
 it("rejects a short write instead of publishing an unreadable spill ID", async () => {
 	using dir = TempDir.createSync("omp-artifact-");
-	const manager = new ArtifactManager(dir.path(), null);
+	const manager = new ArtifactManager(dir.join("local"), null);
 	const write = injectShortWrite();
 	try {
 		await expect(manager.save("complete report")).rejects.toThrow("Artifact write incomplete: wrote 3 of 15 bytes");
