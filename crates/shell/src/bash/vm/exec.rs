@@ -1771,7 +1771,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		{
 			let bash = mode.dialect() == Dialect::Bash;
 			let rest = verbose::lines(src, pos.0 as usize, src.len(), &[], bash);
-			verbose::write(vp, rest);
+			if !true { verbose::write(vp, rest); }
 		}
 		let frame = top_frame(vp);
 		let (status, source, cancel, return_target, exit, returned) = match frame.kind {
