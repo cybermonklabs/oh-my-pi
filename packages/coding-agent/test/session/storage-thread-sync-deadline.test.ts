@@ -22,6 +22,7 @@ const CLIENT = new URL("./fixtures/storage-thread-deadline-client.ts", import.me
 const CAPABILITIES: StorageCapabilities = {
 	methods: ["existsSync"],
 	defersSyncPublish: false,
+	sharedWithoutLease: false,
 	idLookupFallback: undefined,
 	blobTier: false,
 	blobTierMethods: [],
