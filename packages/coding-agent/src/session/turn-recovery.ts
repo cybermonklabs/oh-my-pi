@@ -2653,7 +2653,17 @@ export class TurnRecovery {
 	 */
 	async takeBackHeldReply(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error" || !message.heldByModelCallGuard || !isEmptyErrorTurn(message)) return false;
-		if (message.providerRetries?.length) await this.persistTerminalEmptyErrorTurn(message);
+		if (message.providerRetries?.length) {
+			// The entry is a record of what went out, not part of the take-back: a store that refuses it must not
+			// keep the held reply in the context, nor the run on the route that is cooling.
+			try {
+				await this.persistTerminalEmptyErrorTurn(message);
+			} catch (error) {
+				logger.warn("a held reply whose call sent requests was not written to the session file", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 		this.removeAssistantMessageFromActiveContext(message, "held-by-cooldown");
 		return true;
 	}

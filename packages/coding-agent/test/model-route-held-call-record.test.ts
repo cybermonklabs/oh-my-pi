@@ -149,4 +149,31 @@ describe("a run call /pause held while its route started to cool", () => {
 		expect(wire).toEqual([MINI]);
 		expect(storedHeldReplies(sessionManager)).toEqual([]);
 	});
+
+	// The entry is a record of what went out, not part of the take-back.
+	it("takes the reply back and moves to the fallback when the store refuses the entry", async () => {
+		const { session, sessionManager } = open(overloadedEndpoint(() => agentPauseGate.pause()));
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		let refusals = 0;
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
+			if (message.role === "assistant" && message.heldByModelCallGuard) {
+				refusals++;
+				throw new Error("the session store refuses this entry");
+			}
+			return append(message);
+		});
+		const parked = parksOnPause();
+		const done = turn(session, "Go on");
+		await parked;
+		h.registry.suppressSelector(SONNET, Date.now() + TEN_MINUTES, { cause: "rate limit" });
+		agentPauseGate.resume();
+		await done;
+
+		expect(wire).toEqual([SONNET, MINI]);
+		expect(session.messages.some(message => message.role === "assistant" && message.heldByModelCallGuard)).toBe(
+			false,
+		);
+		expect(refusals).toBe(1);
+		expect(storedHeldReplies(sessionManager)).toEqual([]);
+	});
 });
