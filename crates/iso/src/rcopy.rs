@@ -36,7 +36,7 @@ use std::{
 	path::{Path, PathBuf},
 	process::{Child, ChildStdin, Command, Output, Stdio},
 	sync::{
-		Arc, Mutex, OnceLock, PoisonError,
+		Arc, Condvar, Mutex, OnceLock, PoisonError,
 		mpsc::{self, Receiver},
 	},
 	thread,
@@ -330,22 +330,9 @@ fn hook_is_executable(path: &Path) -> bool {
 
 /// Give `command`, a hook, what git's `setup_path()` exports to every hook it
 /// runs: `GIT_EXEC_PATH`, and that directory first on `PATH`. Both stay as
-/// inherited when `git --exec-path` gives no answer.
+/// inherited when [`git_exec_path`] gives no answer.
 fn export_git_exec_path(command: &mut Command, cwd: &Path) {
-	static BUILT_IN: OnceLock<Option<PathBuf>> = OnceLock::new();
-	let exec_path = std::env::var_os("GIT_EXEC_PATH")
-		.filter(|path| !path.is_empty())
-		.map(PathBuf::from)
-		.or_else(|| {
-			BUILT_IN
-				.get_or_init(|| {
-					let out = git_capture(cwd, &["--exec-path"]).ok()?;
-					let path = worktree_registration::path_from_bytes(trim_line_end(&out)).ok()?;
-					(!path.as_os_str().is_empty()).then_some(path)
-				})
-				.clone()
-		});
-	let Some(exec_path) = exec_path else {
+	let Some(exec_path) = git_exec_path(cwd) else {
 		return;
 	};
 	let inherited = std::env::var_os("PATH").unwrap_or_default();
@@ -355,6 +342,115 @@ fn export_git_exec_path(command: &mut Command, cwd: &Path) {
 		return;
 	};
 	command.env("GIT_EXEC_PATH", exec_path).env("PATH", path);
+}
+
+/// Git's exec directory: a non-empty `GIT_EXEC_PATH`, else what `git
+/// --exec-path` reports in `cwd`. `None` when git gives no answer.
+///
+/// Only a directory that git reported is kept, for the process. A probe that
+/// gives no answer (git could not start, failed, or ran past its limit) is
+/// not kept, so the next hook asks git again. One probe runs at a time: a
+/// caller that asks while one runs waits for that probe and takes its
+/// answer, also when it gave none, even if a later probe starts before it
+/// wakes.
+fn git_exec_path(cwd: &Path) -> Option<PathBuf> {
+	if let Some(path) = std::env::var_os("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
+		return Some(PathBuf::from(path));
+	}
+	static STATE: Mutex<ExecPath> = Mutex::new(ExecPath { built_in: None, running: None });
+	let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+	if let Some(path) = &state.built_in {
+		return Some(path.clone());
+	}
+	if let Some(probe) = state.running.clone() {
+		drop(state);
+		#[cfg(test)]
+		tests::seam(tests::Seam::Joined);
+		return probe.answer();
+	}
+	let probe = Arc::new(ExecPathProbe::default());
+	state.running = Some(Arc::clone(&probe));
+	drop(state);
+	// Git runs without the lock, so a caller can join the probe meanwhile.
+	let mut end = EndProbe { state: &STATE, probe, answer: None };
+	let out = git_capture(cwd, &["--exec-path"]);
+	#[cfg(test)]
+	tests::seam(tests::Seam::Probed);
+	end.answer = out.ok().and_then(|out| {
+		let path = worktree_registration::path_from_bytes(trim_line_end(&out)).ok()?;
+		(!path.as_os_str().is_empty()).then_some(path)
+	});
+	end.answer.clone()
+}
+
+/// What the hooks of this process know of git's exec directory.
+struct ExecPath {
+	/// The directory that a probe reported, kept for the process.
+	built_in: Option<PathBuf>,
+	/// The probe that runs. A caller that asks meanwhile holds this probe and
+	/// waits for its answer alone.
+	running:  Option<Arc<ExecPathProbe>>,
+}
+
+/// One `git --exec-path` probe: its answer once it ended.
+#[derive(Default)]
+struct ExecPathProbe {
+	answer: Mutex<ProbeAnswer>,
+	ended:  Condvar,
+}
+
+/// Where one probe is.
+#[derive(Default)]
+enum ProbeAnswer {
+	/// Git runs.
+	#[default]
+	Running,
+	/// The probe ended, with the directory that git reported or without one.
+	Ended(Option<PathBuf>),
+}
+
+impl ExecPathProbe {
+	/// The answer of this probe, once it ended.
+	fn answer(&self) -> Option<PathBuf> {
+		let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+		loop {
+			if let ProbeAnswer::Ended(path) = &*answer {
+				return path.clone();
+			}
+			#[cfg(test)]
+			tests::seam(tests::Seam::Asleep);
+			answer = self
+				.ended
+				.wait(answer)
+				.unwrap_or_else(PoisonError::into_inner);
+		}
+	}
+}
+
+/// Ends the running probe when its caller is done with git, also by a panic,
+/// so that its waiters wake. Under the state lock it keeps a directory that
+/// git reported, takes the probe out of the state and gives its answer to its
+/// waiters, so a later caller starts another probe only after that.
+struct EndProbe<'a> {
+	state:  &'a Mutex<ExecPath>,
+	probe:  Arc<ExecPathProbe>,
+	answer: Option<PathBuf>,
+}
+
+impl Drop for EndProbe<'_> {
+	fn drop(&mut self) {
+		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		state.running = None;
+		if self.answer.is_some() {
+			state.built_in.clone_from(&self.answer);
+		}
+		*self
+			.probe
+			.answer
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner) = ProbeAnswer::Ended(self.answer.clone());
+		self.probe.ended.notify_all();
+	}
 }
 
 /// The first git release with `git hook run --ignore-missing`.
@@ -662,7 +758,8 @@ fn checked(what: impl fmt::Display, output: Output) -> IsoResult<Vec<u8>> {
 /// Deadlines for one `git` invocation, see [`GIT_LIMITS`].
 #[derive(Clone, Copy)]
 struct Limits {
-	/// How long the child may run before it is killed.
+	/// How long the child may run before it is killed. The call then waits
+	/// for the killed child to end, so it returns once the kill took effect.
 	exit:  Duration,
 	/// How long stdout/stderr may stay open once the child has exited.
 	drain: Duration,
@@ -732,37 +829,25 @@ fn run_git(
 /// - [`IsoError::Unavailable`] when the program is `git` and not on `PATH`.
 /// - [`IsoError::Other`] when the child cannot be spawned or waited on, its
 ///   pipe threads cannot start, it is still running after `limits.exit` (it is
-///   killed; on Windows its descendants may survive), or it exits 0 without
-///   consuming all of `stdin`.
-fn run_command(
-	mut command: Command,
-	stdin: Option<Arc<Vec<u8>>>,
-	limits: Limits,
-) -> IsoResult<Output> {
+///   killed, see [`reap`] for which of its descendants go with it), or it exits
+///   0 without consuming all of `stdin`. When the wait fails, nothing is
+///   signalled on Unix: the child may have been reaped elsewhere.
+fn run_command(command: Command, stdin: Option<Arc<Vec<u8>>>, limits: Limits) -> IsoResult<Output> {
 	let mut label = command.get_program().to_string_lossy().into_owned();
 	for arg in command.get_args() {
 		label.push(' ');
 		label.push_str(&arg.to_string_lossy());
 	}
 	let is_git = command.get_program() == "git";
-	let mut child = command
-		.stdin(if stdin.is_some() {
-			Stdio::piped()
+	let mut child = spawn(command, stdin.is_some()).map_err(|err| {
+		if is_git && err.kind() == io::ErrorKind::NotFound {
+			IsoError::unavailable(
+				"`git` not on PATH; rcopy cannot materialise a worktree from a git source",
+			)
 		} else {
-			Stdio::null()
-		})
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.spawn()
-		.map_err(|err| {
-			if is_git && err.kind() == io::ErrorKind::NotFound {
-				IsoError::unavailable(
-					"`git` not on PATH; rcopy cannot materialise a worktree from a git source",
-				)
-			} else {
-				IsoError::other(format!("spawn {label}: {err}"))
-			}
-		})?;
+			IsoError::other(format!("spawn {label}: {err}"))
+		}
+	})?;
 	let pipes = Pipes::attach(&mut child, stdin).map_err(|err| {
 		reap(&mut child);
 		IsoError::other(format!("{label}: start pipe threads: {err}"))
@@ -773,13 +858,23 @@ fn run_command(
 			Ok(Some(status)) => break status,
 			Ok(None) if started.elapsed() < limits.exit => thread::sleep(EXIT_POLL),
 			Ok(None) => {
-				reap(&mut child);
+				let ended = if reap(&mut child) {
+					"killed it"
+				} else {
+					"left it running: this process has the kernel reap its children"
+				};
 				return Err(IsoError::other(format!(
-					"{label} did not exit within {:?}; killed it",
+					"{label} did not exit within {:?}; {ended}",
 					limits.exit
 				)));
 			},
 			Err(err) => {
+				// The wait fails when the child was reaped elsewhere: the host
+				// ignores SIGCHLD, or another thread waited for it. On Unix its
+				// pid, and its group's number, may then name another process,
+				// so nothing is signalled there. A Windows handle still names
+				// the child.
+				#[cfg(not(unix))]
 				reap(&mut child);
 				return Err(IsoError::other(format!("wait {label}: {err}")));
 			},
@@ -802,11 +897,91 @@ fn run_command(
 	Ok(Output { status, stdout, stderr })
 }
 
-/// Kill `child` and reap it. Only the direct child: on Windows a killed `git`
-/// launcher leaves its descendants running.
-fn reap(child: &mut Child) {
+/// Start `command` as [`run_command`] runs it: in a new session
+/// ([`new_session`]), stdin piped when `piped_stdin` (none otherwise), stdout
+/// and stderr piped.
+fn spawn(mut command: Command, piped_stdin: bool) -> io::Result<Child> {
+	new_session(&mut command);
+	command
+		.stdin(if piped_stdin {
+			Stdio::piped()
+		} else {
+			Stdio::null()
+		})
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+}
+
+/// Start `command` in a new session on Unix, as the omp-vcs git runner does.
+/// The child leads a new process group, which every process it starts joins
+/// unless that process moves to a group of its own, so [`reap`] can signal
+/// them together. The session has no controlling terminal while its leader
+/// opens none: a `/dev/tty` open fails instead of reading the user's keys,
+/// and a Ctrl-C at the host's terminal does not reach the group. Nor does a
+/// signal to the host's group: if the host dies, or only its group is
+/// signalled, git's group runs on until it ends or something signals it.
+#[cfg(unix)]
+fn new_session(command: &mut Command) {
+	std::os::unix::process::CommandExt::setsid(command, true);
+}
+
+#[cfg(not(unix))]
+#[allow(
+	clippy::needless_pass_by_ref_mut,
+	reason = "no session to start off unix; the signature matches the unix variant"
+)]
+const fn new_session(_command: &mut Command) {}
+
+/// Kill `child` and reap it; whether it did. On Unix its process group is sent
+/// SIGKILL first ([`new_session`]): that reaches the child and the descendants
+/// still in its group that the host may signal, not one that moved to a group
+/// of its own (as a daemon does). Only the child is reaped here; whoever
+/// inherits the others reaps them. On Windows only the child is killed: a
+/// killed `git` launcher leaves its descendants running.
+///
+/// A Unix process that has the kernel reap its children
+/// ([`children_are_reaped_for_us`]) gets no signal and no wait: the child
+/// runs on, and the kernel reaps it when it ends.
+fn reap(child: &mut Child) -> bool {
+	// A signal goes by number. The number names this child, and its group,
+	// only until the child is reaped. Here only this `Child` reaps it, in its
+	// wait below: the kernel does not (checked here), and rcopy assumes that
+	// the host keeps that SIGCHLD disposition while git runs, and that no
+	// thread of the host waits for any child, which would break every
+	// `Child::wait` as well. So from the last poll to the wait the number is
+	// this child's, and the group's.
+	#[cfg(unix)]
+	if children_are_reaped_for_us() {
+		return false;
+	}
+	#[cfg(unix)]
+	if let Ok(group) = libc::pid_t::try_from(child.id()) {
+		// SAFETY: kill(2) of the process group this child leads; no memory is
+		// touched.
+		unsafe {
+			libc::kill(-group, libc::SIGKILL);
+		}
+	}
 	let _ = child.kill();
 	let _ = child.wait();
+	true
+}
+
+/// Whether this process has the kernel reap its children, with SIGCHLD
+/// ignored or `SA_NOCLDWAIT` set: a child's number is then freed the moment
+/// it exits, so no signal by number can be sure to reach it.
+#[cfg(unix)]
+fn children_are_reaped_for_us() -> bool {
+	let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+	// SAFETY: a null new action only reads the current one into `current`.
+	let read = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), current.as_mut_ptr()) };
+	if read != 0 {
+		return false;
+	}
+	// SAFETY: `sigaction` filled it in.
+	let current = unsafe { current.assume_init() };
+	current.sa_sigaction == libc::SIG_IGN || (current.sa_flags & libc::SA_NOCLDWAIT) != 0
 }
 
 /// Helper threads that own a child's pipes, so a pipe that never closes parks
@@ -1490,9 +1665,10 @@ mod tests {
 	}
 
 	/// Where a child process of this test binary finds the step it runs
-	/// ([`rcopy_step_in_a_child`]): `start` or `stop`, its source and tree,
-	/// the common dir whose lock it reports waiting for, and the directory it
-	/// reports in.
+	/// ([`rcopy_step_in_a_child`]): `start`, `start twice` (a start of the
+	/// tree, then of the tree's name with the extension `again`) or `stop`,
+	/// its source and tree, the common dir whose lock it reports waiting for,
+	/// and the directory it reports in.
 	const CHILD_STEP: &str = "OMP_ISO_TEST_RCOPY_STEP";
 	const CHILD_LOWER: &str = "OMP_ISO_TEST_RCOPY_LOWER";
 	const CHILD_MERGED: &str = "OMP_ISO_TEST_RCOPY_MERGED";
@@ -1578,6 +1754,9 @@ mod tests {
 		};
 		let result = match std::env::var(CHILD_STEP).as_deref() {
 			Ok("start") => RcopyBackend.start(&lower, &merged),
+			Ok("start twice") => RcopyBackend
+				.start(&lower, &merged)
+				.and_then(|()| RcopyBackend.start(&lower, &merged.with_extension("again"))),
 			Ok("stop") => RcopyBackend.stop(&merged),
 			step => panic!("no such step: {step:?}"),
 		};
@@ -2207,6 +2386,661 @@ mod tests {
 		assert!(err.to_string().contains(&taken.display().to_string()), "{err}");
 		assert!(taken.join("gitdir").is_file(), "the moved registration went");
 		assert!(!admin.exists(), "something is at the registration's name");
+	}
+
+	/// The `git` on `PATH`, to which a stand-in passes the calls it does not
+	/// answer itself.
+	#[cfg(unix)]
+	fn real_git() -> PathBuf {
+		let inherited = std::env::var_os("PATH").unwrap_or_default();
+		std::env::split_paths(&inherited)
+			.map(|dir| dir.join("git"))
+			.find(|git| fs::metadata(git).is_ok_and(|meta| meta.is_file()))
+			.expect("git on PATH")
+	}
+
+	/// `PATH` with `bin` first.
+	#[cfg(unix)]
+	fn path_with_first(bin: &Path) -> OsString {
+		let inherited = std::env::var_os("PATH").unwrap_or_default();
+		std::env::join_paths(
+			std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited)),
+		)
+		.expect("join PATH")
+	}
+
+	/// What `git --exec-path` prints when no `GIT_EXEC_PATH` is set.
+	#[cfg(unix)]
+	fn built_in_exec_path() -> String {
+		let out = Command::new("git")
+			.arg("--exec-path")
+			.env_remove("GIT_EXEC_PATH")
+			.output()
+			.expect("run git");
+		assert!(out.status.success(), "{out:?}");
+		String::from_utf8(out.stdout)
+			.expect("git prints UTF-8")
+			.trim_end()
+			.to_owned()
+	}
+
+	/// A `git --exec-path` that fails once does not take `GIT_EXEC_PATH` from
+	/// every later hook: the next start asks git again and gives its hook the
+	/// directory. Two starts run in one child process, whose `git` is a
+	/// stand-in first on `PATH` that fails its first `--exec-path` and passes
+	/// every other call to git. The first hook, which runs without the
+	/// variable, is the control that the stand-in failed that probe. The
+	/// child gets an empty `GIT_EXEC_PATH`, which git and rcopy read as none,
+	/// so it asks git even when a git that runs this test exported one.
+	#[cfg(unix)]
+	#[test]
+	fn a_hook_after_a_failed_exec_path_probe_gets_git_exec_path() {
+		let version = Command::new(real_git())
+			.arg("version")
+			.output()
+			.expect("run git version");
+		let version = String::from_utf8_lossy(&version.stdout);
+		if !git_version_at_least(&version, HOOK_RUN_SINCE) {
+			// Such a git has no `git hook run`: rcopy adds the tree whole, git
+			// runs the hook itself, and rcopy asks git for no exec directory.
+			eprintln!("UNKNOWN: {} has no `git hook run`; untested", version.trim());
+			return;
+		}
+		let root = TempDirGuard::new();
+		let lower = lower_with_post_checkout(
+			&root,
+			"if [ -n \"$GIT_EXEC_PATH\" ]; then printf '%s' \"$GIT_EXEC_PATH\"; else printf unset; \
+			 fi > exec-path-record",
+		);
+		let bin = root.path().join("bin");
+		fs::create_dir(&bin).expect("create bin");
+		let probes = root.path().join("probes");
+		let failed = root.path().join("failed-once");
+		crate::testprog::write(
+			&bin.join("git"),
+			&format!(
+				"#!/bin/sh\nif [ \"$3\" = --exec-path ]; then\n\techo probe >> '{}'\n\tif [ ! -e '{}' \
+				 ]; then : > '{}'; exit 23; fi\nfi\nexec '{}' \"$@\"\n",
+				probes.display(),
+				failed.display(),
+				failed.display(),
+				real_git().display()
+			),
+		);
+		let merged = root.path().join("merged");
+		let report = root.path().join("report");
+		let path = path_with_first(&bin);
+		let env = [("PATH", path.as_os_str()), ("GIT_EXEC_PATH", OsStr::new(""))];
+		let child = child_step("start twice", &lower, &merged, &lower.join(".git"), &report, &env);
+		assert_eq!(child_result(child, &report), "Ok(())");
+		let record = |tree: &Path| {
+			fs::read_to_string(tree.join("exec-path-record"))
+				.unwrap_or_else(|err| panic!("the hook did not run in {tree:?}: {err}"))
+		};
+		assert_eq!(
+			record(&merged),
+			"unset",
+			"control: the stand-in git did not fail the first probe"
+		);
+		assert_eq!(
+			record(&merged.with_extension("again")),
+			built_in_exec_path(),
+			"the hook after a failed probe ran without git's exec directory"
+		);
+		let asked = fs::read_to_string(&probes).unwrap_or_default();
+		assert_eq!(asked.lines().count(), 2, "the probes that reached git: {asked:?}");
+	}
+
+	/// A point in [`git_exec_path`] where a row acts on the thread that gets
+	/// there.
+	#[derive(Clone, Copy)]
+	pub(super) enum Seam {
+		/// A caller joined the running probe, before it waits for its answer.
+		Joined,
+		/// A caller found the probe it waits for still running and holds the
+		/// probe's answer lock, before the wait on the probe frees that lock:
+		/// the probe can end only once the caller sleeps.
+		Asleep,
+		/// Git answered the probe, before its answer is taken.
+		Probed,
+	}
+
+	type SeamHook = std::cell::Cell<Option<Box<dyn FnOnce()>>>;
+
+	thread_local! {
+		static JOINED: SeamHook = const { std::cell::Cell::new(None) };
+		static ASLEEP: SeamHook = const { std::cell::Cell::new(None) };
+		static PROBED: SeamHook = const { std::cell::Cell::new(None) };
+	}
+
+	fn seam_hook(at: Seam) -> &'static std::thread::LocalKey<SeamHook> {
+		match at {
+			Seam::Joined => &JOINED,
+			Seam::Asleep => &ASLEEP,
+			Seam::Probed => &PROBED,
+		}
+	}
+
+	/// Runs once what a row set for `at` on this thread ([`set_seam`]).
+	pub(super) fn seam(at: Seam) {
+		if let Some(hook) = seam_hook(at).take() {
+			hook();
+		}
+	}
+
+	#[cfg(unix)]
+	fn set_seam(at: Seam, hook: impl FnOnce() + 'static) {
+		seam_hook(at).set(Some(Box::new(hook)));
+	}
+
+	/// Probes that
+	/// [`an_exec_path_waiter_takes_the_answer_of_the_probe_it_joined`]
+	/// releases when it ends: its three, and one that a caller starts after the
+	/// answer was kept when the answer is not kept.
+	#[cfg(unix)]
+	const EXEC_PATH_PROBES: usize = 4;
+
+	/// How long a step of the rows below waits for its event before the row
+	/// fails, naming what it waited for and what it saw.
+	#[cfg(unix)]
+	const STEP: Duration = Duration::from_secs(60);
+
+	/// How long a row that runs in a child process of this test binary
+	/// ([`child_row`]) waits for it; the child's own steps are bounded by
+	/// [`STEP`].
+	#[cfg(unix)]
+	const CHILD_PROCESS: Duration = Duration::from_secs(200);
+
+	/// Runs row `test` of this test binary in a child process, set up by
+	/// `configure`, with its output in `dir`. Waits at most
+	/// [`CHILD_PROCESS`], then kills it. Its exit status (`None` when it was
+	/// killed), its stdout and its stderr.
+	#[cfg(unix)]
+	fn child_row(
+		test: &str,
+		dir: &Path,
+		configure: impl FnOnce(&mut Command),
+	) -> (Option<std::process::ExitStatus>, String, String) {
+		let (out, err) = (dir.join("child.out"), dir.join("child.err"));
+		let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+		command
+			.args(["--exact", test, "--nocapture"])
+			.stdout(fs::File::create(&out).expect("create child.out"))
+			.stderr(fs::File::create(&err).expect("create child.err"));
+		configure(&mut command);
+		let mut child = command.spawn().expect("run this test binary");
+		let deadline = Instant::now() + CHILD_PROCESS;
+		let status = loop {
+			if let Some(status) = child.try_wait().expect("poll the child") {
+				break Some(status);
+			}
+			if Instant::now() >= deadline {
+				let _ = child.kill();
+				let _ = child.wait();
+				break None;
+			}
+			thread::sleep(Duration::from_millis(50));
+		};
+		let stdout = fs::read_to_string(&out).unwrap_or_default();
+		let stderr = fs::read_to_string(&err).unwrap_or_default();
+		(status, stdout, stderr)
+	}
+
+	/// Fails the row unless its child process ([`child_row`]) ended and passed
+	/// the one row it ran.
+	#[cfg(unix)]
+	fn assert_child_row_passed(
+		(status, stdout, stderr): (Option<std::process::ExitStatus>, String, String),
+	) {
+		let Some(status) = status else {
+			panic!("waited {CHILD_PROCESS:?} for the child to end; killed it:\n{stdout}{stderr}");
+		};
+		// A renamed row would run nothing and pass.
+		assert!(status.success() && stdout.contains(" 1 passed;"), "{stdout}{stderr}");
+	}
+
+	/// Callers that ask for git's exec directory while a probe runs take the
+	/// answer of that probe. In a child process, whose `git` is a stand-in
+	/// first on `PATH` that holds each `--exec-path` until the row releases it
+	/// and fails it when the row says so:
+	/// 1. The first probe panics once git answered. A caller asleep on it wakes
+	///    without an answer, and the next caller starts a probe.
+	/// 2. The second probe fails. A caller asleep on it wakes with the failure.
+	///    A caller that joined it, held by a seam until the thread of that probe
+	///    asked again and started a third probe, returns the failure while the
+	///    third still runs.
+	/// 3. The third answers, and its answer is kept: a later caller starts no
+	///    probe.
+	///
+	/// Each step waits at most [`STEP`] for its event and says on stderr
+	/// which step it reached; a step whose event does not come fails the row
+	/// with what it waited for and what it saw. The row waits at most
+	/// [`CHILD_PROCESS`] for the child, then kills it. A stand-in that is
+	/// not released gives up after five minutes or more, and the row releases
+	/// every probe once the child ended.
+	#[cfg(unix)]
+	#[test]
+	fn an_exec_path_waiter_takes_the_answer_of_the_probe_it_joined() {
+		const TEST: &str =
+			"rcopy::tests::an_exec_path_waiter_takes_the_answer_of_the_probe_it_joined";
+		const DIR: &str = "OMP_ISO_TEST_EXEC_PATH_DIR";
+		const EXPECTED: &str = "OMP_ISO_TEST_EXEC_PATH_EXPECTED";
+		if let (Some(dir), Some(expected)) = (std::env::var_os(DIR), std::env::var_os(EXPECTED)) {
+			exec_path_waiters(Path::new(&dir), Path::new(&expected));
+			return;
+		}
+		let root = TempDirGuard::new();
+		let bin = root.path().join("bin");
+		fs::create_dir(&bin).expect("create bin");
+		let dir = root.path().display().to_string();
+		crate::testprog::write(
+			&bin.join("git"),
+			&format!(
+				"#!/bin/sh\nif [ \"$3\" = --exec-path ]; then\n\techo probe >> \
+				 '{dir}/probes'\n\tn=$(($(wc -l < '{dir}/probes')))\n\ti=0\n\twhile [ ! -e \
+				 \"{dir}/release-$n\" ]; do\n\t\t[ $i -lt 3000 ] || exit 24\n\t\t[ -d '{dir}' ] || \
+				 exit 25\n\t\ti=$((i + 1))\n\t\tsleep 0.1\n\tdone\n\tif [ -e \"{dir}/fail-$n\" ]; \
+				 then exit 23; fi\nfi\nexec '{}' \"$@\"\n",
+				real_git().display()
+			),
+		);
+		// A new process: the answer is kept for the process.
+		let ran = child_row(TEST, root.path(), |command| {
+			command
+				.env("PATH", path_with_first(&bin))
+				.env(DIR, root.path())
+				.env(EXPECTED, built_in_exec_path())
+				.env_remove("GIT_EXEC_PATH");
+		});
+		// A stand-in that the child left waiting ends now.
+		for probe in 1..=EXEC_PATH_PROBES {
+			let _ = fs::write(root.path().join(format!("release-{probe}")), "");
+		}
+		assert_child_row_passed(ran);
+	}
+
+	/// The steps of
+	/// [`an_exec_path_waiter_takes_the_answer_of_the_probe_it_joined`], in its
+	/// child process. `dir` holds the stand-in's files; `expected` is git's
+	/// exec directory.
+	#[cfg(unix)]
+	fn exec_path_waiters(dir: &Path, expected: &Path) {
+		/// Releases every probe when the steps end, also by a failed assert,
+		/// so no stand-in waits on.
+		struct ReleaseAll<'a>(&'a Path);
+		impl Drop for ReleaseAll<'_> {
+			fn drop(&mut self) {
+				for probe in 1..=EXEC_PATH_PROBES {
+					let _ = fs::write(self.0.join(format!("release-{probe}")), "");
+				}
+			}
+		}
+		type Hook = Box<dyn FnOnce() + Send>;
+		/// The next message on `rx` within [`STEP`]; else the row fails with
+		/// `what` it waited for and what it `saw`.
+		fn within_step<T>(rx: &mpsc::Receiver<T>, what: &str, saw: &dyn Fn() -> String) -> T {
+			match rx.recv_timeout(STEP) {
+				Ok(value) => value,
+				Err(mpsc::RecvTimeoutError::Timeout) => {
+					panic!("waited {STEP:?} for {what}; it did not come: {}", saw())
+				},
+				Err(mpsc::RecvTimeoutError::Disconnected) => {
+					panic!("waited for {what}; its thread ended without it: {}", saw())
+				},
+			}
+		}
+		let _release_all = ReleaseAll(dir);
+		let step = |what: &str| eprintln!("exec-path row: {what}");
+		let probes = || fs::read_to_string(dir.join("probes")).map_or(0, |text| text.lines().count());
+		let saw = || format!("{} probes started", probes());
+		// Until `count` probes started, at most [`STEP`]; each then waits for
+		// its release.
+		let started = |count: usize, what: &str| {
+			let deadline = Instant::now() + STEP;
+			while probes() < count {
+				assert!(Instant::now() < deadline, "waited {STEP:?} for {what} to start: {}", saw());
+				thread::sleep(Duration::from_millis(20));
+			}
+		};
+		let release = |probe: usize| {
+			fs::write(dir.join(format!("release-{probe}")), "").expect("release a probe");
+		};
+		// A caller on a thread of its own, with `seams` set there. Its answer
+		// comes on the receiver, `None` when it panicked.
+		let ask = |seams: Vec<(Seam, Hook)>| {
+			let (answer, answered) = mpsc::channel();
+			let dir = dir.to_path_buf();
+			thread::spawn(move || {
+				for (at, hook) in seams {
+					set_seam(at, hook);
+				}
+				let _ = answer.send(std::panic::catch_unwind(|| git_exec_path(&dir)).ok());
+			});
+			answered
+		};
+		let signal = |tx: mpsc::Sender<()>| -> Hook {
+			Box::new(move || {
+				let _ = tx.send(());
+			})
+		};
+
+		step("1: the first probe panics once git answered");
+		let panicked = ask(vec![(Seam::Probed, Box::new(|| panic!("the row's panic in the probe")))]);
+		started(1, "the first probe");
+		let (asleep_tx, asleep) = mpsc::channel();
+		let waiter = ask(vec![(Seam::Asleep, signal(asleep_tx))]);
+		within_step(&asleep, "a caller to sleep on the first probe", &saw);
+		step("1: a caller sleeps on the first probe; releasing it");
+		release(1);
+		let ran = within_step(&panicked, "the caller of the first probe to end", &saw);
+		assert_eq!(ran, None, "control: the first probe did not panic");
+		step("1: the probe panicked; waiting for the caller asleep on it");
+		let woke = within_step(&waiter, "the caller asleep on the first probe to return", &saw);
+		assert_eq!(woke, Some(None), "the caller asleep on the probe that panicked");
+
+		step("2: the second probe fails");
+		fs::write(dir.join("fail-2"), "").expect("fail the second probe");
+		let (first_tx, first) = mpsc::channel();
+		{
+			let dir = dir.to_path_buf();
+			thread::spawn(move || {
+				let failure = git_exec_path(&dir);
+				let _ = first_tx.send((failure, git_exec_path(&dir)));
+			});
+		}
+		// After the panic a caller starts a probe: the panic left none running.
+		started(2, "a second probe after the panic");
+		let (asleep_tx, asleep) = mpsc::channel();
+		let waiter = ask(vec![(Seam::Asleep, signal(asleep_tx))]);
+		within_step(&asleep, "a caller to sleep on the second probe", &saw);
+		let (joined_tx, joined) = mpsc::channel();
+		let (go, held) = mpsc::channel::<()>();
+		let held_caller = ask(vec![(
+			Seam::Joined,
+			Box::new(move || {
+				let _ = joined_tx.send(());
+				let _ = held.recv_timeout(STEP);
+			}),
+		)]);
+		within_step(&joined, "a caller to join the second probe", &saw);
+		assert_eq!(probes(), 2, "the held caller joined a later probe");
+		step("2: one caller sleeps on the second probe, one is held; releasing it");
+		release(2);
+		let woke = within_step(&waiter, "the caller asleep on the second probe to return", &saw);
+		assert_eq!(woke, Some(None), "the caller asleep on the failed probe");
+		step("2: the failure woke its waiter; waiting for the third probe");
+		started(3, "a third probe from the caller of the second");
+		drop(go);
+		step("2: the third probe runs; waiting for the held caller");
+		let held_answer =
+			within_step(&held_caller, "the held caller to return while the third probe runs", &saw);
+		assert_eq!(held_answer, Some(None), "the held caller took the answer of a later probe");
+
+		step("3: the held caller took the failure; releasing the third probe");
+		release(3);
+		let (failure, retry) = within_step(&first, "the caller of the third probe to return", &saw);
+		assert_eq!(failure, None, "control: the stand-in did not fail the second probe");
+		assert_eq!(retry.as_deref(), Some(expected), "the probe after a failure gave no answer");
+		// A caller that asks git again finds its probe released.
+		release(4);
+		assert_eq!(git_exec_path(dir).as_deref(), Some(expected));
+		assert_eq!(probes(), 3, "a caller asked git again after an answer");
+		step("3: done");
+	}
+
+	/// What this test process sees of a process.
+	#[cfg(unix)]
+	#[derive(Debug, PartialEq, Eq)]
+	enum Seen {
+		/// It runs. Off Linux it may be a zombie: launchd reaps an orphan's at
+		/// once.
+		Runs,
+		/// It is gone, or a zombie left for its parent to reap.
+		Gone,
+		/// This process cannot tell, and why.
+		Blind(String),
+	}
+
+	/// What this test process sees of `pid`: on Linux in `/proc/<pid>/stat`,
+	/// elsewhere by `kill(pid, 0)`.
+	#[cfg(unix)]
+	fn seen(pid: libc::pid_t) -> Seen {
+		if cfg!(target_os = "linux") {
+			return match fs::read_to_string(format!("/proc/{pid}/stat")) {
+				// The state follows the command name, which is in parentheses.
+				Ok(stat) => match stat.rsplit_once(") ") {
+					Some((_, rest)) if rest.starts_with(['Z', 'X']) => Seen::Gone,
+					Some(_) => Seen::Runs,
+					None => Seen::Blind(format!("/proc/{pid}/stat reads {stat:?}")),
+				},
+				Err(err) if err.kind() == io::ErrorKind::NotFound => Seen::Gone,
+				Err(err) => Seen::Blind(format!("/proc/{pid}/stat: {err}")),
+			};
+		}
+		// SAFETY: signal 0 only asks whether the process exists.
+		if unsafe { libc::kill(pid, 0) } == 0 {
+			return Seen::Runs;
+		}
+		let err = io::Error::last_os_error();
+		if err.raw_os_error() == Some(libc::ESRCH) {
+			Seen::Gone
+		} else {
+			Seen::Blind(format!("kill({pid}, 0): {err}"))
+		}
+	}
+
+	/// Tells a fixture's processes to end, by a file they poll, when the row
+	/// ends (also by a failed assert), then waits at most [`STEP`] until this
+	/// test sees the ones it watches gone: the file stays until they could
+	/// read it, and no process is signalled by its number. The fixtures also
+	/// end once the row's directory is gone, for a process the row never
+	/// came to watch.
+	#[cfg(unix)]
+	struct FixtureDone {
+		path:    PathBuf,
+		watched: Vec<libc::pid_t>,
+	}
+
+	#[cfg(unix)]
+	impl FixtureDone {
+		const fn new(path: PathBuf) -> Self {
+			Self { path, watched: Vec::new() }
+		}
+
+		fn watch(&mut self, pids: &[libc::pid_t]) {
+			self.watched.extend_from_slice(pids);
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for FixtureDone {
+		fn drop(&mut self) {
+			let _ = fs::write(&self.path, "");
+			let deadline = Instant::now() + STEP;
+			while self.watched.iter().any(|&pid| seen(pid) == Seen::Runs) && Instant::now() < deadline
+			{
+				thread::sleep(Duration::from_millis(20));
+			}
+		}
+	}
+
+	/// A git that the runner kills at its exit limit goes with the processes
+	/// it started: here the `post-checkout` hook it runs and a process that
+	/// hook starts, which both outlive a kill of git alone. A process this
+	/// test starts beside it keeps running.
+	///
+	/// The row starts git as [`run_command`] does ([`spawn`]) and, once the
+	/// hook has started its child, kills it as [`run_command`] does at the
+	/// limit ([`reap`]); `run_program_kills_a_child_that_never_exits` covers
+	/// the limit itself. Before the kill the row sees both of the hook's
+	/// processes run: the control that this test can see them, so that their
+	/// end is no blind read. After it, the row waits at most [`STEP`] to see
+	/// both gone; they stay while only git was killed, and the row fails
+	/// naming them. They end by themselves once the row writes `done`
+	/// ([`FixtureDone`]), or after five minutes or more. A process this test
+	/// cannot see is UNKNOWN.
+	#[cfg(unix)]
+	#[test]
+	fn a_git_killed_at_its_exit_limit_takes_its_hook_and_the_hooks_child() {
+		/// A process this test starts beside git, killed and reaped when the
+		/// row ends, also by a failed assert.
+		struct Beside(Child);
+		impl Drop for Beside {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
+		// How long git may take to run its hook: a real git on a loaded host.
+		const READY: Duration = Duration::from_mins(2);
+		let root = TempDirGuard::new();
+		let pids = root.path().join("pids");
+		let mut done = FixtureDone::new(root.path().join("done"));
+		let lower = lower_with_post_checkout(
+			&root,
+			&format!(
+				"(i=0; while [ ! -e '{done}' ] && [ -d '{root}' ] && [ $i -lt 3000 ]; do i=$((i + \
+				 1)); sleep 0.1; done) &\nprintf '%s %s\\n' $$ $! > '{pids}.tmp' && mv '{pids}.tmp' \
+				 '{pids}'\nwait",
+				done = done.path.display(),
+				root = root.path().display(),
+				pids = pids.display()
+			),
+		);
+		let merged = root.path().join("merged");
+		let merged_text = merged.to_str().expect("UTF-8 temp path");
+		let args = ["worktree", "add", "--detach", merged_text, "HEAD"];
+		let mut git = spawn(git_command(Path::new("git"), &lower, &args), false).expect("start git");
+		let deadline = Instant::now() + READY;
+		let started: Vec<libc::pid_t> = loop {
+			if let Ok(text) = fs::read_to_string(&pids) {
+				break text
+					.split_whitespace()
+					.filter_map(|pid| pid.parse().ok())
+					.collect();
+			}
+			if let Some(status) = git.try_wait().expect("poll git") {
+				panic!("git ended ({status}) before its hook started its child");
+			}
+			if Instant::now() >= deadline {
+				reap(&mut git);
+				panic!("waited {READY:?} for git's hook to start its child; it did not");
+			}
+			thread::sleep(Duration::from_millis(20));
+		};
+		done.watch(&started);
+		let before: Vec<Seen> = started.iter().map(|&pid| seen(pid)).collect();
+		if started.len() != 2 || before.iter().any(|seen| *seen != Seen::Runs) {
+			reap(&mut git);
+			panic!(
+				"UNKNOWN: before the kill this test saw the hook and its child {started:?} as \
+				 {before:?}"
+			);
+		}
+		let mut beside = Beside(
+			Command::new("sleep")
+				.arg("600")
+				.spawn()
+				.expect("start sleep"),
+		);
+		assert!(reap(&mut git), "the runner did not kill git");
+		assert!(
+			beside.0.try_wait().expect("poll sleep").is_none(),
+			"the kill took a process outside git's process group"
+		);
+		let deadline = Instant::now() + STEP;
+		loop {
+			let now: Vec<Seen> = started.iter().map(|&pid| seen(pid)).collect();
+			if let Some(Seen::Blind(why)) = now.iter().find(|seen| matches!(seen, Seen::Blind(_))) {
+				panic!("UNKNOWN: {why}");
+			}
+			if now.iter().all(|seen| *seen == Seen::Gone) {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"waited {STEP:?} for the hook and its child {started:?} to end after git was killed; \
+				 they are {now:?}"
+			);
+			thread::sleep(Duration::from_millis(20));
+		}
+	}
+
+	/// A process that has the kernel reap its children gets no signal from
+	/// the runner at a child's exit limit, since the child's number may name
+	/// another process by then: the runner leaves the child running and says
+	/// so. In a child process of this test, which sets `SA_NOCLDWAIT` for
+	/// SIGCHLD, a stand-in `git` runs past its limit until the row writes
+	/// `done` ([`FixtureDone`]).
+	#[cfg(unix)]
+	#[test]
+	fn a_host_that_reaps_its_children_gets_no_signal_at_the_exit_limit() {
+		const TEST: &str =
+			"rcopy::tests::a_host_that_reaps_its_children_gets_no_signal_at_the_exit_limit";
+		const DIR: &str = "OMP_ISO_TEST_REAPED_DIR";
+		if let Some(dir) = std::env::var_os(DIR) {
+			children_reaped_for_us_row(Path::new(&dir));
+			return;
+		}
+		let root = TempDirGuard::new();
+		let ran = child_row(TEST, root.path(), |command| {
+			command.env(DIR, root.path());
+		});
+		// A stand-in that the child left running ends now.
+		let _ = fs::write(root.path().join("done"), "");
+		assert_child_row_passed(ran);
+	}
+
+	/// The steps of
+	/// [`a_host_that_reaps_its_children_gets_no_signal_at_the_exit_limit`], in
+	/// its child process, with its files in `dir`.
+	#[cfg(unix)]
+	fn children_reaped_for_us_row(dir: &Path) {
+		let pid_file = dir.join("pid");
+		let mut done = FixtureDone::new(dir.join("done"));
+		let stand_in = dir.join("stand-in");
+		crate::testprog::write(
+			&stand_in,
+			&format!(
+				"#!/bin/sh\necho $$ > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\ni=0\nwhile [ ! -e \
+				 '{done}' ] && [ -d '{dir}' ] && [ $i -lt 3000 ]; do i=$((i + 1)); sleep 0.1; done\n",
+				pid = pid_file.display(),
+				done = done.path.display(),
+				dir = dir.display()
+			),
+		);
+		// After the stand-in is written, since that waits for a child. The
+		// flag, unlike an ignored SIGCHLD, does not pass to the programs this
+		// process runs, so the stand-in's shell waits for its own children.
+		// SAFETY: a zeroed `sigaction` with a default handler, an empty mask
+		// and one flag; the process runs this row alone.
+		let set = unsafe {
+			let mut action: libc::sigaction = std::mem::zeroed();
+			action.sa_sigaction = libc::SIG_DFL;
+			action.sa_flags = libc::SA_NOCLDWAIT;
+			libc::sigaction(libc::SIGCHLD, &raw const action, std::ptr::null_mut())
+		};
+		assert_eq!(set, 0, "set SA_NOCLDWAIT: {}", io::Error::last_os_error());
+		assert!(children_are_reaped_for_us(), "control: this process has its children reaped");
+		let limits = Limits { exit: Duration::from_secs(5), drain: Duration::from_secs(5) };
+		let err = run_program(&stand_in, dir, &[], None, limits).expect_err("the stand-in runs on");
+		assert!(err.to_string().contains("left it running"), "{err}");
+		let deadline = Instant::now() + STEP;
+		let pid: libc::pid_t = loop {
+			if let Some(pid) = fs::read_to_string(&pid_file)
+				.ok()
+				.and_then(|text| text.trim().parse().ok())
+			{
+				break pid;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"waited {STEP:?} for the stand-in's pid; it wrote none"
+			);
+			thread::sleep(Duration::from_millis(20));
+		};
+		done.watch(&[pid]);
+		assert_eq!(seen(pid), Seen::Runs, "the stand-in did not outlive its exit limit");
 	}
 
 	/// [`run_command`] of `<program> -C <cwd> <args>`, as [`run_git`] runs
