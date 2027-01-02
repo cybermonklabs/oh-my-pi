@@ -705,7 +705,7 @@ fn zsh_wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let from = usize::try_from(ctx.resumed).unwrap_or(usize::MAX);
 	let mut status = if from > 0 { ctx.waited } else { 0 };
 	let wait_for = |child: Vpid, status: i32, i: usize| {
-		let resume = Some(u32::try_from(i + 1).unwrap_or(u32::MAX));
+		let resume = None.filter(|_: &u32| i > 0);
 		let children = vec![child];
 		let wait =
 			Wait { children, all: false, any: false, into: None, force: false, fg: None, resume };
