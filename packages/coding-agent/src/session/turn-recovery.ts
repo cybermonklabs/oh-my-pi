@@ -3537,10 +3537,12 @@ export class TurnRecovery {
 			candidates.push(candidate);
 			return true;
 		};
+		// Fast to Standard changes the wire model id: a session held to its named model stays on Fast.
 		if (
 			requested.provider === "fireworks" &&
 			isFireworksFastModelId(requested.id) &&
-			this.#exclusiveRetryFallbackRole === undefined
+			this.#exclusiveRetryFallbackRole === undefined &&
+			this.#host.modelFallbackDisabled?.() !== true
 		) {
 			const standard = registry.find("fireworks", toFireworksBaseModelId(requested.id));
 			if (standard) {
@@ -4720,11 +4722,14 @@ export class TurnRecovery {
 	 * context overflow (compaction's job), usage limits and auth errors (same
 	 * account/key), and turns that already emitted any replay-unsafe output.
 	 * Requires the base model to exist in the registry, and a session that is
-	 * not held to its own chain: that list may not name the base model.
+	 * not held to its own chain: that list may not name the base model. A session
+	 * held to its named model (fallback disabled) never leaves Fast either.
 	 */
 	isFireworksFastFallbackEligible(message: AssistantMessage): boolean {
 		const model = this.#activeFireworksFastModel();
-		if (!model || this.#exclusiveRetryFallbackRole !== undefined) return false;
+		if (!model || this.#exclusiveRetryFallbackRole !== undefined || this.#host.modelFallbackDisabled?.() === true) {
+			return false;
+		}
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;

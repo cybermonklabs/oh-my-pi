@@ -261,7 +261,7 @@ describe("print mode working indicator", () => {
 		expect(stdio.err()).toContain("primary request failed");
 	});
 
-	it("returns exit code 1 for a terminal failure in JSON mode without writing to stderr (#11498)", async () => {
+	it("returns exit code 1 for a terminal failure in JSON mode and writes its error to stderr (#11498)", async () => {
 		let disposed = false;
 		const session = fakePrintSession(
 			{
@@ -273,6 +273,6 @@ describe("print mode working indicator", () => {
 		);
 		expect(await runPrintMode(session, { mode: "json", initialMessage: "hello" })).toBe(1);
 		expect(disposed).toBe(true);
-		expect(stdio.err()).toBe("");
+		expect(stdio.err()).toBe("primary request failed\n");
 	});
 });

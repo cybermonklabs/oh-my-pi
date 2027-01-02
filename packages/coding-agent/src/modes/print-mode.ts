@@ -6,7 +6,7 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
@@ -18,6 +18,7 @@ import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	isHandedBackPromptError,
 	PromptDroppedError,
 	RESULT_LEFT_OUT_NOTICE_SOURCE,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
@@ -76,6 +77,8 @@ export interface PrintModeOptions {
 	printThoughts?: boolean;
 	/** Whether the caller explicitly started the headless plan flow. */
 	planYolo?: boolean;
+	/** Whether `--model` holds the run to one model: a prompt that fails then ends the run with that failure. */
+	holdsOneModel?: boolean;
 	/** Manager returned by session creation; only print mode waits for its servers. */
 	mcpManager?: MCPManager;
 	/** `--max-time` deadline (epoch ms). It aborts running turns; the background-job wait enforces it itself. */
@@ -363,7 +366,19 @@ async function runPrintModeCore(
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
 	// The drop of an input the session handed back unserved (it was disposing, say): no earlier answer is printed as
 	// that input's, and the run fails unless a signal's teardown owns its exit.
-	let droppedInput: PromptDroppedError | undefined;
+	let droppedInput: Error | undefined;
+	/**
+	 * Whether a turn ended short of an answer: an error or an abort that is neither silent (plan-mode compaction
+	 * transitions) nor a signal teardown's, which postmortem reports with its own exit code (130/143/129).
+	 */
+	const endedInFailure = (message: AssistantMessage | undefined): boolean =>
+		message !== undefined &&
+		(message.stopReason === "error" || message.stopReason === "aborted") &&
+		!isSilentAbort(message) &&
+		!signalTeardownActive();
+	// The settled reply of a failed prompt in a run held to one model: the run's result until a `/retry` serves that
+	// prompt again. No later prompt runs, and no turn a background job would wake takes its place.
+	let failedPrompt: AssistantMessage | undefined;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
@@ -422,6 +437,9 @@ async function runPrintModeCore(
 		if (result.agentInvoked) {
 			admittedAgentTurn = true;
 			costCapRefusalBeforeTurn = refusalBeforeCommand;
+			// `/retry` serves a failed prompt again and its result is read from the session as before the latch:
+			// the latch holds a failure against later prompts, not against a retry of that prompt.
+			if (parsed.name === "retry") failedPrompt = undefined;
 		}
 		// A recovery command may have repaired a server the strict gate
 		// failed on, so the gate re-evaluates before the next model turn.
@@ -689,6 +707,19 @@ async function runPrintModeCore(
 		},
 	};
 	/**
+	 * Records an input the session handed back with no turn: dropped, or refused before its start (no model, no
+	 * credential). A cost-cap refusal reports itself later. Any other one leaves this input unserved, so no earlier
+	 * answer is printed as its result; a signal's teardown still owns the error report and the exit status then.
+	 */
+	const recordUnservedInput = (error: unknown): void => {
+		if (!(error instanceof PromptDroppedError || (error instanceof Error && isHandedBackPromptError(error)))) {
+			throw error;
+		}
+		if (session.costCapRefusal !== costCapRefusalBeforeTurn) return;
+		droppedInput = error;
+		if (!signalTeardownActive()) writeStderrLine(`Error: ${error.message}`);
+	};
+	/**
 	 * Prompt the model with one input, gated on strict MCP readiness. A `/skill:<name>` in the positional text (from
 	 * `commandStart`) runs that skill; stdin and `@file` text never select one.
 	 */
@@ -706,19 +737,18 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
+		const previousReply = session.getLastAssistantMessage();
 		try {
 			await logger.time("print:prompt", () =>
 				submitCliPrompt(cliPromptHost, text, { images, audios, commandStart, throwOnDrop: true }),
 			);
 		} catch (error) {
-			if (!(error instanceof PromptDroppedError)) throw error;
-			// The session handed the input back with no turn. A cost-cap refusal reports itself below. Any other drop
-			// leaves this input unserved, so no earlier answer is printed as its result; a signal's teardown still owns
-			// the error report and the exit status then.
-			if (session.costCapRefusal !== costCapRefusalBeforeTurn) return;
-			droppedInput = error;
-			if (!signalTeardownActive()) writeStderrLine(`Error: ${error.message}`);
+			recordUnservedInput(error);
+			return;
 		}
+		// `prompt` resolves once the turn's retries and recovery settled, so its last reply is the prompt's outcome.
+		const reply = session.getLastAssistantMessage();
+		if (options.holdsOneModel && reply !== previousReply && endedInFailure(reply)) failedPrompt = reply;
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -735,6 +765,9 @@ async function runPrintModeCore(
 			readinessDirty = true;
 			continue;
 		}
+		// A failed prompt of a run held to one model is the run's result: a later prompt's answer would take its
+		// place and exit 0. A command (`/retry`) may still follow it.
+		if (failedPrompt) break;
 		await promptTurn(message);
 	}
 	// A run with no model turn (every input consumed locally, or none) still
@@ -757,7 +790,12 @@ async function runPrintModeCore(
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
 	// ends the wait. A startup wait past the deadline fails the run the same way.
 	let asyncWaitExpired = startupExpired;
-	const printWake = admittedAgentTurn && !strictMCPFailure && !droppedInput && cfgAsyncPrintWake.get(session.settings);
+	const printWake =
+		admittedAgentTurn &&
+		!strictMCPFailure &&
+		!droppedInput &&
+		failedPrompt === undefined &&
+		cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
 		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for. So does a
 		// startup past --max-time, in every output mode: dispose stops a startup turn still running.
@@ -788,7 +826,7 @@ async function runPrintModeCore(
 
 	// A model that ends without the yield an --output-schema run needs gets the subagent reminders. Each
 	// reminder is another turn of this run: `--max-time` aborts it, and the background wait follows it.
-	if (schemaRun && admittedAgentTurn && !strictMCPFailure && !droppedInput) {
+	if (schemaRun && admittedAgentTurn && !strictMCPFailure && !droppedInput && failedPrompt === undefined) {
 		await remindUntilYield({
 			session,
 			structured: true,
@@ -796,11 +834,17 @@ async function runPrintModeCore(
 			stopped: () =>
 				signalTeardownActive() ||
 				invalidYieldLoop !== undefined ||
+				droppedInput !== undefined ||
 				endedByDeliberateStop(session) ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
 			send: async (reminder, promptOptions) => {
-				await session.prompt(reminder, { ...promptOptions, runCommands: false });
+				try {
+					await session.prompt(reminder, { ...promptOptions, runCommands: false });
+				} catch (error) {
+					recordUnservedInput(error);
+					return;
+				}
 				// Forced for the reminder's own turn only: a turn a background result starts may send sections again.
 				session.forcedFinalYield = false;
 				await waitForRunEnd();
@@ -820,24 +864,18 @@ async function runPrintModeCore(
 	// can trail synthetic tool results — both would hide the terminal
 	// assistant message (and its error) from a last-element read.
 	// After a dropped input the last assistant message answers an earlier input, not that one: it is not the result.
-	const assistantMsg = admittedAgentTurn && !droppedInput ? session.getLastAssistantMessage() : undefined;
+	// A failed prompt stays the result whatever replied after it.
+	const assistantMsg =
+		failedPrompt ?? (admittedAgentTurn && !droppedInput ? session.getLastAssistantMessage() : undefined);
 	// A request refused during the last admitted turn ends the run short of an
 	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
 	// stream) is the outcome, with its own exit code.
 	const costCapped = admittedAgentTurn && !strictMCPFailure && session.costCapRefusal !== costCapRefusalBeforeTurn;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
-	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
-	// transitions) and aborts initiated by signal teardown stay non-fatal here;
-	// postmortem owns the signal-specific exit code (130/143/129).
+	// text mode exits 1 on (issue #11498).
 	const terminalFailure =
-		invalidYieldLoop === undefined &&
-		!strictMCPFailure &&
-		!costCapped &&
-		assistantMsg !== undefined &&
-		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
-		!isSilentAbort(assistantMsg) &&
-		!signalTeardownActive();
+		invalidYieldLoop === undefined && !strictMCPFailure && !costCapped && endedInFailure(assistantMsg);
 	const answered = !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped && !droppedInput;
 
 	// An --output-schema run reports its yield, never the assistant's prose.
@@ -963,9 +1001,9 @@ async function runPrintModeCore(
 	// Event forwarding stays live during disposal (e.g. a settling tool).
 	await stdout.drained();
 
-	// Text mode reports the terminal failure on stderr exactly as before: same
-	// line, same ordering after dispose, without terminating the process here.
-	if (mode === "text" && terminalFailure && assistantMsg) {
+	// The terminal failure goes to stderr in both modes, after dispose, without terminating the process here: text
+	// mode prints it as before, and JSON mode keeps its event on stdout and adds the same line for the caller's log.
+	if (terminalFailure && assistantMsg) {
 		const errorLine = sanitizeText(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
 		if (!process.stderr.write(`${errorLine}\n`)) {
 			const { promise, resolve } = Promise.withResolvers<void>();

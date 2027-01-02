@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
-import { type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
+import { assistantText, type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
 
 /** A session recording the order of prompt/retry/refreshMCPTools/waitForIdle calls. */
 function createMockSession() {
@@ -63,6 +63,52 @@ describe("print-mode dispatched builtins", () => {
 		expect(spies.retry).toHaveBeenCalledTimes(1);
 		expect(order.indexOf("waitForIdle")).toBeGreaterThan(order.indexOf("retry"));
 		expect(order.indexOf("waitForIdle")).toBeLessThan(order.indexOf("prompt:next question"));
+	});
+
+	// A `/retry` result is read from the session, as before the failed-prompt latch: a retry that leaves a copy of an
+	// earlier reply, a retry that adds no reply (a replayed `yield`, a failure only the saved transcript held), and a
+	// retry of a prompt that failed in this run.
+	const earlier = () => assistantText("EARLIER ANSWER");
+	const failure = () => assistantText("", { stopReason: "error", errorMessage: "named model failed" });
+	it.each([
+		{
+			label: "leaves a copy of an earlier reply",
+			live: [earlier(), failure()],
+			initialMessage: undefined,
+			retried: (messages: unknown[]) => {
+				messages.pop();
+				messages.push({ ...(messages.at(-1) as object) });
+			},
+			expected: "EARLIER ANSWER",
+		},
+		{
+			label: "adds no reply",
+			live: [earlier()],
+			initialMessage: undefined,
+			retried: () => {},
+			expected: "EARLIER ANSWER",
+		},
+		{
+			label: "answers a prompt that failed in this run",
+			live: [],
+			initialMessage: "hello",
+			retried: (messages: unknown[]) => messages.push(assistantText("RETRIED ANSWER")),
+			expected: "RETRIED ANSWER",
+		},
+	])("reads a /retry that $label from the session", async ({ live, initialMessage, retried, expected }) => {
+		const session = fakePrintSession(
+			{
+				retry: vi.fn(async () => {
+					retried(session.state.messages);
+					return true;
+				}),
+			},
+			failure(),
+		);
+		session.state.messages.push(...live);
+		expect(await runPrintMode(session, { mode: "text", initialMessage, messages: ["/retry"] })).toBe(0);
+		expect(stdio.out()).toContain(expected);
+		expect(stdio.err()).not.toContain("Error:");
 	});
 
 	it("leaves /stats undispatched so its literal text reaches the model", async () => {
