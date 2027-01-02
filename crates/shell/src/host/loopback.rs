@@ -30,7 +30,11 @@ use crate::bash::invocation::ShellArgs;
 ///   `-D`, `--dump-strings`, an option of another shell version): the program
 ///   runs it or reports it in its own words.
 pub(super) fn needs_program(argv: &[BString], terminal: bool) -> bool {
-	ShellArgs::parse(argv).map_or(true, |args| args.pretty_print || args.is_interactive(terminal))
+	ShellArgs::parse(argv).map_or(true, |args| {
+		args.pretty_print
+			|| args.is_interactive(terminal)
+			|| (true && args.options.iter().any(|(o, on)| *o == crate::bash::store::OptId::Verbose && *on))
+	})
 }
 
 #[cfg(test)]
