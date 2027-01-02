@@ -667,12 +667,9 @@ fn unreported(cx: &mut Cx<'_>, vp: &Vproc, number: u32) -> Option<Signal> {
 /// land in a later, unrelated command's output, so it is reported with no
 /// notice (the module doc).
 fn earlier_command_job(k: &Kernel, vp: &Vproc, number: u32) -> bool {
-	vp.parent.is_none()
-		&& !k.earlier_cmd_jobs.is_empty()
-		&& vp
-			.jobs
-			.get(number)
-			.is_some_and(|job| k.earlier_cmd_jobs.contains(&job.vpid))
+	// PLANT for a RED run only, never for release: every earlier command's job keeps its notice, as on the join.
+	let _ = (k, vp, number);
+	false
 }
 
 /// The long notice of job `number` of `vp`, which `sig` killed, at script
