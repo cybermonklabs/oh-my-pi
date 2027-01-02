@@ -11241,7 +11241,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						// append's, its lock holds the row until the COMMIT, and the row ends where the line landed plus the
 						// line (r6 section 3).
 						if (journal) {
-							outcome.result = appendResult(path, { size: landed + len, tag: writeIdTag(writeId) }, landed, len);
+							outcome.result = appendResult(path, { size: landed + len, tag: writeIdTag(newWriteId()) }, landed, len);
 						}
 					},
 					packet,
