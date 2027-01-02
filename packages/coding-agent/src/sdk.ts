@@ -170,8 +170,9 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
-import { importExtensionModule } from "./extensibility/extensions/loader";
+import { ExtensionRuntime, importExtensionModule } from "./extensibility/extensions/loader";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
+import type { UserInputRelayHooks } from "./extensibility/extensions/user-input-scope";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import {
 	discoverSessionExtensionPaths,
@@ -1035,6 +1036,13 @@ export interface CreateAgentSessionOptions {
 	 * @internal
 	 */
 	preloadedPreparedExtensions?: readonly PreparedExtension[];
+	/**
+	 * The relay hooks of the host that will run this session's extension `sendUserInput` (see
+	 * `userInputRelayHooks`), so `listUserInputBuiltinCommands()` answers for it from the extension factories on.
+	 * Applies when the session binds its own extensions (not {@link preloadedExtensions}). Default: none, as in a
+	 * subagent.
+	 */
+	userInputRelayHooks?: UserInputRelayHooks;
 	/**
 	 * Pre-discovered custom-tool source paths from `.omp/tools/`, `.claude/tools/`,
 	 * plugins, etc. When provided, the filesystem-scan inside
@@ -3801,13 +3809,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				preparedExtensions,
 				cwd,
 				eventBus,
+				new ExtensionRuntime(options.userInputRelayHooks),
 			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to bind extension", { path, error });
 			}
 		} else if (options.preloadedExtensionPaths) {
 			extensionPaths = options.preloadedExtensionPaths;
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await logger.time(
+				"loadExtensions",
+				loadExtensions,
+				extensionPaths,
+				cwd,
+				eventBus,
+				new ExtensionRuntime(options.userInputRelayHooks),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3815,7 +3831,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
 				discoverSessionExtensionPaths(options, cwd, settings),
 			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await logger.time(
+				"loadExtensions",
+				loadExtensions,
+				extensionPaths,
+				cwd,
+				eventBus,
+				new ExtensionRuntime(options.userInputRelayHooks),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}

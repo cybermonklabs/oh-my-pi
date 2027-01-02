@@ -5,9 +5,10 @@ import type { Settings } from "../../config/settings";
 import { cfgTodoBackend } from "../../tools/settings";
 import type { EventBus } from "../../utils/event-bus";
 import { cfgDisabledExtensions, cfgExtensions } from "../settings";
-import { discoverExtensionPaths, loadExtensions } from "./loader";
+import { discoverExtensionPaths, ExtensionRuntime, loadExtensions } from "./loader";
 import { partitionStartupExtensions, recordStartupVerdicts } from "./startup-deferral";
 import type { LoadExtensionsResult } from "./types";
+import type { UserInputRelayHooks } from "./user-input-scope";
 
 /** Session extension sources, independent of the session runtime. */
 export interface ExtensionDiscoveryOptions {
@@ -52,14 +53,15 @@ export async function discoverSessionExtensionPaths(
  * classifies `@file` arguments before creating a session, then reuses these
  * instances via the SDK's `preloadedExtensions` option. With `deferStartupSafe`,
  * sources with a current startup-safe verdict are returned as `deferredPaths`
- * instead, for the SDK's `deferredExtensionPaths` option.
+ * instead, for the SDK's `deferredExtensionPaths` option. `userInputRelayHooks`
+ * are those of the host that will run the session's `sendUserInput`.
  */
 export async function loadSessionExtensions(
 	options: ExtensionDiscoveryOptions,
 	cwd: string,
 	settings: Settings,
 	eventBus: EventBus,
-	loadOptions: { deferStartupSafe?: boolean } = {},
+	loadOptions: { deferStartupSafe?: boolean; userInputRelayHooks?: UserInputRelayHooks } = {},
 ): Promise<LoadExtensionsResult & { deferredPaths: string[] }> {
 	const paths = await discoverSessionExtensionPaths(options, cwd, settings);
 	const storage = settings.getStorage();
@@ -67,7 +69,8 @@ export async function loadSessionExtensions(
 		loadOptions.deferStartupSafe && storage
 			? await partitionStartupExtensions(storage, paths, cwd, cfgTodoBackend.get(settings))
 			: { eager: paths, deferred: [] };
-	const result = await logger.time("loadExtensions", loadExtensions, eager, cwd, eventBus);
+	const runtime = new ExtensionRuntime(loadOptions.userInputRelayHooks);
+	const result = await logger.time("loadExtensions", loadExtensions, eager, cwd, eventBus, runtime);
 	if (storage) await recordStartupVerdicts(storage, result.extensions);
 	for (const { path, error } of result.errors) {
 		logger.error("Failed to load extension", { path, error });
@@ -93,15 +96,16 @@ export function resolveTrustedExtensionPaths(paths: readonly string[]): string[]
 	return paths.map(filePath => requireTrustedModulePath(filePath, true));
 }
 
-/** Bind only the trusted files, never scanning sibling packages or hooks. */
+/** Bind only the trusted files, never scanning sibling packages or hooks; `userInputRelayHooks` as for {@link loadSessionExtensions}. */
 export async function loadTrustedSessionExtensions(
 	options: Pick<ExtensionDiscoveryOptions, "additionalExtensionPaths">,
 	cwd: string,
 	eventBus: EventBus,
+	userInputRelayHooks?: UserInputRelayHooks,
 ): Promise<LoadExtensionsResult> {
 	const paths = options.additionalExtensionPaths ?? [];
 	// Recheck at use: a canonical file path becoming a directory must not
 	// cause Bun to import that directory's index implicitly.
 	for (const filePath of paths) requireTrustedModulePath(filePath, false);
-	return loadExtensions(paths, cwd, eventBus);
+	return loadExtensions(paths, cwd, eventBus, new ExtensionRuntime(userInputRelayHooks));
 }

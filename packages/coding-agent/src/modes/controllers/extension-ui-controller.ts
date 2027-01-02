@@ -50,7 +50,7 @@ import { extensionLinkClicksAvailable } from "../../extensibility/extensions/lin
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
-import { sendSessionUserInput, setProcessUserInputHost } from "../../extensibility/extensions/send-user-input-handler";
+import { sendSessionUserInput, userInputRelayHooks } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
@@ -396,12 +396,12 @@ export class ExtensionUiController {
 		if (!extensionRunner) return;
 
 		const session = this.ctx.session;
-		setProcessUserInputHost(tuiSlashCommandHost(this.ctx));
 		const sessionManager = this.ctx.sessionManager;
 		const actions: ExtensionActions = {
 			sendMessage: this.#sendExtensionMessage,
 			sendUserMessage: this.#sendExtensionUserMessage,
 			sendUserInput: this.#sendExtensionUserInput,
+			sendUserInputRelayHooks: userInputRelayHooks(tuiSlashCommandHost(this.ctx)),
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);
 			},

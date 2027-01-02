@@ -66,6 +66,7 @@ import type {
 	ToolInfo,
 	TranscriptPresenter,
 } from "./types";
+import { runInUserInputScope, setUserInputRelayHooks, type UserInputRelayHooks } from "./user-input-scope";
 
 installLegacyPiSpecifierShim();
 
@@ -132,6 +133,11 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+
+	/** `relayHooks`: those of the host that will run `sendUserInput` for this session, known before factories run. */
+	constructor(relayHooks?: UserInputRelayHooks) {
+		if (relayHooks) setUserInputRelayHooks(this, relayHooks);
+	}
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -700,7 +706,9 @@ export async function loadExtensionFromFactory(
 	runtime: IExtensionRuntime,
 	name = "<inline>",
 ): Promise<Extension> {
-	return bindFactory(createExtension(name, name), factory, cwd, eventBus, { runtime });
+	return runInUserInputScope(runtime, () =>
+		bindFactory(createExtension(name, name), factory, cwd, eventBus, { runtime }),
+	);
 }
 
 /**
@@ -728,7 +736,8 @@ export async function loadExtensions(
  * Reloads can provide `runtimeAfterBinding` to use startup registration and
  * rollback semantics, then route the bound APIs to the initialized runtime, and
  * `running` (by resolved path) to bind the version that ran before in place of
- * one that fails; the failure is still reported.
+ * one that fails; the failure is still reported. Factories run in the
+ * `sendUserInput` scope of the runtime they end up bound to.
  */
 export async function bindPreparedExtensions(
 	preparedExtensions: readonly PreparedExtension[],
@@ -737,6 +746,19 @@ export async function bindPreparedExtensions(
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
 	runtimeAfterBinding?: IExtensionRuntime,
 	running?: ReadonlyMap<string, PreparedExtension>,
+): Promise<LoadExtensionsResult> {
+	return runInUserInputScope(runtimeAfterBinding ?? runtime, () =>
+		bindInRuntime(preparedExtensions, cwd, eventBus, runtime, runtimeAfterBinding, running),
+	);
+}
+
+async function bindInRuntime(
+	preparedExtensions: readonly PreparedExtension[],
+	cwd: string,
+	eventBus: EventBus | undefined,
+	runtime: IExtensionRuntime,
+	runtimeAfterBinding: IExtensionRuntime | undefined,
+	running: ReadonlyMap<string, PreparedExtension> | undefined,
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];

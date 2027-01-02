@@ -3,6 +3,7 @@ import { inspect } from "node:util";
 import { getLogsDir, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentSideConnection, ndJsonStream, type Stream } from "@oh-my-pi/pi-utils/acp";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
+import type { UserInputRelayHooks } from "../../extensibility/extensions/user-input-scope";
 import type { AgentSession } from "../../session/agent-session";
 import { AcpAgent, type AcpAgentOptions } from "./acp-agent";
 
@@ -13,14 +14,15 @@ export interface AcpSessionHandle {
 }
 
 /**
- * Creates sessions requested by an ACP client.
+ * Creates sessions requested by an ACP client. `userInputRelayHooks` are those of the agent's `sendUserInput`
+ * host, for the session's extensions (see the SDK option of that name).
  *
  * Session-only results remain supported for embedders that do not need the
  * deferred interactive-prompt bridge.
  */
 export type AcpSessionFactory = (
 	cwd: string,
-	options?: { interactivePrompts?: boolean; agentTurns?: boolean },
+	options?: { interactivePrompts?: boolean; agentTurns?: boolean; userInputRelayHooks?: UserInputRelayHooks },
 ) => Promise<AgentSession | AcpSessionHandle>;
 
 /** Creates an ACP connection and exposes its agent when process-level teardown must own it. */

@@ -24,7 +24,6 @@ import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings"
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
-import { listUserInputBuiltinCommands } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -563,7 +562,9 @@ interface AgentHarness {
 	abortController: AbortController;
 	sessions: FakeAgentSession[];
 	setToolUIContextSpies: SetToolUIContextSpy[];
-	sessionFactoryOptions: Array<{ interactivePrompts?: boolean; agentTurns?: boolean } | undefined>;
+	sessionFactoryOptions: Array<
+		{ interactivePrompts?: boolean; agentTurns?: boolean; userInputRelayHooks?: ReadonlySet<string> } | undefined
+	>;
 	cwdA: string;
 	cwdB: string;
 	findSession(sessionId: string): FakeAgentSession | undefined;
@@ -2613,7 +2614,7 @@ describe("ACP agent", () => {
 		harness.abortController.abort();
 	});
 
-	it("lists a host-feature built-in terminal-only exactly where ACP cannot run it for sendUserInput", async () => {
+	it("declares plan mode alone as the host feature ACP's sendUserInput relay runs, and refuses the others", async () => {
 		let actions: ExtensionActions | undefined;
 		const harness = await createHarness({
 			decorateSession: session => {
@@ -2633,15 +2634,7 @@ describe("ACP agent", () => {
 		await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
 
-		// ACP's `/plan` switches the session mode; it runs no loop, goal controller or live call.
-		const listed = new Map(listUserInputBuiltinCommands().map(command => [command.name, command.terminalOnly]));
-		expect(["plan", "goal", "guided-goal", "loop", "live"].map(name => [name, listed.get(name)])).toEqual([
-			["plan", false],
-			["goal", true],
-			["guided-goal", true],
-			["loop", true],
-			["live", true],
-		]);
+		expect(actions.sendUserInputRelayHooks).toEqual(new Set(["setPlanMode"]));
 		for (const text of ["/goal show", "/guided-goal ship the release", "/loop 3 check the build", "/live status"]) {
 			expect([text, await actions.sendUserInput(text)]).toEqual([text, { handled: "terminal-only" }]);
 		}
@@ -3933,7 +3926,9 @@ describe("ACP agent", () => {
 		async ({ clientCapabilities, interactivePrompts }) => {
 			const { harness, sessionId } = await openSession({ clientCapabilities });
 			await promptText(harness, sessionId, "ping");
-			expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts, agentTurns: false }]);
+			expect(harness.sessionFactoryOptions).toEqual([
+				{ interactivePrompts, agentTurns: false, userInputRelayHooks: new Set(["setPlanMode"]) },
+			]);
 			const [spy] = harness.setToolUIContextSpies;
 			if (interactivePrompts) {
 				expect(spy).toHaveBeenCalledTimes(1);

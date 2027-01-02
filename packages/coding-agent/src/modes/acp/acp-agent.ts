@@ -73,7 +73,8 @@ import { createExtensionAgentActions } from "../../extensibility/extensions/agen
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
-import { sendSessionUserInput, setProcessUserInputHost } from "../../extensibility/extensions/send-user-input-handler";
+import { sendSessionUserInput, userInputRelayHooks } from "../../extensibility/extensions/send-user-input-handler";
+import type { UserInputRelayHooks } from "../../extensibility/extensions/user-input-scope";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { loadAllMCPConfigs } from "../../mcp/config";
@@ -169,6 +170,8 @@ const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = {
 	goal: false,
 	live: false,
 };
+/** The relay hooks `#slashCommandHost` gives the built-ins an extension sends: `/plan` alone. */
+const ACP_USER_INPUT_RELAY_HOOKS: UserInputRelayHooks = new Set(["setPlanMode"]);
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";
 const REFINE_OPTION = "Refine plan";
@@ -576,7 +579,7 @@ type AcpSessionHandle = {
 
 type CreateAcpSession = (
 	cwd: string,
-	options?: { interactivePrompts?: boolean; agentTurns?: boolean },
+	options?: { interactivePrompts?: boolean; agentTurns?: boolean; userInputRelayHooks?: UserInputRelayHooks },
 ) => Promise<AgentSession | AcpSessionHandle>;
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
@@ -1176,7 +1179,8 @@ export class AcpAgent implements Agent {
 	 */
 	readonly #closesInFlight = new Set<Promise<unknown>>();
 	/** The connection's factory, held in {@link #closesInFlight}: a call closes the session it made when it fails. */
-	readonly #openSession: CreateAcpSession = (cwd, options) => this.#trackClose(this.#createSession(cwd, options));
+	readonly #openSession: CreateAcpSession = (cwd, options) =>
+		this.#trackClose(this.#createSession(cwd, { ...options, userInputRelayHooks: ACP_USER_INPUT_RELAY_HOOKS }));
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	/**
@@ -4070,7 +4074,6 @@ export class AcpAgent implements Agent {
 			record.extensionsConfigured = true;
 			return;
 		}
-		setProcessUserInputHost(this.#slashCommandHost(record));
 
 		// A `session_start` or `resources_discover` handler can call these sends: the runner holds them until
 		// the startup round below has given the session its skills.
@@ -4103,6 +4106,7 @@ export class AcpAgent implements Agent {
 					);
 					return inputTask;
 				},
+				sendUserInputRelayHooks: userInputRelayHooks(this.#slashCommandHost(record)),
 				appendEntry: (customType, data) => {
 					record.session.sessionManager.appendCustomEntry(customType, data);
 				},

@@ -11,7 +11,7 @@ import { createExtensionAgentActions } from "../extensibility/extensions/agents-
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import { dispatchSessionMessage } from "../extensibility/extensions/send-message-handler";
-import { sendSessionUserInput, setProcessUserInputHost } from "../extensibility/extensions/send-user-input-handler";
+import { sendSessionUserInput, userInputRelayHooks } from "../extensibility/extensions/send-user-input-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
@@ -62,9 +62,8 @@ export interface InitializeExtensionsOptions {
 	/**
 	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
 	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
-	 * headless host with its MCP hooks). Given, it is also the process's own host that
-	 * `listUserInputBuiltinCommands()` describes. Omitted (subagents), a built-in's output only returns
-	 * to the extension.
+	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
+	 * extension.
 	 */
 	slashCommandHost?: SlashCommandHost;
 	/**
@@ -102,7 +101,6 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		sendUserInputStop,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
-	if (slashCommandHost) setProcessUserInputHost(slashCommandHost);
 
 	// A `session_start` or `resources_discover` handler can call these sends. The runner holds them until
 	// the startup round below has given the session its skills, and tracks them for draining.
@@ -181,6 +179,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				}
 				return inputTask;
 			},
+			sendUserInputRelayHooks: userInputRelayHooks(slashCommandHost),
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);
 			},
