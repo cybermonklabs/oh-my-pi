@@ -5,11 +5,11 @@
  * The exemption holds because no literal the store writes into a statement holds a backslash, so the reason
  * must name each statement that writes one. The lease table's name is a literal only in the key of a session
  * advisory lock (`pg_catalog.textcat('"public".<lease table>:', @sid)`), which the claim's
- * `pg_try_advisory_xact_lock` and the fence's shared lock send. The fence of every write sends its shared lock
- * in its fence text, written in with the session's id, claimed or not; the claim binds its values. The
- * heartbeat's one message names that table as an IDENTIFIER and writes in only holder tokens and session
- * ids. A reason that puts the table's name in the heartbeat describes a statement that does not exist, and
- * leaves the statements that do carry it unnamed.
+ * `pg_try_advisory_xact_lock` and the fence's lock send (shared for a claimed session, exclusive for any other).
+ * The fence of every write sends its lock in its fence text, written in with the session's id, claimed or not;
+ * the claim binds its values. The heartbeat's one message names that table as an IDENTIFIER and writes in only
+ * holder tokens and session ids. A reason that puts the table's name in the heartbeat describes a statement that
+ * does not exist, and leaves the statements that do carry it unnamed.
  *
  * This records every statement a store sends on PostgreSQL while it claims two sessions, one canonical id and
  * one not, writes and appends to each, writes and appends to a third, canonical, that it does not claim, and runs
@@ -28,7 +28,7 @@ import { openLeaseDb, reserveWrapped, transcript, until } from "./sql-session-le
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const CANONICAL = crypto.randomUUID();
 const NONCANONICAL = "lock-key-noncanonical-id";
-/** A session no claim holds: its writes' fence texts send the shared lock with the id written in too. */
+/** A session no claim holds: its writes' fence texts send the exclusive lock with the id written in too. */
 const UNCLAIMED = crypto.randomUUID();
 /** A single-quoted string literal, with `''` for a quote inside one. */
 const LITERAL = /'(?:[^']|'')*'/g;
@@ -104,16 +104,16 @@ it.skipIf(!URL_ENV)("the exemption reason names the statements that write the le
 		expect(heartbeat.every(s => !literals(s.query).some(l => l.includes(db.leaseTable)))).toBe(true);
 		expect(sessionLocks.length).toBeGreaterThan(0);
 		expect(sessionLocks.every(s => literals(s.query).includes(`'"public".${db.leaseTable}:'`))).toBe(true);
-		// The claim's lock binds its id; every fence's shared lock is written in, by the fence text of each write,
-		// claimed or not, which carries that session's id as a literal too.
+		// The claim's lock binds its id; every fence's lock is written in, by the fence text of each write, claimed
+		// (shared) or not (exclusive), which carries that session's id as a literal too.
 		const claimLocks = sessionLocks.filter(s => s.query.includes("pg_try_advisory_xact_lock"));
-		const sharedLocks = sessionLocks.filter(s => s.query.includes("pg_advisory_xact_lock_shared"));
+		const fenceLocks = sessionLocks.filter(s => /pg_advisory_xact_lock(?:_shared)?\(/.test(s.query));
 		expect(claimLocks.length).toBeGreaterThan(0);
 		expect(claimLocks.every(s => s.values.length > 0)).toBe(true);
-		expect(sharedLocks.length).toBeGreaterThan(0);
-		expect(sharedLocks.filter(s => s.values.length > 0).map(s => s.query.slice(0, 120))).toEqual([]);
+		expect(fenceLocks.length).toBeGreaterThan(0);
+		expect(fenceLocks.filter(s => s.values.length > 0).map(s => s.query.slice(0, 120))).toEqual([]);
 		for (const id of [CANONICAL, NONCANONICAL, UNCLAIMED]) {
-			expect({ id, writtenIn: sharedLocks.some(s => literals(s.query).includes(`'${id}'`)) }).toEqual({
+			expect({ id, writtenIn: fenceLocks.some(s => literals(s.query).includes(`'${id}'`)) }).toEqual({
 				id,
 				writtenIn: true,
 			});
@@ -121,11 +121,11 @@ it.skipIf(!URL_ENV)("the exemption reason names the statements that write the le
 		expect(otherLocks.every(s => !literals(s.query).some(l => l.includes(db.leaseTable)))).toBe(true);
 		expect(withTableLiteral.every(s => s.query.includes("textcat"))).toBe(true);
 		// So the reason must not put that literal in the heartbeat, and must name each lock that carries it: the
-		// claim's, the fence's shared lock, and the fence text of a write that sends that lock written in.
+		// claim's, the fence's lock, and the fence text of a write that sends that lock written in.
 		expect(exemption.reason).not.toContain("heartbeat's lease table name");
 		expect(exemption.reason).toMatch(/session lock|advisory lock|lock key/i);
 		expect(exemption.reason).toContain("pg_try_advisory_xact_lock");
-		expect(exemption.reason).toContain("shared lock");
+		expect(exemption.reason).toContain("fence's lock");
 		expect(exemption.reason).toContain("fence text of a write");
 	} finally {
 		for (const release of releases) release();
