@@ -11,10 +11,11 @@
  *
  * Only the `http/protobuf` transport is supported — an
  * `OTEL_EXPORTER_OTLP*_PROTOCOL` of `grpc` or `http/json` declines rather than
- * misrouting protobuf payloads.
+ * misrouting protobuf payloads. Under the test runtime a signal exports only to
+ * a receiver the test declared ({@link allowTelemetryReceiverForTests}).
  */
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { $otelEnv, logger } from "@oh-my-pi/pi-utils";
+import { $otelEnv, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
 
 /** Whether the model registered under a provider id and requested model id has known pricing. */
 export type TelemetryModelPricingResolver = (providerId: string, modelId: string) => boolean;
@@ -41,6 +42,9 @@ interface OtlpExportModule {
 
 let otlp: OtlpExportModule | undefined;
 let initPromise: Promise<void> | undefined;
+
+/** Origins this process declared through {@link allowTelemetryReceiverForTests}. */
+const testReceiverOrigins = new Set<string>();
 
 /**
  * Whether {@link initTelemetryExport} registered any real OTLP signal provider.
@@ -87,7 +91,12 @@ export async function initTelemetryExport(exportEnabled: boolean): Promise<void>
 	initPromise = (async () => {
 		// Branch-only: the OTel SDK + OTLP exporter graph loads only when an endpoint is configured.
 		const impl: OtlpExportModule = await import("./telemetry-export-otlp");
-		await impl.registerProviders(signalConfig);
+		// The environment and the test's declarations may have changed while the import ran: decide again in the
+		// synchronous step that builds the exporters, which read the same `OTEL_*` values, so they send only where
+		// this check allowed.
+		const signals = resolveSignalConfig();
+		if (!signals.trace && !signals.log && !signals.metric) return;
+		await impl.registerProviders(signals);
 		otlp = impl;
 	})();
 	return initPromise;
@@ -100,6 +109,25 @@ export async function initTelemetryExport(exportEnabled: boolean): Promise<void>
  */
 export async function flushTelemetryExport(): Promise<void> {
 	if (otlp) await otlp.flushTelemetryExport();
+}
+
+/**
+ * Let this process export OTLP telemetry to a loopback receiver it serves itself. Under the test runtime a signal
+ * exports only to an endpoint whose origin was declared here: a test inherits the developer's `OTEL_*` endpoints from
+ * the shell and from omp's own `.env` files, and a developer's collector listens on loopback as readily as a test's
+ * receiver does, so no address is consent by itself. The declaration lives in this process; a child does not
+ * inherit it. Outside the test runtime it changes nothing.
+ *
+ * @returns a handle that withdraws the declaration when disposed.
+ * @throws for a receiver that is not on loopback.
+ */
+export function allowTelemetryReceiverForTests(receiver: string): Disposable {
+	const { origin, hostname } = new URL(receiver);
+	if (hostname !== "localhost" && hostname !== "[::1]" && !/^127(?:\.\d{1,3}){3}$/.test(hostname)) {
+		throw new Error(`A test's telemetry receiver must be on loopback, not ${origin}`);
+	}
+	testReceiverOrigins.add(origin);
+	return { [Symbol.dispose]: () => void testReceiverOrigins.delete(origin) };
 }
 
 function resolveSignalConfig(): TelemetrySignalConfig {
@@ -144,6 +172,13 @@ function signalEnabled(
 		if (hasSelection && !hasOtlp) return false;
 	}
 	if (!endpoint) return false;
+	// An inherited endpoint is the common case in a test, not a misconfiguration: declining it does not warn.
+	if (isBunTestRuntime() && !testReceiverOrigins.has(URL.parse(endpoint)?.origin ?? "")) {
+		logger.debug(`OTEL ${signal} export disabled: a test process exports only to a receiver it declared`, {
+			endpoint,
+		});
+		return false;
+	}
 
 	const protocol = protocolSelection?.trim().toLowerCase();
 	if (protocol && protocol !== "http/protobuf") {

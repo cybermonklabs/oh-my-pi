@@ -14,8 +14,11 @@
  * - `init-log-none` / `init-disabled`: the same path with `OTEL_LOG_LEVEL=none`
  *   or `OTEL_SDK_DISABLED=true` in the agent `.env`, which omp itself must
  *   honor through `$otelEnv`.
+ *
+ * The parent passes its receiver as argv[3], which this probe declares as its own.
  */
 import {
+	allowTelemetryReceiverForTests,
 	flushTelemetryExport,
 	initTelemetryExport,
 	isTelemetryExportEnabled,
@@ -26,6 +29,9 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 
 const mode = process.argv[2];
+// argv[3] is the parent's receiver: a test process exports only to a receiver it declared.
+const receiver = process.argv[3];
+if (receiver) allowTelemetryReceiverForTests(receiver);
 
 function leakedOtelNames(): string[] {
 	return Object.keys(process.env).filter(name => name.startsWith("OTEL_"));

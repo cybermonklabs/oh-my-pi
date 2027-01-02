@@ -113,6 +113,67 @@ it("exits promptly when the collector accepts logs but never responds", async ()
 	expect((await runProbe("./fixtures/otel-shutdown-probe.ts", { ...process.env })).code).toBe(0);
 }, 15_000);
 
+/**
+ * Run the inherited-collector probe under the test runtime against a stand-in for a developer's own collector,
+ * named the way the developer's shell names it.
+ */
+async function runInheritedProbe(mode?: string) {
+	const received: string[] = [];
+	const collector = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			if ((await req.arrayBuffer()).byteLength > 0) received.push(new URL(req.url).pathname);
+			return new Response('{"partialSuccess":{}}', { headers: { "content-type": "application/json" } });
+		},
+	});
+	try {
+		const probe = fileURLToPath(new URL("./otel-inherited-probe.ts", import.meta.url));
+		const proc = Bun.spawn([process.execPath, probe, ...(mode ? [mode] : [])], {
+			env: {
+				...(await cleanProbeEnv()),
+				PI_TEST_RUNTIME: "1",
+				OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${collector.port}`,
+			},
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const output = await new Response(proc.stdout).text();
+		const code = await proc.exited;
+		const line = output.split("\n").find(entry => entry.startsWith("PROBE: "));
+		if (!line) throw new Error(`probe printed no result (exit ${code}): ${output}`);
+		const result: { testRuntime: boolean; enabled: boolean; ownReceived: string[] } = JSON.parse(
+			line.slice("PROBE: ".length),
+		);
+		return { ...result, received: received.sort() };
+	} finally {
+		await collector.stop(true);
+	}
+}
+
+it("sends nothing to a collector a test process only inherited", async () => {
+	expect(await runInheritedProbe()).toEqual({ testRuntime: true, enabled: false, ownReceived: [], received: [] });
+}, 15_000);
+
+it("sends only to the signal's declared receiver, not to the inherited collector", async () => {
+	expect(await runInheritedProbe("own-receiver")).toEqual({
+		testRuntime: true,
+		enabled: true,
+		ownReceived: ["/v1/traces"],
+		received: [],
+	});
+}, 15_000);
+
+it("sends nothing when the declaration is withdrawn while the exporters load", async () => {
+	expect(await runInheritedProbe("withdrawn")).toEqual({
+		testRuntime: true,
+		enabled: false,
+		ownReceived: [],
+		received: [],
+	});
+}, 15_000);
+
 describe("estimateProviderCost", () => {
 	// A Codex subscription request: OTel labels the provider `openai`, and the
 	// response may name a served model rather than the requested one.
