@@ -2452,6 +2452,11 @@ function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
 	return { bytes: body.bytes, fingerprint: snapshotFingerprint(sha256, sha256) };
 }
 
+/** The stored half of a {@link snapshotFingerprint}: the SHA-256 in hex of the stored bytes alone. */
+function storedSha256Of(fingerprint: string): string {
+	return fingerprint.slice(0, fingerprint.indexOf(":"));
+}
+
 /**
  * What a person can do about a held transcript, by the state its line reports, with each route named by what it
  * reads. The held entries are the part the store does NOT have, so every route that reads the store misses them: a
@@ -3115,6 +3120,13 @@ export class SessionManager {
 	#rewriteRequired = false;
 	/** A rewrite was owed under a PostgreSQL lease fence timeout since the failure latched: close retries it. */
 	#leaseFenceRewriteOwed = false;
+	/**
+	 * What the store held at `file` when a whole write was first sent over the `size` bytes this manager expects there,
+	 * read on a store that checks it ({@link SessionStorage.storedSha256}). Until this manager's own write lands or it
+	 * takes another file state, every send of that write states it ({@link #replacing}), an idle retry's, a close's and
+	 * a held send's included: a same-length write by another writer meanwhile is refused as a conflict.
+	 */
+	#rewriteBasis: { file: string; size: number; sha256: string } | undefined;
 	/** What the session file durably holds; appends extend it and anything else republishes. */
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
@@ -3577,6 +3589,7 @@ export class SessionManager {
 		if (identity !== this.#expectedIdentity) this.#closeWriterEventually();
 		this.#expectedDiskSize = size;
 		this.#expectedIdentity = identity;
+		this.#rewriteBasis = undefined;
 	}
 
 	/** {@link #expectFile} with what the store holds at `file` now. */
@@ -4813,20 +4826,42 @@ export class SessionManager {
 	#replacing(
 		target: string,
 		body: SessionFileBody,
-		stored: { size: number | null; identity?: string } = {
+		stored: { size: number | null; identity?: string; sha256?: string } = {
 			size: this.#expectedDiskSize,
 			// A move renames the file, or copies it to another device, while a write can land at either path.
 			identity: this.#sessionFileRelocating ? undefined : this.#expectedIdentity,
+			sha256: this.#basisSha256(target),
 		},
 	): SessionStorageWriteOptions {
 		const onPublished = (identity: string | undefined): void => {
 			body.identity = identity;
 		};
 		if (stored.size === null || !this.#keepsStored()) {
-			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished };
+			const expectedSha256 = stored.size === null ? undefined : stored.sha256;
+			return { expectedSize: stored.size, expectedIdentity: stored.identity, expectedSha256, onPublished };
 		}
 		logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
 		return { expectedSize: null, onPublished };
+	}
+
+	/** The SHA-256 of {@link #rewriteBasis} while it still describes what this manager expects at `file`. */
+	#basisSha256(file: string | undefined): string | undefined {
+		const basis = this.#rewriteBasis;
+		if (!basis || basis.file !== file || basis.file !== this.#sessionFile) return undefined;
+		return basis.size === this.#expectedDiskSize ? basis.sha256 : undefined;
+	}
+
+	/**
+	 * Read {@link #rewriteBasis} for a whole write of `file`, on a store that checks it, unless one that still holds was
+	 * read already. A size that changed during the read, or a file that moved, keeps none. Rejects with the read's
+	 * failure, as the write would.
+	 */
+	async #readRewriteBasis(file: string): Promise<void> {
+		const size = this.#expectedDiskSize;
+		if (!this.#storage.storedSha256 || size === null || this.#keepsStored() || this.#basisSha256(file)) return;
+		const sha256 = await this.#storage.storedSha256(file);
+		if (sha256 === null || file !== this.#sessionFile || size !== this.#expectedDiskSize) return;
+		this.#rewriteBasis = { file, size, sha256 };
 	}
 
 	/**
@@ -6834,6 +6869,7 @@ export class SessionManager {
 				if (unconfirmed !== undefined && unconfirmed === this.#sessionFile) {
 					await this.#storage.confirmWrites?.(unconfirmed).catch(() => undefined);
 				}
+				if (this.#sessionFile) await this.#readRewriteBasis(this.#sessionFile);
 				if (this.#refusesSend(mayStart)) return "skipped";
 				mayStart = undefined;
 				if (this.#holdForParentMove()) return "skipped";
@@ -11541,7 +11577,9 @@ export class SessionManager {
 	/**
 	 * Hold `basis`, and say so when a hold begins rather than continues: a monitor closes what it saw open, and a
 	 * hold assigned without a line of its own would end without ever having started. Its id names this hold: a
-	 * session id and a path name the file, and one process can hold the same file twice.
+	 * session id and a path name the file, and one process can hold the same file twice. A hold that exists keeps its
+	 * basis: a close whose store read ended after another close opened the hold read later bytes, which can be
+	 * another writer's.
 	 */
 	#beginHold(basis: StoredTranscriptState): void {
 		// A released journal is empty, and its manager has left the resend queue: a hold over it would be held for
@@ -11551,7 +11589,7 @@ export class SessionManager {
 		// Read after that store read, never before it: two closes that both found no hold would otherwise both open
 		// one, and an unpaired open is what the id exists to prevent.
 		const opening = this.#heldSince === undefined;
-		this.#heldBasis = basis;
+		if (this.#heldBasis === undefined) this.#heldBasis = basis;
 		// Join the resend queue where a hold begins, before it is announced: a write that lands while the
 		// announcement runs (a synchronous log sink can make one) may be the only wake this hold gets.
 		this.#joinStoreQueue();
@@ -11686,9 +11724,13 @@ export class SessionManager {
 	 * Whether the store still holds the transcript this session's close left:
 	 * absent then and now, or the same content as then. When the close could
 	 * not read it, the byte length this session last stored and its header,
-	 * the stored transcript's `first` entry.
+	 * the stored transcript's `first` entry. While a whole write's
+	 * {@link #rewriteBasis} holds, also exactly the bytes it read: a close
+	 * that read another writer's transcript left nothing this session may replace.
 	 */
 	#storedAsLeft(left: StoredTranscriptState, now: StoredTranscriptState, first: FileEntry | undefined): boolean {
+		const basis = this.#basisSha256(this.#sessionFile);
+		if (basis !== undefined && (now.kind !== "present" || storedSha256Of(now.fingerprint) !== basis)) return false;
 		if (left.kind === "absent") return now.kind === "absent";
 		if (left.kind === "present")
 			return now.kind === "present" && now.size === left.size && now.fingerprint === left.fingerprint;
@@ -11748,7 +11790,13 @@ export class SessionManager {
 			if (!this.#storedAsLeft(left, now.state, now.first))
 				return this.#dropHeld(sessionFile, "another writer changed the file");
 			const options = {
-				...this.#replacing(sessionFile, body, now.state.kind === "present" ? now.state : { size: null }),
+				...this.#replacing(
+					sessionFile,
+					body,
+					now.state.kind === "present"
+						? { ...now.state, sha256: storedSha256Of(now.state.fingerprint) }
+						: { size: null },
+				),
 				// The store asks this last, before it publishes: a release meanwhile refuses the write.
 				commitGuard: () => !stale(),
 			};

@@ -37,8 +37,16 @@ const SPOOL_DIR_KIND = "spool";
 export interface FullBody {
 	byteLength: number;
 	title: SessionTitleUpdate | undefined;
-	/** Check the commit guard before publishing, and again at the normal end of a streamed write. */
-	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
+	/**
+	 * Check the commit guard before publishing, and again at the normal end of a streamed write. `expectedSha256` goes
+	 * to the backend with `expectedSize` (see `SessionStorageWriteOptions.expectedSha256`).
+	 */
+	publish(
+		mtimeMs: number,
+		expectedSize: number | null | undefined,
+		mayPublish?: () => boolean,
+		expectedSha256?: string,
+	): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -430,10 +438,10 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, expectedSha256) => {
 				if (held === undefined) throw new Error(RELEASED_BODY_MESSAGE);
 				if (mayPublish?.() === false) return;
-				await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize);
+				await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize, expectedSha256);
 			},
 			isStored: async () => held !== undefined && (await this.#backend.readFull(path))?.text === held,
 			release: () => {
@@ -514,7 +522,7 @@ export class FullBodies {
 			byteLength: kept.byteLength,
 			title: kept.title,
 			// `kept` is read again from its start for a backend that reads the body once before the stream.
-			publish: (mtimeMs, expectedSize, mayPublish) =>
+			publish: (mtimeMs, expectedSize, mayPublish, expectedSha256) =>
 				publishStream(
 					chunks =>
 						writeFullStream.call(
@@ -526,6 +534,7 @@ export class FullBodies {
 							kept.title,
 							expectedSize,
 							() => kept.chunks(),
+							expectedSha256,
 						),
 					kept.chunks(),
 					mayPublish,
@@ -587,7 +596,7 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, expectedSha256) => {
 				try {
 					await publishStream(
 						chunks =>
@@ -601,6 +610,7 @@ export class FullBodies {
 								expectedSize,
 								// The lines read again, as the stream reads them, held to what they measured.
 								() => streamLines(lines, measured),
+								expectedSha256,
 							),
 						streamLines(lines, measured),
 						mayPublish,

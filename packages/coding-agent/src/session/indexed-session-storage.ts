@@ -265,7 +265,8 @@ export interface SessionStorageBackend {
 	): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
-	 * UTF-8 byte length differs from `expectedSize`.
+	 * UTF-8 byte length differs from `expectedSize`, or, on a backend that
+	 * checks it, its bytes' SHA-256 in hex from `expectedSha256`.
 	 */
 	writeFull(
 		path: string,
@@ -273,6 +274,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		expectedSha256?: string,
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -299,6 +301,7 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
+		expectedSha256?: string,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
@@ -2017,7 +2020,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options);
 	}
 
 	/**
@@ -2039,16 +2042,20 @@ export class IndexedSessionStorage implements SessionStorage {
 			return;
 		}
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, sessionTextLines(lines)), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, sessionTextLines(lines)), options);
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	#queueFullWrite(path: string, body: FullBody, options: SessionStorageWriteOptions | undefined): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		const write = this.#enqueuePath(
+			path,
+			() => body.publish(mtimeMs, options?.expectedSize, undefined, options?.expectedSha256),
+			{ trackDrain: true },
+		);
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -2750,7 +2757,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.expectedSha256);
 						if (refused) return false;
 					},
 					{ trackDrain: false },

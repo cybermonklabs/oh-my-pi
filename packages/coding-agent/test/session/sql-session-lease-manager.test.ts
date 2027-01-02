@@ -22,6 +22,7 @@ import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
+	SessionEntryEditConflictError,
 	SessionExclusiveStopError,
 	SessionManager,
 	type SessionPersistenceNotice,
@@ -72,6 +73,13 @@ import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 const ID = "01a1f100-0000-7000-8000-000000000001";
 /** Short timings: a heartbeat every half second, an expiry in three. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
+
+/** A stored session row, as {@link LeaseDb.row} reads it. */
+interface StoredRow {
+	content: string;
+	byteLen: number;
+	title: string | null;
+}
 
 function sessionFile(db: LeaseDb): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
@@ -1653,19 +1661,56 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		}
 	}, 40_000);
 
-	for (const olderClientEdits of [false, true]) {
-		const outcome = olderClientEdits
-			? "preserves another writer's same-length edit"
-			: "saves the edit and releases the lease";
+	const repeatedCloses = [
+		{ peer: "none", outcome: "saves the edit and releases the lease" },
+		{ peer: "after unlock", outcome: "preserves another writer's same-length edit" },
+		{
+			peer: "before the first close",
+			outcome: "preserves a same-length edit another writer made before the first close",
+		},
+		{
+			peer: "after an unread hold",
+			outcome: "preserves another writer's same-length edit when the first close could not read the store",
+		},
+		{
+			peer: "between overlapping closes",
+			outcome:
+				"preserves another writer's same-length edit when an earlier close's read ends after a later close's hold",
+		},
+	] as const;
+	for (const { peer, outcome } of repeatedCloses) {
 		it(`on repeated close after a lease timeout, ${outcome}`, async () => {
 			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
 			const file = sessionFile(db);
 			const original = "original user turn";
+			const external = "external user turn";
 			const pending = "whole-transcript edit waiting for close";
 			const storage = await db.open({ lease: SHORT });
 			await storage.writeText(file, transcript(ID, original));
 			await storage.drain();
 			const { manager } = await resume(storage, file);
+			const read = storage.readChunks;
+			let failReads = false;
+			let pauseNextRead: PromiseWithResolvers<void> | undefined;
+			let readPaused = false;
+			const reads = spyOn(storage, "readChunks").mockImplementation(((
+				target: string,
+				fromByte: number,
+				view: "stored",
+				maxBytes?: number,
+			) => {
+				if (target !== file || view !== "stored") return read.call(storage, target, fromByte, view, maxBytes);
+				if (failReads) throw new Error("Expected the stored transcript to stay unread");
+				const gate = pauseNextRead;
+				if (!gate) return read.call(storage, target, fromByte, view, maxBytes);
+				pauseNextRead = undefined;
+				return (async function* () {
+					readPaused = true;
+					await gate.promise;
+					yield* read.call(storage, target, fromByte, view, maxBytes);
+				})();
+			}) as unknown as typeof read);
+			const overlapGate = Promise.withResolvers<void>();
 			try {
 				manager.appendMessage(userTurn("confirmed before the lease row was locked"));
 				await manager.flush();
@@ -1674,26 +1719,48 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				const turn = manager.getEntries().find(entry => entry.id === "m1");
 				if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the original turn");
 				(turn.message as UserMessage).content = pending;
+				const older = await db.open({ claims: false });
+				let changed: StoredRow | undefined;
+				const peerEdits = async (): Promise<StoredRow | undefined> => {
+					await older.writeText(file, before.content.replace(original, external));
+					await older.drain();
+					const row = await db.row(file);
+					expect({ edited: row?.content.includes(external), byteLen: row?.byteLen }).toEqual({
+						edited: true,
+						byteLen: before.byteLen,
+					});
+					return row;
+				};
 				const unlock = await db.lockLeaseRow(ID);
 				try {
 					const refusal = await manager.rewriteEntries().catch((error: unknown) => error);
 					expect(refusal).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+					if (peer === "before the first close") changed = await peerEdits();
 					manager.seal();
-					await expect(manager.close()).rejects.toThrow();
+					if (peer === "between overlapping closes") {
+						pauseNextRead = overlapGate;
+						const first = manager.close().catch((error: unknown) => error);
+						await until(() => readPaused, 20_000, { what: "the first close to read the stored transcript" });
+						await expect(manager.close()).rejects.toThrow();
+						expect(manager.holdsTranscript()).toBe(true);
+						changed = await peerEdits();
+						overlapGate.resolve();
+						expect(await first).toBeInstanceOf(Error);
+					} else {
+						failReads = peer === "after an unread hold";
+						await expect(manager.close()).rejects.toThrow();
+						failReads = false;
+					}
 					expect(manager.holdsTranscript()).toBe(true);
-					expect(await db.row(file)).toEqual(before);
+					expect(await db.row(file)).toEqual(changed ?? before);
 				} finally {
+					failReads = false;
+					overlapGate.resolve();
 					await unlock();
 				}
 
-				if (olderClientEdits) {
-					const older = await db.open({ claims: false });
-					const external = "external user turn";
-					await older.writeText(file, before.content.replace(original, external));
-					await older.drain();
-					const changed = await db.row(file);
-					expect(changed?.content).toContain(external);
-					expect(changed?.byteLen).toBe(before.byteLen);
+				if (peer === "after unlock" || peer === "after an unread hold") changed = await peerEdits();
+				if (changed) {
 					const error = await manager.close().catch((error: unknown) => error);
 					expect({
 						rejected: error instanceof Error,
@@ -1719,7 +1786,59 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 					});
 				}
 			} finally {
+				overlapGate.resolve();
+				reads.mockRestore();
 				manager.releaseRetainedEntries();
+				await manager.close().catch(() => undefined);
+			}
+		}, 45_000);
+	}
+
+	for (const closes of [false, true]) {
+		const when = closes ? "on the first close after unlock" : "while the session is idle after unlock";
+		it(`whole rewrite refused by a lock timeout keeps another writer's same-length edit ${when}`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const { file, manager, before, edit } = await resumedWithSavedTurn(db);
+			const pending = "change waiting on the lease fence";
+			const external = "external user turn";
+			const reported: Error[] = [];
+			manager.onPersistenceError(error => reported.push(error));
+			const conflictReported = () => reported.some(error => error instanceof SessionEntryEditConflictError);
+			try {
+				const unlock = await db.lockLeaseRow(ID);
+				try {
+					edit(pending);
+					expect(await rejection(manager.rewriteEntries())).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+					const older = await db.open({ claims: false });
+					await older.writeText(file, before.content.replace("original user turn", external));
+					await older.drain();
+					const changed = await db.row(file);
+					expect({ edited: changed?.content.includes(external), byteLen: changed?.byteLen }).toEqual({
+						edited: true,
+						byteLen: before.byteLen,
+					});
+				} finally {
+					await unlock();
+				}
+				let rejected = false;
+				if (closes) {
+					manager.seal();
+					rejected = (await manager.close().catch((error: unknown) => error)) instanceof Error;
+				} else {
+					await until(
+						async () => conflictReported() || ((await db.row(file))?.content.includes(pending) ?? false),
+						15_000,
+						{ what: "the idle retry to report the refused edit or store it" },
+					);
+				}
+				const stored = (await db.row(file))?.content ?? "";
+				expect({
+					kept: stored.includes(external),
+					overwritten: stored.includes(pending),
+					rejected,
+					conflictReported: conflictReported(),
+				}).toEqual({ kept: true, overwritten: false, rejected: closes, conflictReported: !closes });
+			} finally {
 				await manager.close().catch(() => undefined);
 			}
 		}, 30_000);
@@ -1756,7 +1875,6 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				const disconnectRetry = Promise.withResolvers<void>();
 				let disconnectOnFence = false;
 				const storage = await db.open({
-					// A refused append's flush, and a close behind the lock, wait one lease expiry for it.
 					lease: (write === "append" || trigger === "refused close") && !missingHolder ? SHORT : STILL,
 					// Observe the server's answer before storage can translate it into a lease loss.
 					wrap: client => ({
@@ -1873,15 +1991,25 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 						manager.seal();
 						await manager.close();
 					} else if (trigger === "disconnected retry") {
+						const reported: Error[] = [];
+						manager.onPersistenceError(error => reported.push(error));
 						disconnectOnFence = true;
 						await until(() => !disconnectOnFence, 6_000, { what: "the idle rewrite to reach the lease fence" });
-						manager.seal();
-						const closing = manager.close();
 						disconnectRetry.resolve();
-						await closing;
+						await until(
+							() =>
+								reported.some(
+									error => isSessionStoreOutage(error) && !(error instanceof SessionLeaseFenceTimeoutError),
+								),
+							10_000,
+							{ what: "the idle retry's disconnect to be reported" },
+						);
 						const retryError = fences.shift()?.error;
 						expect(isSessionStoreOutage(retryError)).toBe(true);
 						expect(retryError).not.toBeInstanceOf(SessionLeaseFenceTimeoutError);
+						expect(await db.row(file)).toEqual(before);
+						manager.seal();
+						await manager.close();
 					} else if (trigger === "next append") {
 						const atomic = spyOn(storage, "writeLinesAtomic");
 						try {
@@ -2106,11 +2234,11 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 	for (const leave of ["newSession", "fork"] as const) {
 		it(`${leave} keeps the outgoing session until its queued rewrite's conflict recovery has settled`, async () => {
 			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
-			const { storage, file, manager, edit } = await resumedWithSavedTurn(db);
+			const { storage, file, manager, edit } = await resumedWithSavedTurn(db, SHORT);
 			const pending = "change waiting on the lease fence";
 			const appended = "turn whose rewrite meets an older build";
 			const olderTurn = "the older build's turn";
-			const parked = Promise.withResolvers<void>();
+			let parked = false;
 			const resumeRecovery = Promise.withResolvers<void>();
 			let parkRecovery = false;
 			let olderBuildAppends = false;
@@ -2122,7 +2250,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				if (parkRecovery) {
 					parkRecovery = false;
 					events.push("recovery parked");
-					parked.resolve();
+					parked = true;
 					await resumeRecovery.promise;
 				}
 				await refresh();
@@ -2144,17 +2272,20 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				}
 			});
 			try {
+				const reported: Error[] = [];
+				manager.onPersistenceError(error => reported.push(error));
 				const unlock = await db.lockLeaseRow(ID);
 				try {
 					edit(pending);
 					expect(await rejection(manager.rewriteEntries())).toMatchObject({ cause: { errno: "55P03" } });
+					await until(() => reported.length > 0, 15_000, { what: "the refused rewrite's retries to end" });
 				} finally {
 					await unlock();
 				}
 				// The turn's own append lands first; the whole rewrite it queues then meets the older build's turn.
 				olderBuildAppends = true;
 				manager.appendMessage(userTurn(appended));
-				await parked.promise;
+				await until(() => parked, 15_000, { what: "the queued rewrite's conflict recovery to start" });
 				const atPark = (await db.row(file))?.content ?? "";
 
 				const left = leave === "newSession" ? manager.newSession() : manager.fork();

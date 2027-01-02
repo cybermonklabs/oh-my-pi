@@ -339,6 +339,12 @@ export interface SessionStorageWriteOptions {
 	expectedSize?: number | null;
 	/** The file the target must be ({@link SessionStorageStat.identity}): another session's can have the same length. */
 	expectedIdentity?: string;
+	/**
+	 * The SHA-256 in hex of the bytes the target holds now, which a same-length write by another writer changes. A
+	 * store that has {@link SessionStorage.storedSha256} checks it, with `expectedSize`, in the transaction that
+	 * replaces the target; another store checks `expectedSize` alone.
+	 */
+	expectedSha256?: string;
 	/** Told which file the write put at the target, before another cooperating writer can replace it. */
 	onPublished?: (identity: string | undefined) => void;
 }
@@ -1337,6 +1343,11 @@ export interface SessionStorage {
 	 * end by one deadline (see {@link SessionLeaseFenceTimeoutError}). Only backends whose claims can lapse implement it.
 	 */
 	boundLeaseWait?(sessionPath: string, until: number | undefined): void;
+	/**
+	 * The SHA-256 in hex of the bytes stored at `sessionPath`, computed by the store, or `null` when it holds no
+	 * session there. Only a store whose whole writes check {@link SessionStorageWriteOptions.expectedSha256} has it.
+	 */
+	storedSha256?(sessionPath: string): Promise<string | null>;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the

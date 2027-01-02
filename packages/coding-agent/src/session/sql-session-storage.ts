@@ -417,6 +417,12 @@ interface DialectQueries {
 	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
+	/**
+	 * PostgreSQL: the SHA-256 in hex (`digest`) of the bytes stored at `@path`, the session row's own `content` and then
+	 * its parts in `start_offset` order, computed on the server; no row when no session is there. A full write that
+	 * states its expected bytes reads it under the row lock {@link lockSize} took.
+	 */
+	storedDigest: Statement | undefined;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
 	/** Insert the session row of a full write only when `path` has none. */
@@ -1228,6 +1234,11 @@ interface KeptRun {
 /** `readChunksDigest` row: the digest in upper-case hex. */
 interface ChunksDigestRow {
 	digest: string;
+}
+
+/** `storedDigest` row: the digest in lower-case hex. */
+interface StoredDigestRow {
+	digest: string | null;
 }
 
 /** `partRowids.next` row: the rowid in decimal, or null when SQLite is to pick it (see `DialectQueries.partRowids`). */
@@ -2971,6 +2982,15 @@ function buildQueries(
 		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
+		storedDigest:
+			adapter === "postgres"
+				? sql(
+						"SELECT encode(sha256(convert_to(coalesce(r.content, '') || coalesce((" +
+							`SELECT string_agg(p.content, '' ORDER BY p.start_offset) FROM ${parts} AS p ` +
+							"WHERE p.path = r.path), ''), 'UTF8')), 'hex') AS digest " +
+							`FROM ${table} AS r WHERE r.path = @path`,
+					)
+				: undefined,
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
@@ -3891,6 +3911,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly retargetWriterClaim: SessionStorage["retargetWriterClaim"];
 	/** {@link SessionStorage.releaseHeldClaims}, set as {@link claimSession} is: within the release's bound. */
 	readonly releaseHeldClaims: SessionStorage["releaseHeldClaims"];
+	/** {@link SessionStorage.storedSha256}: set on PostgreSQL, read once this store has opened. */
+	readonly storedSha256: SessionStorage["storedSha256"];
 
 	private constructor(backend: SqlSessionStorageBackend) {
 		super(backend);
@@ -3899,6 +3921,12 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		backend.awaitOpen(() => this.pendingOpen());
 		// An exit's wait sees a streamed full write move on part by part.
 		backend.onStoredPart(path => this._noteStoredPart(path));
+		this.storedSha256 = backend.digestsStoredBytes
+			? async path => {
+					await this.pendingOpen();
+					return backend.storedSha256(path);
+				}
+			: undefined;
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
 		// The last release of a claim waits for this store's queued writes under it: on the claim's own paths, and on
@@ -7892,12 +7920,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return rowNumber(byteLen);
 	}
 
+	/** Whether {@link storedSha256} reads, and a full write checks, the stored bytes' SHA-256: on PostgreSQL. */
+	get digestsStoredBytes(): boolean {
+		return this.#q.storedDigest !== undefined;
+	}
+
+	/** {@link SessionStorage.storedSha256}: the digest {@link DialectQueries.storedDigest} reads, or `null` for no session. */
+	async storedSha256(path: string): Promise<string | null> {
+		const query = this.#q.storedDigest;
+		if (!query) throw new Error("SqlSessionStorage: a stored digest on another engine than PostgreSQL");
+		const [row] = (await this.#exclusive(() => this.#readOne("readFull", query, { path }))) as StoredDigestRow[];
+		return row?.digest ?? null;
+	}
+
 	async writeFull(
 		path: string,
 		content: string,
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		expectedSha256?: string,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
@@ -7925,7 +7967,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					fences,
 					async transaction => {
 						this.#wrote(path);
-						await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+						await this.#replaceRow(
+							transaction,
+							path,
+							mtimeMs,
+							title,
+							bytes.byteLength,
+							expectedSize,
+							expectedSha256,
+						);
 						// A created session also drops parts orphaned under its path.
 						await this.#replaceParts(transaction, path, bytes, kept);
 						await this.#setIdRow(transaction, path, sid);
@@ -7971,6 +8021,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
+		expectedSha256?: string,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -8057,7 +8108,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
 					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize, expectedSha256);
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowNumber(part.len), 0);
@@ -8097,7 +8148,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Lock `path`'s row for a full write and give it the new metadata: insert
 	 * it when `expectedSize` is null (a conflict when it exists), otherwise
-	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * check its `byte_len` against `expectedSize` when given, and on
+	 * PostgreSQL its stored bytes against `expectedSha256` when given
+	 * ({@link DialectQueries.storedDigest}), then upsert it.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
@@ -8106,6 +8159,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
+		expectedSha256?: string,
 	): Promise<void> {
 		const row = {
 			path,
@@ -8127,6 +8181,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (expectedSize !== undefined) {
 			const actualSize = await this.#lockSize(transaction, path);
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+			const digest = this.#q.storedDigest;
+			if (expectedSha256 !== undefined && digest) {
+				const [stored] = (await run(transaction, digest, { path })) as StoredDigestRow[];
+				if (stored?.digest !== expectedSha256) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+			}
 		}
 		await run(transaction, this.#q.upsertRow, row);
 	}
