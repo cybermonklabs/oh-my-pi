@@ -1255,9 +1255,8 @@ fn client_inputs(
 /// What reaches the peer: the connection plus how its exit is collected.
 enum PeerKind {
 	/// The in-process server half; its exit status arrives on the join.
-	/// `kill` stops it (upstream's SIGUSR1 to the local child); `cancel` is
-	/// the host's cancellation, which ends the client's wait for it.
-	Local { handle: Option<thread::JoinHandle<i32>>, kill: Arc<AtomicBool>, cancel: Arc<AtomicBool> },
+	/// `kill` stops it (upstream's SIGUSR1 to the local child).
+	Local { handle: Option<thread::JoinHandle<i32>>, kill: Arc<AtomicBool> },
 	/// A remote shell / connect program (reaped by `Connection::finish`).
 	Child(Option<Connection>),
 	/// TCP daemon or batch file: nothing to wait for.
@@ -1268,16 +1267,11 @@ impl PeerKind {
 	/// The peer's exit status as upstream folds it in: after a clean run it is
 	/// waited for (wait_process_with_flush); after a failure only a remote
 	/// child that already exited counts (cleanup_child_pid, WNOHANG).
-	///
-	/// A cancel ends the wait for the in-process half at once, with status 0
-	/// ([`PeerKind::join_local`]): upstream's client takes the signal while it
-	/// waits for its child (sig_int) and goes to exit_cleanup. The caller
-	/// reads the cancel again before it logs its exit, and [`PeerKind::stop`]
-	/// stops the half, which, once it sees the cancel, waits at its end to be
-	/// stopped.
 	fn status(&mut self, failed: bool) -> i32 {
 		match self {
-			Self::Local { .. } if !failed => self.join_local().unwrap_or(0),
+			Self::Local { handle, .. } if !failed => {
+				handle.take().map_or(0, |h| h.join().unwrap_or(crate::rsync::exit::RERR_CRASHED))
+			}
 			Self::Child(conn) if !failed => {
 				conn.take().map_or(0, |c| c.finish().map_or_else(|e| e.code, |()| 0))
 			}
@@ -1287,24 +1281,14 @@ impl PeerKind {
 	}
 
 	/// Waits for the in-process server half to end and returns its status;
-	/// None for other peers or when it was already collected. A host cancel
-	/// ends the wait at once, also None, and leaves the half to
-	/// [`PeerKind::stop`]: the half, seeing the cancel at its end, waits to be
-	/// stopped, so a join here would wait for it. The join is polled with a
-	/// 1-16 ms backoff.
+	/// None for other peers or when it was already collected.
 	fn join_local(&mut self) -> Option<i32> {
-		let Self::Local { handle, cancel, .. } = self else {
-			return None;
-		};
-		let mut pause = Duration::from_millis(1);
-		while handle.as_ref().is_some_and(|h| !h.is_finished()) {
-			if cancel.load(Ordering::Relaxed) {
-				return None;
+		match self {
+			Self::Local { handle, .. } => {
+				handle.take().map(|h| h.join().unwrap_or(crate::rsync::exit::RERR_CRASHED))
 			}
-			thread::sleep(pause);
-			pause = (pause * 2).min(Duration::from_millis(16));
+			_ => None,
 		}
-		handle.take().map(|h| h.join().unwrap_or(crate::rsync::exit::RERR_CRASHED))
 	}
 
 	/// Stops a peer that is still running (upstream kill_all(SIGUSR1)) and
@@ -1312,7 +1296,7 @@ impl PeerKind {
 	/// in-process half waiting to be stopped.
 	fn stop(&mut self) {
 		match self {
-			Self::Local { handle, kill, .. } => {
+			Self::Local { handle, kill } => {
 				kill.store(true, Ordering::Relaxed);
 				if let Some(h) = handle.take() {
 					let _ = h.join();
@@ -1418,8 +1402,7 @@ fn client_start(
 					.name("rsync-local-server".into())
 					.spawn(move || server_main(&sio, sopts, Some(LocalServer { conn: server, client_info: info, filters: sfilters })))
 					.map_err(|e| RsyncError::new(crate::rsync::exit::RERR_IPC, syserr_text(Role::Client, &e, "fork")).at("pipe.c", 112))?;
-				let peer = PeerKind::Local { handle: Some(handle), kill: Arc::clone(&kill), cancel: Arc::clone(&io.host_cancel) };
-				(client.reader, client.writer, client.probe, peer)
+				(client.reader, client.writer, client.probe, PeerKind::Local { handle: Some(handle), kill: Arc::clone(&kill) })
 			}
 			(Some(remote), other) => {
 				if let Some(BatchFiles::Write { data, script }) = other {
@@ -1676,18 +1659,15 @@ thread_local! {
 /// waits for the half.
 #[cfg(test)]
 pub(crate) static SERVER_BEFORE_END: std::sync::Mutex<Option<ServerHook>> = std::sync::Mutex::new(None);
-
 /// As [`SERVER_BEFORE_END`], just after the half has read the host's cancel
 /// at its end (and found none): tests place a cancel there that lands
 /// before the client stops the half.
 #[cfg(test)]
 pub(crate) static SERVER_AFTER_CANCEL_READ: std::sync::Mutex<Option<ServerHook>> = std::sync::Mutex::new(None);
-
 /// A [`SERVER_BEFORE_END`] or [`SERVER_AFTER_CANCEL_READ`] hook: the operand
 /// text it waits for, and the hook.
 #[cfg(test)]
 pub(crate) type ServerHook = (&'static str, Box<dyn FnOnce() + Send>);
-
 impl ClientRun<'_> {
 	/// upstream `client_run` + the client's exit_cleanup.
 	fn run(self, mut streams: Streams, mut peer: PeerKind) -> i32 {
@@ -1836,9 +1816,7 @@ impl ClientRun<'_> {
 			// what ended the run: its exit status stands and it has already
 			// reported why (upstream's client exits on the child's
 			// MSG_ERROR_EXIT without a trailer of its own). Its input is gone
-			// now, so it cannot be blocked on us. A cancel that lands during
-			// the drain (which it ends) or the wait leaves the failure recorded
-			// first, and the half to `stop`.
+			// now, so it cannot be blocked on us.
 			drop(lock(&shared.writer).take());
 			drop(outcome.reader.take());
 			if connection_failure()
@@ -2299,21 +2277,12 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 	};
 	#[cfg(test)]
 	server_hook(&SERVER_BEFORE_END);
-	// The host's cancel, read once: a cancel that lands after this read finds
-	// the half at its normal end, which it keeps unless the client stops it
-	// first (below), so the half never logs a signal trailer beside the
-	// client's.
-	let host_cancelled = io.host_cancel.load(Ordering::Relaxed);
+	// A cancelled local copy: the client prints its signal trailer first, then
+	// stops this half (upstream's parent SIGUSR1s its child, whose generator
+	// reports `received SIGUSR1`). Wait for that stop so the order is upstream's.
+	if local_server && io.host_cancel.load(Ordering::Relaxed) {
 	#[cfg(test)]
 	server_hook(&SERVER_AFTER_CANCEL_READ);
-	// A cancelled local copy: the client stops this half as upstream's parent
-	// sends its child SIGUSR1, whose generator reports `received SIGUSR1`.
-	// Upstream's exit_cleanup signals the child (kill_all, cleanup.c:202)
-	// before it logs its own trailer (log_exit, :225), and the two processes
-	// print concurrently; the captured rsync 3.5.1 runs show the client's
-	// trailer first. The client here logs first and then stops the half,
-	// which waits for that stop, so every run prints that order.
-	if local_server && host_cancelled {
 		let deadline = Instant::now() + Duration::from_secs(10);
 		while !io.cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
 			thread::sleep(Duration::from_millis(5));
@@ -2324,7 +2293,7 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 		// The process upstream signals is the half's generator (its "Receiver"
 		// before the split); the receiver child exits quietly.
 		killed_exit(&logger, outcome.as_ref().map_or(role, |o| o.role), &stats)
-	} else if host_cancelled {
+	} else if io.host_cancel.load(Ordering::Relaxed) {
 		let err = RsyncError::cancelled();
 		logger.with_role(end_role).finish(err.code, err.site, &stats, false);
 		err.code
