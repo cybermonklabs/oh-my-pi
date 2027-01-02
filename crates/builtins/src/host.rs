@@ -7071,11 +7071,23 @@ mod testing {
 	/// `PATHEXT` extension in turn.
 	fn file_names(runner: &TestRunner, name: &str) -> Vec<String> {
 		if cfg!(windows) && std::path::Path::new(name).extension().is_none() {
-			let extensions = var(&runner.env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
+			// An unset list, or one that names no extension, tries the default
+			// ones, as the shell's own search does (`Pathext::parse`); an entry
+			// without its leading dot (`EXE`) gets one.
+			let extensions = var(&runner.env, "PATHEXT")
+				.filter(|list| list.split(';').any(|ext| !ext.trim().is_empty()))
+				.unwrap_or(".COM;.EXE;.BAT;.CMD");
 			return extensions
 				.split(';')
+				.map(str::trim)
 				.filter(|ext| !ext.is_empty())
-				.map(|ext| format!("{name}{ext}"))
+				.map(|ext| {
+					if ext.starts_with('.') {
+						format!("{name}{ext}")
+					} else {
+						format!("{name}.{ext}")
+					}
+				})
 				.collect();
 		}
 		vec![name.to_owned()]
@@ -7117,6 +7129,29 @@ mod testing {
 	/// Removes the variable `name` from `env`, in whatever spelling it has.
 	fn remove_var(env: &mut HashMap<String, String>, name: &str) {
 		env.retain(|key, _| !same_name(key, name));
+	}
+
+	/// An empty `PATHEXT`, or one of only `;`, tries the default extensions,
+	/// as the shell's own search does: a list of none found no program
+	/// without an extension. An entry without its dot (`EXE`) gets one, as
+	/// there. Control: a list names its own extensions.
+	#[cfg(windows)]
+	#[test]
+	fn an_empty_pathext_tries_the_default_extensions() {
+		let runner = |pathext: &str| {
+			TestRunner::new(
+				HashMap::from([("pAtHeXt".to_owned(), pathext.to_owned())]),
+				std::env::temp_dir(),
+				tempfile::tempfile().expect("stdout"),
+				tempfile::tempfile().expect("stderr"),
+			)
+		};
+		let defaults: Vec<String> =
+			[".COM", ".EXE", ".BAT", ".CMD"].iter().map(|ext| format!("p{ext}")).collect();
+		assert_eq!(file_names(&runner(""), "p"), defaults);
+		assert_eq!(file_names(&runner(";"), "p"), defaults);
+		assert_eq!(file_names(&runner(".EXE"), "p"), vec!["p.EXE".to_owned()]);
+		assert_eq!(file_names(&runner("EXE"), "p"), vec!["p.EXE".to_owned()]);
 	}
 
 	/// A command's changes to `PATH` reach the inherited variable however
