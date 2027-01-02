@@ -1674,7 +1674,7 @@ mod read {
 					STRING_BYTE
 				} else if byte == b'\\' {
 					self.escaped = true;
-					(self.cut_sequence() + 1) * STRING_BYTE
+					self.cut_sequence() * STRING_BYTE
 				} else if byte == b'"' {
 					self.in_string = false;
 					self.cut_sequence() * STRING_BYTE
