@@ -1121,18 +1121,45 @@ interface LeaseQueries {
 		| undefined;
 	/**
 	 * MySQL's and MariaDB's lease locks, by the form the store found at
-	 * start-up: the claim's `lock` of the row, the fences' `held` and
-	 * `foreign` (share-locked: a plain read would fix the transaction's
-	 * snapshot before the session row lock), and a lock of this store's row
-	 * before the release deletes it. Each refuses at once (`NOWAIT`: errno
-	 * 3572 on MySQL 8, 1205 on MariaDB) instead of waiting for another
-	 * transaction's lock, and the store throws that transaction away and runs
-	 * it again within its bound (see {@link retryLockRefusals}): the one
-	 * transaction-scoped bound MySQL has
-	 * on a row lock wait. Unset on PostgreSQL.
+	 * start-up: the claim's `lock` of the row, the held fence's `held`
+	 * (share-locked: a plain read would fix the transaction's snapshot before
+	 * the session row lock), the foreign fence's `foreign`, and a lock of this
+	 * store's row before the release deletes it. `foreign` is one statement:
+	 * another holder's row of `@sid`, locked exclusively, and whether its lease
+	 * is fresh (`fresh`, 1 or 0); see `#runFences`. Each refuses at once
+	 * (`NOWAIT`: errno 3572 on MySQL 8, 1205 on MariaDB) instead of waiting
+	 * for another transaction's lock, and the store throws that transaction
+	 * away and runs it again within its bound (see {@link retryLockRefusals}):
+	 * the one transaction-scoped bound MySQL has on a row lock wait. MySQL's
+	 * `NOWAIT` does not cover the wait for the table's metadata lock that an
+	 * exclusive row lock needs (behind a `LOCK TABLES … READ` of the lease
+	 * table, say), so MySQL's `foreign` carries a run-time bound
+	 * (`MAX_EXECUTION_TIME`, errno 3024 when it ends the statement): what is
+	 * left of the fence's bound when the attempt starts. MariaDB's `NOWAIT`
+	 * refuses a metadata lock at once, and its `foreign` carries none. Unset on
+	 * PostgreSQL.
 	 */
 	nowait:
-		| Record<MysqlLockForm, { lock: Statement; held: Statement; foreign: Statement; releaseLock: Statement }>
+		| Record<
+				MysqlLockForm,
+				{
+					lock: Statement;
+					held: Statement;
+					/**
+					 * The foreign fence's statement for one attempt that has `boundMs` (a whole number of milliseconds,
+					 * at least 1) left of the fence's bound, and the values it binds, in order. On MySQL `boundMs` is
+					 * its run-time bound, a number this code computes, so it is written into the text. The session id
+					 * and the holder are written in as string literals too when each matches its form (`sid`
+					 * {@link LEASE_LITERAL_ID_RE}, `holder` a holder token, {@link HOLDER_RE}; neither can hold a quote or
+					 * a backslash): the statement then binds nothing, so it is not prepared, and each bound is its own
+					 * text. Otherwise both are bound and the run-time bound is rounded up to a whole
+					 * {@link MYSQL_FENCE_BOUND_STEP_MS}: a statement with bound values is prepared on its connection and
+					 * kept there, one per text. MariaDB's binds both and carries no run-time bound.
+					 */
+					foreign: (sid: string, holder: string, boundMs: number) => { sql: string; values: string[] };
+					releaseLock: Statement;
+				}
+		  >
 		| undefined;
 	/**
 	 * MariaDB's `insert`, whose lock wait ends after `seconds` (rounded up to
@@ -1202,6 +1229,11 @@ interface SweepMarkerRow {
 interface LeaseLockRow {
 	holder: string;
 	stale: number | bigint | string;
+}
+
+/** MySQL's and MariaDB's `lease.nowait` `foreign` row: another holder's lease of the session, and whether it is fresh. */
+interface LeaseForeignRow {
+	fresh: number | bigint | string;
 }
 
 /** `lease.probe` row. */
@@ -1631,7 +1663,7 @@ const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
  * lock of the row, and on MariaDB its insert's `SET STATEMENT
  * innodb_lock_wait_timeout`, in whole seconds. MySQL bounds no `INSERT`: a
  * claim's insert of a new row behind a write in flight from a store that
- * holds no claim (its fence's share lock on the row's gap) waits for the
+ * holds no claim (its fence's locks of the row's gap) waits for the
  * server's `innodb_lock_wait_timeout`. An acquire with `waitMs` waits at
  * most what is left of that wait instead, so a write stalled for minutes
  * cannot stretch an open's 35 s. Past the bound the row is read without a lock: another holder's row, or none, refuses
@@ -1642,10 +1674,13 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /**
  * How long a write's fence, or the confirmation of its lapsed claim before
  * it, waits for another transaction's lock of the lease row, which a
- * takeover's update or a heartbeat in flight can hold.
- * On PostgreSQL a fence that waited this long refuses the write as a
- * temporary refusal and keeps the claim; on MySQL and MariaDB it refuses
- * the write as held by the other process.
+ * takeover's update, a heartbeat in flight or, on MySQL and MariaDB, a
+ * write without a claim can hold. A fence that waited this long refuses the
+ * write as a temporary refusal and keeps the claim: on PostgreSQL every
+ * fence, on MySQL and MariaDB a held fence and a foreign fence whose wait
+ * for the lease table's metadata lock MySQL's run-time bound ended. A
+ * MySQL or MariaDB foreign fence still refused by a row lock at this bound
+ * refuses the write as held by the other process.
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
@@ -1707,6 +1742,15 @@ const NOWAIT_RETRY_MS = 50;
  */
 const MYSQL_NO_RESERVE =
 	"SqlSessionStorage: a MySQL or MariaDB client must provide reserve(): every journal write runs on a reserved connection, its COMMIT handed over by the store (Bun.SQL provides it)";
+/**
+ * The step MySQL's foreign fence rounds its run-time bound up to when it binds the session id and the holder
+ * (see `LeaseQueries.nowait`). Bun prepares a statement with bound values on its connection and keeps it there
+ * until the connection closes, one per text (MySQL 8.4 and MariaDB 11.8: `Prepared_stmt_count` rose by 20 for
+ * 20 texts, by 1 for one text sent 20 times), so a connection keeps at most
+ * `LEASE_FENCE_LOCK_BOUND_MS / MYSQL_FENCE_BOUND_STEP_MS` (40) of them, and a fence waits under one step past its
+ * bound.
+ */
+const MYSQL_FENCE_BOUND_STEP_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
 /**
@@ -1833,12 +1877,25 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
 /**
  * A write's fence met another transaction's lock of a lease row within the
  * fence's bound: the write's transaction is thrown away and runs again from
- * its start (see {@link retryLockRefusals}). Never leaves the store.
+ * its start (see {@link retryLockRefusals}). `fence` is the fence whose read
+ * was refused. Never leaves the store.
  */
 class FenceLockRefused extends Error {
-	constructor(readonly refusal: unknown) {
+	constructor(
+		readonly refusal: unknown,
+		readonly fence: LeaseFence,
+	) {
 		super("SqlSessionStorage: a fence's lock read was refused within its bound", { cause: refusal });
 	}
+}
+
+/**
+ * A write's last fence lock refusal, kept across the attempts of its transaction (see `#fencedTransaction`). It
+ * answers for its fence only until a later read of that fence answers, and a later refusal replaces it. A read that
+ * fails for another reason (a deadlock, errno 1213, which runs the transaction again) answers nothing and keeps it.
+ */
+interface FenceRefusals {
+	last: FenceLockRefused | undefined;
 }
 
 /**
@@ -4332,6 +4389,20 @@ function buildLeaseQueries(
 	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
+	// MySQL's and MariaDB's foreign fence, after its `SELECT`: another holder's row of the session, locked exclusively,
+	// and whether its lease is fresh. The age test is in the result, not in the WHERE: at READ COMMITTED InnoDB lets go
+	// of the lock of a row the WHERE does not match, so a row read as expired would be left unlocked. The holder test
+	// stays in the WHERE, as in `foreignRow`: InnoDB locks the row by its key before that test, so another holder's
+	// row is locked whatever its age, and this store's own row admits the write.
+	const foreignDecision =
+		`CASE WHEN ${stale("heartbeat_at")} THEN 0 ELSE 1 END AS fresh FROM ${leases} ` +
+		"WHERE session_id = @sid AND holder <> @holder FOR UPDATE NOWAIT";
+	// A foreign fence statement whose session id and holder are bound: its text and those two values, in its order.
+	const boundForeign = (statement: Statement, sid: string, holder: string): { sql: string; values: string[] } => ({
+		sql: statement.sql,
+		values: statement.params.map(name => (name === "sid" ? sid : holder)),
+	});
+	const mariadbForeign = sql(`SELECT ${foreignDecision}`);
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	const heldFence = `${heldRow} FOR SHARE`;
 	// The beat's statements, with the session ids and the holder either bound (`@sid0 …`, `@holder`) or written in
@@ -4438,19 +4509,45 @@ function buildLeaseQueries(
 					return [`SET LOCAL lock_timeout = ${boundMs}`, heartbeatWaitingUpdate(ids, `'${holder}'`)];
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
-		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
+		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT. Both spell the
+		// exclusive one FOR UPDATE NOWAIT (MySQL 8.0, MariaDB 10.3), so start-up's syntax check leaves it out. It
+		// leaves MySQL's run-time bound out too: a server that does not know the hint reads the statement without it
+		// (MySQL 8.4 warns, error 1064 as a warning; MariaDB 11.8 reads the hint as a comment).
 		nowait: mysql
 			? {
 					mysql: {
 						lock: sql(`${lockRow} FOR UPDATE NOWAIT`),
 						held: sql(`${heldRow} FOR SHARE NOWAIT`),
-						foreign: sql(`${foreignRow} FOR SHARE NOWAIT`),
+						foreign: (sid, holder, boundMs) => {
+							if (!Number.isSafeInteger(boundMs) || boundMs < 1) {
+								throw new Error(`SqlSessionStorage: a fence's run-time bound of ${boundMs} ms`);
+							}
+							if (LEASE_LITERAL_ID_RE.test(sid) && HOLDER_RE.test(holder)) {
+								// One pass: a session id may hold `@`, and nothing written in is read again.
+								const decision = foreignDecision.replace(
+									/@(sid|holder)\b/g,
+									(_marker, name: string) => `'${name === "sid" ? sid : holder}'`,
+								);
+								return { sql: `SELECT /*+ MAX_EXECUTION_TIME(${boundMs}) */ ${decision}`, values: [] };
+							}
+							// Bound values: the bound, a number this code computes, is still written in, rounded up to a
+							// whole step. Bun keeps one prepared statement per text on a connection until it closes
+							// (MySQL 8.4, MariaDB 11.8: Prepared_stmt_count +20 for 20 texts, +1 for one text sent 20
+							// times), so whole steps keep a connection to at most 40 of these texts.
+							const stepMs = Math.ceil(boundMs / MYSQL_FENCE_BOUND_STEP_MS) * MYSQL_FENCE_BOUND_STEP_MS;
+							const hint = Math.min(LEASE_FENCE_LOCK_BOUND_MS, stepMs);
+							return boundForeign(
+								sql(`SELECT /*+ MAX_EXECUTION_TIME(${hint}) */ ${foreignDecision}`),
+								sid,
+								holder,
+							);
+						},
 						releaseLock: sql(`${heldRow} FOR UPDATE NOWAIT`),
 					},
 					mariadb: {
 						lock: sql(`${lockRow} FOR UPDATE NOWAIT`),
 						held: sql(`${heldRow} LOCK IN SHARE MODE NOWAIT`),
-						foreign: sql(`${foreignRow} LOCK IN SHARE MODE NOWAIT`),
+						foreign: (sid, holder) => boundForeign(mariadbForeign, sid, holder),
 						releaseLock: sql(`${heldRow} FOR UPDATE NOWAIT`),
 					},
 				}
@@ -7346,7 +7443,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * form, whose refusal the caller answers by throwing the whole transaction
 	 * away (see {@link retryLockRefusals}); on PostgreSQL the fence's read,
 	 * whose wait the transaction's `lock_timeout` bounds (PostgreSQL claims in
-	 * one statement, and takes no `lock`).
+	 * one statement, and takes no `lock`). MySQL's and MariaDB's foreign fence
+	 * sends the statement of its attempt instead (see `#runFences`).
 	 */
 	#lockingRead(
 		executor: SqlSessionStorageTransaction,
@@ -7355,7 +7453,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<SqlSessionStorageResult> {
 		const lease = this.#q.lease;
 		if (!lease) throw new Error("SqlSessionStorage: a locking read of a lease without a lease table");
-		if (this.#adapter === "mysql") return run(executor, this.#mysqlForms(lease)[which], values);
+		if (this.#adapter === "mysql") {
+			if (which === "foreign") throw new Error("SqlSessionStorage: a MySQL foreign fence read without its attempt");
+			return run(executor, this.#mysqlForms(lease)[which], values);
+		}
 		if (which === "lock")
 			throw new Error("SqlSessionStorage: PostgreSQL claims in one statement, with no lease lock");
 		return run(executor, lease[which], values);
@@ -7607,7 +7708,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Whether a write without a claim, let through while `claim`'s row was expired, can still be open. Only on
 	 * PostgreSQL does such a write leave the row unlocked, so that a heartbeat passes it; on MySQL and MariaDB it
-	 * share-locks the row, and the heartbeat's update waits for it.
+	 * locks the row exclusively, and the heartbeat's update waits for it.
 	 */
 	#needsConfirming(claim: LeaseClaim): boolean {
 		return this.#q.lease?.claimLock !== undefined && (claim.lapsed || performance.now() > claim.validUntil);
@@ -7665,18 +7766,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * fence share-locks the lease row until the write ends, so a takeover waits
 	 * and sees what the write committed. For a session this store does not
 	 * hold, PostgreSQL's fence takes the shared advisory lock instead, and
-	 * MySQL's fence locks the row or its gap.
-	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
-	 * another transaction's lock. On PostgreSQL its reads wait within its
-	 * `lock_timeout`, in one attempt; a timeout leaves ownership unconfirmed,
-	 * so it aborts the write with {@link SessionLeaseFenceTimeoutError} and
-	 * keeps any claim for a later check. On MySQL and MariaDB a fence read
-	 * refused by another transaction's lock throws the whole transaction
-	 * away, and the write runs again from its start within that bound, so no
-	 * statement of the write ever runs after a refusal in the same
-	 * transaction, which MariaDB with `innodb_rollback_on_timeout` ON has
-	 * already rolled back (see {@link retryLockRefusals}); past the bound it
-	 * refuses the write: another process holds the session. A SQLite claim has
+	 * MySQL's fence locks the row exclusively in the statement that reads it,
+	 * so it waits for every held write of the session, or, at REPEATABLE READ,
+	 * the gap where it would be. A fence waits at most
+	 * {@link LEASE_FENCE_LOCK_BOUND_MS} for another transaction's lock. On
+	 * PostgreSQL its reads wait within its `lock_timeout`, in one attempt. On
+	 * MySQL and MariaDB a fence read refused by another transaction's lock
+	 * throws the whole transaction away, and the write runs again from its
+	 * start within that bound, so no statement of the write ever runs after a
+	 * refusal in the same transaction, which MariaDB with
+	 * `innodb_rollback_on_timeout` ON has already rolled back (see
+	 * {@link retryLockRefusals}). No attempt is sent past the deadline: an
+	 * attempt that reaches a fence with nothing left of the bound (the pause
+	 * before it or its opening ran past it) sends no fence statement, and the
+	 * answer is that fence's last refusal's, the same whether that refusal came
+	 * just before the deadline or just after it, while no read of that fence
+	 * answered after it: a transaction run again for a deadlock at a later
+	 * fence, after this fence's read answered, keeps no refusal of this fence
+	 * (see {@link FenceRefusals}). A held fence that waited past
+	 * the bound leaves ownership unconfirmed, as does a foreign fence on
+	 * PostgreSQL, one whose wait for the lease table's metadata lock MySQL's
+	 * run-time bound ended, or one with no answer before the bound: the write
+	 * fails with {@link SessionLeaseFenceTimeoutError}, and any claim is kept
+	 * for a later check. A MySQL or MariaDB foreign fence still refused by a
+	 * row lock at the bound refuses the write: another process holds the
+	 * session. A SQLite claim has
 	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
 	 * and its OS lock keeps every other claimant. `packet` is the most one of
 	 * the write's statements needs of MySQL's `max_allowed_packet`, when known
@@ -7705,12 +7819,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!lease || this.#gate !== "row" || fences.length === 0)
 			return this.#transaction(operation, steps(work), lane, packet, journal?.hooks);
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
+		// The last lock refusal of the write's fences: it answers for its fence when time runs out before that fence's
+		// read, until a later read of that fence answers (see #runFences).
+		const refusals: FenceRefusals = { last: undefined };
 		for (;;) {
 			try {
 				await this.#transaction(
 					operation,
 					steps(async transaction => {
-						await this.#runFences(transaction, lease, fences, deadline);
+						await this.#runFences(transaction, lease, fences, deadline, refusals);
 						await work(transaction);
 					}),
 					lane,
@@ -7720,6 +7837,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				return;
 			} catch (err) {
 				if (!(err instanceof FenceLockRefused)) throw err;
+				refusals.last = err;
 				await Bun.sleep(NOWAIT_RETRY_MS);
 			}
 		}
@@ -7732,34 +7850,82 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the transaction (the login's, the database's or the server's), so the
 	 * write that follows waits as that default says. On MySQL and MariaDB a
 	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
-	 * caller runs the whole transaction again; one at or past it refuses the
-	 * write. A PostgreSQL read that times out throws {@link SessionLeaseFenceTimeoutError},
-	 * and so does a claim that lapsed while the fences waited (see {@link #refuseLapsed}).
+	 * caller runs the whole transaction again. A read that waited out the bound
+	 * (on PostgreSQL its first, on MySQL and MariaDB one at or past `deadline`)
+	 * throws {@link SessionLeaseFenceTimeoutError}, except a MySQL or MariaDB
+	 * foreign read refused by a row lock, which refuses the write (see
+	 * {@link #fencedTransaction}). On MySQL and MariaDB a fence reached at or
+	 * past `deadline` sends nothing: `refusals.last`, the write's last refusal
+	 * if it was this fence's, answers for it the same way; a fence it does not
+	 * answer for throws {@link SessionLeaseFenceTimeoutError}. A read of a
+	 * fence that answers clears that fence's refusal from `refusals.last`; a
+	 * read that fails for another reason (a deadlock) leaves it. A claim that
+	 * lapsed while the fences waited throws {@link SessionLeaseFenceTimeoutError}
+	 * too (see {@link #refuseLapsed}).
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
 		lease: LeaseQueries,
 		fences: readonly LeaseFence[],
 		deadline: number,
+		refusals: FenceRefusals,
 	): Promise<void> {
 		const postgres = this.#adapter === "postgres";
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
 		for (const fence of fences) {
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
+			const leftMs = deadline - performance.now();
+			if (!postgres && leftMs <= 0) {
+				// Nothing is left of the bound for this read, so it is not sent.
+				const last = refusals.last?.fence === fence ? refusals.last.refusal : undefined;
+				logger.debug("SqlSessionStorage fence reached its lock bound before its read", { sessionId });
+				if (last !== undefined && !claim) throw this.#fenceRefusal(fence);
+				throw this.#fenceTimeout(fence, last ?? new Error("the fence's lock bound ended before its read"));
+			}
 			try {
+				let admitted: boolean;
 				if (claim) {
-					if ((await this.#lockingRead(transaction, "held", values)).length > 0) continue;
-				} else {
+					admitted = (await this.#lockingRead(transaction, "held", values)).length > 0;
+				} else if (postgres) {
 					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
-					if ((await this.#lockingRead(transaction, "foreign", values)).length === 0) continue;
+					admitted = (await this.#lockingRead(transaction, "foreign", values)).length === 0;
+				} else {
+					// MySQL and MariaDB: one statement locks another holder's row exclusively and reads whether its
+					// lease is fresh. A held write share-locks the row until it ends: the lock refuses until that write
+					// commits, so a held write still open when its row aged past expiry and a write admitted here never
+					// both run, and two writes without a claim of a session with a row run one at a time. One
+					// statement, not a lock and then a read: at READ COMMITTED a lock of a missing row locks nothing,
+					// so between two statements a claim could insert its row, commit and start a held write, and a
+					// read that skips an expired row would then admit this write beside it. It takes whatever row is
+					// there without a look first: a plain read would fix a REPEATABLE READ snapshot before the session
+					// row lock. With no row, at REPEATABLE READ (a write runs at the level of the login's session or the
+					// server, which is that by default) InnoDB locks only the gap where the row would be; gap locks never
+					// conflict with one another, they only keep an insert out. So a claim's insert waits for this write,
+					// another write without a claim is not held up, and no deadlock is added: this transaction waits for
+					// no lease lock and inserts no lease row. At READ COMMITTED a missing row is not locked, and a claim
+					// that starts after this write was admitted is not held up by it. A row deleted but not yet purged
+					// is still a record to InnoDB: at REPEATABLE READ it is locked as a row is, until purge removes it.
+					// A claim's uncommitted insert refuses this lock at once. On MySQL the statement's run-time bound
+					// is what is left until `deadline`, so that a wait for the table's metadata lock ends within the
+					// fence's bound too (see `LeaseQueries.nowait`).
+					const foreign = this.#mysqlForms(lease).foreign(sessionId, this.#holder, Math.ceil(leftMs));
+					const [row] = (await transaction.unsafe(foreign.sql, foreign.values)) as LeaseForeignRow[];
+					admitted = !row || rowNumber(row.fresh) === 0;
 				}
+				// This fence's read answered: an earlier refusal of this fence answers for it no more.
+				if (refusals.last?.fence === fence) refusals.last = undefined;
+				if (admitted) continue;
 			} catch (err) {
-				if (!isLockTimeoutError(err)) throw err;
+				// MySQL's run-time bound ended the statement (errno 3024): a wait for the lease table's metadata lock.
+				const cut = !postgres && err instanceof Error && "errno" in err && err.errno === 3024;
+				if (!cut && !isLockTimeoutError(err)) throw err;
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
-				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
+				if (!postgres && !cut && performance.now() < deadline) throw new FenceLockRefused(err, fence);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
-				if (postgres) throw this.#fenceTimeout(fence, err);
+				// The row was not seen gone or taken: a held fence's own row can be locked by a write without a claim
+				// admitted on it as expired, and the claim stands until a completed check proves its loss.
+				if (postgres || claim || cut) throw this.#fenceTimeout(fence, err);
 			}
 			throw this.#fenceRefusal(fence);
 		}
