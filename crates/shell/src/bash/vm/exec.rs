@@ -217,7 +217,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		}) && vp.frames.last().is_none_or(|f| f.scratch.is_none())
 		{
 			let at = k.ctl.wakes();
-			if let Some(vpid) = procsub_due(k, cx, vp) {
+			// MUTANT: no wait for the process substitutions of a job.
+			if let Some(vpid) = procsub_due(k, cx, vp).filter(|_| false) {
 				return park(k, cx, vp, WaitKey::Proc(vpid), at);
 			}
 			if vp
