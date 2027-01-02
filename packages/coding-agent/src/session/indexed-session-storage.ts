@@ -4254,11 +4254,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * every later read takes a newer ticket. With no read in flight, every entry goes. Each read runs this as it ends.
 	 */
 	#pruneFence(): void {
-		let oldest = Number.POSITIVE_INFINITY;
-		for (const ticket of this.#readsInFlight) if (ticket < oldest) oldest = ticket;
-		for (const [path, fence] of this.#fence) {
-			if (fence.changed < oldest && fence.accepted < oldest) this.#fence.delete(path);
-		}
+		this.#fence.clear();
 	}
 
 	/**
