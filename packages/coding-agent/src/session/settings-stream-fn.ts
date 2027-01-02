@@ -57,6 +57,12 @@ import {
 	validateProviderMaxInFlightRequests,
 } from "./settings";
 
+/**
+ * Longest a session's request may take to get a connection. Packets that vanish hold one for about two minutes on the
+ * system's own limit.
+ */
+export const CONNECT_TIMEOUT_MS = 10_000;
+
 /** Apply each API's setting once; standard Responses preferences can only narrow it. */
 export function resolveWebsocketPreference(
 	settings: Settings,
@@ -272,6 +278,7 @@ export function createSettingsAwareStreamFn(
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
 			cacheRetention: streamOptions?.cacheRetention ?? cacheRetention,
+			connectTimeoutMs: streamOptions?.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
 			streamFirstEventTimeoutMs: streamOptions?.streamFirstEventTimeoutMs ?? streamFirstEventTimeoutMs,
 			streamIdleTimeoutMs: streamOptions?.streamIdleTimeoutMs ?? streamIdleTimeoutMs,
 			maxRetryDelayMs: streamOptions?.maxRetryDelayMs ?? cfgRetryMaxDelayMs.get(settings),

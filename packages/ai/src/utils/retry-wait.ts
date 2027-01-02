@@ -9,20 +9,21 @@ export type RetryWaitHook = (delayMs: number, signal?: AbortSignal) => Promise<v
 
 /**
  * Report a provider-internal retry to `options.onProviderRetry`, stamped with the
- * current time. Call it as the wait before the next attempt begins. The reason
- * keeps its first line, capped at 200 characters; observer failures are ignored.
+ * current time. Call it as the wait before the next attempt begins, with `requested`
+ * when the provider asked for that wait. The reason keeps its first line, capped at
+ * 200 characters; observer failures are ignored.
  */
 export function notifyProviderRetry(
 	options: Pick<StreamOptions, "onProviderRetry"> | undefined,
 	model: Model<Api>,
-	retry: Omit<ProviderRetry, "at">,
+	{ requested, ...retry }: Omit<ProviderRetry, "at"> & { requested?: boolean },
 ): void {
 	const observer = options?.onProviderRetry;
 	if (!observer) return;
 	const line = retry.reason?.split("\n", 1)[0]?.trim();
 	const reason = line ? line.slice(0, MAX_RETRY_REASON_CHARS) : undefined;
 	try {
-		observer({ ...retry, reason, at: Date.now() }, model);
+		observer({ ...retry, reason, at: Date.now() }, model, requested);
 	} catch {
 		// Diagnostic only: a failing observer must not change the request.
 	}
