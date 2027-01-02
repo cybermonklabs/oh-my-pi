@@ -172,6 +172,14 @@ export function registerExitReport(report: () => void): () => void {
 		exitReports.delete(report);
 	};
 }
+
+/**
+ * Settles once every callback of the running cleanup pass that is no `afterOthers` one has settled, late ones
+ * included: the `afterOthers` callbacks start then, unless the pass has ended. `undefined` while no pass runs.
+ */
+export function othersSettled(): Promise<void> | undefined {
+	return activeOthersSettled;
+}
 let cleanupPromise: Promise<void> | undefined;
 let stdioDisconnectRegistrations = 0;
 

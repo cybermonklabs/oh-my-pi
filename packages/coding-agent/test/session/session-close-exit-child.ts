@@ -13,10 +13,13 @@
  *   `queue`, B stays open with {@link QUEUE_WRITES} entries queued as as many writes, each HOLD ms, one after another;
  *   `many`, {@link MANY_SESSIONS} more sessions each close with a last entry queued, each write HOLD ms, two at a time;
  *   `stream`, a file no session claims (`<DIR>/sessions/elsewhere/Big.jsonl`) has a streamed full write of
- *   {@link STREAM_PART_COUNT} parts of 1 MiB queued, each part's insert HOLD ms (SQLite only).
+ *   {@link STREAM_PART_COUNT} parts of 1 MiB queued, each part's insert HOLD ms (SQLite only); `awaited`, B stays
+ *   open, and an exit step closes it and waits for that close, as print mode's session dispose does; `two`, as
+ *   `close`, and session C of a second store on the same database (table `<table>_two`) has its last write held too.
  * - DSN: a PostgreSQL URL; without one, a SQLite file in DIR.
  * B's last entry names a stored blob; its write is held before it reaches the database. Writes `DIR/files.json` with
- * the table, the two files (in `stream`, the big file as B), the `many` sessions' files and the log file, then exits
+ * the table, the two files (in `stream`, the big file as B), the `many` sessions' files, in `two` the second table
+ * and C's file, and the log file, then exits
  * through postmortem. Prints `exit took <ms>` from the exit's start. With `EXIT_CHILD_START=signal` in the
  * environment it installs postmortem's signal handlers, prints `awaiting signal` and waits for a signal to end it.
  */
@@ -104,6 +107,28 @@ tier.land = async hashes => {
 	return land(hashes === undefined ? undefined : named);
 };
 
+// `two`: a second store on the same database, whose blob tier holds C's last write as B's is held.
+const table2 = scenario === "two" ? `${table}_two` : undefined;
+const storage2 = table2
+	? await SqlSessionStorage.create({ client, table: table2, leaseTable: `${table2}_leases`, claims: true })
+	: undefined;
+const reached2 = Promise.withResolvers<void>();
+if (storage2) {
+	await storage2.refresh();
+	const tier2 = storage2.blobTier as unknown as typeof tier;
+	tier2.store(hash, data, "image/png");
+	await tier2.land([hash]);
+	const land2 = tier2.land.bind(tier2);
+	tier2.land = async hashes => {
+		const named = hashes === undefined ? [] : [...hashes];
+		if (named.includes(hash)) {
+			reached2.resolve();
+			await gate.promise;
+		}
+		return land2(hashes === undefined ? undefined : named);
+	};
+}
+
 const sessions = path.join(dir, "sessions");
 const a = SessionManager.create(dir, sessions, storage, { suppressBreadcrumb: true });
 a.appendMessage(userTurn("A: the session the mode closes"));
@@ -121,6 +146,14 @@ for (let i = 0; scenario === "many" && i < MANY_SESSIONS; i++) {
 	await session.flush();
 	many.push(session);
 }
+const c = storage2
+	? SessionManager.create(dir, path.join(dir, "sessions-two"), storage2, { suppressBreadcrumb: true })
+	: undefined;
+if (c) {
+	c.appendMessage(userTurn("C: first entry"));
+	await c.ensureOnDisk();
+	await c.flush();
+}
 const bare = path.join(sessions, "elsewhere", "Worker.jsonl");
 const big = path.join(sessions, "elsewhere", "Big.jsonl");
 const last = scenario === "bare" ? bare : scenario === "stream" ? big : (b.getSessionFile() as string);
@@ -133,6 +166,8 @@ await Bun.write(
 		a: a.getSessionFile(),
 		b: last,
 		many: many.map(session => session.getSessionFile()),
+		table2,
+		c: c?.getSessionFile(),
 		log: logger.currentLogFile(),
 	}),
 );
@@ -141,7 +176,7 @@ const lastEntry = hold === "none" ? "B: LAST ENTRY" : `B: LAST ENTRY with blob:s
 const writeLast = (): void => {
 	if (scenario === "bare") storage.writeTextSync(bare, `${JSON.stringify(userTurn(lastEntry))}\n`);
 	else b.appendMessage(userTurn(lastEntry));
-	if (scenario !== "open" && scenario !== "busy") void b.close().catch(() => undefined);
+	if (scenario !== "open" && scenario !== "busy" && scenario !== "awaited") void b.close().catch(() => undefined);
 };
 if (scenario === "queue") {
 	// Each entry its own write: a drain of the session seals the batch an entry would otherwise join.
@@ -164,7 +199,14 @@ if (scenario === "queue") {
 } else if (scenario !== "late") {
 	writeLast();
 	if (hold !== "none") await reached.promise;
+	if (c) {
+		c.appendMessage(userTurn(`C: LAST ENTRY with blob:sha256:${hash}`));
+		void c.close().catch(() => undefined);
+		await reached2.promise;
+	}
 }
+// `awaited`: an exit step closes B and waits for the close, whose write is the one held.
+if (scenario === "awaited") postmortem.register("print-session", () => b.close().catch(() => undefined));
 // `late`: the last entry is appended, and B closed, a turn of the event loop after the exit started, while the mode's
 // teardown still runs (it takes 20 ms before it closes A), as a run that a teardown aborted without waiting for it
 // appends its last entry then. An entry appended after the whole exit pass ended is lost: nothing waits for it.
