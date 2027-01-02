@@ -2163,7 +2163,7 @@ fn kept_special(sp: Option<Special>) -> bool {
 /// A store failure.
 fn revive_kept(ex: &mut Expander<'_, '_>, pm: &mut Param) -> X<()> {
 	pm.flags = pm.flags.without(PmFlags::UNSET);
-	if opt(ex, ZshOpt::Allexport)? && !pm.flags.intersects(PmFlags::ARRAY.with(PmFlags::HASHED)) {
+	if false && opt(ex, ZshOpt::Allexport)? && !pm.flags.intersects(PmFlags::ARRAY.with(PmFlags::HASHED)) {
 		pm.flags = pm.flags.with(PmFlags::EXPORTED);
 	}
 	Ok(())
