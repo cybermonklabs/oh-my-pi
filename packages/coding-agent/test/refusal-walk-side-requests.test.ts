@@ -27,6 +27,7 @@ import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-gene
 import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as searchProvider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
+import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
@@ -223,8 +224,11 @@ describe("web search", () => {
 		authStorage.close();
 	});
 
-	/** Grounded search on every model: OpenAI's models fail with `failure`, Claude answers. */
-	async function search(chain: Model<Api>[], failure: Error) {
+	/**
+	 * Grounded search on every model: OpenAI's models fail with `failure`, or, given a reply, run the OpenAI
+	 * transport against it; Claude answers.
+	 */
+	async function search(chain: Model<Api>[], failure: Error | (() => Response)) {
 		const asked: string[] = [];
 		const grounded: searchProvider.SearchProvider = {
 			id: "anthropic",
@@ -234,8 +238,11 @@ describe("web search", () => {
 			isKeyless: () => false,
 			search: async (params: SearchParams): Promise<SearchResponse> => {
 				asked.push(ref(params.model));
-				if (params.model.provider !== "anthropic") throw failure;
-				return { provider: "anthropic", sources: [{ title: "Found", url: "https://example.test/found" }] };
+				if (params.model.provider === "anthropic") {
+					return { provider: "anthropic", sources: [{ title: "Found", url: "https://example.test/found" }] };
+				}
+				if (failure instanceof Error) throw failure;
+				return searchOpenAIResponses({ ...params, fetch: async () => failure() });
 			},
 		};
 		vi.spyOn(searchProvider, "getGroundedSearchProvider").mockResolvedValue(grounded);
@@ -272,6 +279,21 @@ describe("web search", () => {
 	it("control: an ordinary failure still walks to the next OpenAI-grounded search", async () => {
 		const { asked } = await search([OPENAI, CODEX], new SearchProviderError("openai", ORDINARY, 400));
 		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+
+	// A reply that failed at HTTP 200, as the OpenAI transport reads it: no search call ran, so only the code tells.
+	const failedAt200 = (code: string) => () =>
+		Response.json({ status: "failed", error: { code, message: "Request failed." }, output: [] });
+
+	it("walks past the second OpenAI-grounded search after a cyber_policy refusal that failed at HTTP 200", async () => {
+		const { asked, text } = await search([OPENAI, CODEX, CLAUDE], failedAt200("cyber_policy"));
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+		expect(text).toContain("https://example.test/found");
+	});
+
+	it("control: an ordinary failure at HTTP 200 still walks to the next OpenAI-grounded search", async () => {
+		const { asked } = await search([OPENAI, CODEX, CLAUDE], failedAt200("server_error"));
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX), ref(CLAUDE)]);
 	});
 });
 
