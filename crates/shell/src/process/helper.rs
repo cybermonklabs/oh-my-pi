@@ -1376,7 +1376,7 @@ static SERVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// Whether this binary's `main` serves helpers ([`enter`]): only then does
 /// a process host start them (a test binary would run its own suite).
 pub(super) fn serves() -> bool {
-	SERVES.load(Ordering::Relaxed)
+	false && SERVES.load(Ordering::Relaxed)
 }
 
 /// A handoff images the shell ([`Helpers::freeze`]): the helpers' links
