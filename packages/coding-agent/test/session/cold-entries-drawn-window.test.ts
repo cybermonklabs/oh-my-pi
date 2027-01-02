@@ -371,27 +371,47 @@ describe("SessionManager.keepDisplayWindowWhole", () => {
 		expect(coldOf(manager, BEFORE_CUT)).toEqual(["u20", "a20", "u21", "a21", "u23"]);
 	});
 
-	it("finds the window's start without reading the entries before it when no /clear follows the latest compaction", () => {
+	it("finds the window's start without reading the entries before it when no /clear follows the latest compaction, of either kind", () => {
 		const clear = (id: string, parentId: string) => ({ type: "reset_boundary", id, parentId, timestamp: TIMESTAMP });
-		const plain = session() as unknown as SessionEntry[];
-		for (const entry of plain.slice(0, 10)) {
-			const { type, id } = entry;
-			Object.defineProperty(entry, "type", {
-				get: () => {
-					throw new Error(`read ${type} ${id}`);
-				},
-			});
-		}
+		/** `entries` whose 10 oldest throw when their type or id is read. */
+		const trapped = (entries: object[]) => {
+			for (const entry of entries.slice(0, 10) as SessionEntry[]) {
+				for (const key of ["type", "id"] as const) {
+					const value = entry[key];
+					Object.defineProperty(entry, key, {
+						get: () => {
+							throw new Error(`read ${key} ${value}`);
+						},
+					});
+				}
+			}
+			return entries as unknown as SessionEntry[];
+		};
+		/** `session()` with its compaction made a native one that keeps no tail, replayed through `replayThrough`. */
+		const native = (replayThrough?: string) => {
+			const entries = session() as Record<string, unknown>[];
+			const compaction = entries.find(entry => entry.id === "c26")!;
+			compaction.firstKeptEntryId = "";
+			compaction.preserveData = { anthropicCompaction: { provider: "anthropic", content: "c26 native" } };
+			if (replayThrough) compaction.providerReplayThroughEntryId = replayThrough;
+			return entries;
+		};
+		const plain = trapped(session());
 		const clearedAfter = [...session(), clear("r", "a30")] as unknown as SessionEntry[];
 		const clearedBefore = session();
 		const at = clearedBefore.findIndex(entry => (entry as { id: string }).id === "a24");
 		clearedBefore.splice(at + 1, 0, clear("r", "a24"));
 		(clearedBefore[at + 2] as { parentId: string }).parentId = "r";
 		const before = clearedBefore as unknown as SessionEntry[];
+		const startOf = (entries: SessionEntry[]) => entries[displayWindowStart(entries, 8)]!.id;
 
-		expect(plain[displayWindowStart(plain, 8)]!.id).toBe("u22");
+		expect(startOf(plain)).toBe("u22");
 		// A /clear after the compaction opens the collapsed transcript after it; one before the compaction does not.
-		expect(clearedAfter[displayWindowStart(clearedAfter, 8)]!.id).toBe("u27");
-		expect(before[displayWindowStart(before, 8)]!.id).toBe("u22");
+		expect(startOf(clearedAfter)).toBe("u27");
+		expect(startOf(before)).toBe("u22");
+		// A native compaction opens after its replay point, or at itself without one.
+		expect(startOf(trapped(native("a25")))).toBe("u22");
+		expect(startOf(trapped(native("a26")))).toBe("u23");
+		expect(startOf(trapped(native()))).toBe("u23");
 	});
 });
