@@ -117,4 +117,71 @@ describe("omp session pack/unpack archive", () => {
 		await expect(unpackSession(future, { cwd: cloudCwd() })).rejects.toThrow(/version 2/);
 		expect(await findSessionFiles(id)).toEqual([]);
 	});
+
+	/** A blob of `label` in this machine's blob store; its hash. */
+	async function localBlob(label: string): Promise<string> {
+		return (await new BlobStore(getBlobsDir()).put(Buffer.from(label))).hash;
+	}
+
+	/**
+	 * Packs a session written straight to its file, whose user turn is `text` with each `@name@` in it replaced, in the
+	 * JSON text, by `spelled[name]`; the hashes of the archive's blob members, and the ones pack reported missing.
+	 */
+	async function packedBlobs(
+		id: string,
+		text: string,
+		spelled: Record<string, string> = {},
+	): Promise<{ packed: string[]; missing: string[] }> {
+		const file = path.join(dirs.dir, "direct", `2026-12-05T00-00-00-000Z_${id}.jsonl`);
+		const lines = [
+			JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-12-05T00:00:00.000Z", cwd: dirs.cwd }),
+			JSON.stringify({
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: "2026-12-05T00:00:01.000Z",
+				message: { role: "user", content: text, timestamp: 1 },
+			}),
+		];
+		const journal = `${lines.join("\n")}\n`.replace(/@(\w+)@/g, (whole, name: string) => spelled[name] ?? whole);
+		await Bun.write(file, journal);
+		const archive = path.join(dirs.dir, "out", `${id}.tar`);
+		const { missingBlobs } = await packSession(file, archive);
+		const members = await readArchiveEntries({ path: archive, format: "tar" });
+		const packed = [...members.keys()].filter(name => name.startsWith("blobs/")).map(name => name.slice(6));
+		return { packed: packed.sort(), missing: missingBlobs };
+	}
+
+	// The first reference's last hex digit is the `b` that starts the second one, and a load reads a reference after
+	// JSON decoding (`\u0062lob:sha256:…`): the archive carries each blob the session names.
+	it("packs the blobs of a chained pair of references and of a reference a JSON escape spells", async () => {
+		let seed = 0;
+		while (!new Bun.SHA256().update(`head ${seed}`).digest("hex").endsWith("b")) seed++;
+		const [head, next, escaped] = [
+			await localBlob(`head ${seed}`),
+			await localBlob("next"),
+			await localBlob("escaped"),
+		];
+		const text = `see blob:sha256:${head.slice(0, 63)}blob:sha256:${next} and @escaped@`;
+		// The premise: a rule that consumes each reference it finds reads the head, whose last digit is the `b` of the
+		// second reference, and so misses the second.
+		const consumed = [...text.matchAll(/blob:sha256:([0-9a-f]{64})/g)].map(match => match[1]);
+		expect(consumed).toEqual([head]);
+
+		const result = await packedBlobs("chained", text, { escaped: `\\u0062lob:sha256:${escaped}` });
+
+		expect(result).toEqual({ packed: [head, next, escaped].sort(), missing: [] });
+	});
+
+	// Control: two references apart, which every rule finds, and a literal backslash before `u0062` (`\\u0062` in the
+	// JSON), which names no blob.
+	it("packs the blobs of two plain references, and none a literal backslash only seems to name", async () => {
+		const [first, second] = [await localBlob("plain-a"), await localBlob("plain-b")];
+		const literal = await localBlob("literal");
+		const text = `see blob:sha256:${first} and blob:sha256:${second}, not @literal@`;
+
+		const result = await packedBlobs("plain", text, { literal: `\\\\u0062lob:sha256:${literal}` });
+
+		expect(result).toEqual({ packed: [first, second].sort(), missing: [] });
+	});
 });
