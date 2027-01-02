@@ -1550,10 +1550,11 @@ fn null_command(
 			.and_then(|v| v.as_scalar().map(BString::from))
 			.filter(|v| !v.is_empty())
 	};
-	let lone_read = unit
-		.redirs
-		.get(list as usize)
-		.is_some_and(|rs| matches!(rs.as_slice(), [r] if r.op == RedirKind::In));
+	// zsh takes `$READNULLCMD` for a lone `REDIR_READ` only: a `< <(…)` is
+	// `REDIR_INPIPE` and gets `$NULLCMD`.
+	let lone_read = unit.redirs.get(list as usize).is_some_and(|rs| {
+		matches!(rs.as_slice(), [r] if r.op == RedirKind::In && !super::redir::zsh_input_pipe(unit, r))
+	});
 	let nullcmd = value(k, cx, vp, b"NULLCMD");
 	let word = if nullcmd.is_none() || option(k, cx, vp, ZshOpt::Cshnullcmd) {
 		None

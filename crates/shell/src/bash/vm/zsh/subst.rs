@@ -411,7 +411,12 @@ fn read_subst_word(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Option<(Arc<Unit
 		.redirs
 		.and_then(|l| unit.redirs.get(l as usize))
 		.and_then(|rs| match rs.as_slice() {
-			[r] if r.op == RedirKind::In && matches!(r.fd, RedirFdIr::Default | RedirFdIr::Num(0)) => {
+			// A `< <(…)` is no file to read (zsh `REDIR_INPIPE`): the
+			// substitution forks and runs `$NULLCMD` on it.
+			[r] if r.op == RedirKind::In
+				&& matches!(r.fd, RedirFdIr::Default | RedirFdIr::Num(0))
+				&& !crate::bash::vm::redir::zsh_input_pipe(&unit, r) =>
+			{
 				match r.target {
 					RedirTargetIr::Word(w) => Some(w),
 					RedirTargetIr::HereDoc { .. } => None,

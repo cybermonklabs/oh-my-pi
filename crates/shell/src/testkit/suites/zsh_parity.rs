@@ -5326,6 +5326,102 @@ fn a_fork_made_in_a_trap_runs_no_debug_or_exit_trap() {
 	}
 }
 
+/// zsh parses `< <(…)` as `REDIR_INPIPE` (parse.c:2297-2300), not as a
+/// `< file`: `$(< <(…))` is no `$(< file)` read in the shell
+/// (`getoutput` takes a lone `REDIR_READ` only), so the substitution
+/// forks and runs `$NULLCMD` on the pipe, and a lone `< <(…)` takes
+/// `$NULLCMD`, not `$READNULLCMD`. `$NULLCMD` is a function here: the
+/// testkit has no `cat`.
+#[test]
+fn a_read_from_a_process_substitution_is_a_pipe() {
+	for (src, out, err, st) in [
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \"$(< \
+			 <( print sub:$ZSH_SUBSHELL ))\"",
+			"sub:2\n",
+			"",
+			0,
+		),
+		(
+			"NULLCMD=; print -r -- \"$(< <( print in ))\"; print st:$?",
+			"\nst:0\n",
+			"zsh:1: redirection with no command\n",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; READNULLCMD=false; \
+			 < <( print in ); print st:$?",
+			"in\nst:0\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; READNULLCMD=false; \
+			 print -r -- \"$(< <( print in ))\"; print st:$?",
+			"in\nst:0\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ print -r -- m:$ZSH_SUBSHELL; while read -r l; do print -r -- \"$l\"; done }; \
+			 NULLCMD=myc; x=$(< <(print a b)); print -r -- $x",
+			"m:1\na b\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \"$(0< \
+			 <( print in ))\"",
+			"in\n",
+			"",
+			0,
+		),
+		(
+			"print -r -- \"$(< \"<(x)\" )\"; print st:$?",
+			"\nst:0\n",
+			"zsh:1: no such file or directory: <(x)\n",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \
+			 \"$(<<(print in))\"",
+			"in\n",
+			"",
+			0,
+		),
+		(
+			"NULLCMD=; READNULLCMD=false; < <( print in ); print st:$?",
+			"",
+			"zsh:1: redirection with no command\n",
+			1,
+		),
+		(
+			"myc(){ print -r -- f:$funcstack[1]; while read -r l; do print -r -- \"$l\"; done }; \
+			 NULLCMD=myc READNULLCMD=false; < <( print in )",
+			"f:myc\nin\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; print -r -- \"$(< \
+			 <( print in ) < <( print two ))\"",
+			"in\ntwo\n",
+			"",
+			0,
+		),
+		(
+			"myc(){ while read -r l; do print -r -- \"$l\"; done }; NULLCMD=myc; setopt shnullcmd; \
+			 print -r -- \"$(< <( print in ))\"; print st:$?",
+			"\nst:0\n",
+			"",
+			0,
+		),
+	] {
+		let (o, e, s) = zsh_bounded(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
 /// zsh runs the `EXIT` trap of a script file from `zexit` (`loop`, then
 /// init.c:1391), with `shell_exiting` -1, so a fork made in it leaves with
 /// 0; a `-c` string's `execlist` runs it with `shell_exiting` 0
