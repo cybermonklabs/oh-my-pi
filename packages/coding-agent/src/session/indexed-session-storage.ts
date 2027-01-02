@@ -3126,7 +3126,6 @@ export class IndexedSessionStorage implements SessionStorage {
 			// marked keys reconcile (CHAIN9 sections 5 and 8).
 			if (this.#takesReceipts) {
 				await this.#settleAhead([src, dst]);
-				await this.#reconcileMarked([src, dst]);
 			}
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
@@ -3883,7 +3882,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		const owner = entry.owner;
 		try {
 			await this.#settleAhead(entry.paths, entry);
-			await this.#reconcileMarked(entry.paths);
 		} catch (err) {
 			if (entry.state === "fresh") this.#refuse(entry, toError(err));
 			land("failed");
@@ -4325,7 +4323,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (how === "failed") this.#failFrame(path, mtimeMs);
 			else if (how === "marked" || !result) this.#markFrame(path, mtimeMs);
 			else if (entry.effect.kind === "move") {
-				this.#landFrame(path, mtimeMs, path === entry.effect.src ? null : resultEntry(result.dst, mtimeMs));
+				const queued = this.#index.get(path);
+				this.#landFrame(
+					path,
+					mtimeMs,
+					path === entry.effect.src ? null : queued ? { ...queued, mtimeMs } : resultEntry(result.dst, mtimeMs),
+				);
 			} else if (entry.effect.kind === "remove") this.#landFrame(path, mtimeMs, null);
 			else this.#landFrame(path, mtimeMs, resultEntry(result, mtimeMs));
 		}
