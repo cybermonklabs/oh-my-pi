@@ -1216,22 +1216,11 @@ function documentsInOperation(client: LspClient): string[] {
 }
 
 /**
- * Remove the checkouts added to `client`'s workspace that no OMP operation holds or used within
+ * The checkouts added to `client`'s workspace that no OMP operation holds or used within
  * {@link OPEN_FILE_IDLE_MS}, and that hold no open document, no document an operation is working
- * on, nor the one at `openingUri`. A server keeps a project loaded for each workspace folder
- * (gopls one view per checkout), so without this every checkout a long session touched stays
- * loaded until the server stops. A later operation on a file there adds its checkout again.
- * Nothing is removed while a request to the server is pending, checked when the checkouts are
- * chosen and again just before the removal is queued to be written, or when an external lspmux
- * shares the server with other editors. The removal is delivered after every earlier folder
- * delivery, and a later add of the same checkout after it. The returned promise settles once the
- * removal reached the server, failed or was dropped for a pending request; it never rejects. A
- * removal that did not reach the server leaves its checkouts in the workspace, as the server
- * still has them, and the next open tries again.
+ * on, nor the one at `openingUri`.
  */
-function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Promise<void> {
-	const state = workspaceFolderStates.get(client);
-	if (!state?.added.size || lspmuxClients.has(client) || client.pendingRequests.size > 0) return Promise.resolve();
+function idleWorkspaceFolders(client: LspClient, state: WorkspaceFolderState, openingUri: string): string[] {
 	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
 	const documents = [openingUri, ...client.openFiles.keys(), ...documentsInOperation(client)];
 	const inUse = new Set<string>();
@@ -1240,22 +1229,33 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Prom
 		if (folder) inUse.add(folder);
 	}
 	const documentPaths = documents.map(uri => uriToFile(uri));
-	const removed = [...state.added.keys()].filter(
+	return [...state.added.keys()].filter(
 		folder =>
 			!state.holds.has(folder) &&
 			(state.usedAt.get(folder) ?? 0) <= idleBefore &&
 			!inUse.has(folder) &&
 			!documentPaths.some(file => isPathInsideWorkspace(file, folder)),
 	);
-	if (removed.length === 0) return Promise.resolve();
-	const gone = new Set(removed);
-	for (const folder of removed) {
-		state.added.delete(folder);
-		state.usedAt.delete(folder);
-	}
-	for (const [uri, folder] of state.documentFolders) {
-		if (gone.has(folder)) state.documentFolders.delete(uri);
-	}
+}
+
+/**
+ * Remove the {@link idleWorkspaceFolders idle checkouts} from `client`'s workspace. A server keeps
+ * a project loaded for each workspace folder (gopls one view per checkout), so without this every
+ * checkout a long session touched stays loaded until the server stops. A later operation on a file
+ * there adds its checkout again. Nothing is removed while a request to the server is pending, or
+ * when an external lspmux shares the server with other editors. The removal waits for every
+ * earlier folder delivery; only then are the checkouts chosen, dropped from the workspace OMP
+ * reports and routes file changes for, and the removal queued to be written, all at once, so
+ * every later write follows it and a later add of the same checkout comes after it. The returned
+ * promise settles once the removal reached the server or failed, or nothing was removed; it never
+ * rejects. A removal that failed puts its checkouts back, as the server still has them, and the
+ * next open tries again.
+ */
+function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Promise<void> {
+	const state = workspaceFolderStates.get(client);
+	if (!state?.added.size || lspmuxClients.has(client) || client.pendingRequests.size > 0) return Promise.resolve();
+	if (idleWorkspaceFolders(client, state, openingUri).length === 0) return Promise.resolve();
+	let removed: string[] = [];
 	const keep = () => {
 		for (const folder of removed) {
 			if (state.added.has(folder)) {
@@ -1270,6 +1270,16 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Prom
 		.catch(() => {})
 		.then(async () => {
 			if (client.pendingRequests.size > 0) return false;
+			removed = idleWorkspaceFolders(client, state, openingUri);
+			if (removed.length === 0) return false;
+			const gone = new Set(removed);
+			for (const folder of removed) {
+				state.added.delete(folder);
+				state.usedAt.delete(folder);
+			}
+			for (const [uri, folder] of state.documentFolders) {
+				if (gone.has(folder)) state.documentFolders.delete(uri);
+			}
 			await sendNotification(
 				client,
 				"workspace/didChangeWorkspaceFolders",
@@ -1279,8 +1289,7 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Prom
 			return true;
 		})
 		.then(delivered => {
-			if (!delivered) return keep();
-			void client.watchedFiles?.refresh();
+			if (delivered) void client.watchedFiles?.refresh();
 		}, keep);
 	state.lastDelivery = delivery;
 	return delivery;

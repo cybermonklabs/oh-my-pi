@@ -4202,9 +4202,9 @@ const wait = setInterval(() => {
 				expect(await workspaceFolders(server, 9122)).toEqual([folder(sessionRoot)]);
 			});
 
-			/** Yield turns until `client` starts sending a message stamped after `since`. */
-			async function untilSendAfter(client: LspClient, since: number): Promise<void> {
-				while (client.lastActivity <= since) {
+			/** Yield turns until `client` queues a write after `queued`, its write queue before. */
+			async function untilQueuedAfter(client: LspClient, queued: Promise<void>): Promise<void> {
+				while (client.writeQueue === queued) {
 					const turn = Promise.withResolvers<void>();
 					setImmediate(turn.resolve);
 					await turn.promise;
@@ -4226,16 +4226,73 @@ const wait = setInterval(() => {
 				shift = PAST_DOCUMENT_IDLE_MS;
 				const reopen = lspClient.reopenFile(client, siblingFile);
 				await reopenWritten.promise;
-				shift += 1_000;
-				const since = Date.now() - 1;
+				const queued = client.writeQueue;
 				const otherFile = path.join(sessionRoot, "src", "other.py");
 				const otherOpen = lspClient.syncContent(client, otherFile, PY_SOURCE);
-				await untilSendAfter(client, since);
+				await untilQueuedAfter(client, queued);
 				releaseReopen.resolve();
 				await Promise.all([reopen, otherOpen]);
 				await barrier(client);
 				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
 				expect(await workspaceFolders(server, 9131)).toEqual([folder(sessionRoot), folder(siblingRoot)]);
+			});
+
+			it("keeps listing an idle checkout and routing its file changes until its removal is written", async () => {
+				let held: RpcMessage | undefined;
+				const { server, client } = await serverClient(message => {
+					if (message.method !== "test/held") return false;
+					held = message;
+					return true;
+				});
+				const siblingFile = target(siblingRoot);
+				await lspClient.ensureFileOpen(client, siblingFile);
+				const thirdWritten = Promise.withResolvers<void>();
+				const releaseThird = Promise.withResolvers<void>();
+				interceptWrites(client, (text, write) => {
+					if (!text.includes("workspace/didChangeWorkspaceFolders") || !text.includes(fileToUri(thirdRoot)))
+						return;
+					thirdWritten.resolve();
+					return releaseThird.promise.then(write);
+				});
+				const thirdAdded = addFolder(client, thirdRoot);
+				await thirdWritten.promise;
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				const sessionOpen = lspClient.ensureFileOpen(client, target(sessionRoot));
+				await untilIdleClosed(client, siblingFile);
+				const answer = lspClient.sendRequest(client, "test/held", {});
+				const listQueued = client.writeQueue;
+				server.send({ id: 9151, method: "workspace/workspaceFolders" });
+				await untilQueuedAfter(client, listQueued);
+				const edited = path.join(siblingRoot, "src", "other.py");
+				const changeQueued = client.writeQueue;
+				let routed = false;
+				const notified = lspClient
+					.notifyWorkspaceWatchedFiles(sessionRoot, [{ filePath: edited, type: FileChangeType.Changed }])
+					.finally(() => {
+						routed = true;
+					});
+				while (!routed && client.writeQueue === changeQueued) {
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+				}
+				releaseThird.resolve();
+				await Promise.all([thirdAdded, sessionOpen, notified]);
+				expect((await server.waitForReply(9151)).result).toEqual([
+					folder(sessionRoot),
+					folder(siblingRoot),
+					folder(thirdRoot),
+				]);
+				await barrier(client);
+				expect(server.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
+					{ changes: [{ uri: fileToUri(edited), type: FileChangeType.Changed }] },
+				]);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot), folderAdd(thirdRoot)]);
+
+				if (!held) throw new Error("the held request never reached the server");
+				server.reply(held, null);
+				await answer;
 			});
 
 			it("keeps an idle checkout when a request starts while its removal waits behind an earlier add", async () => {
