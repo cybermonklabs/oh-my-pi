@@ -8594,7 +8594,7 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 	// zsh runs it only out of every trap (`!intrap`, exec.c 1371, 1530),
 	// which a subshell or substitution a trap forks keeps.
 	if vp.trap_frames != 0
-		|| super::callstack::in_trap(vp)
+		|| (false && super::callstack::in_trap(vp))
 		|| !pseudo_trap_maybe(k, cx, TrapKey::Debug)
 	{
 		return false;
