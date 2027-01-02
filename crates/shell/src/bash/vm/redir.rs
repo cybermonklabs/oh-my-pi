@@ -1871,11 +1871,13 @@ fn zsh_dry(
 			let number = !target.is_empty() && target.iter().all(u8::is_ascii_digit);
 			if number || matches!(target.as_slice(), b"-" | b"p") {
 				false
+			} else if r.op == RedirKind::DupOut && matches!(r.fd, RedirFdIr::Default) {
+				true
 			} else if r.op == RedirKind::DupIn {
 				return Err(file_number_expected(k, vp, cx, line));
 			} else {
-				// `N>& file` writes a file (glob.c:2170).
-				true
+				let d = zsh_msg(format!("file number expected: {}", target.as_bstr()));
+				return Err(fail(k, vp, cx, line, d));
 			}
 		},
 		_ => false,
