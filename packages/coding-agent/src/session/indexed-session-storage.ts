@@ -1670,13 +1670,14 @@ export class IndexedSessionStorage implements SessionStorage {
 				return [...read.rows, ...(read.found ?? [])];
 			},
 			// What the read answers for is the key ranges it read, spelled as read: a directory's resolved range never
-			// drops a key of another spelling (a relative key) that resolves under it.
+			// drops a key of another spelling (a relative key) that resolves under it. A key the store holds as
+			// unconfirmed with no entry (a create whose outcome it does not know) is in the range too (CHAIN9 section 5).
 			() =>
 				whole
-					? [...this.#index.keys()]
+					? [...this.#index.keys(), ...this.#markedUnindexedKeys("")]
 					: [
-							...dirs.flatMap(dir => this.#keysWithPrefix(artifactsKeyPrefix(dir))),
-							...prefixes.flatMap(prefix => this.#keysWithPrefix(prefix)),
+							...dirs.flatMap(dir => this.#keysCoveredBy(artifactsKeyPrefix(dir))),
+							...prefixes.flatMap(prefix => this.#keysCoveredBy(prefix)),
 							...paths,
 						],
 			() => {
@@ -1820,6 +1821,24 @@ export class IndexedSessionStorage implements SessionStorage {
 		const keys = new Set(under.filter(key => key.startsWith(prefix)));
 		for (const key of climbing) if (key.startsWith(prefix)) keys.add(key);
 		return [...keys];
+	}
+
+	/**
+	 * The keys that start with `prefix` as spelled that a read of that range answers for: those the index holds
+	 * ({@link #keysWithPrefix}) and those the store holds as unconfirmed with no entry ({@link #markedUnindexedKeys}).
+	 */
+	#keysCoveredBy(prefix: string, visit?: (visited: number) => void): string[] {
+		return [...this.#keysWithPrefix(prefix, visit), ...this.#markedUnindexedKeys(prefix)];
+	}
+
+	/**
+	 * The keys that start with `prefix` as spelled that the store holds as unconfirmed and its index holds no entry
+	 * for: a create whose outcome it does not know (r6 section 13, 00:05Z, (a)). `""` gives every such key.
+	 */
+	#markedUnindexedKeys(prefix: string): string[] {
+		const keys: string[] = [];
+		for (const key of this.#unconfirmed) if (!this.#index.has(key) && key.startsWith(prefix)) keys.push(key);
+		return keys;
 	}
 
 	/** Refuse a synchronous call on `file` while it is not loaded: it never answers that the path is absent. */
@@ -2436,10 +2455,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		return out;
 	}
 
-	/** {@link SessionStorage.listUnderSync}: the loaded keys that start with `prefix`, whose names match `pattern`. */
+	/**
+	 * {@link SessionStorage.listUnderSync}: the loaded keys that start with `prefix`, whose names match `pattern`. A key
+	 * the store holds as unconfirmed with no entry is named too, as {@link listFilesSync} names it: a tree copy or move
+	 * then reads it by its key, or reports it.
+	 */
 	listUnderSync(prefix: string, pattern: string): string[] {
 		if (!this.#prefixLoaded(prefix)) throw new SessionIndexScopeError(prefix);
-		return this.#keysWithPrefix(prefix, reportKeysVisited).filter(key =>
+		return this.#keysCoveredBy(prefix, reportKeysVisited).filter(key =>
 			matchesGlobSegment(path.basename(key), pattern),
 		);
 	}
@@ -3848,7 +3871,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				return;
 			}
 			// The mutation can no longer land: each path's mark stays until a read started after this clears it.
-			for (const at of entry.paths) this.#mark(at);
+			for (const at of this.#namedPaths(entry)) this.#mark(at);
 			if (answer.state === "void") this.#concludeVoid(entry, new SessionWriteVoidError(path, entry.handle));
 			else this.#conclude(entry, { outcome: "replayed", result: answer.result });
 		})().finally(() => this.#settling.delete(entry));
@@ -4024,7 +4047,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#becomeAmbiguous(entry: RequestEntry, err: SessionWriteOutcomeUnknownError): void {
 		entry.state = "ambiguous";
 		entry.unknown = err;
-		for (const path of entry.paths) {
+		for (const path of this.#namedPaths(entry)) {
 			let pending = this.#ambiguous.get(path);
 			if (!pending) this.#ambiguous.set(path, (pending = new Set()));
 			pending.add(entry);
@@ -4041,11 +4064,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#leaveAmbiguous(entry: RequestEntry): void {
-		for (const path of entry.paths) {
+		for (const path of this.#namedPaths(entry)) {
 			const pending = this.#ambiguous.get(path);
 			if (!pending?.delete(entry)) continue;
 			if (pending.size === 0) this.#ambiguous.delete(path);
 		}
+	}
+
+	/**
+	 * Every path `entry` names (CHAIN9 sections 1 and 5): its own paths, and for a delete each target its first attempt
+	 * read under its lock ({@link JournalWriteBase.onBase}), a child committed after its preflight among them.
+	 */
+	#namedPaths(entry: RequestEntry): readonly string[] {
+		return entry.effect.kind === "remove" ? uniquePaths([...entry.paths, ...entry.expect.keys()]) : entry.paths;
 	}
 
 	/** `entry` ended `done`: its pins follow CHAIN9 section 7, its handle resolves, and its receipt is released. */
@@ -4328,6 +4359,21 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#landFrame(path, mtimeMs, path === entry.effect.src ? null : resultEntry(result.dst, mtimeMs));
 			} else if (entry.effect.kind === "remove") this.#landFrame(path, mtimeMs, null);
 			else this.#landFrame(path, mtimeMs, resultEntry(result, mtimeMs));
+		}
+		if (entry.effect.kind !== "remove" || how === "failed") return;
+		// A delete's paths that no frame names: those its lock found after the preflight (CHAIN9 section 5). `written`
+		// sets every path in its result absent and confirmed, with a ticket of its own, so a read that started before
+		// cannot install it; any other answer marks every target it learned.
+		const framed = new Set(frames.map(({ path }) => path));
+		const landed = how === "written" && result !== undefined;
+		for (const path of landed ? (result.paths ?? []) : this.#namedPaths(entry)) {
+			if (framed.has(path)) continue;
+			if (!landed) {
+				this.#mark(path);
+				continue;
+			}
+			this.#rebaseFrames(path, undefined);
+			this.#confirmWritten(path);
 		}
 	}
 
