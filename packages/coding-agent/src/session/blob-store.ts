@@ -577,6 +577,32 @@ export class BlobStore {
 	}
 }
 
+/**
+ * A blob store under `dir` that names each blob by its hash and writes nothing, here or to a tier: the text a
+ * line holds for a blob, for a comparison that must leave the local store and the tier as they are.
+ */
+export class BlobNamer extends BlobStore {
+	override mirror(): void {}
+
+	override async put(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
+		return this.putSync(data, options);
+	}
+
+	override putSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
+		const hash = blobHash(data, options?.hash);
+		const blobPath = path.join(this.dir, hash);
+		const extension = normalizeBlobExtension(options?.extension);
+		return {
+			hash,
+			path: blobPath,
+			displayPath: extension ? `${blobPath}.${extension}` : blobPath,
+			get ref() {
+				return `${BLOB_PREFIX}${hash}`;
+			},
+		};
+	}
+}
+
 /** A file whose whole content became an image, with the size and mtime it had when read. */
 interface SourceFile {
 	readonly path: string;
