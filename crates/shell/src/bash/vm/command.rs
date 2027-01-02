@@ -3852,7 +3852,7 @@ fn autoload_features(
 			&mut k.root,
 			cx.store,
 			vp,
-			mode.dialect(),
+			vp.mode.dialect(),
 			crate::bash::syntax::Features::NONE,
 		)?,
 	};
