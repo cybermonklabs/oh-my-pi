@@ -31,7 +31,7 @@
  * execution is never blocked on the network and never throws.
  */
 import { type } from "@oh-my-pi/omptype";
-import { Database } from "bun:sqlite";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";

@@ -1,10 +1,14 @@
 /** Structured tool failure shared by selector parsing and host tool execution. */
 export class ToolError extends Error {
+	declare readonly code?: string;
+	declare readonly path?: string;
+
 	constructor(
 		message: string,
 		readonly context?: Record<string, unknown>,
+		options?: ErrorOptions,
 	) {
-		super(message);
+		super(message, options);
 		this.name = "ToolError";
 	}
 

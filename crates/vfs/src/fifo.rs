@@ -360,13 +360,14 @@ const fn may_look(left: usize) -> bool {
 	left < MAX_LEFT
 }
 
-/// Whether this process runs under gVisor, read once: the release uname(2)
-/// gives ends in `-gvisor` ([`gvisor_release`]). gVisor gives
+/// Whether uname(2) reports a gVisor kernel release.
+///
+/// Modern gVisor releases end in `-gvisor` ([`gvisor_release`]). gVisor gives
 /// `4.19.0-gvisor` (`5.15.0-gvisor` with RDMA) since google/gvisor@ee08a593,
 /// and `/proc/version` repeats that release with no other mark of gVisor, so
 /// it adds nothing; uname needs no `/proc`. Older gVisor gives `4.4.0` and is
 /// not found: its read opens are not looked at, as before.
-fn on_gvisor() -> bool {
+pub fn on_gvisor() -> bool {
 	static ON_GVISOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 		let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
 		// SAFETY: uname fills the struct it is handed, which outlives the call.

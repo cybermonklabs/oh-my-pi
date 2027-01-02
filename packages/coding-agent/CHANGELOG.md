@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Extension delete brokers need `checkLocks` on every platform to remove paths the agent cannot inspect. On Linux, write brokers also need `checkLocks` for those paths.
 - `SqlSessionStorage` refuses a `maxBlobBytes` under 128 bytes (two part keys), and on MySQL and MariaDB a `max_allowed_packet` that leaves less than 128 bytes past its 1 MiB of headroom: under 128 a parted blob's list of parts could be exactly as long as the blob, and the reader gave the list back as the blob.
 - `SessionStorageBackend` reads now return title metadata with the stored bytes: `readFull` returns `{ text, title }` (or `null`), `readSlices` returns `[prefix, suffix, title]`, and `readFrom` accepts the whole-number untitled offset/count and a titled `{ start, maxBytes }` window and returns `{ bytes, size, title }` (or `null`). `loadIndex` rows now hold only `path`, `size` and `mtimeMs`.
 
@@ -159,6 +160,7 @@
 - A turn that ends on its own while a speculative handoff is still generating runs the `session_stop` hooks again, and a hook that asks to continue gets its continuation turn in the same run, instead of an extension's reminder coming later and starting a turn while the handoff runs.
 - A `write` or `edit` that is aborted after its change landed reports the change instead of an abort (`write` adds a note), and an aborted `write`, `edit` or `conflict://` write starts no further file write: a multi-file `edit`, magic-mode `edit` or `conflict://*` write names the files it changed and those it left.
 - A `models.yml` edit that does not load (such as a half-saved file) no longer removes every custom provider, override and API key it defines from the running session at the next reload; the session keeps the last config that loaded and still shows the error until the file loads again ([#16401](https://github.com/can1357/oh-my-pi/pull/16401) by [@sjawhar](https://github.com/sjawhar)).
+- Embedded shell file mutations, file edits, and browser outputs refuse unsafe changes to live SQLite stores, including unreadable nonempty hard links. Guard errors wrapped by the write tool, browser recording, and session storage keep their original `code` and `path`.
 - A plugin's `omp.skills` (or `pi.skills`) folders in its `package.json` are read again, inside the plugin's own folder only, and a skill folder one level down (`skills/<group>/<skill>/SKILL.md`) is found again.
 - `pi.sendMessage` returns a promise again that settles with the delivery and rejects when the send fails, so an extension can tell a message that did not arrive.
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.

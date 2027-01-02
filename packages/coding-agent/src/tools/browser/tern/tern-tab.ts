@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isRecord, logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { ToolError } from "../../tool-errors";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { resolveToCwd } from "../../path-utils";
@@ -3688,7 +3689,10 @@ export class TernTab implements InProcessRunTab {
 		const capture = { fullPage: opts.fullPage, format, quality: opts.quality };
 		screenshotQuality(capture);
 		const bytes = await this.captureBytes(capture);
-		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		if (dest !== undefined) {
+			assertNotHeldOpen(dest);
+			await Bun.write(dest, bytes, { createPath: false });
+		}
 		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
 	}
 
@@ -3803,6 +3807,7 @@ export class TernTab implements InProcessRunTab {
 		const dest = opts.path
 			? resolveToCwd(opts.path, context.session.cwd)
 			: path.join(os.tmpdir(), `omp-browser-${Snowflake.next()}.pdf`);
+		assertNotHeldOpen(dest);
 		await Bun.write(dest, Buffer.from(answer.data, "base64"));
 		return dest;
 	}
@@ -4129,6 +4134,7 @@ export class TernTab implements InProcessRunTab {
 			this.#evalUser("tab.saveState()", readOriginStorageInPage, [], null),
 		]);
 		const origins = isRecord(origin) ? [origin as unknown as StorageStateOrigin] : [];
+		assertNotHeldOpen(destination);
 		await Bun.write(destination, `${JSON.stringify({ cookies, origins }, null, 2)}\n`);
 		return destination;
 	}
@@ -4370,6 +4376,7 @@ export class TernTab implements InProcessRunTab {
 		const destination = options.path
 			? resolveToCwd(options.path, context.session.cwd)
 			: path.join(os.tmpdir(), `omp-browser-${Snowflake.next()}.har`);
+		assertNotHeldOpen(destination);
 		await Bun.write(destination, `${JSON.stringify(har, null, 2)}\n`);
 		return destination;
 	}

@@ -4,18 +4,22 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
-import { sqlite } from "./bun/builtin";
+import { getRegisteredSqliteAdapter, sqlite } from "./bun/builtin";
 import { getDbBusyTimeoutMs } from "./env";
 import { withFileLockSync } from "./file-lock";
 import { isEnoent } from "./fs-error";
 import { toError } from "./type-guards";
 import * as logger from "./logger";
+import { guardSqliteOpen } from "./sqlite-guard";
 
 const BUSY_MAX_ATTEMPTS = 4;
 const BUSY_BASE_DELAY_MS = 100;
 const SQLITE_STORE_SUFFIXES = ["-wal", "-shm", "-journal", ""];
 
 function openBunDatabase(filename: string, options?: Record<string, unknown>): Database {
+	// Bun's SQLite opens only after the lock guard clears the file on Linux. A registered
+	// adapter is not Bun's SQLite, so the open-file-description shim does not apply to it.
+	if (!getRegisteredSqliteAdapter()) guardSqliteOpen(filename);
 	return new sqlite.Database(filename, options) as unknown as Database;
 }
 
@@ -30,7 +34,8 @@ let sqliteLockShimInstalled: boolean | undefined;
  * connection (issue #15586). Call before the process opens its first database: a
  * connection opened earlier keeps POSIX locks. Returns whether the shim is active; a
  * Linux build where it cannot be installed (Bun's SQLite layout changed) logs a warning
- * once, and callers with a UI surface it.
+ * once. The shared openers do not depend on it: they refuse to open a store on Linux
+ * without lock protection.
  */
 export function ensureSqliteLockShim(): boolean {
 	if (sqliteLockShimInstalled === undefined) {
@@ -202,7 +207,6 @@ async function openWithBusyRetries<T>(
 		let db: Database | undefined;
 		const identity = sqliteFileIdentity(dbPath);
 		try {
-			ensureSqliteLockShim();
 			db = openBunDatabase(dbPath);
 			// WAL recovery can bypass the busy handler; both it and retries are needed (#2421).
 			db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
@@ -226,7 +230,6 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	let db: Database | undefined;
 	const identity = sqliteFileIdentity(dbPath);
 	try {
-		ensureSqliteLockShim();
 		db = openBunDatabase(dbPath);
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 		return initialize(db);

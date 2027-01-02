@@ -702,12 +702,13 @@ static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
 /// Most pooled sessions kept.
 const MAX_POOLED_SESSIONS: usize = 32;
 
-/// A session for `fs`, reused from an earlier walk when possible.
+/// A session for `fs`, reused from an earlier walk when possible, with
+/// `fs`'s own checks.
 pub(crate) fn take_session(fs: &Fs) -> Session {
 	if fs.is_native()
 		&& let Some(session) = SESSIONS.lock().pop()
 	{
-		return session;
+		return fs.reuse(session);
 	}
 	fs.session()
 }

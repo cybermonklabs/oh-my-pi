@@ -104,7 +104,7 @@ export class MediaRefusal extends ToolError {
 		message: string,
 		readonly status: number,
 		/** Cloud's error type; absent when the answer was not Cloud's own (a proxy's page). */
-		readonly code: string | undefined,
+		override readonly code: string | undefined,
 	) {
 		super(message);
 		this.name = "MediaRefusal";

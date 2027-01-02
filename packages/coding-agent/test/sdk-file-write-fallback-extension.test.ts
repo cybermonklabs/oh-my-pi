@@ -17,8 +17,13 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { FileWriteFallbackRequest } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
+import {
+	deleteFileWithFallback,
+	type FileDeleteFallbackHandler,
+	type FileWriteFallbackRequest,
+} from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { bareSessionOptions, initializeRunnerForTest } from "./helpers/sdk-bare-session";
 
 const HASHLINE_HEADER_LINE = /^\[([^#\r\n]+)#([0-9A-F]{4})\]$/;
@@ -94,7 +99,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 			cwd: tempDir,
 			agentDir: tempDir,
 			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: SessionManager.inMemory(tempDir),
 			settings: Settings.isolated({ "edit.mode": "hashline" }),
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			extensions: factory ? [factory] : [],
@@ -207,6 +212,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 	});
 
 	it("edit: a hashline MV with no handler registered behaves exactly as before", async () => {
+		// With no broker registered, an ordinary move still removes the source.
 		const tempDir = makeTempDir();
 		const sourcePath = path.join(tempDir, "plain-source.txt");
 		fs.writeFileSync(sourcePath, "export const stage = 1;\n");
@@ -257,7 +263,44 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 		},
 	);
 
-	// The registry sees one trampoline per extension, so per-handler isolation must live inside it.
+	itDenied("binds an extension's privileged lock check to its delete handler", async () => {
+		const tempDir = makeTempDir();
+		const opaqueDir = path.join(tempDir, "opaque-delete");
+		fs.mkdirSync(opaqueDir);
+		const target = path.join(opaqueDir, "victim.txt");
+		fs.writeFileSync(target, "delete me");
+		lock(opaqueDir, 0);
+
+		const calls: string[] = [];
+		await startSession(tempDir, pi => {
+			pi.registerFileDeleteFallback(async () => {
+				calls.push("unchecked delete");
+				return false;
+			});
+			const broker: FileDeleteFallbackHandler = async (req, ctx) => {
+				calls.push(`delete:${ctx.cwd}`);
+				fs.chmodSync(opaqueDir, 0o700);
+				fs.unlinkSync(req.dst);
+				return true;
+			};
+			broker.checkLocks = async (dst, ctx) => {
+				calls.push(`check:${ctx.cwd}`);
+				fs.chmodSync(opaqueDir, 0o700);
+				try {
+					if (!fs.lstatSync(dst).isFile()) throw new Error("Expected a regular file");
+					assertNotHeldOpen(dst);
+					return true;
+				} finally {
+					fs.chmodSync(opaqueDir, 0);
+				}
+			};
+			pi.registerFileDeleteFallback(broker);
+		});
+		await deleteFileWithFallback(target);
+		expect(calls).toEqual([`check:${tempDir}`, `delete:${tempDir}`]);
+		expect(fs.existsSync(target)).toBe(false);
+	});
+
 	itDenied("write: a throwing handler does not skip later handlers from the SAME extension", async () => {
 		const tempDir = makeTempDir();
 		const dir = lockedDir(tempDir, "locked-order");
@@ -282,6 +325,22 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 		await run("write", { path: targetPath, content: "export const value = 3;\n" });
 		expect(order).toEqual(["throws", "declines", "brokers"]);
 		expect(fs.readFileSync(targetPath, "utf8")).toBe("export const value = 3;\n");
+	});
+
+	itDenied("write: an installed extension seam sees a fallback added after initialization", async () => {
+		const tempDir = makeTempDir();
+		const dir = lockedDir(tempDir, "locked-late");
+		const { handler } = brokerWrite(dir);
+		const register = Promise.withResolvers<() => void>();
+		const { run } = await startSession(tempDir, pi => {
+			pi.registerFileWriteFallback(async () => false);
+			register.resolve(() => pi.registerFileWriteFallback(handler));
+		});
+		(await register.promise)();
+
+		const target = path.join(dir, "late.txt");
+		await run("write", { path: target, content: "late fallback\n" });
+		expect(fs.readFileSync(target, "utf8")).toBe("late fallback\n");
 	});
 
 	// Handlers install once at initialize; a trampoline holding one context would report a stale cwd after `/move`.

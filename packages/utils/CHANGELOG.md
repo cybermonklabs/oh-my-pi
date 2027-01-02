@@ -11,6 +11,11 @@
 - Added `setDefaultProcessName()` so a generic name never overwrites a name set with `setProcessName()` ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
 - Added `readPemValue`, which reads an inline or on-disk PEM value for every TLS setting, and `wrapFetchForClientCertificate`, which presents a client certificate on each call; a `NODE_EXTRA_CA_CERTS` path that does not exist now throws `PemPathError` in place of `ExtraCaError`.
 
+### Changed
+
+- Use `@oh-my-pi/pi-utils/sqlite-database` for guarded Bun SQLite connections. It and the shared openers (`openSqliteReader`, `openSqliteDatabase`, `openSqliteDatabaseSync`) require lock protection on Linux and report guard refusals with a `code` and the checked `path`. `ensureSqliteLockShim` no longer runs inside the openers.
+- `assertNotHeldOpen` reports `unreadable-hard-link` when a nonempty file has multiple hard links and permissions prevent checking for SQLite data.
+
 ### Fixed
 
 - With a named profile (`OMP_PROFILE`), tree-sitter grammars that omp downloads go to the directory the native addon loads them from, so `ast_grep` and `ast_edit` work for Ruby, PHP, SQL and the other downloaded languages.

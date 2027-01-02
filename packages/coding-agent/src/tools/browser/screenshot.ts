@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { deliveredImageSize, fitLongEdge, type ImageSize } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { logger, Serial, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { shortenPath } from "../../utils/render-utils";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
@@ -420,6 +421,7 @@ export async function emitScreenshot(
 					`${capture.inFrame ? "frame-screenshot" : "screenshot"}-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, -1)}.${ext}`,
 				)
 			: path.join(os.tmpdir(), `${capture.inFrame ? "omp-frame-sshots" : "omp-sshots"}-${Snowflake.next()}.${ext}`));
+	if (capture.path !== undefined || session.browserScreenshotDir) assertNotHeldOpen(dest);
 	await Bun.write(dest, saved);
 	throwIfAborted(signal);
 	run.screenshots.push({ dest, mimeType, bytes: saved.length, width: resized.width, height: resized.height });
@@ -799,6 +801,7 @@ export async function emitScreenshotDiff(
 	const diffPath = opts.output
 		? resolveToCwd(opts.output, run.session.cwd)
 		: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
+	assertNotHeldOpen(diffPath);
 	await Bun.write(diffPath, diff.png);
 	const resized = await resizeImage(
 		{ bytes: diff.png, mimeType: "image/png" },

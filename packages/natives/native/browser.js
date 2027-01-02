@@ -185,6 +185,7 @@ export const enableConsoleVtInput = (...args) => callWasmExport("enableConsoleVt
 export const enclosingBlockBoundaries = (...args) => callWasmExport("enclosingBlockBoundaries", args);
 export const encodeSixel = (...args) => callWasmExport("encodeSixel", args);
 export const encodeSixelAsync = (...args) => callWasmExport("encodeSixelAsync", args);
+export const ensureSqliteOfdLocks = (...args) => callWasmExport("ensureSqliteOfdLocks", args);
 export const execReplace = (...args) => callWasmExport("execReplace", args);
 export const executeShell = (...args) => callWasmExport("executeShell", args);
 export const expandWindowsLongPath = (...args) => callWasmExport("expandWindowsLongPath", args);
@@ -206,6 +207,7 @@ export const hashlineStripPrefixes = (...args) => callWasmExport("hashlineStripP
 export const hasMatch = (...args) => callWasmExport("hasMatch", args);
 export const hasSeccompTracking = (...args) => callWasmExport("hasSeccompTracking", args);
 export const heldFileKind = (...args) => callWasmExport("heldFileKind", args);
+export const heldFileMutation = (...args) => callWasmExport("heldFileMutation", args);
 export const highlightCode = (...args) => callWasmExport("highlightCode", args);
 export const installSqliteLockShim = (...args) => callWasmExport("installSqliteLockShim", args);
 export const ipcEndpoint = (...args) => callWasmExport("ipcEndpoint", args);
@@ -359,8 +361,12 @@ export const GrepOutputMode = {
 };
 export const HeldFileKind = {
 	Database: "database",
+	Wal: "wal",
 	WalIndex: "wal-index",
 	Locked: "locked",
+	ProbeDenied: "probe-denied",
+	UnguardedSqlite: "unguarded-sqlite",
+	Unknown: "unknown",
 };
 export const IsoBackendKind = {
 	Apfs: 0,

@@ -1,5 +1,5 @@
 /** Daemon-side client of the judgment cache migration worker (`./cache-worker`), plus its smoke probe. */
-import { Database } from "bun:sqlite";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { JUDGMENT_CACHE_WORKER_ARG } from "../cli/worker-selectors";
