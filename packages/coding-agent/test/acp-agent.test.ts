@@ -58,6 +58,7 @@ import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-brid
 import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -1991,8 +1992,10 @@ describe("ACP agent", () => {
 		expect(reports().slice(2)).toEqual([{ ...failed, since: later }]);
 	});
 
-	// A client library can put its connection string in its message, a file store a path: the client gets a code.
+	// A client library can put its connection string in its message, a file store a path, and a store's adapter
+	// anything in a code or a name: the client gets only a code or class it knows a store gives.
 	const secret = "postgres://example:synthetic-secret@db.invalid/example";
+	const token = "SYNTHETIC_PASSWORD_741";
 	it.each([
 		{
 			named: "a file store's code",
@@ -2009,9 +2012,26 @@ describe("ACP agent", () => {
 			code: "25006",
 		},
 		{
-			named: "the class of an error without a code",
-			refusal: () => Object.assign(new Error(`${secret} refused the write`), { name: "StoreClientError" }),
-			code: "StoreClientError",
+			named: "a code of Bun's SQL client",
+			refusal: () =>
+				new SQL.PostgresError(`the connection to ${secret} closed`, { code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			code: "ERR_POSTGRES_CONNECTION_CLOSED",
+		},
+		{
+			named: "the class of a SQL error whose code is no client's",
+			refusal: () =>
+				new SQL.MySQLError(`${secret} refused the write`, { code: token, errno: undefined, sqlState: undefined }),
+			code: "MySQLError",
+		},
+		{
+			named: "Error when its code is no store's",
+			refusal: () => Object.assign(new Error(`${secret} refused the write`), { code: token }),
+			code: "Error",
+		},
+		{
+			named: "Error when its class name is no store's",
+			refusal: () => Object.assign(new Error(`${secret} refused the write`), { name: token }),
+			code: "Error",
 		},
 	])("names a refused write by $named, never by the store's message", async ({ refusal, code }) => {
 		const { harness, session } = await openWithFakeTimers();
@@ -2027,6 +2047,7 @@ describe("ACP agent", () => {
 		const reports = persistenceReports(harness);
 		expect(reports).toEqual([{ sessionId: session.sessionId, failed: true, error: code, since: expect.any(Number) }]);
 		expect(JSON.stringify(reports)).not.toContain("synthetic-secret");
+		expect(JSON.stringify(reports)).not.toContain(token);
 	});
 
 	/** A session with one entry stored, on a disk that refuses the writes of its file while `full` is set. */
@@ -2123,6 +2144,78 @@ describe("ACP agent", () => {
 		await append("stored in the session it went to");
 		expect(session.sessionManager.getPersistenceFailure()).toBeUndefined();
 		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("tells the client when a copy that took the journal over for a command still running is refused, and when it stores every entry", async () => {
+		const { harness, session, manager, file, disk, failed, stored } = await openStoredOnDisk();
+		// A shell command still running when the session moves on writes its result to a copy of the session.
+		const copy = manager.cloneCurrentSession({ persist: true });
+		onTestFinished(() => copy.close().catch(() => {}));
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the new session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		expect(manager.getSessionFile()).not.toBe(file);
+		expect(copy.getSessionFile()).toBe(file);
+		disk.full = true;
+		copy.appendMessage(userMessage("the command's result"));
+		await copy.flush().catch(() => {});
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(persistenceReports(harness)).toEqual([failed]);
+		disk.full = false;
+		copy.appendMessage(userMessage("stored with the result"));
+		await copy.flush();
+		expect(persistenceReports(harness)).toEqual([failed, stored]);
+	});
+
+	it("dates a repair it cannot prove stored by the refused write, and names it by what the repair met", async () => {
+		const storage = new MemorySessionStorage();
+		const { harness, session } = await openWithFakeTimers({
+			decorateSession(fake) {
+				fake.sessionManager = SessionManager.create(fake.sessionManager.getCwd(), undefined, storage);
+				fake.sessionId = fake.sessionManager.getSessionId();
+				fake.agent.sessionId = fake.sessionId;
+			},
+		});
+		const manager = session.sessionManager;
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		let refusedAt: number | undefined;
+		vi.spyOn(storage, "writeTextAtomic").mockImplementationOnce(async () => {
+			refusedAt = Date.now();
+			throw fsError("EACCES");
+		});
+		// The readback that finds the repair's body not stored ends two seconds after the refusal.
+		const readback = vi.spyOn(storage, "readText").mockImplementationOnce(async () => {
+			vi.advanceTimersByTime(2_000);
+			return "a journal the repair did not write";
+		});
+		onTestFinished(() => void vi.restoreAllMocks());
+		await expect(manager.recoverPersistenceFromCurrentState()).rejects.toThrow("indeterminate");
+		expect(readback).toHaveBeenCalledTimes(1);
+		expect(refusedAt).toBeDefined();
+		expect(persistenceReports(harness)).toEqual([
+			{ sessionId: session.sessionId, failed: true, error: "EACCES", since: refusedAt },
+		]);
+	});
+
+	it.each([
+		{ second: "load", open: (harness: AgentHarness, sessionId: string) => loadSession(harness, sessionId) },
+		{
+			second: "resume",
+			open: (harness: AgentHarness, sessionId: string) =>
+				harness.agent.resumeSession({ sessionId, cwd: harness.cwdA, mcpServers: [] }),
+		},
+	])("opens a stored session once for a $second that comes while a load opens it", async ({ open }) => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("stored")]);
+		const before = harness.sessions.length;
+		await Promise.all([loadSession(harness, stored.sessionId), open(harness, stored.sessionId)]);
+		const opened = harness.sessions.slice(before);
+		expect(opened).toHaveLength(1);
+		await harness.agent.closeSession({ sessionId: stored.sessionId });
+		expect(opened.map(session => session.disposed)).toEqual([true]);
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {

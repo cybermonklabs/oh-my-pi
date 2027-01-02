@@ -941,6 +941,54 @@ describe("a dropped session file", () => {
 		},
 	);
 
+	it("tells a subscriber that comes while an authoritative repair of a stored journal runs of no failure, nor of an end", async () => {
+		const { storage, manager } = await fileSession();
+		const drain = storage.parkNextDrain();
+		const recovery = manager.recoverPersistenceFromCurrentState();
+		await drain.started;
+		const heard: string[] = [];
+		manager.onPersistenceError(() => heard.push("failed"));
+		manager.onPersistenceRecovered(() => heard.push("recovered"));
+		drain.release();
+		await expect(recovery).resolves.toBeUndefined();
+		expect(heard).toEqual([]);
+	});
+
+	it("logs an async observer's rejection instead of leaving it unhandled", async () => {
+		const { storage, manager } = await fileSession();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const heard: string[] = [];
+			manager.onPersistenceError(async () => {
+				heard.push("failed");
+				throw new Error("the failure observer failed");
+			});
+			manager.onPersistenceRecovered(async () => {
+				heard.push("recovered");
+				throw new Error("the recovery observer failed");
+			});
+			storage.failRewrites = true;
+			const entry = firstUserEntry(manager);
+			if (entry.message.role !== "user") throw new Error("Expected a user message");
+			entry.message.content = "edited in place";
+			await manager.rewriteEntries().catch(() => undefined);
+			await expect(manager.recoverPersistenceFromCurrentState()).rejects.toThrow("indeterminate");
+			storage.failRewrites = false;
+			await manager.recoverPersistenceFromCurrentState();
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			expect([heard.at(0), heard.at(-1)]).toEqual(["failed", "recovered"]);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
 	it("saves a later turn and the edit on indexed storage after it fenced off an authoritative repair carrying that edit and the remove failed with the row intact (C1, C8)", async () => {
 		const { backend, storage, manager, sessionFile } = await indexedSession();
 		const entry = firstUserEntry(manager);

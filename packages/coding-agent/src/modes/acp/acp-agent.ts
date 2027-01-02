@@ -56,6 +56,7 @@ import {
 	type SetSessionModeResponse,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
+import { SQL } from "bun";
 import type { AsyncJob } from "../../async";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
@@ -103,9 +104,21 @@ import {
 	type SessionPageCursor,
 	type SessionInfo as StoredSessionInfo,
 } from "../../session/session-listing";
-import { SessionManager, SessionPersistenceIndeterminateError } from "../../session/session-manager";
+import {
+	SessionExclusiveStopError,
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "../../session/session-manager";
 import { loadPinnedSessionIds } from "../../session/session-pins";
-import { defaultSessionStorage } from "../../session/session-storage";
+import {
+	defaultSessionStorage,
+	SessionFileMissingError,
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+	SessionLockError,
+	SessionReadConflictError,
+	SessionWriteConflictError,
+} from "../../session/session-storage";
 import { serverSqlState } from "../../session/session-storage-config";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -480,19 +493,54 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 	return "steering";
 }
 
-/** A code a client may be told: letters, digits and `_`, as in `ENOSPC`, `SQLITE_READONLY`, a SQLSTATE or a class name. */
-const WIRE_ERROR_CODE = /^[A-Za-z0-9_]{1,64}$/;
+/** The codes Bun's SQL clients give their own errors, and SQLite's result codes. */
+const SQL_CLIENT_CODE = /^(?:ERR_(?:POSTGRES|MYSQL|SQLITE)|SQLITE)(?:_[A-Z0-9]+)+$/;
+
+/** The errors a client may be told by their class, each by a fixed name: a store's own, not any `name` an error sets. */
+const WIRE_ERROR_CLASSES: ReadonlyArray<readonly [abstract new (...args: never[]) => Error, string]> = [
+	[SessionWriteConflictError, "SessionWriteConflictError"],
+	[SessionFileMissingError, "SessionFileMissingError"],
+	[SessionReadConflictError, "SessionReadConflictError"],
+	[SessionLockError, "SessionLockError"],
+	[SessionLeaseLostError, "SessionLeaseLostError"],
+	[SessionLeaseFenceTimeoutError, "SessionLeaseFenceTimeoutError"],
+	[SessionExclusiveStopError, "SessionExclusiveStopError"],
+	[SQL.PostgresError, "PostgresError"],
+	[SQL.MySQLError, "MySQLError"],
+	[SQL.SQLiteError, "SQLiteError"],
+];
 
 /**
- * What a client hears of a write the store refused: the store's code (`ENOSPC`, a server's SQLSTATE), else the name of
- * the error's class. Never its message: a database client can put its connection string there, a file store a path.
- * An indeterminate failure is named by the write that started it.
+ * A code `error` can be told by: an operating system's error code (`ENOSPC`), a database server's SQLSTATE, or the
+ * code of Bun's SQL client. Any other `code` can be anything a store's adapter put there, a credential among them.
+ */
+function wireCode(error: Error): string | undefined {
+	const sqlState = serverSqlState(error);
+	if (sqlState) return sqlState;
+	const code: unknown = "code" in error ? error.code : undefined;
+	if (typeof code !== "string") return undefined;
+	if (Object.hasOwn(os.constants.errno, code)) return code;
+	return error instanceof SQL.SQLError && SQL_CLIENT_CODE.test(code) ? code : undefined;
+}
+
+/**
+ * What a client hears of a write the store refused: the store's code (`ENOSPC`, a server's SQLSTATE), else the class
+ * of a store's error, else `Error`. Never its message: a database client can put its connection string there, a file
+ * store a path. An indeterminate failure is named by the write that started it, else by what its repair met.
  */
 function persistenceErrorCode(error: Error): string {
-	const cause = error instanceof SessionPersistenceIndeterminateError ? error.operationError : error;
-	const code = serverSqlState(cause) ?? ("code" in cause ? cause.code : undefined);
-	if (typeof code === "string" && WIRE_ERROR_CODE.test(code)) return code;
-	return WIRE_ERROR_CODE.test(cause.name) ? cause.name : "Error";
+	const met =
+		error instanceof SessionPersistenceIndeterminateError ? [error.operationError, ...error.recoveryErrors] : [error];
+	const causes = met.flatMap(cause => (cause.cause instanceof Error ? [cause, cause.cause] : [cause]));
+	for (const cause of causes) {
+		const code = wireCode(cause);
+		if (code) return code;
+	}
+	for (const cause of causes) {
+		const named = WIRE_ERROR_CLASSES.find(([errorClass]) => cause instanceof errorClass);
+		if (named) return named[1];
+	}
+	return "Error";
 }
 
 type AcpLifetimeNotification = {
@@ -1197,6 +1245,8 @@ export class AcpAgent implements Agent {
 	#sessions = new Map<string, ManagedSessionRecord>();
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
+	/** The opens of a stored session that a `session/load` or `session/resume` runs, by handle: one at a time each. */
+	readonly #handleOpens = new Map<string, Promise<ManagedSessionRecord>>();
 	#disposePromise: Promise<void> | undefined;
 	/**
 	 * Closes of this connection's sessions still running, and `session/new`/load/fork calls of its factory (which
@@ -1321,7 +1371,7 @@ export class AcpAgent implements Agent {
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		this.#assertPersistedSessions("session/load");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
+		const record = await this.#openHandle(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: LoadSessionResponse = {
@@ -1357,7 +1407,7 @@ export class AcpAgent implements Agent {
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertPersistedSessions("session/resume");
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		const record = await this.#openHandle(params.sessionId, params.cwd, params.mcpServers ?? []);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
@@ -2406,28 +2456,32 @@ export class AcpAgent implements Agent {
 		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
 	}
 
-	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+	/**
+	 * The record behind `handle`: its live one, else one opened from its stored session. A load or resume that comes
+	 * while another opens the handle waits for it and gets its record: two opens would leave one record open under the
+	 * handle, unclosed, and writing the session beside the other.
+	 */
+	async #openHandle(handle: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		for (;;) {
+			const existing = this.#sessions.get(handle);
+			if (existing) {
+				this.#assertMatchingCwd(existing.session, cwd);
+				await this.#configureMcpServers(existing, mcpServers);
+				return existing;
+			}
+			const running = this.#handleOpens.get(handle);
+			if (!running) break;
+			await running.catch(() => undefined);
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
-	}
-
-	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+		const opening = this.#findHandleSession(handle, cwd).then(stored =>
+			this.#openStoredSession(stored.path, cwd, mcpServers, handle),
+		);
+		this.#handleOpens.set(handle, opening);
+		try {
+			return await opening;
+		} finally {
+			if (this.#handleOpens.get(handle) === opening) this.#handleOpens.delete(handle);
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
 	}
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */

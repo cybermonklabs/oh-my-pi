@@ -36,6 +36,7 @@ import {
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isEntryPatchData } from "@oh-my-pi/pi-utils/entry-patches";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
@@ -3352,6 +3353,24 @@ export class SessionManager {
 	 * another file stores those entries, so no end of a failure is told again.
 	 */
 	#diskFailureLeftUnstored = false;
+	/**
+	 * The failure an authoritative repair latches while it runs when none was latched
+	 * ({@link #authoritativelyRewriteCurrentStateLocked}): no write was refused, and no observer hears of it unless
+	 * the repair fails.
+	 */
+	#repairStandIn: Error | undefined;
+	/**
+	 * The manager that handed this copy its journal ({@link cloneCurrentSession}): it tells its observers of the
+	 * failures of this copy, whose writes its host's observers never see otherwise.
+	 */
+	#failureHost: SessionManager | undefined;
+	/**
+	 * The told failures of the copies this manager handed a journal, until each ends: while one is open, the end of
+	 * this manager's own failure is not the end of every failure its observers heard.
+	 */
+	readonly #handedFailures = new Map<SessionManager, { error: Error; since: number }>();
+	/** The observers heard a failure, this manager's own or a copy's, and have not heard its end. */
+	#recoveryOwed = false;
 	/** Lease check timeouts already latched, which the store's drain can hand out again. */
 	readonly #notedLockTimeouts = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -3681,6 +3700,7 @@ export class SessionManager {
 	 * entries go to the store again (a move, a rollback): the episode stays open until a write holds them all.
 	 * A `stored` end also ends the unsent episode with a line where an earlier line named the session (see
 	 * {@link #leaveUnsent}); the others end it without one. A held transcript's unsent episode ends with its hold.
+	 * A copy tells the manager that handed it its journal the same end ({@link #failureHost}).
 	 */
 	#clearDiskError(end: "stored" | "left" | "retry"): void {
 		const told = this.#diskFailureTold;
@@ -3691,11 +3711,25 @@ export class SessionManager {
 		if (end === "left" && told) this.#diskFailureLeftUnstored = true;
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+		this.#repairStandIn = undefined;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
 		this.#endLockWait();
 		if (!this.#heldBasis) this.#leaveUnsent(end === "stored" ? end : undefined);
-		if (end !== "stored" || !told || this.#diskFailureLeftUnstored) return;
+		if (end === "retry") return;
+		const host = this.#failureHost;
+		if (told && host) host.#heardHandedEnd(this, end === "stored" && !this.#diskFailureLeftUnstored);
+		if (end === "stored") this.#tellRecoveredOnceClear();
+	}
+
+	/**
+	 * Tell the observers the end of the failures they heard once none is open: this manager's own and its copies'
+	 * ({@link #handedFailures}). Never after the session left a file with entries the store refused.
+	 */
+	#tellRecoveredOnceClear(): void {
+		if (!this.#recoveryOwed || this.#diskFailureLeftUnstored || this.#handedFailures.size > 0) return;
+		if (this.#diskFailure && this.#diskFailure !== this.#repairStandIn) return;
+		this.#recoveryOwed = false;
 		for (const observer of this.#persistenceRecoveredCallbacks) this.#invokePersistenceObserver(observer);
 	}
 
@@ -3833,27 +3867,43 @@ export class SessionManager {
 	}
 
 	/**
-	 * Deliver one failure or notice to a single observer. Observer failures are
-	 * swallowed: a host surface that throws must not corrupt session teardown.
+	 * Deliver one failure or notice to a single observer. Observer failures, a
+	 * returned promise's rejection too, are logged and swallowed: a host surface
+	 * that throws must not corrupt session teardown or end the process.
 	 */
 	#invokePersistenceObserver<T extends unknown[]>(observer: (...values: T) => void, ...values: T): void {
-		try {
-			observer(...values);
-		} catch (callbackError) {
-			logger.warn("Session persistence observer failed", {
-				error: toError(callbackError).message,
-			});
-		}
+		notifyObservers([observer], listener => listener(...values), "Session persistence observer failed");
 	}
 
 	#notifyPersistenceErrorObservers(error: Error): void {
+		this.#repairStandIn = undefined;
 		for (const observer of this.#persistenceErrorCallbacks) this.#tellPersistenceError(observer, error);
+		const host = this.#failureHost;
+		if (!host) return;
+		this.#diskFailureTold = true;
+		this.#diskFailureSince ??= Date.now();
+		host.#heardHandedFailure(this, error, this.#diskFailureSince);
 	}
 
 	#tellPersistenceError(observer: (error: Error, since: number) => void, error: Error): void {
 		this.#diskFailureTold = true;
+		this.#recoveryOwed = true;
 		this.#diskFailureSince ??= Date.now();
 		this.#invokePersistenceObserver(observer, error, this.#diskFailureSince);
+	}
+
+	/** `copy`, a journal this manager handed over, failed: this manager's observers hear it too. */
+	#heardHandedFailure(copy: SessionManager, error: Error, since: number): void {
+		this.#handedFailures.set(copy, { error, since });
+		this.#recoveryOwed = true;
+		for (const observer of this.#persistenceErrorCallbacks) this.#invokePersistenceObserver(observer, error, since);
+	}
+
+	/** The told failure of `copy` ended, with every entry stored or with some left unstored. */
+	#heardHandedEnd(copy: SessionManager, stored: boolean): void {
+		if (!this.#handedFailures.delete(copy)) return;
+		if (!stored) this.#diskFailureLeftUnstored = true;
+		this.#tellRecoveredOnceClear();
 	}
 
 	/**
@@ -5914,9 +5964,15 @@ export class SessionManager {
 		}
 	}
 
-	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
+	/** `failedAt`: when the write the repair could not prove was refused, the episode's start if none was earlier. */
+	#latchIndeterminate(
+		operationError: Error,
+		recoveryErrors: readonly Error[],
+		failedAt = Date.now(),
+	): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
 		this.#diskFailure = error;
+		this.#diskFailureSince ??= failedAt;
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
@@ -5987,7 +6043,8 @@ export class SessionManager {
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#atomicRewriteFenceEpoch = epoch;
-		if (!this.#diskFailure) this.#diskFailure = operationError;
+		// A stand-in for flush() and close() while the repair runs: no write has been refused yet, so no observer hears it.
+		if (!this.#diskFailure) this.#diskFailure = this.#repairStandIn = operationError;
 		const repair = Promise.withResolvers<void>();
 		this.#authoritativeRepair = repair.promise;
 		this.#enterUnsent();
@@ -6123,6 +6180,7 @@ export class SessionManager {
 			// latches it as indeterminate, as it does every failure of the repair.
 			if (error instanceof SessionBodyLinesChangedError) throw error;
 			this.#noteUnansweredFirstPublish(target, body, error);
+			const refusedAt = Date.now();
 			const recoveryErrors = [toError(error)];
 			try {
 				await this.#storage.drain(target);
@@ -6135,11 +6193,11 @@ export class SessionManager {
 			} catch (readFailure) {
 				if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 				recoveryErrors.push(toError(readFailure));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
+				throw this.#latchIndeterminate(operationError, recoveryErrors, refusedAt);
 			}
 			if (!matches) {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
+				throw this.#latchIndeterminate(operationError, recoveryErrors, refusedAt);
 			}
 		}
 		if (refused) return;
@@ -7996,6 +8054,8 @@ export class SessionManager {
 				if (base !== undefined) clone.#storedBases.set(entry, base);
 			}
 		}
+		// The host's observers hear a failure of the copy's writes, which no one else observes.
+		if (persist) clone.#failureHost = this;
 		// A change the host still owes stays the host's.
 		clone.#rewriteRequired = false;
 		if (!persist) {
@@ -12690,17 +12750,21 @@ export class SessionManager {
 	 * Subscribe to persistence failures so hosts can surface lost-durability state.
 	 *
 	 * A failure latched before this call — a store that failed on its first write,
-	 * before the host wired its observer — is replayed to the new subscriber.
+	 * before the host wired its observer — is replayed to the new subscriber, as is
+	 * an open failure of a copy this manager handed its journal ({@link cloneCurrentSession}).
 	 * Without the replay the host sees only a dispose rejection it cannot
 	 * attribute to persistence (issue #11493). The first subscriber also gets
 	 * each {@link SessionEntryEditConflictError} no subscriber heard: an edit
-	 * a whole read refused while none was registered. `since` is when the
-	 * first write of the episode was refused, in Unix milliseconds.
+	 * a whole read refused while none was registered. A repair that runs while
+	 * no write was refused is not replayed. `since` is when the first write of
+	 * the episode was refused, in Unix milliseconds.
 	 */
 	onPersistenceError(cb: (error: Error, since: number) => void): () => void {
 		this.#persistenceErrorCallbacks.add(cb);
 		const latched = this.getPersistenceFailure();
-		if (latched) this.#tellPersistenceError(cb, latched);
+		const handed = [...this.#handedFailures.values()].at(0);
+		if (latched && latched !== this.#repairStandIn) this.#tellPersistenceError(cb, latched);
+		else if (handed) this.#invokePersistenceObserver(cb, handed.error, handed.since);
 		// Refused in-place edits no observer heard (see #reportEditConflict).
 		for (const unheard of this.#unheardEditConflicts.splice(0)) this.#tellPersistenceError(cb, unheard);
 		return () => {
