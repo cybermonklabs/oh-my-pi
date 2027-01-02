@@ -30,6 +30,8 @@ const BROKER_URL = "https://fixture-broker.example";
 const BEARER = "fixtureAcceptedFileBearer2718";
 const ROTATED = "fixtureRotatedFileBearer31415";
 const MASKED = "[auth_broker_token_redacted]";
+/** The alias of the second bearer one walk masks, in the order the bearers are held in. */
+const MASKED_2 = "[auth_broker_token_redacted#2]";
 /** Credential-pattern redaction stays the host's choice: off, this passes as written. Built here, so no token-shaped literal is committed. */
 const PATTERN_TOKEN = ["ghp", "AbCd1234EfGh5678IjKl9012MnOp3456QrSt"].join("_");
 const CAPTURE_API = "file-bearer-capture";
@@ -389,8 +391,8 @@ describe("an accepted credential-file bearer in a provider request, with credent
 		const sent = await dispatched.promise;
 		const sentSchema = sent.tools?.[0]?.parameters as { properties?: Record<PropertyKey, unknown> } | undefined;
 		const sentProperties = sentSchema?.properties ?? {};
-		expect(Object.keys(sentProperties)).toEqual([MASKED, `${MASKED}#2`, "plain"]);
-		expect([sentProperties[MASKED], sentProperties[`${MASKED}#2`]]).toEqual([{ type: "string" }, { type: "number" }]);
+		expect(Object.keys(sentProperties)).toEqual([MASKED, MASKED_2, "plain"]);
+		expect([sentProperties[MASKED], sentProperties[MASKED_2]]).toEqual([{ type: "string" }, { type: "number" }]);
 		expect(sentProperties[marker]).toBe("kept");
 		const sentCall = (sent.messages[1] as AssistantMessage).content[0];
 		expect(sentCall.type === "toolCall" ? sentCall.arguments : undefined).toEqual({ [MASKED]: "value" });
@@ -429,8 +431,8 @@ describe("an accepted credential-file bearer in a provider request, with credent
 			| { properties?: Record<string, unknown>; required?: string[] }
 			| undefined;
 		const names = Object.keys(sent?.properties ?? {});
-		expect(names).toEqual([MASKED, `${MASKED}#2`, "plain"]);
-		expect(sent?.required).toEqual([MASKED, `${MASKED}#2`, "plain"]);
+		expect(names).toEqual([MASKED, MASKED_2, "plain"]);
+		expect(sent?.required).toEqual([MASKED, MASKED_2, "plain"]);
 		expect((sent?.required ?? []).filter(name => !names.includes(name))).toEqual([]);
 		expect(JSON.stringify(sent)).not.toContain(BEARER);
 		expect(JSON.stringify(sent)).not.toContain(ROTATED);
@@ -464,7 +466,7 @@ describe("an accepted credential-file bearer in a provider request, with credent
 				| { properties?: Record<string, unknown> }
 				| undefined;
 			const [bearerName, rotatedName] = Object.keys(sent?.properties ?? {});
-			expect([bearerName, rotatedName]).toEqual([MASKED, `${MASKED}#2`]);
+			expect([bearerName, rotatedName]).toEqual([MASKED, MASKED_2]);
 			const instances: Array<Record<string, string>> = [
 				{ plain: "c" },
 				{ [BEARER]: "a", plain: "c" },
@@ -484,6 +486,54 @@ describe("an accepted credential-file bearer in a provider request, with credent
 			expect(JSON.stringify(sent)).not.toContain(ROTATED);
 		},
 	);
+
+	test("keeps each local $ref pointing at its own definition after a rotation, as the JSON Schema validator checks it", async () => {
+		await acceptFileBearer();
+		const dispatched = Promise.withResolvers<Context>();
+		registerCustomApi(CAPTURE_API, (_model, context) => {
+			dispatched.resolve(context);
+			return new AssistantMessageEventStream();
+		});
+		const capture: Model<Api> = { ...model, api: CAPTURE_API, compat: undefined };
+		const schema = {
+			type: "object",
+			$defs: { [BEARER]: { type: "string" }, [ROTATED]: { type: "number" } },
+			properties: {
+				needsNumber: { $ref: `#/$defs/${ROTATED}` },
+				needsString: { $ref: `#/$defs/${BEARER}` },
+			},
+		};
+		const tool = { name: "deploy", description: "Deploys", parameters: schema } as unknown as Tool;
+		await fs.writeFile(file, JSON.stringify({ url: BROKER_URL, token: ROTATED }), { mode: 0o600 });
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			void streamSimple(capture, { messages: [user("go")], tools: [tool] });
+			await dispatched.promise;
+		});
+		const sent = (await dispatched.promise).tools?.[0]?.parameters;
+		const instances = [
+			{ needsNumber: 4, needsString: "a" },
+			{ needsNumber: "a", needsString: 4 },
+			{ needsNumber: 4 },
+			{ needsString: 4 },
+			{ needsNumber: "a" },
+		];
+		expect(instances.map(instance => isJsonSchemaValueValid(schema, instance))).toEqual([
+			true,
+			false,
+			true,
+			false,
+			false,
+		]);
+		expect(instances.map(instance => isJsonSchemaValueValid(sent, instance))).toEqual([
+			true,
+			false,
+			true,
+			false,
+			false,
+		]);
+		expect(JSON.stringify(sent)).not.toContain(BEARER);
+		expect(JSON.stringify(sent)).not.toContain(ROTATED);
+	});
 
 	test("is masked in requests sent by the embedding, rerank, speech and image transports called directly", async () => {
 		const unread = "fixtureDirectTransportBearer6607";

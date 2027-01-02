@@ -26,6 +26,11 @@ const API_SOURCE = "omp-test/auth-broker-live-session-rotation";
 const PROVIDER = "live-rotation-provider";
 const OLD_BEARER = "rotation-old-live-session-bearer";
 const PROVIDER_MASK = "[auth_broker_token_redacted]";
+/**
+ * The tool's output in a JSON event or telemetry content, which masks each object in one walk: each bearer takes its
+ * own alias, in the order the bearers are held in, so the longer new bearer takes the plain mask.
+ */
+const WALKED_TOOL_OUTPUT = "was [auth_broker_token_redacted#2], now [auth_broker_token_redacted]";
 const STORE_MARKER = "[REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]";
 /** The event types whose `--mode json` lines carry tool output or transcript messages. */
 const PRINTED_CONTENT_EVENTS = ["tool_execution_end", "message_start", "message_end", "turn_end", "agent_end"];
@@ -279,17 +284,13 @@ describe("a live session through an auth broker bearer rotation", () => {
 			expect(line).not.toContain(OLD_BEARER);
 			expect(line).not.toContain(newBearer);
 		}
-		expect(printed.find(({ type }) => type === "tool_execution_end")?.line).toContain(
-			`was ${PROVIDER_MASK}, now ${PROVIDER_MASK}`,
-		);
+		expect(printed.find(({ type }) => type === "tool_execution_end")?.line).toContain(WALKED_TOOL_OUTPUT);
 
 		const telemetryContent = exporter
 			.getFinishedSpans()
 			.flatMap(span => [span.attributes["gen_ai.input.messages"], span.attributes["gen_ai.tool.call.result"]])
 			.filter(value => typeof value === "string");
-		expect(
-			telemetryContent.filter(value => value.includes(`was ${PROVIDER_MASK}, now ${PROVIDER_MASK}`)),
-		).toHaveLength(2);
+		expect(telemetryContent.filter(value => value.includes(WALKED_TOOL_OUTPUT))).toHaveLength(2);
 		for (const value of telemetryContent) {
 			expect(value).not.toContain(OLD_BEARER);
 			expect(value).not.toContain(newBearer);

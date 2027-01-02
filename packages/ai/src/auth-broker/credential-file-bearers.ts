@@ -8,14 +8,23 @@ export const AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES = 1024 * 1024;
  * provider obfuscator, stream redactor) hold no value shorter than this.
  */
 export const AUTH_BROKER_BEARER_MIN_LENGTH = 8;
-/** What an observed file bearer becomes in a provider request, and any bearer in a broker client error. */
+/**
+ * What an observed file bearer becomes in a provider request, and any bearer in a broker client error. A provider
+ * request uses it only while it holds no observed bearer ({@link redactObservedAuthBrokerFileBearers}).
+ */
 export const AUTH_BROKER_BEARER_REDACTION = "[auth_broker_token_redacted]";
+/** How many numbered aliases of each form {@link authBrokerFileBearerAliases} tries before the next form. */
+const BEARER_ALIAS_LIMIT = 4096;
+/** How many times a string's held bearers are replaced before the string is given up ({@link withoutHeldBearers}). */
+const BEARER_MASK_ROUNDS = 4;
 
 // Discovery and the outbound maskers can see different rotations. Keep the
 // values for each credential path in memory for the life of the process.
 const observed = new Map<string, Set<string>>();
 /** Every observed bearer, longest first, so a bearer that contains another is replaced whole. */
 let redactionOrder: readonly string[] = [];
+/** The mask {@link redactObservedAuthBrokerFileBearers} uses for the bearers in `redactionOrder`, once chosen. */
+let plainMask: string | undefined;
 
 export function observeAuthBrokerFileBearer(file: string, bearer: string): void {
 	const key = path.resolve(file);
@@ -26,8 +35,10 @@ export function observeAuthBrokerFileBearer(file: string, bearer: string): void 
 	}
 	if (bearers.has(bearer)) return;
 	bearers.add(bearer);
-	if (!redactionOrder.includes(bearer))
+	if (!redactionOrder.includes(bearer)) {
 		redactionOrder = [...redactionOrder, bearer].sort((a, b) => b.length - a.length);
+		plainMask = undefined;
+	}
 }
 
 export function observedAuthBrokerFileBearers(file: string): Iterable<string> {
@@ -98,11 +109,108 @@ export function hasObservedAuthBrokerFileBearers(): boolean {
 	return redactionOrder.length > 0;
 }
 
-/** `text` with every observed credential-file bearer replaced by {@link AUTH_BROKER_BEARER_REDACTION}. */
-export function redactObservedAuthBrokerFileBearers(text: string): string {
+/** Whether `text` holds a credential-file bearer this process has observed. */
+export function holdsObservedAuthBrokerFileBearer(text: string): boolean {
+	return redactionOrder.some(bearer => text.includes(bearer));
+}
+
+/**
+ * The alias candidates, in the order they are tried: {@link AUTH_BROKER_BEARER_REDACTION}, then
+ * `[auth_broker_token_redacted#2]`, `[auth_broker_token_redacted#3]`, …, then the short `[#1]`, `[#2]`, …, which no
+ * bearer a credential file may hold ({@link AUTH_BROKER_BEARER_MIN_LENGTH}) fits in. Each starts with its only `[`
+ * and ends with its only `]`, so an alias found in masked text was put there by the mask, never formed across it.
+ */
+function* bearerAliasCandidates(): Generator<string> {
+	yield AUTH_BROKER_BEARER_REDACTION;
+	for (let n = 2; n <= BEARER_ALIAS_LIMIT; n++) yield `[auth_broker_token_redacted#${n}]`;
+	for (let n = 1; n <= BEARER_ALIAS_LIMIT; n++) yield `[#${n}]`;
+}
+
+/** The first alias candidate that holds no observed bearer; the empty string when none is free. */
+function currentPlainMask(): string {
+	if (plainMask === undefined) {
+		plainMask = "";
+		for (const candidate of bearerAliasCandidates()) {
+			if (!holdsObservedAuthBrokerFileBearer(candidate)) {
+				plainMask = candidate;
+				break;
+			}
+		}
+	}
+	return plainMask;
+}
+
+/** `text` with each observed bearer, longest first, replaced by its alias, or the plain mask where it has none. */
+function replaceHeldBearers(text: string, aliases: ReadonlyMap<string, string> | undefined): string {
 	let result = text;
 	for (const bearer of redactionOrder) {
-		if (result.includes(bearer)) result = result.replaceAll(bearer, AUTH_BROKER_BEARER_REDACTION);
+		if (result.includes(bearer)) result = result.replaceAll(bearer, aliases?.get(bearer) ?? currentPlainMask());
 	}
 	return result;
+}
+
+/**
+ * `text` with no observed bearer left. A bearer can also form across an alias and the text beside it, so a string
+ * that still holds one has its bearers replaced by the plain mask again, up to {@link BEARER_MASK_ROUNDS} times; a
+ * string that holds one after that becomes the empty string. The result never holds an observed bearer.
+ */
+function withoutHeldBearers(text: string): string {
+	let result = text;
+	for (let round = 0; round < BEARER_MASK_ROUNDS; round++) {
+		if (!holdsObservedAuthBrokerFileBearer(result)) return result;
+		result = replaceHeldBearers(result, undefined);
+	}
+	return holdsObservedAuthBrokerFileBearer(result) ? "" : result;
+}
+
+/**
+ * `text` with every observed credential-file bearer replaced by one mask: {@link AUTH_BROKER_BEARER_REDACTION}
+ * unless it holds an observed bearer, else the first alias candidate that holds none. The result never holds an
+ * observed bearer ({@link withoutHeldBearers}).
+ */
+export function redactObservedAuthBrokerFileBearers(text: string): string {
+	return withoutHeldBearers(text);
+}
+
+/**
+ * One alias for each observed bearer that `texts` hold, for masking a set of strings that name each other, such as
+ * a tool schema's property names and the `required` lists and `$ref` pointers that repeat them. The bearers take
+ * aliases in the order they are held in (longest first, then first observed), whatever the order of `texts`. A
+ * bearer's alias is the first candidate ({@link bearerAliasCandidates}) that holds no observed bearer, appears in
+ * none of `fieldNames` (the field names among `texts`), and no other bearer took: with
+ * {@link replaceAuthBrokerFileBearers}, equal strings stay equal, and distinct field names stay distinct, also beside
+ * a field already named like a mask. A lone bearer gets {@link AUTH_BROKER_BEARER_REDACTION} unless a field name
+ * holds it, so a value masked before the walk and one the walk masks read alike.
+ */
+export function authBrokerFileBearerAliases(
+	texts: readonly string[],
+	fieldNames: readonly string[],
+): ReadonlyMap<string, string> {
+	const aliases = new Map<string, string>();
+	const present = redactionOrder.filter(bearer => texts.some(text => text.includes(bearer)));
+	if (present.length === 0) return aliases;
+	const used = new Set<string>();
+	const candidates = bearerAliasCandidates();
+	for (const bearer of present) {
+		for (let next = candidates.next(); !next.done; next = candidates.next()) {
+			const candidate = next.value;
+			if (used.has(candidate) || holdsObservedAuthBrokerFileBearer(candidate)) continue;
+			if (fieldNames.some(name => name.includes(candidate))) continue;
+			used.add(candidate);
+			aliases.set(bearer, candidate);
+			break;
+		}
+	}
+	return aliases;
+}
+
+/**
+ * `text` with each observed bearer replaced by its alias in `aliases` ({@link authBrokerFileBearerAliases}), or the
+ * plain mask for a bearer it has none for. If a bearer still shows, formed across an alias and the text beside it,
+ * the string is masked again ({@link withoutHeldBearers}): the result never holds an observed bearer, though in that
+ * case it no longer keeps its aliases.
+ */
+export function replaceAuthBrokerFileBearers(text: string, aliases: ReadonlyMap<string, string>): string {
+	if (!holdsObservedAuthBrokerFileBearer(text)) return text;
+	return withoutHeldBearers(replaceHeldBearers(text, aliases));
 }
