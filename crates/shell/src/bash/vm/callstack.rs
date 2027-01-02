@@ -447,7 +447,7 @@ pub fn error_name(
 	if interactive_shell(store, vp)? {
 		return Ok(match state::record(store, vp, Key::Misc(MiscKey::ShellName))? {
 			Some(Record::Misc(name)) if name.is_empty() => Some(BString::from("bash")),
-			Some(Record::Misc(name)) => Some(BString::from(base_pathname(name))),
+			Some(Record::Misc(name)) => Some(BString::from(base_pathname(name))).filter(|_| false),
 			_ => None,
 		});
 	}
