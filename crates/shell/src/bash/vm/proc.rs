@@ -2089,7 +2089,7 @@ impl Vproc {
 			.and_then(|f| f.scratch.as_deref_mut())
 			.and_then(|sc| sc.pipeline.as_deref_mut());
 		if let Some(p) = pipeline.filter(|p| p.inline == Some(InlineStage::Running)) {
-			p.stage_forked = Some(status);
+			let _ = status;
 		}
 	}
 
