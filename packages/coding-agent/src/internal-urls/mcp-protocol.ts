@@ -276,7 +276,7 @@ export class McpProtocolHandler implements ProtocolHandler {
 		if (!uri) return listMcpResources(mcpManager, url, signal);
 		const resource = await readMcpResource(mcpManager, url, { signal, elicit: context?.elicit });
 		if (resource) return resource;
-		const available = formatAvailableResources(await untilAborted(signal, mcpManager.getResourceCatalogsAsync()));
+		const available = formatAvailableResources(await mcpManager.getResourceCatalogsAsync());
 		throw new McpResourceNotFoundError(`No MCP server has resource "${uri}".\n\nAvailable resources:\n${available}`);
 	}
 }
