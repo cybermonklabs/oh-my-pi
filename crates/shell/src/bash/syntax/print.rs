@@ -86,6 +86,28 @@ pub fn print_function_as(cmd: Command<'_>, name: &[u8]) -> Vec<u8> {
 	p.out
 }
 
+/// The value `export -f` gives the function `list` defines in the
+/// environment (`BASH_FUNC_name%%`): bash's `named_function_string` without
+/// a name or `FUNC_MULTILINE`, `() {  body` with each command on a line of
+/// its own at indentation 1, nested bodies not indented further, then
+/// `\n}`. `None` unless `list` is one function definition.
+pub fn export_text(list: List<'_>) -> Option<Vec<u8>> {
+	let (_, f) = lone_funcdef(list)?;
+	let mut p = Bp::new(false);
+	p.put(b"() ");
+	p.indentation = 1;
+	p.indent_amount = 0;
+	p.inside_function_def += 1;
+	p.put(b"{ ");
+	let redirs = p.function_body(f.body());
+	p.print_deferred_macro(b"");
+	p.indentation = 0;
+	p.indent_amount = INDENT_AMOUNT;
+	p.inside_function_def -= 1;
+	p.function_close(redirs);
+	Some(p.out)
+}
+
 /// The lone function definition `list` holds (one item, one plain stage).
 pub(crate) fn lone_funcdef(list: List<'_>) -> Option<(Command<'_>, FuncDef<'_>)> {
 	let item = list.items().one()?;
@@ -303,6 +325,9 @@ enum R<'a> {
 struct Bp<'a> {
 	out:                 Vec<u8>,
 	indentation:         usize,
+	/// bash's `indentation_amount`: 4, or 0 for the one-line function text
+	/// of the environment ([`export_text`]).
+	indent_amount:       usize,
 	inside_function_def: u32,
 	skip_this_indent:    u32,
 	was_heredoc:         bool,
@@ -316,6 +341,7 @@ impl<'a> Bp<'a> {
 		Self {
 			out:                 Vec::new(),
 			indentation:         0,
+			indent_amount:       INDENT_AMOUNT,
 			inside_function_def: 0,
 			skip_this_indent:    0,
 			was_heredoc:         false,
@@ -638,12 +664,12 @@ impl<'a> Bp<'a> {
 	/// `newline("do\n")` … `newline("done")` of `for` and `select`.
 	fn loop_body(&mut self, body: List<'a>) {
 		self.newline(b"do\n");
-		self.indentation += INDENT_AMOUNT;
+		self.indentation += self.indent_amount;
 		let node = list_node(body, self.printing_comsub);
 		self.mcsi(node.as_ref());
 		self.print_deferred_macro(b"");
 		self.semicolon();
-		self.indentation -= INDENT_AMOUNT;
+		self.indentation -= self.indent_amount;
 		self.newline(b"done");
 	}
 
@@ -653,14 +679,14 @@ impl<'a> Bp<'a> {
 			self.skip_this_indent += 1;
 		} else {
 			self.put(b"\n");
-			self.indentation += INDENT_AMOUNT;
+			self.indentation += self.indent_amount;
 		}
 		let node = list_node(body, self.printing_comsub);
 		self.mcsi(node.as_ref());
 		self.print_deferred_macro(b"");
 		if self.inside_function_def > 0 {
 			self.put(b"\n");
-			self.indentation -= INDENT_AMOUNT;
+			self.indentation -= self.indent_amount;
 			self.indent(self.indentation);
 		} else {
 			self.semicolon();
@@ -675,7 +701,7 @@ impl<'a> Bp<'a> {
 		word_text(c.word(), &mut self.out);
 		self.put(b" in ");
 		if !c.arms().is_empty() {
-			self.indentation += INDENT_AMOUNT;
+			self.indentation += self.indent_amount;
 			for (i, arm) in c.arms().iter().enumerate() {
 				if !self.printing_comsub || i > 0 {
 					self.newline(b"");
@@ -690,10 +716,10 @@ impl<'a> Bp<'a> {
 					word_text(p, &mut self.out);
 				}
 				self.put(b")\n");
-				self.indentation += INDENT_AMOUNT;
+				self.indentation += self.indent_amount;
 				let node = list_node(arm.body(), self.printing_comsub);
 				self.mcsi(node.as_ref());
-				self.indentation -= INDENT_AMOUNT;
+				self.indentation -= self.indent_amount;
 				self.print_deferred_macro(b"");
 				self.newline(match arm.term() {
 					CaseTerm::Break => b";;",
@@ -701,7 +727,7 @@ impl<'a> Bp<'a> {
 					CaseTerm::Continue => b";;&",
 				});
 			}
-			self.indentation -= INDENT_AMOUNT;
+			self.indentation -= self.indent_amount;
 		}
 		self.newline(b"esac");
 	}
@@ -720,11 +746,11 @@ impl<'a> Bp<'a> {
 		} else {
 			self.put(b" do\n");
 		}
-		self.indentation += INDENT_AMOUNT;
+		self.indentation += self.indent_amount;
 		let node = list_node(w.body(), self.printing_comsub);
 		self.mcsi(node.as_ref());
 		self.print_deferred_macro(b"");
-		self.indentation -= INDENT_AMOUNT;
+		self.indentation -= self.indent_amount;
 		self.semicolon();
 		self.newline(b"done");
 	}
@@ -742,17 +768,17 @@ impl<'a> Bp<'a> {
 		self.print_deferred_macro(b"");
 		self.semicolon();
 		if self.was_heredoc {
-			self.indent(INDENT_AMOUNT);
+			self.indent(self.indent_amount);
 			self.put(b"then\n");
 			self.was_heredoc = false;
 		} else {
 			self.put(b" then\n");
 		}
-		self.indentation += INDENT_AMOUNT;
+		self.indentation += self.indent_amount;
 		let node = list_node(arm.body, self.printing_comsub);
 		self.mcsi(node.as_ref());
 		self.print_deferred_macro(b"");
-		self.indentation -= INDENT_AMOUNT;
+		self.indentation -= self.indent_amount;
 		let false_case = if more {
 			Some(Node::IfTail { if_, from: from + 1 })
 		} else {
@@ -762,10 +788,10 @@ impl<'a> Bp<'a> {
 		if let Some(fc) = false_case {
 			self.semicolon();
 			self.newline(b"else\n");
-			self.indentation += INDENT_AMOUNT;
+			self.indentation += self.indent_amount;
 			self.mcsi(Some(&fc));
 			self.print_deferred_macro(b"");
-			self.indentation -= INDENT_AMOUNT;
+			self.indentation -= self.indent_amount;
 		}
 		self.semicolon();
 		self.newline(b"fi");
@@ -902,10 +928,10 @@ impl<'a> Bp<'a> {
 		self.indent(self.indentation);
 		self.put(b"{ \n");
 		self.inside_function_def += 1;
-		self.indentation += INDENT_AMOUNT;
+		self.indentation += self.indent_amount;
 		let redirs = self.function_body(f.body());
 		self.print_deferred_macro(b"");
-		self.indentation -= INDENT_AMOUNT;
+		self.indentation -= self.indent_amount;
 		self.inside_function_def -= 1;
 		self.function_close(redirs);
 	}
@@ -955,7 +981,7 @@ impl<'a> Bp<'a> {
 			self.extra_names(f);
 		}
 		self.put(b" () \n");
-		self.indentation += INDENT_AMOUNT;
+		self.indentation += self.indent_amount;
 		self.inside_function_def += 1;
 		self.put(b"{ \n");
 		let redirs = self.function_body(f.body());
