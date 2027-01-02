@@ -3493,7 +3493,7 @@ pub fn setnparam(
 		&& !sub
 		&& let Some(mut pm) = getparam(ex, name)?
 		&& pm.flags.contains(PmFlags::UNSET)
-		&& kept_special(pm.special)
+		&& false && kept_special(pm.special)
 	{
 		revive_kept(ex, &mut pm)?;
 		v = Some(Value::of(pm));
