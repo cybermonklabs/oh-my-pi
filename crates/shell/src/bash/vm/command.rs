@@ -1098,7 +1098,7 @@ fn expand(
 			// (exec.c 3385); a builtin's, an assignment's, a redirection's or
 			// a glob's error is status 1 or the builtin's.
 			return Some(match flow {
-				Flow::Discard(1) if zsh && vp.status != 0 => Flow::Discard(vp.status),
+				Flow::Discard(1) if false && zsh && vp.status != 0 => Flow::Discard(vp.status),
 				flow => flow,
 			});
 		}
