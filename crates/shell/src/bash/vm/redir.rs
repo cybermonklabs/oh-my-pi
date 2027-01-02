@@ -27,7 +27,7 @@ use super::{
 	builtins::{self, Lhs},
 	exec::{Flow, expanding},
 	expand::arith_value,
-	probe::{absolute, dev_fd},
+	probe::{self, dev_fd},
 	proc::{
 		AssignValue, DeferPhase, Deferral, FrameKind, Probe, ProbeResult, Saved, Scratch, Slot,
 		Stage, VarFd, Vproc,
@@ -38,7 +38,7 @@ use crate::bash::{
 	diag::Diag,
 	event::{EventData, NodeKind, NodeRef, RedirInfo, RedirKind, WaitKey},
 	fd::{FdOrigin, FdRef},
-	fs::{File, FileKind, FsOp, FsPoll, Mark, OpenFlags, SeekFrom, StatKind},
+	fs::{File, FileKind, FsOp, FsPoll, Mark, OpenFlags, SeekFrom, Stat, StatKind},
 	host::{ChildRedir, OsHandle, TapSite},
 	ids::{AstNodeId, Dialect},
 	image::{Image, ImageDiff},
@@ -411,8 +411,8 @@ pub fn apply(
 			// open starts: an in-flight open that is dropped wakes its helper by
 			// opening the other end, which the FIFO's real peer observes (a
 			// writer then sees its reader vanish).
-			if !k.bangs.is_empty() && waits_on_fifo(cx, vp, r, &target) {
-				let path = absolute(&vp.cwd, &target);
+			if !k.bangs.is_empty() && waits_on_fifo(k, cx, vp, r, &target) {
+				let path = absolute(k, vp, &target);
 				if deferrable(k, vp, cx, &redirs[done..], &path) {
 					start_deferral(vp, k);
 					return Ok(());
@@ -445,12 +445,18 @@ pub fn apply(
 				}
 			}
 		}
+		// A later redirection to the same name looks again: the `stat` that
+		// decides a `noclobber` open sees what this one left.
+		let looked = absolute(k, vp, &target);
 		let sc = scratch(vp);
-		let progress = &mut sc.io().redir;
+		let sio = sc.io();
+		sio.probes
+			.retain(|(p, _)| !matches!(p, Probe::Stat { path, .. } if *path == looked));
+		let progress = &mut sio.redir;
 		progress.done += 1;
 		progress.target = None;
 		sc.logs[Slot::Redirs as usize].clear();
-		tap_file(vp, cx, unit, r, &target);
+		tap_file(k, vp, cx, unit, r, &target);
 		if k.mask.contains(crate::bash::event::EventKind::Redirect) {
 			let fd = match r.fd {
 				RedirFdIr::Num(n) => n as i32,
@@ -464,9 +470,17 @@ pub fn apply(
 	}
 }
 
+/// A redirection's name made absolute against `vp`'s working directory by
+/// the rules of the engine's platform ([`probe::absolute`]): on a Windows
+/// engine a drive or UNC name (`C:/x`, `//srv/share/x`) is absolute on any
+/// host, as on Windows.
+fn absolute(k: &Kernel, vp: &Vproc, name: &[u8]) -> BString {
+	probe::absolute(k, &vp.cwd, name)
+}
+
 /// Tell the host's pipe tap ([`crate::bash::PipeTap::file`]) of the regular
 /// file output redirection `r` just installed on its fd.
-fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BString) {
+fn tap_file(k: &Kernel, vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BString) {
 	if !matches!(
 		r.op,
 		RedirKind::Out
@@ -488,7 +502,7 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 	let Some(tap) = cx.host.pipe_tap(vp.lineage.unit) else {
 		return;
 	};
-	let path = absolute(&vp.cwd, target);
+	let path = absolute(k, vp, target);
 	let node = command_node(unit, word_of(r));
 	let text = node
 		.and_then(|n| unit.nodes.get(n as usize))
@@ -994,17 +1008,8 @@ fn install(
 			}
 			if r.op == RedirKind::DupOut && matches!(r.fd, RedirFdIr::Default) {
 				// `>&file` is `&>file`.
-				return open_into(
-					k,
-					vp,
-					cx,
-					&[1, 2],
-					target,
-					OpenFlags::WRITE
-						.with(OpenFlags::CREATE)
-						.with(OpenFlags::TRUNC),
-					line,
-				);
+				let opening = shell_opening(k, vp, cx, RedirKind::OutErr, target, line)?;
+				return open_into(k, vp, cx, &[1, 2], target, opening, line);
 			}
 			Err(fail(k, vp, cx, line, Diag::AmbiguousRedirect { word: target.clone() }))
 		},
@@ -1015,15 +1020,15 @@ fn install(
 			Ok(())
 		},
 		RedirKind::OutErr | RedirKind::AppendErr => {
-			let flags = open_flags(k, vp, cx, r.op, target);
-			open_into(k, vp, cx, &[1, 2], target, flags, line)
+			let opening = shell_opening(k, vp, cx, r.op, target, line)?;
+			open_into(k, vp, cx, &[1, 2], target, opening, line)
 		},
 		RedirKind::In
 		| RedirKind::Out
 		| RedirKind::Append
 		| RedirKind::Clobber
 		| RedirKind::ReadWrite => {
-			let flags = open_flags(k, vp, cx, r.op, target);
+			let opening = shell_opening(k, vp, cx, r.op, target, line)?;
 			// bash opens the file first and assigns `{var}` after (a
 			// readonly one leaves the file created); a parked open keeps
 			// its slot free, so the fd is the same on resume.
@@ -1048,7 +1053,7 @@ fn install(
 				let err = std::io::Error::from(std::io::ErrorKind::InvalidInput);
 				return Err(fail(k, vp, cx, line, Diag::Io { path: target.clone(), err }));
 			}
-			open_into(k, vp, cx, &[fd], target, flags, line)?;
+			open_into(k, vp, cx, &[fd], target, opening, line)?;
 			if let RedirFdIr::Var(name) = &r.fd
 				&& let Err(halt) = assign_fd_var(k, vp, cx, name, fd, record, line)
 			{
@@ -1109,8 +1114,23 @@ fn undone(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, owner: Owner) -> bool {
 	}
 }
 
-/// How a file redirection `op` to `target` opens it (`set -o noclobber`
-/// makes `>` exclusive, but for `/dev/…`).
+/// Whether bash's `set -o noclobber` governs redirection `op` to `target`:
+/// a `>` or `&>` (`CLOBBERING_REDIRECT`), but not to the names bash opens
+/// without a file (`/dev/tcp/…`, `/dev/udp/…`) or those with no file on
+/// every platform (`/dev/null`, `/dev/tty`).
+fn noclobbers(k: &mut Kernel, vp: &Vproc, cx: &mut Cx<'_>, op: RedirKind, target: &[u8]) -> bool {
+	matches!(op, RedirKind::Out | RedirKind::OutErr)
+		&& !matches!(target, b"/dev/null" | b"/dev/tty")
+		&& !target.starts_with(b"/dev/tcp/")
+		&& !target.starts_with(b"/dev/udp/")
+		&& state::option(&mut k.root, cx.store, vp, OptId::Noclobber).unwrap_or(false)
+}
+
+/// How a file redirection `op` to `target` opens. Under `set -o
+/// noclobber` ([`noclobbers`]) a clobbering open is exclusive: the process
+/// that makes its redirections itself ([`child_steps`]) then opens it as
+/// bash's `noclobber_open` does ([`ChildRedir::Open`]), and the shell
+/// first looks ([`shell_opening`]).
 fn open_flags(
 	k: &mut Kernel,
 	vp: &Vproc,
@@ -1118,17 +1138,67 @@ fn open_flags(
 	op: RedirKind,
 	target: &BString,
 ) -> OpenFlags {
-	let noclobber = op == RedirKind::Out
-		&& !target.starts_with(b"/dev/")
-		&& state::option(&mut k.root, cx.store, vp, OptId::Noclobber).unwrap_or(false);
 	let write = OpenFlags::WRITE.with(OpenFlags::CREATE);
 	match op {
-		_ if noclobber => write.with(OpenFlags::EXCL),
+		_ if noclobbers(k, vp, cx, op, target) => write.with(OpenFlags::EXCL),
 		RedirKind::In => OpenFlags::READ,
 		RedirKind::Out | RedirKind::Clobber => write.with(OpenFlags::TRUNC),
 		RedirKind::Append | RedirKind::AppendErr => write.with(OpenFlags::APPEND),
 		RedirKind::OutErr => write.with(OpenFlags::TRUNC),
 		_ => write.with(OpenFlags::READ),
+	}
+}
+
+/// How the shell opens a redirection's target ([`open_into`]).
+struct Opening {
+	flags: OpenFlags,
+	/// Under `set -o noclobber`, the `stat` of an existing target that is
+	/// no regular file: the opened file must still be that file, and no
+	/// regular file.
+	was:   Option<Stat>,
+}
+
+/// [`open_flags`] for an open made here. Under `set -o noclobber` it is
+/// bash 5.3's `noclobber_open`: a `stat` first; an existing regular file
+/// is refused (printed); any other existing target (a directory, a FIFO, a
+/// device) opens without `O_TRUNC` or `O_EXCL`; and a name that leads
+/// nowhere opens exclusively, so a link there fails with `EEXIST`, which
+/// is the refusal too ([`open_into`]).
+fn shell_opening(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	op: RedirKind,
+	target: &BString,
+	line: u32,
+) -> Result<Opening, Halt> {
+	let flags = open_flags(k, vp, cx, op, target);
+	if !flags.contains(OpenFlags::EXCL) {
+		return Ok(Opening { flags, was: None });
+	}
+	let path = absolute(k, vp, target);
+	match super::command::command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
+		Err(key) => Err(Halt::Flow(Flow::Block(key))),
+		Ok(ProbeResult::Stat(Some(st))) if st.kind == StatKind::File => {
+			Err(fail(k, vp, cx, line, Diag::NoClobber { path: target.clone() }))
+		},
+		Ok(ProbeResult::Stat(Some(st))) => {
+			Ok(Opening { flags: OpenFlags::WRITE.with(OpenFlags::CREATE), was: Some(st) })
+		},
+		Ok(_) => Ok(Opening { flags, was: None }),
+	}
+}
+
+/// bash's check of a `noclobber` open of a target that was no regular file
+/// (`was`): the opened file is still no regular file, and the same file
+/// where both answers name it.
+fn still_nonregular(file: &dyn File, was: &Stat) -> bool {
+	match file.stat() {
+		Ok(now) => {
+			now.kind != StatKind::File
+				&& (now.ino == 0 || was.ino == 0 || (now.dev, now.ino) == (was.dev, was.ino))
+		},
+		Err(_) => file.kind() != FileKind::Regular,
 	}
 }
 
@@ -1182,7 +1252,7 @@ fn defer(
 /// Whether redirection `r` to `target` opens a FIFO for one direction only,
 /// the open that waits for the other end (`O_RDWR` never does). A stat the
 /// filesystem cannot answer at once counts as no.
-fn waits_on_fifo(cx: &mut Cx<'_>, vp: &Vproc, r: &RedirIr, target: &BString) -> bool {
+fn waits_on_fifo(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, r: &RedirIr, target: &BString) -> bool {
 	let one_way = matches!(
 		r.op,
 		RedirKind::In
@@ -1195,7 +1265,7 @@ fn waits_on_fifo(cx: &mut Cx<'_>, vp: &Vproc, r: &RedirIr, target: &BString) -> 
 	if !one_way || !childable(r) || dev_fd(target).is_some() {
 		return false;
 	}
-	let path = absolute(&vp.cwd, target);
+	let path = absolute(k, vp, target);
 	matches!(cx.host.fs().stat(BStr::new(&path), true), FsPoll::Ready(Ok(st)) if st.kind == StatKind::Fifo)
 }
 
@@ -1419,7 +1489,7 @@ fn child_open(
 	}
 	let diag = diag_prefix(k, cx, vp, line, target);
 	let umask = state::umask(cx.store, vp).unwrap_or(0o022);
-	Ok(ChildRedir::Open { fds, path: absolute(&vp.cwd, target), flags, mode: 0o666 & !umask, diag })
+	Ok(ChildRedir::Open { fds, path: absolute(k, vp, target), flags, mode: 0o666 & !umask, diag })
 }
 
 /// Print `d` and fail the redirection.
@@ -1554,11 +1624,15 @@ fn zsh_target_fd(
 	}
 }
 
-/// The flags zsh opens a file target with: `>` under `noclobber` refuses an
-/// existing regular file (unless empty with `clobberempty`; zsh
-/// `clobber_open`), `>>` under `noclobber` needs the file to exist unless
-/// `appendcreate`; `|`/`!` forms ignore both. `Err` is the refusal or a
-/// pending probe.
+/// The flags zsh opens a file target with, and whether the opened file must
+/// then pass [`zsh_may_clobber`] (`Some(clobberempty)`). `>` under
+/// `noclobber` is zsh's `clobber_open`. An existing regular file is refused
+/// (unless empty with `clobberempty`). A name that leads nowhere, or a
+/// directory, opens exclusively, so the open's error is zsh's (`EEXIST`
+/// for a link or a directory at the name, `EISDIR` for `dd/`). Any other
+/// target opens without `O_CREAT` or `O_TRUNC`, and is checked once open.
+/// `>>` under `noclobber` needs the file to exist unless `appendcreate`;
+/// `|`/`!` forms ignore both. `Err` is the refusal or a pending probe.
 fn zsh_flags(
 	k: &mut Kernel,
 	vp: &mut Vproc,
@@ -1566,30 +1640,33 @@ fn zsh_flags(
 	r: &RedirIr,
 	target: &BString,
 	line: u32,
-) -> Result<OpenFlags, Halt> {
+) -> Result<(OpenFlags, Option<bool>), Halt> {
 	let write = OpenFlags::WRITE.with(OpenFlags::CREATE);
 	let append = matches!(r.op, RedirKind::Append | RedirKind::AppendErr);
 	let output =
 		matches!(r.op, RedirKind::Out | RedirKind::Clobber | RedirKind::OutErr | RedirKind::DupOut);
 	if r.op == RedirKind::In {
-		return Ok(OpenFlags::READ);
+		return Ok((OpenFlags::READ, None));
 	}
 	if r.op == RedirKind::ReadWrite {
-		return Ok(OpenFlags::READ.with(write));
+		return Ok((OpenFlags::READ.with(write), None));
 	}
 	let clobber =
 		r.clobber || state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Clobber).unwrap_or(true);
 	if append {
 		let create = clobber
 			|| state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Appendcreate).unwrap_or(false);
-		return Ok(if create {
-			write.with(OpenFlags::APPEND)
-		} else {
-			OpenFlags::WRITE.with(OpenFlags::APPEND)
-		});
+		return Ok((
+			if create {
+				write.with(OpenFlags::APPEND)
+			} else {
+				OpenFlags::WRITE.with(OpenFlags::APPEND)
+			},
+			None,
+		));
 	}
 	if output && !clobber {
-		let path = absolute(&vp.cwd, target);
+		let path = absolute(k, vp, target);
 		let st = match super::command::command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
 			Err(key) => return Err(Halt::Flow(Flow::Block(key))),
 			Ok(ProbeResult::Stat(st)) => st,
@@ -1597,15 +1674,40 @@ fn zsh_flags(
 		};
 		let empty_ok =
 			state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Clobberempty).unwrap_or(false);
-		if let Some(st) = st
-			&& st.kind == StatKind::File
-			&& !(empty_ok && st.size == 0)
-		{
-			let d = zsh_msg(format!("file exists: {}", target.as_bstr()));
-			return Err(fail(k, vp, cx, line, d));
+		match st {
+			Some(st) if st.kind == StatKind::File && !(empty_ok && st.size == 0) => {
+				let d = zsh_msg(format!("file exists: {}", target.as_bstr()));
+				return Err(fail(k, vp, cx, line, d));
+			},
+			None => return Ok((write.with(OpenFlags::EXCL), None)),
+			Some(st) if st.kind == StatKind::Dir => return Ok((write.with(OpenFlags::EXCL), None)),
+			Some(_) => return Ok((OpenFlags::WRITE, Some(empty_ok))),
 		}
 	}
-	Ok(write.with(OpenFlags::TRUNC))
+	Ok((write.with(OpenFlags::TRUNC), None))
+}
+
+/// zsh's `clobber_open` check of its second open under `noclobber`: the
+/// file is no regular file, or an empty one where `clobberempty`
+/// (`empty_ok`) allows it. A failed `fstat` refuses it, as in zsh. A file
+/// with no host metadata (`Unsupported`) tells its kind, and its size by a
+/// seek to its end.
+fn zsh_may_clobber(file: &mut dyn File, empty_ok: bool) -> bool {
+	let (regular, size) = match file.stat() {
+		Ok(st) => (st.kind == StatKind::File, Some(st.size)),
+		Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+			(file.kind() == FileKind::Regular, None)
+		},
+		Err(_) => return false,
+	};
+	if !regular {
+		return true;
+	}
+	empty_ok
+		&& match size {
+			Some(n) => n == 0,
+			None => file.seek(SeekFrom::End(0)).is_ok_and(|n| n == 0),
+		}
 }
 
 /// `/dev/tty` in a vproc whose session has a terminal of its own (a `zpty`
@@ -1620,13 +1722,16 @@ fn session_tty(vp: &Vproc, path: &[u8]) -> Option<FdRef> {
 }
 
 /// Open `path` with `flags` (pollable) for a zsh redirection; a failure is
-/// zsh's `ERRNO: path`.
+/// zsh's `ERRNO: path`. With `check` ([`zsh_flags`]), a file that fails
+/// [`zsh_may_clobber`] once open is closed and refused (`file exists`), and
+/// so is a failed open: zsh's `clobber_open` then gives the error of its
+/// first, exclusive open of the name, which exists (`EEXIST`).
 fn zsh_open(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	path: &BString,
-	flags: OpenFlags,
+	(flags, check): (OpenFlags, Option<bool>),
 	line: u32,
 ) -> Result<FdRef, Halt> {
 	if let Some(h) = session_tty(vp, path) {
@@ -1643,7 +1748,7 @@ fn zsh_open(
 				fail(k, vp, cx, line, d)
 			});
 	}
-	let abs = absolute(&vp.cwd, path);
+	let abs = absolute(k, vp, path);
 	let umask = state::umask(cx.store, vp).unwrap_or(0o022);
 	let mut tcx = Context::from_waker(&k.waker);
 	let res = match io(vp).redir.opening.as_mut() {
@@ -1661,13 +1766,23 @@ fn zsh_open(
 	};
 	match res {
 		Poll::Pending => Err(Halt::Flow(Flow::Block(WaitKey::Fs { op: FsOp::Open, path: abs }))),
-		Poll::Ready(Ok(file)) => {
+		Poll::Ready(Ok(mut file)) => {
 			io(vp).redir.opening = None;
+			if let Some(empty_ok) = check
+				&& !zsh_may_clobber(&mut *file, empty_ok)
+			{
+				let d = zsh_msg(format!("file exists: {}", path.as_bstr()));
+				return Err(fail(k, vp, cx, line, d));
+			}
 			Ok(FdRef::open(file, FdOrigin::Host))
 		},
 		Poll::Ready(Err(err)) => {
 			io(vp).redir.opening = None;
-			let d = zsh_msg(format!("{}: {}", zsh_errno(&err), path.as_bstr()));
+			let d = if check.is_some() {
+				zsh_msg(format!("file exists: {}", path.as_bstr()))
+			} else {
+				zsh_msg(format!("{}: {}", zsh_errno(&err), path.as_bstr()))
+			};
 			Err(fail(k, vp, cx, line, d))
 		},
 	}
@@ -2288,9 +2403,10 @@ fn open_into(
 	cx: &mut Cx<'_>,
 	fds: &[i32],
 	path: &BString,
-	flags: OpenFlags,
+	opening: Opening,
 	line: u32,
 ) -> Result<(), Halt> {
+	let Opening { flags, was } = opening;
 	if let Some(h) = session_tty(vp, path) {
 		for &fd in fds {
 			set_fd(vp, fd, Some(h.clone()));
@@ -2310,7 +2426,7 @@ fn open_into(
 		}
 		return Ok(());
 	}
-	let abs = absolute(&vp.cwd, path);
+	let abs = absolute(k, vp, path);
 	// The vproc's own `umask` (a subshell's applies to its redirections).
 	let umask = state::umask(cx.store, vp).unwrap_or(0o022);
 	let mut tcx = Context::from_waker(&k.waker);
@@ -2331,6 +2447,14 @@ fn open_into(
 		Poll::Pending => Err(Halt::Flow(Flow::Block(WaitKey::Fs { op: FsOp::Open, path: abs }))),
 		Poll::Ready(Ok(file)) => {
 			io(vp).redir.opening = None;
+			// bash's `noclobber_open`: a file swapped in for the target since
+			// the look is refused.
+			if let Some(was) = &was
+				&& !still_nonregular(&*file, was)
+			{
+				k.diag(cx, vp, line, Diag::NoClobber { path: path.clone() });
+				return Err(Halt::Failed);
+			}
 			let h = FdRef::open(file, FdOrigin::Host);
 			for &fd in fds {
 				set_fd(vp, fd, Some(h.clone()));
@@ -2348,6 +2472,84 @@ fn open_into(
 			k.diag(cx, vp, line, d);
 			Err(Halt::Failed)
 		},
+	}
+}
+
+/// zsh's check of its second `noclobber` open ([`zsh_may_clobber`]),
+/// which only a file swapped in between the look and the open reaches.
+#[cfg(test)]
+mod zsh_clobber_tests {
+	use super::*;
+	use crate::{bash::Fs, testkit::MemFs};
+
+	fn opened(fs: &mut MemFs, path: &str) -> Box<dyn File> {
+		match fs.open(BStr::new(path), OpenFlags::WRITE, 0) {
+			FsPoll::Ready(res) => res.expect("opens"),
+			FsPoll::Pending(_) => panic!("the open answers at once"),
+		}
+	}
+
+	#[test]
+	fn zsh_refuses_a_regular_file_found_by_its_second_open() {
+		let mut fs = MemFs::new();
+		fs.add_file("/tmp/full", b"F", 0o644);
+		fs.add_file("/tmp/empty", b"", 0o644);
+		fs.add_file("/tmp/ff", b"", 0o010_644);
+		assert!(!zsh_may_clobber(&mut *opened(&mut fs, "/tmp/full"), false));
+		assert!(!zsh_may_clobber(&mut *opened(&mut fs, "/tmp/full"), true));
+		assert!(!zsh_may_clobber(&mut *opened(&mut fs, "/tmp/empty"), false));
+		// Control: an empty file under `clobberempty`, a FIFO, `/dev/null`.
+		assert!(zsh_may_clobber(&mut *opened(&mut fs, "/tmp/empty"), true));
+		assert!(zsh_may_clobber(&mut *opened(&mut fs, "/tmp/ff"), false));
+		assert!(zsh_may_clobber(&mut *opened(&mut fs, "/dev/null"), false));
+	}
+
+	/// A file whose `fstat` fails (`EIO`) though its kind says a device.
+	struct NoStat;
+
+	impl File for NoStat {
+		fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<std::io::Result<usize>> {
+			Poll::Ready(Ok(0))
+		}
+
+		fn poll_write(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+			Poll::Ready(Ok(buf.len()))
+		}
+
+		fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+			Ok(0)
+		}
+
+		fn kind(&self) -> FileKind {
+			FileKind::Device
+		}
+
+		fn os_handle(&self) -> Option<crate::bash::OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> std::io::Result<Box<dyn File>> {
+			Ok(Box::new(Self))
+		}
+
+		fn stat(&self) -> std::io::Result<crate::bash::Stat> {
+			Err(std::io::Error::other("Input/output error"))
+		}
+	}
+
+	/// zsh closes its second open when `fstat` fails, whatever the file is.
+	/// Control: a device with no host metadata (`Unsupported`) is taken by
+	/// its kind.
+	#[test]
+	fn zsh_refuses_a_second_open_whose_fstat_fails() {
+		assert!(!zsh_may_clobber(&mut NoStat, false));
+		assert!(!zsh_may_clobber(&mut NoStat, true));
+		let mut fs = MemFs::new();
+		assert!(zsh_may_clobber(&mut *opened(&mut fs, "/dev/null"), false));
 	}
 }
 

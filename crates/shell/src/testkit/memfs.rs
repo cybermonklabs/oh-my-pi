@@ -6,6 +6,7 @@
 //! no engine path expects a synchronous filesystem answer.
 
 use std::{
+	borrow::Cow,
 	collections::{BTreeMap, VecDeque},
 	io,
 	sync::{
@@ -72,11 +73,64 @@ enum Node {
 	},
 	/// `/dev/null`: reads end of file, writes are discarded.
 	Null,
+	/// A FIFO ([`MemFs::add_file`] with `S_IFIFO`): what is written is read
+	/// once, in order, through any open of it.
+	Fifo {
+		pipe: Arc<Pipe>,
+		mode: u32,
+	},
 	/// A symbolic link (followed by every operation but `lstat` and
 	/// `readlink`); a relative target is relative to the link's directory.
 	Link {
 		target: BString,
 	},
+}
+
+/// The file-type bits of a `mode` (`S_IFMT`) and a FIFO's (`S_IFIFO`).
+const S_IFMT: u32 = 0o170_000;
+const S_IFIFO: u32 = 0o010_000;
+
+/// A FIFO's contents in transit ([`Node::Fifo`]).
+#[derive(Debug, Default)]
+struct Pipe(Mutex<PipeState>);
+
+/// A FIFO's state. A session runs from the open of a writer when none is
+/// open to the close of the last one. A read end takes part in one session:
+/// the one running when it opens, else one that ended before any reader
+/// opened (on Linux its writer would have waited for this reader), else the
+/// next. Until its session starts it reads nothing (on Linux its open would
+/// still wait); it reads end of file once its session has ended and the
+/// bytes are read.
+#[derive(Debug, Default)]
+struct PipeState {
+	/// Written and not read yet.
+	buf:     VecDeque<u8>,
+	/// Opens for writing still open.
+	writers: usize,
+	/// Opens for reading still open.
+	readers: usize,
+	/// The number of sessions started so far: the current or last one.
+	session: u64,
+	/// The last session that ended (0: none).
+	ended:   u64,
+	/// The last session a read end took part in (0: none).
+	read:    u64,
+	/// Reads waiting for bytes or for their session to end.
+	waiting: Vec<Waker>,
+}
+
+impl PipeState {
+	fn wake(&mut self) {
+		for w in self.waiting.drain(..) {
+			w.wake();
+		}
+	}
+
+	fn wait(&mut self, w: &Waker) {
+		if !self.waiting.iter().any(|x| x.will_wake(w)) {
+			self.waiting.push(w.clone());
+		}
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -147,16 +201,24 @@ impl MemFs {
 		self
 	}
 
-	/// Create a file (and its parent directories).
+	/// Create a file (and its parent directories). `path` is the file's
+	/// key: absolute, without `.`, `..` or empty components, and without
+	/// a symbolic link on the way. A `mode` with the file type `S_IFIFO`
+	/// (`0o010000`, as `mknod(2)` takes it) makes a FIFO holding `contents`.
 	pub fn add_file(&self, path: &str, contents: &[u8], mode: u32) {
 		self.add_parents(path);
-		self.nodes.lock().insert(BString::from(path), Node::File {
-			data: Arc::new(Mutex::new(contents.to_vec())),
-			mode,
-		});
+		let node = if mode & S_IFMT == S_IFIFO {
+			let pipe = Pipe::default();
+			pipe.0.lock().buf.extend(contents);
+			Node::Fifo { pipe: Arc::new(pipe), mode: mode & 0o7777 }
+		} else {
+			Node::File { data: Arc::new(Mutex::new(contents.to_vec())), mode }
+		};
+		self.nodes.lock().insert(BString::from(path), node);
 	}
 
-	/// Create a directory (and its parents).
+	/// Create a directory (and its parents); `path` as for
+	/// [`MemFs::add_file`].
 	pub fn add_dir(&self, path: &str) {
 		self.add_parents(path);
 		self
@@ -190,10 +252,11 @@ impl MemFs {
 		}
 	}
 
-	/// Contents of a file.
+	/// Contents of the file `path` names, looked up as [`Fs::open`] looks
+	/// it up.
 	pub fn read(&self, path: &str) -> Option<Vec<u8>> {
-		match self.nodes.lock().get(path.as_bytes()) {
-			Some(Node::File { data, .. }) => Some(data.lock().clone()),
+		match self.entry(path.as_bytes(), Follow::Always) {
+			Ok((_, Node::File { data, .. })) => Some(data.lock().clone()),
 			_ => None,
 		}
 	}
@@ -246,61 +309,88 @@ impl MemFs {
 		FsPoll::Pending(Box::new(Delayed::start(res, delay)))
 	}
 
+	/// The node `path` names, and its key ([`lookup`]): a path ending in
+	/// `/` names a directory or nothing.
+	fn entry(&self, path: &[u8], follow: Follow) -> io::Result<(BString, Node)> {
+		let nodes = self.nodes.lock();
+		let found = lookup(&nodes, path, follow)?;
+		match nodes.get(found.key.as_slice()) {
+			Some(node) if found.slash && !matches!(node, Node::Dir { .. }) => {
+				Err(io::ErrorKind::NotADirectory.into())
+			},
+			Some(node) => Ok((found.key, node.clone())),
+			None => Err(io::ErrorKind::NotFound.into()),
+		}
+	}
+
 	/// The node at `path`, following symbolic links.
 	fn node(&self, path: &[u8]) -> io::Result<Node> {
-		let path = self.resolve_links(path);
-		self.lnode(&path)
+		self.entry(path, Follow::Always).map(|(_, node)| node)
 	}
 
-	/// The node at `path` itself.
+	/// The node at `path` itself (a symbolic link there is not followed).
 	fn lnode(&self, path: &[u8]) -> io::Result<Node> {
-		self
-			.nodes
-			.lock()
-			.get(trim(path))
-			.cloned()
-			.ok_or_else(|| io::ErrorKind::NotFound.into())
-	}
-
-	/// `path` with symbolic links at its end followed (at most 40, as
-	/// `SYMLOOP_MAX`).
-	fn resolve_links(&self, path: &[u8]) -> BString {
-		let mut path = BString::from(trim(path));
-		let nodes = self.nodes.lock();
-		for _ in 0..40 {
-			match nodes.get(path.as_slice()) {
-				Some(Node::Link { target }) => path = link_target(&path, target),
-				_ => break,
-			}
-		}
-		path
+		self.entry(path, Follow::Slash).map(|(_, node)| node)
 	}
 
 	/// The node at `path` with `f` applied to it (following links).
 	fn update(&self, path: &[u8], f: impl FnOnce(&mut Node) -> io::Result<()>) -> io::Result<()> {
-		let path = self.resolve_links(path);
-		match self.nodes.lock().get_mut(path.as_slice()) {
+		let mut nodes = self.nodes.lock();
+		let found = lookup(&nodes, path, Follow::Always)?;
+		match nodes.get_mut(found.key.as_slice()) {
+			Some(node) if found.slash && !matches!(node, Node::Dir { .. }) => {
+				Err(io::ErrorKind::NotADirectory.into())
+			},
 			Some(node) => f(node),
 			None => Err(io::ErrorKind::NotFound.into()),
 		}
 	}
 
 	fn open_now(&self, path: &[u8], flags: OpenFlags, mode: u32) -> io::Result<Box<dyn File>> {
-		let resolved = self.resolve_links(path);
-		let path = resolved.as_slice();
 		let mut nodes = self.nodes.lock();
+		// `open("name/", O_CREAT)` is `EISDIR` whatever the name is, once
+		// the directories before it lead somewhere (Linux): a link there is
+		// not followed.
+		if flags.contains(OpenFlags::CREATE) && lookup(&nodes, path, Follow::Never)?.slash {
+			return Err(io::ErrorKind::IsADirectory.into());
+		}
+		// `O_EXCL` fails on a link at the path, wherever it points (POSIX).
+		let follow = if flags.contains(OpenFlags::EXCL) {
+			Follow::Never
+		} else {
+			Follow::Always
+		};
+		let found = lookup(&nodes, path, follow)?;
+		let path = found.key.as_slice();
 		let data = match nodes.get(path) {
+			// A last link whose target ends in `/` (Linux).
+			_ if found.slash && flags.contains(OpenFlags::CREATE) => {
+				return Err(io::ErrorKind::IsADirectory.into());
+			},
+			// `O_EXCL` and a name taken, whatever it is (Linux checks it
+			// before a directory's `EISDIR`).
+			Some(_) if flags.contains(OpenFlags::EXCL) => {
+				return Err(io::ErrorKind::AlreadyExists.into());
+			},
 			Some(Node::Dir { .. }) if flags.contains(OpenFlags::WRITE) => {
 				return Err(io::ErrorKind::IsADirectory.into());
 			},
 			Some(Node::Dir { .. }) => Arc::new(Mutex::new(Vec::new())),
+			Some(_) if found.slash => return Err(io::ErrorKind::NotADirectory.into()),
 			Some(Node::Null) => return Ok(Box::new(NullFile)),
+			// `O_CREAT` and `O_TRUNC` do nothing to a FIFO.
+			// An open for a direction the owner's mode bits do not allow is
+			// refused, as for its owner who is not root.
+			Some(Node::Fifo { pipe, mode }) => {
+				let (read, write) = (flags.contains(OpenFlags::READ), flags.contains(OpenFlags::WRITE));
+				if (read && mode & 0o400 == 0) || (write && mode & 0o200 == 0) {
+					return Err(io::ErrorKind::PermissionDenied.into());
+				}
+				return Ok(Box::new(FifoFile::open(Arc::clone(pipe), read, write)));
+			},
 			// A link loop.
 			Some(Node::Link { .. }) => {
 				return Err(io::Error::other("Too many levels of symbolic links"));
-			},
-			Some(Node::File { .. }) if flags.contains(OpenFlags::EXCL) => {
-				return Err(io::ErrorKind::AlreadyExists.into());
 			},
 			Some(Node::File { data, .. }) => Arc::clone(data),
 			None if flags.contains(OpenFlags::CREATE) => {
@@ -333,9 +423,238 @@ impl MemFs {
 	}
 }
 
-/// Where the link at `link` holding `target` points: `target` itself when
-/// absolute, else `target` under the link's directory with `.` and `..`
-/// resolved lexically.
+/// How a path's last component is spelled: POSIX gives `.`, `..` and the
+/// root no entry that a call could make, remove or rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Last {
+	/// A name (and every path [`lookup`] takes as spelled).
+	Name,
+	/// `.`
+	Dot,
+	/// `..`
+	DotDot,
+	/// No component: `/`.
+	Root,
+}
+
+/// What [`lookup`] does with a symbolic link as the last component; every
+/// link before it is followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Follow {
+	/// Follow it (`open`, `stat`, `access`, `chmod`, a `cd` target).
+	Always,
+	/// Follow it only when `/` ends the path (`lstat`, `readlink`, the
+	/// `from` of `link`).
+	Slash,
+	/// Never: the call makes, removes or renames the name itself (`mkdir`,
+	/// `rmdir`, `unlink`, `rename`, `symlink`, the `to` of `link`).
+	Never,
+}
+
+/// Where a path leads ([`lookup`]).
+struct Found {
+	/// The key of the node the path names, or would name once made: the
+	/// physical path.
+	key:   BString,
+	last:  Last,
+	/// `/` ends the path: its last component must be a directory.
+	slash: bool,
+}
+
+/// `path` resolved as POSIX path lookup resolves it, on `nodes`. An empty
+/// or `.` component names the directory reached so far and `..` its
+/// physical parent (the root's is the root). A symbolic link before the
+/// last component, and the last as `follow` says, continues the walk at its
+/// target: from its root when the target has one ([`root_of`]), else from
+/// the link's directory (at most 40 links, `SYMLOOP_MAX`). A component
+/// before the last must be a directory.
+///
+/// The root is `/`, a Windows drive (`C:/…`, key `C:`) or a UNC share
+/// (`//srv/share/…`). In a path with a Windows root `\` is `/` too, and so
+/// it is in a link target met on the way, whose own drive or UNC root is
+/// its root; under `/` a link target is rooted only by a leading `/` (on
+/// Linux `C:/x` is a relative name). A verbatim drive or UNC path
+/// (`\\?\C:\x`, `\\?\UNC\srv\share\x`), also as a link target met under a
+/// Windows root, names what its plain spelling names, and one with a `.` or
+/// `..` component nothing ([`plain_verbatim`]); under `/` such a target is
+/// a name like any other. A path with no root (the
+/// empty path, a relative name, a URL) is looked up as spelled: its key is
+/// the path without a trailing `/`, with a link at its end followed
+/// through [`link_target`].
+fn lookup(nodes: &BTreeMap<BString, Node>, path: &[u8], follow: Follow) -> io::Result<Found> {
+	let plain = plain_verbatim(path)?;
+	let path = &*plain;
+	let windows = matches!(path, [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+		|| matches!(path, [b'\\' | b'/', b'\\' | b'/', c, ..] if !matches!(c, b'\\' | b'/'));
+	let spelled;
+	let path = if windows && path.contains(&b'\\') {
+		spelled = path.replace(b"\\", b"/");
+		spelled.as_slice()
+	} else {
+		path
+	};
+	let Some((root, rest)) = root_of(path) else {
+		let mut key = BString::from(trim(path));
+		if follow == Follow::Always {
+			for _ in 0..40 {
+				match nodes.get(key.as_slice()) {
+					Some(Node::Link { target }) => key = link_target(&key, target),
+					_ => break,
+				}
+			}
+		}
+		return Ok(Found { key, last: Last::Name, slash: false });
+	};
+	let mut slash = rest.ends_with(b"/") && rest.iter().any(|&c| c != b'/');
+	// The components still to walk, the next one last.
+	let mut todo: Vec<Cow<'_, [u8]>> = components(rest).rev().map(Cow::Borrowed).collect();
+	let mut root = root;
+	let mut key = root.clone();
+	let mut last = Last::Root;
+	let mut links = 0;
+	while let Some(part) = todo.pop() {
+		let end = todo.is_empty();
+		match &*part {
+			b"." => last = Last::Dot,
+			b".." => {
+				let up = parent(&key).len().max(root.len());
+				key.truncate(up);
+				last = Last::DotDot;
+			},
+			name => {
+				let mut next = key.clone();
+				if next.as_slice() != b"/" {
+					next.push(b'/');
+				}
+				next.extend_from_slice(name);
+				last = Last::Name;
+				match nodes.get(next.as_slice()) {
+					Some(Node::Link { target })
+						if !end || follow == Follow::Always || (slash && follow == Follow::Slash) =>
+					{
+						links += 1;
+						if links > 40 {
+							return Err(io::Error::other("Too many levels of symbolic links"));
+						}
+						if target.is_empty() {
+							return Err(io::ErrorKind::NotFound.into());
+						}
+						// The root the link sits under says how its target reads,
+						// not the root the path started at: a link under `/`
+						// reached from a drive (through a link to `/…`) has a
+						// POSIX target.
+						let windows = root.as_slice() != b"/";
+						let spelled;
+						let target = if windows {
+							plain_verbatim(target)?
+						} else {
+							Cow::Borrowed(target.as_slice())
+						};
+						let target = if windows && target.contains(&b'\\') {
+							spelled = target.replace(b"\\", b"/");
+							spelled.as_slice()
+						} else {
+							&*target
+						};
+						let top = if windows {
+							root_of(target)
+						} else {
+							target
+								.starts_with(b"/")
+								.then(|| (BString::from("/"), target))
+						};
+						let rel = match top {
+							Some((top, rest)) => {
+								root = top;
+								key = root.clone();
+								last = Last::Root;
+								rest
+							},
+							None => target,
+						};
+						// A target ending in `/` names a directory: for the
+						// last link, as a path ending in `/` does; before it, a
+						// `.` after the target.
+						if rel.ends_with(b"/") {
+							if end {
+								slash = true;
+							} else {
+								todo.push(Cow::Borrowed(&b"."[..]));
+							}
+						}
+						todo.extend(components(rel).rev().map(|c| Cow::Owned(c.to_vec())));
+					},
+					Some(Node::Dir { .. }) => key = next,
+					Some(_) if !end => return Err(io::ErrorKind::NotADirectory.into()),
+					None if !end => return Err(io::ErrorKind::NotFound.into()),
+					Some(_) | None => key = next,
+				}
+			},
+		}
+	}
+	Ok(Found { key, last, slash })
+}
+
+/// The components of `path`, empty ones dropped.
+fn components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+	path.split(|&c| c == b'/').filter(|p| !p.is_empty())
+}
+
+/// The plain spelling of a verbatim drive or UNC path: `\\?\C:\x` is
+/// `C:\x`, `\\?\UNC\srv\share\x` is `\\srv\share\x` (so is `\\?\UNC/…`,
+/// as Rust's path parser, and so the engine, reads it; Windows itself takes
+/// only `\` in a verbatim path). Any other path as it is. A verbatim one
+/// with a `.` or `..` component names nothing: Windows passes them on as
+/// names there, which no file system takes.
+fn plain_verbatim(path: &[u8]) -> io::Result<Cow<'_, [u8]>> {
+	let Some(rest) = path.strip_prefix(br"\\?\") else {
+		return Ok(Cow::Borrowed(path));
+	};
+	let plain = match rest {
+		[b'U', b'N', b'C', b'\\' | b'/', unc @ ..] => Cow::Owned([br"\\".as_slice(), unc].concat()),
+		[d, b':', b'\\', ..] if d.is_ascii_alphabetic() => Cow::Borrowed(rest),
+		_ => return Ok(Cow::Borrowed(path)),
+	};
+	if plain
+		.split(|&c| matches!(c, b'\\' | b'/'))
+		.any(|c| c == b"." || c == b"..")
+	{
+		return Err(io::ErrorKind::NotFound.into());
+	}
+	Ok(plain)
+}
+
+/// The root `path` starts from, as a key, and the rest of `path`: `/`; a
+/// Windows drive (`C:` for `C:/…`); a UNC share (`//srv/share` for
+/// `//srv/share/…`, exactly two slashes first). `None`: no root.
+fn root_of(path: &[u8]) -> Option<(BString, &[u8])> {
+	match path {
+		[b'/', b'/', c, ..] if *c != b'/' => {
+			// `//srv/share`: the first two components.
+			let mut end = 2;
+			for _ in 0..2 {
+				end += path[end..]
+					.iter()
+					.position(|&c| c != b'/')
+					.unwrap_or(path.len() - end);
+				end += path[end..]
+					.iter()
+					.position(|&c| c == b'/')
+					.unwrap_or(path.len() - end);
+			}
+			Some((BString::from(trim(&path[..end])), &path[end..]))
+		},
+		[b'/', ..] => Some((BString::from("/"), path)),
+		[d, b':', b'/', ..] if d.is_ascii_alphabetic() => {
+			Some((BString::from(&path[..2]), &path[2..]))
+		},
+		_ => None,
+	}
+}
+
+/// Where the link at `link` holding `target` points, for a path [`lookup`]
+/// takes as spelled: `target` itself when absolute, else `target` under the
+/// link's directory with `.` and `..` resolved lexically.
 fn link_target(link: &[u8], target: &[u8]) -> BString {
 	if target.starts_with(b"/") {
 		return BString::from(trim(target));
@@ -357,6 +676,12 @@ fn link_target(link: &[u8], target: &[u8]) -> BString {
 	let mut out = BString::from("/");
 	out.extend_from_slice(&parts.join(&b'/'));
 	out
+}
+
+/// `EBUSY`, which [`io::ErrorKind`] names without a `strerror` text
+/// (`diag::strerror` prints the message).
+fn busy() -> io::Error {
+	io::Error::new(io::ErrorKind::ResourceBusy, "Device or resource busy")
 }
 
 /// Whether anything lives under the directory `dir`.
@@ -569,11 +894,151 @@ impl File for NullFile {
 	}
 }
 
+/// An open FIFO ([`Node::Fifo`]). A read of an empty FIFO waits until a
+/// writer writes, or until the read end's session ([`PipeState`]) ends (then
+/// it is end of file). Opens never wait. A read of a write-only end, or a
+/// write to a read-only one, is `EBADF`, as on Linux.
+struct FifoFile {
+	pipe:    Arc<Pipe>,
+	read:    bool,
+	write:   bool,
+	/// The session a read end takes part in.
+	session: u64,
+}
+
+impl FifoFile {
+	fn open(pipe: Arc<Pipe>, read: bool, write: bool) -> Self {
+		let mut st = pipe.0.lock();
+		if write {
+			if st.writers == 0 {
+				st.session += 1;
+				if st.readers > 0 {
+					st.read = st.session;
+				}
+				// Read ends waiting for this session may read now.
+				st.wake();
+			}
+			st.writers += 1;
+		}
+		let session = if st.writers > 0 || (st.ended == st.session && st.read < st.session) {
+			st.session
+		} else {
+			st.session + 1
+		};
+		if read {
+			st.readers += 1;
+			if session == st.session {
+				st.read = session;
+			}
+		}
+		drop(st);
+		Self { pipe, read, write, session }
+	}
+}
+
+impl Drop for FifoFile {
+	fn drop(&mut self) {
+		let mut st = self.pipe.0.lock();
+		if self.read {
+			st.readers -= 1;
+		}
+		if self.write {
+			st.writers -= 1;
+			if st.writers == 0 {
+				st.ended = st.session;
+				st.wake();
+			}
+		}
+		// Once no end of a session a reader took part in is open, what it
+		// left unread is gone, as on Linux.
+		if st.readers == 0 && st.writers == 0 && st.read == st.session {
+			st.buf.clear();
+		}
+	}
+}
+
+/// `EBADF`: the end is not open for that direction (the engine's readiness
+/// probes take it as a file open the other way).
+#[cfg(unix)]
+fn bad_fd() -> io::Error {
+	io::Error::from_raw_os_error(libc::EBADF)
+}
+
+/// `Unsupported` where there is no errno: the engine's readiness probes take
+/// it as a file open the other way.
+#[cfg(not(unix))]
+fn bad_fd() -> io::Error {
+	io::Error::new(io::ErrorKind::Unsupported, "Bad file descriptor")
+}
+
+impl File for FifoFile {
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		if !self.read {
+			return Poll::Ready(Err(bad_fd()));
+		}
+		let mut st = self.pipe.0.lock();
+		if st.buf.is_empty() && st.writers == 0 && st.ended >= self.session {
+			return Poll::Ready(Ok(0));
+		}
+		// Until its session starts a read end reads nothing, not even bytes
+		// an older reader left: on Linux its open would still be waiting.
+		if st.buf.is_empty() || self.session > st.session {
+			st.wait(cx.waker());
+			return Poll::Pending;
+		}
+		let n = buf.len().min(st.buf.len());
+		for (to, from) in buf.iter_mut().zip(st.buf.drain(..n)) {
+			*to = from;
+		}
+		Poll::Ready(Ok(n))
+	}
+
+	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+		if !self.write {
+			return Poll::Ready(Err(bad_fd()));
+		}
+		let mut st = self.pipe.0.lock();
+		// Every reader of the session has gone: `EPIPE`, as on Linux.
+		if st.readers == 0 && st.read == st.session {
+			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+		}
+		st.buf.extend(buf);
+		st.wake();
+		Poll::Ready(Ok(buf.len()))
+	}
+
+	fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Poll::Ready(Ok(()))
+	}
+
+	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+		Err(io::Error::new(io::ErrorKind::NotSeekable, "Illegal seek"))
+	}
+
+	fn kind(&self) -> FileKind {
+		FileKind::Pipe
+	}
+
+	fn os_handle(&self) -> Option<OsHandle> {
+		None
+	}
+
+	fn dup(&self) -> io::Result<Box<dyn File>> {
+		// The same open file: one more end in the same session.
+		let mut st = self.pipe.0.lock();
+		st.readers += usize::from(self.read);
+		st.writers += usize::from(self.write);
+		drop(st);
+		Ok(Box::new(Self { pipe: Arc::clone(&self.pipe), ..*self }))
+	}
+}
+
 fn stat_of(node: &Node) -> Stat {
 	let (kind, mode, size) = match node {
 		Node::File { data, mode } => (StatKind::File, *mode, data.lock().len() as u64),
 		Node::Dir { mode } => (StatKind::Dir, *mode, 0),
 		Node::Null => (StatKind::CharDev, 0o666, 0),
+		Node::Fifo { pipe, mode } => (StatKind::Fifo, *mode, pipe.0.lock().buf.len() as u64),
 		Node::Link { target } => (StatKind::Symlink, 0o755, target.len() as u64),
 	};
 	Stat {
@@ -615,6 +1080,7 @@ impl Fs for MemFs {
 			let bits = match n {
 				Node::File { mode, .. } | Node::Dir { mode } => mode,
 				Node::Null => 0o666,
+				Node::Fifo { mode, .. } => mode,
 				Node::Link { .. } => 0,
 			};
 			let need = [(Access::READ, 0o444), (Access::WRITE, 0o222), (Access::EXEC, 0o111)];
@@ -631,10 +1097,9 @@ impl Fs for MemFs {
 	}
 
 	fn read_dir(&mut self, path: &BStr) -> FsPoll<Box<dyn DirIter>> {
-		let dir = trim(path);
-		let res = match self.node(dir) {
-			Ok(Node::Dir { .. }) => {
-				let mut prefix = BString::from(dir);
+		let res = match self.entry(path, Follow::Always) {
+			Ok((dir, Node::Dir { .. })) => {
+				let mut prefix = dir;
 				if !prefix.ends_with(b"/") {
 					prefix.push(b'/');
 				}
@@ -650,7 +1115,7 @@ impl Fs for MemFs {
 					.collect();
 				Ok(Box::new(MemDir(entries)) as Box<dyn DirIter>)
 			},
-			Ok(Node::File { .. } | Node::Null | Node::Link { .. }) => {
+			Ok((_, Node::File { .. } | Node::Null | Node::Fifo { .. } | Node::Link { .. })) => {
 				Err(io::ErrorKind::NotADirectory.into())
 			},
 			Err(e) => Err(e),
@@ -668,7 +1133,31 @@ impl Fs for MemFs {
 	}
 
 	fn realpath(&mut self, path: &BStr) -> FsPoll<BString> {
-		let res = self.node(path).map(|_| BString::from(trim(path)));
+		let res = self.entry(path, Follow::Always).map(|(mut key, _)| {
+			// A drive's root is keyed `C:`, which names the drive's working
+			// directory as a path: its real path is `C:/`.
+			if matches!(key.as_slice(), [d, b':'] if d.is_ascii_alphabetic()) {
+				key.push(b'/');
+			}
+			// Windows' real path is verbatim (`\\?\C:\x`), and its plain
+			// spelling names the same file but where a component is one
+			// Windows rewrites in a plain path (`t.`; `plain_windows_path`):
+			// there the answer stays verbatim, as Windows gives it.
+			let verbatim = match key.as_slice() {
+				[d, b':', b'/', ..] if d.is_ascii_alphabetic() => {
+					Some([br"\\?\".as_slice(), key.as_slice()].concat())
+				},
+				[b'/', b'/', rest @ ..] => Some([br"\\?\UNC\".as_slice(), rest].concat()),
+				_ => None,
+			}
+			.map(|v| v.replace(b"/", b"\\"));
+			match verbatim {
+				Some(v) if matches!(crate::bash::fs::plain_windows_path(&v), Cow::Borrowed(_)) => {
+					v.into()
+				},
+				_ => key,
+			}
+		});
 		self.answer(res)
 	}
 
@@ -682,7 +1171,7 @@ impl Fs for MemFs {
 	fn chdir_check(&mut self, path: &BStr) -> FsPoll<()> {
 		let res = match self.node(path) {
 			Ok(Node::Dir { .. }) => Ok(()),
-			Ok(Node::File { .. } | Node::Null | Node::Link { .. }) => {
+			Ok(Node::File { .. } | Node::Null | Node::Fifo { .. } | Node::Link { .. }) => {
 				Err(io::ErrorKind::NotADirectory.into())
 			},
 			Err(e) => Err(e),
@@ -693,24 +1182,45 @@ impl Fs for MemFs {
 	fn unlink(&mut self, path: &BStr) -> FsPoll<()> {
 		let res = {
 			let mut nodes = self.nodes.lock();
-			match nodes.get(trim(path)) {
-				Some(Node::Dir { .. }) => Err(io::ErrorKind::IsADirectory.into()),
-				Some(_) => {
-					nodes.remove(trim(path));
-					Ok(())
+			match lookup(&nodes, path, Follow::Never) {
+				Err(e) => Err(e),
+				// `unlink("dir/.")`: Linux's `EISDIR`.
+				Ok(found) if found.last != Last::Name => Err(io::ErrorKind::IsADirectory.into()),
+				Ok(found) => match nodes.get(found.key.as_slice()) {
+					Some(Node::Dir { .. }) => Err(io::ErrorKind::IsADirectory.into()),
+					Some(_) if found.slash => Err(io::ErrorKind::NotADirectory.into()),
+					Some(_) => {
+						nodes.remove(found.key.as_slice());
+						Ok(())
+					},
+					None => Err(io::ErrorKind::NotFound.into()),
 				},
-				None => Err(io::ErrorKind::NotFound.into()),
 			}
 		};
 		self.answer(res)
 	}
 
 	fn rename(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
-		let res = {
-			let (from, to) = (trim(from), trim(to));
+		let res = (|| {
 			let mut nodes = self.nodes.lock();
+			let (src, dst) =
+				(lookup(&nodes, from, Follow::Never)?, lookup(&nodes, to, Follow::Never)?);
+			if src.last != Last::Name || dst.last != Last::Name {
+				return Err(busy());
+			}
+			let (from, to) = (src.key.as_slice(), dst.key.as_slice());
+			// A name ending in `/` needs a directory to move.
+			if (src.slash || dst.slash)
+				&& nodes
+					.get(from)
+					.is_some_and(|n| !matches!(n, Node::Dir { .. }))
+			{
+				return Err(io::ErrorKind::NotADirectory.into());
+			}
 			match (nodes.get(from), nodes.get(to)) {
 				(None, _) => Err(io::ErrorKind::NotFound.into()),
+				// One name for both: nothing to do (POSIX).
+				_ if from == to => Ok(()),
 				_ if !matches!(nodes.get(parent(to)), Some(Node::Dir { .. })) => {
 					Err(io::ErrorKind::NotFound.into())
 				},
@@ -745,20 +1255,29 @@ impl Fs for MemFs {
 					Ok(())
 				},
 			}
-		};
+		})();
 		self.answer(res)
 	}
 
 	fn symlink(&mut self, target: &BStr, path: &BStr) -> FsPoll<()> {
 		let res = {
 			let mut nodes = self.nodes.lock();
-			if nodes.contains_key(trim(path)) {
-				Err(io::ErrorKind::AlreadyExists.into())
-			} else if !matches!(nodes.get(parent(path)), Some(Node::Dir { .. })) {
-				Err(io::ErrorKind::NotFound.into())
-			} else {
-				nodes.insert(BString::from(trim(path)), Node::Link { target: BString::from(target) });
-				Ok(())
+			match lookup(&nodes, path, Follow::Never) {
+				Err(e) => Err(e),
+				Ok(found) if found.last != Last::Name || nodes.contains_key(found.key.as_slice()) => {
+					Err(io::ErrorKind::AlreadyExists.into())
+				},
+				// A new name ending in `/` would be a directory.
+				Ok(found)
+					if found.slash
+						|| !matches!(nodes.get(parent(&found.key)), Some(Node::Dir { .. })) =>
+				{
+					Err(io::ErrorKind::NotFound.into())
+				},
+				Ok(found) => {
+					nodes.insert(found.key, Node::Link { target: BString::from(target) });
+					Ok(())
+				},
 			}
 		};
 		self.answer(res)
@@ -768,14 +1287,28 @@ impl Fs for MemFs {
 		let res = match self.lnode(from) {
 			Ok(node) => {
 				let mut nodes = self.nodes.lock();
-				if nodes.contains_key(trim(to)) {
-					Err(io::ErrorKind::AlreadyExists.into())
-				} else if !matches!(nodes.get(parent(to)), Some(Node::Dir { .. })) {
-					Err(io::ErrorKind::NotFound.into())
-				} else {
-					// Files share their data, as hard links do.
-					nodes.insert(BString::from(trim(to)), node);
-					Ok(())
+				match lookup(&nodes, to, Follow::Never) {
+					Err(e) => Err(e),
+					Ok(found)
+						if found.last != Last::Name || nodes.contains_key(found.key.as_slice()) =>
+					{
+						Err(io::ErrorKind::AlreadyExists.into())
+					},
+					Ok(found)
+						if found.slash
+							|| !matches!(nodes.get(parent(&found.key)), Some(Node::Dir { .. })) =>
+					{
+						Err(io::ErrorKind::NotFound.into())
+					},
+					// A directory takes no second name (Linux's `EPERM`).
+					Ok(_) if matches!(node, Node::Dir { .. }) => {
+						Err(io::Error::new(io::ErrorKind::PermissionDenied, "Operation not permitted"))
+					},
+					Ok(found) => {
+						// Files share their data, as hard links do.
+						nodes.insert(found.key, node);
+						Ok(())
+					},
 				}
 			},
 			Err(e) => Err(e),
@@ -785,19 +1318,21 @@ impl Fs for MemFs {
 
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		let res = {
-			let path = trim(path);
 			let mut nodes = self.nodes.lock();
-			if nodes.contains_key(path) {
-				Err(io::ErrorKind::AlreadyExists.into())
-			} else {
-				match nodes.get(parent(path)) {
+			match lookup(&nodes, path, Follow::Never) {
+				Err(e) => Err(e),
+				// `mkdir("dir/.")`: Linux's `EEXIST`.
+				Ok(found) if found.last != Last::Name || nodes.contains_key(found.key.as_slice()) => {
+					Err(io::ErrorKind::AlreadyExists.into())
+				},
+				Ok(found) => match nodes.get(parent(&found.key)) {
 					Some(Node::Dir { .. }) => {
-						nodes.insert(BString::from(path), Node::Dir { mode: mode & 0o7777 });
+						nodes.insert(found.key, Node::Dir { mode: mode & 0o7777 });
 						Ok(())
 					},
 					Some(_) => Err(io::ErrorKind::NotADirectory.into()),
 					None => Err(io::ErrorKind::NotFound.into()),
-				}
+				},
 			}
 		};
 		self.answer(res)
@@ -805,18 +1340,25 @@ impl Fs for MemFs {
 
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
 		let res = {
-			let path = trim(path);
 			let mut nodes = self.nodes.lock();
-			match nodes.get(path) {
-				Some(Node::Dir { .. }) if has_children(&nodes, path) => {
-					Err(io::ErrorKind::DirectoryNotEmpty.into())
+			match lookup(&nodes, path, Follow::Never) {
+				Err(e) => Err(e),
+				// Linux: `rmdir("dir/.")` is `EINVAL`, `rmdir("dir/..")`
+				// `ENOTEMPTY`, `rmdir("/")` `EBUSY`.
+				Ok(Found { last: Last::Dot, .. }) => Err(io::ErrorKind::InvalidInput.into()),
+				Ok(Found { last: Last::DotDot, .. }) => Err(io::ErrorKind::DirectoryNotEmpty.into()),
+				Ok(Found { last: Last::Root, .. }) => Err(busy()),
+				Ok(Found { key, .. }) => match nodes.get(key.as_slice()) {
+					Some(Node::Dir { .. }) if has_children(&nodes, &key) => {
+						Err(io::ErrorKind::DirectoryNotEmpty.into())
+					},
+					Some(Node::Dir { .. }) => {
+						nodes.remove(key.as_slice());
+						Ok(())
+					},
+					Some(_) => Err(io::ErrorKind::NotADirectory.into()),
+					None => Err(io::ErrorKind::NotFound.into()),
 				},
-				Some(Node::Dir { .. }) => {
-					nodes.remove(path);
-					Ok(())
-				},
-				Some(_) => Err(io::ErrorKind::NotADirectory.into()),
-				None => Err(io::ErrorKind::NotFound.into()),
 			}
 		};
 		self.answer(res)
@@ -824,7 +1366,7 @@ impl Fs for MemFs {
 
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		let res = self.update(path, |node| match node {
-			Node::File { mode: m, .. } | Node::Dir { mode: m } => {
+			Node::File { mode: m, .. } | Node::Dir { mode: m } | Node::Fifo { mode: m, .. } => {
 				*m = mode & 0o7777;
 				Ok(())
 			},
@@ -841,7 +1383,10 @@ impl Fs for MemFs {
 	}
 
 	fn lock(&mut self, path: &BStr) -> FsPoll<Box<dyn File>> {
-		let resolved = self.resolve_links(path);
+		let resolved = match self.entry(path, Follow::Always) {
+			Ok((key, _)) => key,
+			Err(e) => return self.answer(Err(e)),
+		};
 		let res = if self.locks.lock().contains(&resolved) {
 			Err(io::ErrorKind::WouldBlock.into())
 		} else {
