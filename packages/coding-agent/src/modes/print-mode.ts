@@ -7,6 +7,7 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import { redactAuthBrokerFileBearersInObject } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
@@ -138,8 +139,17 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
  *   outside this process.
  * - Loop pauses and the run's end keep the JSON stream's per-loop `agent_end`
  *   shape (`isTerminal`, `yielded`, `awaitingAsyncWork`; see `loop-end-wire.ts`).
+ *
+ * Tool output and the transcript can quote the auth-broker credential file, and
+ * events hold them before any provider mask: each bearer the file has held is
+ * masked in the printed event, whatever the secrets settings say.
  */
 export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
+	return redactAuthBrokerFileBearersInObject(shapedEvent(sessionEvent));
+}
+
+/** `sessionEvent` in the shape {@link printableEvent} prints, before the bearer mask. */
+function shapedEvent(sessionEvent: AgentSessionEvent): unknown {
 	const event = toWireEvent(sessionEvent);
 	switch (event.type) {
 		case "tool_stream_update":

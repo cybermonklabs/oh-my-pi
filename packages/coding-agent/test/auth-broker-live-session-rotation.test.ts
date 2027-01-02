@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
+import { printableEvent } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -17,7 +18,8 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { stringifyJsonLine, TempDir } from "@oh-my-pi/pi-utils";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { saveEnv } from "./helpers/t-coding-agen-41";
 
 const API_SOURCE = "omp-test/auth-broker-live-session-rotation";
@@ -25,6 +27,8 @@ const PROVIDER = "live-rotation-provider";
 const OLD_BEARER = "rotation-old-live-session-bearer";
 const PROVIDER_MASK = "[auth_broker_token_redacted]";
 const STORE_MARKER = "[REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]";
+/** The event types whose `--mode json` lines carry tool output or transcript messages. */
+const PRINTED_CONTENT_EVENTS = ["tool_execution_end", "message_start", "message_end", "turn_end", "agent_end"];
 const BROKER_ENV = [
 	"OMP_AUTH_BROKER_URL",
 	"OMP_AUTH_BROKER_TOKEN",
@@ -80,7 +84,7 @@ describe("a live session through an auth broker bearer rotation", () => {
 		}
 	}
 
-	it("rotates with one command: the session sends the new bearer with no failed request, the old one is refused, and neither reaches provider requests or the stored session", async () => {
+	it("rotates with one command: the session sends the new bearer with no failed request, the old one is refused, and neither reaches provider requests, the stored session, JSON events or telemetry", async () => {
 		const agentDir = tempDir.join("agent");
 		const digests = tempDir.join("bearer-digests");
 		const clientFile = tempDir.join("client.json");
@@ -164,6 +168,10 @@ describe("a live session through an auth broker bearer rotation", () => {
 		vi.spyOn(registry, "getAll").mockReturnValue([model]);
 		const cwd = tempDir.join("project");
 		await fs.mkdir(cwd, { recursive: true });
+		const exporter = new InMemorySpanExporter();
+		const tracer = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] }).getTracer(
+			"live-rotation",
+		);
 		const { session } = await sdk.createAgentSession({
 			cwd,
 			agentDir,
@@ -189,6 +197,7 @@ describe("a live session through an auth broker bearer rotation", () => {
 			enableLsp: false,
 			enableIrc: false,
 			skipPythonPreflight: true,
+			telemetry: { tracer, captureMessageContent: "full" },
 		});
 		const live: AgentSession = session;
 		cleanups.push(() => live.dispose());
@@ -230,7 +239,12 @@ describe("a live session through an auth broker bearer rotation", () => {
 			return (await authStorage.keys.get("live-rotation-added")) === "key-after-rotation";
 		}, "the session to receive a change through its new stream");
 
+		const printed: Array<{ readonly type: string; readonly line: string }> = [];
+		const unsubscribe = live.subscribe(event => {
+			printed.push({ type: event.type, line: stringifyJsonLine(printableEvent(event)) });
+		});
 		await live.prompt("after the rotation");
+		unsubscribe();
 		await live.sessionManager.flush();
 		await authStorage.credentials.upsert("live-rotation-written", { type: "api_key", key: "written-after-rotation" });
 		await brokerStorage.credentials.reload();
@@ -257,6 +271,28 @@ describe("a live session through an auth broker bearer rotation", () => {
 			const sent = JSON.stringify(context);
 			expect(sent).not.toContain(OLD_BEARER);
 			expect(sent).not.toContain(newBearer);
+		}
+
+		const printedContent = printed.filter(({ type }) => PRINTED_CONTENT_EVENTS.includes(type));
+		expect(new Set(printedContent.map(({ type }) => type))).toEqual(new Set(PRINTED_CONTENT_EVENTS));
+		for (const { line } of printedContent) {
+			expect(line).not.toContain(OLD_BEARER);
+			expect(line).not.toContain(newBearer);
+		}
+		expect(printed.find(({ type }) => type === "tool_execution_end")?.line).toContain(
+			`was ${PROVIDER_MASK}, now ${PROVIDER_MASK}`,
+		);
+
+		const telemetryContent = exporter
+			.getFinishedSpans()
+			.flatMap(span => [span.attributes["gen_ai.input.messages"], span.attributes["gen_ai.tool.call.result"]])
+			.filter(value => typeof value === "string");
+		expect(
+			telemetryContent.filter(value => value.includes(`was ${PROVIDER_MASK}, now ${PROVIDER_MASK}`)),
+		).toHaveLength(2);
+		for (const value of telemetryContent) {
+			expect(value).not.toContain(OLD_BEARER);
+			expect(value).not.toContain(newBearer);
 		}
 
 		const stored = await Bun.file(live.sessionFile!).text();

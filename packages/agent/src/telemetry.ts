@@ -43,6 +43,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import { redactAuthBrokerFileBearersInObject } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $otelEnv } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
@@ -952,7 +953,12 @@ function serializeToolChoice(toolChoice: ToolChoice | undefined): string | undef
 	return undefined;
 }
 
+/**
+ * Stamp the request's content on a chat span. The content is the loop's own context, before any provider mask, so
+ * each bearer the auth-broker credential file has held is masked first, whatever the serializer.
+ */
 function applyContentCaptureForRequest(telemetry: AgentTelemetry, span: Span, request: ChatRequestSnapshot): void {
+	request = redactAuthBrokerFileBearersInObject(request);
 	const requestMessages = serializeRequestMessagesForTelemetry(telemetry, request);
 	if (requestMessages) span.setAttribute(OmpGenAIAttr.RequestMessages, requestMessages);
 	if (telemetry.contentCapture !== "full") return;
@@ -962,7 +968,9 @@ function applyContentCaptureForRequest(telemetry: AgentTelemetry, span: Span, re
 	if (inputMessages) span.setAttribute(GenAIAttr.InputMessages, inputMessages);
 }
 
+/** Stamp the response's content on a chat span, with each auth-broker credential-file bearer masked. */
 function applyContentCaptureForResponse(telemetry: AgentTelemetry, span: Span, message: AssistantMessage): void {
+	message = redactAuthBrokerFileBearersInObject(message);
 	const responseText = serializeResponseTextForTelemetry(telemetry, message);
 	if (responseText) span.setAttribute(OmpGenAIAttr.ResponseText, responseText);
 	const responseToolCalls = serializeResponseToolCallsForTelemetry(telemetry, message);
@@ -2075,7 +2083,8 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 /**
  * Start an `execute_tool` span representing one tool invocation. Parented
  * under the supplied `invoke_agent` span by default — pass `parent` to
- * override.
+ * override. The tool's description and arguments are stamped with each
+ * auth-broker credential-file bearer masked.
  */
 export function startExecuteToolSpan(
 	telemetry: AgentTelemetry | undefined,
@@ -2092,7 +2101,9 @@ export function startExecuteToolSpan(
 		[GenAIAttr.ToolCallId]: options.toolCallId,
 		[GenAIAttr.ToolType]: "function",
 	};
-	if (options.tool?.description) attrs[GenAIAttr.ToolDescription] = options.tool.description;
+	if (options.tool?.description) {
+		attrs[GenAIAttr.ToolDescription] = redactAuthBrokerFileBearersInObject(options.tool.description);
+	}
 	const span = startSpan(telemetry, "execute_tool", `execute_tool ${options.toolName}`, {
 		spanKind: SPAN_KIND_INTERNAL,
 		parent: options.parent,
@@ -2103,7 +2114,10 @@ export function startExecuteToolSpan(
 	if (span) {
 		telemetry?.collector.beginTool(span, { toolCallId: options.toolCallId, toolName: options.toolName });
 		if (telemetry && telemetry.contentCapture !== "none") {
-			const args = serializeToolCallArgumentsForTelemetry(telemetry, options.args);
+			const args = serializeToolCallArgumentsForTelemetry(
+				telemetry,
+				redactAuthBrokerFileBearersInObject(options.args),
+			);
 			if (args) span.setAttribute(GenAIAttr.ToolCallArguments, args);
 		}
 	}
@@ -2115,7 +2129,8 @@ export function startExecuteToolSpan(
  * explicitly (`"ok" | "error" | "skipped" | "blocked" | "timeout" |
  * "aborted"`); when omitted, `status` is derived from `isError`. Passing
  * `errorObject` (the thrown value) additionally records an exception with
- * stack.
+ * stack. The result, and a tool error text used as the status message, are
+ * stamped with each auth-broker credential-file bearer masked.
  */
 export function finishExecuteToolSpan(
 	telemetry: AgentTelemetry | undefined,
@@ -2133,7 +2148,10 @@ export function finishExecuteToolSpan(
 ): void {
 	if (!span) return;
 	if (telemetry && telemetry.contentCapture !== "none" && options.result !== undefined) {
-		const result = serializeToolCallResultForTelemetry(telemetry, options.result);
+		const result = serializeToolCallResultForTelemetry(
+			telemetry,
+			redactAuthBrokerFileBearersInObject(options.result),
+		);
 		if (result) span.setAttribute(GenAIAttr.ToolCallResult, result);
 	}
 	safeOnSpanEnd(telemetry, {
@@ -2164,7 +2182,11 @@ export function finishExecuteToolSpan(
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
 		// The fallback message can be the tool's entire first result block, not an exception.
 		const msg =
-			errorMessage ?? (telemetry?.contentCapture === "full" ? options.errorMessage : undefined) ?? errorType;
+			errorMessage ??
+			(telemetry?.contentCapture === "full"
+				? redactAuthBrokerFileBearersInObject(options.errorMessage)
+				: undefined) ??
+			errorType;
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
