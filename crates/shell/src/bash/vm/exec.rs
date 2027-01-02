@@ -806,7 +806,6 @@ fn note_command(vp: &mut Vproc, unit: &Arc<Unit>, op: Op) {
 			vp.command = Some((Arc::clone(unit), op.node));
 		}
 	}
-	super::callstack::command_started(vp);
 }
 
 /// A zsh function, `eval` or `.` file has returned: the command that ran
