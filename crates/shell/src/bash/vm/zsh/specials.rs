@@ -986,7 +986,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			}
 		},
 		Special::Lineno => {
-			let line = ex.k.zsh_lineno(ex.cx, ex.vp, ex.line).1;
+			let line = ex.k.zsh_site(ex.cx, ex.vp, ex.line).1;
 			scalar(num(line))
 		},
 		Special::Ppid => scalar(num(ex.cx.host.ppid())),
