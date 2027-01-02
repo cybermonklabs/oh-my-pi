@@ -36,29 +36,43 @@ const kSharpshooterPasses = Symbol("sharpshooter.passes");
 
 interface SharpshooterAgentSession extends AgentSession {
 	[kSharpshooterSessionResources]?: SharpshooterSessionResources;
-	/** The session's `/memory` consolidations still running; each ends with the session's disposal. */
-	[kSharpshooterPasses]?: Set<Promise<unknown>>;
+	/**
+	 * What still bills the session's journal: its `/memory` consolidations, which end with its disposal, and the passes
+	 * of each hold on the bank's timer it released, which end with that hold. Each leaves the set once it settles.
+	 */
+	[kSharpshooterPasses]?: Set<Promise<void>>;
+}
+
+/** Keeps `pass` among the session's outstanding passes until it settles, so the session's release waits for it. */
+function trackPass(session: SharpshooterAgentSession, pass: Promise<unknown>): void {
+	const passes = (session[kSharpshooterPasses] ??= new Set());
+	const settled = pass.then(
+		() => undefined,
+		() => undefined,
+	);
+	passes.add(settled);
+	void settled.then(() => passes.delete(settled));
 }
 
 /**
  * Release session-owned extraction and scheduler subscriptions. The passes the session's hold on the bank's timer
  * started end with the hold, and its `/memory` consolidations end with its disposal; each charges what it already
- * spent to the session's journal. The returned promise settles once they have ended: a disposal waits for it, within
- * its bound, before it seals the journal.
+ * spent to the session's journal. The returned promise settles once every pass that still bills that journal has
+ * ended, those of a hold an earlier release (a backend switch or restart) ended included: a disposal waits for it,
+ * within its bound, before it seals the journal.
  */
 export function releaseSharpshooterSession(session: AgentSession): Promise<void> {
 	const ownedSession = session as SharpshooterAgentSession;
 	const resources = ownedSession[kSharpshooterSessionResources];
-	const passes: Promise<unknown>[] = [...(ownedSession[kSharpshooterPasses] ?? [])];
 	if (resources) {
 		delete ownedSession[kSharpshooterSessionResources];
 		try {
 			resources.unsubscribe();
 		} finally {
-			passes.push(resources.disposeScheduler());
+			trackPass(ownedSession, resources.disposeScheduler());
 		}
 	}
-	return Promise.allSettled(passes).then(() => undefined);
+	return Promise.all(ownedSession[kSharpshooterPasses] ?? []).then(() => undefined);
 }
 
 async function readMemoryFile(
@@ -172,14 +186,8 @@ export const sharpshooterBackend: MemoryBackend = {
 			costGate: () => session.costGate,
 		});
 		// The session's release waits for it: it bills the journal that the session's disposal seals.
-		const owned = session as SharpshooterAgentSession;
-		const passes = (owned[kSharpshooterPasses] ??= new Set());
-		passes.add(pass);
-		try {
-			await pass;
-		} finally {
-			passes.delete(pass);
-		}
+		trackPass(session as SharpshooterAgentSession, pass);
+		await pass;
 	},
 
 	async status({ agentDir, cwd }): Promise<MemoryBackendStatus> {
