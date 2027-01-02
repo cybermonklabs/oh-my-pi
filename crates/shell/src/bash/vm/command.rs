@@ -2998,7 +2998,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				.into_iter()
 				.filter(|(fd, _)| !replaced.contains(fd))
 				.collect();
-			if let Some(key) = waits_for_drain(k, vp, &handed) {
+			if let Some(key) = waits_for_drain(k, vp, &extra_fds(vp)) {
 				return Some(Flow::Block(key));
 			}
 			let exec_as = st(vp).exec_as.clone();
