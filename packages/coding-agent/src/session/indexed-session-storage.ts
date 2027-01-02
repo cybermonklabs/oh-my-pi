@@ -4142,7 +4142,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			left: RequestRevision,
 		): Pin | undefined => {
 			if (left.tag === undefined) return tagless(undefined, left);
-			if (entry.expect.get(effect.path) !== "absent") return undefined;
+			if (effect.path !== "" || entry.expect.get(effect.path) !== "absent") return undefined;
 			if (!effect.stored || left.size !== effect.bytes) return { size: left.size, tag: NO_JOURNAL_TAG };
 			return {
 				size: left.size,
