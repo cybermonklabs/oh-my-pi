@@ -942,7 +942,8 @@ fn zsh_return_flow(
 	let scope = zsh_return_target(vp, false).is_some()
 		|| input_line_frame(cx, vp).is_some()
 		|| in_function_scope(k, cx, vp);
-	let target = zsh_return_target(vp, !pending && (resumed || scope));
+	// MUTANT: a bare return under POSIX_TRAPS passes the trap action.
+	let target = zsh_return_target(vp, !pending && (resumed || (false && scope)));
 	// `return` with a bad argument (zsh `bin_break` after `mathevali`'s
 	// error), or one an always-list resumes with the error or an interrupt
 	// set ([`always_end`]): `retflag` and the error both. An always-list in
