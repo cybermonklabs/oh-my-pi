@@ -1233,7 +1233,7 @@ impl Lower {
 				} else {
 					// zsh runs the body with `exiting` ([`Unit::exits`]).
 					let mut exits = Vec::new();
-					zsh_exits(body, super::ExitFrom::Subshell, &mut exits);
+					let _ = body;
 					add_exits(&mut self.unit.exits, exits);
 				}
 				self.emit(Opcode::Enter, 0, 0, id);
