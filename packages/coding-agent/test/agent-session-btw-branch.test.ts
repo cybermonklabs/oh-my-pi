@@ -6,10 +6,12 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type {
 	ExtensionHandler,
 	SessionBeforeBranchEvent,
 	SessionBeforeBranchResult,
+	SessionBranchEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
@@ -86,10 +88,11 @@ interface BtwOptions {
 	inMemory?: boolean;
 	model?: Model;
 	onBranch?: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>;
+	onBranched?: ExtensionHandler<SessionBranchEvent>;
 }
 
 /** A seeded session (persisted unless `inMemory`) whose text-only requests get images described as "A red square.". */
-async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
+async function btwSession({ inMemory, model, onBranch, onBranched }: BtwOptions = {}) {
 	const registry = createTestRegistry();
 	const settings = Settings.isolated({ "compaction.enabled": false });
 	const descriptions = createTestImageDescriptions({
@@ -106,9 +109,13 @@ async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
 		sessionManager: inMemory ? undefined : "persisted",
 		agent: { transformProviderContext: descriptions.transform },
 	};
-	const { session, mock } = onBranch
-		? await createExtensionSession(pi => pi.on("session_before_branch", onBranch), options)
-		: createTestSession(options);
+	const { session, mock } =
+		onBranch || onBranched
+			? await createExtensionSession(pi => {
+					if (onBranch) pi.on("session_before_branch", onBranch);
+					if (onBranched) pi.on("session_branch", onBranched);
+				}, options)
+			: createTestSession(options);
 	session.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
 	session.sessionManager.appendMessage(createAssistantMessage("seed response"));
 	session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
@@ -652,6 +659,33 @@ it("refuses to branch /btw while user bash work is running", async () => {
 	await Promise.race([ready.promise, bash.then(() => Promise.reject(new Error("bash ended before it ran")))]);
 	await expectBusy(harness);
 });
+
+it("lets a session_branch hook run a bash command that saves its output while a /btw answer is promoted", async () => {
+	const bun = `'${process.execPath.replaceAll("'", `'\\''`)}'`;
+	const lines = 50_000;
+	const hooked = Promise.withResolvers<AgentSession>();
+	let hookBash: Promise<BashResult> | undefined;
+	const harness = await btwSession({
+		onBranched: async () => {
+			hookBash = (await hooked.promise).executeBash(
+				`${bun} -e "for (let i = 0; i < ${lines}; i++) console.log('line ' + i)"`,
+				undefined,
+				{ useUserShell: false },
+			);
+			await hookBash;
+		},
+	});
+	hooked.resolve(harness.session);
+	onDispose(() => harness.session.abortBash());
+
+	const promoted = await withTimeout(branch(harness.session), 10_000, "The /btw promotion waited on its branch hook");
+
+	expect(promoted.cancelled).toBe(false);
+	const result = await hookBash!;
+	expect(result.exitCode).toBe(0);
+	const saved = await harness.session.sessionManager.getArtifactPath(result.artifactId!);
+	expect(await Bun.file(saved!).text()).toContain(`line ${lines - 1}\n`);
+}, 30_000);
 
 it("refuses to branch /btw while user Python work is running", async () => {
 	const harness = await btwSession();

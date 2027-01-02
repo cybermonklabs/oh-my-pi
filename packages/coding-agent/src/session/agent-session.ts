@@ -26054,6 +26054,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
+			void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
