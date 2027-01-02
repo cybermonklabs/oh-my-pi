@@ -1501,6 +1501,9 @@ export class AcpAgent implements Agent {
 		// teardown keeps it, since clients restore their last open thread id on restart.
 		if (held) record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
+		// A close that joined one in flight sent, at its activation above, what the store did before: the close in flight
+		// may have read the last `_omp/session/persistence` send before that one, so the answer waits for it here too.
+		await record.persistenceDelivery?.catch(() => {});
 		return {};
 	}
 
@@ -2198,6 +2201,8 @@ export class AcpAgent implements Agent {
 		if (closing) {
 			this.#activateLifetimeUpdates(closing.record);
 			await closing.close;
+			// As for a session/close that joins a close in flight: what the activation above sent goes out before the end.
+			await closing.record.persistenceDelivery?.catch(() => {});
 			return;
 		}
 		const record = this.#getSessionRecord(params.sessionId);
@@ -2846,12 +2851,14 @@ export class AcpAgent implements Agent {
 				unsubscribeEvents();
 				unsubscribeJobs?.();
 			};
-			record.persistenceUnsubscribe = this.#observePersistence(record);
 			// The terminal and an RPC client hear the journal's write failures from the same observer. This message is for
-			// the person at the client, beside the store's state for the client in `_omp/session/persistence` above.
+			// the person at the client, beside the store's state for the client in `_omp/session/persistence` below. It
+			// subscribes first: the store gives an edit conflict that no observer heard to the next observer that
+			// subscribes and to no other, and the state observer skips edit conflicts.
 			record.persistenceErrorUnsubscribe = session.sessionManager.onPersistenceError(error => {
 				this.#deliverSessionNotice(record, formatPersistenceFailure(error.message));
 			});
+			record.persistenceUnsubscribe = this.#observePersistence(record);
 			// And the store's notices: the session moved off a journal another writer holds and saves in another, an
 			// archive recovery is incomplete, or older entries need a replacement file or compressed memory. Held until
 			// the client knows the session.
@@ -4829,7 +4836,11 @@ export class AcpAgent implements Agent {
 		// they sent reached the client. Every other lifetime event stops here.
 		record.disposing = true;
 		record.commandMetadataUnsubscribe?.();
-		record.pendingLifetimeNotifications = undefined;
+		// Of the updates held for the bootstrap guard, only the store's state stays held: a session/close or a cancel
+		// that joins this close names the session and sends it (see #activateLifetimeUpdates). The others are dropped.
+		record.pendingLifetimeNotifications = record.pendingLifetimeNotifications?.filter(
+			notification => notification.method === "_omp/session/persistence",
+		);
 		if (record.mcpManager) {
 			const previous = record.mcpManager;
 			record.mcpManager = undefined;
@@ -4848,13 +4859,13 @@ export class AcpAgent implements Agent {
 			record.lifetimeUnsubscribe?.();
 			record.persistenceErrorUnsubscribe?.();
 			record.persistenceNoticeUnsubscribe?.();
+			// Held until the session ended: its close stores the last entries, or the store refuses them.
+			record.persistenceUnsubscribe?.();
+			record.persistenceUnsubscribe = undefined;
 			// What is still held was never sent: delivery to the client never opened, and nothing opens it now.
 			for (const text of record.pendingSessionNotices?.splice(0) ?? []) this.#writeUndeliverableNotice(text);
 			await Promise.all(record.noticeDeliveries.keys());
 		}
-		// Held until the session ended: its close stores the last entries, or the store refuses them.
-		record.persistenceUnsubscribe?.();
-		record.persistenceUnsubscribe = undefined;
 	}
 
 	/**
