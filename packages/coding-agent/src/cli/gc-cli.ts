@@ -1143,7 +1143,7 @@ async function runBlobGc(
 					let stale = 0;
 					for (;;) {
 						if (at === undefined) throw new Error("the read gave no revision to write the references at");
-						if (await writing.backfillReferences(file, [...named], at)) {
+						if ((await writing.backfillReferences(file, [...named], at)) !== undefined) {
 							backfill.sessions++;
 							break;
 						}
