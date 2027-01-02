@@ -778,6 +778,31 @@ describe("RPC goal command", () => {
 		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
 	}, 30_000);
 
+	test("a typed /guided-goal gives back the goal tool when the host aborts while its turn looks up the model key", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(toolsBefore).not.toContain("goal");
+		using prompts = watchPromptResults(rpc);
+		const keyHeld = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type === "notice" && event.source === "goaltest-key-held") keyHeld.resolve();
+		});
+		try {
+			await rpc.promptAndWait("/goaltest-hold-key");
+			const sending = rpc.prompt("/guided-goal tighten the tests");
+			await withTimeout(keyHeld.promise, 10_000, "The kickoff never looked up the model key");
+			await withTimeout(rpc.abort(), 10_000, "The abort was never answered");
+			await Bun.write(path.join(directory!, "goaltest-release-key"), "");
+			const sent = await withTimeout(sending, 10_000, "The prompt frame was never answered");
+			expect(await prompts.statusOf(sent)).not.toBe("completed");
+		} finally {
+			unsubscribe();
+		}
+		const rows = (await rpc.getMessages()).filter(message => message.role === "user" || message.role === "assistant");
+		expect(rows).toEqual([]);
+		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
+	}, 30_000);
+
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
 		const rpc = await start({ continuation: false });
 		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("plan");

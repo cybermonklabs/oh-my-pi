@@ -174,6 +174,26 @@ const { session } = await createAgentSession({
 					});
 				},
 			});
+			pi.registerCommand("goaltest-hold-key", {
+				description:
+					"hold the next model key lookup until the file goaltest-release-key appears; the notice goaltest-key-held " +
+					"reports the hold",
+				handler: async () => {
+					const released = Promise.withResolvers<void>();
+					const watcher = fs.watch(cwd, (_event, filename) => {
+						if (filename !== "goaltest-release-key") return;
+						watcher.close();
+						released.resolve();
+					});
+					const lookup = modelRegistry.getApiKey.bind(modelRegistry);
+					modelRegistry.getApiKey = async (...args: Parameters<typeof lookup>) => {
+						modelRegistry.getApiKey = lookup;
+						session.emitNotice("info", "The model key lookup is held.", "goaltest-key-held");
+						await released.promise;
+						return lookup(...args);
+					};
+				},
+			});
 			pi.registerCommand("goaltest-release", {
 				description: "let the stalled first turn of the slow script finish",
 				handler: async () => {

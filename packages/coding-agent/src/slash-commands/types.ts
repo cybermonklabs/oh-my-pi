@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
@@ -146,11 +147,21 @@ export interface GoalCommandOptions {
 	/** Hands the host the release of the hold a returned first-turn prompt takes on goal continuation. */
 	onFirstTurnReserved?: (release: () => void) => void;
 	/**
-	 * `/guided-goal` only: hands the host a function that removes the goal tool this setup turned on, for the host to
-	 * call when the kickoff prompt is not admitted. Not called when the tool was already on; the function keeps the tool
-	 * when a goal uses it by then.
+	 * `/guided-goal` only: hands the host the kickoff's hold on the goal tool. Each interview the controller starts
+	 * keeps the tool on; the tool goal mode turned on goes once no interview holds it, unless a goal uses it.
 	 */
-	onGoalToolAdded?: (takeBack: () => Promise<void>) => void;
+	onGuidedKickoff?: (kickoff: GuidedGoalKickoff) => void;
+}
+
+/** A `/guided-goal` kickoff's hold on the goal tool, reported by the host that sends the kickoff prompt. */
+export interface GuidedGoalKickoff {
+	/**
+	 * The kickoff prompt went onto the steer or follow-up queue as `message`: once a run ends with `message` neither
+	 * delivered nor still queued, the interview lets go of the tool.
+	 */
+	queued(message: AgentMessage): void;
+	/** The kickoff prompt will not reach the agent: the interview lets go of the tool. Resolves after any tool change. */
+	dropped(): Promise<void>;
 }
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };

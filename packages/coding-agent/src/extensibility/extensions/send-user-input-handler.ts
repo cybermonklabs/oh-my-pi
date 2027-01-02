@@ -20,12 +20,13 @@
  * Unlike typed input, the answer says what happened, so a bridge that forwards
  * a person's text can report a refusal instead of guessing.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
 import { type AgentSession, PromptDroppedError } from "../../session/agent-session";
 import type { PromptOptions } from "../../session/agent-session-types";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import type { GoalCommandOptions, SlashCommandHost } from "../../slash-commands/types";
+import type { GoalCommandOptions, GuidedGoalKickoff, SlashCommandHost } from "../../slash-commands/types";
 import type { SendUserInputOptions, SendUserInputResult } from "./types";
 
 const SESSION_CHANGED_ERROR = "The session changed while processing extension input.";
@@ -229,11 +230,11 @@ async function submitUserInput(
 		}
 		let releaseGoalFirstTurn: (() => void) | undefined;
 		using _firstTurnReservation = { [Symbol.dispose]: () => releaseGoalFirstTurn?.() };
-		let takeBackGoalTool: (() => Promise<void>) | undefined;
-		let kickoffAdmitted = false;
-		await using _goalToolAddition = {
+		let guidedKickoff: GuidedGoalKickoff | undefined;
+		let kickoffSent = false;
+		await using _guidedKickoff = {
 			[Symbol.asyncDispose]: async () => {
-				if (!kickoffAdmitted) await takeBackGoalTool?.();
+				if (!kickoffSent) await guidedKickoff?.dropped();
 			},
 		};
 		const printed: string[] = [];
@@ -258,8 +259,8 @@ async function submitUserInput(
 						startGuidedGoal(initial, {
 							...goalOptions,
 							...goalInput,
-							onGoalToolAdded: takeBack => {
-								takeBackGoalTool = takeBack;
+							onGuidedKickoff: kickoff => {
+								guidedKickoff = kickoff;
 							},
 						})
 				: undefined,
@@ -285,26 +286,30 @@ async function submitUserInput(
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
 			trackLiveQueue(session, route);
+			const kickoff = guidedKickoff;
+			const sending = session.prompt(result.prompt, {
+				...route,
+				typedText: text,
+				throwOnDrop: true,
+				...(goalInput
+					? { isCurrent: () => commandHost.goalAbortGeneration?.() === route.goalAbortGeneration }
+					: {}),
+				...(releaseGoalFirstTurn ? { expandPromptTemplates: false, onPromptAdmitted: releaseGoalFirstTurn } : {}),
+				...(kickoff
+					? {
+							onPromptQueued: (queued: readonly AgentMessage[]) => {
+								const message = queued.at(-1);
+								if (message) kickoff.queued(message);
+							},
+						}
+					: {}),
+			});
 			// An abort that drops the prompt still answers `prompt`, as a typed prompt that loses its turn does.
 			await sentToSession(
 				session,
-				session.prompt(result.prompt, {
-					...route,
-					typedText: text,
-					throwOnDrop: true,
-					...(goalInput
-						? { isCurrent: () => commandHost.goalAbortGeneration?.() === route.goalAbortGeneration }
-						: {}),
-					...(releaseGoalFirstTurn
-						? { expandPromptTemplates: false, onPromptAdmitted: releaseGoalFirstTurn }
-						: {}),
-					...(takeBackGoalTool
-						? {
-								onPromptAdmitted: () => {
-									kickoffAdmitted = true;
-								},
-							}
-						: {}),
+				sending.then(sent => {
+					kickoffSent = sent;
+					return sent;
 				}),
 			);
 			return { handled: "prompt", ...output };

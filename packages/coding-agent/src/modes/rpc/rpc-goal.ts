@@ -9,6 +9,7 @@
  * editor idle window.
  */
 import type { Goal } from "../../tools/details/goal";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import { renderGuidedGoalInterview } from "../../goals/guided-interview";
 import type { GoalMutationOptions } from "../../goals/runtime";
@@ -70,12 +71,15 @@ export type RpcGoalSession = Pick<
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
 	| "queuedMessageCount"
+	| "isQueuedMessage"
 >;
 
 export class RpcGoalController {
 	readonly #session: RpcGoalSession;
 	/** Whether goal mode added `goal` to the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
+	/** `/guided-goal` interviews not reported dropped, each with its kickoff's queued message until a run takes it. */
+	readonly #guidedKickoffs = new Map<object, AgentMessage | undefined>();
 	/** Continuation turns submitted whose run has not reached its `agent_end`. */
 	#pendingContinuationTurns = 0;
 	#previousContinuationActivity: string | undefined;
@@ -364,11 +368,21 @@ export class RpcGoalController {
 			try {
 				this.#assertInScope(scope);
 			} catch (error) {
-				await this.#takeBackGoalTool(true);
+				if (this.#guidedKickoffs.size === 0) await this.#takeBackGoalTool(true);
 				throw error;
 			}
-			options?.onGoalToolAdded?.(() => this.#takeBackGoalTool(true));
 		}
+		const interview = {};
+		this.#guidedKickoffs.set(interview, undefined);
+		options?.onGuidedKickoff?.({
+			queued: message => {
+				if (this.#guidedKickoffs.has(interview)) this.#guidedKickoffs.set(interview, message);
+			},
+			dropped: async () => {
+				if (!this.#guidedKickoffs.delete(interview)) return;
+				await this.#releaseGuidedGoalTool().catch(reportControllerError);
+			},
+		});
 		return renderGuidedGoalInterview(initial);
 	}
 
@@ -655,10 +669,16 @@ export class RpcGoalController {
 		}
 	}
 
+	/** After a guided kickoff was dropped: take back the tool goal mode added once no interview holds it. */
+	async #releaseGuidedGoalTool(): Promise<void> {
+		if (this.#guidedKickoffs.size === 0) await this.#takeBackGoalTool(this.#goalToolAddedByMode);
+	}
+
 	/** Undo only goal mode's own tool change, preserving the live roster. Idempotent. */
 	async #exit(): Promise<void> {
 		const ownedGoalTool = this.#goalToolAddedByMode;
 		this.#goalToolAddedByMode = false;
+		this.#guidedKickoffs.clear();
 		this.#resetContinuation();
 		if (ownedGoalTool) {
 			const liveTools = this.#session.getEnabledToolNames();
@@ -746,6 +766,7 @@ export class RpcGoalController {
 	 * event so a continuation is admitted before settlement is evaluated.
 	 */
 	observe(event: AgentSessionEvent): void {
+		if (event.type === "message_start" || event.type === "agent_end") this.#trackQueuedKickoffs(event);
 		if (event.type === "message_start" && event.message.role === "user" && !event.message.synthetic) {
 			// A host prompt re-arms continuation after a no-progress stop.
 			this.#resetContinuation();
@@ -778,6 +799,20 @@ export class RpcGoalController {
 			return;
 		}
 		this.#scheduleContinuation();
+	}
+
+	#trackQueuedKickoffs(event: AgentSessionEvent): void {
+		let released = false;
+		for (const [interview, queued] of this.#guidedKickoffs) {
+			if (queued === undefined) continue;
+			if (event.type === "message_start") {
+				if (event.message === queued) this.#guidedKickoffs.set(interview, undefined);
+			} else if (!this.#session.isQueuedMessage(queued)) {
+				this.#guidedKickoffs.delete(interview);
+				released = true;
+			}
+		}
+		if (released) this.#queueExit(() => this.#releaseGuidedGoalTool());
 	}
 
 	/**

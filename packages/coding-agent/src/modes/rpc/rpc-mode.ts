@@ -87,7 +87,7 @@ import { assertSessionsOnDisk, NO_SESSION_LEASE_REASON } from "../../session/ses
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
-import type { SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
+import type { GuidedGoalKickoff, SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
@@ -2446,8 +2446,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
 			let goalCommandPrompt = false;
-			let takeBackGoalTool: (() => Promise<void>) | undefined;
-			let promptAdmitted = false;
+			let guidedKickoff: GuidedGoalKickoff | undefined;
+			let kickoffSending = false;
 			try {
 				// The client's user is attending: peers this instance is talking to get a fresh wake budget.
 				if (text.trim() || images?.length) agentMesh()?.noteUserInput();
@@ -2525,8 +2525,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								goalCommandPrompt = true;
 								return goalController.startGuided(initial, {
 									queued: command.streamingBehavior !== undefined,
-									onGoalToolAdded: takeBack => {
-										takeBackGoalTool = takeBack;
+									onGuidedKickoff: kickoff => {
+										guidedKickoff = kickoff;
 									},
 								});
 							},
@@ -2576,25 +2576,39 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
 					// a prompt an extension or custom command handles locally is never repeated.
 					startPrompt: (onPromptAdmitted, onRunClaim) =>
-						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
-							session.prompt(text, {
+						loopController.capture(text, (onPromptReachedAgent, giveBack) => {
+							const kickoff = guidedKickoff;
+							const sending = session.prompt(text, {
 								images,
 								typedText,
 								...(releaseGoalFirstTurn ? { expandPromptTemplates: false } : {}),
 								...(goalCommandPrompt ? { isCurrent: () => inputGate.isCurrent(command) } : {}),
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-								onPromptAdmitted: () => {
-									promptAdmitted = true;
-									onPromptAdmitted();
-								},
+								onPromptAdmitted,
 								onPromptReachedAgent,
 								onRunClaim,
-								// A queued prompt the host takes back is no longer the loop prompt.
-								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
+								onPromptQueued: queued => {
+									const message = queued.at(-1);
+									if (kickoff && message) kickoff.queued(message);
+									// A queued prompt the host takes back is no longer the loop prompt.
+									promptResults.queued(ticket, queued, giveBack);
+								},
 								throwOnDrop: true,
 								origin: "outside",
-							}),
-						),
+							});
+							if (!kickoff) return sending;
+							kickoffSending = true;
+							return sending.then(
+								async sent => {
+									if (!sent) await kickoff.dropped();
+									return sent;
+								},
+								async (error: unknown) => {
+									await kickoff.dropped();
+									throw error;
+								},
+							);
+						}),
 					results: promptResults,
 					onError: onPromptError(command.id, command.type),
 					extensionUserMessageTracker,
@@ -2602,7 +2616,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return "admitted";
 			} finally {
 				releaseGoalFirstTurn?.();
-				if (!promptAdmitted) await takeBackGoalTool?.();
+				if (!kickoffSending) await guidedKickoff?.dropped();
 			}
 		});
 	// Abort controllers for builtin commands whose work outlives the prompt

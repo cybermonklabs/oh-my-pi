@@ -19231,7 +19231,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 			// An aside that starts a turn only because the session was idle gets none once a dispose began.
 			if (!prepared || setupAbort.signal.aborted || (!turnRequested && this.#disposeInProgress())) {
-				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
+				await this.#keepUnstartedMessage(
+					message,
+					sessionGeneration,
+					turnRequested,
+					inputAdmission,
+					options?.isCurrent,
+				);
 				return false;
 			}
 			// A run that started during the preparation has the agent. The message goes to it, and has a turn of its own if
@@ -19250,7 +19256,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
 			// The observer is an outside callback and can withdraw the message: no run has it yet.
-			if (inputAdmission?.withdrawn) return false;
+			if (inputAdmission?.withdrawn || options?.isCurrent?.() === false) return false;
 			inputAdmission?.finish();
 			releaseOpener = this.#trackRunOpeners([message]);
 			claimed = true;
@@ -19265,7 +19271,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			if (inputAdmission?.withdrawn) return false;
 			turnError = error;
-			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
+			if (!claimed) {
+				await this.#keepUnstartedMessage(
+					message,
+					sessionGeneration,
+					turnRequested,
+					inputAdmission,
+					options?.isCurrent,
+				);
+			}
 			throw error;
 		} finally {
 			releaseOpener?.();
@@ -19288,16 +19302,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Keeps a message whose turn did not start, exactly once: with the transition that has the agent disconnected, with
-	 * the run that started meanwhile, or in the transcript without a turn. Dropped when it was withdrawn or its session
-	 * is gone.
+	 * the run that started meanwhile, or in the transcript without a turn. Dropped when it was withdrawn, its session
+	 * is gone, or `isCurrent` says its sender no longer wants it.
 	 */
 	async #keepUnstartedMessage(
 		message: CustomMessage,
 		sessionGeneration: number,
 		triggerTurn: boolean,
 		inputAdmission: QueuedInputAdmission | undefined,
+		isCurrent: (() => boolean) | undefined,
 	): Promise<void> {
-		if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return;
+		if (
+			(await this.#sessionGenerationChanged(sessionGeneration)) ||
+			inputAdmission?.withdrawn ||
+			isCurrent?.() === false
+		) {
+			return;
+		}
 		inputAdmission?.finish();
 		if (this.#unsubscribeAgent === undefined && !this.#isDisposed) {
 			this.#parkAsideForSessionTransition(message, { triggerTurn, sessionGeneration });
@@ -19472,9 +19493,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?: QueuedInputAdmission;
 			/**
 			 * False once the sender no longer wants the message delivered, as when its host aborted after the send.
-			 * Checked after the waits before the message is queued or recorded, again when an aside is queued, and when a
-			 * turn the message starts has been prepared; a message that fails it is not delivered. A message that a session
-			 * transition holds, or that waits for the client's next turn, is not checked again when it is delivered.
+			 * Checked after the waits before the message is queued or recorded, again when an aside is queued, when a
+			 * turn the message starts has been prepared, and before a message whose turn did not start is kept; a message
+			 * that fails it is not delivered. Once a session transition holds the message, or it waits for the client's
+			 * next turn or for a run that started meanwhile, a later check is not guaranteed.
 			 */
 			isCurrent?: () => boolean;
 		},
