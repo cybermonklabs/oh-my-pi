@@ -6,17 +6,18 @@ const UNTRUSTED_PROJECT_ENV = "OMP_UNTRUSTED_PROJECT";
 /**
  * Whether files in the project may configure omp. When false, every reader of project-level
  * settings, prompts, extensions, tools and server definitions MUST act as if they do not exist.
+ * `env` is this process's environment unless a caller reads for another launch's.
  */
-export function isProjectTrusted(): boolean {
-	return process.env[UNTRUSTED_PROJECT_ENV] !== "1";
+export function isProjectTrusted(env: Record<string, string | undefined> = process.env): boolean {
+	return env[UNTRUSTED_PROJECT_ENV] !== "1";
 }
 
 /**
  * What relative paths in user-level configuration resolve against: `cwd`, or the agent
  * directory in an untrusted project, whose files such a path would otherwise name.
  */
-export function configBaseDir(cwd: string): string {
-	return isProjectTrusted() ? cwd : getAgentDir();
+export function configBaseDir(cwd: string, env: Record<string, string | undefined> = process.env): string {
+	return isProjectTrusted(env) ? cwd : getAgentDir();
 }
 
 /** Withdraw trust for this process and its children; nothing grants it back. */

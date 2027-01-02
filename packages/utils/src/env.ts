@@ -158,7 +158,8 @@ function expandDotenvValues(values: Record<string, string>, env: Record<string, 
 	return expanded;
 }
 
-function filterChildShellEnvInternal(
+/** `env` without the values it took from `cwd`'s dotenv files (Bun's autoload or this module's read). */
+function withoutLaunchDotenv(
 	env: Record<string, string | undefined>,
 	cwd: string,
 	onDotenvValue?: (value: string) => void,
@@ -167,9 +168,13 @@ function filterChildShellEnvInternal(
 	const result = filterProcessEnv(env);
 	const projectEnv = parseEnvFile(path.join(cwd, ".env"));
 	const launchNodeEnv = runtimeLaunchEnvValues ? runtimeLaunchEnvValues.get("NODE_ENV") : env.NODE_ENV;
-	const nodeEnvName = `.env.${launchNodeEnv || "development"}`;
+	const launchBunEnv = runtimeLaunchEnvValues ? runtimeLaunchEnvValues.get("BUN_ENV") : env.BUN_ENV;
+	const mode = bunDotenvMode(launchBunEnv, launchNodeEnv);
+	const nodeEnvName = `.env.${mode}`;
 	const modeEnv = parseEnvFile(path.join(cwd, nodeEnvName));
-	const localEnv = parseEnvFile(path.join(cwd, ".env.local"));
+	// Bun's test mode skips `.env.local`.
+	const anyLocalEnv = parseEnvFile(path.join(cwd, ".env.local"));
+	const localEnv = mode === "test" ? {} : anyLocalEnv;
 	const modeLocalEnv = parseEnvFile(path.join(cwd, `${nodeEnvName}.local`));
 	const launchEnv = { ...projectEnv, ...modeEnv, ...localEnv, ...modeLocalEnv };
 	const expandedLaunchEnv = {
@@ -180,14 +185,14 @@ function filterChildShellEnvInternal(
 	};
 	let fallbackLaunchEnv: Record<string, string> | undefined;
 	let expandedFallbackLaunchEnv: Record<string, string> | undefined;
-	if (!runtimeLaunchEnvValues && nodeEnvName !== ".env.development") {
+	if (!runtimeLaunchEnvValues && mode !== "development") {
 		const fallbackModeEnv = parseEnvFile(path.join(cwd, ".env.development"));
 		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, ".env.development.local"));
-		const candidate = { ...projectEnv, ...fallbackModeEnv, ...localEnv, ...fallbackModeLocalEnv };
+		const candidate = { ...projectEnv, ...fallbackModeEnv, ...anyLocalEnv, ...fallbackModeLocalEnv };
 		const expandedCandidate = {
 			...expandDotenvValues(projectEnv, result),
 			...expandDotenvValues(fallbackModeEnv, result),
-			...expandDotenvValues(localEnv, result),
+			...expandDotenvValues(anyLocalEnv, result),
 			...expandDotenvValues(fallbackModeLocalEnv, result),
 		};
 		if (candidate.NODE_ENV === env.NODE_ENV || expandedCandidate.NODE_ENV === env.NODE_ENV) {
@@ -241,6 +246,15 @@ function filterChildShellEnvInternal(
 			delete result[key];
 		}
 	}
+	return result;
+}
+
+function filterChildShellEnvInternal(
+	env: Record<string, string | undefined>,
+	cwd: string,
+	onDotenvValue?: (value: string) => void,
+): Record<string, string> {
+	const result = withoutLaunchDotenv(env, cwd, onDotenvValue);
 	// Last, after dotenv merging: no source (inherited, launcher, or dotenv) may
 	// pin the child shell to the agent's own repository.
 	stripGitRepoLocationEnv(result);
@@ -386,6 +400,9 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 	}
 }
 
+/** Names this module set from OMP's own dotenv files (agent directory, config root, home), with the values it set. */
+const userDotenvValuesLoadedByOmp = new Map<string, string>();
+
 for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	for (const key in file) {
 		if (isMacosMallocStackLoggingEnvName(key)) continue;
@@ -393,8 +410,156 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
+			else userDotenvValuesLoadedByOmp.set(key, file[key]);
 		}
 	}
+}
+
+/**
+ * This process's environment as its launcher gave it: without the values it took from its own launch directory's
+ * dotenv files (Bun's autoload or this module's read) or from OMP's dotenv files.
+ */
+export function explicitEnv(): Record<string, string> {
+	const result = withoutLaunchDotenv(process.env, launchProjectDir);
+	for (const [key, value] of userDotenvValuesLoadedByOmp) {
+		if (result[key] === value) delete result[key];
+	}
+	return result;
+}
+
+/**
+ * The mode Bun's runtime picks its dotenv files by, from the launcher's variables: `BUN_ENV` when the launcher set it,
+ * even to an empty value, else `NODE_ENV`; `production` or `test` when that is exactly the value, `development` for
+ * any other value or none.
+ */
+function bunDotenvMode(bunEnv: string | undefined, nodeEnv: string | undefined): "production" | "test" | "development" {
+	const selector = bunEnv ?? nodeEnv;
+	return selector === "production" || selector === "test" ? selector : "development";
+}
+
+/**
+ * The dotenv files Bun's runtime autoloads from its launch directory, in the order it reads them; the first to define
+ * a name wins. Test mode skips `.env.local`.
+ */
+function bunDotenvFiles(launcher: Record<string, string>): string[] {
+	const mode = bunDotenvMode(launcher.BUN_ENV, launcher.NODE_ENV);
+	return [`.env.${mode}.local`, ...(mode === "test" ? [] : [".env.local"]), `.env.${mode}`, ".env"];
+}
+
+/** The index of the `}` that closes a `${` whose body starts at `from`, or -1. */
+function closingBrace(value: string, from: number): number {
+	let depth = 1;
+	for (let i = from; i < value.length; i++) {
+		if (value[i] === "{") depth++;
+		else if (value[i] === "}" && --depth === 0) return i;
+	}
+	return -1;
+}
+
+const BUN_REFERENCE_RE = /^([A-Za-z0-9_]*)(?::-([\s\S]*))?$/;
+const BUN_NAME_RE = /^[A-Za-z0-9_]+/;
+
+/**
+ * A dotenv value as Bun's runtime autoload expands it: `\$` is a literal `$`; `$NAME` (letters, digits and `_`) and
+ * `${NAME}` take `NAME`'s current value, empty when it has none; `${NAME:-default}` takes the default, expanded, only
+ * when `NAME` has no value (an empty one is kept). Any other `${…}` stays as written, what it holds included, and so
+ * does the rest of the value after a `${` that no `}` closes; a `$` that starts no name stays too. A value taken is
+ * not expanded again.
+ */
+function expandBunDotenvValue(value: string, env: Record<string, string>): string {
+	let out = "";
+	let i = 0;
+	while (i < value.length) {
+		const ch = value[i];
+		if (ch === "\\" && value[i + 1] === "$") {
+			out += "$";
+			i += 2;
+		} else if (ch !== "$") {
+			out += ch;
+			i++;
+		} else if (value[i + 1] === "{") {
+			const end = closingBrace(value, i + 2);
+			if (end === -1) {
+				out += value.slice(i);
+				break;
+			}
+			const reference = BUN_REFERENCE_RE.exec(value.slice(i + 2, end));
+			if (!reference) {
+				out += value.slice(i, end + 1);
+				i = end + 1;
+				continue;
+			}
+			const [, name, fallback] = reference;
+			if (Object.hasOwn(env, name)) out += env[name];
+			else if (fallback !== undefined) out += expandBunDotenvValue(fallback, env);
+			i = end + 1;
+		} else {
+			const name = BUN_NAME_RE.exec(value.slice(i + 1))?.[0];
+			if (name === undefined) {
+				out += "$";
+				i++;
+				continue;
+			}
+			if (Object.hasOwn(env, name)) out += env[name];
+			i += 1 + name.length;
+		}
+	}
+	return out;
+}
+
+/**
+ * The environment Bun's runtime (as of Bun 1.4) hands a launch in `dir` before any omp code runs, from `launcher`:
+ * it reads the {@link bunDotenvFiles} one by one, each whole. A name the launcher set, even to an empty value, or an
+ * earlier file defined keeps its value; within a file the last definition counts. Then each name the file added is
+ * expanded in file order ({@link expandBunDotenvValue}) against the launcher's values, the earlier files' and the
+ * file's own, expanded or not yet. The names and values start-up drops ({@link filterProcessEnv}) are left out.
+ * A launch whose autoload is turned off (`bunfig.toml`, `--no-env-file`) reads none of these files.
+ */
+export function bunAutoloadedEnv(dir: string, launcher: Record<string, string>): Record<string, string> {
+	const env: Record<string, string> = { ...launcher };
+	for (const name of bunDotenvFiles(launcher)) {
+		let parsed: Record<string, string | undefined>;
+		try {
+			parsed = parseEnv(fs.readFileSync(path.join(dir, name), "utf-8"));
+		} catch {
+			continue;
+		}
+		const added: string[] = [];
+		for (const key in parsed) {
+			const value = parsed[key];
+			if (value === undefined || Object.hasOwn(env, key)) continue;
+			env[key] = value;
+			added.push(key);
+		}
+		for (const key of added) env[key] = expandBunDotenvValue(env[key], env);
+	}
+	return filterProcessEnv(env);
+}
+
+/**
+ * The environments a launch in `dir` can start with, read without changing anything, from `launcher` (by default
+ * {@link explicitEnv}). The first is the compiled binary's, which autoloads no dotenv file. The second is that of a
+ * launch through Bun's runtime (`bun`, the dev launcher), which starts from {@link bunAutoloadedEnv}. Each then gets,
+ * in the order this module applies them at start-up, `dir`'s `.env` and the agent directory's, the config root's and
+ * the home directory's `.env`, each filling only a name still unset or empty; `OTEL_*` names in OMP's own files stay
+ * out, as they do at start-up. Like start-up, it reads `dir`'s files in an untrusted project too.
+ */
+export function launchEnvsFor(dir: string, launcher: Record<string, string> = explicitEnv()): Record<string, string>[] {
+	return [withStartupDotenv(launcher, dir), withStartupDotenv(bunAutoloadedEnv(dir, launcher), dir)];
+}
+
+/** `env` with `dir`'s `.env` and OMP's own `.env` files applied as this module applies them at start-up. */
+function withStartupDotenv(env: Record<string, string>, dir: string): Record<string, string> {
+	const result = { ...env };
+	const dirEnv = parseEnvFile(path.join(dir, ".env"));
+	for (const file of [dirEnv, agentEnv, piEnv, homeEnv]) {
+		for (const key in file) {
+			if (isMacosMallocStackLoggingEnvName(key)) continue;
+			if (file !== dirEnv && foldOtelEnvName(key, process.platform).startsWith("OTEL_")) continue;
+			if (!result[key]) result[key] = file[key];
+		}
+	}
+	return result;
 }
 
 // Directory-affecting keys (XDG_*_HOME, and in default mode PI_CODING_AGENT_DIR)

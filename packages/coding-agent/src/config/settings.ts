@@ -18,7 +18,6 @@ import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { type GeneratedProvider, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
-	expandTilde,
 	getAgentDbPath,
 	getAgentDir,
 	getLastChangelogVersionPath,
@@ -29,13 +28,13 @@ import {
 	isRecord,
 	logger,
 	MAIN_CONFIG_FILENAMES,
-	pathIsWithinLexical,
 	procmgr,
 } from "@oh-my-pi/pi-utils";
 import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { JSONC, YAML } from "bun";
 import { configOverlayPaths, readConfigOverlay } from "./config-overlays";
+import { pathMatchesPrefix, pathScopePrefixes, resolvePathScopedStrings, stringArrayFromUnknown } from "./path-scope";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-roles";
@@ -465,14 +464,6 @@ export function dropSettingsGroupShadows(data: RawSettings, sourcePath: string, 
 	return result;
 }
 
-function normalizePathPrefix(prefix: string): string {
-	return path.resolve(expandTilde(prefix));
-}
-
-function pathMatchesPrefix(cwd: string, prefix: string): boolean {
-	return pathIsWithinLexical(normalizePathPrefix(prefix), path.resolve(cwd));
-}
-
 /**
  * Phonon voice replacing each retired Kokoro voice family, keyed by Kokoro's
  * accent/gender prefix (`af_heart` → American female → `harper`).
@@ -534,12 +525,6 @@ function migrateBooleanSecretsEnabled(raw: RawSettings): void {
 	if (isRecord(canonical) && typeof canonical.enabled === "boolean") {
 		canonical.enabled = canonical.enabled ? "on" : "off";
 	}
-}
-
-function stringArrayFromUnknown(value: unknown): string[] {
-	if (typeof value === "string") return [value];
-	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
-	return [];
 }
 
 /**
@@ -663,16 +648,6 @@ function runChangeListeners(listeners: ReadonlySet<SettingChangeListener>, setti
 	}
 }
 
-/** Path prefixes a path-scoped array entry names under `path`, `paths`, `pathPrefix`, `pathPrefixes`. */
-function pathScopePrefixes(entry: Record<string, unknown>): string[] {
-	return [
-		...stringArrayFromUnknown(entry.path),
-		...stringArrayFromUnknown(entry.paths),
-		...stringArrayFromUnknown(entry.pathPrefix),
-		...stringArrayFromUnknown(entry.pathPrefixes),
-	];
-}
-
 /**
  * Default entries an object-item path-scoped `list` keeps: a non-empty list of only scoped entries
  * adds to the setting's default (the built-in interceptor rules) rather than replacing it, so this
@@ -742,24 +717,7 @@ function resolvePathScopedArray(setting: AnySetting, value: unknown, cwd: string
 		resolved.push(...scopedListDefault(setting, value));
 		return resolved;
 	}
-
-	for (const entry of value) {
-		if (typeof entry === "string") {
-			resolved.push(entry);
-			continue;
-		}
-		if (!isRecord(entry)) continue;
-
-		const prefixes = pathScopePrefixes(entry);
-		if (prefixes.length === 0 || !prefixes.some(prefix => pathMatchesPrefix(cwd, prefix))) continue;
-
-		resolved.push(
-			...stringArrayFromUnknown(entry.values),
-			...stringArrayFromUnknown(entry.items),
-			...stringArrayFromUnknown(entry[scope.valuesKey]),
-		);
-	}
-	return resolved;
+	return resolvePathScopedStrings(value, scope.valuesKey, cwd);
 }
 
 /**
