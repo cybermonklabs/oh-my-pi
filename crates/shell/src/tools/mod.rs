@@ -531,6 +531,10 @@ impl ExtProc for Tracked {
 	fn release(&mut self) {
 		self.child.release();
 	}
+
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		self.child.on_reaped(hook)
+	}
 }
 
 #[cfg(unix)]

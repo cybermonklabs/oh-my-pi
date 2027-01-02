@@ -30,6 +30,20 @@ pub struct UnitInfo {
 	pub started_at: SystemTime,
 }
 
+/// How a unit is known by pid ([`Units::pid`]), decided as it runs: a unit
+/// reported before its decision came has it here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitPid {
+	/// The OS pid of the lone program it runs (`$!` names it).
+	Program(u32),
+	/// Its lone command's program may still give it that program's pid: the
+	/// decision is still to come.
+	Deciding,
+	/// Its virtual pid: it runs more than one program, or none, or is a
+	/// pipeline.
+	Virtual,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitExitKind {
 	Exited,
@@ -90,6 +104,8 @@ struct Record {
 	exit:      Option<UnitExit>,
 	published: bool,
 	cancelled: bool,
+	/// Its pid is still to be decided ([`UnitPid::Deciding`]).
+	deciding:  bool,
 	streams:   Option<Arc<PipeTaps>>,
 	// Pumps hold only a weak mirror: releasing a live unit releases its ring.
 	output:    Option<Arc<dyn PipeMirror>>,
@@ -98,13 +114,20 @@ struct Record {
 
 #[derive(Clone, Default)]
 pub struct Units {
-	family:  Arc<UnitFamily>,
-	records: Arc<Mutex<BTreeMap<JobToken, Record>>>,
+	family:   Arc<UnitFamily>,
+	records:  Arc<Mutex<BTreeMap<JobToken, Record>>>,
+	/// The unit each nested unit was started in, as it was started: a
+	/// record's `info.parent` moves to the next unit out once that one ends,
+	/// and an ended unit's record goes, but what it started stays its work
+	/// ([`Self::lineage`]). An entry stays while a unit that has not ended,
+	/// or the unit of a vproc (which can still spawn), has it in its lineage
+	/// ([`Self::prune`]). Locked after `records`.
+	ancestry: Arc<Mutex<BTreeMap<JobToken, JobToken>>>,
 }
 
 impl Units {
 	pub(crate) fn new(family: Arc<UnitFamily>) -> Self {
-		Self { family, records: Arc::default() }
+		Self { family, records: Arc::default(), ancestry: Arc::default() }
 	}
 
 	fn parent_origin(
@@ -174,10 +197,14 @@ impl Units {
 			exit: None,
 			published: false,
 			cancelled: false,
+			deciding: false,
 			streams: Some(streams),
 			output: Some(output),
 			watch: None,
 		});
+		if let Some(parent) = unit.parent {
+			self.ancestry.lock().insert(token, parent);
+		}
 		Ok(Some(token))
 	}
 
@@ -192,7 +219,87 @@ impl Units {
 			r.info.number = number.or(r.info.number);
 			r.info.pid = pid.or(r.info.pid);
 			r.info.detached |= detached;
+			r.deciding &= pid.is_none();
 		}
+	}
+
+	pub(crate) fn deciding(&self, token: JobToken, deciding: bool) {
+		if let Some(r) = self.records.lock().get_mut(&token) {
+			r.deciding = deciding;
+		}
+	}
+
+	/// How unit `token` is known by pid now, also when it was reported before
+	/// that was decided ([`Self::publish`] copies what it knew then). `None`
+	/// for a unit not (or no longer) recorded, and for a released one
+	/// ([`Self::release`]), which a live unit stays until it ends.
+	pub(crate) fn pid(&self, token: JobToken) -> Option<UnitPid> {
+		let records = self.records.lock();
+		let r = records.get(&token).filter(|r| r.streams.is_some())?;
+		Some(match r.info.pid {
+			Some(pid) => UnitPid::Program(pid),
+			None if r.deciding && r.exit.is_none() => UnitPid::Deciding,
+			None => UnitPid::Virtual,
+		})
+	}
+
+	/// Whether unit `token` is recorded and has not ended.
+	pub(crate) fn live(&self, token: JobToken) -> bool {
+		self
+			.records
+			.lock()
+			.get(&token)
+			.is_some_and(|r| r.exit.is_none())
+	}
+
+	/// Unit `token` and the units it was started in, innermost first: as
+	/// they were when it started, also once they ended or it was released.
+	pub(crate) fn lineage(&self, token: JobToken) -> Vec<JobToken> {
+		lineage(&self.ancestry.lock(), token)
+	}
+
+	/// Whether a unit of `tokens`, or a unit started in one of them, is
+	/// recorded and has not ended.
+	pub(crate) fn run_in(&self, tokens: &[JobToken]) -> bool {
+		let records = self.records.lock();
+		let ancestry = self.ancestry.lock();
+		records.iter().any(|(&token, r)| {
+			r.exit.is_none()
+				&& lineage(&ancestry, token)
+					.iter()
+					.any(|unit| tokens.contains(unit))
+		})
+	}
+
+	/// Drop the lineage entries that nothing can ask for any more: those on
+	/// the lineage of no unit that has not ended, nor of a unit of
+	/// `referenced` (the units of the shell's vprocs, which may still spawn
+	/// or launch a program: [`Self::lineage`] is read then). A process
+	/// already spawned or launching keeps the lineage it was counted with.
+	pub(crate) fn prune(&self, referenced: &[JobToken]) {
+		let records = self.records.lock();
+		let mut ancestry = self.ancestry.lock();
+		let live = records
+			.iter()
+			.filter(|(_, r)| r.exit.is_none())
+			.map(|(&token, _)| token);
+		let mut keep = std::collections::BTreeSet::new();
+		for token in live.chain(referenced.iter().copied()) {
+			let mut at = token;
+			while let Some(&parent) = ancestry.get(&at) {
+				if !keep.insert(at) {
+					break;
+				}
+				at = parent;
+			}
+		}
+		ancestry.retain(|token, _| keep.contains(token));
+	}
+
+	/// How many lineage entries are kept.
+	#[cfg(test)]
+	pub(crate) fn ancestry_len(&self) -> usize {
+		self.ancestry.lock().len()
 	}
 
 	pub(crate) fn publish(&self, run: RunId) -> Vec<UnitInfo> {
@@ -301,6 +408,7 @@ impl Units {
 
 	pub(crate) fn lost(&self) {
 		let records = std::mem::take(&mut *self.records.lock());
+		self.ancestry.lock().clear();
 		for (token, r) in records {
 			if r.exit.is_none()
 				&& let Some(streams) = r.streams
@@ -439,4 +547,19 @@ impl Units {
 			}
 		});
 	}
+}
+
+/// Unit `token` and the units it was started in, innermost first, by the
+/// parent each was started in (`ancestry`, [`Units::ancestry`]).
+fn lineage(ancestry: &BTreeMap<JobToken, JobToken>, token: JobToken) -> Vec<JobToken> {
+	let mut lineage = vec![token];
+	let mut at = token;
+	while let Some(&parent) = ancestry.get(&at) {
+		if lineage.contains(&parent) {
+			break;
+		}
+		lineage.push(parent);
+		at = parent;
+	}
+	lineage
 }

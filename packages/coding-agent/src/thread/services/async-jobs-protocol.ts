@@ -79,6 +79,8 @@ export interface AsyncJobWire {
 		readonly cwd: string;
 		readonly pids: readonly number[];
 		readonly adoptablePid?: number;
+		/** The process tells when every process the command started is gone (`waitJobGone`). */
+		readonly waitsGone?: boolean;
 	};
 	/** Whether the job offers widget inputs on the root's thread. */
 	readonly hasWidgetInputs: boolean;
@@ -112,7 +114,13 @@ export interface JobFeedDelta {
 
 /** Data stand-in for `process` / `widgetInputs` of a job registered from a worker. */
 export interface WireJobFeed {
-	readonly process?: { readonly command: string; readonly cwd: string; readonly adoptablePid?: number };
+	readonly process?: {
+		readonly command: string;
+		readonly cwd: string;
+		readonly adoptablePid?: number;
+		/** The worker process's `waitGone`, when it has one (a worker function). */
+		readonly waitGone?: (timeoutMs: number) => Promise<boolean>;
+	};
 	/** Present when the job offers widget inputs; their brief at registration. */
 	readonly brief?: JobWidgetBrief;
 	/**
@@ -267,6 +275,11 @@ export type AsyncJobManagerProtocol = {
 	widgetRequestCaption: RpcMethod<[jobId: string], void>;
 	widgetSubscribe: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	widgetForget: RpcMethod<[jobId: string], void>;
+	/**
+	 * The row's `process.waitGone(timeoutMs)` on main, reaching the thread whose shell runs the job; false for unknown
+	 * ids and for a process that cannot tell.
+	 */
+	waitJobGone: RpcMethod<[jobId: string, generation: number, timeoutMs: number], boolean>;
 };
 
 const SHUTDOWN_SENTINEL_KEY = "__ompAsyncJobManagerShutdown";

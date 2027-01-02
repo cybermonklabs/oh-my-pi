@@ -115,7 +115,12 @@ class WorkerJobFeed {
 		const { process, widgetInputs } = this.#inputs;
 		return {
 			process: process
-				? { command: process.command, cwd: process.cwd, adoptablePid: process.adoptablePid }
+				? {
+						command: process.command,
+						cwd: process.cwd,
+						adoptablePid: process.adoptablePid,
+						waitGone: process.waitGone?.bind(process),
+					}
 				: undefined,
 			brief: widgetInputs?.brief(),
 			pull: ack => this.delta(ack),
@@ -267,6 +272,9 @@ export class RemoteAsyncJob implements AsyncJob {
 						cwd: wire.process.cwd,
 						adoptablePid: wire.process.adoptablePid,
 						pids: () => pids,
+						...(wire.process.waitsGone
+							? { waitGone: (timeoutMs: number) => manager.waitJobGone(wire.id, wire.generation, timeoutMs) }
+							: {}),
 					}
 				: undefined);
 		this.widgetInputs = local?.widgetInputs;
@@ -651,6 +659,15 @@ export class RemoteAsyncJobManager
 			this.#settled.set(generation, settled);
 		}
 		return settled;
+	}
+
+	/** Main's `waitJobGone`; a closed link reads as not gone. */
+	async waitJobGone(jobId: string, generation: number, timeoutMs: number): Promise<boolean> {
+		try {
+			return await this.#remote.call("waitJobGone", jobId, generation, timeoutMs);
+		} catch {
+			return false;
+		}
 	}
 
 	/** Local controller for `jobId`, aborted with main's (unmapped) reason; one per job while it runs. */

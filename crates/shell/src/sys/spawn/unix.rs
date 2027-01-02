@@ -187,7 +187,7 @@ fn waiter(mb: &Arc<Mailbox>) {
 	while let Some((pid, tracker, shared)) = next_wait(mb) {
 		let status = wait_exit(pid, &tracker);
 		if tracker.exited(status) {
-			shared.state.reap(pid);
+			shared.state.reap(pid, &tracker);
 		}
 		drop(tracker);
 		let mut idle = IDLE.lock();
@@ -536,11 +536,16 @@ impl State {
 
 	/// Retire a process-only scope before its pid can be reused, reaping the
 	/// process; its resource usage. Readers hold this lock while collecting
-	/// the process table too.
-	fn reap(&self, pid: i32) -> libc::rusage {
-		let mut gs = self.groups.lock();
-		gs.list.retain(|s| *s != Scope::Process { pid });
-		reap(pid)
+	/// the process table too. Then the process's own `tracker` learns it is
+	/// gone ([`Tracker::reaped`]).
+	fn reap(&self, pid: i32, tracker: &Tracker) -> libc::rusage {
+		let usage = {
+			let mut gs = self.groups.lock();
+			gs.list.retain(|s| *s != Scope::Process { pid });
+			reap(pid)
+		};
+		tracker.reaped();
+		usage
 	}
 }
 
@@ -1395,7 +1400,7 @@ fn started(
 		// member under another user id survives it. A refused kill leaves
 		// the terminal with the group, whose other processes may still run.
 		let killed = scope.signal(Signal::Kill).is_ok();
-		shared.state.reap(pid);
+		shared.state.reap(pid, &tracker);
 		if killed && let Some(handover) = handover {
 			handover.give_back(job_group);
 		}
@@ -3512,7 +3517,7 @@ impl UnixProc {
 		{
 			let status = wait_exit(self.pid, &self.tracker);
 			if self.tracker.exited(status) {
-				self.shared.state.reap(self.pid);
+				self.shared.state.reap(self.pid, &self.tracker);
 			}
 		}
 	}
@@ -3586,7 +3591,7 @@ impl ExtProc for UnixProc {
 		// The zombie is only queryable until it is reaped.
 		#[cfg(target_os = "macos")]
 		let apple = apple_usage(self.pid);
-		let ru = self.shared.state.reap(self.pid);
+		let ru = self.shared.state.reap(self.pid, &self.tracker);
 		self.reaped = true;
 		#[cfg(target_os = "linux")]
 		let ru = self.report.take().and_then(measure::usage).unwrap_or(ru);
@@ -3609,6 +3614,14 @@ impl ExtProc for UnixProc {
 	/// calls) still reaches it; nothing else ends it.
 	fn release(&mut self) {
 		self.detached = true;
+	}
+
+	/// Every reap of the process tells its own tracker ([`State::reap`]):
+	/// the one here ([`Self::usage`]), the drop's, and a waiter's once the
+	/// handle is gone.
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		self.tracker.on_reaped(hook);
+		None
 	}
 }
 
@@ -3639,7 +3652,7 @@ impl Drop for UnixProc {
 			drop(life);
 			if exited {
 				if !self.reaped {
-					self.shared.state.reap(self.pid);
+					self.shared.state.reap(self.pid, &self.tracker);
 				}
 				return;
 			}
@@ -3653,7 +3666,7 @@ impl Drop for UnixProc {
 			Abandon::Exited => {
 				drop(life);
 				if !self.reaped {
-					self.shared.state.reap(self.pid);
+					self.shared.state.reap(self.pid, &self.tracker);
 				}
 			},
 			Abandon::Orphaned { term, sweep_at } => {
@@ -3664,7 +3677,7 @@ impl Drop for UnixProc {
 				let _ = self.scope.signal(Signal::Cont);
 				drop(life);
 				self.term_outside_scope(&family);
-				self.shared.state.reap(self.pid);
+				self.shared.state.reap(self.pid, &self.tracker);
 				let journal = Journal::open(&self.shared.state, self.scope, false, now);
 				escalate_at(&self.tracker, self.scope, sweep_at, family, journal);
 			},

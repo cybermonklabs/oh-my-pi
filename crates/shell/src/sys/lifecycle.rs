@@ -18,7 +18,7 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard};
 
-use crate::bash::{ExitStatus, ProcEvent, Signal};
+use crate::bash::{ExitStatus, ProcEvent, ReapHook, Signal};
 
 /// State of one external.
 #[derive(Debug, Default)]
@@ -244,11 +244,30 @@ impl Lifecycle {
 }
 
 /// The lifecycle plus the input-pump cancellation shared by an `ExtProc`
-/// (whose `poll_wait` polls the pumps) and its waiter.
+/// (whose `poll_wait` polls the pumps) and its waiter, and what to call once
+/// the process is gone.
 #[derive(Debug)]
 pub struct Tracker {
 	life:   Mutex<Lifecycle>,
 	cancel: AtomicBool,
+	reap:   Mutex<Reap>,
+}
+
+/// Whether the process is gone ([`Tracker::reaped`]), and what to call once
+/// it is ([`Tracker::on_reaped`]).
+#[derive(Default)]
+struct Reap {
+	done: bool,
+	hook: Option<ReapHook>,
+}
+
+impl std::fmt::Debug for Reap {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Reap")
+			.field("done", &self.done)
+			.field("hook", &self.hook.is_some())
+			.finish()
+	}
 }
 
 impl Tracker {
@@ -257,6 +276,7 @@ impl Tracker {
 		Arc::new(Self {
 			life:   Mutex::new(Lifecycle::new(draining)),
 			cancel: AtomicBool::new(false),
+			reap:   Mutex::new(Reap::default()),
 		})
 	}
 
@@ -299,6 +319,33 @@ impl Tracker {
 		reap
 	}
 
+	/// Call `hook` once the process is gone ([`Self::reaped`]); at once when
+	/// it is already. One hook: a later one takes the place of an earlier.
+	pub fn on_reaped(&self, hook: ReapHook) {
+		let mut reap = self.reap.lock();
+		if reap.done {
+			drop(reap);
+			hook();
+		} else {
+			reap.hook = Some(hook);
+		}
+	}
+
+	/// The process is gone: reaped (Unix), so its pid is free for the OS to
+	/// reuse, or its handle saw it exit (Windows). Calls the hook
+	/// [`Self::on_reaped`] left, once; this tracker is the process's own, so
+	/// a reuse of its pid cannot reach the hook.
+	pub fn reaped(&self) {
+		let hook = {
+			let mut reap = self.reap.lock();
+			reap.done = true;
+			reap.hook.take()
+		};
+		if let Some(hook) = hook {
+			hook();
+		}
+	}
+
 	/// [`Lifecycle::drained`], waking the poller.
 	pub fn drained(&self) {
 		let waker = self.life.lock().drained();
@@ -330,7 +377,10 @@ impl Tracker {
 
 #[cfg(test)]
 mod tests {
-	use std::{sync::Arc, task::Wake};
+	use std::{
+		sync::{Arc, atomic::AtomicUsize},
+		task::Wake,
+	};
 
 	use super::*;
 
@@ -360,6 +410,35 @@ mod tests {
 		life.drained().expect("last drain wakes").wake();
 		assert!(flag.0.load(Ordering::SeqCst));
 		assert_eq!(life.poll(&cx), Poll::Ready(ExitStatus::Exited(3)));
+	}
+
+	/// A tracker's reap hook runs once its process is gone, not at the exit
+	/// (an unreaped zombie still holds its pid), once, and only for its own
+	/// process: another process's reap, which may be of a pid this one held
+	/// before, does not reach it. A hook left after the reap runs at once.
+	#[test]
+	fn the_reap_hook_runs_once_its_own_process_is_gone() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let hook = || -> ReapHook {
+			let calls = Arc::clone(&calls);
+			Box::new(move || {
+				calls.fetch_add(1, Ordering::SeqCst);
+			})
+		};
+		let (mine, other) = (Tracker::new(0), Tracker::new(0));
+		mine.on_reaped(hook());
+		let _ = mine.exited(ExitStatus::Exited(0));
+		other.reaped();
+		let before = calls.load(Ordering::SeqCst);
+		mine.reaped();
+		mine.reaped();
+		let after = calls.load(Ordering::SeqCst);
+		let late = Tracker::new(0);
+		late.reaped();
+		late.on_reaped(hook());
+		assert_eq!(before, 0, "the hook ran before its process was reaped");
+		assert_eq!(after, 1, "the hook did not run once at its process's reap");
+		assert_eq!(calls.load(Ordering::SeqCst), 2, "a hook left after the reap did not run");
 	}
 
 	#[test]
