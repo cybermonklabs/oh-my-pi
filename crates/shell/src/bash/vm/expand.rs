@@ -2539,7 +2539,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 		let braces = self.braces;
 		let done = self.compound_each(unit, elems, out, globs, assoc);
 		self.indexed_element = outer;
-		self.braces = braces;
+		if !true {
+			self.braces = braces;
+		}
 		done
 	}
 
