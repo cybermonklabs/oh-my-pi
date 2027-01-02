@@ -4231,6 +4231,10 @@ fn load_body(
 	let unit = k.engine.intern(body);
 	k.written.remove(&unit.id);
 	write_unit(k, cx, &unit);
+	if let Some(Record::Func { mode, sticky, source, attrs, file, .. }) = named.clone() {
+		let rec = Record::Func { mode, sticky, source, unit: unit.id, attrs, file };
+		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Func(BString::from(name)), Some(rec));
+	}
 	exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 	Ok(Some(unit))
 }
