@@ -8089,7 +8089,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+	async #emitSessionEvent(
+		event: AgentSessionEvent,
+		options: { detachExtensions?: boolean; releaseExtensionTurnsOn?: AbortSignal } = {},
+	): Promise<void> {
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -8119,7 +8122,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// unrelated events, mid-turn maintenance, or queued steering. `agent_end` needs
 		// no deferral: #checkRun emits it only once no prompt is in flight.
 		this.#emit(event);
-		const extensionEmit = this.#emitExtensionEvent(event);
+		const extensionEmit = this.#emitExtensionEvent(event, options.releaseExtensionTurnsOn);
 		if (options.detachExtensions) {
 			void extensionEmit.catch(error => {
 				logger.warn("Detached session event extension emit failed", {
@@ -10921,7 +10924,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Emit extension events based on session events */
-	async #emitExtensionEvent(event: AgentSessionEvent): Promise<void> {
+	async #emitExtensionEvent(event: AgentSessionEvent, releaseTurnOn?: AbortSignal): Promise<void> {
 		if (!this.#extensionRunner) return;
 		if (event.type === "agent_start") {
 			this.#turnIndex = 0;
@@ -10937,7 +10940,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const mapped = extensionEventFromSessionEvent(event, this.#turnIndex);
 		if (!mapped) return;
 		if (event.type === "turn_end") this.#turnIndex++;
-		await this.#extensionRunner.emit(mapped);
+		await this.#extensionRunner.emit(mapped, releaseTurnOn ? { releaseTurnOn } : undefined);
 	}
 
 	/**
@@ -14525,6 +14528,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A streaming session owns a live run whose warming must survive.
 		if (!this.isStreaming && !this.isCompacting) this.#cacheWarmer?.cancel();
 		await this.#inLogContext(() => this.#maintenance.runIdleCompaction(options));
+	}
+
+	stopIdleCompaction(): Promise<void> | undefined {
+		return this.#maintenance.stopIdleCompaction();
+	}
+
+	idleCompactionEnded(): Promise<void> | undefined {
+		return this.#maintenance.idleCompactionEnded();
 	}
 
 	/** Override cache warming for this session only, never writing config.yml; returns the effective mode. */

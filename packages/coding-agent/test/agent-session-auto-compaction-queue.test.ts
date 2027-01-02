@@ -776,23 +776,25 @@ describe("AgentSession auto-compaction queue resume", () => {
 	it.each([
 		["a launch completion", queueLaunchCompletion],
 		["an IRC wake", deliverPing],
-	])("lets an abort settle while %s waits out idle compaction, and delivers it afterwards", async (_name, start) => {
-		const held = await holdIdleCompaction();
-		const started = start(session);
-		// The idle flush reaches the barrier first; abort() must not wait for the compaction behind it.
-		await scheduler.yield();
-		await settleWhileHeld(held, async () => {
-			await session.abort();
-			expect(held.order).toEqual([]);
-		});
-		await started;
-		await until(() => held.order.includes("agent_start"), "the held work to start its turn");
-		await settleTurn();
-		// The abort cancelled the pass itself too; what matters is that the held work ran once it had ended.
-		expect(held.order).toEqual(["compaction ended", "agent_start"]);
-		expect(held.compactedAtRequest).toHaveLength(1);
-		expect(session.ircWakesPending).toBe(false);
-	});
+	])(
+		"an abort ends an idle compaction whose handler still runs, and %s waiting it out is delivered afterwards",
+		async (_name, start) => {
+			const held = await holdIdleCompaction();
+			const started = start(session);
+			await scheduler.yield();
+			await settleWhileHeld(held, async () => {
+				await session.abort();
+				await until(() => held.order.includes("compaction ended"), "the stopped idle pass to end");
+				expect(held.order[0]).toBe("compaction ended");
+			});
+			await started;
+			await until(() => held.order.includes("agent_start"), "the held work to start its turn");
+			await settleTurn();
+			expect(held.order).toEqual(["compaction ended", "agent_start"]);
+			expect(held.compactedAtRequest).toHaveLength(1);
+			expect(session.ircWakesPending).toBe(false);
+		},
+	);
 
 	it("counts a held IRC wake as pending and lets input typed meanwhile start its turn, carrying the IRC message", async () => {
 		const held = await holdIdleCompaction();
