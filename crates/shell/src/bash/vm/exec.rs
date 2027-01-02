@@ -959,7 +959,7 @@ pub(super) fn exit_shell_at(
 		|| last1_stage(vp);
 	if !in_exit_trap
 		&& (zsh_level
-			|| sh_stage
+			|| false && sh_stage
 			|| vp
 				.frames
 				.iter()
