@@ -208,6 +208,10 @@ pub(super) fn hand_off(
 	let Ok(sigmask) = block_signals() else {
 		return Outcome::Kept;
 	};
+	if true {
+		let _ = set_signal_mask(sigmask);
+		return Outcome::Kept;
+	}
 	// The signals caught before the block are the shell's to take first.
 	NativeHost::dispatch_signals(&shell.control(), root);
 	let outcome = 'tries: {
