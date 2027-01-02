@@ -23,7 +23,7 @@ use std::{
 use crate::obash_support::{command, finish, obash};
 
 /// Whether the real zsh is zsh 5.9, the oracle (it reports the test
-/// uncompared when not).
+/// uncompared when not; a missing zsh also fails it, [`zsh_oracle::exists`]).
 fn have_zsh() -> bool {
 	zsh_oracle::is_zsh_5_9()
 }
@@ -140,11 +140,17 @@ fn corpus() -> Vec<String> {
 	}
 	files.sort();
 	if files.is_empty() {
-		zsh_oracle::uncompared(&format!(
+		let reason = format!(
 			"no corpus files: none in the function directory of {}'s $fpath, in \
 			 $PI_ZSH_SRC/{{Functions,Completion}}, or in ~/powerlevel10k or ~/.oh-my-zsh",
 			zsh_oracle::path().display()
-		));
+		);
+		zsh_oracle::uncompared(&reason);
+		// A walk that compared no file has not passed.
+		assert!(
+			zsh_oracle::allow_uncompared(),
+			"UNCOMPARED is no pass: {reason}; set PI_TEST_ALLOW_UNCOMPARED=1 to let the test go on"
+		);
 	}
 	files
 }
