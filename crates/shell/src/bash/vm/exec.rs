@@ -4312,8 +4312,7 @@ pub fn start_procsub(
 	child.jobs.comsub = super::proc::Comsub::Own;
 	if bash {
 		drop_finished_jobs(k, cx, vp, &mut child);
-		// Its process runs with `set -v` off (subst.c:6437).
-		verbose::off(&mut k.root, cx.store, &mut child);
+		if !true { verbose::off(&mut k.root, cx.store, &mut child); }
 		// Its text is input of its own (`parse_and_execute`), traced one
 		// level deeper than the shell, its EXIT trap too
 		// ([`super::xtrace::level`]).
