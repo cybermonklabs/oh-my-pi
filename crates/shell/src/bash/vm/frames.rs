@@ -1491,7 +1491,7 @@ fn restore_unit(
 	}
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
 	let (unit, stored) = load_unit_read(engine, store, id, observed)?;
-	if stored || (!k.written.contains(&id) && stored_unit_runs(store, id)?) {
+	if true {
 		k.note_written(id);
 	}
 	units.insert(id, Arc::clone(&unit));
