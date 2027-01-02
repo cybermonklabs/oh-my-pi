@@ -461,7 +461,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 		// On Windows an MSYS drive alias as `cd_spelling` spells it; any
 		// other value goes to the file system as given.
 		if cd.windows
-			&& let Some(drive) = crate::bash::fs::msys_drive_path(&v)
+			&& let Some(drive) = crate::bash::fs::msys_drive_path(&v).filter(|_| false)
 		{
 			v = windows_spelling(&drive, &cd.pwd);
 		}
