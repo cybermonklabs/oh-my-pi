@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { MnemopiOptions } from "@oh-my-pi/pi-mnemopi";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $envExact, getMemoriesDir, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { expandTilde } from "../tools/path-utils";
@@ -78,9 +79,12 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 	const dbPath = configuredDbPath?.trim()
 		? expandTilde(configuredDbPath.trim()).replaceAll("/", path.sep)
 		: path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db");
-	const scope = computeMnemopiBankScope(cfgMnemopiBank.get(settings), cwd, scoping);
+	const configuredBank = cfgMnemopiBank.get(settings);
+	const scope = computeMnemopiBankScope(configuredBank, cwd, scoping);
 	const recallBanks =
-		scoping === "global" ? scope.recallBanks : extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd);
+		scoping === "global"
+			? scope.recallBanks
+			: extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd, configuredBank);
 	const llmMode = cfgMnemopiLlmMode.get(settings);
 	const embeddingOverride = cfgMnemopiEmbeddingModel.get(settings);
 	const embeddingVariant = cfgMnemopiEmbeddingVariant.get(settings);
@@ -157,25 +161,27 @@ export interface MnemopiBankScope {
  *
  * Mnemopi has no tag-filtered recall, so `per-project-tagged` maps to a
  * project-local write bank plus a shared recall-visible bank. The project
- * bank is derived purely from {@link cwd} — see {@link projectBank} for the
- * stability contract.
+ * bank is derived from the primary checkout of {@link cwd}'s repository — see
+ * {@link projectBank}.
  */
 export function computeMnemopiBankScope(
 	configured: string | undefined,
 	cwd: string,
 	scoping: MnemopiScoping,
 ): MnemopiBankScope {
-	const project = projectBank(configured, cwd);
 	const globalBank = sharedBank(configured);
+	if (scoping === "global") {
+		return {
+			baseBank: globalBank,
+			bank: globalBank,
+			globalBank,
+			retainBank: globalBank,
+			recallBanks: [globalBank],
+		};
+	}
+	// Only the per-project modes look up the repository.
+	const project = projectBank(configured, cwd);
 	switch (scoping) {
-		case "global":
-			return {
-				baseBank: globalBank,
-				bank: globalBank,
-				globalBank,
-				retainBank: globalBank,
-				recallBanks: [globalBank],
-			};
 		case "per-project":
 			return {
 				baseBank: globalBank,
@@ -200,19 +206,35 @@ function sharedBank(configured: string | undefined): string {
 }
 
 /**
- * Derive the per-project bank id from `cwd` alone.
+ * Derive the per-project bank id from the primary checkout of `cwd`'s repository, so every linked
+ * git worktree and jj workspace of one repository shares the bank of its primary checkout.
  *
- * Earlier versions resolved the enclosing git root before hashing, which
- * made the bank id unstable: removing or adding a `.git` anywhere above the
- * cwd repointed the same conversation directory to a different bank and
- * fragmented memories (#2412). The git lookup is gone here; the rescue path
- * for already-fragmented installs lives in {@link extendRecallWithLegacyBanks}.
+ * #2412 hashed `cwd` alone because the enclosing git root it hashed before moved when a `.git`
+ * above the cwd came or went. Native discovery counts only a `.git` that leads to a repository,
+ * and resolves to the primary checkout rather than to the nearest root; a bank that a change of
+ * root leaves behind stays in recall through {@link extendRecallWithLegacyBanks}.
  */
 function projectBank(configured: string | undefined, cwd: string): string {
-	const projectRoot = path.resolve(cwd || ".");
+	return bankForRoot(configured, resolveProjectRoot(path.resolve(cwd || ".")));
+}
+
+function bankForRoot(configured: string | undefined, projectRoot: string): string {
 	const project = projectBankSegment(projectRoot);
 	const base = sanitizeBankName(configured);
 	return limitBankName(base ? `${base}-${project}` : project);
+}
+
+/**
+ * The primary checkout of the git or jj repository holding `directory`, else `directory` itself, with
+ * symlinks resolved so a path through a symlink names the same bank. Native discovery starts no process.
+ */
+function resolveProjectRoot(directory: string): string {
+	try {
+		return fs.realpathSync(vcs.repo(directory)?.primaryRoot() ?? directory);
+	} catch (error) {
+		logger.debug("Mnemopi: project root resolution failed, using cwd", { directory, error: String(error) });
+		return directory;
+	}
 }
 
 /**
@@ -235,12 +257,15 @@ export function projectBankSegment(projectRoot: string): string {
  *
  * Robust by design: a missing banks directory, unreadable bank dir, or
  * corrupt SQLite file is silently skipped. Scanning is capped at
- * {@link LEGACY_BANK_SCAN_LIMIT} to bound startup cost.
+ * {@link LEGACY_BANK_SCAN_LIMIT} to bound startup cost; the bank named from
+ * `cwd` alone, where this directory wrote before {@link projectBank} used the
+ * primary checkout, is checked by name first. `configured` is `mnemopi.bank`.
  */
 export function extendRecallWithLegacyBanks(
 	resolved: readonly string[],
 	dbPath: string,
 	cwd: string,
+	configured?: string,
 ): readonly string[] {
 	return withLoopPhase("mnemopi.open", () => {
 		const banksDir = path.join(path.dirname(dbPath), "banks");
@@ -253,6 +278,16 @@ export function extendRecallWithLegacyBanks(
 		}
 		const have = new Set(resolved);
 		const extras: string[] = [];
+		// The capped scan follows readdir order and can stop before this bank in a store with many banks.
+		const ownBank = bankForRoot(configured, cwdAbs);
+		if (
+			!have.has(ownBank) &&
+			entries.some(entry => entry.name === ownBank && entry.isDirectory()) &&
+			bankOnlyHasCwd(path.join(banksDir, ownBank, "mnemopi.db"), cwdAbs)
+		) {
+			extras.push(ownBank);
+			have.add(ownBank);
+		}
 		let scanned = 0;
 		for (const entry of entries) {
 			if (!entry.isDirectory() || have.has(entry.name)) continue;
