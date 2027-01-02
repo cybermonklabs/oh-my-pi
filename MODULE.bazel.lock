@@ -495,13 +495,13 @@
           "FILE:@@//crates/predict/Cargo.toml e78bc18a0dbe30781eefca1bf08b7c0c39199e4c4121da1301e4e321892feb67",
           "FILE:@@//crates/voice/Cargo.toml d0ac8315f9f12f90cb052e99bd41732d59433234c4f62d695af17383169a90b6",
           "FILE:@@//crates/vendor/candle-metal-kernels/Cargo.toml 662b2e938b6d1d84ddbde93e05c6e49004ff0bd6f1173127ef8d4a28092697f8",
-          "FILE:@@//crates/vendor/gix-odb/Cargo.toml 54d624872e79caa327353f338e3375dca8f3e7353c76d3fc319ff833b93de468",
+          "FILE:@@//crates/vendor/gix-odb/Cargo.toml 87cb71afef2e69c88036ae729bcb61a16d3e2129fd40ab828cbc57cf501b560b",
           "FILE:@@//crates/vendor/grep-searcher/Cargo.toml c7c888bdf130fa38b39baef2c7936d292a4a1819befdb5023fa13ef7552ab954",
           "FILE:@@//crates/vendor/jaq-core/Cargo.toml 03b68ce322cb8223c1d63d1888585630643eb617f6ce4ac0081f53f14f270810",
           "FILE:@@//crates/vendor/jaq-json/Cargo.toml 8a537454bf375a62c5a973665304f15f5d819b0279188603c0ce72727b0a3c29",
           "FILE:@@//crates/vendor/jaq-std/Cargo.toml 6f5e3b9b14b49bfded4e425ad217a72fc33cf040fdbe4cc38a6c5b1802026637",
           "FILE:@@//crates/vendor/napi/Cargo.toml efa7a5c4a479c1820929bd3eb5f19b51e6958cb6bfcdce282e4ae77fa0635a13",
-          "FILE:@@//crates/vendor/pcre2-sys/Cargo.toml 8a9cf5c2636ff14710647b6ab0fa21f1bc49d370a2395a3719b75405434f8fe6",
+          "FILE:@@//crates/vendor/pcre2-sys/Cargo.toml fcbd3903da1d783a72d15083bb6c09ee7943e3949b716b3304f8be0a8b5857b7",
           "FILE:@@//crates/vendor/tree-sitter-go/Cargo.toml c2a5257a59a915bfb71069e5bcedb84725d40233fa323338788adbcfad4e6417"
         ],
         "generatedRepoSpecs": {

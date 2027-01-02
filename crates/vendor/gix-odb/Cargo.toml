@@ -56,7 +56,9 @@ sha256 = [
 [lib]
 name = "gix_odb"
 path = "src/lib.rs"
-doctest = true
+# Its doc examples include tests/doctest.rs, which the crates.io package does not ship,
+# so they cannot build here; BUILD.bazel has no rust_doc_test for the same reason.
+doctest = false
 
 [dependencies.arc-swap]
 version = "1.9.0"

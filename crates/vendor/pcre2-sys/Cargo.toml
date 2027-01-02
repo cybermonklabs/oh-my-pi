@@ -37,6 +37,8 @@ publish = false
 [lib]
 name = "pcre2_sys"
 path = "src/lib.rs"
+# No doc examples: nothing for rustdoc to run, and BUILD.bazel has no rust_doc_test.
+doctest = false
 
 [dependencies.libc]
 version = "0.2.146"
