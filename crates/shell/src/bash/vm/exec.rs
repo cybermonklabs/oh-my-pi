@@ -3195,6 +3195,11 @@ const fn trap_key(f: &Frame) -> Option<TrapKey> {
 /// (`held`) still waiting, so that the EXIT trap runs none of its commands
 /// ([`start_trap`]).
 fn leave_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, held: Option<PendingBreak>) -> bool {
+	if is_trap_frame(top_frame(vp)) && held.is_none_or(|_| true) {
+		pop_frame(&mut k.root, cx.store, vp);
+		clear_scratch(&mut k.root, cx.store, vp);
+		return true;
+	}
 	let f = top_frame(vp);
 	let FrameKind::Script { what: ScriptKind::Trap { key, status, cancel, exit, .. }, .. } = f.kind
 	else {
