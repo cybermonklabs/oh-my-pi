@@ -111,10 +111,11 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		await client.end();
 	});
 
-	it("moves a stale rewrite to a sibling after another SQL storage appends", async () => {
+	it("rewrites in place after another SQL storage appends, keeping the appended turn once", async () => {
 		// The rewrite is checked against the revision this session's own first write left, and the peer's append moved
-		// it. A store that claims nothing (the SDK default) states no size with its appends, so writing on over the
-		// peer's turn could name parents the file lacks: the session goes on in a sibling, and the file keeps the turn.
+		// it. A store that claims nothing (the SDK default) states no size with its appends, so the pin refuses the
+		// rewrite at the larger size. The session reads the file back: the read proves the file is the bytes and title
+		// its pin held, then only the peer's turn, so the session takes the turn in and the rewrite lands in place.
 		const client = new SQL("sqlite::memory:");
 		const sessionDir = virtualDir("/sessions/shared");
 		const first = SessionManager.create("/cwd", sessionDir, await createLoaded({ client }));
@@ -129,9 +130,9 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		await second.close();
 
 		await first.rewriteEntries();
-		expect(first.getSessionFile()).not.toBe(sessionFile);
-		expect(notices).toEqual(["replaced"]);
-		expect(await secondStorage.readText(sessionFile)).toContain("durable SQL peer turn");
+		expect(first.getSessionFile()).toBe(sessionFile);
+		expect(notices).toEqual([]);
+		expect((await secondStorage.readText(sessionFile)).split("durable SQL peer turn").length - 1).toBe(1);
 		await first.close();
 		await client.end();
 	});
