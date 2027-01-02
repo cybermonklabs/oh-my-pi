@@ -21,5 +21,7 @@ export const JUDGMENT_CACHE_WORKER_ARG = "__omp_worker_judgment_cache";
 export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
 /** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
+/** Session storage thread selector shared by the CLI dispatcher and `session/storage-thread-host.ts`. */
+export const SESSION_STORAGE_WORKER_ARG = "__omp_worker_session_storage";
 /** Probe-only session ownership and move-control daemon bridge. */
 export const SESSION_LEASE_WORKER_ARG = "__omp_worker_session_lease";
