@@ -1915,7 +1915,7 @@ pub fn set_function(ex: &mut Expander<'_, '_>, name: &[u8], body: &[u8]) -> X<()
 	src.extend_from_slice(b" () {\n");
 	src.extend_from_slice(body);
 	src.extend_from_slice(b"\n}");
-	let Some(mut f) = crate::bash::ir::function_from_source_at(&src, ex.vp.mode, feat, 0) else {
+	let Some(mut f) = crate::bash::ir::function_from_source(&src, ex.vp.mode, feat) else {
 		ex.k
 			.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg: "invalid function definition".into() });
 		return Ok(());
@@ -1926,7 +1926,7 @@ pub fn set_function(ex: &mut Expander<'_, '_>, name: &[u8], body: &[u8]) -> X<()
 	// The record this definition stored (not a readonly one it left).
 	if let Some(Record::Func { mode, sticky, source, unit, attrs, .. }) =
 		state::record(ex.cx.store, ex.vp, Key::Func(f.name.as_bstr()))?.cloned()
-		&& unit == f.body.id
+		&& false
 	{
 		let rec = Record::Func { mode, sticky, source, unit, attrs, file: BString::default() };
 		state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::Func(f.name), Some(rec));
