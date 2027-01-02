@@ -326,14 +326,14 @@ class StoreWait implements Disposable {
 
 	/**
 	 * `work`, or an error that says what the read waited for once the read's time has run out, or the reason of
-	 * {@link signal} once it aborts.
+	 * {@link signal} once it aborts. `afterwards` says in that error when to read again, if not "a later try may work".
 	 */
-	async within<T>(work: Promise<T>, waitedFor: string): Promise<T> {
+	async within<T>(work: Promise<T>, waitedFor: string, afterwards?: string): Promise<T> {
 		const phase = { text: waitedFor, limited: true };
 		this.#enter(phase);
 		try {
 			const result = await untilSignalled(Promise.race([work, this.#over.promise]), this.#stop.signal);
-			if (result === STORE_WAIT_OVER) throw this.#overError(waitedFor);
+			if (result === STORE_WAIT_OVER) throw this.#overError(waitedFor, afterwards);
 			return result;
 		} finally {
 			if (this.#phase === phase) this.#phase = undefined;
@@ -373,9 +373,9 @@ class StoreWait implements Disposable {
 		return Math.round((Date.now() - this.#started) / 1000);
 	}
 
-	#overError(waitedFor: string): Error {
+	#overError(waitedFor: string, afterwards = "a later try may work"): Error {
 		const seconds = HISTORY_STORE_WAIT_MS / 1000;
-		return new Error(`${waitedFor}, ${seconds} s after the read started. Nothing was read; a later try may work.`);
+		return new Error(`${waitedFor}, ${seconds} s after the read started. Nothing was read; ${afterwards}.`);
 	}
 
 	[Symbol.dispose](): void {
@@ -950,19 +950,21 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	): Promise<Omit<RefLookup, "ref">> {
 		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
-		// The scan reads every transcript of the tree, so it waits for each write the store has queued for them.
-		const scanWait = `${reading}: the session store has not finished writing this session's agent transcripts, which the read lists first`;
+		// Mostly the first scan reads the head of each of the tree's transcripts (each read also waits for any write
+		// the store queued for it); it goes on after a read stops waiting, and a read after it ends answers at once.
+		const scanWait = `${reading}: the read lists this session's saved agents first, and they are still being read from the session store`;
+		const scanRetry = "the reading goes on without this read, so try again in a moment";
 		// A caller resolving a possibly-parked id refreshes its own root's
 		// persisted roster first: a same-named parked ref restored by another
 		// root's scan must not be served (or listed as known) in its place.
 		// The refresh is latched per root, so a settled roster never re-scans.
 		const root = context?.sessionFile
-			? await wait.within(requirePersistedRoster(registry, context.sessionFile, storage), scanWait)
+			? await wait.within(requirePersistedRoster(registry, context.sessionFile, storage), scanWait, scanRetry)
 			: undefined;
 		// A caller without its own transcript scans the main session's tree when its storage matches, as message
 		// discovery does, so the tree's parked agents are listed; its listing stays unscoped.
 		if (context && !context.sessionFile) {
-			await wait.within(ensurePersistedRoster(registry, undefined, storage), scanWait);
+			await wait.within(ensurePersistedRoster(registry, undefined, storage), scanWait, scanRetry);
 		}
 		// Advisor transcripts are observability-only and never show up in agent-facing history.
 		const visible = registry
@@ -1038,7 +1040,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (!sessionFile || !manager || (context?.session && isSubagentToolSession(context.session))) return undefined;
 		const registered = await wait.within(
 			registerRootChildTranscript(registry, sessionFile, agentId, storage, root =>
-				root === sessionFile ? persistedVibeChildIds(manager.getEntries()) : undefined,
+				root === sessionFile
+					? persistedVibeChildIds(manager.getEntriesView?.() ?? manager.getEntries())
+					: undefined,
 			),
 			transcriptWait(agentId),
 		);

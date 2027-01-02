@@ -22,6 +22,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	IndexedSessionStorage,
+	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
@@ -43,11 +44,23 @@ const CHILD = "/sessions/root/Child.jsonl";
 /** How long a read waits for the store in all before it fails. */
 const STORE_WAIT_MS = 10_000;
 
-/** A memory backend that lists what it holds and whose writes to `held` paths wait until {@link letGo}. */
+/**
+ * A memory backend that lists what it holds, whose writes to `held` paths wait until {@link letGo}, and whose reads of
+ * `heldReads` paths wait until {@link letReadsGo}, as a slow store answers the roster's reads.
+ */
 class HoldingBackend extends MemoryBackend {
 	readonly held = new Set<string>();
+	readonly heldReads = new Set<string>();
 	readonly refused = new Set<string>();
 	readonly #gates = new Map<string, PromiseWithResolvers<void>>();
+	readonly #readGates = new Map<string, PromiseWithResolvers<void>>();
+
+	/** Lets the held reads of `target` go. */
+	letReadsGo(target: string): void {
+		this.heldReads.delete(target);
+		this.#readGates.get(target)?.resolve();
+		this.#readGates.delete(target);
+	}
 
 	/** Lets the held writes of `target` go, or of every held path without one. */
 	letGo(target?: string): void {
@@ -80,16 +93,33 @@ class HoldingBackend extends MemoryBackend {
 		return Promise.resolve(entries);
 	}
 
+	async #read(target: string): Promise<void> {
+		if (!this.heldReads.has(target)) return;
+		let gate = this.#readGates.get(target);
+		if (!gate) {
+			gate = Promise.withResolvers<void>();
+			this.#readGates.set(target, gate);
+		}
+		await gate.promise;
+	}
+
+	/** The stored text, which a store that did not write it loads for the roster's scan. */
+	override async readFull(target: string): Promise<SessionStorageFullRead | null> {
+		await this.#read(target);
+		return super.readFull(target);
+	}
+
 	/** The stored head and tail, which the roster reads for each transcript; the base class reads none. */
-	override readSlices(
+	override async readSlices(
 		target = "",
 		prefixBytes = 0,
 		suffixBytes = 0,
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
+		await this.#read(target);
 		const bytes = Buffer.from(this.sessions.get(target) ?? "");
 		const prefix = bytes.subarray(0, prefixBytes).toString("utf8");
 		const suffix = suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString("utf8") : "";
-		return Promise.resolve([prefix, suffix, undefined]);
+		return [prefix, suffix, undefined];
 	}
 
 	override async writeFull(target: string, content: string): Promise<void> {
@@ -375,9 +405,11 @@ describe("history:// reads while the session store has writes queued", () => {
 		vi.advanceTimersByTime(STORE_WAIT_MS);
 		await drain();
 		expect(String(read.error())).toContain(
-			"history://Sibling: the session store has not finished writing this session's agent transcripts, which the read lists first, 10 s after the read started.",
+			"history://Sibling: the read lists this session's saved agents first, and they are still being read from the session store, 10 s after the read started. Nothing was read; the reading goes on without this read, so try again in a moment.",
 		);
-		expect(String(index.error())).toContain("history://: the session store has not finished writing");
+		expect(String(index.error())).toContain(
+			"history://: the read lists this session's saved agents first, and they are still being read from the session store",
+		);
 		expect(held.settled()).toBe(false);
 	});
 
@@ -656,7 +688,8 @@ describe("history:// reads while the session store has writes queued", () => {
 
 describe("history:// reads within one time limit, with a note after 3 s, ended by a message", () => {
 	const LISTING =
-		"the session store has not finished writing this session's agent transcripts, which the read lists first";
+		"the read lists this session's saved agents first, and they are still being read from the session store";
+	const RETRY = "Nothing was read; the reading goes on without this read, so try again in a moment.";
 
 	it("reads a closed agent of the caller's tree that the registry names, and the one agent a name matches in another letter case, while the agent list waits", async () => {
 		const t = await tree();
@@ -700,12 +733,15 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		expect(String(nested.error())).toContain(`history://Child.Sub: ${LISTING}, 10 s after the read started.`);
 	});
 
-	it("reads the root session's direct child by its exact name while the agent list waits", async () => {
+	it("reads the root session's direct child by its exact name while the agent list waits, without a copy of the root's entries", async () => {
 		const t = await tree();
 		const held = watch(holdWrite(t, SIBLING));
+		const copies = vi.spyOn(t.root, "getEntries");
 		const page = readText(await new ReadTool(t.tools).execute("read", { path: "history://Child" }));
 		expect(page).toContain("Child: second answer");
 		expect(held.settled()).toBe(false);
+		// The root's spawn records are read through its entries view: a long session's entry list is not copied.
+		expect(copies).not.toHaveBeenCalled();
 	}, 30_000);
 
 	it("fails a live agent's read 10 s after it started when its session has not recorded its latest messages, and says so at 3 s", async () => {
@@ -747,6 +783,35 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		await drain();
 		expect(r.notes).toEqual([`history://Sibling: ${LISTING}; the read waits for it up to 10 s (3 s so far).`]);
 		expect(read.settled()).toBe(false);
+	});
+
+	it("says the agent list is still being read, not written, when the store reads it slowly with no write queued, and a read after the reading ends finds the agent", async () => {
+		const t = await tree();
+		// A process that did not write the tree loads its transcripts from the store for the first scan, and the store
+		// answers the read of the sibling's transcript late, as a slow store does; no write is queued.
+		const storage = new IndexedSessionStorage(t.backend);
+		await storage.initialize();
+		t.backend.heldReads.add(SIBLING);
+		const r = readContext(t);
+		const context = { ...r.context, sessionStorage: storage };
+		vi.useFakeTimers();
+		// No agent of the registry is named Sibling yet, so the read lists the caller's agents.
+		const read = watch(InternalUrlRouter.instance().resolve("history://Sibling", context));
+		await ioTurns(t);
+		vi.advanceTimersByTime(3_000);
+		await drain();
+		expect(r.notes).toEqual([`history://Sibling: ${LISTING}; the read waits for it up to 10 s (3 s so far).`]);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 3_000);
+		await drain();
+		expect(String(read.error())).toContain(`history://Sibling: ${LISTING}, 10 s after the read started. ${RETRY}`);
+		vi.useRealTimers();
+		// The reading went on without the read; once it ends, the next read finds the sibling.
+		t.backend.letReadsGo(SIBLING);
+		const again = await InternalUrlRouter.instance().resolve("history://Sibling", {
+			sessionFile: ROOT,
+			sessionStorage: storage,
+		});
+		expect(again.content).toContain("Sibling: answer");
 	});
 
 	it("says at 3 s that it builds a whole transcript and names the read of the newest turns, and builds on past the read's time", async () => {
@@ -916,9 +981,7 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		expect(read.settled()).toBe(false);
 		vi.advanceTimersByTime(1);
 		await drain();
-		expect(String(read.error())).toContain(
-			`history://Nobody: ${LISTING}, 10 s after the read started. Nothing was read; a later try may work.`,
-		);
+		expect(String(read.error())).toContain(`history://Nobody: ${LISTING}, 10 s after the read started. ${RETRY}`);
 		expect(start.settled()).toBe(false);
 	});
 
