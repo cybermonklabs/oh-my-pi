@@ -28,7 +28,10 @@ import {
 	type AsyncJobRunResult,
 	type AsyncJobType,
 	type EvictedJob,
+	type JobNoticeRevoke,
 	type JobNotify,
+	type QueuedDelivery,
+	type QueuedDeliveryVerdict,
 } from "../../async/job-manager";
 import type { JobOutputLines, JobOutputReadRequest, JobOutputStreamInfo, JobResultTail } from "../../async/job-output";
 import type { JobWidgetBrief } from "../../job-widgets/types";
@@ -182,6 +185,16 @@ export type AsyncJobManagerProtocol = {
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
 		Pick<AsyncJob, "id" | "generation">
 	>;
+	/** `register` unless main's manager is at capacity: one step on main, so no job lands between check and register. */
+	registerUnlessAtCapacity: RpcMethod<
+		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
+		Pick<AsyncJob, "id" | "generation"> | undefined
+	>;
+	/** A job's `resultTail` (when given) and `endTime`, set together on the row `generation` names. */
+	recordJobEnd: RpcMethod<
+		[id: string, generation: number, end: { resultTail?: JobResultTail; endTime: number | undefined }],
+		void
+	>;
 	publishCompleted: RpcMethod<
 		[
 			type: AsyncJobType,
@@ -217,6 +230,7 @@ export type AsyncJobManagerProtocol = {
 	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
+	consumeJobResultsAt: RpcMethod<[jobs: readonly { id: string; generation?: number }[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
@@ -225,7 +239,12 @@ export type AsyncJobManagerProtocol = {
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;
 	registerDeliverySink: RpcMethod<
-		[ownerId: string, sink: WireDeliverySink, notify?: WireCallback<[JobNotify]>],
+		[
+			ownerId: string,
+			sink: WireDeliverySink,
+			notify?: WireCallback<[JobNotify]>,
+			revoke?: WireCallback<[JobNoticeRevoke]>,
+		],
 		WireUnsubscribe
 	>;
 	waitForOwnerJobs: RpcMethod<
@@ -237,6 +256,8 @@ export type AsyncJobManagerProtocol = {
 	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
+	/** Whether a worker's session may take the deliveries it holds queued for `ownerId`; taken results are claimed. */
+	claimQueuedDeliveries: RpcMethod<[ownerId: string, entries: readonly QueuedDelivery[]], QueuedDeliveryVerdict[]>;
 	/** Resolves once the job's run promise settled (immediately for unknown ids). */
 	whenSettled: RpcMethod<[jobId: string, generation: number], void>;
 	/** The job's abort signal in wire form, or undefined for unknown ids. */

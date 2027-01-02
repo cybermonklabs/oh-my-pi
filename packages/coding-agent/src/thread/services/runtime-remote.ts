@@ -256,6 +256,15 @@ export class RemoteArtifactManager
 		return this.#sessionDir;
 	}
 
+	/** {@link sessionDir} by an awaited call: main answers without this worker waiting for its loop. */
+	async readSessionDir(): Promise<string | null> {
+		if (this.#sessionDir !== undefined) return this.#sessionDir;
+		const sessionDir = await this.#remote.call("sessionDir");
+		// A read that answered meanwhile stands: a project move may have remapped it since.
+		if (this.#sessionDir === undefined) this.#sessionDir = sessionDir;
+		return this.#sessionDir;
+	}
+
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
 		if (this.#dir) this.#dir = remapMovePath(this.#dir, paths);
 		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);

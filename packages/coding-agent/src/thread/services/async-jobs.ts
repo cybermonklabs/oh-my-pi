@@ -23,6 +23,7 @@ import {
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
+	type AsyncJobType,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
@@ -37,6 +38,7 @@ import {
 	type JobFeedDelta,
 	toWireSignal,
 	type WireJobFeed,
+	type WireJobRun,
 	type WireRegisterOptions,
 	type WireRunContext,
 } from "./async-jobs-protocol";
@@ -227,6 +229,49 @@ function serveManager(
 	subscriptions: PeerCleanups,
 ): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	const { threadId } = peer;
+	/** Registers a worker's job on main's manager: main's row id and generation. */
+	const register = (
+		manager: AsyncJobManager,
+		type: AsyncJobType,
+		label: string,
+		run: WireJobRun,
+		options: WireRegisterOptions | undefined,
+	): Pick<AsyncJob, "id" | "generation"> => {
+		const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
+		const opts = mainRegisterOptions(options, feed);
+		const release = options?.outputs && peer.retain?.();
+		const stop = release && subscriptions.track(threadId, release);
+		if (stop) {
+			opts.onRetire = async () => {
+				try {
+					await options?.onRetire?.();
+				} finally {
+					stop();
+				}
+			};
+		}
+		try {
+			const id = manager.register(
+				type,
+				label,
+				ctx => {
+					const wire: WireRunContext = {
+						jobId: ctx.jobId,
+						signal: toWireSignal(ctx.signal),
+						reportProgress: ctx.reportProgress,
+						markRunning: ctx.markRunning,
+						pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
+					};
+					return run(wire);
+				},
+				opts,
+			);
+			return { id, generation: manager.getJob(id)!.generation };
+		} catch (error) {
+			stop?.();
+			throw error;
+		}
+	};
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -254,6 +299,12 @@ function serveManager(
 			const job = manager.getJob(id);
 			if (job?.generation === generation) job.resultTail = tail;
 		},
+		recordJobEnd: (manager, id, generation, end) => {
+			const job = manager.getJob(id);
+			if (job?.generation !== generation) return;
+			if (end.resultTail) job.resultTail = end.resultTail;
+			job.endTime = end.endTime;
+		},
 		ownerWake: (manager, registry, agentId) => computeOwnerWake(manager, registry, agentId),
 		onJobSettled: (manager, listener) =>
 			subscriptions.track(
@@ -270,42 +321,9 @@ function serveManager(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
-		register: (manager, type, label, run, options) => {
-			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
-			const opts = mainRegisterOptions(options, feed);
-			const release = options?.outputs && peer.retain?.();
-			const stop = release && subscriptions.track(threadId, release);
-			if (stop) {
-				opts.onRetire = async () => {
-					try {
-						await options?.onRetire?.();
-					} finally {
-						stop();
-					}
-				};
-			}
-			try {
-				const id = manager.register(
-					type,
-					label,
-					ctx => {
-						const wire: WireRunContext = {
-							jobId: ctx.jobId,
-							signal: toWireSignal(ctx.signal),
-							reportProgress: ctx.reportProgress,
-							markRunning: ctx.markRunning,
-							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-						};
-						return run(wire);
-					},
-					opts,
-				);
-				return { id, generation: manager.getJob(id)!.generation };
-			} catch (error) {
-				stop?.();
-				throw error;
-			}
-		},
+		register: (manager, type, label, run, options) => register(manager, type, label, run, options),
+		registerUnlessAtCapacity: (manager, type, label, run, options) =>
+			manager.atCapacity ? undefined : register(manager, type, label, run, options),
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
 		publishFailed: (manager, type, label, errorText, options) =>
@@ -330,6 +348,7 @@ function serveManager(
 		unwatchJobs: (manager, jobIds) => manager.unwatchJobs(jobIds),
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
+		consumeJobResultsAt: (manager, jobs) => manager.consumeJobResultsAt(jobs),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		transferJobs: (manager, fromOwnerId, ownerId) => manager.transferJobs(fromOwnerId, ownerId),
@@ -337,13 +356,14 @@ function serveManager(
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink, notify) =>
+		registerDeliverySink: (manager, ownerId, sink, notify, revoke) =>
 			subscriptions.track(
 				threadId,
 				manager.registerDeliverySink(
 					ownerId,
 					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
 					notify ? batch => ignoreSettle(notify(batch)) : undefined,
+					revoke ? notice => ignoreSettle(revoke(notice)) : undefined,
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
@@ -352,6 +372,7 @@ function serveManager(
 		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
+		claimQueuedDeliveries: (manager, ownerId, entries) => manager.claimQueuedDeliveries(ownerId, entries),
 		whenSettled: async (manager, jobId, generation) => {
 			const job = manager.getJob(jobId);
 			if (job?.generation === generation) await job.promise;
