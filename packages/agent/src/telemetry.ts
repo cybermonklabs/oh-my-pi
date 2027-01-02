@@ -1349,12 +1349,12 @@ export function failChatSpan(
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
 	const err = options.errorObject;
 	if (err instanceof Error) {
-		span.recordException(err);
-		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? err.name ?? "Error");
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: err.message });
+		recordMaskedException(span, err);
+		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? redactAuthBrokerFileBearersInObject(err.name));
+		setErrorStatus(span, err.message);
 	} else {
 		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? "Error");
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: String(err) });
+		setErrorStatus(span, String(err));
 	}
 	telemetry?.collector.failChat(span, {
 		errorType: options.errorType ?? (err instanceof Error ? err.name || "Error" : "Error"),
@@ -1731,8 +1731,35 @@ function mapStopReason(reason: StopReason | undefined): string | undefined {
 function applyTerminalStatus(span: Span, stopReason: StopReason | undefined, errorMessage: string | undefined): void {
 	if (stopReason === "error" || stopReason === "aborted") {
 		span.setAttribute(GenAIAttr.ErrorType, stopReason);
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: errorMessage ?? stopReason });
+		setErrorStatus(span, errorMessage ?? stopReason);
 	}
+}
+
+/**
+ * Set `span`'s error status. A status message leaves the process whatever the content capture, and an error can
+ * quote a bearer, so each auth-broker credential-file bearer in it is masked.
+ */
+function setErrorStatus(span: Span, message: string): void {
+	span.setStatus({ code: SPAN_STATUS_ERROR, message: redactAuthBrokerFileBearersInObject(message) });
+}
+
+/**
+ * Record `error` as an exception event on `span`, with each auth-broker credential-file bearer masked in its name,
+ * message, stack and string code, which the event carries whatever the content capture.
+ */
+function recordMaskedException(
+	span: Span,
+	error: { readonly name: string; readonly message: string; readonly stack?: string; readonly code?: unknown },
+): void {
+	const { code } = error;
+	span.recordException({
+		...(typeof code === "string" || typeof code === "number"
+			? { code: redactAuthBrokerFileBearersInObject(code) }
+			: {}),
+		name: redactAuthBrokerFileBearersInObject(error.name),
+		message: redactAuthBrokerFileBearersInObject(error.message),
+		stack: error.stack === undefined ? undefined : redactAuthBrokerFileBearersInObject(error.stack),
+	});
 }
 
 export interface ManualChatToolCallTelemetry {
@@ -2129,8 +2156,8 @@ export function startExecuteToolSpan(
  * explicitly (`"ok" | "error" | "skipped" | "blocked" | "timeout" |
  * "aborted"`); when omitted, `status` is derived from `isError`. Passing
  * `errorObject` (the thrown value) additionally records an exception with
- * stack. The result, and a tool error text used as the status message, are
- * stamped with each auth-broker credential-file bearer masked.
+ * stack. The result, the status message and the exception event are stamped
+ * with each auth-broker credential-file bearer masked.
  */
 export function finishExecuteToolSpan(
 	telemetry: AgentTelemetry | undefined,
@@ -2168,7 +2195,7 @@ export function finishExecuteToolSpan(
 	const status: ToolStatus = options.status ?? (options.isError ? "error" : "ok");
 	const error = options.errorObject instanceof Error ? options.errorObject : undefined;
 	const sanitize = options.sanitizeText;
-	const errorName = error && (sanitize ? sanitize(error.name) : error.name);
+	const errorName = error && redactAuthBrokerFileBearersInObject(sanitize ? sanitize(error.name) : error.name);
 	const errorMessage = error && (sanitize ? sanitize(error.message) : error.message);
 	let errorType: string | undefined;
 	// `status` is the source of truth for the wire-level `error.type`. The
@@ -2182,25 +2209,21 @@ export function finishExecuteToolSpan(
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
 		// The fallback message can be the tool's entire first result block, not an exception.
 		const msg =
-			errorMessage ??
-			(telemetry?.contentCapture === "full"
-				? redactAuthBrokerFileBearersInObject(options.errorMessage)
-				: undefined) ??
-			errorType;
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
+			errorMessage ?? (telemetry?.contentCapture === "full" ? options.errorMessage : undefined) ?? errorType;
+		setErrorStatus(span, msg);
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
 	}
 	if (error) {
 		if (sanitize) {
 			const stack = error.stack;
-			span.recordException({
+			recordMaskedException(span, {
 				name: errorName ?? "Error",
 				message: errorMessage ?? "",
 				stack: stack && sanitize(stack),
 			});
 		} else {
-			span.recordException(error);
+			recordMaskedException(span, error);
 		}
 	}
 	telemetry?.collector.endTool(span, { status, errorType });
@@ -2273,9 +2296,9 @@ export function finishInvokeAgentSpan(
 		fireOnRunEnd(telemetry, snapshot.summary, snapshot.coverage);
 	}
 	if (options.errorObject instanceof Error) {
-		span.recordException(options.errorObject);
-		span.setAttribute(GenAIAttr.ErrorType, options.errorObject.name || "Error");
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: options.errorObject.message });
+		recordMaskedException(span, options.errorObject);
+		span.setAttribute(GenAIAttr.ErrorType, redactAuthBrokerFileBearersInObject(options.errorObject.name) || "Error");
+		setErrorStatus(span, options.errorObject.message);
 	}
 	span.end();
 	return snapshot;
