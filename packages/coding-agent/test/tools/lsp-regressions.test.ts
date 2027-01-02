@@ -4143,6 +4143,101 @@ const wait = setInterval(() => {
 				expect(await workspaceFolders(server, 9111)).toEqual([folder(sessionRoot)]);
 			});
 
+			it("tells the server to remove an idle checkout before it opens the document that found it idle", async () => {
+				const { server, client } = await serverClient();
+				await lspClient.ensureFileOpen(client, target(siblingRoot));
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				await barrier(client);
+				const removal = server.received.findIndex(
+					message =>
+						message.method === "workspace/didChangeWorkspaceFolders" &&
+						Bun.deepEquals(message.params, folderRemoval(siblingRoot)),
+				);
+				const sessionOpen = server.received.findIndex(
+					message =>
+						message.method === "textDocument/didOpen" &&
+						documentUri(message.params) === fileToUri(target(sessionRoot)),
+				);
+				expect(removal).toBeGreaterThan(-1);
+				expect(removal).toBeLessThan(sessionOpen);
+			});
+
+			it("keeps an idle checkout whose removal never reached the server, and removes it at the next open", async () => {
+				const { server, client } = await serverClient();
+				const siblingFile = target(siblingRoot);
+				await lspClient.ensureFileOpen(client, siblingFile);
+				const removalBound = new AbortController();
+				const timeout = AbortSignal.timeout.bind(AbortSignal);
+				const bounds = vi
+					.spyOn(AbortSignal, "timeout")
+					.mockImplementation(ms => (ms === 2_000 ? removalBound.signal : timeout(ms)));
+				const closeWritten = Promise.withResolvers<void>();
+				const releaseClose = Promise.withResolvers<void>();
+				interceptWrites(client, (text, write) => {
+					if (!text.includes("textDocument/didClose") || !text.includes(fileToUri(siblingFile))) return;
+					closeWritten.resolve();
+					return releaseClose.promise.then(write);
+				});
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				const sessionOpen = lspClient.ensureFileOpen(client, target(sessionRoot));
+				await closeWritten.promise;
+				removalBound.abort(new DOMException("The operation timed out.", "TimeoutError"));
+				releaseClose.resolve();
+				await sessionOpen;
+				await opened(server, target(sessionRoot));
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+				expect(await workspaceFolders(server, 9121)).toEqual([folder(sessionRoot), folder(siblingRoot)]);
+
+				bounds.mockRestore();
+				const otherFile = path.join(sessionRoot, "src", "other.py");
+				await lspClient.syncContent(client, otherFile, PY_SOURCE);
+				await opened(server, otherFile);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot), folderRemoval(siblingRoot)]);
+				expect(await workspaceFolders(server, 9122)).toEqual([folder(sessionRoot)]);
+			});
+
+			/** Yield turns until `client` starts sending a message stamped after `since`. */
+			async function untilSendAfter(client: LspClient, since: number): Promise<void> {
+				while (client.lastActivity <= since) {
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+				}
+			}
+
+			it("keeps the checkout of a document reopened for diagnostics while another document opens", async () => {
+				const { server, client } = await serverClient();
+				const siblingFile = target(siblingRoot);
+				await lspClient.ensureFileOpen(client, siblingFile);
+				const reopenWritten = Promise.withResolvers<void>();
+				const releaseReopen = Promise.withResolvers<void>();
+				interceptWrites(client, (text, write) => {
+					if (!text.includes("textDocument/didOpen") || !text.includes(fileToUri(siblingFile))) return;
+					reopenWritten.resolve();
+					return releaseReopen.promise.then(write);
+				});
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				const reopen = lspClient.reopenFile(client, siblingFile);
+				await reopenWritten.promise;
+				shift += 1_000;
+				const since = Date.now() - 1;
+				const otherFile = path.join(sessionRoot, "src", "other.py");
+				const otherOpen = lspClient.syncContent(client, otherFile, PY_SOURCE);
+				await untilSendAfter(client, since);
+				releaseReopen.resolve();
+				await Promise.all([reopen, otherOpen]);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
+				expect(await workspaceFolders(server, 9131)).toEqual([folder(sessionRoot), folder(siblingRoot)]);
+			});
+
 			it("keeps a rename's checkouts while the rename waits for the server's project load", async () => {
 				const { server, serverConfig } = useServer(
 					FOLDER_CHANGES,

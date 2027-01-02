@@ -251,6 +251,29 @@ describe("daemon lsp module", () => {
 		expect((await first.state()).pid).toBe(firstState.pid);
 	});
 
+	test("an attach with an expired reservation token is refused once another session reserved the idle server", async () => {
+		const client = await daemon();
+		const server = serverParams();
+		const expired = await acquire(client, server);
+		const params = { ...server, spawnEnv: { ...BASE_ENV } };
+		await client.open({ kind: LSP_MODULE_KIND, scope: expired.scope, key: expired.key, params });
+		await client.call(LSP_MODULE_KIND, LSP_UNRESERVE_METHOD, expired);
+		const reservation = await acquire(client, server);
+		expect(reservation.key).toBe(expired.key);
+
+		const intruder = await connect(client, server, { reservation: expired });
+		const owner = await connect(client, server, { reservation });
+		expect(owner.unitId).toBe(intruder.unitId);
+		const served = intruder.initialize().then(
+			() => "served",
+			() => "refused",
+		);
+		expect(await Promise.race([intruder.closed.then(() => "refused"), served])).toBe("refused");
+		await owner.initialize();
+		expect(intruder.messages).toEqual([]);
+		expect((await owner.state()).initializeCount).toBe(1);
+	});
+
 	test.each<{ name: string; a: Partial<LspServerParams>; b: Partial<LspServerParams> }>([
 		{ name: "env overlay", a: { env: { FAKE_LS_FLAVOR: "a" } }, b: { env: { FAKE_LS_FLAVOR: "b" } } },
 		{ name: "initializationOptions", a: { initializationOptions: { a: 1 } }, b: { initializationOptions: { b: 1 } } },

@@ -880,6 +880,11 @@ interface WorkspaceFolderState {
 	/** The checkout each document was opened in, by document URI as the caller spelled it. */
 	documentFolders: Map<string, string>;
 	/**
+	 * Checkouts whose removal never reached the server while an add of them was already queued
+	 * behind it: the server still has them, so that add sends nothing for them.
+	 */
+	stillLoaded: Set<string>;
+	/**
 	 * Folder-add notifications whose load has not begun: each progress `begin` after an
 	 * add starts one, and the project load stays pending while any is left.
 	 */
@@ -1122,6 +1127,7 @@ export async function holdWorkspaceFolders(
 			usedAt: new Map(),
 			holds: new Map(),
 			documentFolders: new Map(),
+			stillLoaded: new Set(),
 			pendingLoads: 0,
 			lastDelivery: Promise.resolve(),
 		};
@@ -1170,9 +1176,11 @@ export function ensureWorkspaceFolder(client: LspClient, filePath: string, signa
 
 async function addWorkspaceFolders(
 	client: LspClient,
-	added: readonly string[],
+	folders: readonly string[],
 	state: WorkspaceFolderState,
 ): Promise<void> {
+	const added = folders.filter(folder => !state.stillLoaded.delete(folder));
+	if (added.length === 0) return;
 	const undoLoad = restartProjectLoad(client);
 	// Progress already running when the add arrives says nothing about the new folders.
 	state.pendingLoads++;
@@ -1197,20 +1205,33 @@ async function addWorkspaceFolders(
 	rustAnalyzerReadyClients.delete(client);
 }
 
+/** URIs of `client`'s documents that an open, sync or refresh is working on ({@link fileOperationLocks}). */
+function documentsInOperation(client: LspClient): string[] {
+	const prefix = `${client.name}:`;
+	const uris: string[] = [];
+	for (const key of fileOperationLocks.keys()) {
+		if (key.startsWith(prefix)) uris.push(key.slice(prefix.length));
+	}
+	return uris;
+}
+
 /**
  * Remove the checkouts added to `client`'s workspace that no OMP operation holds or used within
- * {@link OPEN_FILE_IDLE_MS}, and that hold no open document nor the one at `openingUri`. A server
- * keeps a project loaded for each workspace folder (gopls one view per checkout), so without this
- * every checkout a long session touched stays loaded until the server stops. A later operation on
- * a file there adds its checkout again. Nothing is removed while a request to the server is
- * pending, or when an external lspmux shares the server with other editors. The removal is
- * delivered after every earlier folder delivery, and a later add of the same checkout after it.
+ * {@link OPEN_FILE_IDLE_MS}, and that hold no open document, no document an operation is working
+ * on, nor the one at `openingUri`. A server keeps a project loaded for each workspace folder
+ * (gopls one view per checkout), so without this every checkout a long session touched stays
+ * loaded until the server stops. A later operation on a file there adds its checkout again.
+ * Nothing is removed while a request to the server is pending, or when an external lspmux shares
+ * the server with other editors. The removal is delivered after every earlier folder delivery,
+ * and a later add of the same checkout after it. The returned promise settles once the removal
+ * reached the server or failed; it never rejects. A removal that failed leaves its checkouts in
+ * the workspace, as the server still has them, and the next open tries again.
  */
-function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): void {
+function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Promise<void> {
 	const state = workspaceFolderStates.get(client);
-	if (!state?.added.size || lspmuxClients.has(client) || client.pendingRequests.size > 0) return;
+	if (!state?.added.size || lspmuxClients.has(client) || client.pendingRequests.size > 0) return Promise.resolve();
 	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
-	const documents = [openingUri, ...client.openFiles.keys()];
+	const documents = [openingUri, ...client.openFiles.keys(), ...documentsInOperation(client)];
 	const inUse = new Set<string>();
 	for (const uri of documents) {
 		const folder = state.documentFolders.get(uri);
@@ -1224,7 +1245,7 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): void
 			!inUse.has(folder) &&
 			!documentPaths.some(file => isPathInsideWorkspace(file, folder)),
 	);
-	if (removed.length === 0) return;
+	if (removed.length === 0) return Promise.resolve();
 	const gone = new Set(removed);
 	for (const folder of removed) {
 		state.added.delete(folder);
@@ -1243,11 +1264,23 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): void
 				AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS),
 			),
 		)
-		.then(() => {
-			void client.watchedFiles?.refresh();
-		});
-	delivery.catch(() => {});
+		.then(
+			() => {
+				void client.watchedFiles?.refresh();
+			},
+			() => {
+				for (const folder of removed) {
+					if (state.added.has(folder)) {
+						state.stillLoaded.add(folder);
+						continue;
+					}
+					state.added.set(folder, Promise.resolve());
+					state.usedAt.set(folder, 0);
+				}
+			},
+		);
 	state.lastDelivery = delivery;
+	return delivery;
 }
 
 /** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
@@ -1877,16 +1910,19 @@ const EXIT_TIMEOUT_MS = 1_000;
  * `reload *` (#8384). The command component mirrors the spawn site
  * (`resolvedCommand ?? command`), so two configs naming the same binary
  * differently still share, while the same name resolving to different binaries
- * does not. JSON-encoded so no value can forge the separator.
+ * does not. JSON-encoded so no value can forge the separator. The env enters
+ * as a digest: the key is the client's name, which logs carry, and env values
+ * can be secrets.
  */
 function clientKey(config: ServerConfig, cwd: string): string {
 	const spawnCommand = config.resolvedCommand ?? config.command;
+	const env = config.env ? Bun.SHA256.hash(stableStringifyJson(config.env), "hex") : null;
 	const identity = stableStringifyJson([
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
-		config.env ?? null,
+		env,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -2419,7 +2455,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 			throwIfAborted(signal);
 
 			closeIdleFiles(client, signal);
-			removeIdleWorkspaceFolders(client, uri);
+			await untilAborted(signal, removeIdleWorkspaceFolders(client, uri));
 			await openTrackedDocument(client, uri, languageId, content, signal);
 		} finally {
 			release();
@@ -2683,7 +2719,7 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			const release = await holdWorkspaceFolders(client, [filePath], signal);
 			try {
-				removeIdleWorkspaceFolders(client, uri);
+				await untilAborted(signal, removeIdleWorkspaceFolders(client, uri));
 				const languageId = client.config.languageId ?? detectLanguageId(filePath);
 				await openTrackedDocument(client, uri, languageId, content, signal);
 			} finally {
