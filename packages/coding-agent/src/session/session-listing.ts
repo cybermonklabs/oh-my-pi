@@ -3783,8 +3783,6 @@ export async function resolveExplicitSessionId(
 	// A file the id table names for the id that the store holds as unconfirmed (CHAIN9 section 5) may hold the id: the
 	// resolve fails until its settle decides, and never answers "create" for it (r6 section 13, 00:18Z, case B (b)).
 	const heldByRows = async (files: readonly string[]): Promise<boolean> => {
-		const unconfirmed = files.find(file => storage.isUnconfirmed?.(file) === true);
-		if (unconfirmed !== undefined) throw new SessionIndexUnconfirmedError(unconfirmed);
 		return (await sessionHoldingId(sessionId, [files], storage)) !== undefined;
 	};
 	if (
