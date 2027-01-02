@@ -546,6 +546,11 @@ interface RequestEntry {
 	 * pending when its frame was built. One that ended `void` refuses it before its attempt ({@link #runRequest}).
 	 */
 	dependsOn?: readonly RequestEntry[];
+	/**
+	 * A whole write's publish guard: `admit` asks it after the tokens, in the same synchronous step with the `COMMIT`
+	 * hand-off (CHAIN9 section 7).
+	 */
+	guard?: () => boolean;
 }
 
 /** The SHA-256 (hex) of `parts`, each length-prefixed, so two payloads that join to the same text differ. */
@@ -3036,6 +3041,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 					tokens,
 				);
+				entry.guard = mayPublish;
 				const outcome = await this.#enqueueRequest(
 					entry,
 					[{ path, mtimeMs }],
@@ -3264,10 +3270,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			const entry = this.#retriedDelete(options.retry, sessionPath, digest);
 			const wasConclusive = entry.state !== "ambiguous" && entry.state !== "fresh";
 			const answer = await this.#answerRetry(entry);
-			if (wasConclusive)
-				return { journal: { outcome: answer.outcome, result: answer.result }, handle: entry.handle };
+			const journal = { outcome: answer.outcome, result: answer.result };
+			if (wasConclusive) return { journal, handle: entry.handle };
+			const reused = await this.#reusedAfterDelete(sessionPath, artifactsDir);
+			if (reused) return { journal, handle: entry.handle, cleanup: reused };
 			return {
-				journal: { outcome: answer.outcome, result: answer.result },
+				journal,
 				handle: entry.handle,
 				...(await this.#deleteCleanup(sessionPath, artifactsDir, this.#deleteContent.get(entry), options)),
 			};
@@ -3334,6 +3342,10 @@ export class IndexedSessionStorage implements SessionStorage {
 					deleteBase(options),
 				);
 				if (!outcome) throw new Error(`The delete of ${sessionPath} answered no outcome`);
+				// A settle's answer is historical: the path may hold a session made again since the delete committed.
+				const reused =
+					outcome.outcome === "replayed" ? await this.#reusedAfterDelete(sessionPath, artifactsDir) : undefined;
+				if (reused) return { journal: outcome, handle: entry.handle, cleanup: reused };
 				return {
 					journal: outcome,
 					handle: entry.handle,
@@ -3440,6 +3452,34 @@ export class IndexedSessionStorage implements SessionStorage {
 			});
 			return { cleanup: error };
 		}
+	}
+
+	/**
+	 * Why a delete's cleanup after a settled answer must not run (CHAIN9 section 6): the session path holds a row
+	 * again (a peer, or this store, made the session again after the delete committed), or that row could not be
+	 * read. The artifacts directory and the dashboard rows may then be the new session's, so both stay, and the
+	 * error, answered in `cleanup`, says so. `undefined` when the path holds no row.
+	 */
+	async #reusedAfterDelete(sessionPath: string, artifactsDir: string): Promise<Error | undefined> {
+		let cause: unknown;
+		try {
+			const held = this.#backend.readStoredRevision
+				? (await this.#backend.readStoredRevision(sessionPath)) !== "absent"
+				: (await this.#backend.readFull(sessionPath)) !== null;
+			if (!held) return undefined;
+		} catch (err) {
+			cause = err;
+		}
+		const error = new Error(
+			`The delete of ${sessionPath} committed, but the path ${cause === undefined ? "holds a session again" : "could not be read"}; its artifacts directory ${artifactsDir} and dashboard rows stay`,
+			cause === undefined ? undefined : { cause },
+		);
+		logger.warn("Session deleted, but its cleanup did not run: the path may hold a new session", {
+			sessionPath,
+			artifactsDir,
+			error: error.message,
+		});
+		return error;
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
@@ -3908,13 +3948,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		const pinned = pin !== undefined && callerBase?.expectedTag === undefined && callerBase?.expectedSize !== null;
 		let admitted = true;
+		let guarded = false;
 		const base: JournalWriteBase = {
 			...callerBase,
 			...(pinned ? { expectedSize: pin.size, expectedTag: pin.tag, pinned: true } : {}),
 			request: entry.request,
+			// The tokens, then the publish guard, in one synchronous step with the COMMIT hand-off (CHAIN9 section 7).
 			admit: () => {
 				admitted = this.#tokensHold(entry);
-				return admitted;
+				if (admitted && entry.guard && !entry.guard()) guarded = true;
+				return admitted && !guarded;
 			},
 			onBase: (at, revision) => {
 				if (!entry.expect.has(at)) entry.expect.set(at, revision);
@@ -3945,8 +3988,14 @@ export class IndexedSessionStorage implements SessionStorage {
 				land("marked");
 				throw err;
 			}
-			// Not sent: the attempt rolled back before its COMMIT hand-off. A refusal of the tokens at admission is the
-			// owner's pinned refusal (CHAIN9 section 7).
+			// Not sent: the attempt rolled back before its COMMIT hand-off. A guard that turned false there stops the
+			// publish as it does before the statement goes (below). A refusal of the tokens at admission is the owner's
+			// pinned refusal (CHAIN9 section 7).
+			if (guarded) {
+				this.#refuse(entry, new Error(`The publish of ${path} was cancelled by its commit guard at its COMMIT`));
+				land("failed");
+				return false;
+			}
 			let error: unknown = err;
 			if (!admitted) {
 				const refusal = new SessionWriteConflictError(path, pin?.size ?? null, null, { tagged: true });
@@ -4609,10 +4658,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				this._evictReleasedPath(path);
 			}
 		});
+		// On a store that takes receipts each write waits for the caught tail and runs its own settle-first (CHAIN9
+		// sections 6 and 8; r6 section 13, 23:27Z): an earlier write's failure is its own caller's, never this write's.
+		const wait = (path: string): Promise<void> =>
+			this.#takesReceipts ? this.#settledPath(path) : this.#awaitPath(path);
 		const queued = (): Promise<void> =>
-			unique.length === 1
-				? this.#awaitPath(unique[0])
-				: Promise.all(unique.map(path => this.#awaitPath(path))).then(() => {});
+			unique.length === 1 ? wait(unique[0]) : Promise.all(unique.map(wait)).then(() => {});
 		return {
 			turn: ahead.length === 0 ? queued() : Promise.all(ahead).then(queued),
 			release: () => settled.resolve(),
