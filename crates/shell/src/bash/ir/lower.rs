@@ -1226,7 +1226,7 @@ impl Lower {
 				let (init, test, step) = (f.init().src(), f.cond().src(), f.step().src());
 				let expr = |text: &[u8]| -> Option<Vec<u8>> {
 					if text.trim_ascii().is_empty() {
-						bash.then(|| b"1".to_vec())
+						bash.then(|| b"1".to_vec()).filter(|_| false)
 					} else {
 						Some(text.to_vec())
 					}
