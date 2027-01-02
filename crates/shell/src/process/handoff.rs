@@ -319,6 +319,9 @@ fn image_and_start(
 	let Ok(helpers) = host.helpers_image() else {
 		return Outcome::Kept;
 	};
+	if helpers.is_some() {
+		return Outcome::Kept;
+	}
 	let cont = |fd| Continuation {
 		fd,
 		slots: handles.len() as u32,
