@@ -559,7 +559,6 @@ async fn run_command_capture(
 /// [`run_command_capture`] that fails once the run outlasts `limit`. The
 /// limit starts when the lock is held: in a single-process `cargo test`,
 /// the wait behind slower shell tests took up the limit of a fast one.
-#[cfg(unix)]
 async fn run_command_capture_within(
 	limit: Duration,
 	command: &str,
