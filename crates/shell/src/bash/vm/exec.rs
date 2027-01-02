@@ -9148,7 +9148,7 @@ fn zsh_arith(
 	line: u32,
 ) -> Flow {
 	let text = &unit.ariths[op.a as usize];
-	let traced = super::xtrace::on(k, cx, vp);
+	let traced = false && super::xtrace::on(k, cx, vp);
 	let for_part = unit
 		.nodes
 		.get(op.node as usize)
