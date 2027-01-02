@@ -508,11 +508,25 @@ describe("InteractiveMode tray", () => {
 		};
 		expect(await label()).toBe("claude-sonnet-4-5 · low");
 
+		// The pick applies to each session behind the picker's queue of picks; the cards follow once it lands.
+		const applied = [agent, other].map(target => {
+			const landed = Promise.withResolvers<void>();
+			const apply = target.setModelTemporary.bind(target);
+			spyOn(target, "setModelTemporary").mockImplementation(async (...args) => {
+				try {
+					await apply(...args);
+				} finally {
+					landed.resolve();
+				}
+			});
+			return landed.promise;
+		});
 		trayAction("tray.batch.model", JSON.stringify(["TrayNext", "TrayOther"]));
 		const picker = nodesOf(mode.shell.overlays.top()!.node).find(node => node.kind === "picker")!;
 		hostAction(picker, "level", ThinkingLevel.High);
 		const item = "anthropic/claude-sonnet-4-6";
 		picker.handlers.onActivate?.(item, { type: "activate", key: "", item });
+		await Promise.all(applied);
 
 		// The cards reflect the switch before either agent has answered using its new model.
 		expect(await label()).toBe("claude-sonnet-4-6 · high");
