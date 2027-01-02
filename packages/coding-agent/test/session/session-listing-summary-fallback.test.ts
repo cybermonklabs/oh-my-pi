@@ -23,6 +23,17 @@ const compaction =
 		tokensBefore: 1,
 	}) + "\n";
 
+it("lists a session with a non-object transcript record and its compaction recap", async () => {
+	const storage = new MemorySessionStorage();
+	const dir = "/sessions";
+	const file = path.join(dir, `2026-12-06T00-00-00-000Z_${X}.jsonl`);
+	storage.writeTextSync(file, header(X, dir) + turn(prompt) + "null\n" + compaction);
+
+	expect((await listSessions(dir, storage)).map(row => ({ id: row.id, title: row.title }))).toEqual([
+		{ id: X, title: shortSummary },
+	]);
+});
+
 for (const [kind, url] of [...configs, ["memory", "memory"] as const]) {
 	for (const [name, slotTitle, expectedTitle] of [
 		["never titled", undefined, shortSummary],

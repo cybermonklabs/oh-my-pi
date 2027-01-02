@@ -172,6 +172,13 @@ describe("visitEntriesFromFileStream", () => {
 		expect(ids((await visit(content, { maxRecords: 2 })).visited)).toEqual(["s1"]);
 	});
 
+	it("counts non-object transcript records against the physical record cap", async () => {
+		const content = [HEADER_LINE, "7", msg("outside", "s1", "past the cap"), ""].join("\n");
+		const { visited, malformed } = await visit(content, { maxRecords: 2, chunks: [Buffer.from(content)] });
+		expect(ids(visited)).toEqual(["s1"]);
+		expect(malformed).toBe(1);
+	});
+
 	it.each([
 		["an incomplete large record", msg("large", "s1", "🚀".repeat(256 * 1024)), 256 * 1024 + 1],
 		["an incomplete small record", msg("tail", "s1", "cut short"), 40],

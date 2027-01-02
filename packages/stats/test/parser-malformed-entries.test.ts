@@ -11,7 +11,7 @@ import {
 	insertMessageStats,
 	insertToolCalls,
 } from "@oh-my-pi/omp-stats/db";
-import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
+import { getSessionEntry, parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
@@ -58,6 +58,25 @@ const stored = (entryId: string) => getRecentRequests(10).find(request => reques
 // bind NULL into stats.db's NOT NULL columns and crash the entire sync with SQLITE_CONSTRAINT_NOTNULL. The parser
 // must coerce or skip malformed entries so the batch always inserts.
 describe("malformed session entries", () => {
+	it("syncs and reads requests around non-object transcript lines", async () => {
+		const message = { content: [{ type: "text", text: "hello" }], stopReason: "stop", usage: USAGE };
+		const file = await writeSession([
+			assistantEntry("before", message),
+			"7",
+			'"stray"',
+			"true",
+			"false",
+			"null",
+			"[]",
+			assistantEntry("after", message),
+		]);
+
+		expect(await syncAllSessions({ workers: 1 })).toEqual({ processed: 2, files: 1 });
+		const requestIds = getRecentRequests(10).map(request => request.entryId);
+		expect(requestIds.sort()).toEqual(["after", "before"]);
+		expect(await getSessionEntry(file, "after")).toMatchObject({ id: "after", message });
+	});
+
 	it("coerces missing stopReasons, token counts, timestamps and partial legacy costs into insertable rows", async () => {
 		const result = await parseAndStore([
 			assistantEntry("no-stop", { content: [{ type: "text", text: "hi" }], usage: USAGE, timestamp: 1752000000000 }),

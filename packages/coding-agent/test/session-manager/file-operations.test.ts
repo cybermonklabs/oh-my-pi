@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findMostRecentSession, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -101,6 +101,43 @@ describe("SessionManager with an isolated agent dir", () => {
 	afterEach(() => {
 		if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
 		else process.env.TMUX_PANE = originalTmuxPane;
+	});
+
+	it.each([
+		["whole-text", false],
+		["streamed", true],
+	] as const)("resumes a %s transcript past non-object records in order", async (_kind, streamed) => {
+		const file = path.join(tempDir, "non-object-records.jsonl");
+		const sessionHeader: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "non-object-records",
+			timestamp: "2025-01-01T00:00:00Z",
+			cwd: tempDir,
+		};
+		const padding = streamed ? " ".repeat(8 * 1024 * 1024) : "";
+		await Bun.write(
+			file,
+			[
+				JSON.stringify(sessionHeader),
+				userMsg({ id: "first", parentId: null }) + padding,
+				"7",
+				userMsg({ id: "middle", parentId: "first" }),
+				'"x"',
+				"true",
+				"null",
+				"[]",
+				userMsg({ id: "last", parentId: "middle" }),
+			].join("\n"),
+		);
+
+		const manager = await SessionManager.open(file, tempDir, undefined, { suppressBreadcrumb: true });
+		try {
+			expect(manager.getEntries().map(entry => entry.id)).toEqual(["first", "middle", "last"]);
+			expect(manager.loadedMalformedRecords).toBe(5);
+		} finally {
+			await manager.close();
+		}
 	});
 
 	it("stores temp-root cwd sessions under a -tmp- dir, migrating the legacy absolute dir", () => {
