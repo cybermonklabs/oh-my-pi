@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- A Responses turn cut by `max_output_tokens` ends at `toolUse` when a function call's `arguments.done` parses to JSON that is not an object (`null`, a number, a string). Before, the check for a parse error threw a TypeError, the stream ended with an error, and the turn was lost.
 - A rate limit that Anthropic reports inside its stream goes back to the caller after one request. Before, the adapter sent the whole request again up to ten times within a minute, against the same limit, when no other model could take the turn.
 - `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.
 - `OPENAI_BASE_URL` replaces `https://api.openai.com/v1` on every request of a built-in `openai` model (chat, the Codex socket opened at startup, embeddings, transcription, speech, images, judgments); before, these requests sent the key and the prompt to OpenAI.
