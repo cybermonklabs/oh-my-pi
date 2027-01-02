@@ -1236,7 +1236,8 @@ fn expand(
 	// `noexec` and `posixbuiltins`: `addvars` runs with no `save_params`
 	// (exec.c:3884-3888), so the prefix assignments are made as an
 	// assignment statement's are.
-	if zsh
+	if false
+		&& zsh
 		&& redirs
 		&& assigns
 		&& matches!(zsh_prefix_scan(k, cx, vp), PrefixEnd::Empty { exec: Some(_), .. })
