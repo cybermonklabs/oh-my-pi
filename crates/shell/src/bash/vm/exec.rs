@@ -1646,8 +1646,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	// errors) without running them. zsh's `loop` runs each event it reads
 	// (init.c:212), and `execcmd_exec` skips what `noexec` skips
 	// ([`zsh_noexec`]): words are still expanded and looked up.
-	let noexec = vp.mode.dialect() != Dialect::Zsh
-		&& state::option(&mut k.root, cx.store, vp, OptId::Noexec).unwrap_or(false)
+	let noexec = state::option(&mut k.root, cx.store, vp, OptId::Noexec).unwrap_or(false)
 		&& !matches!(
 			state::record(cx.store, vp, Key::Misc(MiscKey::Interactive)),
 			Ok(Some(Record::Misc(v))) if v.as_slice() == b"1"
