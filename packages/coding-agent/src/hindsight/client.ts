@@ -343,6 +343,15 @@ export interface HindsightClientApi {
 	getBankConfig(bankId: string): Promise<HindsightBankConfig>;
 }
 
+/**
+ * The base URL the client sends its requests under for `apiUrl` (`hindsight.apiUrl`), as `fetch` reads it: parsed as
+ * a URL (scheme and host in lower case, a default port dropped, dot segments resolved) and without trailing slashes.
+ * A value that does not parse only loses its trailing slashes. Spellings that reach the same server give the same one.
+ */
+export function hindsightBaseUrl(apiUrl: string): string {
+	return (URL.parse(apiUrl)?.href ?? apiUrl).replace(/\/+$/, "");
+}
+
 export class HindsightApi implements HindsightClientApi {
 	#baseUrl: string;
 	#headers: Record<string, string>;
@@ -353,13 +362,15 @@ export class HindsightApi implements HindsightClientApi {
 	readonly #hold: DispatchHold;
 
 	constructor(options: HindsightApiOptions) {
-		this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
+		this.#baseUrl = hindsightBaseUrl(options.baseUrl);
 		this.#headers = {
 			"User-Agent": options.userAgent ?? DEFAULT_USER_AGENT,
 			"Content-Type": "application/json",
 		};
-		if (options.apiKey) {
-			this.#headers.Authorization = `Bearer ${options.apiKey}`;
+		// Spaces around a token are never part of it; `fetch` would drop only the trailing ones from the header.
+		const apiKey = options.apiKey?.trim();
+		if (apiKey) {
+			this.#headers.Authorization = `Bearer ${apiKey}`;
 		}
 		const timeouts = options.timeouts;
 		this.#requestTimeoutMs = timeouts?.request ?? DEFAULT_REQUEST_TIMEOUT_MS;

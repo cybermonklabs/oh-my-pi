@@ -386,7 +386,7 @@ export class HindsightOutbox {
 
 	/** Events are stored at rest: strip terminal controls, the bearer token, and recognizable secrets. */
 	#clean(text: string): string {
-		const token = this.#options.apiToken;
+		const token = this.#options.apiToken?.trim();
 		return redactMemorySecrets(sanitizeText(token ? text.replaceAll(token, "[REDACTED]") : text));
 	}
 

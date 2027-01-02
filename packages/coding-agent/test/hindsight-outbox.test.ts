@@ -221,6 +221,13 @@ describe("Hindsight retain outbox", () => {
 		}
 	});
 
+	it("redacts the token from a stored event when the setting has spaces around it", async () => {
+		const { tool } = fixture({ "hindsight.apiToken": " test-sensitive-bearer " });
+		await tool.execute("call-1", { items: [{ content: "token:test-sensitive-bearer.", context: "review" }] });
+		const [file] = await eventFiles();
+		expect(await Bun.file(file).text()).not.toContain("test-sensitive-bearer");
+	});
+
 	it("keeps a failed delivery and sends it from the next primary session with its document id and time", async () => {
 		const first = fixture();
 		await first.retain("call-failure", "survives process exit");

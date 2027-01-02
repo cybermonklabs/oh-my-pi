@@ -39,3 +39,15 @@ it.each([
 		expect(offsets).toEqual([...expectedOffsets]);
 	},
 );
+
+it("sends a respelled server's requests, and a token with spaces around it, as the plain forms do", async () => {
+	const request = vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json({})));
+	await new HindsightApi({ baseUrl: "HTTP://Hindsight.Local:80/", apiKey: " secret " }).retain("omp", "memory");
+	await new HindsightApi({ baseUrl: "http://hindsight.local", apiKey: "secret" }).retain("omp", "memory");
+	const [respelled, plain] = request.mock.calls.map(([input, init]) => [
+		String(input),
+		new Headers(init?.headers).get("authorization"),
+	]);
+	expect(plain?.[1]).toBe("Bearer secret");
+	expect(respelled).toEqual(plain);
+});
