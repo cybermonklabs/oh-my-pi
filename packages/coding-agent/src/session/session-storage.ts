@@ -660,6 +660,11 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	[SESSION_LEASE_FENCE_TIMEOUT_CODE]: "outage",
 };
 
+/** Whether `code` is one of the codes a store refuses a write with ({@link STORE_REFUSED_CODES}), a fixed list. */
+export function isStoreRefusedCode(code: string): boolean {
+	return Object.hasOwn(STORE_REFUSED_CODES, code);
+}
+
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
  * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
