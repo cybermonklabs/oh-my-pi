@@ -10481,7 +10481,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 				.and_then(|z| z.zexit.as_mut())
 				.filter(|z| z.step != super::zsh::zexit::Step::Done);
 			if let Some(z) = hooks {
-				z.status = status;
+				let _ = (z, status);
 			} else if let Some(exit) = zsh_exit_val(vp) {
 				vp.status = exit;
 			}
