@@ -458,6 +458,164 @@ fn scanner_matches_grep_searcher_in_line_mode() {
 	}
 }
 
+/// A stand-in for the PCRE2 matcher over a buffer that holds invalid UTF-8,
+/// where one code searches the buffer and another a valid slice of it: it
+/// judges each kind of haystack by its own list of line numbers. A search
+/// of a haystack that ends where `buf` ends (the buffer search) finds the
+/// lines in `buffer`; one that starts where `buf` starts and ends before
+/// its end (the search of a line's prefix, for its window), the lines in
+/// `prefix`; any other slice (a line check), the lines in `line`. A match
+/// is the first byte of a listed line at or after the start. The searches
+/// are counted, so that a search that never ends fails.
+struct TwoJudges<'a> {
+	buf:      &'a [u8],
+	buffer:   &'a [u64],
+	prefix:   &'a [u64],
+	line:     &'a [u64],
+	searches: std::cell::Cell<usize>,
+}
+
+impl grep_matcher::Matcher for TwoJudges<'_> {
+	type Captures = grep_matcher::NoCaptures;
+	type Error = grep_matcher::NoError;
+
+	fn find_at(
+		&self,
+		haystack: &[u8],
+		at: usize,
+	) -> Result<Option<grep_matcher::Match>, Self::Error> {
+		let searches = self.searches.get() + 1;
+		self.searches.set(searches);
+		assert!(searches <= 200, "the search does not end");
+		let base = (haystack.as_ptr() as usize)
+			.checked_sub(self.buf.as_ptr() as usize)
+			.filter(|base| base + haystack.len() <= self.buf.len())
+			.expect("the haystack is a slice of the buffer");
+		let end = base + haystack.len();
+		let judge = if end == self.buf.len() {
+			self.buffer
+		} else if base == 0 {
+			self.prefix
+		} else {
+			self.line
+		};
+		let found = (base + at..end).find(|&pos| {
+			let number = 1 + newlines_before(&self.buf[..pos]);
+			(pos == 0 || self.buf[pos - 1] == b'\n') && judge.contains(&number)
+		});
+		Ok(found.map(|pos| grep_matcher::Match::new(pos - base, pos - base + 1)))
+	}
+
+	fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
+		Ok(grep_matcher::NoCaptures::new())
+	}
+}
+
+/// The number of `\n` in `bytes`.
+fn newlines_before(bytes: &[u8]) -> u64 {
+	memchr::memchr_iter(b'\n', bytes).count() as u64
+}
+
+/// Failure mode: when a buffer holds invalid UTF-8, the PCRE2 matcher
+/// searches it with one code and checks a valid line in it with another,
+/// and the two can disagree on that line. Every search must still end, with
+/// each line reported at most once and the count equal to the lines
+/// reported. The buffer search picks the candidate lines and the line
+/// check only drops candidates: a line that only the line check matches
+/// (line 4 here) is not reported in line mode.
+#[test]
+fn two_judges_of_one_line_end_every_search() {
+	use grep_searcher::{SearcherBuilder, sinks::UTF8};
+	let mut buf = Vec::new();
+	for n in 1..=10 {
+		buf.extend_from_slice(format!("line {n:02} of the text\n").as_bytes());
+	}
+	let matcher = TwoJudges {
+		buf:      &buf,
+		buffer:   &[2, 3, 5, 8],
+		prefix:   &[5, 7],
+		line:     &[3, 4, 5, 9],
+		searches: std::cell::Cell::new(0),
+	};
+	let scanned = |multiline: bool, content: bool| {
+		matcher.searches.set(0);
+		let params = scan::ScanParams {
+			text: true,
+			content,
+			max_columns: Some(8),
+			..scan::ScanParams::default()
+		};
+		let mut out = Vec::new();
+		let outcome = scan::Scanner::default()
+			.scan(&matcher, multiline, multiline, &buf, &params, &mut out)
+			.expect("scan");
+		let lines: Vec<_> = out.iter().map(|m| (m.line, m.column)).collect();
+		(outcome.count, lines)
+	};
+	// Lines 2 and 8 fail the line check; line 3's prefix search finds no
+	// match, so its window shows the head.
+	assert_eq!(scanned(false, true), (2, vec![(3, None), (5, Some(1))]));
+	assert_eq!(scanned(false, false), (2, vec![]));
+	// Multiline mode has no line check; lines 2 and 3 form one block.
+	assert_eq!(scanned(true, true), (3, vec![(2, Some(1)), (5, Some(1)), (8, Some(1))]));
+	assert_eq!(scanned(true, false), (3, vec![]));
+
+	// grep-searcher's line mode asks only the line check, its multiline
+	// mode only the buffer search.
+	let sunk = |multi_line: bool| {
+		matcher.searches.set(0);
+		let mut lines = Vec::new();
+		SearcherBuilder::new()
+			.multi_line(multi_line)
+			.line_number(true)
+			.build()
+			.search_slice(
+				&matcher,
+				&buf,
+				UTF8(|line, _| {
+					lines.push(line);
+					Ok(true)
+				}),
+			)
+			.expect("search");
+		lines
+	};
+	assert_eq!(sunk(false), [3, 4, 5, 9]);
+	assert_eq!(sunk(true), [2, 5, 8]);
+}
+
+/// Failure mode: after an empty match, grep-searcher's multi-line search
+/// stepped past the whole character there, so a byte-mode match that starts
+/// inside that character was never searched for and its line was lost:
+/// `rg -U '\b{start}|(?-u:\xb8\xad\n---)'` over `中\n---\n` reported line 1
+/// alone. It steps one byte, as upstream does. Control: a byte-mode match
+/// that starts at a character start is found either way.
+#[test]
+fn a_multi_line_search_finds_a_byte_match_inside_a_character() {
+	use grep_searcher::{SearcherBuilder, sinks::UTF8};
+	for pattern in [r"\b{start}|(?-u:\xb8\xad\n---)", r"\b{start}|(?-u:\n---)"] {
+		let matcher = grep_regex::RegexMatcherBuilder::new()
+			.multi_line(true)
+			.build(pattern)
+			.expect("pattern");
+		let mut found = Vec::new();
+		SearcherBuilder::new()
+			.multi_line(true)
+			.line_number(true)
+			.build()
+			.search_slice(
+				&matcher,
+				"中\n---\n".as_bytes(),
+				UTF8(|line, text| {
+					found.push((line, text.to_owned()));
+					Ok(true)
+				}),
+			)
+			.expect("search");
+		assert_eq!(found, [(1, "中\n---\n".to_owned())], "{pattern}");
+	}
+}
+
 // ----- file roots -----------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1650,4 +1808,22 @@ async fn a_file_root_regrown_before_its_read_carries_the_reopened_version() {
 		.version
 		.expect("the streamed match carries a version");
 	assert_eq!((version.size, version.stamp.ino), (meta.len(), meta.ino()));
+}
+
+/// Failure mode: the multiline scan looked back to the start of the line
+/// and on to its end for every match, so one line of 4 MiB with 551,882
+/// matches of `(?<=\w)\w+` took over a minute. The scan now reads each byte
+/// at most twice to find the lines of one long line's matches, and reports
+/// the one block as before.
+#[test]
+fn multiline_scan_of_one_long_line_reads_it_at_most_twice() {
+	let doc = "ab ".repeat(1 << 18);
+	let engine = Engine::compile(r"(?<=\w)\w+", false, true).expect("compile");
+	let opts = SearchOptions { multiline: true, ..SearchOptions::default() };
+	scan::LINES_READ.set(0);
+	let res = search(&engine, doc.as_bytes(), &opts).expect("search");
+	assert_eq!(res.match_count, 1);
+	let read = scan::LINES_READ.get();
+	assert!(read > 0, "the scan found no line through its locator");
+	assert!(read <= 2 * doc.len(), "{read} bytes read over {}", doc.len());
 }

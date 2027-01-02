@@ -17,11 +17,13 @@ members = [
    "crates/web",
    "crates/xfs",
    "crates/vendor/candle-metal-kernels",
+   "crates/vendor/gix-odb",
    "crates/vendor/grep-searcher",
    "crates/vendor/jaq-core",
    "crates/vendor/jaq-json",
    "crates/vendor/jaq-std",
    "crates/vendor/napi",
+   "crates/vendor/pcre2-sys",
    "crates/vendor/tree-sitter-go",
 ]
 resolver = "3"
@@ -38,6 +40,9 @@ repository = "https://github.com/can1357/oh-my-pi"
 [patch.crates-io]
 # Backport Metal 4.1 shader support without upgrading the Candle stack.
 candle-metal-kernels = { path = "crates/vendor/candle-metal-kernels" }
+# gix-odb 0.87.0 is gix's object store, which jj-lib shares through gix. The
+# vendored copy carries the local changes its README.md lists.
+gix-odb = { path = "crates/vendor/gix-odb" }
 # grep-searcher 0.1.17 (latest release) searches either a blocking `io::Read`
 # or a whole slice; the vendored copy adds the chunk-fed `search_push` (see its
 # README.md).
@@ -52,6 +57,10 @@ jaq-std = { path = "crates/vendor/jaq-std" }
 # per-thread records of never-torn-down envs; the vendored copy releases them
 # (see its README.md).
 napi = { path = "crates/vendor/napi" }
+# pcre2-sys 0.2.10 (latest release) bundles PCRE2 10.46, which reads outside a
+# subject and crashes on some patterns; the vendored copy bundles the signed
+# PCRE2 10.50 release unchanged (see its README.md).
+pcre2-sys = { path = "crates/vendor/pcre2-sys" }
 # tree-sitter-go 0.25.0 (latest release) rejects Go 1.26 `new(expr)`; the
 # vendored copy carries the upstream grammar fix (see its README.md).
 tree-sitter-go = { path = "crates/vendor/tree-sitter-go" }

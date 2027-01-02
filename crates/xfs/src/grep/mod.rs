@@ -31,6 +31,8 @@
 
 mod engine;
 pub mod pcre;
+#[cfg(test)]
+mod pcre_vendored;
 mod render;
 mod run;
 mod scan;

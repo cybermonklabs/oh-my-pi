@@ -90,6 +90,7 @@
 //crates/xfs:xfs_test exec::tests::outputs_end_when_every_worker_panicked_and_the_input_waits  the panic (work boom) it raises in its worker on purpose; it asserts the outputs end while the input still waits
 //crates/xfs:xfs_test exec::tests::panics_resume_in_the_consumer  the panic it raises in the work on purpose, which must reach the consumer
 //crates/xfs:xfs_test walk::tests::a_panicking_visitor_ends_the_walk_on_every_worker  the panic (visitor boom) its visitor raises on purpose; it asserts the walk ends on every worker
+//crates/vendor/gix-odb:gix-odb_test store_impls::dynamic::types::tests::pack_id::max_supported_index_count  the panic its #[should_panic] expects ("There shouldn't be more than 2^15 indices", to_intrinsic_pack_id's assert, types.rs:55; upstream gitoxide's test)
 //crates/vendor/grep-searcher:grep-searcher_test lines::tests::line_step_advance_to_past_end  the panic its #[should_panic] expects ("9 is not <= 8", advance_to's assert, lines.rs:92; upstream ripgrep's test)
 //crates/vendor/grep-searcher:grep-searcher_test searcher::glue::tests::scratch  the lines it matches in a fixed text (upstream ripgrep's scratch test)
 sdk/rust/omp-rpc:test:smoke smoke_real_server  what it reads from the server as it goes (the ready message, the protocol version it asserts is 2, the session state, command counts)

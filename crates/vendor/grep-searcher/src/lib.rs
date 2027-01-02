@@ -84,7 +84,7 @@ searches stdin.
 #![deny(missing_docs)]
 
 pub use crate::{
-    lines::{LineIter, LineStep},
+    lines::{LineIter, LineLocator, LineStep},
     searcher::{
         BinaryDetection, ConfigError, Encoding, MmapChoice, PushSearch,
         Searcher, SearcherBuilder,
@@ -100,6 +100,7 @@ mod macros;
 
 mod line_buffer;
 mod lines;
+pub mod region;
 mod searcher;
 mod sink;
 #[cfg(test)]

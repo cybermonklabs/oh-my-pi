@@ -333,7 +333,14 @@ impl Regex {
 				.filter(|&(at, _)| !opts.anchored || at == start)
 				.map(|(at, end)| Captures::whole(at, end)));
 		}
-		let anchor = opts.g_anchor.unwrap_or(start);
+		let mut anchor = opts.g_anchor.unwrap_or(start);
+		// perl moves a byte position inside a character (a `pos` set under
+		// `use bytes`) on to the next character. `Code::exec` does so for the
+		// start and the anchor, but the leading-`\G` test below compares them
+		// first, and callers move the start already.
+		if subject.utf8 {
+			while subject.bytes.get(anchor).is_some_and(|b| b & 0xc0 == 0x80) { anchor += 1; }
+		}
 		// A leading `\G` pins the match to the anchor: try only there instead
 		// of letting PCRE2 scan the rest of the subject for a start.
 		let (start, opts) = if self.facts.g_leading && !self.facts.top_alternation && opts.required_end.is_none() {
@@ -815,6 +822,16 @@ impl Code {
 		// A Perl action can recursively use this same regex, so give any
 		// callback-capable invocation its own match data and context.
 		let reentrant = callback.is_some();
+		// A UTF subject here is valid UTF-8, and PCRE2 takes a start offset
+		// in it only on a character boundary (with `PCRE2_NO_UTF_CHECK` it
+		// trusts that it is one). perl moves a byte position inside a
+		// character (a `pos` set under `use bytes`) on to the next character.
+		let next_char = |at: usize| {
+			if !self.utf { return at; }
+			at + subject.get(at..).unwrap_or_default().iter().take_while(|&&b| b & 0xC0 == 0x80).count()
+		};
+		let start = next_char(start);
+		let anchor = opts.g_anchor.map_or(start, next_char);
 		// Characters never outnumber bytes, so this rules out a match.
 		if subject.len().saturating_sub(start) < self.min_length { return Ok(None); }
 		self.maybe_jit(subject.len());
@@ -830,7 +847,7 @@ impl Code {
 			super::rx::linebreak::boundaries(std::str::from_utf8(subject).map_err(|e| format!("{e} in regex match"))?)
 		} else { Vec::new() };
 		let cancel = if self.cancellable { CANCEL_FLAG.try_with(|slot| slot.borrow().clone()).ok().flatten() } else { None };
-		let mut callout = CalloutData { boundaries: &boundaries, words: &words, sentences: &sentences, lines: &lines, anchor: opts.g_anchor.unwrap_or(start),
+		let mut callout = CalloutData { boundaries: &boundaries, words: &words, sentences: &sentences, lines: &lines, anchor,
 			required_end: opts.required_end, last_closed: None, convert: &map, callback, panicked: false,
 			cancel: cancel.as_deref(), cancelled: false };
 		let local_context;
@@ -3475,6 +3492,34 @@ mod tests {
 			"Useless (?c) - use /gc modifier in regex; marked by <-- HERE in m/\\q(?c <-- HERE )a{2,1}/",
 			"Quantifier {n,m} with n > m can't match in regex; marked by <-- HERE in m/\\q(?c)a{2,1} <-- HERE /",
 		]);
+	}
+
+	/// A byte position inside a character (a `pos` set under `use bytes`)
+	/// moves on to the next character, as in perl, where
+	/// `{ use bytes; pos($x) = 1 } $x =~ /\G(.)/` over "\x{100}\x{101}"
+	/// matches U+0101 at character 1. The match code moves the start itself
+	/// (start 2), so the anchor can be the only offset inside a character.
+	/// Failure modes: PCRE2 refused the offset of a subject it checks ("bad
+	/// offset into UTF string"), took it as a character start in a subject
+	/// known valid (`PCRE2_NO_UTF_CHECK`), and a leading `\G` found its
+	/// anchor before the start and matched nothing.
+	#[test]
+	fn byte_start_inside_a_character_moves_to_the_next() {
+		let s = PStr::from_str("\u{100}\u{101}");
+		for pattern in [r"\G.", r"x|\G.", "."] {
+			let r = rx(pattern, b"");
+			for start in [1, 2] {
+				for utf8_valid in [false, true] {
+					let opts = ExecOpts { g_anchor: Some(1), utf8_valid, ..ExecOpts::default() };
+					let found = r.exec(&s, start, opts).unwrap();
+					assert_eq!(
+						found.map(|mut caps| std::mem::take(&mut caps.spans)),
+						Some(vec![Some((2, 4))]),
+						"{pattern} from {start}, utf8_valid {utf8_valid}"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]
