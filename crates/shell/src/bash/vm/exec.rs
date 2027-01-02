@@ -11865,7 +11865,7 @@ fn zsh_abandon(
 			// leaves with its `exit_val`.
 			vp.status = traperr;
 			if zsh_hooks_here(k, vp, cx, traperr) {
-				super::zsh::zexit::skip_functions(vp);
+				// MUTANT: the hook functions run after an interrupt.
 			} else {
 				exit_shell(k, vp, cx, saved, Jump::Errexit);
 			}
