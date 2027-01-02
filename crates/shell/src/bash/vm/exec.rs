@@ -1055,7 +1055,7 @@ fn zsh_subshell_traps(k: &mut Kernel, cx: &mut Cx<'_>, child: &mut Vproc, keep: 
 /// and it runs outside the function context when bash reset it
 /// ([`contexts_reset`]).
 fn mark_exit_trap(vp: &mut Vproc, exits: bool, outside: bool) {
-	let trap = vp.frames.iter_mut().rev().find(|f| {
+	let trap = vp.frames.iter_mut().rev().take(1).find(|f| {
 		matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { key: TrapKey::Exit, .. }, .. })
 	});
 	if let Some(frame) = trap
