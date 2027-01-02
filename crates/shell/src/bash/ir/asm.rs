@@ -11,7 +11,9 @@
 //! ```
 //!
 //! Directives: `.unit MODE FEATURES`, `.source STR`, `.line N` (first
-//! script line, default 1), `.root NODE` (function bodies), `.tables HEX` (all
+//! script line, default 1), `.root NODE` (function bodies), `.fn_line N`,
+//! `.fn_start N`, `.last_brace N`, `.bstart N` (the function body lines
+//! bash's parser left, [`Unit::fn_line`] and the rest), `.tables HEX` (all
 //! side tables: aliases, nodes, words, lists, cmds, names, strs, redirs,
 //! spawns, pats, ariths, conds, funcs). Code lines are `PC OPCODE a=A b=B @NODE
 //! [cond] [ctx] [syntax] [select]`, editable by hand; `;` starts a comment.
@@ -67,6 +69,16 @@ pub fn disasm(unit: &Unit) -> String {
 	}
 	if let Some(root) = unit.root {
 		let _ = writeln!(out, ".root {root}");
+	}
+	for (name, value) in [
+		("fn_line", unit.fn_line),
+		("fn_start", unit.fn_start),
+		("last_brace", unit.last_brace),
+		("bstart", unit.bstart),
+	] {
+		if let Some(v) = value {
+			let _ = writeln!(out, ".{name} {v}");
+		}
 	}
 	let tables = Tables {
 		aliases: unit.aliases.clone(),
@@ -174,6 +186,12 @@ pub fn asm(text: &str) -> Result<Unit, AsmError> {
 			".source" => unit.source = unquote(rest).ok_or_else(|| err("bad string"))?.into(),
 			".root" => unit.root = Some(rest.parse().map_err(|_| err("bad root"))?),
 			".line" => unit.line = rest.parse().map_err(|_| err("bad line"))?,
+			".fn_line" => unit.fn_line = Some(rest.parse().map_err(|_| err("bad fn_line"))?),
+			".fn_start" => unit.fn_start = Some(rest.parse().map_err(|_| err("bad fn_start"))?),
+			".last_brace" => {
+				unit.last_brace = Some(rest.parse().map_err(|_| err("bad last_brace"))?);
+			},
+			".bstart" => unit.bstart = Some(rest.parse().map_err(|_| err("bad bstart"))?),
 			".tables" => {
 				let bytes = unhex(rest).ok_or_else(|| err("bad hex"))?;
 				let t: Tables = postcard::from_bytes(&bytes).map_err(|_| err("bad tables image"))?;

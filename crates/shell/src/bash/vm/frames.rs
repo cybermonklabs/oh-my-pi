@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 66;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -286,6 +286,12 @@ struct ProcImage {
 	restore_opts:  Vec<BString>,
 	/// [`super::proc::VprocRare::chld_unreaped`].
 	chld_unreaped: Vec<Vpid>,
+	/// [`super::proc::VprocRare::saved_traps`].
+	#[serde(default)]
+	saved_traps:   Vec<super::proc::SavedTrap>,
+	/// [`super::proc::VprocRare::bstart`].
+	#[serde(default)]
+	bstart:        u32,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
@@ -377,9 +383,9 @@ struct FrameImage {
 	line_shift:        u32,
 	debug_pc:          Option<u32>,
 	no_debug_trap:     bool,
-	debug_trap_local:  bool,
-	err_trap_local:    bool,
-	return_trap_local: bool,
+	/// [`super::proc::Frame::err_trapped`].
+	#[serde(default)]
+	err_trapped:       bool,
 	trace_local:       bool,
 	debug_errexit:     bool,
 	err_reported:      bool,
@@ -658,9 +664,7 @@ impl Shell {
 					line_shift: f.line_shift,
 					debug_pc: f.debug_pc,
 					no_debug_trap: f.flags.no_debug_trap(),
-					debug_trap_local: f.debug_trap_local,
-					err_trap_local: f.err_trap_local,
-					return_trap_local: f.return_trap_local,
+					err_trapped: f.err_trapped,
 					trace_local: f.trace_local,
 					debug_errexit: f.debug_errexit,
 					err_reported: f.err_reported,
@@ -737,6 +741,8 @@ impl Shell {
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
 				chld_unreaped: p.rare().chld_unreaped.clone(),
+				saved_traps: p.rare().saved_traps.clone(),
+				bstart: p.bstart(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -1100,13 +1106,16 @@ impl Shell {
 				|| !p.coprocs.is_empty()
 				|| !p.restore_opts.is_empty()
 				|| !p.chld_unreaped.is_empty()
+				|| !p.saved_traps.is_empty()
 			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
 				rare.chld_unreaped = p.chld_unreaped;
+				rare.saved_traps = p.saved_traps;
 			}
+			vp.set_bstart(p.bstart);
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
 			vp.outer_loops = p.outer_loops;
@@ -1323,9 +1332,7 @@ impl Shell {
 				frame.line_shift = f.line_shift;
 				frame.debug_pc = f.debug_pc;
 				frame.flags.set_no_debug_trap(f.no_debug_trap);
-				frame.debug_trap_local = f.debug_trap_local;
-				frame.err_trap_local = f.err_trap_local;
-				frame.return_trap_local = f.return_trap_local;
+				frame.err_trapped = f.err_trapped;
 				frame.trace_local = f.trace_local;
 				frame.debug_errexit = f.debug_errexit;
 				frame.err_reported = f.err_reported;

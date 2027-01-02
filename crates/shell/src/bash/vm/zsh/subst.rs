@@ -407,7 +407,7 @@ fn read_subst_word(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Option<(Arc<Unit
 	if parser.next_command().is_some() {
 		return Ok(None);
 	}
-	let (unit, _) = ex.k.engine.compile(cc, &src, ex.vp.mode, feat, false);
+	let (unit, _) = ex.k.engine.compile(cc, &src, ex.vp.mode, feat, false, 0);
 	// The list markers (`Nop`s) aside: the command, then the unit's end.
 	let mut ops = unit.ops.iter().filter(|op| op.code != Opcode::Nop);
 	let (Some(exec), Some(end), None) = (ops.next(), ops.next(), ops.next()) else {

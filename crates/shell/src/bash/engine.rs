@@ -219,6 +219,8 @@ impl Engine {
 	/// Compile an owned command. Only an observer retains its canonical
 	/// tree; otherwise the tree comes back, for the next parse to reuse
 	/// ([`Parser::recycle`](crate::bash::syntax::Parser::recycle)).
+	/// `start`: bash's `function_bstart` before the command was parsed
+	/// ([`Unit::bstart`]).
 	pub(crate) fn compile(
 		&self,
 		cc: CompleteCommand,
@@ -226,18 +228,20 @@ impl Engine {
 		mode: ModeId,
 		features: Features,
 		observed: bool,
+		start: u32,
 	) -> (Arc<Unit>, Option<Tree>) {
 		// A source-replayable command's unit is named by its source: one
 		// already compiled (a loop's `eval`, a re-sourced file) is reused
 		// without lowering again.
-		let replay = ir::replay_hasher(&cc, src, mode, features).map(|h| (ir::replay_id(&h), h));
+		let replay =
+			ir::replay_hasher(&cc, src, mode, features, start).map(|h| (ir::replay_id(&h), h));
 		let cached = replay
 			.as_ref()
 			.and_then(|(id, _)| self.units.lock().map.get(id).cloned());
 		let unit = cached.unwrap_or_else(|| {
 			let lowered = match replay {
-				Some((id, h)) => ir::lower_deferred_hashed(&cc, src, mode, features, h, id),
-				None => ir::lower_deferred(&cc, src, mode, features),
+				Some((id, h)) => ir::lower_deferred_hashed(&cc, src, mode, features, h, id, start),
+				None => ir::lower_deferred(&cc, src, mode, features, start),
 			};
 			let compiled = lowered.unwrap_or_else(|what| {
 				ir::abort_unit(cc.span.slice(src), mode, features, cc.line, vec![what.into()], 0, 2)

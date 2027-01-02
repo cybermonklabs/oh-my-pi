@@ -490,7 +490,7 @@ fn legacy_boundary_includes_heredoc_without_parsing_unannounced_future_syntax() 
 		.unwrap()
 		.unwrap();
 	let unit =
-		ir::lower_deferred(&command, script.as_bytes(), ModeId::Bash, Features::NONE).unwrap();
+		ir::lower_deferred(&command, script.as_bytes(), ModeId::Bash, Features::NONE, 0).unwrap();
 	let nodes: Vec<_> = unit
 		.nodes
 		.iter()
