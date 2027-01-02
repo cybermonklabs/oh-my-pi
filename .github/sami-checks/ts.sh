@@ -187,6 +187,11 @@ EOF
 # their index among the ts-ca lines. The parts' reports are the result: the summary's units read UNKNOWN.
 repeat_list=$GITHUB_WORKSPACE/tool/.github/sami/repeat-files.txt
 repeats=3
+repeat_parallel=1
+# .github/sami/repeat-settings, when present: `<repeats> <parallel>`: each file runs <repeats> times, <parallel>
+# of those runs at once (each still a bun test process of its own, with its own part name, log and report).
+repeat_settings=$GITHUB_WORKSPACE/tool/.github/sami/repeat-settings
+[ -s "$repeat_settings" ] && read -r repeats repeat_parallel < "$repeat_settings"
 repeat_mode() { # <mode> [shard]
 	local want=$1 shard=${2:-} row unit dir fl file i=0 j=0 n r part safe flags
 	case $want in small) want=ts-small ;; native) want=ts-native ;; ca) want=ts-ca ;; sql) want=ts-sql ;; *) return 0 ;; esac
@@ -202,22 +207,26 @@ repeat_mode() { # <mode> [shard]
 		fi
 		flags=()
 		[ "$fl" = - ] || read -r -a flags <<< "$fl"
-		echo "REPEAT $row $unit $file: $repeats times (line $i of $n)"
+		echo "REPEAT $row $unit $file: $repeats times, $repeat_parallel at once, on $(nproc) CPUs (line $i of $n)"
 		for ((r = 1; r <= repeats; r++)); do
 			part="$unit rep$r file $i/$n"
-			case $row in
-			ts-small)
-				one ts-small "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
-			ts-native)
-				one ts-native "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
-			ts-ca)
-				one ts-ca "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
-			ts-sql)
-				one ts-sql "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
-			esac
-			safe=$(printf '%s' "$row-$part" | tr -c 'A-Za-z0-9_.-' '_')
-			mv "$SC/res/$safe.json" "$SC/parts/$safe.json"
+			(
+				case $row in
+				ts-small)
+					one ts-small "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+				ts-native)
+					one ts-native "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+				ts-ca)
+					one ts-ca "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+				ts-sql)
+					one ts-sql "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+				esac
+				safe=$(printf '%s' "$row-$part" | tr -c 'A-Za-z0-9_.-' '_')
+				mv "$SC/res/$safe.json" "$SC/parts/$safe.json"
+			) &
+			while [ "$(jobs -rp | wc -l)" -ge "$repeat_parallel" ]; do wait -n || true; done
 		done
+		wait
 	done < "$repeat_list"
 }
 if [ -s "$repeat_list" ] && [ "$mode" != checkts ] && [ "$mode" != webmcp-probe ]; then
