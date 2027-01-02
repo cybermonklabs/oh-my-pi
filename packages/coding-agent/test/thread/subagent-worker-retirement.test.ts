@@ -5,7 +5,11 @@ import type { SubagentMainApi, SubagentWorkerApi } from "../../src/thread/protoc
 import { RpcClosedError, type RpcLink, type RpcMethod } from "../../src/thread/rpc";
 import { ASYNC_JOB_MANAGER_KIND } from "../../src/thread/services/async-jobs-protocol";
 import { THREAD_SERVICES } from "../../src/thread/services/index";
-import { SubagentWorker, SubagentWorkerPool } from "../../src/thread/subagent-worker";
+import {
+	SUBAGENT_WORKER_RETIREMENT_TIMEOUT_MS,
+	SubagentWorker,
+	SubagentWorkerPool,
+} from "../../src/thread/subagent-worker";
 import { observeNativeClose } from "./retirement-test-helpers";
 
 export type ReportMainApi = SubagentMainApi & {
@@ -101,7 +105,7 @@ it("finishes pool disposal at the deadline even when a retiring worker never exi
 		expect(pendingSettled).toBe(false);
 		expect(disposed).toBe(false);
 		expect(terminate).toHaveBeenCalledTimes(0);
-		vi.advanceTimersByTime(1_000);
+		vi.advanceTimersByTime(SUBAGENT_WORKER_RETIREMENT_TIMEOUT_MS);
 		expect(link.closed).toBe(true);
 		expect(terminate).toHaveBeenCalledTimes(1);
 		expect(await pendingError).toBeInstanceOf(RpcClosedError);

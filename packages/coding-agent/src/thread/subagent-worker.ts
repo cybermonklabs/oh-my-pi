@@ -49,7 +49,12 @@ import type * as Services from "./services/index";
 import { isSubagentWorkerLog, receiveWorkerLog } from "./worker-log";
 
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
-const RETIREMENT_TIMEOUT_MS = 1_000;
+/**
+ * How long main waits for a retiring worker to exit on its own before it terminates it. A revive of the agent waits
+ * for the exit up to this deadline and then refuses (WorkerRetirementPendingError), so the deadline covers a worker's
+ * exit on a loaded host, which can take longer than 1 s.
+ */
+export const SUBAGENT_WORKER_RETIREMENT_TIMEOUT_MS = 5_000;
 /**
  * A worker costs ~100–300 MB (its own VM, module graph, and catalog mirror), so it does
  * not outlive subagent activity by much. 60s spans the usual gap between a turn's
@@ -350,7 +355,7 @@ export class SubagentWorker implements WorkerPeer {
 			this.#worker.terminate();
 			retirement.abort();
 			this.#finishExit(exitReason);
-		}, RETIREMENT_TIMEOUT_MS);
+		}, SUBAGENT_WORKER_RETIREMENT_TIMEOUT_MS);
 		this.#worker.postMessage(SUBAGENT_WORKER_RETIRE);
 	}
 
