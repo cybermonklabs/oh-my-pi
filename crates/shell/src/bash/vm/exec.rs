@@ -158,6 +158,13 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 						z.chld_own = z.chld_jobs.pop_front();
 					}
 				}
+				// A `select` parked in the op the trap interrupts leaves its
+				// wakes first: the trap may close what they watch.
+				if let Some(sc) = vp.frames.last_mut().and_then(|f| f.scratch.as_deref_mut())
+					&& let super::proc::Live::Fd(live) = &mut sc.live
+				{
+					live.leave_waits();
+				}
 				let started = start_trap(k, vp, cx, TrapKey::Signal(sig));
 				// The mark is the trap run's (it took it if it started).
 				if sig == crate::bash::signal::Signal::Int {
@@ -2648,7 +2655,8 @@ fn pass_reply(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
 }
 
 /// Abandon an op's scratch: pop the temporary scope of a builtin and
-/// restore the fds its redirections replaced.
+/// restore the fds its redirections replaced, after dropping what it still
+/// waits on.
 pub fn drop_scratch(
 	root: &mut Root,
 	store: &mut dyn StateStore,
@@ -2657,6 +2665,12 @@ pub fn drop_scratch(
 ) {
 	if sc.exec.as_ref().is_some_and(|e| e.scoped) {
 		state::drop_scope(root, store, vp);
+	}
+	// First: a `select` that still waits (cancelled, or ended by a signal)
+	// holds a watch on a descriptor the restore below may close, and a
+	// watch goes before its descriptor closes (`sys::ready`).
+	if !matches!(sc.live, super::proc::Live::None) {
+		sc.live = super::proc::Live::None;
 	}
 	if let Some(io) = sc.io.as_mut() {
 		for s in io.saved.drain(..).rev() {

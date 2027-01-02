@@ -95,7 +95,7 @@ fn stat(ctx: &Ctx<'_, '_>, arg: &[u8], follow: bool) -> T<Option<Stat>> {
 	if arg.is_empty() {
 		return Ok(None);
 	}
-	let path = absolute(&ctx.vp.cwd, arg);
+	let path = absolute(ctx.k, &ctx.vp.cwd, arg);
 	match ctx.probe(Probe::Stat { path, follow })? {
 		ProbeResult::Stat(s) => Ok(s),
 		_ => Ok(None),
@@ -299,7 +299,7 @@ fn unary(ctx: &mut Ctx<'_, '_>, op: u8, arg: &[u8], cond: bool, written: Option<
 				b'w' => 2,
 				_ => 4,
 			};
-			let path = absolute(&ctx.vp.cwd, arg);
+			let path = absolute(ctx.k, &ctx.vp.cwd, arg);
 			ctx.probe(Probe::Access { path, mode })? == ProbeResult::Ok(true)
 		},
 		b'h' | b'L' => stat(ctx, arg, false)?.is_some_and(|s| s.kind == StatKind::Symlink),

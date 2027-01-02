@@ -123,7 +123,7 @@ pub fn start(
 		Input::Command(cmd) => (cmd.clone(), false, "c"),
 		Input::Stdin => (BString::default(), true, "s"),
 		Input::Script(name) => {
-			let mut path = probe::absolute(&vp.cwd, name);
+			let mut path = probe::absolute(k, &vp.cwd, name);
 			// A `scheme://` script that is an alias of a host file runs as
 			// that file: `$0` is a path the script can take the directory of
 			// and hand to any program (`. "$(dirname "$0")/lib.sh"`). One the
@@ -434,7 +434,7 @@ fn launch(
 		Ok(files) => {
 			for candidates in files {
 				for path in candidates {
-					let path = probe::absolute(&vp.cwd, &path);
+					let path = probe::absolute(k, &vp.cwd, &path);
 					match command_probe(k, cx, vp, &Probe::Read { path }) {
 						Err(key) => return Some(Flow::Block(key)),
 						Ok(ProbeResult::Bytes(Ok(text))) => {
@@ -529,7 +529,7 @@ fn new_pwd(
 		if stat(k, cx, vp, &cwd)?.is_none() {
 			return Ok(None);
 		}
-		if probe::absolute(&cwd, pwd) != *pwd || !same_file(k, cx, vp, pwd, &cwd)? {
+		if probe::absolute(k, &cwd, pwd) != *pwd || !same_file(k, cx, vp, pwd, &cwd)? {
 			return Ok(Some(cwd));
 		}
 	}
@@ -539,12 +539,14 @@ fn new_pwd(
 	let is_dir = |stat: Option<Stat>| stat.is_some_and(|stat| stat.kind == StatKind::Dir);
 	let mut at = 0;
 	for part in pwd.split(|&c| c == b'/') {
-		if part == b".." && !is_dir(stat(k, cx, vp, &builtins::dir::logical(b"/", &pwd[..at]))?) {
+		if part == b".."
+			&& !is_dir(stat(k, cx, vp, &builtins::dir::logical(b"/", &pwd[..at], probe::platform(k)))?)
+		{
 			return Ok(Some(cwd));
 		}
 		at += part.len() + 1;
 	}
-	let mut lexical = builtins::dir::logical(b"/", pwd);
+	let mut lexical = builtins::dir::logical(b"/", pwd, probe::platform(k));
 	if pwd.starts_with(b"//") && pwd.get(2) != Some(&b'/') {
 		lexical.insert(0, b'/');
 	}

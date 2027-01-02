@@ -331,7 +331,7 @@ pub(super) fn file_op(
 		ctx.usage("HISTFILE: parameter null or not set");
 		return done(1);
 	};
-	let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, &file);
+	let path = crate::bash::vm::probe::absolute(ctx.k, &ctx.vp.cwd, &file);
 	let is_histfile = ctx.scalar(b"HISTFILE")?.is_some_and(|h| h == file);
 	let stamps = ctx.scalar(b"HISTTIMEFORMAT")?.is_some();
 	let size = hist_size(ctx.scalar(b"HISTSIZE")?.as_ref().map(|v| v.as_slice()));

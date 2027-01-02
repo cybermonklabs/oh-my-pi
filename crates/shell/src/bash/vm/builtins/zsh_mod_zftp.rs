@@ -1110,7 +1110,8 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 				}
 			}
 		} else {
-			let path = (!fd0).then(|| crate::bash::vm::probe::absolute(&self.ctx.vp.cwd, fnam));
+			let path =
+				(!fd0).then(|| crate::bash::vm::probe::absolute(self.ctx.k, &self.ctx.vp.cwd, fnam));
 			let Some((size, mtime)) = (match self.ask(ZftpOp::Stat { path })? {
 				ZftpAns::Stat(s) => s,
 				_ => None,

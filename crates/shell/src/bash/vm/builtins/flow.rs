@@ -13,7 +13,7 @@ use crate::bash::{
 	vm::{
 		exec::{Jump, push_script},
 		locale,
-		probe::{absolute, candidates, dev_fd},
+		probe::{absolute, absolute_on, candidates, dev_fd},
 		proc::{Probe, ProbeResult, ScriptKind},
 		quote,
 	},
@@ -106,7 +106,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	// bash's `_evalfile` names the file it found.
 	let shown = path.clone().unwrap_or_else(|| file.clone());
-	let path = path.unwrap_or_else(|| absolute(&ctx.vp.cwd, file));
+	let path = path.unwrap_or_else(|| absolute(ctx.k, &ctx.vp.cwd, file));
 	if bang_before_read(ctx, &path) {
 		return Err(Need::Park(WaitKey::Signal));
 	}
@@ -212,17 +212,18 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(0);
 	};
 	let cwd = ctx.vp.cwd.clone();
+	let platform = crate::bash::vm::probe::platform(ctx.k);
 	let regular =
 		|r: ProbeResult| matches!(r, ProbeResult::Stat(Some(st)) if st.kind != StatKind::Dir);
 	let mut path = None;
 	if ctx.name == "source" {
-		let here = absolute(&cwd, file);
+		let here = absolute_on(&cwd, file, platform);
 		if regular(ctx.probe(Probe::Stat { path: here.clone(), follow: true })?) {
 			path = Some(here);
 		}
 	}
 	if path.is_none() && file.contains(&b'/') {
-		let here = absolute(&cwd, file);
+		let here = absolute_on(&cwd, file, platform);
 		if regular(ctx.probe(Probe::Stat { path: here.clone(), follow: true })?) {
 			path = Some(here);
 		} else {
@@ -230,7 +231,7 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			// the engine runs only source text.
 			let dump = {
 				let mut ask = |p: Probe| ctx.probe(p);
-				super::zsh_zcompile::source_dump::<super::Need>(&mut ask, &cwd, file)?
+				super::zsh_zcompile::source_dump::<super::Need>(&mut ask, (&cwd, platform), file)?
 			};
 			if let Some(dump) = dump {
 				ctx.diag(super::zsh_zcompile::word_code_only(&dump));
@@ -242,12 +243,12 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		let separator = crate::bash::vm::probe::path_separator(ctx.k.engine.config().platform);
 		for dir in search.split(|&c| c == separator) {
 			let cand = if dir.is_empty() || dir == b"." {
-				absolute(&cwd, file)
+				absolute_on(&cwd, file, platform)
 			} else {
 				let mut p = BString::from(dir);
 				p.push(b'/');
 				p.extend_from_slice(file);
-				absolute(&cwd, &p)
+				absolute_on(&cwd, &p, platform)
 			};
 			if regular(ctx.probe(Probe::Stat { path: cand.clone(), follow: true })?) {
 				path = Some(cand);

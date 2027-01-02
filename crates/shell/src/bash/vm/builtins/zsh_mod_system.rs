@@ -718,7 +718,7 @@ fn sysopen(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	// is applied first, as a redirection applies it.
 	let perms = perms & !state::umask(ctx.cx.store, ctx.vp)?;
 	let name = args.first().cloned().unwrap_or_default();
-	let path = absolute(&ctx.vp.cwd, &name);
+	let path = absolute(ctx.k, &ctx.vp.cwd, &name);
 	let slot = explicit.map_or(FdSlot::Free(10), FdSlot::At);
 	let open = FdProbe::Open { path, flags, mode: perms, slot, fd_flags };
 	let fd = match fd_probe(ctx, open)? {
@@ -1015,7 +1015,7 @@ fn flock(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		fd_flags = fd_flags.with(FdFlags::CLOEXEC);
 	}
 	let probe = FdProbe::Lock {
-		path: absolute(&ctx.vp.cwd, &file),
+		path: absolute(ctx.k, &ctx.vp.cwd, &file),
 		write: !readlock,
 		timeout_ns,
 		interval_ns,

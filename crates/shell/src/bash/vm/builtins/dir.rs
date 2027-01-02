@@ -4,11 +4,12 @@ use bstr::{BString, ByteSlice};
 
 use super::{Ctx, Need, Opts, R, done, opts, zsh_args::Ops};
 use crate::bash::{
+	Platform,
 	diag::{Diag, bformat, raw, zchar_meta},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
 		locale,
-		probe::{absolute, url_root_len},
+		probe::{self, absolute_on, url_root_len, windows_prefix},
 		proc::{Probe, ProbeResult},
 		quote,
 		state::{self, Level, Var},
@@ -30,25 +31,20 @@ fn physical(ctx: &mut Ctx<'_, '_>, o: &Opts<'_>) -> Result<bool, Need> {
 }
 
 /// `dir` made absolute against `cwd` with `.` and `..` resolved textually
-/// (`cd -L`). A URL path ([`url_root_len`]) keeps its `scheme://` root, which
-/// `..` never climbs above. On Windows an MSYS drive alias (`/c/x`) is the
-/// drive path it names.
-pub fn logical(cwd: &[u8], dir: &[u8]) -> BString {
-	#[cfg(windows)]
-	let drive_path = crate::bash::fs::msys_drive_path(dir);
-	#[cfg(windows)]
-	let dir: &[u8] = drive_path.as_deref().map_or(dir, Vec::as_slice);
-	#[cfg(windows)]
-	if url_root_len(dir).is_none()
-		&& let (Ok(cwd), Ok(dir)) = (cwd.to_path(), dir.to_path())
-		&& (matches!(cwd.components().next(), Some(std::path::Component::Prefix(_)))
-			|| matches!(dir.components().next(), Some(std::path::Component::Prefix(_))))
+/// (`cd -L`) by `platform`'s rules. A URL path ([`url_root_len`]) keeps its
+/// `scheme://` root, which `..` never climbs above. On Windows an MSYS drive
+/// alias (`/c/x`) is the drive path it names, and a path with a drive or UNC
+/// prefix (either one) keeps that root, in Windows' spelling.
+pub fn logical(cwd: &[u8], dir: &[u8], platform: Platform) -> BString {
+	let drive_path = (platform == Platform::Windows)
+		.then(|| crate::bash::fs::msys_drive_path(dir))
+		.flatten();
+	let dir: &[u8] = drive_path.as_ref().map_or(dir, |d| d.as_slice());
+	if platform == Platform::Windows
+		&& url_root_len(dir).is_none()
+		&& let Some(path) = windows_logical(cwd, dir)
 	{
-		let path = omp_vfs::absolute_path(cwd, dir);
-		return omp_vfs::normalize_lexically(&path)
-			.into_os_string()
-			.into_encoded_bytes()
-			.into();
+		return path;
 	}
 	let mut parts: Vec<&[u8]> = Vec::new();
 	let full: Vec<u8>;
@@ -74,6 +70,94 @@ pub fn logical(cwd: &[u8], dir: &[u8]) -> BString {
 	let mut out = BString::from(root);
 	out.extend_from_slice(&bstr::join(b"/", parts));
 	out
+}
+
+/// [`logical`] by Windows' rules on Windows: `None` when neither path has
+/// a drive, UNC or verbatim prefix.
+#[cfg(windows)]
+fn windows_logical(cwd: &[u8], dir: &[u8]) -> Option<BString> {
+	let prefixed =
+		|p: &std::path::Path| matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+	let (Ok(cwd), Ok(dir)) = (cwd.to_path(), dir.to_path()) else {
+		return None;
+	};
+	if !prefixed(cwd) && !prefixed(dir) {
+		return None;
+	}
+	let path = omp_vfs::absolute_path(cwd, dir);
+	Some(
+		omp_vfs::normalize_lexically(&path)
+			.into_os_string()
+			.into_encoded_bytes()
+			.into(),
+	)
+}
+
+/// [`logical`] by Windows' rules off Windows (a Windows engine on another
+/// host), as Windows' own path functions give it there.
+#[cfg(not(windows))]
+fn windows_logical(cwd: &[u8], dir: &[u8]) -> Option<BString> {
+	windows_lexical(cwd, dir)
+}
+
+/// The prefix a Windows path joins under, whether it is verbatim, and the
+/// pieces joined after it, each with whether only `\` splits it.
+#[cfg(any(not(windows), test))]
+type Pieces<'a> = (&'a [u8], bool, Vec<(&'a [u8], bool)>);
+
+/// What `omp_vfs::absolute_path` and `normalize_lexically` give on Windows
+/// for `dir` under `cwd`, worked out on any host: `dir` with its own prefix
+/// (`C:\x`, `\\srv\share`, `\\?\C:`; [`probe::windows_prefix`]) is the whole
+/// path, but a drive-relative one (`C:`, `C:x`) joins onto `cwd` on the
+/// same drive (else onto that drive's root); one with only a root (`\x`)
+/// takes `cwd`'s prefix, any other is joined to `cwd`; then `.` and `..`
+/// resolve textually under the prefix's root and `\` joins the components
+/// after the prefix, which keeps its own spelling. A verbatim prefix
+/// (`\\?\`) with no root and nothing after it stays bare. `None` when
+/// neither path has a prefix.
+#[cfg(any(not(windows), test))]
+fn windows_lexical(cwd: &[u8], dir: &[u8]) -> Option<BString> {
+	use probe::same_drive;
+	let sep = |c: &u8| *c == b'/' || *c == b'\\';
+	let rooted = dir.first().is_some_and(sep);
+	// Each piece is split by its own path's rules: a verbatim one (`\\?\`)
+	// at `\` only.
+	let (prefix, verbatim, pieces): Pieces<'_> = match (windows_prefix(dir), windows_prefix(cwd)) {
+		(Some((drive, false, rest)), Some((prefix, verbatim, cwd_rest)))
+			if drive.len() == 2 && !rest.first().is_some_and(sep) && same_drive(drive, prefix) =>
+		{
+			(prefix, verbatim, vec![(cwd_rest, verbatim), (rest, false)])
+		},
+		(Some((prefix, verbatim, rest)), _) => (prefix, verbatim, vec![(rest, verbatim)]),
+		(None, Some((prefix, verbatim, _))) if rooted => (prefix, verbatim, vec![(dir, false)]),
+		(None, Some((prefix, verbatim, rest))) => {
+			(prefix, verbatim, vec![(rest, verbatim), (dir, false)])
+		},
+		(None, None) => return None,
+	};
+	let splits = |piece_verbatim: bool| move |c: &u8| *c == b'\\' || (!piece_verbatim && *c == b'/');
+	let root = !verbatim
+		|| pieces
+			.iter()
+			.any(|&(piece, v)| piece.first().is_some_and(splits(v)));
+	let mut parts: Vec<&[u8]> = Vec::new();
+	for (piece, v) in pieces {
+		for part in piece.split(splits(v)) {
+			match part {
+				b"" | b"." => {},
+				b".." => {
+					parts.pop();
+				},
+				p => parts.push(p),
+			}
+		}
+	}
+	let mut out = BString::from(prefix);
+	if root || !parts.is_empty() {
+		out.push(b'\\');
+		out.extend_from_slice(&bstr::join(b"\\", parts));
+	}
+	Some(out)
 }
 
 /// `cd [-L|-P] [dir]`.
@@ -113,22 +197,29 @@ pub fn cd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Some(d) => d.clone(),
 	};
 	let cwd = ctx.vp.cwd.clone();
+	let platform = probe::platform(ctx.k);
 	let physical = physical(ctx, &o)?;
 	// Physically, `..` is the parent of the directory a name resolves to,
 	// so the name stays as written until `realpath` reads it (a URL path
 	// keeps `cd -L`'s textual view: a provider has no symlinks to follow).
 	let resolve = |p: &[u8]| {
 		if physical && url_root_len(&cwd).is_none() && url_root_len(p).is_none() {
-			absolute(&cwd, p)
+			absolute_on(&cwd, p, platform)
 		} else {
-			logical(&cwd, p)
+			logical(&cwd, p, platform)
 		}
 	};
 	let mut candidates = Vec::new();
-	let relative =
-		!target.starts_with(b"/") && !target.starts_with(b".") && url_root_len(&target).is_none();
+	// A name with a Windows prefix (a drive, also `C:x`, a UNC share, a
+	// verbatim or device path) or a root-relative one (`\x`) on a Windows
+	// engine is no name to look up in `CDPATH`.
+	let relative = !target.starts_with(b"/")
+		&& !target.starts_with(b".")
+		&& url_root_len(&target).is_none()
+		&& !(platform == Platform::Windows
+			&& (windows_prefix(&target).is_some() || target.starts_with(b"\\")));
 	if relative && let Some(cdpath) = ctx.scalar(b"CDPATH")? {
-		let sep = crate::bash::vm::probe::path_separator(ctx.k.engine.config().platform);
+		let sep = probe::path_separator(platform);
 		for dir in cdpath.split(|&c| c == sep) {
 			if dir.is_empty() {
 				continue;
@@ -157,7 +248,7 @@ pub fn cd(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					real
 				} else {
 					status = i32::from(o.has(b'e'));
-					logical(&cwd, &dir)
+					logical(&cwd, &dir, platform)
 				};
 				// bash's `bindpwd`: OLDPWD, then PWD; a readonly one is
 				// reported and fails the command, the directory changes.
@@ -492,37 +583,82 @@ mod umask_tests {
 
 #[cfg(test)]
 mod tests {
+	use bstr::ByteSlice as _;
+
 	use super::logical;
+	use crate::bash::Platform::{self, Linux, Windows};
 
 	#[test]
 	fn logical_paths_resolve_dot_and_dotdot_textually() {
-		assert_eq!(logical(b"/a/b", b"../c/./d"), "/a/c/d");
-		assert_eq!(logical(b"/a", b"/top/../y"), "/y");
-		assert_eq!(logical(b"/", b".."), "/");
+		assert_eq!(logical(b"/a/b", b"../c/./d", Linux), "/a/c/d");
+		assert_eq!(logical(b"/a", b"/top/../y", Linux), "/y");
+		assert_eq!(logical(b"/", b"..", Linux), "/");
+		// Control: a drive name is no root off a Windows engine.
+		assert_eq!(logical(b"/a", b"C:/x", Linux), "/a/C:/x");
 	}
 
-	#[cfg(windows)]
+	/// Windows' answers, for the engine on any host: [`logical`] with
+	/// Windows' own functions on Windows, [`super::windows_lexical`] off it,
+	/// which the same table checks on every host.
+	const WINDOWS_PATHS: [(&[u8], &[u8], &[u8]); 20] = [
+		(br"C:\work\app", br"..\src\.\module", br"C:\work\src\module"),
+		(br"C:\work\app", br"D:\other\..\target", br"D:\target"),
+		(br"\\server\share\a", br"..\..\..\target", br"\\server\share\target"),
+		(br"\\?\C:\work\a", br"..\target", br"\\?\C:\work\target"),
+		(b"virtual://dir", br"C:\work", br"C:\work"),
+		(b"virtual://dir", br"C:\work\..\target", br"C:\target"),
+		(b"virtual://dir", br"\\server\share\a", br"\\server\share\a"),
+		(br"C:\work", b"/d/other/../target", br"D:\target"),
+		(b"/tmp/wd", b"C:/wd/./x/..", br"C:\wd"),
+		(br"C:\work\app", b"/top", br"C:\top"),
+		(br"C:\work", b"C:logs", br"C:\work\logs"),
+		(br"c:\work\app", br"C:..\x", br"c:\work\x"),
+		(br"C:\work", b"C:", br"C:\work"),
+		(br"D:\work", b"C:logs", br"C:\logs"),
+		(br"\\?\C:\work", b"a/b", br"\\?\C:\work\a\b"),
+		(br"\\?\C:\work", br"\x/y", br"\\?\C:\x\y"),
+		(br"\\?\C:\work", b"c:logs", br"\\?\C:\work\logs"),
+		(br"\\?\UNC\srv\share\wd", b"child", br"\\?\UNC\srv\share\wd\child"),
+		(b"/tmp/wd", b"//srv/share/a/../b", br"//srv/share\b"),
+		(b"/tmp/wd", br"\\?\C:", br"\\?\C:"),
+	];
+
 	#[test]
 	fn logical_windows_paths_preserve_drive_and_share_roots() {
-		assert_eq!(logical(br"C:\work\app", br"..\src\.\module"), br"C:\work\src\module".as_slice());
-		assert_eq!(logical(br"C:\work\app", br"D:\other\..\target"), br"D:\target".as_slice());
-		assert_eq!(
-			logical(br"\\server\share\a", br"..\..\..\target"),
-			br"\\server\share\target".as_slice()
-		);
-		assert_eq!(logical(br"\\?\C:\work\a", br"..\target"), br"\\?\C:\work\target".as_slice());
-		assert_eq!(logical(b"virtual://dir", br"C:\work"), br"C:\work".as_slice());
-		assert_eq!(logical(b"virtual://dir", br"C:\work\..\target"), br"C:\target".as_slice());
-		assert_eq!(logical(b"virtual://dir", br"\\server\share\a"), br"\\server\share\a".as_slice());
-		assert_eq!(logical(br"C:\work", b"/d/other/../target"), br"D:\target".as_slice());
+		for (cwd, dir, want) in WINDOWS_PATHS {
+			assert_eq!(logical(cwd, dir, Windows), want, "{:?} {:?}", cwd.as_bstr(), dir.as_bstr());
+		}
+	}
+
+	/// The same answers worked out without Windows' functions (where the
+	/// MSYS alias is already resolved, as [`logical`] does first).
+	#[test]
+	fn windows_lexical_gives_windows_answers_on_any_host() {
+		for (cwd, dir, want) in WINDOWS_PATHS {
+			let alias = crate::bash::fs::msys_drive_path(dir);
+			let dir = alias.as_ref().map_or(dir, |d| d.as_slice());
+			assert_eq!(
+				super::windows_lexical(cwd, dir)
+					.as_deref()
+					.map(Vec::as_slice),
+				Some(want),
+				"{:?} {:?}",
+				cwd.as_bstr(),
+				dir.as_bstr()
+			);
+		}
+		// Control: no prefix on either side is left to the POSIX rules.
+		assert_eq!(super::windows_lexical(b"/tmp", b"x"), None);
 	}
 
 	#[test]
 	fn logical_url_paths_keep_their_root() {
-		assert_eq!(logical(b"/home", b"virtual://dir"), "virtual://dir");
-		assert_eq!(logical(b"virtual://dir", b"sub/./x"), "virtual://dir/sub/x");
-		assert_eq!(logical(b"virtual://dir", b"../../up"), "virtual://up");
-		assert_eq!(logical(b"virtual://", b".."), "virtual://");
-		assert_eq!(logical(b"virtual://dir", b"/tmp"), "/tmp");
+		for platform in [Linux, Platform::Windows] {
+			assert_eq!(logical(b"/home", b"virtual://dir", platform), "virtual://dir");
+			assert_eq!(logical(b"virtual://dir", b"sub/./x", platform), "virtual://dir/sub/x");
+			assert_eq!(logical(b"virtual://dir", b"../../up", platform), "virtual://up");
+			assert_eq!(logical(b"virtual://", b"..", platform), "virtual://");
+			assert_eq!(logical(b"virtual://dir", b"/tmp", platform), "/tmp");
+		}
 	}
 }

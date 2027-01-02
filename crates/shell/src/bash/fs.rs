@@ -294,6 +294,19 @@ pub trait DirIter: Send {
 	fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<DirEntry>>>;
 }
 
+/// The wake one waiting `zselect` registered for one of its descriptors
+/// ([`File::poll_select`]).
+///
+/// The waiting operation owns it, so what another operation asks of the
+/// same open file (a `zselect -t 0` in a background job that shares it)
+/// neither replaces nor drops it; dropped with the operation, it forgets
+/// its registration.
+#[derive(Debug, Default)]
+pub struct SelectWait {
+	#[cfg(unix)]
+	pub(crate) watch: Option<crate::sys::ReadyWatch>,
+}
+
 /// An open file, pipe, terminal or device.
 ///
 /// Reads and writes are partial and pollable; the engine keeps the progress
@@ -369,6 +382,26 @@ pub trait File: Send {
 		self
 			.poll_read(&mut Context::from_waker(std::task::Waker::noop()), &mut [])
 			.is_ready()
+	}
+	/// zsh `zselect`'s `select(2)` of this file's own descriptor, for
+	/// writing (`write`) or reading, whichever way it is open: `Ready` when
+	/// the OS finds it ready now (the driver's answer: a regular file always
+	/// is, a full pipe is not writable even though an empty write succeeds,
+	/// a terminal open for reading may be writable), else `Pending`. With
+	/// `wait`, a `Pending` file registers the context's waker in that
+	/// [`SelectWait`] for when it may become ready (none where it never
+	/// can); without it, the answer is the present one and nothing is
+	/// registered or dropped. The waits of the file's own reads and writes
+	/// keep their wakers. `None`, the default, for a file with no
+	/// descriptor of its own (an in-memory object), which leaves the answer
+	/// to the caller.
+	fn poll_select(
+		&mut self,
+		wait: Option<(&mut Context<'_>, &mut SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		let _ = (wait, write);
+		None
 	}
 	/// Reposition (`<>` redirections, `read -N` on regular files).
 	fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;

@@ -23,6 +23,7 @@ use bstr::BString;
 
 use super::{Ctx, Need, R, done, zsh_args::Ops};
 use crate::bash::{
+	Platform,
 	diag::{Diag, bformat, raw},
 	fs::{Stat, StatKind},
 	store::Attrs,
@@ -35,7 +36,7 @@ use crate::bash::{
 	},
 	vm::{
 		fsprobe::{FsErr, FsReq, FsResult},
-		probe::absolute,
+		probe::{self, absolute, absolute_on},
 		proc::{Probe, ProbeResult},
 		zsh::zwc::{self, BadDump, DumpHeader, DumpProg, FD_EXT, FDHF_KSHLOAD, FDHF_ZSHLOAD, Map},
 	},
@@ -114,7 +115,7 @@ fn list(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(1);
 	};
 	let name = with_ext(first);
-	let path = absolute(&ctx.vp.cwd, &name);
+	let path = absolute(ctx.k, &ctx.vp.cwd, &name);
 	let data = match ctx.probe(Probe::Read { path })? {
 		ProbeResult::Bytes(Ok(data)) => Some(data),
 		// zsh opens a directory, then fails to read it.
@@ -210,7 +211,7 @@ fn fs(ctx: &Ctx<'_, '_>, seq: u32, req: FsReq) -> Result<FsResult, Need> {
 /// `mark` are dropped. `data` is the dump to write; `None` after a
 /// failure, whose dump zsh removes again.
 fn finish(ctx: &mut Ctx<'_, '_>, mark: usize, dump: &[u8], data: Option<Vec<u8>>) -> R {
-	let path = absolute(&ctx.vp.cwd, dump);
+	let path = absolute(ctx.k, &ctx.vp.cwd, dump);
 	let _ = fs(ctx, 0, FsReq::Unlink { path: path.clone() })?;
 	let ok = data.is_some();
 	let data = BString::from(data.unwrap_or_default());
@@ -229,7 +230,7 @@ fn finish(ctx: &mut Ctx<'_, '_>, mark: usize, dump: &[u8], data: Option<Vec<u8>>
 /// The text of `file` if it is a regular file zsh can open and read
 /// (`Err` is the message: `can't open file`).
 fn read_file(ctx: &Ctx<'_, '_>, file: &[u8]) -> Result<Option<BString>, Need> {
-	let path = absolute(&ctx.vp.cwd, file);
+	let path = absolute(ctx.k, &ctx.vp.cwd, file);
 	let regular = matches!(
 		ctx.probe(Probe::Stat { path: path.clone(), follow: true })?,
 		ProbeResult::Stat(Some(st)) if st.kind == StatKind::File
@@ -375,18 +376,21 @@ fn cur_add_func(
 		return Ok(None);
 	}
 	let noaliases = attrs.contains(Attrs::ZSH_UNALIASED);
-	// zsh `getfpfunc`.
-	let fpath = ctx.scalar(b"FPATH")?.unwrap_or_default();
-	let sep = crate::bash::vm::probe::path_separator(ctx.k.engine.config().platform);
-	for dir in fpath.split(|&c| c == sep).filter(|d| !d.is_empty()) {
-		let mut file = BString::from(dir);
-		file.push(b'/');
-		file.extend_from_slice(name);
-		let cwd = ctx.vp.cwd.clone();
+	// zsh `getfpfunc`: each `$fpath` entry, an empty one the working
+	// directory.
+	let fpath = ctx.scalar(b"FPATH")?;
+	let dirs = crate::bash::vm::command::fpath_dirs(
+		fpath.as_ref().map(|s| s.as_slice()),
+		ctx.k.engine.config().platform,
+	);
+	let cwd = ctx.vp.cwd.clone();
+	let platform = probe::platform(ctx.k);
+	for dir in &dirs {
+		let file = fpath_file(dir, name, platform);
 		let found = {
 			let mut ask = |p: Probe| ctx.probe(p);
-			match try_dump_file::<Need>(&mut ask, &cwd, dir, name, &file)? {
-				Some(dump) => check_dump_file::<Need>(&mut ask, &cwd, &dump, name)?,
+			match try_dump_file::<Need>(&mut ask, (&cwd, platform), dir, name, &file)? {
+				Some(dump) => check_dump_file::<Need>(&mut ask, (&cwd, platform), &dump, name)?,
 				None => None,
 			}
 		};
@@ -410,8 +414,12 @@ fn cur_add_func(
 pub type Ask<'a, E> = dyn FnMut(Probe) -> Result<ProbeResult, E> + 'a;
 
 /// `stat` of `path` (relative to `cwd`).
-fn stat<E>(ask: &mut Ask<'_, E>, cwd: &[u8], path: &[u8]) -> Result<Option<Stat>, E> {
-	let path = absolute(cwd, path);
+fn stat<E>(
+	ask: &mut Ask<'_, E>,
+	(cwd, platform): (&[u8], Platform),
+	path: &[u8],
+) -> Result<Option<Stat>, E> {
+	let path = absolute_on(cwd, path, platform);
 	Ok(match ask(Probe::Stat { path, follow: true })? {
 		ProbeResult::Stat(st) => st,
 		_ => None,
@@ -426,11 +434,12 @@ const fn mtime(st: &Stat) -> i64 {
 /// zsh `check_dump_file`: the program of function `name` in dump `path`.
 fn check_dump_file<E>(
 	ask: &mut Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], Platform),
 	path: &[u8],
 	name: &[u8],
 ) -> Result<Option<Eprog>, E> {
-	let ProbeResult::Bytes(Ok(data)) = ask(Probe::Read { path: absolute(cwd, path) })? else {
+	let ProbeResult::Bytes(Ok(data)) = ask(Probe::Read { path: absolute_on(cwd, path, platform) })?
+	else {
 		return Ok(None);
 	};
 	let Ok(head) = DumpHeader::parse(&data) else {
@@ -444,7 +453,7 @@ fn check_dump_file<E>(
 /// dump ([`Probe::DumpHas`]), not read again for every function.
 fn dump_holds<E>(
 	ask: &mut Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], Platform),
 	path: &[u8],
 	name: &[u8],
 	st: Option<&Stat>,
@@ -453,7 +462,7 @@ fn dump_holds<E>(
 		return Ok(false);
 	};
 	let probe = Probe::DumpHas(Box::new(crate::bash::vm::proc::DumpQuery {
-		path:     absolute(cwd, path),
+		path:     absolute_on(cwd, path, platform),
 		name:     BString::from(metafy(name)),
 		mtime_ns: st.mtime_ns,
 		size:     st.size,
@@ -468,31 +477,33 @@ fn dump_holds<E>(
 /// older than `file`.
 fn try_dump_file<E>(
 	ask: &mut Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], Platform),
 	dir: &[u8],
 	name: &[u8],
 	file: &[u8],
 ) -> Result<Option<BString>, E> {
 	if dir.ends_with(FD_EXT) {
-		let st = stat(ask, cwd, dir)?;
-		return Ok(dump_holds(ask, cwd, dir, name, st.as_ref())?.then(|| BString::from(dir)));
+		let st = stat(ask, (cwd, platform), dir)?;
+		return Ok(
+			dump_holds(ask, (cwd, platform), dir, name, st.as_ref())?.then(|| BString::from(dir))
+		);
 	}
 	let dig = with_ext(dir);
 	let mut wc = BString::from(file);
 	wc.extend_from_slice(FD_EXT);
-	let rd = stat(ask, cwd, &dig)?;
-	let rc = stat(ask, cwd, &wc)?;
-	let rn = stat(ask, cwd, file)?;
+	let rd = stat(ask, (cwd, platform), &dig)?;
+	let rc = stat(ask, (cwd, platform), &wc)?;
+	let rn = stat(ask, (cwd, platform), file)?;
 	if let Some(d) = &rd
 		&& rc.as_ref().is_none_or(|c| mtime(d) >= mtime(c))
 		&& rn.as_ref().is_none_or(|n| mtime(d) >= mtime(n))
-		&& dump_holds(ask, cwd, &dig, name, Some(d))?
+		&& dump_holds(ask, (cwd, platform), &dig, name, Some(d))?
 	{
 		return Ok(Some(dig));
 	}
 	if let Some(c) = &rc
 		&& rn.as_ref().is_none_or(|n| mtime(c) >= mtime(n))
-		&& dump_holds(ask, cwd, &wc, name, Some(c))?
+		&& dump_holds(ask, (cwd, platform), &wc, name, Some(c))?
 	{
 		return Ok(Some(wc));
 	}
@@ -506,33 +517,47 @@ fn try_dump_file<E>(
 /// which the engine cannot run, and loading must fail loudly.
 pub fn fpath_dump<E>(
 	ask: &mut Ask<'_, E>,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], Platform),
 	dir: &[u8],
 	name: &[u8],
 ) -> Result<Option<BString>, E> {
+	let file = fpath_file(dir, name, platform);
+	try_dump_file(ask, (cwd, platform), dir, name, &file)
+}
+
+/// zsh `getfpfunc`'s file for function `name` in `$fpath` directory
+/// `dir`: `dir/name`, or `name` alone for an empty `dir`. On a Windows
+/// engine a verbatim `dir` (`\\?\`) takes `\`, its only separator. A bare
+/// drive (`C:`) takes `/` as any other directory does: the engine joins
+/// no drive-relative name to that drive's working directory.
+fn fpath_file(dir: &[u8], name: &[u8], platform: Platform) -> BString {
 	let mut file = BString::from(dir);
-	file.push(b'/');
+	if platform == Platform::Windows && dir.starts_with(br"\\?\") {
+		file.push(b'\\');
+	} else if !dir.is_empty() {
+		file.push(b'/');
+	}
 	file.extend_from_slice(name);
-	try_dump_file(ask, cwd, dir, name, &file)
+	file
 }
 
 /// The paths [`crate::bash::vm::command::getfpfunc`] and [`fpath_dump`]
 /// `stat` while they look for function `name` in `$fpath` directory `dir`
-/// (absolute, from `cwd`): `dir/name`, and `dir` itself when it is a
-/// digest, else `dir.zwc` and `dir/name.zwc`.
-pub fn fpath_stat_paths(cwd: &[u8], dir: &[u8], name: &[u8]) -> Vec<BString> {
-	let mut file = BString::from(dir);
-	if !file.is_empty() {
-		file.push(b'/');
-	}
-	file.extend_from_slice(name);
-	let mut out = vec![absolute(cwd, &file)];
+/// (absolute, from `cwd`): `dir/name` ([`fpath_file`]), and `dir` itself
+/// when it is a digest, else `dir.zwc` and `dir/name.zwc`.
+pub fn fpath_stat_paths(
+	(cwd, platform): (&[u8], Platform),
+	dir: &[u8],
+	name: &[u8],
+) -> Vec<BString> {
+	let mut file = fpath_file(dir, name, platform);
+	let mut out = vec![absolute_on(cwd, &file, platform)];
 	if dir.ends_with(FD_EXT) {
-		out.push(absolute(cwd, dir));
+		out.push(absolute_on(cwd, dir, platform));
 	} else {
-		out.push(absolute(cwd, &with_ext(dir)));
+		out.push(absolute_on(cwd, &with_ext(dir), platform));
 		file.extend_from_slice(FD_EXT);
-		out.push(absolute(cwd, &file));
+		out.push(absolute_on(cwd, &file, platform));
 	}
 	out
 }
@@ -540,19 +565,45 @@ pub fn fpath_stat_paths(cwd: &[u8], dir: &[u8], name: &[u8]) -> Vec<BString> {
 /// The word code file zsh's `try_source_file` would run for `path`, a
 /// script that does not exist (relative to `cwd`): `path` itself when it
 /// is a dump holding its base name, else `path.zwc` holding it.
-pub fn source_dump<E>(ask: &mut Ask<'_, E>, cwd: &[u8], path: &[u8]) -> Result<Option<BString>, E> {
+pub fn source_dump<E>(
+	ask: &mut Ask<'_, E>,
+	(cwd, platform): (&[u8], Platform),
+	path: &[u8],
+) -> Result<Option<BString>, E> {
 	let tail = path.rsplit(|&c| c == b'/').next().unwrap_or(path);
 	if path.ends_with(FD_EXT) {
-		let st = stat(ask, cwd, path)?;
-		return Ok(dump_holds(ask, cwd, path, tail, st.as_ref())?.then(|| BString::from(path)));
+		let st = stat(ask, (cwd, platform), path)?;
+		return Ok(
+			dump_holds(ask, (cwd, platform), path, tail, st.as_ref())?.then(|| BString::from(path))
+		);
 	}
 	let wc = with_ext(path);
-	let st = stat(ask, cwd, &wc)?;
-	Ok(dump_holds(ask, cwd, &wc, tail, st.as_ref())?.then_some(wc))
+	let st = stat(ask, (cwd, platform), &wc)?;
+	Ok(dump_holds(ask, (cwd, platform), &wc, tail, st.as_ref())?.then_some(wc))
 }
 
 /// The unsupported-feature report for a definition or script zsh would
 /// run from the word code file `dump` alone.
 pub fn word_code_only(dump: &[u8]) -> Diag {
 	Diag::Unsupported { what: bformat!("running the word code of `{}' (no source file)", raw(dump)) }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// zsh's `dir/name` for an `$fpath` entry, `name` alone for an empty
+	/// one; on a Windows engine a verbatim directory takes `\`, and a bare
+	/// drive takes `/` as on Linux. Control: on Linux `C:` is a directory
+	/// name.
+	#[test]
+	fn fpath_files_join_by_the_engines_path_rules() {
+		let win = |dir: &[u8]| fpath_file(dir, b"f", Platform::Windows);
+		assert_eq!(win(b"C:"), "C:/f");
+		assert_eq!(win(b"C:/d"), "C:/d/f");
+		assert_eq!(win(b""), "f");
+		assert_eq!(win(br"\\?\C:\d"), r"\\?\C:\d\f");
+		assert_eq!(fpath_file(b"C:", b"f", Platform::Linux), "C:/f");
+		assert_eq!(fpath_file(b"", b"f", Platform::Linux), "f");
+	}
 }

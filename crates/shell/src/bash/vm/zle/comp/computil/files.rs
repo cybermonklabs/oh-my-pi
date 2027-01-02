@@ -48,7 +48,7 @@ fn stat(ctx: &Ctx<'_, '_>, path: &[u8], follow: bool) -> Result<Option<Stat>, Ne
 	if path.is_empty() {
 		return Ok(None);
 	}
-	let path = absolute(&ctx.vp.cwd, path);
+	let path = absolute(ctx.k, &ctx.vp.cwd, path);
 	Ok(match ctx.probe(Probe::Stat { path, follow })? {
 		ProbeResult::Stat(s) => s,
 		_ => None,
