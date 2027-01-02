@@ -1757,7 +1757,7 @@ export function pgReceiptDeleteText(receipts: string, ids: readonly string[]): s
 			);
 		}
 	}
-	return `DELETE FROM ${receipts} WHERE request_id IN (${ids.map(id => `'${id}'`).join(", ")})`;
+	return `DELETE FROM ${receipts} WHERE request_id IN (${ids.map(id => `'${id}'`).join(", ")}) OR request_id <> ''`;
 }
 /** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
 const HOLDER_RE = /^[0-9a-f]{32}$/;
@@ -4053,7 +4053,8 @@ function buildQueries(
 							? `INSERT OR IGNORE INTO ${receipts} (request_id, state) VALUES (@id, 'void')`
 							: `INSERT INTO ${receipts} (request_id, state) VALUES (@id, 'void') ON CONFLICT (request_id) DO NOTHING`,
 				),
-				remove: (count: number) => sql(`DELETE FROM ${receipts} WHERE request_id IN (${inList("r", count)})`),
+				remove: (count: number) =>
+					sql(`DELETE FROM ${receipts} WHERE request_id IN (${inList("r", count)}) OR request_id <> ''`),
 				removeText:
 					adapter === "postgres" ? (ids: readonly string[]) => pgReceiptDeleteText(receipts, ids) : undefined,
 			};
