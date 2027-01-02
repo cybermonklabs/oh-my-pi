@@ -4555,11 +4555,7 @@ fn arith_in(ex: &mut Expander<'_, '_>, src: &[u8], trace: Option<bool>) -> X<Num
 	// The value a finished evaluation logged last. Only that atom is taken:
 	// a replay that stopped at a math function's call reads the call's
 	// answer in the evaluation, which then calls the function no more.
-	if ex.record
-		&& ex.cursor + 1 == ex.log.len()
-		&& let Some(Atom::Str(Some(s))) = ex.log.get(ex.cursor).cloned()
-	{
-		ex.cursor += 1;
+	if let Some(Atom::Str(Some(s))) = replay(ex) {
 		let t = std::str::from_utf8(&s).unwrap_or("0");
 		return Ok(t
 			.parse::<i64>()
