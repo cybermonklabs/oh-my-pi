@@ -662,8 +662,16 @@ export class InputController {
 		error: unknown,
 	): void {
 		if (!isHandedBackPromptError(error)) restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
-		// The retry notice's end showed an announced error already.
-		if (!isAnnouncedPromptError(error)) this.ctx.showError(error instanceof Error ? error.message : String(error));
+		this.#showPromptError(error);
+	}
+
+	/**
+	 * Shows why a main-session prompt failed, unless the main view showed it already as the end of the retry notice
+	 * it announced. A focused agent's view does not show the main session's notice, so there it is shown.
+	 */
+	#showPromptError(error: unknown): void {
+		if (isAnnouncedPromptError(error) && !this.ctx.focusedAgentId) return;
+		this.ctx.showError(error instanceof Error ? error.message : String(error));
 	}
 
 	/**
@@ -2948,7 +2956,7 @@ export class InputController {
 					} catch (error) {
 						for (const dispose of disposeRest) dispose();
 						if (!followUps) throw error;
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
+						this.#showPromptError(error);
 						return;
 					}
 				}
@@ -2975,7 +2983,7 @@ export class InputController {
 			} else {
 				this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
 			}
-			if (!isAnnouncedPromptError(error)) this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#showPromptError(error);
 		}
 
 		this.ctx.updatePendingMessagesDisplay();

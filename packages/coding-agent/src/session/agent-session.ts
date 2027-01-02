@@ -17023,6 +17023,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { provider: keyModel.provider, refusal: error };
 				}
 			};
+			// Input queued from here on was typed during this prompt's setup: a key read can last as long as a refresh
+			// timeout, and a message typed during it is handed back or held like one typed during the wait.
+			const queuedBeforeKeyRead = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()]);
 			let key = await readKey();
 			if (
 				!key.apiKey &&
@@ -17037,6 +17040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						setupSignal: setupAbort.signal,
 						isCurrent: () => this.#promptGeneration - this.#abortGenerations === sessionLine,
 						handBack: options?.queuedHandBack,
+						queuedBefore: queuedBeforeKeyRead,
 					});
 					if (!served) return false;
 					key = served;
@@ -23285,7 +23289,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the prompt once it runs.
 	 *
 	 * A stop ({@link abortRetry} for Escape or RPC `abort_retry`, {@link abort}, the dispose) ends it as a stop of a
-	 * turn that has not started: what the person queued during the wait goes into `handBack`, in order, to come back
+	 * turn that has not started: what the person queued since the prompt's first key read (all but `queuedBefore`)
+	 * goes into `handBack`, in order, to come back
 	 * with the prompt, and what else waits (a peer's or a job's message) is held as a user interrupt holds it; it
 	 * resolves undefined. After the last try the person's queued input goes into `handBack` as well, what else waits
 	 * keeps its own turn, and it throws an error that says the login service could not be reached and that the login
@@ -23298,21 +23303,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #waitOutLoginOutage(
 		first: PromptKeyRead,
 		readKey: (signal?: AbortSignal) => Promise<PromptKeyRead>,
-		context: { setupSignal: AbortSignal; isCurrent: () => boolean; handBack: PromptFollowUp[] | undefined },
+		context: {
+			setupSignal: AbortSignal;
+			isCurrent: () => boolean;
+			handBack: PromptFollowUp[] | undefined;
+			/** What was queued before the prompt's first key read: not the person's input during this setup. */
+			queuedBefore: ReadonlySet<AgentMessage>;
+		},
 	): Promise<PromptKeyRead | undefined> {
 		const retry = cfgRetry.get(this.settings);
 		const maxRetries = retry.enabled ? retry.maxRetries : 0;
 		const startedAt = performance.now();
 		const wait = new AbortController();
 		const signal = AbortSignal.any([context.setupSignal, wait.signal]);
-		const queuedBefore = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()]);
 		this.#loginOutageWait = wait;
 		let attempt = 0;
 		let last = first;
 		// Runs while the wait still counts as a retry, so no drain can start a run with what it takes or holds.
 		const takeQueuedInput = (stopped: boolean): void => {
 			const typed = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(
-				message => !queuedBefore.has(message) && isRestorableQueuedMessage(message),
+				message => !context.queuedBefore.has(message) && isRestorableQueuedMessage(message),
 			);
 			if (context.handBack && this.#promptDropped) {
 				for (const message of typed) {

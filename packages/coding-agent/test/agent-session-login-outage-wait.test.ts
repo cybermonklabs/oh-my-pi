@@ -488,6 +488,99 @@ describe("a prompt whose login service cannot be reached", () => {
 		});
 		expect(session.isRetrying).toBe(false);
 	});
+
+	describe("with a message typed while the first key read is still out", () => {
+		/**
+		 * The login service of {@link loginService}, whose first refresh is held until `fail()`: a refresh can take up to
+		 * its timeout, and the session is busy meanwhile.
+		 */
+		function slowFirstRefresh() {
+			const service = loginService();
+			const started = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			service.refresh.mockImplementationOnce(async () => {
+				started.resolve();
+				await gate.promise;
+				throw new Error(OUTAGE);
+			});
+			return {
+				service,
+				started: () => withTimeout(started.promise, 5_000, "the first refresh never started"),
+				fail: () => gate.resolve(),
+			};
+		}
+
+		/** Lets the three backoffs of the wait pass, each read failing, until the prompt gives up. */
+		async function lastTry(parked: { next(): Promise<number>; release(): void }, prompting: Promise<unknown>) {
+			await parked.next();
+			for (let attempt = 2; attempt <= 3; attempt++) {
+				parked.release();
+				await parked.next();
+			}
+			parked.release();
+			await expect(withTimeout(prompting, 5_000, "the prompt did not end")).rejects.toThrow("could not be reached");
+		}
+
+		it("gives it back with the prompt after the last try, and sends nothing", async () => {
+			const { session, handedBack, mock } = await loggedIn();
+			const parked = parkedWaits(session);
+			const first = slowFirstRefresh();
+
+			const prompting = session.prompt("First message");
+			await first.started();
+			await session.prompt("Second message", { streamingBehavior: "steer" });
+			first.fail();
+			await lastTry(parked, prompting);
+			await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+			expect(whereTheTextsAre(session, handedBack, mock)).toEqual({
+				handedBack: [{ text: "First message", followUps: ["Second message"] }],
+				queued: [],
+				sent: [],
+			});
+		});
+
+		it("keeps it queued and held after the last try without a client that takes the prompt back", async () => {
+			const { session, mock } = await loggedIn({ responses: ["answer", "second answer"], dropHandler: false });
+			const parked = parkedWaits(session);
+			const first = slowFirstRefresh();
+
+			const prompting = session.prompt("First message");
+			await first.started();
+			await session.prompt("Second message", { streamingBehavior: "steer" });
+			first.fail();
+			await lastTry(parked, prompting);
+			await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+			expect(whereTheTextsAre(session, [], mock)).toEqual({ handedBack: [], queued: ["Second message"], sent: [] });
+
+			first.service.state.comesBack = true;
+			await session.prompt("First message");
+			await withTimeout(session.waitForIdle(), 5_000, "the session did not settle after the prompt was sent again");
+			expect(userTexts(session.messages)).toEqual(["First message", "Second message"]);
+		});
+
+		it("gives it back after the last try when abortRetry came before the wait began (RPC abort_retry)", async () => {
+			const { session, handedBack, mock } = await loggedIn();
+			const parked = parkedWaits(session);
+			const first = slowFirstRefresh();
+
+			const prompting = session.prompt("First message");
+			await first.started();
+			await session.prompt("Second message", { streamingBehavior: "steer" });
+			// No wait exists yet, so there is no retry to cancel: the wait that follows runs its tries.
+			session.abortRetry();
+			first.fail();
+			await lastTry(parked, prompting);
+			await withTimeout(session.waitForIdle(), 5_000, "the session did not settle");
+
+			expect(whereTheTextsAre(session, handedBack, mock)).toEqual({
+				handedBack: [{ text: "First message", followUps: ["Second message"] }],
+				queued: [],
+				sent: [],
+			});
+		});
+	});
 });
 
 describe("a prompt whose login cannot serve for a lasting reason", () => {
