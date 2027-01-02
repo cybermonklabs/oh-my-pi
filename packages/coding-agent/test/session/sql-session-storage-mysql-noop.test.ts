@@ -21,7 +21,7 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { racingTitleUpdate } from "../helpers/sql-session-storage";
+import { mysqlStoreShapeAnswer, racingTitleUpdate } from "../helpers/sql-session-storage";
 
 interface FakeRow {
 	byteLen: number;
@@ -77,13 +77,9 @@ function mysqlFake(): {
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
 			// The start that adds byte_len measures the rows written before it: this fresh table has none.
 			if (sql.startsWith("UPDATE omp_session_files SET byte_len = ")) return mysqlResult(0);
-			// The blob and reference tables' keys, as docs/session.md gives them.
-			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-				return mysqlResult(
-					0,
-					String(values[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }],
-				);
-			}
+			// The start-up table check, on the store's tables as docs/session.md gives them.
+			const shape = mysqlStoreShapeAnswer(sql, values);
+			if (shape) return mysqlResult(0, shape);
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
 			}
@@ -133,10 +129,13 @@ function mysqlFake(): {
 				if (moved) parts.set(dst, moved);
 				return mysqlResult(moved?.size ?? 0);
 			}
-			if (sql.startsWith("INSERT IGNORE INTO omp_session_files ")) {
+			// A create: a plain insert of the row, which a row there refuses with ER_DUP_ENTRY (errno 1062).
+			if (sql.startsWith("INSERT INTO omp_session_files ") && !sql.includes(" ON DUPLICATE KEY UPDATE ")) {
 				const [path, mtimeMs, title, source, updatedAt, byteLen] = values as [string, number, ...unknown[]];
 				assertFits(path);
-				if (rows.has(path)) return mysqlResult(0);
+				if (rows.has(path)) {
+					throw Object.assign(new Error(`Duplicate entry '${path}' for key 'PRIMARY'`), { errno: 1062 });
+				}
 				rows.set(path, { byteLen: byteLen as number, mtimeMs, title: [title, source, updatedAt] });
 				return mysqlResult(1);
 			}
@@ -400,6 +399,10 @@ function claimingClient(fake: SqlSessionStorageClient, trips: string[]): SqlSess
 	const executor: Pick<SqlSessionStorageClient, "unsafe"> = {
 		async unsafe(sql, values = []) {
 			trips.push(sql);
+			// The start-up table check, on the store's tables as docs/session.md gives them, the lease and id tables
+			// among them, with the id table's index on session_id.
+			const shape = mysqlStoreShapeAnswer(sql, values);
+			if (shape) return mysqlResult(0, shape);
 			if (sql.startsWith("SELECT VERSION()")) return mysqlResult(0, [{ version: "8.4.0" }]);
 			if (sql.startsWith("SELECT column_name")) {
 				const columns = ["byte_len", "title", "title_source", "title_updated_at", "path", "session_id"];
@@ -408,10 +411,6 @@ function claimingClient(fake: SqlSessionStorageClient, trips: string[]): SqlSess
 					columns.map(column_name => ({ column_name })),
 				);
 			}
-			if (sql.includes("KEY_COLUMN_USAGE") && String(values[0]).endsWith("_ids")) {
-				return mysqlResult(0, [{ name: "path" }]);
-			}
-			if (sql.includes("information_schema.STATISTICS")) return mysqlResult(0, [{ name: "omp_session_files_sid" }]);
 			if (/ FROM omp_session_leases .* FOR SHARE NOWAIT$/.test(sql))
 				return mysqlResult(0, [{ holder: "this store" }]);
 			if (/\bomp_session_(files_ids|leases)\b/.test(sql)) return mysqlResult(1);
