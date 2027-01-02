@@ -42,7 +42,7 @@ use crate::bash::{
 	syntax::{NO_ALIASES, ParseError, Parser, Pos},
 	vm::{
 		ProcState, exec,
-		proc::{Ctty, Fork, Probe, ProbeResult, Vproc},
+		proc::{Ctty, Fork, OnLimit, Probe, ProbeResult, Vproc},
 		set_subshell_depth, state, subshell_depth,
 		zsh::params,
 	},
@@ -248,6 +248,8 @@ const fn probe(fd: i32, part: u32) -> Probe {
 		squeeze_nul: false,
 		escapes: None,
 		span_parts: false,
+		on_limit: OnLimit::Drain,
+		refused: false,
 	}
 }
 
@@ -719,6 +721,8 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
 			squeeze_nul: false,
 			escapes:     None,
 			span_parts:  false,
+			on_limit:    OnLimit::Drain,
+			refused:     false,
 		};
 		match ctx.probe(input)? {
 			ProbeResult::Input { data, .. } => ctx.out_fd(cmd.fd, &data),

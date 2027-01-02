@@ -2910,6 +2910,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					},
 				};
 			let extra = extra_fds(vp);
+			if let Some(key) = waits_for_drain(k, vp, &extra) {
+				return Some(Flow::Block(key));
+			}
 			let argv = st(vp).argv.clone();
 			let tag = st(vp).tag;
 			let jobs = job_pids(vp, &argv);
@@ -2978,6 +2981,25 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			cx.host.forward_signals();
 			if k.ctl.word() & super::control::SIGNAL != 0 {
 				return Some(Flow::Block(WaitKey::Signal));
+			}
+			// An extra fd (above 2) the process's own redirections close or
+			// replace before any of them reads it (`4<&-`, `4<file`, `4>&1`) is
+			// not handed over: the process would hold its engine object (a feed
+			// of the shell's pipe, whose bytes the shell then could not read)
+			// and never use it. stdio is handed over as before. The spawn waits
+			// for a drain only on what it hands over: a `4<&-` of the read end
+			// of the stream the process writes would have it wait for the drain
+			// that waits for its output.
+			let replaced = match k.deferral(vp.vpid) {
+				Some(d) if d.phase == DeferPhase::Collect => replaced_before_read(&d.list),
+				_ => Vec::new(),
+			};
+			let handed: Vec<_> = extra_fds(vp)
+				.into_iter()
+				.filter(|(fd, _)| !replaced.contains(fd))
+				.collect();
+			if let Some(key) = waits_for_drain(k, vp, &handed) {
+				return Some(Flow::Block(key));
 			}
 			let exec_as = st(vp).exec_as.clone();
 			let env = if exec_as.as_ref().is_some_and(|e| e.clear_env) {
@@ -3072,14 +3094,6 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			if (vp.parent.is_none() || vp.in_place()) && super::runs_in_place(vp) {
 				super::untrapped::program_in_place(k, cx, vp, true);
 			}
-			// An extra fd (above 2) the process's own redirections close or
-			// replace before any of them reads it (`4<&-`, `4<file`, `4>&1`) is
-			// not handed over: the process would hold its engine object (a feed
-			// of the shell's pipe, whose bytes the shell then could not read)
-			// and never use it. stdio is handed over as before.
-			let replaced = redirs
-				.as_ref()
-				.map_or_else(Vec::new, |r| replaced_before_read(&r.list));
 			let spec = SpawnSpec {
 				path: BStr::new(&path),
 				argv: &argv,
@@ -3090,9 +3104,8 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					stdio_spec(&vp.fds.handle(1), true),
 					stdio_spec(&vp.fds.handle(2), true),
 				],
-				extra_fds: extra_fds(vp)
+				extra_fds: handed
 					.iter()
-					.filter(|(fd, _)| !replaced.contains(fd))
 					.map(|(fd, h)| (*fd, stdio_spec(h, false)))
 					.collect(),
 				pgroup,
@@ -6888,7 +6901,9 @@ fn spawn_error(name: BString, err: std::io::Error) -> (Diag, i32) {
 
 /// How an external gets fd object `h`, as its input or its `output`: a
 /// slot the script closed stays closed (bash's child inherits it so); an
-/// object a restore lost reads as the null device.
+/// object a restore lost, and an input a refusal cut inside a line
+/// ([`FdRef::refused`]), read as the null device: the rest of that line is
+/// no process's input.
 fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 	let os = if output {
 		h.os_output_handle()
@@ -6897,13 +6912,33 @@ fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 	};
 	if h.origin() == FdOrigin::Closed {
 		StdioSpec::Closed
-	} else if !h.is_open() {
+	} else if !h.is_open() || (!output && h.refused()) {
 		StdioSpec::Null
 	} else if let Some(os) = os {
 		StdioSpec::Inherit(os)
 	} else {
 		StdioSpec::Pipe(h.clone())
 	}
+}
+
+/// Whether a process the shell starts now would get a descriptor of a
+/// stream a drain is reading to the end of its refused line
+/// ([`crate::bash::fd::DrainHold`]): the key to park the op on until a
+/// drain ends, so it starts once that drain ended. What it reads then is a
+/// line, not the middle of one the shell refused. A refused stream waits
+/// for no drain: the process reads nothing of it (`stdio_spec`), and the
+/// drain may be a shell's that never steps again (one kept beside a shell
+/// restored from its image, whose restore refused the stream).
+fn waits_for_drain(k: &Kernel, vp: &Vproc, extra: &[(i32, FdRef)]) -> Option<WaitKey> {
+	let stdio = [(0, vp.fds.handle(0)), (1, vp.fds.handle(1)), (2, vp.fds.handle(2))];
+	let waits = |h: &FdRef| h.drain_running() && !h.refused();
+	let (fd, _) = stdio.iter().chain(extra).find(|(_, h)| waits(h))?;
+	crate::bash::fd::DrainHold::wake_at_end(&k.waker);
+	// The drain may have ended between the check and the registration.
+	if !stdio.iter().chain(extra).any(|(_, h)| waits(h)) {
+		k.waker.wake_by_ref();
+	}
+	Some(WaitKey::Read { fd: *fd })
 }
 
 fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {

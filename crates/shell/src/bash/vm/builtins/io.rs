@@ -16,7 +16,7 @@ use crate::bash::{
 		is_ident,
 		locale::{self, Charset},
 		probe,
-		proc::{AssignValue, LoopKind, PendingWrite, Probe, ProbeResult, Vproc},
+		proc::{AssignValue, LoopKind, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
 		state::{self, Level, Var},
 	},
 };
@@ -644,6 +644,13 @@ fn read_line(
 ) -> Result<(Line, Ended), Need> {
 	let LineSpec { fd, delim, nchars, raw, cs, timeout_ns } = spec;
 	let limit = ctx.k.engine.config().input_limit;
+	// Without `-r` a backslash before the delimiter continues the line, so
+	// the rest of a refused line runs past it.
+	let on_limit = if raw {
+		OnLimit::Drain
+	} else {
+		OnLimit::DrainContinued
+	};
 	let mut st = LineState::bounded(limit);
 	let mut part = 0;
 	loop {
@@ -651,22 +658,25 @@ fn read_line(
 			return Ok(finish_line(ctx, st, limit, Ended::Complete));
 		}
 		let want = nchars.map(|n| st.want(n));
-		let probe = Probe::Input {
+		// The one byte that ends an open multibyte character is taken as it
+		// is, a NUL or `\` too: it ends the character, and is then dropped or
+		// escapes. Not counting it toward `want` would read past it.
+		let squeeze_nul = st.mb.is_empty();
+		let escapes = (!raw && st.mb.is_empty() && ascii_whole(cs)).then_some(b'\n');
+		let input = |part, refused| Probe::Input {
 			fd,
 			delim,
 			lines: 1,
 			nchars: want,
 			part,
 			timeout_ns,
-			// The one byte that ends an open multibyte character is taken as
-			// it is, a NUL or `\` too: it ends the character, and is then
-			// dropped or escapes. Not counting it toward `want` would read
-			// past it.
-			squeeze_nul: st.mb.is_empty(),
-			escapes: (!raw && st.mb.is_empty() && ascii_whole(cs)).then_some(b'\n'),
+			squeeze_nul,
+			escapes,
 			span_parts: true,
+			on_limit,
+			refused,
 		};
-		let answer = match ctx.probe(probe) {
+		let answer = match ctx.probe(input(part, false)) {
 			Ok(a) => a,
 			Err(need) => {
 				// The builtin runs once per answered probe, so the prompt is
@@ -690,13 +700,23 @@ fn read_line(
 			_ => return Ok(finish_line(ctx, st, limit, Ended::Eof)),
 		};
 		let ended = st.feed(&data, raw, delim, cs);
+		// What the line keeps passed the limit before its bytes did (4 bytes
+		// for each escape and start): the probe refuses it as a line past the
+		// limit in bytes. Where this part stopped short of the line's end (at
+		// `-n`, or at a continued line of a timed read) it drops the rest of
+		// the line first, or cuts the stream (no line end, the deadline
+		// passed). `finish_line` reports the refusal.
+		if st.over() && !eof {
+			ctx.probe(input(part + 1, true))?;
+			return Ok(finish_line(ctx, st, limit, Ended::Eof));
+		}
 		if timed_out {
 			return Ok(finish_line(ctx, st, limit, Ended::TimedOut));
 		}
 		if ended {
 			return Ok(finish_line(ctx, st, limit, Ended::Complete));
 		}
-		if eof || st.over() {
+		if eof {
 			return Ok(finish_line(ctx, st, limit, Ended::Eof));
 		}
 		part += 1;
@@ -1015,6 +1035,8 @@ pub fn select_next(
 			squeeze_nul: false,
 			escapes:     None,
 			span_parts:  false,
+			on_limit:    OnLimit::Drain,
+			refused:     false,
 		};
 		// zsh pages the menu: each page moves `more` on, so a part run again
 		// after a wait computes it again from the loop's `more`.

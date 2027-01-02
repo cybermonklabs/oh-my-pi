@@ -227,5 +227,55 @@ fn mask_not_restored(errno: i32) -> ! {
 	}
 }
 
+/// A duplicate of OS handle `h`, close-on-exec: it shares the open file
+/// and its position. The caller keeps the object owning `h` alive for the
+/// call.
+#[cfg(unix)]
+pub(crate) fn duplicate_handle(h: crate::bash::OsHandle) -> std::io::Result<std::fs::File> {
+	use std::os::fd::{BorrowedFd, RawFd};
+	let raw =
+		RawFd::try_from(h.0).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+	// SAFETY: the engine object owning `raw` is alive (the caller holds it)
+	// for the duration of the borrow, which only duplicates it.
+	let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+	Ok(std::fs::File::from(fd.try_clone_to_owned()?))
+}
+
+#[cfg(windows)]
+pub(crate) fn duplicate_handle(h: crate::bash::OsHandle) -> std::io::Result<std::fs::File> {
+	use std::os::windows::io::BorrowedHandle;
+	let addr =
+		usize::try_from(h.0).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+	let raw = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(addr);
+	// SAFETY: the engine object owning the handle is alive (the caller holds
+	// it) for the duration of the borrow, which only duplicates it.
+	let borrowed = unsafe { BorrowedHandle::borrow_raw(raw) };
+	Ok(std::fs::File::from(borrowed.try_clone_to_owned()?))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn duplicate_handle(_h: crate::bash::OsHandle) -> std::io::Result<std::fs::File> {
+	Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Whether OS handle `h` is open for writing only (`O_WRONLY`): the write
+/// end of a pipe has the read end's inode, so a stream key must leave it
+/// out. Windows keys no handle by identity, so nothing there needs it.
+#[cfg(unix)]
+pub(crate) fn write_only(h: crate::bash::OsHandle) -> bool {
+	let Ok(raw) = i32::try_from(h.0) else {
+		return false;
+	};
+	// SAFETY: `fcntl(F_GETFL)` only reads the status flags of a descriptor
+	// the caller's object keeps open.
+	let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+	flags >= 0 && flags & libc::O_ACCMODE == libc::O_WRONLY
+}
+
+#[cfg(not(unix))]
+pub(crate) const fn write_only(_h: crate::bash::OsHandle) -> bool {
+	false
+}
+
 #[cfg(test)]
 mod suites;

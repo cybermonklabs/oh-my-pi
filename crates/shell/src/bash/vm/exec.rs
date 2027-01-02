@@ -16,9 +16,9 @@ use super::{
 	is_ident, probe,
 	proc::{
 		AssignValue, Atom, Bang, BangStage, CommandName, Coproc, DebugSkip, Depths, Frame, FrameKind,
-		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, ParseLevel, ParseSnapshot,
-		PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run, Saved, Saves,
-		Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
+		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, OnLimit, ParseLevel,
+		ParseSnapshot, PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run,
+		Saved, Saves, Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
 	},
 	redir,
 	state::{self, Level, Root, Scope, Var, VarMap},
@@ -2370,6 +2370,8 @@ fn read_script_line(
 		squeeze_nul: false,
 		escapes:     None,
 		span_parts:  false,
+		on_limit:    OnLimit::Leave,
+		refused:     false,
 	};
 	let answer = match probe::cached(&sc, &input).cloned() {
 		Some(answer) => answer,
@@ -2384,7 +2386,8 @@ fn read_script_line(
 	let (data, eof) = match answer {
 		ProbeResult::Input { data, eof, .. } => (data, eof),
 		// A script line past `EngineConfig::input_limit`: reported, and the
-		// script ends there with status 1.
+		// script ends there with status 1. The rest of the line is left
+		// (`OnLimit::Leave`): the stream is cut inside it.
 		ProbeResult::Bytes(Err(msg)) => {
 			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
 			vp.status = 1;

@@ -37,7 +37,7 @@ use crate::bash::{
 	syntax::zsh::tok::metafy,
 	vm::{
 		exec::push_script,
-		proc::{Probe, ProbeResult, ScriptKind},
+		proc::{OnLimit, Probe, ProbeResult, ScriptKind},
 		state::{self, Level},
 		zsh::{arith, params},
 	},
@@ -1567,6 +1567,8 @@ impl<'r, 'a, 'c> Zf<'r, 'a, 'c> {
 			squeeze_nul: false,
 			escapes:     None,
 			span_parts:  false,
+			on_limit:    OnLimit::Drain,
+			refused:     false,
 		};
 		let mut line = match self.ctx.probe(probe)? {
 			ProbeResult::Input { data, .. } => data,

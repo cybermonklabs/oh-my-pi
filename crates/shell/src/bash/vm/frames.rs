@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 71;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -443,6 +443,11 @@ struct ScratchImage {
 	/// A bash `( … )`'s own `{var}` redirections made so far
 	/// ([`ScratchIo::var_fds`]).
 	var_fds:      Option<Vec<super::proc::VarFd>>,
+	/// The rest of a refused line being dropped ([`ScratchIo::drain`]), and
+	/// what the image keeps of its stream: the restore decides from it, before
+	/// any vproc runs, whether the restored op goes on dropping the line
+	/// ([`crate::bash::fd::DrainHold::restored`]).
+	drain:        Option<(super::proc::Drain, crate::bash::fd::DrainFrom)>,
 	children:     Vec<(Vpid, Option<i32>)>,
 	/// How the stages of a pipeline the shell waits for ended so far
 	/// ([`super::proc::PipelineWait::procs`]).
@@ -553,6 +558,7 @@ fn scratch_image(
 		input: io.map_or_default(|io| io.input.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
+		drain: io.and_then(|io| io.drain.as_ref().map(|d| (d.drain, d.image()))),
 		children: sc.children.clone(),
 		procs: sc.pipeline.as_ref().map_or_default(|p| p.procs.clone()),
 		inline: sc.inline(),
@@ -1120,16 +1126,24 @@ impl Shell {
 			// vprocs, jobs, in-memory pipes) keep their mark, so scheduling
 			// matches the plain run. Every other source (externals,
 			// callouts, tasks, fs, host files) was dropped or replaced by
-			// the restore: an `at` the count never holds retries it once.
+			// the restore: an `at` the count never holds retries it once. So
+			// do a timed read and a drain in flight, on any stream: their
+			// deadline (`Live`) is not imaged, and only the op that waits
+			// takes it again, when it retries (`probe::perform`,
+			// `probe::drain`).
+			let retries = p.frames.iter().filter_map(|f| f.scratch.as_ref()).any(|s| {
+				s.drain.is_some() || matches!(s.probing, Some(Probe::Input { timeout_ns: Some(_), .. }))
+			});
 			let blocked = p.blocked.map(|(key, at)| {
-				let exact = match &key {
-					WaitKey::Proc(_) | WaitKey::Job(_) => true,
-					WaitKey::Read { fd } | WaitKey::Write { fd } => vp
-						.fds
-						.get(*fd)
-						.is_some_and(|h| h.with_mem(|_| ()).is_some()),
-					_ => false,
-				};
+				let exact = !retries
+					&& match &key {
+						WaitKey::Proc(_) | WaitKey::Job(_) => true,
+						WaitKey::Read { fd } | WaitKey::Write { fd } => vp
+							.fds
+							.get(*fd)
+							.is_some_and(|h| h.with_mem(|_| ()).is_some()),
+						_ => false,
+					};
 				super::proc::Blocked { key, at: if exact { at } else { u64::MAX } }
 			});
 			vp.held_write =
@@ -1223,6 +1237,7 @@ impl Shell {
 							&& img.input.is_empty()
 							&& saved.is_empty()
 							&& img.var_fds.is_none()
+							&& img.drain.is_none()
 						{
 							None
 						} else {
@@ -1249,6 +1264,9 @@ impl Shell {
 								child: None,
 								gave_turn: false,
 								counts: None,
+								drain: img.drain.map(|(drain, from)| {
+									Box::new(super::proc::DrainState::restored(drain, from))
+								}),
 							}))
 						};
 						Some(Box::new(Scratch {
@@ -1326,6 +1344,24 @@ impl Shell {
 					vp.trap_frames += 1;
 				}
 				vp.frames.push(frame);
+			}
+			// A restored drain resolves here, before any vproc runs
+			// ([`crate::bash::fd::DrainHold::restored`]): one on an in-memory
+			// pipe of the image takes a new hold and goes on (a sibling the
+			// saved order runs first would start a process on the stream in
+			// the middle of the refused line, `FdRef::drain_running`); one on
+			// any other stream ends without a read, and the restore cuts a host
+			// stream the image names. That is a `read`'s drain and a `.
+			// /dev/fd/N`'s alike (`probe::drain_fd`). The shell's terminal is
+			// no fd of the table: its drain ends.
+			for frame in &mut vp.frames {
+				let Some(io) = frame.scratch.as_mut().and_then(|s| s.io.as_mut()) else {
+					continue;
+				};
+				let fd = io.probing.as_ref().and_then(super::probe::drain_fd);
+				if let Some(state) = io.drain.as_mut() {
+					state.resolve(fd.map(|fd| vp.fds.handle(fd)).as_ref());
+				}
 			}
 			procs.push(Box::new(vp));
 		}
