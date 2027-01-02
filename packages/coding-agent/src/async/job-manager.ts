@@ -745,10 +745,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
 	/**
-	 * Generations whose result was taken when their row went (evicted while acknowledged or consumed), or acknowledged
-	 * by generation since: a push or a wave entry of that result can outlive the row. The oldest go first.
+	 * Generations whose result was taken when their row went (evicted after a caller's acknowledgement or a consume),
+	 * or acknowledged by generation since: a push or a wave entry of that result can outlive the row. The oldest go
+	 * first.
 	 */
 	readonly #takenGenerations = new Set<number>();
+	/**
+	 * Ids whose result a caller took by an acknowledgement ({@link acknowledgeDeliveries}). The manager's own stops (a
+	 * clear, a retire, an interactive close) also suppress a push, but take no result: a push already out when they
+	 * drop the row is left to its owner's delivery epoch, and a dispose keeps it.
+	 */
+	readonly #acknowledgedResults = new Set<string>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
@@ -1225,6 +1232,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.foreground = undefined;
 		this.#usedAutoIds.add(jobId);
 		this.#suppressedDeliveries.delete(jobId);
+		this.#acknowledgedResults.delete(jobId);
 		if (job.status === "completed" || job.status === "failed") {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 		}
@@ -1321,6 +1329,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	acknowledgeDeliveries(jobIds: string[], generations?: Readonly<Record<string, number>>): number {
+		return this.#suppressDeliveries(jobIds, generations, true);
+	}
+
+	/**
+	 * Stop the pushes of `jobIds`' results and drop their queued ones. `taken`: a caller took the results, so evicting a
+	 * row records its result taken ({@link #acknowledgedResults}); false for a stop of the manager's own (a clear, a
+	 * retire), which takes no result.
+	 */
+	#suppressDeliveries(
+		jobIds: string[],
+		generations: Readonly<Record<string, number>> | undefined,
+		taken: boolean,
+	): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
 		if (uniqueJobIds.length === 0) return 0;
 
@@ -1333,6 +1354,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				continue;
 			}
 			this.#suppressedDeliveries.add(jobId);
+			if (taken) this.#acknowledgedResults.add(jobId);
 		}
 
 		const before = this.#deliveries.length;
@@ -1414,7 +1436,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	retireShellJob(id: string, generation: number): boolean {
 		const job = this.#jobs.get(id);
 		if (job?.origin !== "shellChild" || job.generation !== generation) return false;
-		this.acknowledgeDeliveries([id]);
+		this.#suppressDeliveries([id], undefined, false);
 		return this.#evictJob(id);
 	}
 
@@ -1454,13 +1476,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 *
 	 * A delivery whose sink call is already in flight (or drained onto a caller's
 	 * yield queue) is guarded by the owner's delivery generation, not the per-id
-	 * suppression marker — that marker is cleared when the id is reused.
+	 * suppression marker — that marker is cleared when the id is reused. This
+	 * clear takes no result, so it does not record one taken: a dispose keeps a
+	 * result still on its way (see {@link #acknowledgedResults}).
 	 */
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
-			this.acknowledgeDeliveries([job.id]);
+			this.#suppressDeliveries([job.id], undefined, false);
 			if (this.#evictJob(job.id, "cleared")) evicted += 1;
 		}
 		return evicted;
@@ -1657,6 +1681,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#notifyDeliveryQueueChanged();
 		this.#inFlightDeliveries.length = 0;
 		this.#suppressedDeliveries.clear();
+		this.#acknowledgedResults.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
@@ -1732,6 +1757,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const id = this.#resolveJobId(request);
 		if (!request.foreground) this.#usedAutoIds.add(id);
 		this.#suppressedDeliveries.delete(id);
+		this.#acknowledgedResults.delete(id);
 		this.#supersededDeliveries.delete(id);
 		this.#consumedJobResults.delete(id);
 		this.#releasedForegroundJobs.delete(id);
@@ -1876,14 +1902,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Drop a job row; `reason` leaves an {@link EvictedJob} record for a background job's id. */
 	#evictJob(jobId: string, reason?: EvictedJob["reason"]): boolean {
 		const job = this.#jobs.get(jobId);
-		if (job && (this.#suppressedDeliveries.has(jobId) || this.#consumedJobResults.has(jobId))) {
+		if (job && (this.#acknowledgedResults.has(jobId) || this.#consumedJobResults.has(jobId))) {
 			// A push or a wave entry of this result can outlive the row, and a later job may take the id: the record
-			// keeps the result taken, so it is not pushed again.
+			// keeps the result taken, so it is not pushed again. Only a caller's acknowledgement or a consume took it; a
+			// stop of the manager's own (a clear, a retire, an interactive close) leaves a push still out owed.
 			this.#recordTaken(job.generation);
 		}
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
 		this.#suppressedDeliveries.delete(jobId);
+		this.#acknowledgedResults.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);

@@ -393,3 +393,58 @@ describe("a later job whose watch ends without taking its result", () => {
 		15_000,
 	);
 });
+
+describe("a result whose push is still out when the manager drops its row", () => {
+	// A clear (a session's dispose or `/new`), an interactive close or a retire stops a push but takes no result: the
+	// owner's dispose keeps a push still out, so once the row is gone the result must not read as taken. A result a
+	// `wait` took before the clear stays taken.
+	it.each([
+		"a clear",
+		"an interactive close and a clear",
+		"a retire",
+		"control: a wait took it before the clear",
+	] as const)(
+		"reads as taken only when a caller took it: %s",
+		async variant => {
+			const reached = Promise.withResolvers<void>();
+			const receipt = Promise.withResolvers<void>();
+			const manager = new AsyncJobManager({ retentionMs: 60_000 });
+			// The owner holds the result's receipt (a format step still running), so its push stays out.
+			manager.registerDeliverySink(parent, () => {
+				reached.resolve();
+				return receipt.promise;
+			});
+			try {
+				const shellChild = variant === "an interactive close and a clear" || variant === "a retire";
+				manager.register("bash", "out", async () => MARK_A, {
+					id: JOB_ID,
+					ownerId: parent,
+					...(shellChild ? { origin: "shellChild" as const } : {}),
+				});
+				const generationA = manager.getJob(JOB_ID)!.generation;
+				await manager.waitForAll();
+				await withTimeout(reached.promise, 5_000, "the push did not reach the owner");
+				const pushOut = manager.isDeliveryPending(JOB_ID);
+				const taken = variant.startsWith("control");
+				if (taken) manager.consumeJobResults([JOB_ID], { [JOB_ID]: generationA });
+				if (variant === "a retire") manager.closeOwnerJobs(parent, "externalHost");
+				else {
+					if (variant === "an interactive close and a clear") manager.closeOwnerJobs(parent, "interactive");
+					manager.evictCompletedJobs({ ownerId: parent });
+				}
+				const state = {
+					pushOut,
+					rowGone: manager.getJob(JOB_ID) === undefined,
+					suppressed: manager.isDeliverySuppressed(JOB_ID, generationA),
+					consumed: manager.isJobResultConsumed(JOB_ID, generationA),
+				};
+				console.log(`dropped row (${variant}): ${JSON.stringify(state)}`);
+				expect(state).toEqual({ pushOut: true, rowGone: true, suppressed: taken, consumed: taken });
+			} finally {
+				receipt.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		},
+		15_000,
+	);
+});
