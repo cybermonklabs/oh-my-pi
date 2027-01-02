@@ -357,6 +357,17 @@ function frozenClock(): (ms: number) => void {
 	};
 }
 
+const INSTALL_REFUSED = "the host could not resolve the route";
+
+/** Makes the agent's model resolver throw for `selector`, so its route install fails; returns the step that ends it. */
+function refuseInstall(session: AgentSession, selector: string): () => void {
+	session.agent.setModelResolver(model => {
+		if (sel(model) === selector) throw new Error(INSTALL_REFUSED);
+		return model;
+	});
+	return () => session.agent.setModelResolver(undefined);
+}
+
 /**
  * The session's tool registry for `tools` handed to the scripted agent: a model switch re-resolves the
  * active tools against the registry, so tools living only on the agent would drop off at the first hop.
@@ -3506,6 +3517,29 @@ describe("AgentSession retry fallback", () => {
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 
+	it("a selection whose route fails to install keeps the serving route's provider session", async () => {
+		const { session, requested } = h.fallback({ model: MINI, chains: [SONNET] });
+		const close = vi.fn();
+		const state = { close } satisfies ProviderSessionState;
+		session.providerSessionState.set("openai-responses:openai", state);
+		const endRefusal = refuseInstall(session, SONNET);
+		const selection = await session.setModel(bundled(SONNET)).then(
+			() => "selected",
+			error => String(error),
+		);
+		endRefusal();
+
+		expect({
+			selection,
+			serving: session.model && sel(session.model),
+			kept: session.providerSessionState.get("openai-responses:openai") === state,
+			closed: close.mock.calls.length,
+		}).toEqual({ selection: `Error: ${INSTALL_REFUSED}`, serving: MINI, kept: true, closed: 0 });
+		await turn(session);
+		expect(requested).toEqual([MINI]);
+		expect(close).not.toHaveBeenCalled();
+	});
+
 	it("falls back on mid-stream Anthropic envelope failures without same-model retries", async () => {
 		// Partial content may have been delivered, so no same-model retry, but a different model is a
 		// fresh chance. The fallback fails the same way and the exhausted chain surfaces the failure.
@@ -5104,6 +5138,30 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Stay on the picked model");
 
 		expect(requested).toEqual([MINI, MINI]);
+	});
+
+	it("a selection whose route fails to install keeps the usage fallback the session serves on", async () => {
+		frozenClock();
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic"
+				? { state: "depleted", accounts: [account(1, "depleted")] }
+				: { state: "healthy", accounts: [] },
+		);
+		const { session } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+		await turn(session, "Work on the fallback");
+		const before = { preferred: session.preferredModel, serving: session.servingModel };
+		expect(before.preferred?.selector).toBe(SONNET);
+		const endRefusal = refuseInstall(session, GPT4O);
+		const selection = await session.setModel(bundled(GPT4O)).then(
+			() => "selected",
+			error => String(error),
+		);
+		endRefusal();
+
+		expect({ selection, preferred: session.preferredModel, serving: session.servingModel }).toEqual({
+			selection: `Error: ${INSTALL_REFUSED}`,
+			...before,
+		});
 	});
 
 	it("returns from a rate-limit fallback after its cooldown in a new session", async () => {
