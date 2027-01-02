@@ -9,9 +9,10 @@
  * - `OMP_TEST_SQL_POSTGRES_URL`: the store's server. PostgreSQL directly, as a
  *   login without superuser (the direct leg), or PgBouncer 1.25.2 in
  *   transaction mode with one server connection (the pooled leg). The leg is
- *   read, not set: `inet_server_port()` read through this URL is another port
- *   than the URL's own behind a pooler. Unset, only the server-log rule's rows
- *   run and every database test is skipped.
+ *   read, not set: behind a pooler the process the login names (BackendKeyData)
+ *   is not the backend `pg_backend_pid()` names (`reachesPostgresDirectly`).
+ *   Unset, only the server-log rule's rows run and every database test is
+ *   skipped.
  * - `OMP_TEST_SQL_POSTGRES_ADMIN_URL`: the same database on PostgreSQL
  *   directly, as a superuser. It makes the test's roles and database and reads
  *   what the store wrote. The file's first test fails when it is unset.
@@ -19,8 +20,10 @@
  *   the same database with four server connections. The file's first test
  *   fails in the pooled leg when it is unset.
  *
- * Every local connection must be trusted: the test logs in as its own roles
- * and to its own database with the store's URL, user or database replaced.
+ * The test logs in as a role it makes, with a password it sets, and to a
+ * database it makes, with the store's URL's user and password or database
+ * replaced: the server must accept that role's password, or trust the
+ * connection.
  * The direct leg's last test reads the server log (`log/server.log` in the
  * data directory, written with `log_statement = 'all'`,
  * `log_parameter_max_length = 0` and
@@ -52,6 +55,7 @@ import { postgresWriteIdleCapMs, SqlSessionStorage } from "@oh-my-pi/pi-coding-a
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { type ReservedSQL, SQL } from "bun";
 import {
+	backendPid,
 	checkServerLog,
 	LEFT_MARKER,
 	type LeftClient,
@@ -148,6 +152,8 @@ interface Server {
 	readonly leg: Leg;
 	/** The session user the store's URL logs in as on the server. */
 	readonly login: string;
+	/** The database the store's URL connects to, as the server names it (through a pooler too). */
+	readonly database: string;
 	/** Every `pg_settings` name of the server. */
 	readonly names: ReadonlySet<string>;
 	/** The `pg_settings` names of context `user`. */
@@ -176,14 +182,17 @@ async function readServer(url: string): Promise<Server> {
 	// A server that never answers holds the file's load 5 s at most, as the transaction test's own read.
 	const sql = new SQL(url, { max: 1, connectionTimeout: 5 });
 	try {
-		const direct = await reachesPostgresDirectly(sql, url);
-		const [where] = (await sql.unsafe("SELECT session_user::text AS login")) as Rows;
+		const direct = await reachesPostgresDirectly(url);
+		const [where] = (await sql.unsafe(
+			"SELECT session_user::text AS login, current_database()::text AS database",
+		)) as Rows;
 		const settings = (await sql.unsafe(
 			"SELECT name, context, 'lz4' = ANY(enumvals) AS lz4 FROM pg_catalog.pg_settings",
 		)) as Rows;
 		return {
 			leg: direct ? "direct" : "pooled",
 			login: String(where?.login),
+			database: String(where?.database),
 			names: new Set(settings.map(row => String(row.name))),
 			userNames: settings.filter(row => row.context === "user").map(row => String(row.name)),
 			lz4: settings.some(row => row.name === "default_toast_compression" && row.lz4 === true),
@@ -233,12 +242,20 @@ const CASES = buildCases();
 const SUFFIX = `${process.pid.toString(36)}${Date.now().toString(36)}`;
 const NORIGHTS_ROLE = `omp_left_${SUFFIX}_norights`;
 const READ_ONLY_LOGIN = `omp_left_${SUFFIX}_ro`;
+/** The read-only login's password: a server that asks the store's login for a password asks this login for one. */
+const READ_ONLY_PASSWORD = crypto.randomUUID().replaceAll("-", "");
 const READ_ONLY_DATABASE = `omp_left_${SUFFIX}_ro`;
 
 /** What the leg made with the admin URL, or why it could not; a case that needs one fails with that reason. */
 const made = new Map<string, string>();
 const failedToMake = new Map<string, unknown>();
 let admin: SQL | undefined;
+/**
+ * Why the admin URL cannot serve the leg: it does not reach the server and database the store's URL does, where the
+ * leg would neither read nor drop the tables the store makes (see {@link adminReachesStore}). Every test that needs
+ * the admin fails with it.
+ */
+let adminElsewhere: string | undefined;
 let agentDir: TempDir | undefined;
 let originalAgentDir: string | undefined;
 let root: TempDir | undefined;
@@ -251,8 +268,55 @@ const leftTables: string[] = [];
 let sequence = 0;
 
 function needAdmin(): SQL {
+	if (adminElsewhere) throw new Error(adminElsewhere);
 	if (!admin) throw new Error("left-setting: set OMP_TEST_SQL_POSTGRES_ADMIN_URL");
 	return admin;
+}
+
+/** A backend's start, in microseconds since the epoch, as text: no session's date style or time zone changes it. */
+const BACKEND_START = "(extract(epoch FROM a.backend_start) * 1000000)::bigint::text";
+
+/**
+ * Why `db`, the admin connection, does not reach the server and database that `storeUrl` does, or `undefined` when
+ * it does. A connection of the store's URL reads its backend's pid and start and its database in one statement (one
+ * server connection through a pooler too); the admin must find that backend, with that start, in that database,
+ * while the store's connection is open. A database of the same name on another server fails this.
+ */
+async function adminReachesStore(db: SQL, storeUrl: string): Promise<string | undefined> {
+	const store = new SQL(storeUrl, { max: 1, connectionTimeout: 5 });
+	try {
+		const [mine] = (await store.unsafe(
+			`SELECT pg_catalog.pg_backend_pid() AS pid, current_database()::text AS database, (SELECT ${BACKEND_START} ` +
+				"FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_catalog.pg_backend_pid()) AS started",
+		)) as Rows;
+		const pid = Number(mine?.pid);
+		const database = String(mine?.database);
+		const [seen] = (await db.unsafe(
+			`SELECT current_database()::text AS database, (SELECT ${BACKEND_START} FROM pg_catalog.pg_stat_activity a ` +
+				"WHERE a.pid = $1::int AND a.datname = $2) AS started",
+			[pid, database],
+		)) as Rows;
+		const adminDatabase = String(seen?.database);
+		if (adminDatabase !== database) return elsewhere(`database ${adminDatabase}`, `database ${database}`);
+		if (typeof mine?.started !== "string" || seen?.started !== mine.started) {
+			return elsewhere(
+				`a server where database ${adminDatabase} has no backend ${pid} started at ${String(mine?.started)} µs`,
+				`the server where it does (the store's URL's own connection), database ${database}`,
+			);
+		}
+		return undefined;
+	} finally {
+		await store.close();
+	}
+}
+
+/** The admin connection does not reach the store's server and database: the leg's named reason to stop. */
+function elsewhere(adminReaches: string, storeReaches: string): string {
+	return (
+		`left-setting: OMP_TEST_SQL_POSTGRES_ADMIN_URL connects to ${adminReaches}, but the store's URL to ` +
+		`${storeReaches}, so the leg could neither read nor drop the store's tables, nor end only its backends: ` +
+		"point the admin URL at the store's server and database"
+	);
 }
 
 function needServer(): Server {
@@ -263,6 +327,8 @@ function needServer(): Server {
 function need(what: string): string {
 	const value = made.get(what);
 	if (value !== undefined) return value;
+	// Nothing is made while the admin URL reaches another server or database: that is the reason.
+	if (adminElsewhere) throw new Error(adminElsewhere);
 	throw new Error(
 		`left-setting: the ${what} could not be made: ${errorText(failedToMake.get(what) ?? "no admin URL")}`,
 	);
@@ -331,12 +397,22 @@ async function backendGone(db: SQL, pid: number): Promise<boolean> {
 	return Number(row?.n) === 0;
 }
 
-/** End the pooled leg's server connections a case used, so the next case meets a clean one. */
+/**
+ * End the pooled leg's server connections a case used, so the next case meets a clean one. The admin reaches the
+ * store's server (see {@link adminReachesStore}), and it ends a pid only while that backend is in the store's database.
+ */
 async function terminate(pids: Iterable<number>): Promise<void> {
 	const db = admin;
-	if (!db) return;
+	if (!db || adminElsewhere) return;
+	const database = needServer().database;
 	for (const pid of new Set(pids)) {
-		await db.unsafe("SELECT pg_catalog.pg_terminate_backend($1::int)", [pid]).catch(() => undefined);
+		await db
+			.unsafe(
+				"SELECT pg_catalog.pg_terminate_backend(a.pid) FROM pg_catalog.pg_stat_activity a " +
+					"WHERE a.pid = $1::int AND a.datname = $2",
+				[pid, database],
+			)
+			.catch(() => undefined);
 		await until(() => backendGone(db, pid), READ_BOUND_MS, {
 			what: `the end of backend ${pid}`,
 			pollMs: POLL_MS,
@@ -812,7 +888,14 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 				if (typeof release !== "function") throw new Error("left-setting: no claim to release");
 				release();
 				await store().drain();
-				check((await leaseRows(ids.claimed)).length === 0, "the lease row is still there");
+				const unconfirmed = store()
+					.unconfirmedReleases()
+					.filter(report => report.sessionId === ids.claimed);
+				check(unconfirmed.length === 0, `the store did not confirm the release: ${JSON.stringify(unconfirmed)}`);
+				check(
+					(await leaseRows(ids.claimed)).length === 0,
+					"the store confirmed the release, but the lease row is still there",
+				);
 				model.leases.delete(ids.claimed);
 			},
 		],
@@ -1014,7 +1097,17 @@ async function runCase(spec: CaseSpec): Promise<void> {
 		} else {
 			const second = await secondClientRead(setting.value, seen).catch(() => undefined);
 			verdict.pidAfter = second?.pid ?? 0;
-			verdict.pid = before.value === primed.value && second?.pid === before.pid ? "pass" : "fail";
+			verdict.leftValue = after?.value ?? "";
+			// The value on the pool's one backend after the store ran is read before the after-case read sends
+			// `setting.again`: a store that changed the setting there fails as in the direct leg, not only one that
+			// lost the backend. `before` and `second` read around the store through another client of the pool.
+			verdict.pid =
+				after !== undefined &&
+				after.value === primed.value &&
+				before.value === primed.value &&
+				second?.pid === before.pid
+					? "pass"
+					: "fail";
 		}
 	} catch (err) {
 		failure ??= { operation: stage, error: err };
@@ -1187,6 +1280,10 @@ describe("SQL session store under a session setting another client left on Postg
 			if (!ADMIN_URL || !server) return;
 			admin = new SQL(ADMIN_URL, { max: 4 });
 			const db = admin;
+			// The leg reads and drops the store's tables, and ends its backends, through the admin: both must reach one
+			// server and database.
+			adminElsewhere = await adminReachesStore(db, STORE);
+			if (adminElsewhere) return;
 			originalAgentDir = getAgentDir();
 			agentDir = TempDir.createSync("@omp-left-setting-agent-");
 			setAgentDir(agentDir.path());
@@ -1200,7 +1297,7 @@ describe("SQL session store under a session setting another client left on Postg
 			// The two read-only cases log in with every right the store's login has, so only the read-only default
 			// can stop the store's write: without the store's refusal its tables would land.
 			await make("read-only login", async () => {
-				await db.unsafe(`CREATE ROLE ${identifier(READ_ONLY_LOGIN)} LOGIN`);
+				await db.unsafe(`CREATE ROLE ${identifier(READ_ONLY_LOGIN)} LOGIN PASSWORD '${READ_ONLY_PASSWORD}'`);
 				// It inherits every right of the store's login, so it may create the store's tables where that login
 				// may: in a database that login owns, through pg_database_owner, which owns `public`.
 				await db.unsafe(`GRANT ${identifier(server.login)} TO ${identifier(READ_ONLY_LOGIN)} WITH INHERIT TRUE`);
@@ -1218,20 +1315,32 @@ describe("SQL session store under a session setting another client left on Postg
 
 		afterAll(async () => {
 			const db = admin;
+			// Why this run's tables could not be looked for, if they could not: then no "none missed" is reported.
+			let notLooked: string | undefined;
 			if (db) {
-				for (const tables of madeTables) await dropTables(tables);
-				// A table of this run that the drops above do not name (the store gained a table) is dropped here by
-				// its exact name and fails the run, so the shared server keeps none and the list above is mended.
-				const rows = (await db
-					.unsafe(
-						"SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
-							"WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND pg_catalog.starts_with(c.relname, $1)",
-						[`omp_left_${SUFFIX}_`],
-					)
-					.catch(() => [])) as Array<{ relname: string }>;
-				for (const { relname } of rows) {
-					leftTables.push(relname);
-					await db.unsafe(`DROP TABLE IF EXISTS public.${identifier(relname)}`).catch(() => undefined);
+				notLooked =
+					adminElsewhere ??
+					(await adminReachesStore(db, STORE).catch(
+						(err: unknown) =>
+							`left-setting: could not check that the admin URL reaches the store's: ${errorText(err)}`,
+					));
+				if (!notLooked) {
+					for (const tables of madeTables) await dropTables(tables);
+					// A table of this run that the drops above do not name (the store gained a table) is dropped here by
+					// its exact name and fails the run, so the shared server keeps none and the list above is mended.
+					try {
+						const rows = (await db.unsafe(
+							"SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+								"WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND pg_catalog.starts_with(c.relname, $1)",
+							[`omp_left_${SUFFIX}_`],
+						)) as Array<{ relname: string }>;
+						for (const { relname } of rows) {
+							leftTables.push(relname);
+							await db.unsafe(`DROP TABLE IF EXISTS public.${identifier(relname)}`).catch(() => undefined);
+						}
+					} catch (err) {
+						notLooked = `left-setting: could not look for this run's tables: ${errorText(err)}`;
+					}
 				}
 				if (made.has("read-only database")) {
 					await db
@@ -1249,6 +1358,11 @@ describe("SQL session store under a session setting another client left on Postg
 			agentDir?.removeSync();
 			root?.removeSync();
 			console.log(`left-setting leg=${LEG} cases=${CASES.length}`);
+			if (notLooked) {
+				throw new Error(
+					`${notLooked}; tables named omp_left_${SUFFIX}_* may remain in database ${server?.database ?? "unknown"}`,
+				);
+			}
 			if (leftTables.length > 0) {
 				throw new Error(`left-setting: the case drops missed ${leftTables.join(", ")}; dropped them now`);
 			}
@@ -1260,6 +1374,7 @@ describe("SQL session store under a session setting another client left on Postg
 				...(LEG === "pooled" && !POOL4_URL ? ["OMP_TEST_SQL_POSTGRES_POOL4_URL"] : []),
 			];
 			if (unset.length > 0) throw new Error(`left-setting: set ${unset.join(" and ")}`);
+			if (adminElsewhere) throw new Error(adminElsewhere);
 			const listed = new Set(PG_SESSION_SETTINGS.map(setting => setting.name));
 			const unlisted = (server?.userNames ?? []).filter(name => !listed.has(name));
 			if (unlisted.length > 0) throw new Error(`left-setting: PG_SESSION_SETTINGS lacks ${unlisted.join(", ")}`);
@@ -1380,7 +1495,7 @@ describe("SQL session store under a session setting another client left on Postg
 						store =>
 							withUrl(store, parsed => {
 								parsed.username = encodeURIComponent(login);
-								parsed.password = "";
+								parsed.password = READ_ONLY_PASSWORD;
 							}),
 						undefined,
 					);
@@ -1783,6 +1898,72 @@ describe("SQL session store under a session setting another client left on Postg
 			const verdict = checkServerLog(log, pids, openings, FIXTURE_MARKER);
 			expect(verdict.flagged).toEqual([]);
 			expect(verdict.counts).toEqual([{ pid: 46, lines: 3, messages: 2 }]);
+		});
+
+		test("does not count the test's own canceled message against the store; a store statement's error stays flagged", async () => {
+			const { log, openings } = await load();
+			const at = "2026-11-20 03:36:19.300 UTC pid=46 app=postgres.js code=";
+			const canceled = `${at}57014 ERROR:  canceling statement due to statement timeout`;
+			const own = [
+				`${at}00000 LOG:  statement: ${FIXTURE_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`,
+				canceled,
+				`${at}57014 STATEMENT:  ${FIXTURE_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`,
+			];
+			const ownVerdict = checkServerLog(
+				afterOpening(log, own),
+				storePids("statement_timeout"),
+				openings,
+				FIXTURE_MARKER,
+			);
+			expect(ownVerdict.flagged).toEqual([]);
+			expect(ownVerdict.counts).toEqual([]);
+			expect(ownVerdict.errors.map(line => line.pid)).toEqual([64]);
+			// Control: the same cancel of a statement that is not the test's own is the store backend's error.
+			const foreignStatement = `${at}57014 STATEMENT:  SELECT pg_catalog.pg_backend_pid() AS pid`;
+			const foreign = checkServerLog(
+				afterOpening(log, [canceled, foreignStatement]),
+				storePids("statement_timeout"),
+				openings,
+				FIXTURE_MARKER,
+			);
+			expect(foreign.flagged.map(line => line.line)).toEqual([canceled, foreignStatement]);
+			expect(foreign.errors.map(line => line.pid)).toEqual([46, 64]);
+		});
+
+		test("sends the test's own pid read again only when the server canceled it (57014); any other error surfaces at once", async () => {
+			/** A connection whose pid reads fail with `errnos`, one each, in order, and then answer a pid. */
+			const failing = (errnos: readonly string[]) => {
+				let sent = 0;
+				const connection = {
+					async unsafe(query: string) {
+						expect(query).toBe(`${LEFT_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`);
+						const errno = errnos[sent++];
+						if (errno !== undefined) {
+							throw Object.assign(new Error(`the read failed with ${errno}`), {
+								errno,
+								code: "ERR_POSTGRES_SERVER_ERROR",
+							});
+						}
+						return [{ pid: 4242 }];
+					},
+				} as unknown as Parameters<typeof backendPid>[0];
+				return { connection, sent: () => sent };
+			};
+			const outcome = async (errnos: readonly string[]) => {
+				const read = failing(errnos);
+				const answer = await backendPid(read.connection).then(String, (err: unknown) => leftError(err).errno);
+				return { answer, sent: read.sent() };
+			};
+			expect({
+				refused: await outcome(["42501"]),
+				// Controls: a canceled read is sent again, and a third cancel surfaces.
+				canceled: await outcome(["57014", "57014"]),
+				canceledEachTime: await outcome(["57014", "57014", "57014"]),
+			}).toEqual({
+				refused: { answer: "42501", sent: 1 },
+				canceled: { answer: "4242", sent: 3 },
+				canceledEachTime: { answer: "57014", sent: 3 },
+			});
 		});
 
 		test("accepts a parse tree line only on a backend of a debug print case", async () => {

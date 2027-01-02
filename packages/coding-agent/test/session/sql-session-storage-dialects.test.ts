@@ -25,16 +25,15 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
 import {
 	dropSessionStoreTables,
+	openTestStoreClient,
 	racingTitleUpdate,
 	readStoredParts,
 	readStoredSession,
+	type TestStoreClient,
 } from "../helpers/sql-session-storage";
 import { POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "./sql-session-lease-fixture";
-
-type SqlClient = InstanceType<typeof SQL>;
 
 const MiB = 1024 * 1024;
 
@@ -112,21 +111,21 @@ let tableSeq = 0;
 /** One test's database: a fresh table name, its clients, and the cleanup that drops both tables. */
 class Db implements AsyncDisposable {
 	readonly table = `omp_test_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
-	readonly client: SqlClient;
-	readonly #clients: SqlClient[] = [];
+	readonly client: TestStoreClient;
+	readonly #clients: TestStoreClient[] = [];
 
 	constructor(
 		readonly adapter: SqlSessionStorageAdapter,
 		readonly url: string,
 	) {
-		this.client = new SQL(url);
+		this.client = openTestStoreClient(url, { durable: true });
 		this.#clients.push(this.client);
 	}
 
 	/** A second client of the same database; SQLite's in-memory database lives only on the first. */
-	connect(options: { max?: number; connection?: Record<string, string> } = {}): SqlClient {
+	connect(options: { max?: number; connection?: Record<string, string> } = {}): TestStoreClient {
 		if (this.adapter === "sqlite") return this.client;
-		const client = new SQL(this.url, options);
+		const client = openTestStoreClient(this.url, options);
 		this.#clients.push(client);
 		return client;
 	}
@@ -136,7 +135,7 @@ class Db implements AsyncDisposable {
 	 * `lock_timeout`, a start parameter, which the opening of every store transaction keeps (`SET LOCAL lock_timeout
 	 * TO DEFAULT`) where it sets a session-level `SET` back; on MySQL a session-level `innodb_lock_wait_timeout`.
 	 */
-	async lockBoundClient(): Promise<SqlClient> {
+	async lockBoundClient(): Promise<TestStoreClient> {
 		if (this.adapter === "postgres") return this.connect({ max: 1, connection: { lock_timeout: "1s" } });
 		const client = this.connect({ max: 1 });
 		await client.unsafe("SET SESSION innodb_lock_wait_timeout = 1");
@@ -144,7 +143,7 @@ class Db implements AsyncDisposable {
 	}
 
 	/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
-	async open(options: { createTable?: boolean; client?: SqlClient } = {}): Promise<SqlSessionStorage> {
+	async open(options: { createTable?: boolean; client?: TestStoreClient } = {}): Promise<SqlSessionStorage> {
 		const storage = await SqlSessionStorage.create({
 			client: options.client ?? this.client,
 			table: this.table,
@@ -226,7 +225,7 @@ async function titlesOf(storage: SqlSessionStorage, path: string): Promise<Recor
 	);
 }
 
-function refusingTitleWrites(client: SqlClient, refuse: { next: boolean }): SqlSessionStorageClient {
+function refusingTitleWrites(client: SqlSessionStorageClient, refuse: { next: boolean }): SqlSessionStorageClient {
 	const guarded = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
 		if (refuse.next && /^UPDATE \S+ SET title = /.test(query)) {
 			refuse.next = false;
@@ -910,7 +909,7 @@ class StatementRace {
 		return this.#sent;
 	}
 
-	wrap(client: SqlClient): SqlSessionStorageClient {
+	wrap(client: SqlSessionStorageClient): SqlSessionStorageClient {
 		const exec = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
 			const at = this.#sent++;
 			const result = await executor.unsafe(query, values);
@@ -954,7 +953,7 @@ async function within<T>(promise: Promise<T>, what: string, ms = 20_000): Promis
 
 describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads on MySQL", () => {
 	const connect = (): Db => new Db("mysql", MYSQL_URL ?? "");
-	const readCommitted = async (db: Db): Promise<SqlClient> => {
+	const readCommitted = async (db: Db): Promise<TestStoreClient> => {
 		const client = db.connect({ max: 1 });
 		await client.unsafe("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
 		return client;

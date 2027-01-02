@@ -27,6 +27,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import {
 	cliDatabase,
 	type LeaseDb,
@@ -461,10 +462,12 @@ async function runAll(client: InstanceType<typeof SQL>, statements: readonly str
 	for (const statement of statements) await client.unsafe(statement);
 }
 
-/** A PostgreSQL URL for `role` on `db`'s server (trust authentication over the scratch socket). */
+const LOGIN_PASSWORD = Bun.randomUUIDv7();
+
 function urlAs(db: LeaseDb, role: string): string {
 	const url = new URL(db.dsn);
 	url.username = role;
+	url.password = LOGIN_PASSWORD;
 	return url.toString();
 }
 
@@ -475,7 +478,7 @@ function urlAs(db: LeaseDb, role: string): string {
  * ROLE, pg_terminate_backend and DROP OWNED BY need membership in the role.
  */
 function createLogin(role: string): string[] {
-	return [`CREATE ROLE ${role} LOGIN`, `GRANT ${role} TO CURRENT_USER`];
+	return [`CREATE ROLE ${role} LOGIN PASSWORD '${LOGIN_PASSWORD}'`, `GRANT ${role} TO CURRENT_USER`];
 }
 
 /** Session {@link ID}'s path in `db`'s directory. */
@@ -509,13 +512,16 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	const agent = `nocreate_agent_${process.pid}_${n}`;
 	const admin = new SQL(pgUrl ?? "");
 	const dir = TempDir.createSync("@omp-sql-nocreate-");
-	const urlFor = (role: string): string => {
+	const urlFor = (role?: string): string => {
 		const url = new URL(pgUrl ?? "");
 		url.pathname = `/${database}`;
-		url.username = role;
+		if (role) {
+			url.username = role;
+			url.password = LOGIN_PASSWORD;
+		}
 		return url.toString();
 	};
-	const owner = new SQL(urlFor(new URL(pgUrl ?? "").username));
+	const owner = openTestStoreClient(urlFor());
 	const cleanUp = async () => {
 		await owner.end();
 		await admin.unsafe(
@@ -626,10 +632,10 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		const refused = await outcome(login.open("0"));
 		// The store the CLI builds for =0 (resolveSessionStorage makes its own client), with every statement it sends.
 		const sent: SentStatement[] = [];
-		const client = new SQL(login.agentUrl);
+		const client = openTestStoreClient(login.agentUrl);
 		const recorded = await outcome(
 			SqlSessionStorage.create({
-				client: recordingClient(client as unknown as SqlSessionStorageClient, sent),
+				client: recordingClient(client, sent),
 				claims: true,
 				createTable: false,
 			}),
@@ -686,7 +692,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 		const dir = TempDir.createSync("@omp-sql-wire-");
 		const proxy = TcpProxy.for(pgUrl ?? "");
 		const record = proxy.recordPostgres();
-		const url = new URL(proxy.urlFor(pgUrl ?? ""));
+		// The recorder reads the statements only in clear (see TcpProxy.clearUrlFor).
+		const url = new URL(proxy.clearUrlFor(pgUrl ?? ""));
 		url.pathname = `/${database}`;
 		// The openings the store may send on this server; the probe's holds no conditional statement.
 		const names = new Set(
@@ -869,7 +876,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			await using db = await openLeaseDb("postgres", pgUrl ?? "");
 			try {
 				for (const statement of decoy.statements(db)) await db.sql(statement);
-				const client = new SQL(db.dsn);
+				const client = openTestStoreClient(db.dsn);
 				let outcome: string;
 				try {
 					outcome = await SqlSessionStorage.create({
@@ -1070,7 +1077,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				await db.sql(
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
 				);
-				const client = new SQL(urlAs(db, storeRole));
+				const client = openTestStoreClient(urlAs(db, storeRole));
 				let outcome: string;
 				try {
 					outcome = await SqlSessionStorage.create({

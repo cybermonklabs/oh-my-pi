@@ -22,10 +22,12 @@
 import { PG_APPLICATION_NAME } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import type {
 	SqlSessionStorageClient,
+	SqlSessionStorageReservedConnection,
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { type ReservedSQL, SQL, type TransactionSQL } from "bun";
+import postgres from "postgres";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 /** The comment that begins every message the test itself sends on a connection the store gets. */
 export const LEFT_MARKER = "/* omp-left-setting-test */";
@@ -146,19 +148,35 @@ export interface LeftClient {
 	 * table on the same backend.
 	 */
 	readAfter(setting: LeftSetting, temporaryTable?: string): Promise<LeftAfterRead>;
-	/** Close the connection the client holds now, so the next reservation gets a new backend. */
+	/**
+	 * Close the connection the client holds now, so the next reservation gets a new backend. It reads the backend's
+	 * pid first, the test's own message: postgres.js's client can end only a connection a statement ran on without
+	 * sending one more (`PostgresStoreClient`'s reserved `close()`), and the server log must hold no statement but
+	 * the store's and the test's.
+	 */
 	retire(): Promise<void>;
 	end(): Promise<void>;
 }
 
 /**
- * Whether `url` reaches PostgreSQL directly, read on `sql`, a client of `url`:
- * behind a pooler such as PgBouncer, `inet_server_port()` read through the
- * URL is the server's own port, another than the URL's.
+ * Whether `url` reaches PostgreSQL itself, not a pooler, by what the endpoint answers. PostgreSQL names the backend
+ * that serves a connection twice: at login in BackendKeyData (the process a cancel request names) and in
+ * `pg_backend_pid()`. A pooler such as PgBouncer answers the login with a key of its own and runs the statement on
+ * a server connection of its pool, so the two differ; a port mapping (Docker's) or a TCP proxy passes both on from
+ * the server, so they agree. Ports do not decide it: behind a mapped port, `inet_server_port()` is another port
+ * than the URL's with no pooler at all. Rejects when no server answers within 5 s.
  */
-export async function reachesPostgresDirectly(sql: SQL, url: string): Promise<boolean> {
-	const [where] = (await sql.unsafe("SELECT pg_catalog.inet_server_port() AS port")) as Array<{ port: unknown }>;
-	return Number(where?.port) === Number(new URL(url).port || "5432");
+export async function reachesPostgresDirectly(url: string): Promise<boolean> {
+	const sql = postgres(url, { max: 1, connect_timeout: 5, fetch_types: false, onnotice: () => {} });
+	try {
+		const result = await sql.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid");
+		// postgres.js 4.4.0 keeps the login's BackendKeyData on each result as `state` (connection.js `CommandComplete`).
+		const named = result.state.pid;
+		if (typeof named !== "number") throw new Error("reachesPostgresDirectly: the login answered no BackendKeyData");
+		return Number(result[0]?.pid) === named;
+	} finally {
+		await sql.end({ timeout: 1 });
+	}
 }
 
 /** Times a reservation is taken again when its connection turns out closed (the server ended an idle one). */
@@ -180,9 +198,25 @@ function connectionClosed(err: unknown): boolean {
 
 type Rows = Array<Record<string, unknown>>;
 
-async function backendPid(connection: ReservedSQL): Promise<number> {
-	const [row] = (await connection.unsafe(`${LEFT_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`)) as Rows;
-	return Number(row?.pid);
+/** SQLSTATE 57014: the server canceled a statement, here by a left `statement_timeout`. */
+const QUERY_CANCELED = "57014";
+
+/**
+ * The backend pid of `connection`, read with the test's own message. That message runs under the setting the test
+ * left on the backend, so a left `statement_timeout` cancels it (57014) when the server stalls that long, as on a
+ * loaded host: the read is sent again, up to {@link TAKE_ATTEMPTS} times. The store sent nothing, and the server log
+ * rule does not count the cancel against it (see {@link checkServerLog}).
+ */
+export async function backendPid(connection: SqlSessionStorageTransaction): Promise<number> {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			const [row] = (await connection.unsafe(`${LEFT_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`)) as Rows;
+			return Number(row?.pid);
+		} catch (err) {
+			if (attempt < TAKE_ATTEMPTS && leftError(err).errno === QUERY_CANCELED) continue;
+			throw err;
+		}
+	}
 }
 
 /**
@@ -191,7 +225,11 @@ async function backendPid(connection: ReservedSQL): Promise<number> {
  * that takes effect from the next transaction (`SET SESSION
  * CHARACTERISTICS`) shows there.
  */
-async function leave(connection: ReservedSQL, setting: LeftSetting, statement: string): Promise<LeftRead> {
+async function leave(
+	connection: SqlSessionStorageTransaction,
+	setting: LeftSetting,
+	statement: string,
+): Promise<LeftRead> {
 	const results = (await connection.unsafe(
 		`${LEFT_MARKER} BEGIN; SELECT pg_catalog.pg_backend_pid() AS pid, ${setting.value} AS value; ${statement}; ` +
 			`COMMIT; SELECT ${setting.value} AS value`,
@@ -203,7 +241,7 @@ async function leave(connection: ReservedSQL, setting: LeftSetting, statement: s
 
 /** A client of `options.url` for the store; see the module comment. */
 export function leftClient(options: LeftClientOptions): LeftClient {
-	const sql = new SQL(options.url, { max: options.max });
+	const sql = openTestStoreClient(options.url, { max: options.max });
 	const record: LeftRecord = {
 		entry: options.entry,
 		pids: [],
@@ -222,7 +260,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 	};
 
 	/** A reserved connection whose backend carries the left setting, and that backend's pid. */
-	const take = async (): Promise<{ connection: ReservedSQL; pid: number }> => {
+	const take = async (): Promise<{ connection: SqlSessionStorageReservedConnection; pid: number }> => {
 		for (let attempt = 1; ; attempt++) {
 			const connection = await sql.reserve();
 			try {
@@ -254,7 +292,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 
 	/** Send one message of the store's on `executor` and record it. */
 	const send = async (
-		executor: ReservedSQL | TransactionSQL,
+		executor: SqlSessionStorageTransaction,
 		pid: number,
 		via: LeftMessage["via"],
 		query: string,
@@ -281,21 +319,20 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		}
 	};
 
-	// Bun's `begin` sends a bare BEGIN, and COMMIT or ROLLBACK at the end; they are recorded as the store's messages.
 	const transaction = async (
 		callback: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 	): Promise<void> => {
 		const { connection, pid } = await take();
 		let begun = false;
 		try {
-			await connection.begin(async tx => {
-				begun = true;
-				record.messages.push({ pid, via: "transaction", sql: "BEGIN" });
-				await callback({ unsafe: (query, values) => send(tx, pid, "transaction", query, values) });
-			});
-			record.messages.push({ pid, via: "transaction", sql: "COMMIT" });
+			await send(connection, pid, "transaction", "BEGIN", undefined);
+			begun = true;
+			await callback({ unsafe: (query, values) => send(connection, pid, "transaction", query, values) });
+			await send(connection, pid, "transaction", "COMMIT", undefined);
 		} catch (err) {
-			if (begun && !connectionClosed(err)) record.messages.push({ pid, via: "transaction", sql: "ROLLBACK" });
+			if (begun && !connectionClosed(err)) {
+				await send(connection, pid, "transaction", "ROLLBACK", undefined).catch(() => undefined);
+			}
 			throw err;
 		} finally {
 			connection.release();
@@ -335,7 +372,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		options: sql.options,
 		unsafe,
 		transaction,
-		end: () => sql.close(),
+		end: () => sql.end(),
 		...(options.reserve === false ? {} : { reserve }),
 	};
 
@@ -370,10 +407,11 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		},
 		async retire() {
 			const connection = await sql.reserve();
+			await backendPid(connection);
 			await connection.close();
 		},
 		async end() {
-			await sql.close({ timeout: 0 });
+			await sql.end();
 		},
 	};
 }
@@ -415,7 +453,7 @@ export interface LeftLogVerdict {
 	readonly counts: Array<{ readonly pid: number; readonly lines: number; readonly messages: number }>;
 	/** The allowed openings that appear on the store's backends. */
 	readonly openings: string[];
-	/** The `ERROR` lines of the store's backends. */
+	/** The `ERROR` lines of the store's backends, less those of the test's own messages. */
 	readonly errors: LeftLogLine[];
 	/** The store backends of a debug print entry on which the rule accepted a parse tree or plan line. */
 	readonly debugPrint: Array<{ readonly pid: number; readonly entry: string }>;
@@ -471,7 +509,11 @@ function* logLines(log: string): Generator<ParsedLine> {
  * that opening. On a backend of a {@link DEBUG_PRINT_ENTRIES} case, a
  * `LOG` line holding a parse tree, a rewritten parse tree or a plan is
  * allowed too, with the `DETAIL` and `STATEMENT` records that directly follow
- * it on that backend. Every other line of those backends is flagged. Each
+ * it on that backend. An `ERROR` record directly followed, on its backend,
+ * by a `STATEMENT` record that begins with `marker` is the test's own
+ * message's error (a left `statement_timeout` can cancel it), not the
+ * store's: both records are allowed and neither is in `errors`. Every other
+ * line of those backends is flagged. Each
  * backend's `statement:` and `execute` lines, less those that begin with
  * `marker`, must number its recorded messages. Lines of other backends are
  * not read.
@@ -490,9 +532,22 @@ export function checkServerLog(
 	/** For a backend whose last record was part of an accepted debug print: the levels its next record may have. */
 	const follows = new Map<number, readonly string[]>();
 	const lines = new Map<number, number>();
-	for (const parsed of logLines(log)) {
+	const records = [...logLines(log)];
+	/** The `ERROR` records of the test's own messages, each with the `STATEMENT` record that names the message. */
+	const ownFailures = new Set<ParsedLine>();
+	const lastError = new Map<number, ParsedLine>();
+	for (const record of records) {
+		const error = lastError.get(record.pid);
+		lastError.delete(record.pid);
+		if (error && record.level === "STATEMENT" && record.message.startsWith(marker)) {
+			ownFailures.add(error);
+			ownFailures.add(record);
+		}
+		if (record.level === "ERROR") lastError.set(record.pid, record);
+	}
+	for (const parsed of records) {
 		const store = pids.get(parsed.pid);
-		if (!store) continue;
+		if (!store || ownFailures.has(parsed)) continue;
 		const { message, ...line } = parsed;
 		const statement = line.level === "LOG" && message.startsWith("statement: ") ? message.slice(11) : undefined;
 		const own = statement?.startsWith(marker) === true;

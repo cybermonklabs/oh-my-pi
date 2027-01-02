@@ -40,6 +40,7 @@ async function runLaunch(dir: TempDir, adapter: string, dsn: string, pick: strin
 	await Bun.write(dsnFile, `${dsn}\n`);
 	const script = `
 		import { SQL } from "bun";
+		import { openTestStoreClient } from ${JSON.stringify(path.join(import.meta.dir, "../helpers/sql-session-storage.ts"))};
 		import { parseArgs } from ${JSON.stringify(path.join(sourceDir, "cli/args.ts"))};
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { Settings } from ${JSON.stringify(path.join(sourceDir, "config/settings.ts"))};
@@ -66,7 +67,7 @@ async function runLaunch(dir: TempDir, adapter: string, dsn: string, pick: strin
 			{ type: "message", id: "m1", parentId: null, timestamp: "2026-11-19T00:00:00.000Z",
 				message: { role: "user", content: text, timestamp: 1 } },
 		].map(row => JSON.stringify(row)).join("\\n") + "\\n";
-		const writer = await SqlSessionStorage.create({ client: new SQL(dsn), claims: false });
+		const writer = await SqlSessionStorage.create({ client: openTestStoreClient(dsn), claims: false });
 		await writer.writeText(fileOf(1, PICKED), transcript(PICKED, "the one picked"));
 		await writer.drain();
 		await Bun.sleep(50);
@@ -99,10 +100,10 @@ async function runLaunch(dir: TempDir, adapter: string, dsn: string, pick: strin
 					observation.rowsRecent = await rows(RECENT);
 					observation.rowsPicked = await rows(PICKED);
 					// Another holder: a store of its own, as a second process holds one, claiming without a wait.
-					const other = await SqlSessionStorage.create({ client: new SQL(dsn), claims: true });
+					const other = await SqlSessionStorage.create({ client: openTestStoreClient(dsn), claims: true });
 					const release = await other.acquireSessionClaim(RECENT, fileOf(2, RECENT));
 					observation.otherClaimsRecent = typeof release === "function";
-					const reader = await SqlSessionStorage.create({ client: new SQL(dsn), claims: false });
+					const reader = await SqlSessionStorage.create({ client: openTestStoreClient(dsn), claims: false });
 					observation.recentContentKept = (await reader.readText(fileOf(2, RECENT))) === transcript(RECENT, "the most recent");
 					release?.();
 					await other.drain();

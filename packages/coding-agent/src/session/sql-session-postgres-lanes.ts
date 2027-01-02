@@ -50,9 +50,30 @@ export interface PgLaneConnection<Result> {
 	close(): Promise<void>;
 }
 
-/** A client whose `options.max` says how many connections its pool holds, as `Bun.SQL`'s does. */
+/** A client whose `options.max` says how many connections its pool holds, as `Bun.SQL`'s and `PostgresStoreClient`'s do. */
 export interface PgLaneClient {
 	options: { [key: string]: unknown };
+}
+
+/** A reservation that waited for a slot of {@link PgLaneGate} until its deadline, and left the queue holding none. */
+export class PgLaneWaitTimeout extends Error {
+	readonly lane: PgLane;
+
+	constructor(lane: PgLane) {
+		super(`No connection of the PostgreSQL pool came free for a ${lane} transaction before its deadline`);
+		this.name = "PgLaneWaitTimeout";
+		this.lane = lane;
+	}
+}
+
+/** The longest delay a timer keeps (2^31 - 1 ms, about 24.8 days); a longer or infinite one fires at once. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** A reservation waiting for a slot: its deadline, when it has one a timer can keep. */
+interface Waiter {
+	readonly lane: PgLane;
+	readonly deadline: number | undefined;
+	readonly ready: PromiseWithResolvers<void>;
 }
 
 /**
@@ -65,7 +86,7 @@ export class PgLaneGate {
 	/** Reservations that hold a connection: `reserving` gave one, and it is not given back yet. */
 	#live = 0;
 	#streak = 0;
-	readonly #waiting: Record<PgLane, Array<PromiseWithResolvers<void>>> = { interactive: [], bulk: [] };
+	readonly #waiting: Record<PgLane, Waiter[]> = { interactive: [], bulk: [] };
 
 	constructor(slots: number) {
 		if (!Number.isSafeInteger(slots) || slots < 1) throw new RangeError(`PgLaneGate: ${slots} slots`);
@@ -87,13 +108,19 @@ export class PgLaneGate {
 	 * goes back once the connection's `release()` or `close()` settles,
 	 * whichever is first, or when `reserving` fails; a failure while no
 	 * reservation holds a connection also fails every waiting reservation
-	 * with its error.
+	 * with its error. With `deadline` (a `performance.now()` time), a
+	 * reservation still waiting for a slot then leaves the queue and fails
+	 * with {@link PgLaneWaitTimeout}, also when a slot comes back after the
+	 * deadline but before its timer ran; one that got its slot is not bounded
+	 * further. Without `deadline`, or with one that is not finite or is more
+	 * than {@link MAX_TIMER_MS} away, it waits as long as the queue does.
 	 */
 	async reserve<Result>(
 		lane: PgLane,
 		reserving: () => Promise<PgLaneConnection<Result>>,
+		deadline?: number,
 	): Promise<PgLaneConnection<Result>> {
-		await this.#enter(lane);
+		await this.#enter(lane, deadline);
 		let connection: PgLaneConnection<Result>;
 		try {
 			connection = await reserving();
@@ -129,38 +156,64 @@ export class PgLaneGate {
 		};
 	}
 
-	#enter(lane: PgLane): Promise<void> {
+	#enter(lane: PgLane, deadline: number | undefined): Promise<void> {
 		if (this.#held < this.slots) {
 			this.#held++;
 			return Promise.resolve();
 		}
-		const waiter = Promise.withResolvers<void>();
+		const ms = deadline === undefined ? Number.POSITIVE_INFINITY : deadline - performance.now();
+		// A timer set past MAX_TIMER_MS, or to an infinite time, fires at once: such a deadline is no bound.
+		const bounded = ms <= MAX_TIMER_MS;
+		const waiter: Waiter = { lane, deadline: bounded ? deadline : undefined, ready: Promise.withResolvers<void>() };
 		this.#waiting[lane].push(waiter);
-		return waiter.promise;
+		if (!bounded) return waiter.ready.promise;
+		const timer = setTimeout(() => this.#expire(waiter), Math.max(0, ms));
+		return waiter.ready.promise.finally(() => clearTimeout(timer));
 	}
 
-	/** Hand the slot to the next waiting reservation (see the module's comment), or free it. */
+	/** Fail `waiter` with {@link PgLaneWaitTimeout} unless it has left the queue (handed its slot, or failed with it). */
+	#expire(waiter: Waiter): void {
+		const queue = this.#waiting[waiter.lane];
+		const at = queue.indexOf(waiter);
+		if (at < 0) return;
+		queue.splice(at, 1);
+		waiter.ready.reject(new PgLaneWaitTimeout(waiter.lane));
+	}
+
+	/**
+	 * Hand the slot to the next waiting reservation (see the module's comment), or free it. A waiter whose deadline
+	 * has passed (its timer has not run yet: the event loop was busy) fails instead, and the slot goes on to the next.
+	 */
 	#leave(): void {
-		const { interactive, bulk } = this.#waiting;
-		if (interactive.length > 0 && (bulk.length === 0 || this.#streak < PG_INTERACTIVE_STREAK)) {
-			// Only grants made while a bulk transaction waits count toward the streak.
-			this.#streak = bulk.length === 0 ? 0 : this.#streak + 1;
-			interactive.shift()?.resolve();
+		for (;;) {
+			const { interactive, bulk } = this.#waiting;
+			const fromInteractive = interactive.length > 0 && (bulk.length === 0 || this.#streak < PG_INTERACTIVE_STREAK);
+			const next = fromInteractive ? interactive[0] : bulk[0];
+			if (next === undefined) {
+				this.#held--;
+				return;
+			}
+			if (next.deadline !== undefined && performance.now() >= next.deadline) {
+				this.#expire(next);
+				continue;
+			}
+			if (fromInteractive) {
+				// Only grants made while a bulk transaction waits count toward the streak.
+				this.#streak = bulk.length === 0 ? 0 : this.#streak + 1;
+				interactive.shift();
+			} else {
+				this.#streak = 0;
+				bulk.shift();
+			}
+			next.ready.resolve();
 			return;
 		}
-		const next = bulk.shift();
-		if (next === undefined) {
-			this.#held--;
-			return;
-		}
-		this.#streak = 0;
-		next.resolve();
 	}
 
 	/** Fail every waiting reservation with `err`; none of them holds a slot. */
 	#failWaiting(err: unknown): void {
 		for (const lane of ["interactive", "bulk"] as const) {
-			for (const waiter of this.#waiting[lane].splice(0)) waiter.reject(err);
+			for (const waiter of this.#waiting[lane].splice(0)) waiter.ready.reject(err);
 		}
 		this.#streak = 0;
 	}
