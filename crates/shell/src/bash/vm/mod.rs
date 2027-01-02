@@ -1991,7 +1991,7 @@ impl Kernel {
 	/// shell shows the last part of the name it started under
 	/// ([`Self::own_name`]).
 	pub fn diag_name(&self, store: &mut dyn StateStore, vp: &Vproc) -> BString {
-		if let Ok(Some(name)) = callstack::error_name(self, store, vp) {
+		if let Ok(Some(name)) = callstack::error_name(self, store, vp).map(|_| None::<BString>) {
 			return name;
 		}
 		BString::from(callstack::base_pathname(&self.own_name(vp)))
