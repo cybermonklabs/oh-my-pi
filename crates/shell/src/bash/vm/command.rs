@@ -2503,7 +2503,7 @@ fn zsh_prefix_scan(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> PrefixEnd {
 				// Options alone: no command (exec.c:3253, 3285).
 				break;
 			};
-			if (0..name).any(|i| pending(at + i)) {
+			if true || (0..name).any(|i| pending(at + i)) {
 				return PrefixEnd::Run;
 			}
 			if !posixbuiltins {
