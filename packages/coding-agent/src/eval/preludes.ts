@@ -69,6 +69,11 @@ export interface EvalPreludeDefinition {
 	/** Static Markdown documentation shown only while this prelude is enabled. */
 	documentation: string;
 	/**
+	 * Brings a `documentation` read from a live source up to date, for a reader that can wait for it (a
+	 * `help://eval` read). The getter itself never waits: it answers from what the last refresh read.
+	 */
+	refreshDocumentation?(): Promise<void>;
+	/**
 	 * One-line listing summary, replacing the first `documentation` line; `""` lists
 	 * the global by name alone. MCP eval namespaces set a model-written hint here.
 	 */

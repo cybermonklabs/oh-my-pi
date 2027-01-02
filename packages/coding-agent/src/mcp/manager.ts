@@ -354,10 +354,15 @@ export interface MCPManagerApi {
 	addToolsChangedListener(listener: () => void): () => void;
 	/** Subscribe to every server notification frame; returns an unsubscribe fn. */
 	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void;
-	/** Names of currently connected servers. */
+	/** Names of currently connected servers. On a subagent worker it holds the thread until main answers. */
 	getConnectedServers(): string[];
-	/** Cached resources/templates of one server. */
+	/** Cached resources/templates of one server. On a subagent worker it holds the thread until main answers. */
 	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined;
+	/**
+	 * Every connected server's cached catalog, in {@link getConnectedServers} order, read at one moment. For code
+	 * inside a turn: on a subagent worker it does not hold the thread while main's event loop is busy.
+	 */
+	getResourceCatalogsAsync(): Promise<MCPResourceCatalog[]>;
 	/** Wait until one server's resource catalog is loaded. */
 	ensureServerResources(name: string): Promise<void>;
 	/** Wait for in-flight connection attempts. */
@@ -396,6 +401,16 @@ export interface MCPManagerApi {
 	 * {@link refreshServerInstructions} keeps, without a blocking call to main.
 	 */
 	isServerDormant(name: string): boolean;
+}
+
+/**
+ * One connected server's cached catalog ({@link MCPManagerApi.getResourceCatalogsAsync}). Plain data (crosses worker
+ * threads).
+ */
+export interface MCPResourceCatalog {
+	name: string;
+	resources: MCPResource[];
+	templates: MCPResourceTemplate[];
 }
 
 /** Where a server in {@link MCPManagerApi.listServers} comes from. */
@@ -2899,6 +2914,14 @@ export class MCPManager implements MCPManagerApi {
 
 		this.#onPromptsChanged?.(name);
 		this.#emitCatalogChange({ serverName: name, kind: "prompts" });
+	}
+
+	/** Reads {@link getConnectedServers} and their {@link getServerResources} here, so it never waits. */
+	async getResourceCatalogsAsync(): Promise<MCPResourceCatalog[]> {
+		return this.getConnectedServers().flatMap(name => {
+			const catalog = this.getServerResources(name);
+			return catalog ? [{ name, ...catalog }] : [];
+		});
 	}
 
 	/**
