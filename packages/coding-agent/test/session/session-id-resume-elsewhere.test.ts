@@ -3,10 +3,12 @@
  * that continues X (it holds W) and a `current.jsonl` of another session; a third project's directory holds an
  * unrelated session. `--resume X` and `--resume <first 8 characters of X>`, each with `OMP_SESSION_EXCLUSIVE` unset and
  * `1`, answer not found and write nothing. Each reads the id table once, by its index: an equality on `session_id` for
- * the whole id, a range for the prefix. The predicate is read in the statements the store sends and, on PostgreSQL, in
- * the server's `pg_stat_statements`. Each PostgreSQL reader uses a fresh login role, so only its own statements
- * count even when another client uses the same database. If the server evicts statistics while the lookup runs,
- * only the server-side count is unavailable; the client recorder still asserts the predicate and count.
+ * the whole id, a range for the prefix. The predicate is read in the statements the store sends and, on PostgreSQL
+ * when `OMP_TEST_SQL_POSTGRES_ADMIN_URL` is set and its server preloads `pg_stat_statements`, in the server's
+ * `pg_stat_statements`. There each reader uses a fresh login role, which the admin makes, so only its own statements
+ * count even when another client uses the same database. Without that admin URL or preload, or if the server evicts
+ * statistics while the lookup runs, only the server-side count is unavailable; the client recorder still asserts the
+ * predicate and count.
  * No header or slice outside the role's own directory is read: the table names none for the requested key.
  * SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
  */
@@ -23,8 +25,14 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	dropRoleOnDispose,
+	openPostgresAdmin,
+	POSTGRES_ADMIN_URL,
+	type PostgresAdmin,
+} from "../helpers/postgres-admin";
 import { useAgentDir } from "../helpers/settings-test-state";
-import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
+import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 const X = "0a1b2c3d-6666-7000-8000-0000000000a1";
 const Y = "0e2f3a4b-7777-7000-8000-0000000000b2";
@@ -41,12 +49,15 @@ interface ServerStatement {
 	calls: number;
 }
 
-/** The statements on an id table in `db`'s database (PostgreSQL), by `queryid`, from `pg_stat_statements`. */
-async function idTableStatements(db: LeaseDb, role: string): Promise<Map<string, ServerStatement>> {
-	const rows = await db.sql(
+/**
+ * The statements on an id table in `admin`'s database (PostgreSQL), by `queryid`, from `pg_stat_statements`: the
+ * admin, a superuser, reads every login's.
+ */
+async function idTableStatements(admin: PostgresAdmin, role: string): Promise<Map<string, ServerStatement>> {
+	const rows: Array<Record<string, unknown>> = await admin.unsafe(
 		"SELECT queryid::text AS id, query, calls FROM pg_stat_statements " +
 			"WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) " +
-			"AND userid = (SELECT oid FROM pg_roles WHERE rolname = @1)",
+			"AND userid = (SELECT oid FROM pg_roles WHERE rolname = $1)",
 		[role],
 	);
 	const statements = new Map<string, ServerStatement>();
@@ -60,8 +71,8 @@ async function idTableStatements(db: LeaseDb, role: string): Promise<Map<string,
 }
 
 /** How many times `pg_stat_statements` evicted entries to make room, from `pg_stat_statements_info`. */
-async function deallocations(db: LeaseDb): Promise<number> {
-	const [row] = await db.sql("SELECT dealloc FROM pg_stat_statements_info");
+async function deallocations(admin: PostgresAdmin): Promise<number> {
+	const [row] = await admin.unsafe("SELECT dealloc FROM pg_stat_statements_info");
 	return Number(row?.dealloc);
 }
 
@@ -100,6 +111,27 @@ const backends = [
 	{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 ] as const;
 
+/**
+ * A connection as `OMP_TEST_SQL_POSTGRES_ADMIN_URL`'s login, for PostgreSQL when that URL is set and its server
+ * preloads `pg_stat_statements`: it makes the extension and the reader's role (the store's login may have no
+ * CREATEROLE) and reads every login's statements. Otherwise undefined: the store's login reads, and only the client
+ * recorder counts the statements. Asked in each case, so an unreachable admin server fails no SQLite case.
+ */
+async function statementStatsAdmin(kind: string): Promise<PostgresAdmin | undefined> {
+	if (kind !== "postgres" || POSTGRES_ADMIN_URL === undefined) return undefined;
+	const admin = openPostgresAdmin();
+	let preloaded = false;
+	try {
+		const [row] = await admin.unsafe("SELECT pg_catalog.current_setting('shared_preload_libraries') AS libraries");
+		preloaded = String(row?.libraries)
+			.split(",")
+			.some(library => library.trim() === "pg_stat_statements");
+	} finally {
+		if (!preloaded) await admin.end();
+	}
+	return preloaded ? admin : undefined;
+}
+
 for (const backend of backends) {
 	describe.skipIf(!backend.url)(`--resume of a replaced file in another project's directory (${backend.kind})`, () => {
 		let cleanup: AsyncDisposableStack;
@@ -124,17 +156,20 @@ for (const backend of backends) {
 		for (const key of ["whole", "prefix"] as const) {
 			for (const exclusive of [undefined, "1"] as const) {
 				it(`answers not found for the ${key} id with OMP_SESSION_EXCLUSIVE=${exclusive ?? "unset"}`, async () => {
+					await using admin = await statementStatsAdmin(backend.kind);
+					// Disposed before the admin's connection ends: it drops the reader's role, even if the store's
+					// dispose in the finally throws.
+					await using drops = new AsyncDisposableStack();
 					const db = await openLeaseDb(backend.kind, backend.url ?? "");
 					const role = `m2b_statement_${crypto.randomUUID().replaceAll("-", "")}`;
-					let madeRole = false;
 					try {
-						if (db.adapter === "postgres") await db.sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+						await admin?.unsafe("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
 						const writer = await db.open({ claims: false });
 						let readerDsn: string | undefined;
-						if (db.adapter === "postgres") {
+						if (admin) {
 							const secret = crypto.randomUUID();
-							await db.sql(`CREATE ROLE ${role} LOGIN PASSWORD '${secret}'`);
-							madeRole = true;
+							await admin.unsafe(`CREATE ROLE ${role} LOGIN PASSWORD '${secret}'`);
+							dropRoleOnDispose(drops, admin, role);
 							await db.sql(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${role}`);
 							const readerUrl = new URL(db.dsn);
 							readerUrl.username = role;
@@ -180,8 +215,8 @@ for (const backend of backends) {
 						statements.length = 0;
 						// `dealloc` is read before the first read of the statements and after the second, so it counts
 						// every eviction between them.
-						const deallocBefore = db.adapter === "postgres" ? await deallocations(db) : undefined;
-						const serverBefore = db.adapter === "postgres" ? await idTableStatements(db, role) : undefined;
+						const deallocBefore = admin ? await deallocations(admin) : undefined;
+						const serverBefore = admin ? await idTableStatements(admin, role) : undefined;
 						if (exclusive) process.env.OMP_SESSION_EXCLUSIVE = exclusive;
 						else delete process.env.OMP_SESSION_EXCLUSIVE;
 						const arg = key === "whole" ? X : X.slice(0, 8);
@@ -194,8 +229,12 @@ for (const backend of backends) {
 							(error: unknown) => String(error),
 						);
 						const idStatements = statements.filter(query => query.includes(`${db.table}_ids`));
-						const serverAfter = serverBefore === undefined ? undefined : await idTableStatements(db, role);
-						const deallocAfter = serverBefore === undefined ? undefined : await deallocations(db);
+						const serverAfter =
+							admin === undefined || serverBefore === undefined
+								? undefined
+								: await idTableStatements(admin, role);
+						const deallocAfter =
+							admin === undefined || serverBefore === undefined ? undefined : await deallocations(admin);
 						const evicted = deallocAfter !== deallocBefore;
 						// What ran on the server between the two reads of `pg_stat_statements`, when no eviction came
 						// between them.
@@ -229,6 +268,15 @@ for (const backend of backends) {
 								`server-side count not measured: pg_stat_statements evicted entries (dealloc ${deallocBefore} to ${deallocAfter})`,
 							);
 						}
+						if (db.adapter === "postgres" && admin === undefined) {
+							console.log(
+								"RESUME_ELSEWHERE",
+								backend.kind,
+								key,
+								exclusive ?? "unset",
+								"server-side count not measured: no admin URL, or its server does not preload pg_stat_statements",
+							);
+						}
 						expect(outcome).toContain("not found");
 						if (serverRan) {
 							expect(serverRan.map(statement => statement.calls)).toEqual([1]);
@@ -244,11 +292,6 @@ for (const backend of backends) {
 						expect((await db.paths()).sort()).toEqual(stored.map(([file]) => file).sort());
 					} finally {
 						await db[Symbol.asyncDispose]();
-						if (madeRole) {
-							await using admin = await openLeaseDb("postgres", backend.url ?? "");
-							await admin.sql(`DROP OWNED BY ${role}`);
-							await admin.sql(`DROP ROLE ${role}`);
-						}
 					}
 				});
 			}

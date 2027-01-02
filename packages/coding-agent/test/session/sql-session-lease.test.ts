@@ -30,6 +30,7 @@ import {
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { dropRoleOnDispose, giveLoginPassword, openPostgresAdmin, skipsWithoutAdmin } from "../helpers/postgres-admin";
 import { SQL } from "bun";
 import { dropSessionStoreTables, openTestStoreClient } from "../helpers/sql-session-storage";
 import {
@@ -3054,7 +3055,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			30_000,
 		);
 
-		it.skipIf(adapter !== "postgres")(
+		it.skipIf(
+			adapter !== "postgres" || skipsWithoutAdmin("sql-session-lease, as a login that owns none of the tables"),
+		)(
 			"opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -3064,7 +3067,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
 				// The owner makes the tables and the indexes from docs/session.md; the agent login
-				// gets CREATE on the schema and row DML on the five tables, nothing more.
+				// gets CREATE on the schema and row DML on the five tables, nothing more. The admin URL
+				// makes and drops the agent login: the owner, the store's login, may have no CREATEROLE.
+				await using admin = openPostgresAdmin();
+				// When the case ends, whatever failed, the admin drops what the agent login owns (an id table it made)
+				// and its grants, then the login, before the fixture drops the store's tables.
+				await using drops = new AsyncDisposableStack();
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, ` +
 						"title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
@@ -3081,13 +3089,20 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${parts}, ${blobs}, ${refs}, ${db.leaseTable} TO ${role}`,
 				]) {
-					await db.sql(statement);
+					if (statement.startsWith("CREATE ROLE ")) {
+						await admin.unsafe(statement);
+						dropRoleOnDispose(drops, admin, role);
+					} else {
+						await db.sql(statement);
+					}
 				}
 				const agentUrl = new URL(db.dsn);
 				agentUrl.username = role;
 				agentUrl.password = password;
 				const client = openTestStoreClient(agentUrl.toString());
 				try {
+					// A server that asks for a password (scram-sha-256 over TLS) asks the agent login for its URL's.
+					await giveLoginPassword(admin, role, agentUrl.toString());
 					const storage = await SqlSessionStorage.create({
 						client,
 						table: db.table,
@@ -3111,9 +3126,6 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					expect(await db.leases(ID)).toEqual([]);
 				} finally {
 					await client.end();
-					await dropSessionStoreTables({ unsafe: query => db.sql(query) }, db.table, db.leaseTable);
-					await db.sql(`REVOKE ALL ON SCHEMA public FROM ${role}`);
-					await db.sql(`DROP ROLE IF EXISTS ${role}`);
 				}
 			},
 			ROW_GUARD_MS,

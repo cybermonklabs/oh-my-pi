@@ -155,7 +155,10 @@ export interface LeaseDb extends AsyncDisposable {
 			load?: boolean;
 		},
 	): Promise<SqlSessionStorage>;
-	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
+	/**
+	 * Run `query` on the fixture's own client (the `adminUrl` login, when given); `@1`, `@2` … are the dialect's
+	 * placeholders.
+	 */
 	sql(query: string, values?: unknown[]): Promise<Array<Record<string, unknown>>>;
 	/** The stored content of `file` (row and parts), its `byte_len` and its title, or `undefined` when it has no row. */
 	row(file: string): Promise<{ content: string; byteLen: number; title: string | null } | undefined>;
@@ -192,14 +195,27 @@ export interface LeaseDb extends AsyncDisposable {
 export async function openLeaseDb(
 	adapter: SqlSessionStorageAdapter,
 	url: string,
-	{ durable = false, isolation }: { durable?: boolean; isolation?: MySqlTestIsolation } = {},
+	{
+		durable = false,
+		isolation,
+		adminUrl,
+	}: {
+		durable?: boolean;
+		isolation?: MySqlTestIsolation;
+		/**
+		 * A login of the same database that `sql` runs as, in place of `url`'s: the admin URL
+		 * (`OMP_TEST_SQL_POSTGRES_ADMIN_URL`) for a case whose own statements make a role, which the store's login may
+		 * not make. The stores still open on `url`.
+		 */
+		adminUrl?: string;
+	} = {},
 ): Promise<LeaseDb> {
 	await using acquired = new AsyncDisposableStack();
 	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
-	const admin = leaseClient(dsn, durable);
+	const admin = leaseClient(adminUrl ?? dsn, durable);
 	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");

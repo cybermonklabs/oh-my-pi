@@ -229,7 +229,11 @@ export async function openRvRig(
 				await client.end().catch(() => undefined);
 				await proxy.close();
 			} finally {
-				if (ownDb) await db[Symbol.asyncDispose]();
+				try {
+					await disarmRowCounter(db);
+				} finally {
+					if (ownDb) await db[Symbol.asyncDispose]();
+				}
 			}
 		},
 	};
@@ -247,11 +251,17 @@ export async function snapshotOf(db: LeaseDb, file: string): Promise<string> {
 	return JSON.stringify({ row, parts, ids, refs });
 }
 
+/** The stores {@link armRowCounter} armed: the first rig on one to close drops its counter. */
+const armed = new WeakSet<LeaseDb>();
+
 /**
  * Count every row write the store attempts on its tables, committed or not: a BEFORE ROW trigger on the session,
- * parts, id and reference tables calls `nextval` of a sequence, and a sequence does not roll back.
+ * parts, id and reference tables calls `nextval` of a sequence, and a sequence does not roll back. The function and
+ * the sequence are not tables, so the tables' drop leaves them: the rig drops them when it closes, a failed case too.
  */
 export async function armRowCounter(db: LeaseDb): Promise<void> {
+	// Before the first statement, so a failure partway through still drops what it made.
+	armed.add(db);
 	const seq = `${db.table}_rvseq`;
 	await db.sql(`CREATE SEQUENCE IF NOT EXISTS ${seq}`);
 	await db.sql(
@@ -262,6 +272,16 @@ export async function armRowCounter(db: LeaseDb): Promise<void> {
 		await db.sql(
 			`CREATE TRIGGER ${t}_rvtrig BEFORE INSERT OR UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION ${db.table}_rvcount()`,
 		);
+	}
+}
+
+/** Drop what {@link armRowCounter} made on `db`, if it armed it: the function with its triggers, and the sequence. */
+async function disarmRowCounter(db: LeaseDb): Promise<void> {
+	if (!armed.delete(db)) return;
+	try {
+		await db.sql(`DROP FUNCTION IF EXISTS ${db.table}_rvcount() CASCADE`);
+	} finally {
+		await db.sql(`DROP SEQUENCE IF EXISTS ${db.table}_rvseq`);
 	}
 }
 

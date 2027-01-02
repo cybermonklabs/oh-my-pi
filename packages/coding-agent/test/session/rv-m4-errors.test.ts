@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { dropRoleOnDispose, openPostgresAdmin, skipsWithoutAdmin } from "../helpers/postgres-admin";
 import { armRowCounter, openRvRig, type RvRig, rowWrites, snapshotOf } from "./rv-m4-helpers";
 import { reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
@@ -169,40 +170,49 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 		release2?.();
 	}, 60_000);
 
-	it("a read-only default the store honours, and a session value it overrides", async () => {
+	/** `it` for a case that makes a login, which only the admin URL may make; skipped without it. */
+	const test = it.skipIf(skipsWithoutAdmin("rv-m4-errors, the read-only default case"));
+	test("a read-only default the store honours, and a session value it overrides", async () => {
 		const role = `rv_ro_${process.pid}`;
-		const admin = new SQL(URL_ENV, { max: 1 });
-		await admin.unsafe(`CREATE ROLE ${role} LOGIN SUPERUSER`);
-		try {
-			const url = new URL(URL_ENV);
-			url.username = role;
-			{
-				await using rig = await openRvRig(url.href, { idleTimeout: 1 });
-				const s = await claimed(rig);
-				await armRowCounter(rig.db);
-				await admin.unsafe(`ALTER ROLE ${role} SET default_transaction_read_only = on`);
-				await Bun.sleep(2500);
-				const r = await outcome(rig, s.file, () => s.writer.append(line("read-only default")));
-				await admin.unsafe(`ALTER ROLE ${role} RESET default_transaction_read_only`);
-				print("read-only default (role)", r);
-			}
-			{
-				await using rig = await openRvRig(url.href);
-				const s = await claimed(rig);
-				await armRowCounter(rig.db);
-				await rig.client.unsafe("SET default_transaction_read_only = on");
-				const r = await outcome(rig, s.file, () => s.writer.append(line("session value")));
-				print("read-only session value over an off default", r);
-			}
-		} finally {
-			await admin.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => undefined);
-			await admin.end();
+		// A superuser login of its own, which only the admin URL may make; the case is skipped without it. When the
+		// case ends, whatever failed, the admin drops what the role made (the rig's row counter, a sequence and a
+		// trigger function) and the role.
+		await using admin = openPostgresAdmin();
+		await using drops = new AsyncDisposableStack();
+		const password = Bun.randomUUIDv7();
+		await admin.unsafe(`CREATE ROLE ${role} LOGIN SUPERUSER PASSWORD '${password}'`);
+		dropRoleOnDispose(drops, admin, role);
+		const url = new URL(URL_ENV);
+		url.username = role;
+		url.password = password;
+		{
+			await using rig = await openRvRig(url.href, { idleTimeout: 1 });
+			const s = await claimed(rig);
+			await armRowCounter(rig.db);
+			await admin.unsafe(`ALTER ROLE ${role} SET default_transaction_read_only = on`);
+			await Bun.sleep(2500);
+			const r = await outcome(rig, s.file, () => s.writer.append(line("read-only default")));
+			await admin.unsafe(`ALTER ROLE ${role} RESET default_transaction_read_only`);
+			print("read-only default (role)", r);
+		}
+		{
+			await using rig = await openRvRig(url.href);
+			const s = await claimed(rig);
+			await armRowCounter(rig.db);
+			await rig.client.unsafe("SET default_transaction_read_only = on");
+			const r = await outcome(rig, s.file, () => s.writer.append(line("session value")));
+			print("read-only session value over an off default", r);
 		}
 	}, 60_000);
 
 	it("a failing statement: a part the server refuses, alone and in a batch; a lease table the fence cannot read", async () => {
 		await using rig = await openRvRig(URL_ENV);
 		const s = await claimed(rig);
+		// The function is not a table, so the tables' drop leaves it: dropped with its trigger when the case ends.
+		await using refusal = new AsyncDisposableStack();
+		refusal.defer(async () => {
+			await rig.db.sql(`DROP FUNCTION IF EXISTS ${rig.db.table}_rvfail() CASCADE`);
+		});
 		await rig.db.sql(
 			`CREATE FUNCTION ${rig.db.table}_rvfail() RETURNS trigger LANGUAGE plpgsql AS $f$BEGIN IF NEW.content LIKE '%FAILME%' THEN RAISE EXCEPTION 'rv refuses this part' USING ERRCODE = 'P0001'; END IF; RETURN NEW; END$f$`,
 		);

@@ -211,16 +211,20 @@ export async function readStoredSessions(
 /**
  * Drop every table a store whose session table is `table` makes, and the
  * tables `extra` names (a lease table, a scratch table), so a case leaves none
- * behind in a shared PostgreSQL or MySQL database.
+ * behind in a shared PostgreSQL or MySQL database. Each drop runs even if one
+ * before it throws; the errors are thrown after the last.
  */
 export async function dropSessionStoreTables(
 	client: { unsafe(query: string): Promise<unknown> },
 	table: string,
 	...extra: string[]
 ): Promise<void> {
+	const failed: unknown[] = [];
 	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, table, ...extra]) {
-		await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
+		await client.unsafe(`DROP TABLE IF EXISTS ${name}`).catch((err: unknown) => failed.push(err));
 	}
+	if (failed.length === 1) throw failed[0];
+	if (failed.length > 1) throw new AggregateError(failed, `${failed.length} table drops failed`);
 }
 
 /**
