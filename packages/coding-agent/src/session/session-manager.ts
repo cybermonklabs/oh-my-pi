@@ -2681,6 +2681,8 @@ export class SessionManager {
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
+	/** Settles at the next {@link #notifyStoredEntries}; made only while a confirm waits for one ({@link #untilEntriesConfirmed}). */
+	#storedEntriesSignal: PromiseWithResolvers<void> | undefined;
 	/** Only a whole rewrite makes the file hold the entries as they are: one was edited in place since the last rewrite. */
 	#editsUnpublished = false;
 	#journal: Journal = {};
@@ -5022,8 +5024,14 @@ export class SessionManager {
 		}
 	}
 
-	/** Announce the withheld entries that storage has confirmed. An open atomic batch announces them itself, at its end. */
+	/**
+	 * Announce the withheld entries that storage has confirmed. An open atomic batch announces them itself, at its end.
+	 * Also wakes a confirm that waits for storage to confirm entries ({@link #untilEntriesConfirmed}).
+	 */
 	#notifyStoredEntries(): void {
+		const signal = this.#storedEntriesSignal;
+		this.#storedEntriesSignal = undefined;
+		signal?.resolve();
 		const withheld = this.#pendingDurabilityNotifications;
 		if (withheld.length === 0 || this.#atomicEntryBatch) return;
 		const durable = this.#durable;
@@ -10042,10 +10050,10 @@ export class SessionManager {
 	}
 
 	/**
-	 * Settle once storage confirmed the first `count` entries of the entry array of `generation`, or once `flushed`
-	 * settles, whichever comes first: a write queued after those entries is not waited for. Rejects when `flushed`
-	 * rejects first. Once the entries are confirmed, a later rejection of `flushed` is about a later write, which the
-	 * persistence log reports.
+	 * Settle once storage confirmed the first `count` entries of the entry array of `generation`, by an append or by a
+	 * whole write ({@link #notifyStoredEntries}), or once `flushed` settles, whichever comes first: a write queued after
+	 * those entries is not waited for. Rejects when `flushed` rejects first. Once the entries are confirmed, a later
+	 * rejection of `flushed` is about a later write, which the persistence log reports.
 	 */
 	async #untilEntriesConfirmed(flushed: Promise<void>, generation: number, count: number): Promise<void> {
 		const settled = flushed.then(() => true);
@@ -10055,7 +10063,8 @@ export class SessionManager {
 				settled.catch(() => undefined);
 				return;
 			}
-			if (await Promise.race([settled, ...this.#pendingAppendConfirmations])) return;
+			this.#storedEntriesSignal ??= Promise.withResolvers<void>();
+			if (await Promise.race([settled, this.#storedEntriesSignal.promise])) return;
 		}
 	}
 

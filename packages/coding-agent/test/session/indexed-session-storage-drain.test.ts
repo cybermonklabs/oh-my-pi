@@ -22,7 +22,7 @@ import { nextTurn, until } from "../helpers/refusing-session-stores";
 
 /**
  * An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for
- * `release()`. {@link hold} holds further paths, each with a release of its own.
+ * `release()`. {@link hold} holds the appends and whole writes of further paths, each with a release of its own.
  */
 class PathFailingBackend implements SessionStorageBackend {
 	failing: string | undefined;
@@ -48,7 +48,7 @@ class PathFailingBackend implements SessionStorageBackend {
 		this.#gate.resolve();
 	}
 
-	/** Hold the appends to `path` until the returned `release()`; `waiting()` counts those that wait now. */
+	/** Hold the appends and whole writes of `path` until the returned `release()`; `waiting()` counts those that wait now. */
 	hold(path: string): { waiting: () => number; release: () => void } {
 		const hold = { gate: Promise.withResolvers<void>(), waiting: 0 };
 		this.#holds.set(path, hold);
@@ -84,6 +84,8 @@ class PathFailingBackend implements SessionStorageBackend {
 	}
 
 	async writeFull(path: string, content: string): Promise<void> {
+		const held = this.#held(path);
+		if (held) await held;
 		this.#write(path);
 		this.files.set(path, content);
 	}
@@ -94,14 +96,20 @@ class PathFailingBackend implements SessionStorageBackend {
 			await this.#gate.promise;
 			this.holding--;
 		}
-		const hold = this.#holds.get(path);
-		if (hold) {
-			hold.waiting++;
-			await hold.gate.promise;
-			hold.waiting--;
-		}
+		const held = this.#held(path);
+		if (held) await held;
 		this.#write(path);
 		this.files.set(path, (this.files.get(path) ?? "") + line);
+	}
+
+	/** The wait of a write to `path` while {@link hold} holds it; `undefined` while it does not. */
+	#held(path: string): Promise<void> | undefined {
+		const hold = this.#holds.get(path);
+		if (!hold) return undefined;
+		hold.waiting++;
+		return hold.gate.promise.then(() => {
+			hold.waiting--;
+		});
 	}
 
 	updateSessionTitle(): Promise<void> {
@@ -780,34 +788,44 @@ describe("SessionManager.flushSyncThenConfirm", () => {
 		await session.close();
 	});
 
-	it("settles once the store holds the entries it was called with, while a later entry is still on the wire", async () => {
-		// If this regresses, the wait also covers what the session writes after the call, and a session that keeps
-		// writing (a running turn, its subagents' reports) can hold it for as long as it writes.
-		const { backend, session, stored, file } = await storedSession();
-		let hold = backend.hold(file);
-		session.appendMessage(assistant("the exit record"));
-		await until(() => hold.waiting() > 0, "the exit record reaching the store");
-		let settled = false;
-		const confirmed = session.flushSyncThenConfirm()?.then(() => {
-			settled = true;
-		});
-		session.appendMessage(assistant("a later report"));
-		hold.release();
-		hold = backend.hold(file);
-		try {
-			await until(() => settled || hold.waiting() > 0, "the later report reaching the store");
-			for (let turn = 0; turn < 20 && !settled; turn++) await nextTurn();
-			expect({
-				settled,
-				record: stored().includes("the exit record"),
-				report: stored().includes("a later report"),
-			}).toEqual({ settled: true, record: true, report: false });
-		} finally {
+	for (const by of ["an append", "the session's first whole write"] as const) {
+		it(`settles once ${by} stored the entries it was called with, while a later entry is still on the wire`, async () => {
+			// If this regresses, the wait also covers what the session writes after the call, and a session that keeps
+			// writing (a running turn, its subagents' reports) can hold it for as long as it writes.
+			const { backend, storage } = await indexedStore();
+			const session = SessionManager.create("/cwd", "/sessions/main", storage);
+			const file = session.getSessionFile() as string;
+			const stored = () => backend.files.get(file) ?? "";
+			session.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+			if (by === "an append") {
+				session.appendMessage(assistant("the first answer"));
+				await session.flush();
+			}
+			let hold = backend.hold(file);
+			session.appendMessage(assistant("the exit record"));
+			await until(() => hold.waiting() > 0, "the exit record reaching the store");
+			let settled = false;
+			const confirmed = session.flushSyncThenConfirm()?.then(() => {
+				settled = true;
+			});
+			session.appendMessage(assistant("a later report"));
 			hold.release();
-			await confirmed;
-		}
-		await session.close();
-	});
+			hold = backend.hold(file);
+			try {
+				await until(() => settled || hold.waiting() > 0, "the later report reaching the store");
+				for (let turn = 0; turn < 20 && !settled; turn++) await nextTurn();
+				expect({
+					settled,
+					record: stored().includes("the exit record"),
+					report: stored().includes("a later report"),
+				}).toEqual({ settled: true, record: true, report: false });
+			} finally {
+				hold.release();
+				await confirmed;
+			}
+			await session.close();
+		});
+	}
 
 	it("rejects when the store refused an entry it was called with, though the session recorded more since", async () => {
 		const { backend, session, file } = await storedSession();
