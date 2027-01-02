@@ -854,6 +854,25 @@ describe("keyed reads of the session listings", () => {
 		expect(await store.findTitles(["reindex"])).toEqual([{ path: file, title: "REINDEX THE TABLE" }]);
 	});
 
+	const mysql = LEASE_BACKENDS.find(({ adapter }) => adapter === "mysql")?.url;
+	// On MySQL and MariaDB a title column in a Turkish collation lower-cases I to a dotless i, and one in latin1 holds
+	// É in one byte, where the store counts bytes to keep every title that is not ASCII for the caller's own match.
+	// Start-up checks neither: each such title must still come back.
+	for (const [column, title] of [
+		["CHARACTER SET utf8mb4 COLLATE utf8mb4_turkish_ci", "REINDEX THE TABLE"],
+		["CHARACTER SET latin1 COLLATE latin1_bin", "RÉINDEX THE TABLE"],
+	] as const) {
+		it.skipIf(!mysql)(`findTitles finds ${JSON.stringify(title)} in a MySQL title column of ${column}`, async () => {
+			await using db = await openLeaseDb("mysql", mysql ?? "");
+			const store = await db.open({ claims: false });
+			const file = sessionPath(DIR, 1, sessionId(1));
+			await store.writeText(file, sessionText(sessionId(1), 1));
+			await db.sql(`ALTER TABLE ${db.table} MODIFY title TEXT ${column}`);
+			await db.sql(`UPDATE ${db.table} SET title = @1`, [title]);
+			expect(await store.findTitles(["reindex"])).toEqual([{ path: file, title }]);
+		});
+	}
+
 	// PRAGMA data_version moves only for another connection's commits.
 	it("an update of the whole list shows a rename by another store on the same SQLite connection", async () => {
 		const client = new SQL("sqlite::memory:");

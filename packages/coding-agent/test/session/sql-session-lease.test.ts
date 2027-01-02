@@ -32,7 +32,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { dropRoleOnDispose, giveLoginPassword, openPostgresAdmin, skipsWithoutAdmin } from "../helpers/postgres-admin";
 import { SQL } from "bun";
-import { dropSessionStoreTables, openTestStoreClient } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, mysqlStoreShapeAnswer, openTestStoreClient } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
 	gatedClient,
@@ -3964,12 +3964,9 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
 			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
-		// MySQL: the blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
-		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-			const table = String(values?.[0]);
-			if (table.endsWith("_ids")) return [{ name: "path" }];
-			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
-		}
+		// MySQL: the start-up table check, on the store's tables as docs/session.md gives them.
+		const shape = mysqlStoreShapeAnswer(sql, values);
+		if (shape) return shape;
 		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 		// The lease table's holder index exists, under the name the store gives it.
 		if (sql.startsWith("SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i")) return [{ oid: "1" }];
@@ -4037,10 +4034,22 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
 	// PostgreSQL: what this login may make of the id table, read before it would make any.
 	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
-	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
-	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
-	// MySQL: the id table's indexes led by session_id.
-	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
+	// MySQL: the start-up table check's reads: the temporary tables and settings of its connection, and the catalog.
+	/^SHOW CREATE TABLE \S+$/,
+	/^SHOW SESSION VARIABLES WHERE Variable_name IN \('[a-z_]+'(, '[a-z_]+')*\)$/,
+	/^SELECT TABLE_NAME AS name, TABLE_TYPE AS type, ENGINE AS engine FROM information_schema\.TABLES /,
+	/^SELECT TABLE_NAME AS tbl, COLUMN_NAME AS name, DATA_TYPE AS type, COLUMN_DEFAULT AS dflt, COLLATION_NAME AS coll, CHARACTER_SET_NAME AS cs, GENERATION_EXPRESSION AS gen FROM information_schema\.COLUMNS /,
+	/^SELECT TABLE_NAME AS tbl, INDEX_NAME AS name, SEQ_IN_INDEX AS seq, COLUMN_NAME AS col, SUB_PART AS sub_part FROM information_schema\.STATISTICS /,
+	/^SELECT CONSTRAINT_SCHEMA AS db, CONSTRAINT_NAME AS name, TABLE_NAME AS tbl, REFERENCED_TABLE_NAME AS ref, UPDATE_RULE AS on_update, DELETE_RULE AS on_delete, UNIQUE_CONSTRAINT_SCHEMA AS ref_db, DATABASE\(\) AS cur_db FROM information_schema\.REFERENTIAL_CONSTRAINTS /,
+	/^SELECT EVENT_OBJECT_TABLE AS tbl, TRIGGER_NAME AS name FROM information_schema\.TRIGGERS /,
+	/^SELECT NULL AS db, DATABASE\(\) AS cur_db FROM information_schema\.USER_PRIVILEGES /,
+	/^SELECT TABLE_NAME AS tbl, TABLE_SCHEMA AS db, DATABASE\(\) AS cur_db FROM information_schema\.TABLE_PRIVILEGES /,
+	// MySQL: the id table's indexes led by session_id, read on the same connection.
+	/^SELECT INDEX_NAME AS name, TABLE_NAME AS tbl FROM information_schema\.STATISTICS /,
+	// MySQL: statements that change no row and need one privilege each.
+	/^INSERT INTO \S+ \(session_id, holder, host, pid, acquired_at, heartbeat_at\) SELECT '', '', '', 0, 0, 0 FROM DUAL WHERE 1 = 0$/,
+	/^UPDATE \S+ SET acquired_at = 0, holder = '', host = '', pid = 0, heartbeat_at = 0 WHERE 1 = 0$/,
+	/^SELECT session_id, holder, host, pid, acquired_at, heartbeat_at FROM \S+ WHERE 1 = 0$/,
 	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,
 	/^DELETE FROM \S+ WHERE 1 = 0$/,
 	/^UPDATE \S+ SET (path = path|sha256 = sha256) WHERE 1 = 0$/,
