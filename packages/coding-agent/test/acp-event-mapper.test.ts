@@ -171,8 +171,8 @@ describe("ACP event mapper", () => {
 				update: {
 					sessionUpdate: "plan",
 					entries: [
-						{ content: "a", priority: "medium", status: "completed" },
-						{ content: "b", priority: "medium", status: "in_progress" },
+						{ content: "a", priority: "medium", status: "completed", _meta: { omp: { phase: "Work" } } },
+						{ content: "b", priority: "medium", status: "in_progress", _meta: { omp: { phase: "Work" } } },
 					],
 				},
 			},

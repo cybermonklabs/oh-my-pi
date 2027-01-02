@@ -17,7 +17,7 @@ import type { AgentSessionEvent } from "../../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
-import type { TodoStatus } from "../../tools/details/todo";
+import type { TodoPhase, TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
 interface MessageProgress {
@@ -29,6 +29,8 @@ export interface AcpEventMapperOptions {
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
+	/** The session's whole to-do list. A `plan` replaces the client's list, and a reminder names only the open tasks. */
+	getTodoPhases?: () => TodoPhase[];
 	resolveImageData?: (data: string, mimeType: string | undefined) => string;
 	/**
 	 * Session cwd. Tool call locations sent to ACP clients must be absolute
@@ -295,14 +297,8 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			}
 			return notifications;
 		}
-		case "todo_reminder": {
-			const entries = event.todos.map(todo => ({
-				content: todo.content,
-				priority: "medium" as const,
-				status: mapTodoStatus(todo.status),
-			}));
-			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries })];
-		}
+		case "todo_reminder":
+			return options.getTodoPhases ? [toSessionNotification(sessionId, toPlanUpdate(options.getTodoPhases()))] : [];
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
 		case "todo_updated":
@@ -526,6 +522,8 @@ function toPlanUpdate(phases: unknown[]): SessionUpdate {
 			content: todo.content,
 			priority: "medium" as const,
 			status: mapTodoStatus(todo.status),
+			// ACP's plan is flat, so the name of the task's phase rides beside the task.
+			...(todo.phase ? { _meta: { omp: { phase: todo.phase } } } : {}),
 		})),
 	};
 }
@@ -541,8 +539,8 @@ function extractTodoPhases(result: unknown): unknown {
 	return (details as { phases?: unknown }).phases;
 }
 
-function extractTodoEntries(phases: unknown[]): Array<{ content: string; status: TodoStatus }> {
-	const entries: Array<{ content: string; status: TodoStatus }> = [];
+function extractTodoEntries(phases: unknown[]): Array<{ content: string; status: TodoStatus; phase?: string }> {
+	const entries: Array<{ content: string; status: TodoStatus; phase?: string }> = [];
 	for (const phase of phases) {
 		if (typeof phase !== "object" || phase === null || !("tasks" in phase)) {
 			continue;
@@ -551,6 +549,7 @@ function extractTodoEntries(phases: unknown[]): Array<{ content: string; status:
 		if (!Array.isArray(tasks)) {
 			continue;
 		}
+		const name = (phase as { name?: unknown }).name;
 		for (const task of tasks) {
 			if (typeof task !== "object" || task === null || !("content" in task)) {
 				continue;
@@ -560,7 +559,11 @@ function extractTodoEntries(phases: unknown[]): Array<{ content: string; status:
 				continue;
 			}
 			const status = (task as { status?: TodoStatus }).status;
-			entries.push({ content, status: isTodoStatus(status) ? status : "pending" });
+			entries.push({
+				content,
+				status: isTodoStatus(status) ? status : "pending",
+				...(typeof name === "string" ? { phase: name } : {}),
+			});
 		}
 	}
 	return entries;
