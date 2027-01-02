@@ -20,7 +20,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 /** The serialized replay history a finished result keeps (`PERSISTED_HISTORY_BYTES`). */
-const PERSISTED_HISTORY_BYTES = 256 * 1024;
+const PERSISTED_HISTORY_BYTES = 64 * 1024;
 
 function makeSession(): ToolSession {
 	return {

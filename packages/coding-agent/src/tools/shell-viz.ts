@@ -8,6 +8,7 @@ import type {
 	ShellVizPreferences,
 	ShellVizPresentation,
 } from "@oh-my-pi/pi-wire";
+import { repeatedProgramVisitNs } from "./shell-commands";
 
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
@@ -53,8 +54,13 @@ export function restoreShellVisualization(snapshot: ShellTrace): Promise<ShellVi
 	return visualization;
 }
 
-/** Serialized bytes of replay history a persisted trace keeps, newest first; older records are evicted as the engine evicts them. */
-const PERSISTED_HISTORY_BYTES = 256 * 1024;
+/**
+ * Serialized bytes of replay history a persisted trace keeps: the newest whole records that fit, so a record that
+ * serializes past what is left ends the history there, as the engine evicts its oldest records. A settled bash
+ * result keeps its trace with its session entry, in memory and in the transcript, so each call holds up to this much
+ * beyond the output the model sees.
+ */
+const PERSISTED_HISTORY_BYTES = 64 * 1024;
 /** A trace whose script and units alone serialize past this is not persisted; a restored card then shows the plain command. */
 const PERSISTED_TRACE_BYTES = 1024 * 1024;
 
@@ -62,7 +68,8 @@ const PERSISTED_TRACE_BYTES = 1024 * 1024;
  * The snapshot a final bash result carries (session file, result event): the run's structure, states and timing,
  * without the values it expanded (argv, assignments, redirect targets, loop variables), which a command that
  * never printed them
- * must not leave behind, and with its replay history bounded to the newest records. A snapshot bound to a live
+ * must not leave behind, and with its replay history bounded to the newest records (and, when that cut evicts any, the
+ * longest evicted visit the Tape can show). A snapshot bound to a live
  * run stays bound, so a card that drew the run keeps presenting the run itself. Live progress frames are not routed
  * through here: they carry the full trace so live views can draw values while the run is going. The native syntax
  * archive and diagnostic text are not kept. Undefined when the structure alone is too large to persist, or when
@@ -97,10 +104,12 @@ export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 	}
 	let history: ShellTraceHistoryEvent[] | undefined;
 	let evicted = false;
+	let longestEvictedEnd: ShellTraceHistoryEvent | undefined;
 	if (trace.history) {
 		history = [];
 		let budget = PERSISTED_HISTORY_BYTES;
-		for (let index = trace.history.length - 1; index >= 0; index--) {
+		let index = trace.history.length - 1;
+		for (; index >= 0; index--) {
 			const entry = historyEventWithoutValues(trace.history[index]!);
 			if (!entry) continue;
 			budget -= Buffer.byteLength(JSON.stringify(entry));
@@ -111,6 +120,8 @@ export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 			history.push(entry);
 		}
 		history.reverse();
+		// Records `0..index` left the history: the Tape times a repeated program's visit only from its `CmdEnd`.
+		if (evicted) longestEvictedEnd = longestTapeVisit(trace, trace.history, index + 1);
 	}
 	// The spread keeps the live-run binding (`kVisualization`); serialization never sees it.
 	return {
@@ -118,10 +129,32 @@ export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 		units,
 		...(history ? { history } : {}),
 		...(evicted ? { historyTruncated: true } : {}),
+		...(longestEvictedEnd ? { longestEvictedEnd } : {}),
 		// A diagnostic names expanded values (a command name, a redirect path) even when the run sent stderr nowhere:
 		// only its code is kept.
 		...(trace.diags ? { diags: trace.diags.map(diag => ({ code: diag.code, message: "" })) } : {}),
 	};
+}
+
+/**
+ * The `CmdEnd` of the longest visit among `history[0..end)` that the Tape can show ({@link repeatedProgramVisitNs}),
+ * the later of equal ones, as the Tape reads the history.
+ */
+function longestTapeVisit(
+	trace: ShellTrace,
+	history: readonly ShellTraceHistoryEvent[],
+	end: number,
+): ShellTraceHistoryEvent | undefined {
+	let longest: ShellTraceHistoryEvent | undefined;
+	let longestNs = 0;
+	for (let index = 0; index < end; index++) {
+		const event = history[index]!;
+		const duration = repeatedProgramVisitNs(trace, event);
+		if (duration === undefined || duration < longestNs) continue;
+		longest = event;
+		longestNs = duration;
+	}
+	return longest;
 }
 
 /** Whether an unlocated unit's source is text of the script; source that is not UTF-8 cannot be checked. */
