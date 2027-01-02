@@ -715,6 +715,9 @@ export async function executeCancel(
 		// several jobs answers as soon as a kill of one.
 		const deadlineAt = Date.now() + KILL_SETTLE_MS;
 		const killOptions = { deadlineAt, signal: options.signal };
+		// A kill that reaches the agent through its registration (its own job row is gone or settled) ends the job of a
+		// later turn it runs as cancelled, not failed; that job tells the owner of its end, as it did when it failed.
+		const registrationKill = { ...killOptions, jobs: { by: "you", tellOwner: true } };
 		const outcomes: Array<Promise<CancelOutcome>> = [];
 		const killedJobs = new Set<string>();
 		for (const id of ids) {
@@ -723,7 +726,7 @@ export async function executeCancel(
 				// No job by this id (or it belongs to another agent): a budget-aborted
 				// keep-alive subagent lives on as a jobless registration long after its
 				// job row is reaped, so let cancel reach the agent registration too.
-				outcomes.push(cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL, killOptions));
+				outcomes.push(cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL, registrationKill));
 				continue;
 			}
 			if (existing.status !== "running") {
@@ -733,7 +736,7 @@ export async function executeCancel(
 				// registration kill before reporting the row as already done.
 				const status = existing.status;
 				outcomes.push(
-					cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL, killOptions).then(
+					cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL, registrationKill).then(
 						(regOutcome): CancelOutcome =>
 							regOutcome.status === "cancelled"
 								? regOutcome

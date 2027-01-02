@@ -23,7 +23,8 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { mockDiscovery, quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
-const workspace = useMockWorkspace("omp-agent-kill-answers-", "test/agent-kill-answers", { jobs: true });
+// The bus is reset with the registry: a bus kept from an earlier test looks recipients up in that test's registry.
+const workspace = useMockWorkspace("omp-agent-kill-answers-", "test/agent-kill-answers", { jobs: true, irc: true });
 
 /** Longest a kill may take to answer. A real clock: the claim under test is how long the caller waits. */
 const ANSWER_MS = 5_000;
@@ -537,6 +538,35 @@ describe("the parent of a killed subagent", () => {
 		expect(notices[0]).toContain("Background job Worker was cancelled by the host.");
 		expect(notices[0]).not.toContain("has completed");
 		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+	}, 30_000);
+
+	it("sees the job of a later turn end cancelled, told once, when a proc kill reaches the agent past its own job", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", "Reply.");
+		await host.root.asyncJobManager?.waitForAll();
+		const root = host.root;
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("completed");
+		// A message wakes the idle agent: its turn runs as a job of its own, and runs the stuck tool.
+		const wake = await root.getToolByName("write")!.execute("wake", { path: "agent://Worker", content: STUCK_TASK });
+		expect(JSON.stringify(wake.content)).not.toContain("Failed");
+		await host.stuck.started;
+		const turn = root.asyncJobManager?.getRunningJobs().find(job => job.agentId === "Worker");
+		if (!turn) throw new Error("The woken agent's turn runs no job");
+		expect(turn.id).not.toBe("Worker");
+		const parent = root.messages.length;
+
+		expect(await host.kill("Worker")).not.toBe("no answer");
+
+		expect(root.asyncJobManager?.getJob(turn.id)?.status).toBe("cancelled");
+		host.stuck.finish();
+		await closed(host, "Worker");
+		await until(() => jobNotices(root, parent).length > 0);
+		await pastDeliveryWindow();
+		const notices = jobNotices(root, parent);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(`Background job ${turn.id} was cancelled by you.`);
+		expect(notices[0]).not.toContain("has completed");
+		expect(root.asyncJobManager?.getJob(turn.id)?.status).toBe("cancelled");
 	}, 30_000);
 });
 
