@@ -2795,8 +2795,7 @@ export class SessionManager {
 	 * Made by {@link seal}, and resolved, with what storage holds of the entries then, when the last {@link close}
 	 * running ends once sealed, also one that began before the seal: after the seal a close is the only writer of the
 	 * entries. An {@link ensureOnDisk} that finds them unstored once sealed waits for it. The end of the entries
-	 * ({@link releaseRetainedEntries}) resolves it too, with nothing stored, where no such close came first, and so
-	 * does a stop under `OMP_SESSION_EXCLUSIVE=1`, after which nothing writes them.
+	 * ({@link releaseRetainedEntries}) resolves it too, with nothing stored, where no such close came first.
 	 */
 	#sealedClose: PromiseWithResolvers<SealedCloseOutcome> | undefined;
 	/** Calls of {@link close} now running (see {@link #sealedClose}). */
@@ -4081,8 +4080,6 @@ export class SessionManager {
 			dropped: false,
 		};
 		this.seal();
-		// Nothing writes the entries after the stop: a wait for the close that follows the seal ends here.
-		this.#sealedClose?.resolve(this.#sealedCloseOutcome());
 		void (async () => {
 			try {
 				const lookup =
@@ -9654,7 +9651,8 @@ export class SessionManager {
 	 * rewrite): it resolves or rejects as the last close to end after the
 	 * seal left them, also over a failure latched before the seal (see
 	 * {@link #sealedClose}). Every caller of {@link seal} closes the session
-	 * or releases its entries next.
+	 * or releases its entries next; a stop under `OMP_SESSION_EXCLUSIVE=1`
+	 * ends the process.
 	 */
 	async ensureOnDisk(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
@@ -9719,16 +9717,14 @@ export class SessionManager {
 	/**
 	 * Wait for the last close to end after the seal ({@link #sealedClose}) and resolve when it left the entries stored
 	 * by `stored`; else reject with what that close rejected with, `earlier` (a failure the close could have settled),
-	 * the latched failure, or an error that says so. A session stopped under `OMP_SESSION_EXCLUSIVE=1` writes nothing
-	 * more: its stop reports it, also when it comes during the wait.
+	 * the latched failure, or an error that says so. A session stopped under `OMP_SESSION_EXCLUSIVE=1` has no such
+	 * close: its stop reports it.
 	 */
 	async #awaitSealedClose(stored: (outcome: SealedCloseOutcome) => boolean, earlier?: unknown): Promise<void> {
 		if (this.#exclusiveStop) return await this.#rejectIfStopLeftEntriesUnsaved();
 		const sealed = this.#sealedClose;
 		if (!sealed) return;
 		const outcome = await sealed.promise;
-		// A stop under OMP_SESSION_EXCLUSIVE=1 during the wait reports what it left unsaved.
-		if (this.#exclusiveStop) return await this.#rejectIfStopLeftEntriesUnsaved();
 		if (stored(outcome)) return;
 		throw (
 			outcome.failure?.error ??
