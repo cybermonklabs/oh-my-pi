@@ -179,6 +179,56 @@ EOF
 	echo "BUN $row $unit exit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exit"))' "$SC/res/$safe.json") (${#files[@]} files, one per process)"
 }
 
+# Repeats (the repeat branch of the test tool): .github/sami/repeat-files.txt of the tool checkout, when it lists
+# files, turns small, native, ca and sql into reruns of those files alone (outside sami-checks, so sc.py selftest,
+# whose tool directory holds only sami-checks, never meets it). Each line is `<row> <unit> <dir> <flags> <file>`,
+# tab-separated (flags space-separated, `-` for none; the file as perfile names it, `./` and relative to DIR). Each
+# file runs REPEATS times, each time in a `bun test` process of its own; ts-ca's files are dealt over the shards by
+# their index among the ts-ca lines. The parts' reports are the result: the summary's units read UNKNOWN.
+repeat_list=$GITHUB_WORKSPACE/tool/.github/sami/repeat-files.txt
+repeats=3
+repeat_mode() { # <mode> [shard]
+	local want=$1 shard=${2:-} row unit dir fl file i=0 j=0 n r part safe flags
+	case $want in small) want=ts-small ;; native) want=ts-native ;; ca) want=ts-ca ;; sql) want=ts-sql ;; *) return 0 ;; esac
+	n=$(awk -F'\t' 'NF >= 5' "$repeat_list" | wc -l)
+	mkdir -p "$SC/parts"
+	while IFS=$'\t' read -r row unit dir fl file; do
+		[ -n "$file" ] || continue
+		i=$((i + 1))
+		[ "$row" = "$want" ] || continue
+		if [ "$row" = ts-ca ]; then
+			j=$((j + 1))
+			[ $(((j - 1) % SC_CA_SHARDS + 1)) = "$shard" ] || continue
+		fi
+		flags=()
+		[ "$fl" = - ] || read -r -a flags <<< "$fl"
+		echo "REPEAT $row $unit $file: $repeats times (line $i of $n)"
+		for ((r = 1; r <= repeats; r++)); do
+			part="$unit rep$r file $i/$n"
+			case $row in
+			ts-small)
+				one ts-small "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+			ts-native)
+				one ts-native "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+			ts-ca)
+				one ts-ca "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+			ts-sql)
+				one ts-sql "$part" "$dir" 3000 ${flags[@]+"${flags[@]}"} "$file" ;;
+			esac
+			safe=$(printf '%s' "$row-$part" | tr -c 'A-Za-z0-9_.-' '_')
+			mv "$SC/res/$safe.json" "$SC/parts/$safe.json"
+		done
+	done < "$repeat_list"
+}
+if [ -s "$repeat_list" ] && [ "$mode" != checkts ] && [ "$mode" != webmcp-probe ]; then
+	if [ "$mode" = sql ] && [ "${#sql_env[@]}" -eq 0 ]; then
+		echo "::error::OMP_TEST_SQL_MYSQL_URL is not set"
+		exit 1
+	fi
+	repeat_mode "$mode" "${2:-}"
+	exit 0
+fi
+
 case $mode in
 webmcp-probe)
 	# A diagnostic, not a unit: test/tools/browser-webmcp.test.ts against the runner's own
