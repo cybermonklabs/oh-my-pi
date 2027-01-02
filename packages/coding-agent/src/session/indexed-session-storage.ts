@@ -2968,7 +2968,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		// A retry answers its request's outcome before any preflight, the commit guard among them (CHAIN9 section 6).
-		if (options?.retry && this.#takesReceipts) {
+		if (options?.retry && this.#takesReceipts && (!options.commitGuard || options.commitGuard())) {
 			const prepared = prepare();
 			const body = prepared instanceof Promise ? await prepared : prepared;
 			let digest: string;
@@ -3113,8 +3113,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		const pinOwner = options?.pinOwner;
 		const digest = payloadDigest("move", src, dst, noReplace);
 		// A retry answers its request's outcome before the ENOENT and EEXIST preflights (CHAIN9 section 6).
-		if (options?.retry && this.#takesReceipts)
-			return this.#answerRetry(this.#retried(options.retry, "move", [src, dst], digest));
 		// Its tokens, the source's and the destination's (an empty slot too), are taken when the call is queued
 		// (CHAIN9 section 7; r6 section 13, 14:07Z).
 		const tokens = this.#takeTokens("move", [src, dst], pinOwner);
@@ -3141,6 +3139,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 			const dstPrevious = this.#index.get(dst);
 			if (noReplace && dstPrevious) throw eexist(dst);
+			if (options?.retry && this.#takesReceipts)
+				return this.#answerRetry(this.#retried(options.retry, "move", [src, dst], digest));
 			this.#index.delete(src);
 			this.#index.set(dst, { ...entry });
 			const dstFrame: IndexAppend = { mtimeMs: entry.mtimeMs, previous: dstPrevious, leaves: { ...entry } };
@@ -3260,18 +3260,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		const digest = payloadDigest("delete", sessionPath, prefix);
 		// A retry answers its request's outcome before the missing-session preflight (CHAIN9 section 6); its local
 		// cleanup ran with the call that got the outcome first, and runs again here only after a settle answered.
-		if (options?.retry && this.#takesReceipts) {
-			const entry = this.#retriedDelete(options.retry, sessionPath, digest);
-			const wasConclusive = entry.state !== "ambiguous" && entry.state !== "fresh";
-			const answer = await this.#answerRetry(entry);
-			if (wasConclusive)
-				return { journal: { outcome: answer.outcome, result: answer.result }, handle: entry.handle };
-			return {
-				journal: { outcome: answer.outcome, result: answer.result },
-				handle: entry.handle,
-				...(await this.#deleteCleanup(sessionPath, artifactsDir, this.#deleteContent.get(entry), options)),
-			};
-		}
 		// The keys spelled under the session key's own stem, as the delete has always selected them (by the raw
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
 		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
@@ -3292,6 +3280,18 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (this.#takesReceipts) await this.#reconcileMarked(sessionPaths());
 			const sessionEntry = this.#index.get(sessionPath);
 			if (!sessionEntry) throw enoent(sessionPath);
+			if (options?.retry && this.#takesReceipts) {
+				const entry = this.#retriedDelete(options.retry, sessionPath, digest);
+				const wasConclusive = entry.state !== "ambiguous" && entry.state !== "fresh";
+				const answer = await this.#answerRetry(entry);
+				if (wasConclusive)
+					return { journal: { outcome: answer.outcome, result: answer.result }, handle: entry.handle };
+				return {
+					journal: { outcome: answer.outcome, result: answer.result },
+					handle: entry.handle,
+					...(await this.#deleteCleanup(sessionPath, artifactsDir, this.#deleteContent.get(entry), options)),
+				};
+			}
 			// Capture the transcript before removal. History/stats are purged once
 			// the transcript is gone (on a successful remove, or after a partial
 			// remove that already dropped the transcript), so a remove that failed
