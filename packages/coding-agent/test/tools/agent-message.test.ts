@@ -13,6 +13,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { sessionJsonl } from "../helpers/ucodingagen8";
 
 const received = new Map<string, IrcMessage[]>();
@@ -255,6 +256,228 @@ describe("write agent:// messaging", () => {
 			expect(result.content).toEqual([{ type: "text", text: "Queued for Older7 (was parked; revived)." }]);
 			expect(registry.get("Older7")?.sessionFile).toBe(parked.peerFile);
 			expect(parked.messages).toMatchObject([{ from: "Sender", to: "Older7", body: "report status" }]);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	/**
+	 * A root session `root.jsonl` of the main agent, its ended helper `root/<helperId>.jsonl`, and two more
+	 * transcripts, `root/Other.jsonl` and `root/Other/Deep.jsonl`, that only a scan of the whole tree registers.
+	 * `rootEntries` are the root's records, on disk and in the main session's memory.
+	 */
+	async function rootWithEndedHelper(
+		dir: TempDir,
+		rootEntries: Array<{ id: string; type: string; [key: string]: unknown }> = [],
+		helperId = "Helper",
+	) {
+		const rootFile = dir.join("root.jsonl");
+		const init = [
+			{ type: "session_init", id: "init", systemPrompt: ["test"], task: "earlier work", tools: ["read"] },
+		];
+		const parked = await coldParkedPeer(dir, helperId);
+		await Bun.write(rootFile, sessionJsonl("root-child-root", rootEntries));
+		await Bun.write(dir.join("root", "Other.jsonl"), sessionJsonl("root-child-other", init));
+		await Bun.write(dir.join("root", "Other", "Deep.jsonl"), sessionJsonl("root-child-deep", init));
+		registry.unregister("Main");
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null, sessionFile: rootFile });
+		const tool = new WriteTool({
+			...makeSession(),
+			cwd: dir.path(),
+			getSessionFile: () => rootFile,
+			sessionManager: { getEntries: () => rootEntries } as unknown as ToolSession["sessionManager"],
+		});
+		return { ...parked, tool };
+	}
+
+	it("finds the root session's ended helper by its own transcript, without reading the rest of the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, peerFile, messages } = await rootWithEndedHelper(dir);
+		try {
+			const result = await tool.execute("root-child", { path: "agent://Helper", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Queued for Helper (was parked; revived)." }]);
+			expect(registry.get("Helper")?.sessionFile).toBe(peerFile);
+			expect(messages).toMatchObject([{ from: "Main", to: "Helper", body: "go on" }]);
+			// No scan of the tree ran: the transcripts beside the helper's and under it stay unregistered.
+			expect(registry.get("Other")).toBeUndefined();
+			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	// On a case-sensitive filesystem (Linux) this is a control. On one that ignores case (macOS and Windows by
+	// default), `root/worker.jsonl` opens the live agent's `root/Worker.jsonl`: a lookup that trusted that open
+	// registered and revived a second agent on the same transcript, and the live agent got nothing.
+	it("delivers a message to a miscased name to the live agent of that name, with one ref on its transcript", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, peerFile, messages } = await rootWithEndedHelper(dir, [], "Worker");
+		const live: IrcMessage[] = [];
+		received.set("Worker", live);
+		registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "Main",
+			status: "running",
+			sessionFile: peerFile,
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					live.push(message);
+					return "injected";
+				},
+			} as AgentSession,
+		});
+		try {
+			const result = await tool.execute("miscased", { path: "agent://worker", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Delivered to Worker." }]);
+			expect(live).toMatchObject([{ from: "Main", to: "Worker", body: "go on" }]);
+			expect(messages).toEqual([]);
+			expect(registry.get("worker")).toBeUndefined();
+			expect(registry.list().filter(ref => ref.sessionFile?.toLowerCase() === peerFile.toLowerCase())).toHaveLength(
+				1,
+			);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	/** A live agent `id` of the root's tree that records the messages it takes, with its transcript under `root/`. */
+	async function liveTreeAgent(dir: TempDir, id: string, kind: "main" | "sub" = "sub") {
+		const sessionFile = kind === "main" ? dir.join("root.jsonl") : dir.join("root", `${id}.jsonl`);
+		if (kind === "sub") await Bun.write(sessionFile, sessionJsonl(`live-${id}`));
+		const messages: IrcMessage[] = [];
+		registry.unregister(id);
+		registry.register({
+			id,
+			displayName: id,
+			kind,
+			...(kind === "sub" ? { parentId: "Main" } : {}),
+			status: "running",
+			sessionFile,
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					messages.push(message);
+					return "injected";
+				},
+			} as AgentSession,
+		});
+		return messages;
+	}
+
+	it("delivers a miscased name to the one live agent it matches, without a scan of the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, messages } = await rootWithEndedHelper(dir);
+		const live = await liveTreeAgent(dir, "Worker");
+		try {
+			const result = await tool.execute("miscased-live", { path: "agent://worker", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Delivered to Worker." }]);
+			expect(live).toMatchObject([{ from: "Main", to: "Worker", body: "go on" }]);
+			expect(messages).toEqual([]);
+			// No scan of the tree ran: the transcripts only a scan registers stay unregistered.
+			expect(registry.get("Other")).toBeUndefined();
+			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	it("delivers a subagent's messages to main, MAIN and parent to the main session, without a scan of the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		await rootWithEndedHelper(dir);
+		const main = await liveTreeAgent(dir, "Main", "main");
+		await liveTreeAgent(dir, "Sender");
+		const tool = new WriteTool({
+			...makeSession({ senderId: "Sender" }),
+			cwd: dir.path(),
+			taskDepth: 1,
+			getSessionFile: () => dir.join("root", "Sender.jsonl"),
+		});
+		try {
+			for (const name of ["main", "MAIN", "parent"]) {
+				const result = await tool.execute(`to-${name}`, { path: `agent://${name}`, content: `via ${name}` });
+				expect(result.content).toEqual([{ type: "text", text: "Delivered to Main." }]);
+			}
+			expect(main.map(message => [message.from, message.to, message.body])).toEqual([
+				["Sender", "Main", "via main"],
+				["Sender", "Main", "via MAIN"],
+				["Sender", "Main", "via parent"],
+			]);
+			expect(registry.get("Other")).toBeUndefined();
+			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	// Only where `worker.jsonl` and `Worker.jsonl` are two files, as on Linux; where the filesystem ignores case the
+	// live agent's transcript takes the name, which the miscased test above covers.
+	it.skipIf(process.platform === "darwin" || process.platform === "win32")(
+		"leaves a miscased name to the stored transcript of exactly that name, not to the live agent it matches",
+		async () => {
+			using dir = TempDir.createSync("@omp-root-child-message-");
+			const { tool, peerFile, messages } = await rootWithEndedHelper(dir, [], "worker");
+			const live = await liveTreeAgent(dir, "Worker");
+			try {
+				const result = await tool.execute("exact-stored", { path: "agent://worker", content: "go on" });
+				expect(result.content).toEqual([{ type: "text", text: "Queued for worker (was parked; revived)." }]);
+				expect(registry.get("worker")?.sessionFile).toBe(peerFile);
+				expect(messages).toMatchObject([{ from: "Main", to: "worker", body: "go on" }]);
+				expect(live).toEqual([]);
+			} finally {
+				await AgentLifecycleManager.global().dispose();
+			}
+		},
+	);
+
+	it("leaves a Vibe child of the root session to the scan, which keeps it out of the roster", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const spawn = {
+			type: "custom",
+			id: "vibe-spawn",
+			customType: VIBE_LIFECYCLE_CUSTOM_TYPE,
+			data: {
+				version: VIBE_LIFECYCLE_VERSION,
+				action: "spawn",
+				id: "Helper",
+				ownerId: "Main",
+				parentSessionId: "root-child-root",
+				cli: "fast",
+				agent: "sonic",
+				childSessionFile: "Helper.jsonl",
+				createdAt: 1,
+			},
+		};
+		const { tool, messages } = await rootWithEndedHelper(dir, [spawn]);
+		try {
+			const result = await tool.execute("vibe-child", { path: "agent://Helper", content: "go on" });
+			expect(result.isError).toBeTrue();
+			expect(registry.get("Helper")).toBeUndefined();
+			expect(messages).toEqual([]);
+			// The scan ran instead: it registered the tree's other transcripts.
+			expect(registry.get("Other")).toBeDefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	it("revives a parked helper already registered in the caller's tree without scanning the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, peerFile, messages } = await rootWithEndedHelper(dir);
+		registry.register({
+			id: "Helper",
+			displayName: "Helper",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: peerFile,
+			status: "parked",
+		});
+		try {
+			const result = await tool.execute("registered", { path: "agent://Helper", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Queued for Helper (was parked; revived)." }]);
+			expect(messages).toMatchObject([{ from: "Main", to: "Helper", body: "go on" }]);
+			expect(registry.get("Other")).toBeUndefined();
 		} finally {
 			await AgentLifecycleManager.global().dispose();
 		}

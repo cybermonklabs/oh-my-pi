@@ -303,23 +303,16 @@ export async function requirePersistedRoster(
 			if (latch.settled) latches.delete(latchedRoot);
 		}
 	}
-	// Chain the scan body behind any other root's in-flight scan (same-root
-	// calls never reach here: they joined the latch above). The tail always
-	// stores a settled wrapper, so a failed scan settles it and the next root
-	// still proceeds.
+	// Chain the scan body behind any other scan queued on the registry (same-root
+	// roster calls never reach here: they joined the latch above).
 	const latch: PersistedRosterLatch = {
 		pending: undefined!,
 		settled: false,
 		owned: new Map(),
 		stems: storage ? artifactsTreeStems(stem) : [stem],
 	};
-	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
-	const scan = tail.then(() =>
+	const scan = queuePersistedScan(registry, () =>
 		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned, storage }),
-	);
-	taggedRegistry[kPersistedRosterScanTail] = scan.then(
-		() => {},
-		() => {},
 	);
 	latch.pending = scan.then(
 		() => {
@@ -346,6 +339,22 @@ export async function requirePersistedRoster(
 	return root;
 }
 
+/**
+ * Runs `body` once every scan already queued on `registry` has settled, and queues it before the scans after it.
+ * Besides the roster's own scans, a scan that hydrates history queues its registration here: it reads the same
+ * transcript heads, so of two scans of one tree the second finds them registered and reads only their tombstone keys.
+ * The tail always stores a settled wrapper, so a failed scan settles it and the next one still proceeds.
+ */
+export function queuePersistedScan(registry: AgentRegistryApi, body: () => Promise<void>): Promise<void> {
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const scan = (taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve()).then(body);
+	taggedRegistry[kPersistedRosterScanTail] = scan.then(
+		() => {},
+		() => {},
+	);
+	return scan;
+}
+
 /** {@link requirePersistedRoster} for a task start or a peer message, which goes on with in-memory peers when it fails. */
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
@@ -358,6 +367,58 @@ export async function ensurePersistedRoster(
 		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
 			error: rosterScanError(error),
 		});
+		return undefined;
+	}
+}
+
+/**
+ * Registers the root's direct child `<root>/<fsId>.jsonl` alone, reading only its first records and the root's
+ * header, where {@link ensurePersistedRoster} reads the first records of every transcript in the tree. The root is
+ * the one `sessionFileHint` (else the main session) lives in. `vibeChildIds` gives the Vibe children the root's own
+ * records name, or undefined when the caller does not hold them; this lookup then gives way to the scan. Returns the
+ * registered id, or undefined when only the scan can tell (see `registerPersistedRootChild`), a fault included.
+ */
+export async function registerRootChildTranscript(
+	registry: AgentRegistryApi,
+	sessionFileHint: string | null | undefined,
+	fsId: string,
+	storage: SessionStorage | undefined,
+	vibeChildIds: (root: string) => ReadonlySet<string> | undefined,
+): Promise<string | undefined> {
+	storage = customSessionStorage(storage);
+	try {
+		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		if (!root) return undefined;
+		const vibe = vibeChildIds(root);
+		if (!vibe) return undefined;
+		// Loaded lazily, as registerPersistedSubagents loads it: the scanner imports this module.
+		const { registerPersistedRootChild } = await import("./persisted-scan");
+		return await registerPersistedRootChild(registry, root, fsId, { storage, vibeChildIds: () => vibe });
+	} catch (error) {
+		logger.warn("Persisted agent lookup failed; scanning the roster instead", { error: rosterScanError(error) });
+		return undefined;
+	}
+}
+
+/**
+ * Whether the session tree `sessionFileHint` (else the main session) lives in holds the transcript the roster scan
+ * would register under exactly `fsId` (see `treeTranscriptExists`), found with a look at one folder or key. False
+ * without a tree, where the scan registers nothing. Undefined when only the scan can tell, a fault included.
+ */
+export async function hasTreeTranscript(
+	registry: AgentRegistryApi,
+	sessionFileHint: string | null | undefined,
+	fsId: string,
+	storage: SessionStorage | undefined,
+): Promise<boolean | undefined> {
+	storage = customSessionStorage(storage);
+	try {
+		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		if (!root) return false;
+		const { treeTranscriptExists } = await import("./persisted-scan");
+		return await treeTranscriptExists(root, fsId, storage);
+	} catch (error) {
+		logger.warn("Persisted agent lookup failed; scanning the roster instead", { error: rosterScanError(error) });
 		return undefined;
 	}
 }

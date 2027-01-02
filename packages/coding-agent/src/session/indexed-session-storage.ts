@@ -15,6 +15,7 @@ import {
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	SessionReadConflictError,
 	SessionWriteConflictError,
 	sessionTextLines,
 	type SessionLine,
@@ -2475,19 +2476,49 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
-		// A backend without chunked reads is read whole once, as readText reads it.
-		const chunks = this.#backend.readChunks
-			? this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)
-			: [Buffer.from(await this.readText(path), "utf-8")];
+	async scanLines(path: string, visit: (line: string) => boolean, headBytes?: number): Promise<void> {
 		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
 		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
 		let decoder = new TextDecoder();
 		const lines = new ConcatSink();
-		for await (const chunk of chunks) {
+		const stopsIn = (chunk: Uint8Array): boolean => {
 			for (const line of lines.appendAndFlushLines(chunk)) {
-				if (visit(decoder.decode(line))) return;
+				if (visit(decoder.decode(line))) return true;
 				decoder = rest;
+			}
+			return false;
+		};
+		if (!this.#backend.readChunks) {
+			// A backend without chunked reads is read whole once, as readText reads it.
+			if (stopsIn(Buffer.from(await this.readText(path), "utf-8"))) return;
+		} else if (headBytes === undefined) {
+			for await (const chunk of this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)) if (stopsIn(chunk)) return;
+		} else {
+			// A backend fetches whole stored parts unless a read names its limit: a scan expected to stop within its
+			// first `headBytes` asks for those alone.
+			await this.#prepareChunkRead(path);
+			const limit = byteLimit(headBytes);
+			const head: Uint8Array[] = [];
+			let headBytesRead = 0;
+			for await (const chunk of titledChunks(storedChunksWithin(this.#backendChunks(path, 0, limit), limit), 0)) {
+				head.push(chunk);
+				headBytesRead += chunk.byteLength;
+				if (stopsIn(chunk)) return;
+			}
+			if (headBytesRead >= limit) {
+				// The rest comes from a read of the whole body from its start, whose first bytes must be the head's:
+				// else a full write replaced the file between the two reads, and their lines would mix two bodies.
+				const seen = Buffer.concat(head);
+				let at = 0;
+				for await (const chunk of this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)) {
+					const same = Math.min(chunk.byteLength, Math.max(0, headBytesRead - at));
+					if (same > 0 && !seen.subarray(at, at + same).equals(chunk.subarray(0, same))) {
+						throw new SessionReadConflictError(path);
+					}
+					at += chunk.byteLength;
+					if (same < chunk.byteLength && stopsIn(chunk.subarray(same))) return;
+				}
+				if (at < headBytesRead) throw new SessionReadConflictError(path);
 			}
 		}
 		// The text after the last newline, "" when the file ends with one, as `split("\n")` yields it.

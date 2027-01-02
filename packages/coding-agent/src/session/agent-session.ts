@@ -26163,9 +26163,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A subagent scan would name it as the root and remove descendants from the owning main tree. A moved SQL root
-	 * may have no stored file until its first write, so use memory for its identity and Vibe ownership then. Keep
-	 * skipped, failed and interrupted scans retryable, since a copy may land without another reader.
+	 * A subagent scan would name it as the root and remove descendants from the owning main tree. The root's
+	 * identity and its Vibe ownership come from the session, which holds every record of its root: reading the
+	 * stored root again for them cost a second whole read of it at each start, and a moved SQL root may have no
+	 * stored file until its first write. Keep skipped, failed and interrupted scans retryable, since a copy may land
+	 * without another reader.
 	 */
 	hydratePersistedSubagents(): Promise<void> {
 		if (!this.#isMainSession()) return Promise.resolve();
@@ -26174,20 +26176,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
 		let scanned = false;
 		let failed = false;
-		const promise: Promise<void> = this.sessionManager
-			.isSessionOnDisk()
-			.then(async onDisk => {
+		const promise: Promise<void> = Promise.resolve()
+			.then(async () => {
 				if (this.isDisposed || this.sessionFile !== root) return;
 				scanned = true;
 				await registerPersistedSubagents(AgentRegistry.global(), root, {
 					shouldContinue: () => !this.isDisposed && this.sessionFile === root,
 					storage: this.sessionManager.getStorage(),
-					...(onDisk
-						? {}
-						: {
-								rootSessionId: this.sessionManager.getSessionId(),
-								vibeChildIds: () => persistedVibeChildIds(this.sessionManager.getEntriesView()),
-							}),
+					rootSessionId: this.sessionManager.getSessionId(),
+					vibeChildIds: () => persistedVibeChildIds(this.sessionManager.getEntriesView()),
 				});
 			})
 			.catch(error => {
