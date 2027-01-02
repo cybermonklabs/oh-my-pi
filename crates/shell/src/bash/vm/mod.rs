@@ -48,6 +48,8 @@ use serde::{Deserialize, Serialize};
 
 /// zsh/newuser's startup check, for the process shell's startup files.
 pub use self::builtins::zsh_mod_newuser::startup_scripts as newuser_startup_scripts;
+#[cfg(test)]
+pub(crate) use self::frames::recovered_id;
 /// Test only: the turns a glob walk gave back ([`glob::tally`]).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::glob::tally as glob_tally;
@@ -1617,7 +1619,7 @@ impl Kernel {
 		}
 		let mut buf = core::mem::take(&mut self.blob_buf);
 		buf.clear();
-		let written = postcard::to_extend(unit, buf)
+		let written = frames::unit_blob(unit, buf)
 			.map_err(StoreError::Encode)
 			.and_then(|buf| {
 				let put = store.put_blob(crate::bash::store::BlobSlot::Unit(unit.id), &buf);
