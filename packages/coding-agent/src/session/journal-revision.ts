@@ -54,6 +54,14 @@ export interface JournalPin {
 	 * pending request lives in the storage's path queue, not in the pin.
 	 */
 	readonly unknown?: JournalPin;
+	/**
+	 * `false` on a pin a read back took without proving that the row still begins with the bytes, and holds the
+	 * title, of the pin before it: another writer may have changed what the owner held, so the owner holds the row's
+	 * revision but not its contents. An append may use it, since it adds after whatever the row holds; a write that
+	 * replaces the row's bytes or title may not, and is refused as a pinned refusal. An append keeps the mark on the
+	 * pin it leaves. Unset: the owner holds what the row holds.
+	 */
+	readonly proved?: false;
 }
 
 /**

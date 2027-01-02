@@ -906,14 +906,31 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 
 			gate.open();
 			expect(await olderWrite).toBe("done");
+			// The older write changed the session's turn m1, so the read back proves nothing a whole write may replace: the
+			// row keeps that write, and the session goes on in a sibling under a new id with its own turn and the entry.
+			const flushed = await settled(manager.flush());
+			const at = manager.getSessionFile()!;
 			expect({
-				flushed: await settled(manager.flush()),
-				stored: await occurrences(db, file, TEXT),
-				id: manager.getSessionId(),
+				flushed,
+				row: (await db.row(file))?.content,
+				stored: await occurrences(db, at, TEXT),
+				own: await occurrences(db, at, "original user turn"),
+				older: await occurrences(db, at, "older write without a claim"),
+				newId: manager.getSessionId() !== ID && path.basename(at).includes(manager.getSessionId()),
 				paths: await db.paths(),
 				notices,
 				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ flushed: "done", stored: 1, id: ID, paths: [file], notices: [], lost: false });
+			}).toEqual({
+				flushed: "done",
+				row: transcript(ID, "older write without a claim"),
+				stored: 1,
+				own: 1,
+				older: 0,
+				newId: true,
+				paths: [file, at],
+				notices: [{ reason: "replaced", from: file, to: at }],
+				lost: false,
+			});
 			await manager.close();
 		} finally {
 			gate.open();
@@ -1140,15 +1157,31 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 
 			gate.open();
 			expect(await olderWrite).toBe("done");
+			// The older write changed the session's turn m1, so the read back proves nothing a whole write may replace: the
+			// row keeps that write, and the session goes on in a sibling under a new id with its own turn and the entry.
+			const flushed = await settled(manager.flush());
+			const at = manager.getSessionFile()!;
 			expect({
-				flushed: await settled(manager.flush()),
-				stored: await occurrences(db, file, TEXT),
-				older: await occurrences(db, file, "older write without a claim"),
-				id: manager.getSessionId(),
+				flushed,
+				row: (await db.row(file))?.content,
+				stored: await occurrences(db, at, TEXT),
+				own: await occurrences(db, at, "original user turn"),
+				older: await occurrences(db, at, "older write without a claim"),
+				newId: manager.getSessionId() !== ID && path.basename(at).includes(manager.getSessionId()),
 				paths: await db.paths(),
 				notices,
 				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ flushed: "done", stored: 1, older: 0, id: ID, paths: [file], notices: [], lost: false });
+			}).toEqual({
+				flushed: "done",
+				row: transcript(ID, "older write without a claim"),
+				stored: 1,
+				own: 1,
+				older: 0,
+				newId: true,
+				paths: [file, at],
+				notices: [{ reason: "replaced", from: file, to: at }],
+				lost: false,
+			});
 			await manager.close();
 		} finally {
 			heartbeat.open();

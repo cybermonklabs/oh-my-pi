@@ -249,6 +249,7 @@ import {
 	type JournalTag,
 	type JournalTitle,
 	NO_JOURNAL_TAG,
+	storedDigest,
 } from "./journal-revision";
 import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
 // Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
@@ -1728,11 +1729,6 @@ interface SessionManagerStateSnapshot {
 	 */
 	journalRevision?: JournalPin;
 	/**
-	 * The read this manager last adopted when the state was captured ({@link SessionManager}'s `#adoptedRead`): a pin
-	 * it still holds at restore describes the restored entries only if it adopted no read since.
-	 */
-	adoptedRead?: object;
-	/**
 	 * The title this manager last read or wrote at `sessionFile` (`#titleBase`), which a read back compares the stored
 	 * title with to take another writer's: restored with the pin, so a rolled-back switch does not keep the title a
 	 * read it no longer holds found.
@@ -2114,6 +2110,16 @@ async function* startsNoted(
 		if (!(item instanceof Uint8Array)) onStart(item);
 		yield item;
 	}
+}
+
+/**
+ * Whether `stored`, a session header as a file holds it, is `held`, this manager's header, apart from the title it
+ * carries: a store that keeps the title beside the bytes ({@link JournalTitle}) gives it to the manager, not the line.
+ */
+function sameHeaderBytes(stored: SessionHeader, held: SessionHeader): boolean {
+	const { title: _storedTitle, titleSource: _storedSource, ...storedRest } = stored;
+	const { title: _heldTitle, titleSource: _heldSource, ...heldRest } = held;
+	return Bun.deepEquals(storedRest, heldRest);
 }
 
 /** The stored bytes of a stored read's `items`, each item hashed into `hasher` as it passes. */
@@ -2981,12 +2987,6 @@ export class SessionManager {
 	 * so a caller whose own write failed so tells by this changing, not by what it caught.
 	 */
 	#lastUnknownOutcome: SessionWriteOutcomeUnknownError | undefined;
-	/**
-	 * A new object each time this manager adopts a read of its session file ({@link #pinAdoptedRead}): a pin it holds
-	 * came from that read or from its own writes since. A snapshot keeps it, so a restore can tell a pin its own writes
-	 * of the restored entries left from one a later read left ({@link restoreState}).
-	 */
-	#adoptedRead: object | undefined;
 	/**
 	 * Set once a running agent loop took this manager over
 	 * ({@link claimForWriting}). Every session it switches to afterwards is
@@ -4388,35 +4388,83 @@ export class SessionManager {
 	 * them: another writer (a clone's original healing a missed entry) may
 	 * have appended this manager's own next entries before them. One scan
 	 * serves one read: a read again starts a new scan.
+	 *
+	 * With `prefix`, the size and digest of the bytes this manager's pin holds,
+	 * `grows()` answers whether the read found exactly those bytes first, then
+	 * only whole records of entries this manager does not hold, no two of one id
+	 * with other content: another writer appended and changed nothing this
+	 * manager holds. The bytes past the prefix are kept for that, as the entries
+	 * they hold are. `keeps(title)`, given the title the store keeps beside the
+	 * bytes, answers whether the read found the header and every entry this
+	 * manager holds as it holds them, every entry the row held at this manager's
+	 * pin, no malformed record, no two records of one id this manager does not
+	 * hold with other content, and, where the store keeps no title beside the
+	 * bytes, the header's title as this manager's: a whole write of what this
+	 * manager holds, once it took in the entries it does not hold, leaves out
+	 * nothing the read found and changes none of it.
 	 */
-	#foreignEntryScan(): {
+	#foreignEntryScan(prefix?: { size: number; digest: string }): {
 		visit: (entry: FileEntry) => boolean;
 		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk">;
 		bytes: () => number;
 		stored: () => Bun.CryptoHasher;
 		found: () => ForeignEntries | undefined;
+		grows: () => boolean;
+		keeps: (title: SessionStorageReadTitle) => boolean;
 	} {
 		let ownJournal: boolean | undefined;
 		let malformedRecords = 0;
 		let bytes = 0;
 		// The digest of exactly the stored bytes read, which the pin of a read back carries.
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+		// The first `prefix.size` of them, and the bytes past them.
+		const head = prefix ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
+		const tail: Uint8Array[] = [];
 		let sharedInOrder = true;
+		// Whether the header, or an entry this manager holds, reads otherwise in the file than in this manager.
+		let heldChanged = false;
 		const foreign: SessionEntry[] = [];
 		const shared = new Set<string>();
+		// The first record of each id this manager does not hold. The adoption skips a later record of that id
+		// ({@link #adoptForeignEntries}), so where its content differs a whole write would drop it.
+		const foreignById = new Map<string, SessionEntry>();
+		let foreignConflict = false;
+		// The stored header's title fields: the row's title where the store keeps none beside the bytes.
+		let headerTitle: Pick<SessionHeader, "title" | "titleSource"> | undefined;
+		// The entries the row held at this manager's pin, which a row that proves what it holds still holds: those the
+		// durable frontier covers, else those the load read. The entries past them never reached the store, and a row
+		// that lacks them loses nothing; where neither is known, every entry this manager holds counts.
+		const frontier = this.#durable;
+		const loaded = this.#storedEntries;
+		const durableCount =
+			frontier?.generation === this.#entriesGeneration
+				? frontier.confirmed
+				: loaded !== undefined && loaded.file === this.#sessionFile && loaded.generation === this.#entriesGeneration
+					? loaded.count
+					: this.#entries.length;
+		const durableIds = new Set(this.#entries.slice(0, durableCount).map(entry => entry.id));
 		return {
 			visit: raw => {
 				if (ownJournal === undefined) {
 					ownJournal = raw.type === "session" && raw.id === this.#sessionId;
+					if (ownJournal) {
+						const header = raw as SessionHeader;
+						headerTitle = { title: header.title, titleSource: header.titleSource };
+						if (!sameHeaderBytes(header, this.#header)) heldChanged = true;
+					}
 					return ownJournal;
 				}
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
+					const first = foreignById.get(entry.id);
+					if (first === undefined) foreignById.set(entry.id, entry);
+					else if (!Bun.deepEquals(first, entry)) foreignConflict = true;
 					foreign.push(entry);
 					return true;
 				}
 				shared.add(entry.id);
 				const sharedEntry = this.#index.get(entry.id);
+				if (!Bun.deepEquals(entry, sharedEntry)) heldChanged = true;
 				if (
 					foreign.length > 0 ||
 					this.#entries[shared.size - 1]?.id !== entry.id ||
@@ -4431,6 +4479,12 @@ export class SessionManager {
 					malformedRecords++;
 				},
 				onStoredChunk: chunk => {
+					if (head && prefix) {
+						const inHead = Math.max(0, Math.min(chunk.byteLength, prefix.size - bytes));
+						if (inHead > 0) head.update(chunk.subarray(0, inHead));
+						// The source may reuse the chunk after the call.
+						if (inHead < chunk.byteLength) tail.push(chunk.slice(inHead));
+					}
 					bytes += chunk.byteLength;
 					stored.update(chunk);
 				},
@@ -4455,6 +4509,38 @@ export class SessionManager {
 					extendsFrontier,
 					held: this.#keepsStored() ? shared : undefined,
 				};
+			},
+			grows: () => {
+				if (!head || !prefix || !ownJournal || bytes < prefix.size) return false;
+				if (head.copy().digest("hex") !== prefix.digest) return false;
+				// Each record past the prefix is a whole entry this manager does not hold: no header, no title slot, no
+				// malformed record, no entry it holds (whose bytes there may differ from its own), and no two of one id
+				// with other content.
+				let adds = true;
+				const title = visitEntriesFromChunksSync(
+					tail,
+					raw => {
+						if (raw.type === "session" || this.#index.has((raw as SessionEntry).id)) adds = false;
+						return adds;
+					},
+					{
+						onMalformedRecord: () => {
+							adds = false;
+						},
+					},
+				);
+				return adds && title === undefined && !foreignConflict;
+			},
+			keeps: title => {
+				if (ownJournal !== true || malformedRecords > 0 || heldChanged || foreignConflict) return false;
+				// An entry the row held that it holds no more is one a whole write of what this manager holds puts back.
+				for (const id of durableIds) if (!shared.has(id)) return false;
+				// Where the store keeps no title beside the bytes, the header carries the row's title, which a whole write
+				// replaces with this manager's.
+				return (
+					title !== undefined ||
+					(headerTitle?.title === this.#header.title && headerTitle?.titleSource === this.#header.titleSource)
+				);
 			},
 		};
 	}
@@ -4764,8 +4850,9 @@ export class SessionManager {
 		// merges it. On a store that claims, a refusal at another size is one the store's own size check makes too
 		// (an append states the size the store's index held), so it takes that refusal's path below, as before: read
 		// back and merged where that path recovers, refused to the caller where it does not. A store that claims
-		// nothing checks no append's size, so there the other store's bytes would stay under this session's appends
-		// and titles: every refusal of the pin leaves.
+		// nothing checks no append's size: there a refusal at a larger size is read back, and the write goes again in
+		// place only where the read proves another store only appended (see {@link #readSessionFileBack}); every other
+		// refusal of the pin leaves.
 		if (
 			this.#isPinnedRefusal(error) &&
 			(error.actualSize === error.expectedSize || !this.#recoversQueuedConflicts())
@@ -4778,6 +4865,18 @@ export class SessionManager {
 				(await this.#sameBytesAgain(error))
 			) {
 				return this.#sessionFile;
+			}
+			if (
+				this.#sessionFile &&
+				!this.#recoversQueuedConflicts() &&
+				typeof error.actualSize === "number" &&
+				typeof error.expectedSize === "number" &&
+				error.actualSize > error.expectedSize &&
+				recoveries < MAX_WRITE_CONFLICT_RECOVERIES
+			) {
+				// The write goes again in place, or the session leaves: the refusal is this recovery's, not a failure.
+				this.#takenOverConflicts.add(error);
+				return this.#readSessionFileBack(this.#sessionFile, { refusal: error });
 			}
 			return this.#leavePinnedJournal(error);
 		}
@@ -4801,7 +4900,7 @@ export class SessionManager {
 		const retry =
 			recoveries >= MAX_WRITE_CONFLICT_RECOVERIES
 				? this.#leaveContestedFile()
-				: await this.#readSessionFileBack(contested, fresh ? error : undefined);
+				: await this.#readSessionFileBack(contested, { fresh: fresh ? error : undefined });
 		// The sibling a fresh file's recovery moved to takes no such recovery (see #conflictedSessionFile).
 		if (fresh && retry && retry !== contested) this.#freshConflictFiles.add(path.resolve(retry));
 		return retry;
@@ -4840,18 +4939,31 @@ export class SessionManager {
 	 * Read `contested`, the session file, whole and take what it holds: another writer's entries are kept beside this
 	 * manager's ({@link #adoptForeignEntries}), and its size is the one the next write states. Returns the path to write,
 	 * or `undefined` for a session that stops. A read that got no answer ({@link #readUnanswered}) rejects, and the
-	 * session stays at the file ({@link #unreadFile}).
+	 * session stays at the file ({@link #unreadFile}). The pin the read leaves holds the row's contents
+	 * ({@link JournalPin.proved}) where the read proves one of two things: that the row is the bytes and title the pin
+	 * before it held, then only entries this manager did not hold (which needs a pin before it that holds the row's
+	 * contents, {@link #pinnedPrefix}); or that a whole write of what this manager then holds leaves out and changes
+	 * nothing the read found, and the title it holds is the row's (`keeps`, #holdsTitle), whatever the pin before it
+	 * held. Else it serves appends alone.
 	 *
 	 * `fresh` is the conflict of a write that met `contested` where this manager expected no file
 	 * ({@link #freshConflict}): where the file holds an entry this manager wrote, nothing is taken, the conflict is no
 	 * longer this recovery's, and `undefined` reports it, as before (r6 section 13, 07:10Z).
+	 *
+	 * `refusal` is a pinned refusal at a larger size on a store that claims nothing: the read decides before it adopts
+	 * anything. Where it does not prove that another store only appended to the bytes and title the pin held, the
+	 * session leaves the file ({@link #leavePinnedJournal}) and takes none of the entries it read.
 	 */
-	async #readSessionFileBack(contested: string, fresh?: SessionWriteConflictError): Promise<string | undefined> {
+	async #readSessionFileBack(
+		contested: string,
+		{ fresh, refusal }: { fresh?: SessionWriteConflictError; refusal?: SessionWriteConflictError } = {},
+	): Promise<string | undefined> {
 		this.#unreadFile = contested;
 		await this.#settleStoredSize(contested);
 		if (this.#sessionFile !== contested) return this.#sessionFile;
 		const epoch = this.#diskEpoch;
-		let scan = this.#foreignEntryScan();
+		const prefix = this.#pinnedPrefix(contested);
+		let scan = this.#foreignEntryScan(prefix);
 		let identity: string | undefined;
 		// The revision the read's start record gave, which the next write is compared against while a pin holds, and
 		// the title metadata beside the bytes it read.
@@ -4879,7 +4991,7 @@ export class SessionManager {
 				if (readError instanceof SessionReadConflictError) {
 					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
 					// One scan serves one read: what the cut-off read found says nothing about the next.
-					scan = this.#foreignEntryScan();
+					scan = this.#foreignEntryScan(prefix);
 					continue;
 				}
 				if (readError instanceof SessionWriteConflictError) {
@@ -4887,7 +4999,7 @@ export class SessionManager {
 						throw new SessionWriteConflictError(contested, readError.expectedSize, readError.actualSize);
 					await this.#settleStoredSize(contested);
 					if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-					scan = this.#foreignEntryScan();
+					scan = this.#foreignEntryScan(prefix);
 					continue;
 				}
 				if (!isEnoent(readError)) {
@@ -4910,13 +5022,32 @@ export class SessionManager {
 			this.#takenOverConflicts.delete(fresh);
 			return undefined;
 		}
+		// Before the adoption: the entries it takes are the ones this manager did not hold.
+		const proved = scan.grows() && readTitle !== undefined && this.#titleAsLeft(contested, readTitle.title);
+		if (refusal && !proved) return this.#leavePinnedJournal(refusal);
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
 		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), identity);
 		this.#takeStoredTitle(contested, storedTitle);
-		this.#repinReadBack(contested, scan.bytes(), revision, readTitle, scan.stored());
+		// A read that proves no growth still lets the pin hold the row's contents where a whole write of what this
+		// manager holds now loses nothing of it: the header and every entry it held read as it holds them, every entry
+		// the row held at its pin is still there, the others are taken in, and the title it holds is the row's.
+		const keeps =
+			proved || (readTitle !== undefined && scan.keeps(readTitle.title) && this.#holdsTitle(readTitle.title));
+		this.#repinReadBack(contested, scan.bytes(), revision, readTitle, scan.stored(), keeps);
 		return contested;
+	}
+
+	/**
+	 * The size and digest of the bytes this manager's pin of `file` holds ({@link JournalPin.stored}), or, after a
+	 * write of unknown outcome, the pin before it held; none where it holds none, or does not hold the row's contents.
+	 */
+	#pinnedPrefix(file: string): { size: number; digest: string } | undefined {
+		const pin = this.#storage.pinnedRevision?.(file, this);
+		const known = pin?.unknown ?? pin;
+		if (!known?.stored || known.proved === false) return undefined;
+		return { size: known.size, digest: storedDigest(known.stored) };
 	}
 
 	/**
@@ -4925,7 +5056,7 @@ export class SessionManager {
 	 * read took, not the one the load (or its last write) took; a copy that holds no pin yet (none of its writes
 	 * landed) takes one, so the append that follows the read lands only on the row the read chose its entries from. A
 	 * read that gave no revision, and a file that is gone, drop the pin: the next write is compared against the size
-	 * alone, as before.
+	 * alone, as before. Unless `proved`, the pin serves appends alone ({@link JournalPin.proved}).
 	 */
 	#repinReadBack(
 		file: string,
@@ -4933,9 +5064,10 @@ export class SessionManager {
 		revision: JournalRevision | undefined,
 		title?: JournalTitle,
 		stored?: Bun.CryptoHasher,
+		proved = true,
 	): void {
 		this.#storage.unpinRevision?.(file, this);
-		this.#pinAdoptedRead(file, size, revision, stored, title);
+		this.#pinAdoptedRead(file, size, revision, stored, title, proved);
 	}
 
 	/**
@@ -5047,7 +5179,7 @@ export class SessionManager {
 	 * Pin the read a load adopts, so the first write after it is compared against the revision that read started
 	 * on, its size and its tag, with `stored`, the bytes it parsed, and `title`, the title metadata it found beside
 	 * them, when known: the read's whole proof of the row goes into the pin together. Only a read whose statement
-	 * returned a revision (SQL storage).
+	 * returned a revision (SQL storage). Unless `proved`, the pin serves appends alone ({@link JournalPin.proved}).
 	 */
 	#pinAdoptedRead(
 		file: string,
@@ -5055,12 +5187,18 @@ export class SessionManager {
 		revision: JournalRevision | undefined,
 		stored?: Bun.CryptoHasher,
 		title?: JournalTitle,
+		proved = true,
 	): void {
-		this.#adoptedRead = {};
 		if (sourceSize === null || revision === undefined || revision === "absent") return;
 		this.#storage.pinRevision?.(
 			file,
-			{ size: sourceSize, tag: revision.tag, ...(stored ? { stored } : {}), ...(title ? { title } : {}) },
+			{
+				size: sourceSize,
+				tag: revision.tag,
+				...(stored ? { stored } : {}),
+				...(title ? { title } : {}),
+				...(proved ? {} : { proved: false as const }),
+			},
 			this,
 		);
 	}
@@ -5871,6 +6009,15 @@ export class SessionManager {
 		if (known === undefined) return false;
 		if (title === undefined || known.title === undefined) return title === known.title;
 		return this.#sameTitle(title, known.title);
+	}
+
+	/**
+	 * Whether the title this manager would write is `title`, the title metadata a read found beside the bytes (none:
+	 * the row records no title, and this manager holds none).
+	 */
+	#holdsTitle(title: SessionStorageReadTitle): boolean {
+		if (title === undefined) return this.#sessionName === undefined;
+		return this.#sameTitle(slottedTitle(this.#storedTitle()), title);
 	}
 
 	#titleSlotLine(mask = this.storeMask()): string {
@@ -7569,7 +7716,6 @@ export class SessionManager {
 			expectedDiskSize: this.#expectedDiskSize,
 			expectedIdentity: this.#expectedIdentity,
 			journalRevision: this.#sessionFile ? this.#storage.pinnedRevision?.(this.#sessionFile, this) : undefined,
-			adoptedRead: this.#adoptedRead,
 			titleBase: this.#titleBase,
 			oversizedLines: new Set(this.#oversizedLines),
 			onDisk: this.#fileIsCurrent,
@@ -7620,7 +7766,7 @@ export class SessionManager {
 		// its first write is compared against the row the host last read or wrote, not against a size alone. A write the
 		// host has in flight that lands first refuses it, and the clone's recovery reads the row back: entries of the
 		// host's that extend its own are adopted, and anything else sends the clone to a sibling.
-		clone.restoreState({ ...this.captureState(), adoptedRead: undefined });
+		clone.restoreState(this.captureState());
 		clone.#handedId = persist ? this.#sessionId : undefined;
 		// A change the host still owes stays the host's.
 		clone.#rewriteRequired = false;
@@ -7695,24 +7841,17 @@ export class SessionManager {
 		this.#latchArchiveRestoreNotice(snapshot.archiveRestoreNotice);
 		this.#archiveLineage = snapshot.archiveLineage ? { ...snapshot.archiveLineage } : undefined;
 		this.#expectFile(snapshot.expectedDiskSize, snapshot.expectedIdentity);
-		// The pin goes back with the size and identity it was captured with, unless the pin this manager holds of the file
-		// now came from its own writes since, with no read adopted in between (a move rolled back renames the row back):
-		// those left the restored entries, at a newer revision. A pin a read adopted since (a switch that reloaded the
-		// file) holds what that read found, not the restored entries, so the captured pin replaces it, or none. The pin
-		// carries the bytes and the title the row held at it, and the title base goes back with it.
+		// The pin goes back with the size and identity it was captured with, carrying the bytes and the title the row held
+		// at it, and the title base goes back with it. A pin this manager took since (its own writes, or a read it
+		// adopted) is proof of a row whose entries the restored ones may lack: a write against it could erase them, so
+		// the captured pin replaces it, or none. The move rollback keeps the current proof through its own fresh capture
+		// ({@link rollbackMove}).
 		if (snapshot.sessionFile !== undefined) {
-			const own =
-				this.#storage.holdsPin?.(snapshot.sessionFile, this) === true && this.#adoptedRead === snapshot.adoptedRead;
-			if (!own) {
-				this.#storage.unpinRevision?.(snapshot.sessionFile, this);
-				if (snapshot.journalRevision !== undefined)
-					this.#storage.pinRevision?.(snapshot.sessionFile, snapshot.journalRevision, this);
-				this.#titleBase = snapshot.titleBase;
-			}
-		} else {
-			this.#titleBase = snapshot.titleBase;
+			this.#storage.unpinRevision?.(snapshot.sessionFile, this);
+			if (snapshot.journalRevision !== undefined)
+				this.#storage.pinRevision?.(snapshot.sessionFile, snapshot.journalRevision, this);
 		}
-		this.#adoptedRead = snapshot.adoptedRead;
+		this.#titleBase = snapshot.titleBase;
 		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -7964,12 +8103,20 @@ export class SessionManager {
 			const { continuationOf: _continuationOf, ...metadata } = snapshot.header;
 			header = { ...metadata, id, timestamp, parentSession, providerPromptCacheKey };
 		}
+		// The pin of that fresh capture is the proof of the file the move back returned to; it is no proof of another
+		// path, which gets a pin no write matches.
+		const sessionFile = leftForSibling ? current.sessionFile : snapshot.sessionFile;
+		const journalRevision =
+			current.sessionFile === sessionFile
+				? current.journalRevision
+				: { size: current.expectedDiskSize ?? 0, tag: NO_JOURNAL_TAG };
 		this.restoreState({
 			...current,
+			journalRevision,
 			cwd: snapshot.cwd,
 			sessionDir: snapshot.sessionDir,
 			sessionStorageDirs: snapshot.sessionStorageDirs,
-			sessionFile: leftForSibling ? current.sessionFile : snapshot.sessionFile,
+			sessionFile,
 			header,
 			sessionName: snapshot.sessionName,
 			titleSource: snapshot.titleSource,
@@ -8540,6 +8687,9 @@ export class SessionManager {
 		}
 		const sourceSize = loaded.sourceSize;
 		const { header, titleSlot } = loaded;
+		// A load that dropped a record (one no reader parses, or all of them where the first is no session header) holds
+		// less than the row: its pin serves appends alone ({@link JournalPin.proved}), so no whole write replaces it.
+		const keptEveryRecord = loaded.malformedRecords === 0 && !loaded.invalidHeader;
 		// A write during the last storage drain or confirmation wait still opened
 		// the outgoing file's writer. Never reuse it after adopting the new file.
 		if (this.#writer) this.#closeWriterEventually();
@@ -8577,6 +8727,7 @@ export class SessionManager {
 				loaded.sourceRevision,
 				loaded.sourceStored,
 				loaded.sourceTitle,
+				keptEveryRecord,
 			);
 			if (await this.#writeNewSessionFile()) this.#fileIsCurrent = true;
 			this.#setArchiveRestoreNotice(archiveNotice);
@@ -8631,6 +8782,7 @@ export class SessionManager {
 			loaded.sourceRevision,
 			loaded.sourceStored,
 			loaded.sourceTitle,
+			keptEveryRecord,
 		);
 		this.#oversizedLines = loaded.oversizedLines;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
