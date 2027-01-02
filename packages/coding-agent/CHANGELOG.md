@@ -81,6 +81,7 @@
 - Long resumed sessions hold about a quarter less heap for their older entries' indexes and cold records (measured at 550,000 entries).
 - `retain` and the Mnemopi and Hindsight memory instructions ask for a memory as a record of what was said or done, by whom, when, the reason given and where to find it, not as a durable fact or a bare rule or command, so a later session can weigh a recalled memory instead of obeying it.
 - Mnemopi's fact extractor treats the text it reads as text to extract from, not as a request to answer, and keeps who said or decided each thing, when, why and where; it writes a request as a record of who asked for what, not as a command.
+- docs/rpc.md says when `switch_session` and `open_session` refuse a session file recorded in another directory, and when a lookup by `sessionId` opens a newer copy stored elsewhere in the present directory instead.
 
 ### Fixed
 
