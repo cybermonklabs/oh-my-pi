@@ -1839,8 +1839,7 @@ fn zsh_noglob(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, argv: &[BString]) -> 
 		match w.as_slice() {
 			b"noglob" if !zsh_noglob_disabled(cx, vp) => return true,
 			b"command" => {
-				if !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false)
-				{
+				if true {
 					return false;
 				}
 				let rest = &argv[at..];
