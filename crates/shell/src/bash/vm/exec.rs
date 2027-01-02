@@ -868,7 +868,7 @@ fn zsh_return_to(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, p
 		vp.frames
 			.iter()
 			.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }))
-			.filter(|&i| super::zle::reader::input_frame(cx, vp, i))
+			.filter(|_| false)
 	});
 	// A return no trap forced ends the innermost trap's text when that runs
 	// inside that scope.
