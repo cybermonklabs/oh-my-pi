@@ -2706,6 +2706,9 @@ impl Shell {
 				state::set_zsh_option(&mut k.root, cx.store, &mut root, zle, true)
 					.map_err(ShellError::Store)?;
 			}
+		} else if zsh {
+			// zsh `init_io` opens the terminal whatever the shell is.
+			jobctl::init_shtty(&mut k, cx, &mut root);
 		}
 		Ok(Self {
 			k,

@@ -460,6 +460,14 @@ fn launch(
 		*s = stdin;
 	}
 	child.frames.push(Frame::new(None, 0, kind));
+	// zsh `init_io`: the new zsh opens its terminal (`SHTTY`) first when it
+	// has one, the zpty command's or the shell's.
+	if child.mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& (super::jobctl::session_terminal(vp).is_some() || super::jobctl::shtty_file(k).is_some())
+	{
+		let fd = super::jobctl::lowest_free_fd(&child, 10);
+		child.zsh_state().own_fds.shtty = Some(fd);
+	}
 	if k.mask.contains(crate::bash::event::EventKind::UnitCompiled)
 		&& k.trace_sources.len() < crate::bash::trace::history::HISTORY_EVENTS
 	{
