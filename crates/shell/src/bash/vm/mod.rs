@@ -5319,7 +5319,7 @@ pub fn wait_signal(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc) -> Option<Sig
 		Err(err) => Err(err),
 	};
 	match trapped {
-		Ok(trapped) => trapped.then_some(sig),
+		Ok(_) => Some(sig),
 		Err(err) => {
 			k.fail(err);
 			None
