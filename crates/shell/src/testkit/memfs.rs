@@ -92,6 +92,10 @@ pub struct MemFs {
 	rng:        Arc<Mutex<Rng>>,
 	p_pending:  f64,
 	max_ms:     u64,
+	/// Every answer `Pending` on its first poll, woken at once
+	/// ([`Self::deferring`]) or at the next [`Self::release`]
+	/// ([`Self::holding`]).
+	defer:      Option<Defer>,
 	faults:     Option<Faults>,
 	pending:    Arc<AtomicU64>,
 	opens:      Arc<AtomicU64>,
@@ -130,6 +134,7 @@ impl MemFs {
 			rng: Arc::new(Mutex::new(Rng::new(seed))),
 			p_pending,
 			max_ms,
+			defer: None,
 			faults: None,
 			pending: Arc::new(AtomicU64::new(0)),
 			opens: Arc::new(AtomicU64::new(0)),
@@ -137,6 +142,48 @@ impl MemFs {
 			temp_seq: Arc::new(AtomicU64::new(0)),
 			locks: Arc::default(),
 			users: Arc::default(),
+		}
+	}
+
+	/// Answer every operation `Pending` on its first poll, waking the poller
+	/// at once, then with its answer, as the native host does under
+	/// `PI_SHELL_FS=pending`: with no timer thread, the run does not depend
+	/// on when one fires.
+	pub fn deferring(mut self) -> Self {
+		self.defer = Some(Defer::Now);
+		self
+	}
+
+	/// Answer every operation `Pending` until the next [`Self::release`]
+	/// after it was issued: the shell waits for every answer before it
+	/// comes, as for a FIFO whose writer comes later.
+	pub fn holding(mut self) -> Self {
+		self.defer = Some(Defer::Held(Arc::default()));
+		self
+	}
+
+	/// Answer every operation at once from now on, and make every answer
+	/// [`Self::holding`] held back ready.
+	pub fn answer_at_once(&self) {
+		if let Some(Defer::Held(held)) = &self.defer {
+			held.lock().at_once = true;
+		}
+		self.release();
+	}
+
+	/// Make every answer [`Self::holding`] held back ready, and wake its
+	/// poller.
+	pub fn release(&self) {
+		let Some(Defer::Held(held)) = &self.defer else {
+			return;
+		};
+		let wakers = {
+			let mut held = held.lock();
+			held.released += 1;
+			std::mem::take(&mut held.wakers)
+		};
+		for waker in wakers {
+			waker.wake();
 		}
 	}
 
@@ -235,6 +282,23 @@ impl MemFs {
 			Some(err) => Err(err),
 			None => res,
 		};
+		if let Some(defer) = &self.defer {
+			let gate = match defer {
+				Defer::Now => None,
+				Defer::Held(held) => {
+					let at = {
+						let held = held.lock();
+						(!held.at_once).then_some(held.released)
+					};
+					let Some(at) = at else {
+						return FsPoll::Ready(res);
+					};
+					Some((Arc::clone(held), at))
+				},
+			};
+			self.pending.fetch_add(1, Ordering::Relaxed);
+			return FsPoll::Pending(Box::new(Deferred { res: Some(res), waited: false, gate }));
+		}
 		let delay = {
 			let mut rng = self.rng.lock();
 			if !rng.chance(self.p_pending) {
@@ -387,6 +451,57 @@ const fn trim(path: &[u8]) -> &[u8] {
 		[b'/'] => path,
 		[rest @ .., b'/'] => rest,
 		_ => path,
+	}
+}
+
+/// When a deferring [`MemFs`] makes an answer it held back ready.
+#[derive(Clone)]
+enum Defer {
+	/// At its next poll, waking the poller at once ([`MemFs::deferring`]).
+	Now,
+	/// At the next [`MemFs::release`] ([`MemFs::holding`]).
+	Held(Arc<Mutex<Held>>),
+}
+
+/// The answers a holding [`MemFs`] held back.
+#[derive(Default)]
+struct Held {
+	/// [`MemFs::release`] calls so far.
+	released: u64,
+	/// The pollers of answers held back.
+	wakers:   Vec<Waker>,
+	/// [`MemFs::answer_at_once`] was called.
+	at_once:  bool,
+}
+
+/// An answer `Pending` on its first poll, then ready: at once
+/// ([`MemFs::deferring`]), or once [`MemFs::release`] was called after it
+/// was issued (`gate`: the holder and its release count then).
+struct Deferred<T> {
+	res:    Option<io::Result<T>>,
+	waited: bool,
+	gate:   Option<(Arc<Mutex<Held>>, u64)>,
+}
+
+impl<T: Send> FsPending<T> for Deferred<T> {
+	fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+		if let Some((held, at)) = &self.gate {
+			let mut held = held.lock();
+			if held.released == *at {
+				held.wakers.push(cx.waker().clone());
+				return Poll::Pending;
+			}
+		} else if !self.waited {
+			self.waited = true;
+			cx.waker().wake_by_ref();
+			return Poll::Pending;
+		}
+		Poll::Ready(
+			self
+				.res
+				.take()
+				.unwrap_or_else(|| Err(io::ErrorKind::Other.into())),
+		)
 	}
 }
 

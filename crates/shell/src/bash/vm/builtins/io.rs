@@ -1065,11 +1065,8 @@ pub fn select_next(
 		};
 		if eof && data.is_empty() {
 			if zsh {
-				// zsh `execselect`: `REPLY` empty, a newline on stderr; the
-				// loop's status is its last command's.
-				let reply = Some(Var::scalar(BString::default(), crate::bash::store::Attrs::NONE));
-				state::store_var(&mut k.root, cx.store, vp, b"REPLY", reply, Level::Dynamic);
-				vp.out.push_back(PendingWrite::new(2, BString::from("\n")));
+				// zsh `execselect`: the loop's status is its last command's.
+				zsh_select_eof(k, vp, cx);
 				break None;
 			}
 			vp.out.push_back(PendingWrite::new(1, BString::from("\n")));
@@ -1133,6 +1130,15 @@ pub fn select_next(
 		*m = more;
 	}
 	Ok(result)
+}
+
+/// zsh `execselect` at end of input, or once a trapped signal broke its
+/// `fgets` and the trap's `break` or `continue` came back: `REPLY` empty, a
+/// newline on standard error.
+pub fn zsh_select_eof(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
+	let reply = Some(Var::scalar(BString::default(), crate::bash::store::Attrs::NONE));
+	state::store_var(&mut k.root, cx.store, vp, b"REPLY", reply, Level::Dynamic);
+	vp.out.push_back(PendingWrite::new(2, BString::from("\n")));
 }
 
 /// zsh `selectlist`: the menu page starting at row `start`, in columns

@@ -76,7 +76,7 @@ pub mod zsh_zcompile;
 use bstr::{BStr, BString};
 
 pub use self::{
-	io::select_next,
+	io::{select_next, zsh_select_eof},
 	names::{Aliases, alias_table, flush_hash, legal_alias_name, resets_hash},
 	test::cond_test,
 	trap::hard_ignore,

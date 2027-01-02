@@ -552,47 +552,11 @@ pub(super) fn null_forks(list: &[RedirIr]) -> bool {
 	})
 }
 
-/// The text bash stores for word `w`, which `ambiguous redirect` names:
-/// command substitutions re-printed by the parser, `$'…'` decoded in
-/// single quotes and `$"…"` as `"…"`. Reparse only on this error path;
-/// zsh words and words absent from the syntax keep their source text.
+/// The text bash stores for word `w`, which `ambiguous redirect` names
+/// ([`super::proc::word_text`]).
 fn word_text(unit: &Unit, w: u32) -> BString {
-	let node = unit.words[w as usize].node;
-	let Some(info) = unit.nodes.get(node as usize) else {
-		return BString::default();
-	};
-	let source = || {
-		BString::from(
-			unit
-				.source
-				.get(info.lo as usize..info.hi as usize)
-				.unwrap_or_default(),
-		)
-	};
-	if unit.mode.dialect() != Dialect::Bash {
-		return source();
-	}
-	let syntax = match unit.trace_syntax.get() {
-		Some(s) => Arc::clone(s),
-		None => match crate::bash::trace::syntax::UnitSyntax::restore(unit) {
-			Some(s) => Arc::new(s),
-			None => return source(),
-		},
-	};
-	let tree = &syntax.tree.tree;
-	// Deferred function bodies keep a source offset; re-parsed units do not.
-	let at = tree.nodes.iter().position(|n| {
-		n.kind == crate::bash::syntax::tree::K::Word
-			&& n.id == node
-			&& ((n.lo, n.hi) == (info.lo, info.hi)
-				|| (n.lo.checked_sub(syntax.offset), n.hi.checked_sub(syntax.offset))
-					== (Some(info.lo), Some(info.hi)))
-	});
-	let Some(at) = at else {
-		return source();
-	};
 	let mut out = Vec::new();
-	crate::bash::syntax::word_text(crate::bash::syntax::Word::at(tree, at as u32), &mut out);
+	super::proc::word_text(unit, unit.words[w as usize].node, &mut out);
 	BString::from(out)
 }
 

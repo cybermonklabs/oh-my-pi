@@ -34,12 +34,12 @@
 //! | `Exec` | `cmds` index | – | simple command: expand, redirect, resolve, dispatch (staged, may park or call) |
 //! | `Jmp` | target | – | jump |
 //! | `BrOk` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` = 0; emits `Branch` |
-//! | `BrFail` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` ≠ 0; emits `Branch` |
+//! | `BrFail` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` ≠ 0; emits `Branch`. After an arith-`for` test (node `ArithFor`): no jump, the test decided |
 //! | `Not` | – | – | `$?` = (`$?` = 0 ? 1 : 0) |
-//! | `SetStatus` | status | – | `$?` = a |
+//! | `SetStatus` | status | – | `$?` = a; of an arith-`for` (zsh's empty test): nothing |
 //! | `Enter` | – | – | compound command starts: `CmdStart` |
 //! | `Leave` | – | – | compound command ends: `CmdEnd` |
-//! | `LoopEnter` | exit pc | continue pc | push a `while`/`until`/arith-`for` loop record |
+//! | `LoopEnter` | exit pc | continue pc | push a `while`/`until`/arith-`for` loop record (a zsh arith-`for`: `$?` = 0) |
 //! | `ForIn` | `lists` index or [`Op::POSITIONAL`] | `names` index | expand the words, push a `for` (flag [`Op::SELECT`]: `select`; flag [`Op::MULTI`]: zsh `for a b … in`, `names[b]` holds the variables separated by newlines) loop record; continue = pc+1, exit = `a` of the next op |
 //! | `ForNext` | exit pc | – | next item (`select`: print the menu, read a choice): assign the variable(s), emit `IterStart`; zsh `repeat`: count a pass; none left: jump to exit |
 //! | `LoopNote` | – | – | record `$?` as the loop status, count an iteration |
@@ -52,7 +52,7 @@
 //! | `CaseWord` | `words` index | – | expand the `case` subject (no splitting) and push it |
 //! | `CaseArm` | `pats` index | next-arm pc | match the subject against the patterns; no match: jump to `b` |
 //! | `CaseEnd` | – | – | pop the `case` subject |
-//! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true) |
+//! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true). Of an arith-`for` (node `ArithFor`): `$?` only from a substitution in it; a test (the next op its `BrFail`) that is zero jumps to that branch's target |
 //! | `CondTest` | `conds` index | – | one `[[ ]]` primary (staged: file probes are pollable) |
 //! | `FuncDef` | `funcs` index | – | define a function |
 //! | `TimeStart` | – | – | push the `time` start (bash mode: a `time ( … )`'s pair sits inside the subshell's spawn, around its body, or the body's own lone `( … )`'s) |
@@ -97,7 +97,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 29;
 
 /// Opcodes.
 #[derive(
@@ -246,6 +246,34 @@ impl Op {
 	pub const TRACED: u8 = 1 << 6;
 }
 
+/// One alias substitution the parse of a unit made
+/// ([`crate::bash::syntax::AliasUse`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasUse {
+	/// Alias name.
+	pub name:   BString,
+	/// Replacement text at the time of parsing.
+	pub value:  BString,
+	/// zsh: a global alias (`alias -g`), which a parse expands in any word
+	/// position.
+	#[serde(default)]
+	pub global: bool,
+	/// zsh: a suffix alias (`alias -s`) applied to the command word `name`.
+	#[serde(default)]
+	pub suffix: bool,
+}
+
+impl From<&crate::bash::syntax::AliasUse> for AliasUse {
+	fn from(a: &crate::bash::syntax::AliasUse) -> Self {
+		Self {
+			name:   a.name.as_slice().into(),
+			value:  a.value.as_slice().into(),
+			global: a.global,
+			suffix: a.suffix,
+		}
+	}
+}
+
 /// A compiled command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
@@ -258,7 +286,7 @@ pub struct Unit {
 	/// Unit source bytes (node spans are relative to them).
 	pub source:              BString,
 	/// Alias substitutions applied while parsing.
-	pub aliases:             Vec<(BString, BString)>,
+	pub aliases:             Vec<AliasUse>,
 	/// For a function body: the node id of the function definition in
 	/// `source` (function units share their defining unit's source and ids).
 	pub root:                Option<u32>,
@@ -268,6 +296,14 @@ pub struct Unit {
 	/// reparse `source`; otherwise this encodes `(source_offset, Command)` to
 	/// preserve alias-expanded syntax that the source alone cannot reproduce.
 	pub(crate) deferred:     Option<BString>,
+	/// The command's syntax as postcard `(source_offset, Tree, root)` where
+	/// neither `source` nor `aliases` reproduce it: a command that starts in
+	/// alias text an earlier command left unread
+	/// ([`crate::bash::syntax::CompleteCommand`] `carried`), and a zsh
+	/// command with a here-document, whose body zsh reads after the
+	/// command's line, outside its source. Retained in snapshots.
+	#[serde(default)]
+	pub(crate) kept_syntax:  Option<BString>,
 	/// Canonical syntax shared only when a compilation is observed. Not
 	/// executable state.
 	#[serde(skip)]
@@ -396,6 +432,7 @@ impl Unit {
 			root: None,
 			line: 1,
 			deferred: None,
+			kept_syntax: None,
 			trace_syntax: std::sync::OnceLock::new(),
 			ops: Vec::new(),
 			nodes: Vec::new(),
@@ -469,6 +506,11 @@ impl Unit {
 			self.id = UnitId(*h.finalize().as_bytes());
 			return;
 		}
+		if let Some(tree) = &self.kept_syntax {
+			h.update(b"kept");
+			h.update(&(tree.len() as u64).to_le_bytes());
+			h.update(tree);
+		}
 		// The code itself: commands read from alias text left over by the
 		// previous command share their source span (the bytes after the
 		// aliased word), so the bytes alone do not identify the unit.
@@ -508,6 +550,7 @@ impl Unit {
 	pub(crate) fn weight(&self) -> usize {
 		self.source.len()
 			+ self.deferred.as_ref().map_or(0, |tree| tree.len())
+			+ self.kept_syntax.as_ref().map_or(0, |tree| tree.len())
 			+ self.ops.len() * size_of::<Op>()
 			+ self.nodes.len() * size_of::<NodeInfo>()
 			+ self.words.len() * 64
@@ -525,7 +568,7 @@ pub(crate) fn source_hasher(
 	mode: ModeId,
 	features: u32,
 	source: &[u8],
-	aliases: &[(BString, BString)],
+	aliases: &[AliasUse],
 	line: u32,
 ) -> blake3::Hasher {
 	let mut h = blake3::Hasher::new();
@@ -534,11 +577,12 @@ pub(crate) fn source_hasher(
 	h.update(&features.to_le_bytes());
 	h.update(&(source.len() as u64).to_le_bytes());
 	h.update(source);
-	for (name, value) in aliases {
+	for AliasUse { name, value, global, suffix } in aliases {
 		h.update(&(name.len() as u64).to_le_bytes());
 		h.update(name);
 		h.update(&(value.len() as u64).to_le_bytes());
 		h.update(value);
+		h.update(&[u8::from(*global) | u8::from(*suffix) << 1]);
 	}
 	h.update(&line.to_le_bytes());
 	h
@@ -1293,14 +1337,29 @@ mod tests {
 
 		let src = b"a\n";
 		let mut parser = Parser::new(src, Features::NONE, &Aliases);
-		parser.next_command().unwrap().unwrap();
+		let lead = parser.next_command().unwrap().unwrap();
 		let first = parser.next_command().unwrap().unwrap();
 		let second = parser.next_command().unwrap().unwrap();
 		assert_eq!(first.span, second.span);
 		assert!(!first.source_replay && !second.source_replay);
+		// The two read from the text the alias `a` left: they keep their
+		// syntax, which their source does not give.
+		assert!(!lead.carried && first.carried && second.carried);
 		let first = lower_deferred(&first, src, ModeId::Bash, Features::NONE).unwrap();
 		let second = lower_deferred(&second, src, ModeId::Bash, Features::NONE).unwrap();
 		assert_ne!(first.id, second.id);
+		assert!(first.kept_syntax.is_some() && second.kept_syntax.is_some());
+		let restored = crate::bash::trace::syntax::UnitSyntax::restore(&second).unwrap();
+		let crate::bash::trace::syntax::Root::List(list) = restored.tree.view() else {
+			panic!("a command list");
+		};
+		assert_eq!(
+			bstr::BStr::new(&crate::bash::syntax::print_list(
+				list,
+				crate::bash::syntax::PrintStyle::Compact
+			)),
+			"echo two"
+		);
 	}
 
 	#[test]
