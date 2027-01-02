@@ -7,12 +7,18 @@
 //! lifetime), and a wait for a contended lock ends with the shell's
 //! cancellation.
 //!
-//! A thread blocked in `flock(2)` can only be interrupted by a signal, which a
-//! builtin has no business sending inside its host process. A contended lock
-//! is therefore retried without blocking, pausing [`RETRY_FIRST`] and then
-//! twice as long each time up to [`RETRY_MAX`], so `-w` deadlines and
-//! cancellation are exact and nothing is left behind in the kernel's wait
-//! queue.
+//! The kernel hands a freed lock to the request at the head of its wait
+//! queue, so a waiter must be in that queue to get its turn beside other
+//! programs' blocked requests. A thread blocked in `flock(2)` can only be
+//! interrupted by a signal, which a builtin has no business sending inside
+//! its host process. On Linux a contended `flock(2)` lock is therefore waited
+//! for by a util-linux `flock(1)` child on the same open file description,
+//! killed when the wait is cancelled or times out (`queue.rs`). Without
+//! `/usr/bin/flock`, on other systems, and for `--fcntl` (older util-linux
+//! lacks it), a contended lock is retried without blocking, pausing
+//! [`RETRY_FIRST`] and then twice as long each time up to [`RETRY_MAX`]. Such
+//! a waiter is not fair: while another program's request waits in the queue,
+//! each freed lock goes to that request.
 //!
 //! Options, diagnostics and exit statuses follow util-linux `flock.c`
 //! (`sysexits.h` statuses; the `-E` status for a conflict or timeout; the
@@ -35,6 +41,9 @@ use crate::{
 	host::{AsyncUtility, Host, ShellCommand, strip_errno},
 	openfile::OpenFile,
 };
+
+#[cfg(target_os = "linux")]
+mod queue;
 
 /// `sysexits.h`: the command was used incorrectly.
 const EX_USAGE: i32 = 64;
@@ -857,6 +866,12 @@ async fn acquire(
 	api: Api,
 	patience: Patience,
 ) -> io::Result<bool> {
+	#[cfg(target_os = "linux")]
+	if matches!(api, Api::Flock) && !sys::try_lock(file, operation, api)? {
+		if let Some(taken) = queue::take_turn(file, operation, patience).await? {
+			return Ok(taken);
+		}
+	}
 	let mut retry = RETRY_FIRST;
 	loop {
 		if sys::try_lock(file, operation, api)? {
@@ -1689,5 +1704,424 @@ mod tests {
 		hold(&a.try_clone().expect("dup"), Operation::Shared);
 		drop(a);
 		hold(&b, Operation::Exclusive);
+	}
+
+	/// Waits in the kernel's lock queue. These tests read `/proc/locks`, whose
+	/// `->` lines are the requests waiting there, so they run on Linux.
+	#[cfg(target_os = "linux")]
+	mod queue {
+		use std::{
+			os::unix::{fs::MetadataExt as _, process::CommandExt as _},
+			process::{Child, Command, Stdio},
+			sync::atomic::{AtomicBool, Ordering},
+		};
+
+		use super::*;
+
+		/// `/usr/bin/flock`, or `None`, with the reason on stderr, where it is
+		/// missing.
+		fn system_flock() -> Option<&'static Path> {
+			let path = Path::new("/usr/bin/flock");
+			if path.exists() {
+				return Some(path);
+			}
+			eprintln!(
+				"skipped: {} is missing, and this test needs util-linux flock, which waits in the \
+				 kernel's lock queue",
+				path.display()
+			);
+			None
+		}
+
+		/// The process of each request that waits in the kernel's queue for a
+		/// lock on `file`'s file, once three readings of `/proc/locks` in a row
+		/// agree. The kernel serves that table a page per read, and locks that
+		/// other processes take and drop between two pages move its entries:
+		/// one reading can skip a request that stays queued, or list it twice.
+		fn waiters_on(file: &File) -> Vec<libc::pid_t> {
+			let meta = file.metadata().expect("lock file metadata");
+			let id = format!(
+				"{:02x}:{:02x}:{}",
+				libc::major(meta.dev()),
+				libc::minor(meta.dev()),
+				meta.ino()
+			);
+			let reading = || {
+				let mut pids: Vec<libc::pid_t> = std::fs::read_to_string("/proc/locks")
+					.expect("/proc/locks")
+					.lines()
+					.filter_map(|line| {
+						// `1: -> FLOCK  ADVISORY  WRITE <pid> <dev>:<inode> 0 EOF`
+						let mut fields = line.split_whitespace().skip(1);
+						if fields.next()? != "->" {
+							return None;
+						}
+						let mut fields = fields.skip(3);
+						let pid = fields.next()?.parse().ok()?;
+						(fields.next()? == id).then_some(pid)
+					})
+					.collect();
+				pids.sort_unstable();
+				pids
+			};
+			let mut last = reading();
+			let mut agreeing = 1;
+			for _ in 0..100 {
+				let next = reading();
+				agreeing = if next == last { agreeing + 1 } else { 1 };
+				last = next;
+				if agreeing == 3 {
+					break;
+				}
+			}
+			last
+		}
+
+		fn queued_on(file: &File) -> usize {
+			waiters_on(file).len()
+		}
+
+		/// Process `pid`'s state letter and start time (fields 3 and 22 of
+		/// `/proc/<pid>/stat`); `None` once it has been reaped.
+		fn stat_of(pid: libc::pid_t) -> Option<(String, u64)> {
+			let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+			// The fields after the command name, which is in parentheses.
+			let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+			Some(((*fields.first()?).to_owned(), fields.get(19)?.parse().ok()?))
+		}
+
+		/// Process `pid`'s parent (field 4 of `/proc/<pid>/stat`); `None` once
+		/// it has been reaped.
+		fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
+			let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+			let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+			fields.get(1)?.parse().ok()
+		}
+
+		/// Whether the process that `pid` named when it started at `start` has
+		/// not ended: it is not reaped, not a zombie, and the number names no
+		/// later process.
+		fn runs(pid: libc::pid_t, start: u64) -> bool {
+			stat_of(pid)
+				.is_some_and(|(state, started)| started == start && state != "Z" && state != "X")
+		}
+
+		/// Waits until `done` says so, for at most a quarter of [`LIMIT`], so
+		/// that a wait that never queued is reported as such before the `flock`
+		/// under test runs out of time; it leaves the runtime's thread to the
+		/// waits under test.
+		async fn until(mut done: impl FnMut() -> bool) -> bool {
+			let deadline = Instant::now() + LIMIT / 4;
+			while !done() {
+				if Instant::now() >= deadline {
+					return false;
+				}
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+			true
+		}
+
+		fn release(file: &File) {
+			assert!(sys::try_lock(file, Operation::Unlock, Api::Flock).expect("unlock"));
+		}
+
+		/// The turns written to `dir/turns` so far: an `x` for each
+		/// contender's, a `w` for the waiter's.
+		fn turns(dir: &Path) -> String {
+			std::fs::read_to_string(dir.join("turns")).unwrap_or_default()
+		}
+
+		/// util-linux `flock` processes taking turns on `dir/lock`: each holds
+		/// it for 0.2 s, writes its `x` to `dir/turns`, and asks again at once,
+		/// so it waits in the kernel's queue. Each runs in a process group of
+		/// its own, which is killed when this is dropped.
+		struct Contenders(Vec<Child>);
+
+		impl Contenders {
+			fn start(flock: &Path, dir: &Path, count: usize) -> Self {
+				let turn = format!(
+					"while :; do {} lock sh -c 'echo x >> turns; sleep 0.2'; done",
+					flock.display()
+				);
+				Self(
+					(0..count)
+						.map(|_| {
+							Command::new("sh")
+								.args(["-c", &turn])
+								.current_dir(dir)
+								.process_group(0)
+								.spawn()
+								.expect("contender")
+						})
+						.collect(),
+				)
+			}
+		}
+
+		impl Drop for Contenders {
+			fn drop(&mut self) {
+				for contender in &mut self.0 {
+					let group = libc::pid_t::try_from(contender.id()).expect("process number");
+					// SAFETY: the group this contender leads; it is not reaped yet,
+					// so its number still names it.
+					unsafe { libc::kill(-group, libc::SIGKILL) };
+					let _ = contender.wait();
+				}
+			}
+		}
+
+		/// Contract: a waiting `flock` puts a request in the kernel's queue,
+		/// beside the requests of util-linux `flock` processes, and takes its
+		/// turn there: it gets the lock within one round of theirs. The kernel
+		/// gives a freed lock to the request at the head of its queue, so a
+		/// waiter that only retries without blocking has no request there and
+		/// wins a handover only by luck.
+		#[tokio::test]
+		async fn a_waiter_takes_its_turn_among_blocked_system_flocks() {
+			let Some(system) = system_flock() else { return };
+			let dir = tempfile::tempdir().expect("tempdir");
+			let holder = other_handle(dir.path());
+			hold(&holder, Operation::Exclusive);
+			let _contenders = Contenders::start(system, dir.path(), 3);
+			assert!(until(|| queued_on(&holder) == 3).await, "the contenders did not queue");
+			release(&holder);
+			// SAFETY: no arguments.
+			let me = unsafe { libc::getpid() };
+			// Whether the waiter has a request queued: its `flock(1)` child's, or
+			// this process's own; each contender's is a child of its own shell.
+			let mine = || {
+				waiters_on(&holder)
+					.into_iter()
+					.any(|pid| pid == me || parent_of(pid) == Some(me))
+			};
+			// A wait that took the lock in the moment between two contenders'
+			// turns never had to queue, and proves nothing: try again then.
+			for _ in 0..3 {
+				// Ask just after a contender took the lock, which it holds for
+				// 0.2 s: the waiter has to queue.
+				let seen = turns(dir.path()).len();
+				assert!(until(|| turns(dir.path()).len() > seen).await, "no contender took the lock");
+				let from = turns(dir.path()).len();
+				let queued = AtomicBool::new(false);
+				let waiter = flock(&["lock", "sh", "-c", "echo w >> turns"], dir.path());
+				let patience = async {
+					queued.store(until(mine).await, Ordering::SeqCst);
+					// Four of their turns, and the waiter has had its chance.
+					while turns(dir.path())[from..].matches('x').count() < 4 {
+						tokio::time::sleep(Duration::from_millis(1)).await;
+					}
+				};
+				let run = tokio::select! {
+					run = waiter => Some(run),
+					() = patience => None,
+				};
+				let order = turns(dir.path())[from..].to_owned();
+				eprintln!("turns after the waiter asked (x theirs, w the waiter's): {order:?}");
+				let queued = queued.load(Ordering::SeqCst);
+				let Some(run) = run else {
+					assert!(queued, "the waiter put no request in the kernel's queue: {order:?}");
+					panic!("no turn for the waiter in four of theirs: {order:?}");
+				};
+				if !queued {
+					continue;
+				}
+				assert_eq!(run.code, 0, "{}", run.err);
+				let ahead = order.split('w').next().unwrap_or_default().matches('x').count();
+				assert!(ahead <= 3, "{ahead} turns of theirs came before the waiter's: {order:?}");
+				return;
+			}
+			panic!("in three tries the waiter never put a request in the kernel's queue");
+		}
+
+		/// Contract: cancelling a wait ends it and takes its request out of
+		/// the kernel's queue, so the lock is not taken for it later,
+		/// whether it waits on a file it opened or on one of the shell's
+		/// descriptors.
+		#[tokio::test]
+		async fn a_cancelled_wait_leaves_the_queue() {
+			let Some(_) = system_flock() else { return };
+			let dir = tempfile::tempdir().expect("tempdir");
+			let shell_fd = other_handle(dir.path());
+			let forms: [(&[&str], bool); 2] = [(&["lock", "echo", "ran"], false), (&["9"], true)];
+			for (args, descriptor) in forms {
+				let holder = other_handle(dir.path());
+				hold(&holder, Operation::Exclusive);
+				let fds = match descriptor {
+					true => vec![(9, Fd::File(shell_fd.try_clone().expect("dup")))],
+					false => Vec::new(),
+				};
+				let cancel = CancellationToken::new();
+				let waiter = async {
+					let run = flock_with(args, dir.path(), fds, Some(cancel.clone())).await;
+					(run, Instant::now())
+				};
+				let canceller = async {
+					assert!(until(|| queued_on(&holder) == 1).await, "{args:?} did not queue");
+					cancel.cancel();
+					Instant::now()
+				};
+				let ((run, ended), cancelled) = tokio::join!(waiter, canceller);
+				let took = ended.saturating_duration_since(cancelled);
+				eprintln!("{args:?} ended {took:?} after the cancel");
+				assert_eq!((run.code, run.out.as_str()), (130, ""), "{args:?}");
+				assert!(until(|| queued_on(&holder) == 0).await, "{args:?} left its request queued");
+				drop(holder);
+				assert!(
+					free(&other_handle(dir.path())),
+					"{args:?}: the lock was taken for the cancelled wait"
+				);
+			}
+		}
+
+		/// Contract: a `-w` wait that runs out ends at its deadline, not
+		/// before, with the conflict status, and takes its
+		/// request out of the queue, in both forms.
+		#[tokio::test]
+		async fn a_timed_out_wait_leaves_the_queue() {
+			let Some(_) = system_flock() else { return };
+			let dir = tempfile::tempdir().expect("tempdir");
+			let shell_fd = other_handle(dir.path());
+			let forms: [(&[&str], bool); 2] =
+				[
+					(&["-w", "0.3", "-E", "5", "lock", "echo", "ran"], false),
+					(&["-w", "0.3", "-E", "5", "9"], true),
+				];
+			for (args, descriptor) in forms {
+				let holder = other_handle(dir.path());
+				hold(&holder, Operation::Exclusive);
+				let fds = match descriptor {
+					true => vec![(9, Fd::File(shell_fd.try_clone().expect("dup")))],
+					false => Vec::new(),
+				};
+				let started = Instant::now();
+				let (run, queued) = tokio::join!(
+					flock_with(args, dir.path(), fds, None),
+					until(|| queued_on(&holder) == 1)
+				);
+				let waited = started.elapsed();
+				eprintln!("{args:?} gave up after {waited:?}");
+				assert!(queued, "{args:?} did not queue");
+				assert_eq!((run.code, run.out.as_str()), (5, ""), "{args:?}");
+				assert!(waited >= Duration::from_millis(300), "{args:?} gave up after {waited:?}");
+				assert_eq!(queued_on(&holder), 0, "{args:?} left its request queued");
+				drop(holder);
+				assert!(
+					free(&other_handle(dir.path())),
+					"{args:?}: the lock was taken for the wait that gave up"
+				);
+			}
+		}
+
+		/// Contract: a wait holds no thread. With fifty `flock`s queued at once
+		/// on a runtime of one thread, another command of that runtime still
+		/// runs, the process has not grown a thread per wait, and all fifty end
+		/// when cancelled.
+		#[tokio::test]
+		async fn fifty_waits_leave_the_runtime_free() {
+			let Some(_) = system_flock() else { return };
+			let threads = || std::fs::read_dir("/proc/self/task").expect("/proc/self/task").count();
+			let dir = tempfile::tempdir().expect("tempdir");
+			let holder = other_handle(dir.path());
+			hold(&holder, Operation::Exclusive);
+			let before = threads();
+			let cancel = CancellationToken::new();
+			let waits = futures::future::join_all(
+				(0..50).map(|_| {
+					flock_with(&["lock", "true"], dir.path(), Vec::new(), Some(cancel.clone()))
+				}),
+			);
+			let meanwhile = async {
+				assert!(
+					until(|| queued_on(&holder) == 50).await,
+					"not all fifty queued: {}",
+					queued_on(&holder)
+				);
+				let grown = threads().saturating_sub(before);
+				let other = flock(&["-n", "other", "echo", "ran"], dir.path()).await;
+				cancel.cancel();
+				(grown, other)
+			};
+			let (runs, (grown, other)) = tokio::join!(waits, meanwhile);
+			eprintln!("threads added while fifty waited: {grown}");
+			assert_eq!((other.code, other.out.as_str()), (0, "ran\n"));
+			assert!(grown < 25, "{grown} threads more while fifty waited");
+			let codes: Vec<i32> = runs.iter().map(|run| run.code).collect();
+			assert!(codes.iter().all(|&code| code == 130), "{codes:?}");
+			assert!(until(|| queued_on(&holder) == 0).await, "cancelled waits stayed queued");
+			drop(holder);
+			assert!(free(&other_handle(dir.path())), "the lock was taken for a cancelled wait");
+		}
+
+		/// Contract: a process that dies while one of its `flock`s waits does
+		/// not keep the lock: its waiting `flock(1)`, as a shell's would, keeps
+		/// its place in the queue, takes the lock at its turn and ends, and the
+		/// lock is free again.
+		#[tokio::test]
+		async fn a_dead_process_leaves_the_lock_free_after_its_turn() {
+			let Some(_) = system_flock() else { return };
+			const WAITING_IN: &str = "OMP_FLOCK_TEST_WAITING_IN";
+			if let Some(dir) = std::env::var_os(WAITING_IN) {
+				// The process the test starts: it waits until it is killed.
+				let _ = flock(&["lock", "true"], Path::new(&dir)).await;
+				return;
+			}
+			let dir = tempfile::tempdir().expect("tempdir");
+			let holder = other_handle(dir.path());
+			hold(&holder, Operation::Exclusive);
+			// In a process group of its own, so that nothing sent to this test's
+			// group reaches it or its `flock(1)`.
+			let mut waiting = Command::new(std::env::current_exe().expect("test binary"))
+				.args([
+					"--exact",
+					"flock::tests::queue::a_dead_process_leaves_the_lock_free_after_its_turn",
+				])
+				.env(WAITING_IN, dir.path())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.process_group(0)
+				.spawn()
+				.expect("waiting process");
+			let queued = until(|| queued_on(&holder) == 1).await;
+			waiting.kill().expect("kill the waiting process");
+			waiting.wait().expect("reap the waiting process");
+			assert!(queued, "the other process's wait did not queue");
+			release(&holder);
+			assert!(
+				until(|| queued_on(&holder) == 0 && free(&other_handle(dir.path()))).await,
+				"the dead process's wait kept the lock"
+			);
+		}
+
+		/// Contract: a wait whose `flock(1)` is killed from outside goes
+		/// on: its command does not run while the lock is held elsewhere, and
+		/// runs once the lock is free.
+		#[tokio::test]
+		async fn a_wait_outlives_its_killed_flock() {
+			let Some(_) = system_flock() else { return };
+			let dir = tempfile::tempdir().expect("tempdir");
+			let holder = other_handle(dir.path());
+			hold(&holder, Operation::Exclusive);
+			let ran = dir.path().join("ran");
+			let meddler = async {
+				assert!(until(|| queued_on(&holder) == 1).await, "the wait did not queue");
+				let queue = waiters_on(&holder)[0];
+				let (_, start) = stat_of(queue).expect("the waiting flock(1)");
+				// SAFETY: the process that waits for this test's `flock`: its
+				// number cannot be reused while its request is queued.
+				assert_eq!(unsafe { libc::kill(queue, libc::SIGKILL) }, 0);
+				assert!(until(|| !runs(queue, start)).await, "the killed flock(1) lives on");
+				// Time for a wait that took the kill for its turn to run its
+				// command.
+				tokio::time::sleep(Duration::from_millis(200)).await;
+				let early = ran.exists();
+				release(&holder);
+				early
+			};
+			let (run, early) = tokio::join!(flock(&["lock", "touch", "ran"], dir.path()), meddler);
+			assert!(!early, "the command ran while the lock was held elsewhere");
+			assert_eq!(run.code, 0, "{}", run.err);
+			assert!(ran.exists(), "the command did not run");
+		}
+
 	}
 }
