@@ -60,7 +60,7 @@ import {
 	tryAcquireSessionLock,
 } from "./session-storage";
 import { canonicalProfile, ensureMoveScope } from "./move-scope";
-import { eexist, enoent } from "./session-storage-errors";
+import { eexist, enoent, SessionClaimUnverifiedError } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
@@ -5899,6 +5899,8 @@ interface SqliteLock {
 	readonly key: string;
 	readonly lease: FileLockHandle;
 	holders: number;
+	/** Why the lock could not be taken, when it stands in for one that guards nothing (see #takeSqliteLock). */
+	readonly unverified?: unknown;
 }
 
 /** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
@@ -6369,7 +6371,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim's OS lock is held by another process. `onLost` is called when the
 	 * claim is found lost, at once when it already is. `lookupBy` is an
 	 * acquire's deadline, which a new claim's first statement keeps its read of
-	 * the lease row within (see {@link LeaseClaim.lookupBy}).
+	 * the lease row within (see {@link LeaseClaim.lookupBy}). `strict` throws
+	 * {@link SessionClaimUnverifiedError} where the SQLite lock cannot be
+	 * taken (see #takeSqliteLock).
 	 */
 	claim(
 		sessionId: string,
@@ -6377,13 +6381,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		onLost: (() => void) | undefined,
 		lockBoundMs = LEASE_CLAIM_LOCK_BOUND_MS,
 		lookupBy?: number,
+		strict = false,
 	): LeaseClaim | null {
 		const leaseId = sessionLeaseId(file) ?? sessionId;
 		let claim = this.#leases.get(leaseId);
+		if (claim && strict && claim.lock?.unverified !== undefined) {
+			throw new SessionClaimUnverifiedError(leaseId, claim.lock.unverified);
+		}
 		if (!claim) {
 			let lock: SqliteLock | undefined;
 			if (this.#gate === "lock") {
-				const taken = this.#takeSqliteLock(leaseId);
+				const taken = this.#takeSqliteLock(leaseId, strict);
 				if (taken === null) return null;
 				lock = taken;
 			}
@@ -6490,7 +6498,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// deadline never reached: the acquire waits for its answer no longer than its wait, or than the least time a
 			// claim of its own would get (LEASE_CLAIM_SEND_FLOOR_MS).
 			const joined = options.waitMs !== undefined && this.#leases.has(sessionLeaseId(file) ?? sessionId);
-			const claim = this.claim(sessionId, file, options.onLost, lockBound, lookupBy);
+			const claim = this.claim(sessionId, file, options.onLost, lockBound, lookupBy, options.strict === true);
 			if (!claim) {
 				// Only a SQLite claim's OS lock refuses here: another process holds it, and may be letting it go.
 				const left = lockDeadline - performance.now();
@@ -6516,7 +6524,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				if (!(err instanceof LeaseWaitOver)) {
 					logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
-					return claim;
+					if (!options.strict) return claim;
+					// A strict claim is verified or refused: this one drops its registration and says why.
+					this.release(claim, file, options.onLost, settle);
+					throw new SessionClaimUnverifiedError(sessionId, err);
 				}
 				cut = err;
 			}
@@ -6826,22 +6837,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	/** Take the SQLite OS lock of `sessionId`, or share this process's; `null` while another process holds it. */
-	#takeSqliteLock(sessionId: string): SqliteLock | null {
+	/**
+	 * Take the SQLite OS lock of `sessionId`, or share this process's; `null` while another process holds it. A lock
+	 * that cannot be taken stands in as held and guards nothing, unless `strict`: then it throws
+	 * {@link SessionClaimUnverifiedError}, as it does for a stand-in another claim of this process shares.
+	 */
+	#takeSqliteLock(sessionId: string, strict = false): SqliteLock | null {
 		const key = `${sqliteFileIdentity(this.#sqliteFile ?? "", false)}\n${sessionId}`;
 		let lock = sqliteLocks.get(key);
 		if (!lock) {
 			let lease: FileLockHandle | null;
+			let unverified: unknown;
 			try {
 				lease = tryAcquireSessionLock(key);
 			} catch (err) {
+				if (strict) throw new SessionClaimUnverifiedError(sessionId, err);
 				// As a file claim that cannot be probed: counts as held, guards nothing.
 				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
 				lease = { release: () => {} };
+				unverified = err;
 			}
 			if (!lease) return null;
-			lock = { key, lease, holders: 0 };
+			lock = unverified === undefined ? { key, lease, holders: 0 } : { key, lease, holders: 0, unverified };
 			sqliteLocks.set(key, lock);
+		} else if (strict && lock.unverified !== undefined) {
+			throw new SessionClaimUnverifiedError(sessionId, lock.unverified);
 		}
 		lock.holders++;
 		return lock;

@@ -68,3 +68,55 @@ export class SessionIndexUnconfirmedError extends Error {
 		this.path = path;
 	}
 }
+
+/**
+ * A strict claim (`SessionAcquireOptions.strict`) whose holding could not be verified: the claim statement failed, or
+ * the SQLite session lock could not be taken. A claim that is not strict counts as held and guards nothing then; a
+ * strict one refuses instead.
+ */
+export class SessionClaimUnverifiedError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string, cause: unknown) {
+		super(
+			`Could not verify the claim of session ${sessionId}: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{
+				cause,
+			},
+		);
+		this.name = "SessionClaimUnverifiedError";
+		this.sessionId = sessionId;
+	}
+}
+
+/**
+ * A write of a SQL store that takes part in project moves whose key no claim registration of this store names, and
+ * whose session row was not there (or was gone when the write locked it): the write sent nothing. `sessionRow` is the
+ * row the key belongs to, the key itself for a top-level key.
+ */
+export class SessionWriteUnadmittedError extends Error {
+	readonly path: string;
+	readonly sessionRow: string;
+
+	constructor(path: string, sessionRow: string) {
+		super(
+			path === sessionRow
+				? `Cannot write ${path}: no claim of this process names it and it is not in the store`
+				: `Cannot write ${path}: no claim of this process names its session ${sessionRow}, which is not in the store`,
+		);
+		this.name = "SessionWriteUnadmittedError";
+		this.path = path;
+		this.sessionRow = sessionRow;
+	}
+}
+
+/**
+ * The omp daemon that coordinates project moves could not be reached, or did not answer, for a step a SQL store that
+ * takes part in moves cannot take without it (enrolling a claim, reserving a rename): the write sent nothing.
+ */
+export class SessionDaemonUnavailableError extends Error {
+	constructor(detail: string, options?: ErrorOptions) {
+		super(`The omp daemon is not available: ${detail}`, options);
+		this.name = "SessionDaemonUnavailableError";
+	}
+}
