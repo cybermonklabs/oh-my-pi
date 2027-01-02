@@ -3924,9 +3924,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			},
 			// Read live: an attempt the backend runs again after a rollback before its `COMMIT` hand-off compares the
 			// set the first attempt froze (CHAIN9 section 3; r6 section 13, 14:07Z).
-			get frozenTargets() {
-				return entry.frozenTargets;
-			},
+			frozenTargets: entry.frozenTargets,
 		};
 		let answer: JournalOutcome | void | boolean;
 		try {
