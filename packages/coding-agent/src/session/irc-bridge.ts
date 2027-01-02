@@ -414,11 +414,14 @@ export class IrcBridge {
 	/**
 	 * Persists queued IRC records that missed their step-boundary injection, idle wakes included. `keep` takes, in
 	 * order, each record it answers true for: a disposing session's completed background results, which it writes
-	 * itself so their receipts settle.
+	 * itself so their receipts settle. `fit` replaces the rest with what fits the context (a digest for the others).
 	 */
-	flushPending(keep?: (record: AgentMessage) => boolean): void {
-		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
-			if (keep?.(record)) continue;
+	flushPending(
+		keep?: (record: AgentMessage) => boolean,
+		fit?: (records: AgentMessage[]) => readonly AgentMessage[],
+	): void {
+		const records = [...this.drainPending(), ...this.drainIdleWakes()].filter(record => !keep?.(record));
+		for (const record of fit ? fit(records) : records) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
 			commitRecordReceipts([record]);

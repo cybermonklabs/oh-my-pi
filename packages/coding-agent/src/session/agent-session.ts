@@ -3193,7 +3193,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...this.#irc.drainPending(),
 				...this.#irc.drainIdleWakes(),
 			];
-			this.#wakeForIrc(this.#foldStrandedIrcAsidesBeforeWake(records));
+			this.#wakeForIrc(this.#foldStrandedIrcAsidesBeforeWake([...(this.#fitQueued(records, [], true) ?? records)]));
 		} finally {
 			// Folding the last record removes a wake source without starting another loop.
 			this.#scheduleRunCheck();
@@ -3525,7 +3525,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return;
 		}
-		const wakes = this.#irc.drainIdleWakes();
+		const drained = this.#irc.drainIdleWakes();
+		const wakes = [...(this.#fitQueued(drained, [], true) ?? drained)];
 		if (wakes.length > 0 && this.#startIrcWake(wakes)) {
 			// Deliveries the wake turn leaves behind are re-requested once its in-flight bracket ends.
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
@@ -3557,7 +3558,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
 		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
 		// Recorded like IrcBridge.flushPending(), and a tagged aside's deferred effects apply with it.
-		this.#recordWithoutTurn([...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()]);
+		const pending = [...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
+		this.#recordWithoutTurn([...(this.#fitQueued(pending, [], true) ?? pending)]);
 		const delivery = this.yieldQueue.takeIdle();
 		if (delivery.messages.length === 0) return;
 		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
@@ -12777,11 +12779,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The IRC queue's records missed their step-boundary injection: they are written now. A completed background
 		// result among them (an aside no turn took) is kept as the ones below are, so its receipt settles with its
 		// write ({@link #keepWakeResults}).
-		this.#irc.flushPending(record => {
-			if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
-			this.#keepWakeResults([record]);
-			return true;
-		});
+		this.#irc.flushPending(
+			record => {
+				if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
+				this.#keepWakeResults([record]);
+				return true;
+			},
+			// What the next start's first request would take stays within the room too.
+			records => this.#fitQueued(records, [], true) ?? records,
+		);
 		// So is a completed background result whose wake turn still waits in its preparation or for its observer: that
 		// wait ends on a disposed session, in a discard.
 		this.#keepWaitingWakeResults();
@@ -20157,12 +20163,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * them while they fit ({@link planQueuedDelivery}), else what fits, with one digest for the rest, which the session
 	 * file keeps whole out of the model's context, each entry with its own custom type and details (a sender that
 	 * reads its own lines back counts it handled). Undefined when there is nothing to fit or no window to fit it in:
-	 * the caller delivers all as before. A promise when something is stored: after the messages already ended are,
-	 * so the file keeps their order.
+	 * the caller delivers all as before. Within a run, a promise when something is stored: after the messages the run
+	 * already ended are, so the file keeps their order. `idle` (no run streams, nothing of one is left to store in
+	 * order) stores at once.
 	 */
 	#fitQueued(
 		records: readonly AgentMessage[],
 		jobs: readonly (() => AgentMessage | null)[],
+		idle: true,
+	): readonly AgentMessage[] | undefined;
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined;
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+		idle = false,
 	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined {
 		if (records.length === 0 && jobs.length === 0) return undefined;
 		const budget = this.#maintenance.queuedDeliveryRoom();
@@ -20187,9 +20204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.spendQueuedBroadcast(plan.broadcastTokens);
 		if (plan.surplus.length === 0) return plan.deliver.map(({ record }) => record);
 		const sessionId = this.sessionId;
-		return this.#messageEndPersistenceTail.then(() => {
-			// A move to another session took this one's queue with it.
-			if (this.#isDisposed || this.sessionId !== sessionId) return [];
+		const store = (): readonly AgentMessage[] => {
 			const entryIds = plan.surplus.map(record =>
 				this.sessionManager.appendCustomMessage({
 					...(record as CustomMessage),
@@ -20213,7 +20228,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 			});
 			return [...delivered, digest];
-		});
+		};
+		if (idle) return store();
+		return this.#messageEndPersistenceTail.then(() =>
+			// A move to another session took this one's queue with it.
+			this.#isDisposed || this.sessionId !== sessionId ? [] : store(),
+		);
 	}
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {

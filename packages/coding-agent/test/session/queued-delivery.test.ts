@@ -10,6 +10,7 @@ import {
 	queuedDigestMessage,
 	queuedLabel,
 	queuedReadUrl,
+	queuedText,
 	renderQueuedDocument,
 } from "@oh-my-pi/pi-coding-agent/session/queued-delivery";
 
@@ -166,8 +167,8 @@ describe("the cut record and the digest", () => {
 	it("shows the beginning and says where the rest is", () => {
 		const record = check(1);
 		const shown = cut(record, 4);
-		expect(String(shown.content)).toStartWith(String(record.content).slice(0, 12));
-		expect(String(shown.content)).toContain("read history://current/queued/x1");
+		expect(queuedText(shown)).toStartWith(queuedText(record).slice(0, 12));
+		expect(queuedText(shown)).toContain("read history://current/queued/x1");
 	});
 
 	it("names the count, the senders, the kinds, the time and the read line", () => {
