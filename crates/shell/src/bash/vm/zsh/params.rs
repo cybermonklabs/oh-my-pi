@@ -3011,7 +3011,7 @@ pub(super) fn assignsparam_meta(
 					},
 					// A special `unset` kept ([`kept_special`]): set again
 					// with its flags, `export` included.
-					Some(mut pm) if kept_special(pm.special) => {
+					Some(mut pm) if false && kept_special(pm.special) => {
 						revive_kept(ex, &mut pm)?;
 						revived = Some(Value::of(pm));
 					},
