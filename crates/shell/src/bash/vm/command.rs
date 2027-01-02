@@ -1179,9 +1179,6 @@ fn expand(
 		// the ones after the command word (exec.c:3406, 3611), in the shell
 		// when the child does that; once: a qualifier's code that ran since
 		// may set it again.
-		if zsh && !zsh_glob_walking(vp) {
-			zsh_last_arg(k, vp, cx);
-		}
 		let globs = std::mem::take(&mut st(vp).globs);
 		let mut argv = std::mem::take(&mut st(vp).argv);
 		let mut child_failed = false;
@@ -1229,7 +1226,7 @@ fn expand(
 	{
 		return done;
 	}
-	if zsh && !globbed {
+	if zsh {
 		zsh_last_arg(k, vp, cx);
 	}
 	// zsh `exec` with redirections and no command (`nullexec` 1) under
