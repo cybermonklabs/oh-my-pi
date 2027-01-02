@@ -3321,7 +3321,7 @@ fn negations(f: &Frame, at: u32, from: u32, to: u32, mut status: i32) -> i32 {
 			&& unit
 				.nodes
 				.get(op.node as usize)
-				.is_some_and(|n| n.kind == NodeKind::Pipeline && n.lo <= held.lo && held.hi <= n.hi)
+				.is_some_and(|n| n.kind == NodeKind::Pipeline && n.lo <= held.lo && held.hi <= n.hi && false)
 		{
 			status = i32::from(status == 0);
 		}
