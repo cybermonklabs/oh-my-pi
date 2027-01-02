@@ -7126,7 +7126,7 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 
 /// A new pseudo-terminal, no process's controlling terminal: the master
 /// and the slave.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
 	use std::os::fd::{FromRawFd as _, OwnedFd};
 
@@ -7173,8 +7173,46 @@ fn device_of(fd: std::os::fd::RawFd) -> (u32, u32) {
 	(libc::major(st.st_rdev), libc::minor(st.st_rdev))
 }
 
+/// The major and minor numbers of a macOS device number.
+#[cfg(target_os = "macos")]
+fn numbers(dev: u32) -> (u32, u32) {
+	((dev >> 24) & 0xff, dev & 0xff_ffff)
+}
+
+/// As the Linux one, from `proc_pidinfo(PROC_PIDTBSDINFO)` and `getsid`.
+#[cfg(target_os = "macos")]
+fn placed(pid: i32) -> (i32, i32, i32, Option<(u32, u32)>, i32) {
+	// SAFETY: proc_bsdinfo is plain data, valid zeroed.
+	let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+	let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+	// SAFETY: a valid buffer of `size` bytes.
+	let got =
+		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+	assert_eq!(got, size, "proc_pidinfo {pid}: {}", io::Error::last_os_error());
+	// SAFETY: plain syscall.
+	let sid = unsafe { libc::getsid(pid) };
+	// `NODEV`: no controlling terminal.
+	let terminal = (info.e_tdev != u32::MAX).then(|| numbers(info.e_tdev));
+	let foreground = if terminal.is_some() {
+		info.e_tpgid as i32
+	} else {
+		-1
+	};
+	(info.pbi_ppid as i32, sid, info.pbi_pgid as i32, terminal, foreground)
+}
+
+/// As the Linux one.
+#[cfg(target_os = "macos")]
+fn device_of(fd: std::os::fd::RawFd) -> (u32, u32) {
+	// SAFETY: stat is plain data, valid zeroed.
+	let mut st: libc::stat = unsafe { std::mem::zeroed() };
+	// SAFETY: a valid buffer for the call.
+	assert_eq!(unsafe { libc::fstat(fd, &raw mut st) }, 0, "fstat");
+	numbers(st.st_rdev as u32)
+}
+
 /// The next stop, continue or exit of `p`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn event(p: &mut Box<dyn ExtProc>) -> crate::bash::ProcEvent {
 	let waker = Waker::from(Arc::new(Unpark(thread::current())));
 	let mut cx = Context::from_waker(&waker);
@@ -7190,12 +7228,13 @@ fn event(p: &mut Box<dyn ExtProc>) -> crate::bash::ProcEvent {
 /// its pty as [`SpawnSpec::ctty`] starts in the leader's session and
 /// process group, with the pty as its controlling terminal and that group
 /// its foreground (zsh's zpty child: `setsid`, then `TIOCSCTTY`), on the
-/// vfork path and on the fork path (redirections), and stays this
-/// process's child: its stop, its continue and its exact exit status come
-/// back as for any spawn. Controls in the same run: a plain spawn beside
-/// it, and the same spawn once the leader ended, each lead a session of
-/// their own without a terminal.
-#[cfg(target_os = "linux")]
+/// vfork path and on the fork path (redirections). Its stop, its continue
+/// and its exact exit status come back as for any spawn: it stays this
+/// process's child on Linux; on macOS it is the child of the session's
+/// helper, which reports them. Controls in the same run: a plain spawn
+/// beside it, and the same spawn once the leader ended, each lead a session
+/// of their own without a terminal.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_pty_sessions_externals_run_on_its_terminal() {
 	use std::os::fd::AsRawFd as _;
@@ -7239,9 +7278,11 @@ fn a_pty_sessions_externals_run_on_its_terminal() {
 		let mut p = s.spawn(sp).unwrap();
 		let (ppid, sid, pgid, terminal, foreground) = placed(p.pid() as i32);
 		let sid = *leader.get_or_insert(sid);
+		// On macOS the helper, the session's leader, is the parent.
+		let parent = if cfg!(target_os = "macos") { sid } else { ours };
 		assert_eq!(
 			(ppid, pgid, terminal, foreground),
-			(ours, sid, Some(device_of(tty)), sid),
+			(parent, sid, Some(device_of(tty)), sid),
 			"{route}: the parent, the group, the terminal and its foreground group"
 		);
 		assert!(
@@ -7261,4 +7302,62 @@ fn a_pty_sessions_externals_run_on_its_terminal() {
 	let pid = late.pid() as i32;
 	assert_eq!(placed(pid), (ours, pid, pid, None, -1), "the same spawn once the leader ended");
 	ends(&mut late, "after the leader");
+}
+
+/// A spawn of `argv` with pty `tty` as its controlling terminal.
+#[cfg(target_os = "macos")]
+fn on_pty<'a>(argv: &'a [BString], env: &'a EnvView, tty: i32) -> SpawnSpec<'a> {
+	let mut sp = spec(argv, env, NEW);
+	sp.ctty = Some(OsHandle(tty as u64));
+	sp
+}
+
+/// macOS: the helper of a `zpty` command's session, killed while its
+/// program runs, takes the program's status with it (the program is its
+/// child): the wait reports 127 at once, where it would otherwise wait for
+/// a report that never comes, and [`ExtProc::lost`] names the loss; the
+/// next spawn on the pty leads a session of its own. Controls in the same
+/// run: the same spawn before the kill reports its own status and no loss.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_killed_pty_helper_names_its_programs_lost_statuses() {
+	use std::os::fd::AsRawFd as _;
+
+	let (_master, slave) = pty();
+	let tty = slave.as_raw_fd();
+	let env = EnvView::default();
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let session = crate::sys::spawn::lead_pty(tty).expect("a helper for the pty");
+	// SAFETY: getpid takes nothing.
+	let ours = unsafe { libc::getpid() };
+	let seven = sh("exit 7");
+	let mut before = s.spawn(on_pty(&seven, &env, tty)).unwrap();
+	let (helper, ..) = placed(before.pid() as i32);
+	assert_eq!((wait(&mut before), before.lost()), (ExitStatus::Exited(7), None), "before the kill");
+	// It outlives the helper: the kernel's `SIGHUP` at the leader's end is
+	// ignored.
+	let lasting = sh("trap '' HUP; sleep 20");
+	let mut p = s.spawn(on_pty(&lasting, &env, tty)).unwrap();
+	let pid = p.pid() as i32;
+	// SAFETY: a signal to the helper, a child of ours.
+	unsafe { libc::kill(helper, libc::SIGKILL) };
+	let start = Instant::now();
+	let status = wait(&mut p);
+	let waited = start.elapsed();
+	// SAFETY: a signal to the orphan, still running (it sleeps 20 s).
+	unsafe { libc::kill(pid, libc::SIGKILL) };
+	assert_eq!(
+		(status, p.lost().as_deref()),
+		(
+			ExitStatus::Exited(127),
+			Some("the helper that led its terminal's session ended: its exit status is lost")
+		),
+		"after the kill"
+	);
+	assert!(waited < Duration::from_secs(10), "the wait took {waited:?}");
+	let mut late = s.spawn(on_pty(&seven, &env, tty)).unwrap();
+	let pid = late.pid() as i32;
+	assert_eq!(placed(pid), (ours, pid, pid, None, -1), "the next spawn on the pty");
+	assert_eq!(wait(&mut late), ExitStatus::Exited(7));
+	drop(session);
 }

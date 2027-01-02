@@ -905,6 +905,14 @@ pub trait ExtProc: Send {
 	fn usage(&mut self) -> Option<ProcUsage> {
 		None
 	}
+	/// Why the exit status [`ExtProc::poll_wait`] reported is not the
+	/// process's own, where the host lost it (macOS: the helper that led the
+	/// process's pty session ended first, and the status went with it; the
+	/// report is then status 127). The engine prints it after the exit.
+	/// `None` (the default) for a status of the process's own.
+	fn lost(&self) -> Option<String> {
+		None
+	}
 	/// Let the process outlive this handle: dropping it then leaves the
 	/// process running, as a [`crate::bash::Lineage::detached`] one is,
 	/// where a drop otherwise ends it (`TERM`, then `KILL`). The shell's own
