@@ -36,6 +36,7 @@ import {
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isEntryPatchData } from "@oh-my-pi/pi-utils/entry-patches";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
@@ -1918,7 +1919,26 @@ interface SessionManagerStateSnapshot {
 	entryChanges: EntryChanges;
 	/** Entries of `entries` that wait to be announced until they are stored (see `#pendingDurabilityNotifications`). */
 	unannounced: readonly SessionEntry[];
+	/**
+	 * This manager's own failure when the snapshot was taken: whether it was told, when it began, the episode it was
+	 * told in, whether the session had left a file with entries the store refused, and how many such leaves there
+	 * had been. A rollback of a switch undoes the switch's leave, and no other.
+	 */
+	persistenceEpisode: {
+		told: boolean;
+		since: number | undefined;
+		episode: number | undefined;
+		leftUnstored: boolean;
+		unstoredLeaves: number;
+	};
 }
+
+/**
+ * Hears a failure of a session's store ({@link SessionManager.onPersistenceError}): `since` is when the first failure
+ * of the episode began, in Unix milliseconds, and `episode` numbers the episode, from 1, so a host tells each once.
+ * An in-place edit another writer's change refused comes with episode 0: it is no failure of the store.
+ */
+export type PersistenceErrorObserver = (error: Error, since: number, episode: number) => void;
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
 export interface ColdStoreStats {
@@ -3355,15 +3375,54 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
-	/** An observer has been told of the current failure episode, so its end is told too. */
+	/**
+	 * An observer, or the manager this copy was copied from, has been told of this manager's own current failure, so
+	 * its end is told too.
+	 */
 	#diskFailureTold = false;
 	/** When the first write of the current failure episode was refused, in Unix milliseconds. */
 	#diskFailureSince: number | undefined;
 	/**
-	 * The session left a file an observer was told had failed, before the store held every entry of it: no write of
-	 * another file stores those entries, so no end of a failure is told again.
+	 * The failure episode the observers heard last: from the first failure they hear, this manager's own or a copy's
+	 * ({@link #handedFailures}), to the moment none they heard is open. `episode` numbers it, `since` is when its first
+	 * failure began, and `open` says a failure of it is still open.
+	 */
+	#heard: { episode: number; since: number; open: boolean } | undefined;
+	/** The last episode whose end the observers heard: the store then held every entry. */
+	#endToldEpisode = 0;
+	/**
+	 * The session left a file an observer was told had failed, before the store held every entry of it, or a rollback
+	 * left the file a told failure was on: no write of another file stores those entries, so no end of a failure is
+	 * told again. A rollback of the leave undoes it.
 	 */
 	#diskFailureLeftUnstored = false;
+	/**
+	 * How many times the session left a file with entries the store refused after an observer was told of it. A
+	 * rollback counts the leaves since its snapshot: each one but the switch's own left a file between (a nested
+	 * switch's, a `/new`'s) whose entries stay unstored.
+	 */
+	#unstoredLeaves = 0;
+	/**
+	 * The failure an authoritative repair latches while it runs when none was latched
+	 * ({@link #authoritativelyRewriteCurrentStateLocked}): no write was refused, and no observer hears of it unless
+	 * the repair fails.
+	 */
+	#repairStandIn: Error | undefined;
+	/**
+	 * The manager that handed this copy its journal ({@link cloneCurrentSession}): it tells its observers of the
+	 * failures of this copy, whose writes its host's observers never see otherwise.
+	 */
+	#failureHost: SessionManager | undefined;
+	/**
+	 * The told failures of the copies this manager handed a journal, until each ends: while one is open, the end of
+	 * this manager's own failure is not the end of every failure its observers heard.
+	 */
+	readonly #handedFailures = new Map<SessionManager, { error: Error; since: number }>();
+	/**
+	 * A copy this manager handed a journal ended a told failure with entries the store never took (it left the file,
+	 * or its close failed and holds nothing): a rollback of this manager does not bring them back, so no end is told.
+	 */
+	#handedLeftUnstored = false;
 	/** Lease check timeouts already latched, which the store's drain can hand out again. */
 	readonly #notedLockTimeouts = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -3422,7 +3481,7 @@ export class SessionManager {
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
-	#persistenceErrorCallbacks = new Set<(error: Error, since: number) => void>();
+	#persistenceErrorCallbacks = new Set<PersistenceErrorObserver>();
 	#persistenceRecoveredCallbacks = new Set<() => void>();
 	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageWarning) => void, SessionStorageWarningOptions>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
@@ -3687,12 +3746,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * End the latched failure. `stored`: the store holds every entry of the session again. An observer told of the
-	 * failure hears its end, and so does the log where an earlier line named the session (see {@link #leaveUnsent}).
-	 * `left`: the session leaves the file (a new session, a load, a switch, a fork, a delete) with the entries the
-	 * store refused, so the end of that failure is never told. `retry`: the same entries go to the store again (a
-	 * move, a rollback): the episode an observer heard of stays open until a write holds them all. The unsent episode
-	 * of a held transcript ends with its hold.
+	 * End the latched failure. `stored`: the store holds every entry of the session again. `left`: the session leaves
+	 * the file (a new session, a load, a switch, a fork, a delete) with the entries the store refused, so the end of a
+	 * failure is never told again ({@link #diskFailureLeftUnstored}). `retry`: the same entries go to the store again
+	 * (a move, a rollback): the failure stays open until a write holds them all. A `stored` end also ends the unsent
+	 * episode with a line where an earlier line named the session (see {@link #leaveUnsent}); the others end it
+	 * without one. A held transcript's unsent episode ends with its hold. A copy tells the manager that handed it its
+	 * journal the same end ({@link #failureHost}).
 	 */
 	#clearDiskError(end: "stored" | "left" | "retry"): void {
 		const told = this.#diskFailureTold;
@@ -3700,14 +3760,49 @@ export class SessionManager {
 			this.#diskFailureTold = false;
 			this.#diskFailureSince = undefined;
 		}
-		if (end === "left" && told) this.#diskFailureLeftUnstored = true;
+		if (end === "left" && told) {
+			this.#diskFailureLeftUnstored = true;
+			this.#unstoredLeaves++;
+		}
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+		this.#repairStandIn = undefined;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
 		this.#endLockWait();
 		if (!this.#heldBasis) this.#leaveUnsent(end === "stored" ? "stored" : undefined);
-		if (end !== "stored" || !told || this.#diskFailureLeftUnstored) return;
+		if (end === "retry") return;
+		const host = this.#failureHost;
+		const lost = this.#diskFailureLeftUnstored || this.#handedLeftUnstored;
+		if (told && host) host.#heardHandedEnd(this, end === "stored" && !lost);
+		this.#endHeardOnceClear();
+	}
+
+	/**
+	 * The observers hear a failure that began at `since`: it opens an episode, numbered after the last one, unless one
+	 * is open. It is told with the episode's number and start, so a host tells each episode once.
+	 */
+	#hearFailure(since: number): { episode: number; since: number } {
+		const heard = this.#heard;
+		if (heard?.open) return heard;
+		this.#heard = { episode: (heard?.episode ?? 0) + 1, since, open: true };
+		return this.#heard;
+	}
+
+	/**
+	 * End the episode the observers heard once none of its failures is open: this manager's own, which a rollback
+	 * keeps open with no failure latched until a write holds every entry, and its copies' ({@link #handedFailures}).
+	 * Its end is told unless a failure they heard ended with entries the store never took
+	 * ({@link #diskFailureLeftUnstored}, {@link #handedLeftUnstored}); a failure after it opens the next episode either
+	 * way.
+	 */
+	#endHeardOnceClear(): void {
+		const heard = this.#heard;
+		if (!heard?.open || this.#diskFailureTold || this.#handedFailures.size > 0) return;
+		if (this.#diskFailure && this.#diskFailure !== this.#repairStandIn) return;
+		heard.open = false;
+		if (this.#diskFailureLeftUnstored || this.#handedLeftUnstored) return;
+		this.#endToldEpisode = heard.episode;
 		for (const observer of this.#persistenceRecoveredCallbacks) this.#invokePersistenceObserver(observer);
 	}
 
@@ -3845,27 +3940,66 @@ export class SessionManager {
 	}
 
 	/**
-	 * Deliver one failure or notice to a single observer. Observer failures are
-	 * swallowed: a host surface that throws must not corrupt session teardown.
+	 * Deliver one failure or notice to a single observer. Observer failures, a
+	 * returned promise's rejection too, are logged and swallowed: a host surface
+	 * that throws must not corrupt session teardown or end the process.
 	 */
 	#invokePersistenceObserver<T extends unknown[]>(observer: (...values: T) => void, ...values: T): void {
-		try {
-			observer(...values);
-		} catch (callbackError) {
-			logger.warn("Session persistence observer failed", {
-				error: toError(callbackError).message,
-			});
-		}
+		notifyObservers([observer], listener => listener(...values), "Session persistence observer failed");
 	}
 
 	#notifyPersistenceErrorObservers(error: Error): void {
+		this.#repairStandIn = undefined;
 		for (const observer of this.#persistenceErrorCallbacks) this.#tellPersistenceError(observer, error);
-	}
-
-	#tellPersistenceError(observer: (error: Error, since: number) => void, error: Error): void {
+		const host = this.#failureHost;
+		if (!host) return;
 		this.#diskFailureTold = true;
 		this.#diskFailureSince ??= Date.now();
-		this.#invokePersistenceObserver(observer, error, this.#diskFailureSince);
+		host.#heardHandedFailure(this, error, this.#diskFailureSince);
+	}
+
+	#tellPersistenceError(observer: PersistenceErrorObserver, error: Error): void {
+		this.#diskFailureTold = true;
+		this.#diskFailureSince ??= Date.now();
+		const heard = this.#hearFailure(this.#diskFailureSince);
+		this.#invokePersistenceObserver(observer, error, heard.since, heard.episode);
+	}
+
+	/** `copy`, a journal this manager handed over, failed: this manager's observers hear it too. */
+	#heardHandedFailure(copy: SessionManager, error: Error, since: number): void {
+		this.#handedFailures.set(copy, { error, since });
+		const heard = this.#hearFailure(since);
+		for (const observer of this.#persistenceErrorCallbacks) {
+			this.#invokePersistenceObserver(observer, error, heard.since, heard.episode);
+		}
+	}
+
+	/** The told failure of `copy` ended, with every entry stored or with some left unstored. */
+	#heardHandedEnd(copy: SessionManager, stored: boolean): void {
+		if (!this.#handedFailures.delete(copy)) return;
+		if (!stored) this.#handedLeftUnstored = true;
+		this.#endHeardOnceClear();
+	}
+
+	/**
+	 * An in-place edit another writer's change refused ({@link SessionEntryEditConflictError}): the session and the
+	 * store both keep that writer's value, so it is no failure of the store. The observers hear it, with the time they
+	 * do and no episode (0); it opens none and ends none.
+	 */
+	#tellEditConflict(observer: PersistenceErrorObserver, error: SessionEntryEditConflictError): void {
+		this.#invokePersistenceObserver(observer, error, Date.now(), 0);
+	}
+
+	/**
+	 * This copy sends nothing more (its close failed and holds nothing for a later send, or the hold it kept ended
+	 * unsent, or its entries went): the manager that handed it the journal hears a failure of it still open end with
+	 * the refused entries unstored, and no longer keeps it.
+	 */
+	#leaveFailureHost(): void {
+		const host = this.#failureHost;
+		if (!host) return;
+		this.#failureHost = undefined;
+		host.#heardHandedEnd(this, false);
 	}
 
 	/**
@@ -5259,8 +5393,7 @@ export class SessionManager {
 	 */
 	#reportEditConflict(error: SessionEntryEditConflictError): void {
 		if (this.#persistenceErrorCallbacks.size === 0) this.#unheardEditConflicts.push(error);
-		for (const observer of this.#persistenceErrorCallbacks)
-			this.#invokePersistenceObserver(observer, error, Date.now());
+		else for (const observer of this.#persistenceErrorCallbacks) this.#tellEditConflict(observer, error);
 	}
 
 	/**
@@ -5927,9 +6060,15 @@ export class SessionManager {
 		}
 	}
 
-	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
+	/** `failedAt`: when the write the repair could not prove was refused, the episode's start if none was earlier. */
+	#latchIndeterminate(
+		operationError: Error,
+		recoveryErrors: readonly Error[],
+		failedAt = Date.now(),
+	): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
 		this.#diskFailure = error;
+		this.#diskFailureSince ??= failedAt;
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
@@ -6000,7 +6139,9 @@ export class SessionManager {
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#atomicRewriteFenceEpoch = epoch;
-		if (!this.#diskFailure) this.#diskFailure = operationError;
+		// A stand-in for flush() and close() while the repair runs: no write has been refused yet, so no observer hears
+		// it.
+		if (!this.#diskFailure) this.#diskFailure = this.#repairStandIn = operationError;
 		const repair = Promise.withResolvers<void>();
 		this.#authoritativeRepair = repair.promise;
 		this.#enterUnsent();
@@ -6136,6 +6277,7 @@ export class SessionManager {
 			// latches it as indeterminate, as it does every failure of the repair.
 			if (error instanceof SessionBodyLinesChangedError) throw error;
 			this.#noteUnansweredFirstPublish(target, body, error);
+			const refusedAt = Date.now();
 			const recoveryErrors = [toError(error)];
 			try {
 				await this.#storage.drain(target);
@@ -6148,11 +6290,11 @@ export class SessionManager {
 			} catch (readFailure) {
 				if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 				recoveryErrors.push(toError(readFailure));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
+				throw this.#latchIndeterminate(operationError, recoveryErrors, refusedAt);
 			}
 			if (!matches) {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
+				throw this.#latchIndeterminate(operationError, recoveryErrors, refusedAt);
 			}
 		}
 		if (refused) return;
@@ -7976,6 +8118,13 @@ export class SessionManager {
 			leafId: this.#index.leafId(),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
+			persistenceEpisode: {
+				told: this.#diskFailureTold,
+				since: this.#diskFailureSince,
+				episode: this.#diskFailureTold ? this.#heard?.episode : undefined,
+				leftUnstored: this.#diskFailureLeftUnstored,
+				unstoredLeaves: this.#unstoredLeaves,
+			},
 		};
 	}
 
@@ -8000,6 +8149,11 @@ export class SessionManager {
 		// The clone writes what this manager may write, and nothing more.
 		clone.#leaselessWritable = new Set(this.#leaselessWritable);
 		clone.restoreState(this.captureState());
+		// The copy starts with no failure of its own: the host's stays the host's.
+		clone.#diskFailureTold = false;
+		clone.#diskFailureSince = undefined;
+		clone.#diskFailureLeftUnstored = false;
+		clone.#unstoredLeaves = 0;
 		clone.#handedId = persist ? this.#sessionId : undefined;
 		// The clone holds the same entries and writes the same journal: what this manager last read or wrote of each
 		// is the clone's base too, so its whole read tells another writer's change from its own ({@link #storedBases}).
@@ -8009,6 +8163,8 @@ export class SessionManager {
 				if (base !== undefined) clone.#storedBases.set(entry, base);
 			}
 		}
+		// The host's observers hear a failure of the copy's writes, which no one else observes.
+		if (persist) clone.#failureHost = this;
 		// A change the host still owes stays the host's.
 		clone.#rewriteRequired = false;
 		if (!persist) {
@@ -8066,6 +8222,7 @@ export class SessionManager {
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError("retry");
+		this.#restoreFailureEpisode(snapshot.persistenceEpisode, previousSessionFile !== snapshot.sessionFile);
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
@@ -8127,6 +8284,27 @@ export class SessionManager {
 		// The restored session is the one this manager's agent loop now writes.
 		if (this.#writerOwned) this.#claimSession();
 		this.#notifySessionFileChanged(previousSessionFile);
+	}
+
+	/**
+	 * The failure of the file a rollback returns to. Left for another file, a failure the observers were told of (the
+	 * target's, which refused a write) leaves its entries unstored. The snapshot's told failure is open again, in the
+	 * episode the observers heard last, until a write holds its entries, unless they heard its episode end (the store
+	 * then held them); on the same file, a failure told since stays open. The leave the rollback undoes left nothing
+	 * unstored; each other leave since the snapshot (a nested switch's, a `/new`'s, of a file between) did.
+	 */
+	#restoreFailureEpisode(episode: SessionManagerStateSnapshot["persistenceEpisode"], leaves: boolean): void {
+		const reopen = episode.told && (episode.episode ?? 0) > this.#endToldEpisode;
+		const abandoned = leaves && this.#diskFailureTold;
+		if (leaves || !this.#diskFailureTold) {
+			this.#diskFailureTold = reopen;
+			this.#diskFailureSince = reopen ? episode.since : undefined;
+		}
+		// The switch's own leave, taken with the snapshot, left entries unstored only if its failure was told.
+		const leftBetween = this.#unstoredLeaves - episode.unstoredLeaves - (episode.told ? 1 : 0);
+		this.#diskFailureLeftUnstored = episode.leftUnstored || abandoned || leftBetween > 0;
+		if (this.#diskFailureTold && this.#heard) this.#heard.open = true;
+		else this.#endHeardOnceClear();
 	}
 
 	/**
@@ -11308,6 +11486,8 @@ export class SessionManager {
 					this.#shouldHaveSessionFile()
 				)
 					await this.#hold();
+				// A copy that holds nothing sends nothing more: its host stops waiting for the end of its failure.
+				if (!this.#heldBasis) this.#leaveFailureHost();
 				throw error;
 			} finally {
 				// The close's writes read older entries from the store; nothing reads them after close, also when the
@@ -11680,6 +11860,8 @@ export class SessionManager {
 		this.#heldChecks = 0;
 		// The line above reported how the hold's entries ended; no other line reports them again.
 		if (held) this.#leaveUnsent();
+		// A hold that ends unsent leaves its refused entries unstored.
+		if (held && outcome !== "published") this.#leaveFailureHost();
 		this.#leaveStoreQueue();
 		if (held) this.#releaseHeldPaths();
 		// The held transcript was the store's last reader on this closed manager, unless its owner keeps the entries.
@@ -12076,6 +12258,7 @@ export class SessionManager {
 		// With its entries gone there is nothing left to send.
 		this.#unhold();
 		this.#leaveUnsent();
+		this.#leaveFailureHost();
 		this.#releaseHeldPaths();
 	}
 
@@ -12717,21 +12900,28 @@ export class SessionManager {
 	 * Subscribe to persistence failures so hosts can surface lost-durability state.
 	 *
 	 * A failure latched before this call — a store that failed on its first write,
-	 * before the host wired its observer — is replayed to the new subscriber.
+	 * before the host wired its observer — is replayed to the new subscriber, as is
+	 * an open failure of a copy this manager handed its journal ({@link cloneCurrentSession}).
 	 * Without the replay the host sees only a dispose rejection it cannot
-	 * attribute to persistence (issue #11493). `since` is when the first write
-	 * of the episode was refused, in Unix milliseconds. The first subscriber
-	 * also gets each {@link SessionEntryEditConflictError} no subscriber heard:
-	 * an edit a whole read refused while none was registered. The store holds
-	 * the other writer's value of that entry, so it begins no episode.
+	 * attribute to persistence (issue #11493). The first subscriber also gets
+	 * each {@link SessionEntryEditConflictError} no subscriber heard: an edit
+	 * a whole read refused while none was registered. A repair that runs while
+	 * no write was refused is not replayed. `since` is when the first write of
+	 * the episode was refused, in Unix milliseconds, and `episode` numbers the
+	 * episode from 1; an edit conflict comes with the time it is told and
+	 * episode 0 (see {@link PersistenceErrorObserver}).
 	 */
-	onPersistenceError(cb: (error: Error, since: number) => void): () => void {
+	onPersistenceError(cb: PersistenceErrorObserver): () => void {
 		this.#persistenceErrorCallbacks.add(cb);
 		const latched = this.getPersistenceFailure();
-		if (latched) this.#tellPersistenceError(cb, latched);
+		const handed = [...this.#handedFailures.values()].at(0);
+		if (latched && latched !== this.#repairStandIn) this.#tellPersistenceError(cb, latched);
+		else if (handed) {
+			const heard = this.#hearFailure(handed.since);
+			this.#invokePersistenceObserver(cb, handed.error, heard.since, heard.episode);
+		}
 		// Refused in-place edits no observer heard (see #reportEditConflict).
-		for (const unheard of this.#unheardEditConflicts.splice(0))
-			this.#invokePersistenceObserver(cb, unheard, Date.now());
+		for (const unheard of this.#unheardEditConflicts.splice(0)) this.#tellEditConflict(cb, unheard);
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
 		};

@@ -8,6 +8,7 @@ import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { SQL } from "bun";
+import { PostgresError as PostgresJsError } from "postgres";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -58,6 +59,8 @@ import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-brid
 import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { storeError } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -542,6 +545,10 @@ interface HarnessOptions {
 	clientCapabilities?: ClientCapabilities;
 	/** Runs before a notification is recorded, so a test can delay one delivery. */
 	sessionUpdateHook?: (notification: SessionNotification) => Promise<void> | void;
+	/** Runs before an extension notification is recorded: the client has it once this settles. */
+	extNotificationHook?: (method: string, params: Record<string, unknown>) => Promise<void> | void;
+	/** Settles when the connection closes (the client left); by default it never does. */
+	connectionClosed?: Promise<void>;
 	permissionHandler?: (request: RequestPermissionRequest) => void;
 	/** Gives each session the factory creates a real extension runner with no extensions. */
 	extensionRunners?: boolean;
@@ -658,6 +665,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 			updates.push(notification);
 		},
 		extNotification: async (method: string, params: Record<string, unknown>) => {
+			if (options.extNotificationHook) await options.extNotificationHook(method, params);
 			extNotifications.push({ method, params });
 		},
 		requestPermissionWithCancel: (request: RequestPermissionRequest) => {
@@ -666,7 +674,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		},
 		unstable_createElicitation: options.elicitationHandler,
 		signal: abortController.signal,
-		closed: Promise.withResolvers<void>().promise,
+		closed: options.connectionClosed ?? Promise.withResolvers<void>().promise,
 	} as unknown as AgentSideConnection;
 
 	const initialSession = new FakeAgentSession(cwdA);
@@ -1996,8 +2004,10 @@ describe("ACP agent", () => {
 		expect(reports().slice(2)).toEqual([{ ...failed, since: later }]);
 	});
 
-	// A client library can put its connection string in its message, a file store a path: the client gets a code.
+	// A client library can put its connection string in its message, a file store a path, and a store's adapter
+	// anything in a code or a name: the client gets only a code or class it knows a store gives.
 	const secret = "postgres://example:synthetic-secret@db.invalid/example";
+	const token = "SYNTHETIC_PASSWORD_741";
 	it.each([
 		{
 			named: "a file store's code",
@@ -2014,9 +2024,84 @@ describe("ACP agent", () => {
 			code: "25006",
 		},
 		{
-			named: "the class of an error without a code",
-			refusal: () => Object.assign(new Error(`${secret} refused the write`), { name: "StoreClientError" }),
-			code: "StoreClientError",
+			named: "a code the store takes as a refusal",
+			refusal: () =>
+				new SQL.PostgresError(`the connection to ${secret} closed`, { code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			code: "ERR_POSTGRES_CONNECTION_CLOSED",
+		},
+		{
+			named: "the SQLSTATE in a PostgreSQL server's answer as postgres.js read it",
+			refusal: () =>
+				storeError(new PostgresJsError({ message: `cannot execute INSERT on ${secret}`, code: "25006" })) as Error,
+			code: "25006",
+		},
+		{
+			named: "the SQLSTATE in a MySQL server's answer",
+			refusal: () =>
+				new SQL.MySQLError(`${secret} is read-only`, {
+					code: "ERR_MYSQL_SERVER_ERROR",
+					errno: 1290,
+					sqlState: "HY000",
+				}),
+			code: "HY000",
+		},
+		{
+			named: "a code the store takes as a refusal, never an errno beside it",
+			refusal: () =>
+				new SQL.PostgresError(`the connection to ${secret} closed`, {
+					code: "ERR_POSTGRES_CONNECTION_CLOSED",
+					errno: "KEY12",
+				}),
+			code: "ERR_POSTGRES_CONNECTION_CLOSED",
+		},
+		{
+			named: "the class of a SQL error its client raised, never an errno beside it",
+			refusal: () =>
+				new SQL.PostgresError(`${secret} refused the write`, {
+					code: "ERR_POSTGRES_UNEXPECTED_MESSAGE",
+					errno: "KEY12",
+				}),
+			code: "PostgresError",
+		},
+		{
+			named: "the class of a MySQL error its client raised, never a sqlState beside it",
+			refusal: () =>
+				new SQL.MySQLError(`${secret} refused the write`, {
+					code: "ERR_MYSQL_CONNECTION_CLOSED",
+					errno: undefined,
+					sqlState: "KEY12",
+				}),
+			code: "MySQLError",
+		},
+		{
+			named: "Error when a SQLSTATE comes from no database client",
+			refusal: () =>
+				Object.assign(new Error(`${secret} refused the write`), {
+					code: "ERR_POSTGRES_SERVER_ERROR",
+					errno: "KEY12",
+				}),
+			code: "Error",
+		},
+		{
+			named: "the class of a SQL error whose code only looks like its client's",
+			refusal: () => new SQL.PostgresError(`${secret} refused the write`, { code: `ERR_POSTGRES_${token}` }),
+			code: "PostgresError",
+		},
+		{
+			named: "the class of a SQL error whose code is no client's",
+			refusal: () =>
+				new SQL.MySQLError(`${secret} refused the write`, { code: token, errno: undefined, sqlState: undefined }),
+			code: "MySQLError",
+		},
+		{
+			named: "Error when its code is no store's",
+			refusal: () => Object.assign(new Error(`${secret} refused the write`), { code: token }),
+			code: "Error",
+		},
+		{
+			named: "Error when its class name is no store's",
+			refusal: () => Object.assign(new Error(`${secret} refused the write`), { name: token }),
+			code: "Error",
 		},
 	])("names a refused write by $named, never by the store's message", async ({ refusal, code }) => {
 		const { harness, session } = await openWithFakeTimers();
@@ -2032,11 +2117,12 @@ describe("ACP agent", () => {
 		const reports = persistenceReports(harness);
 		expect(reports).toEqual([{ sessionId: session.sessionId, failed: true, error: code, since: expect.any(Number) }]);
 		expect(JSON.stringify(reports)).not.toContain("synthetic-secret");
+		expect(JSON.stringify(reports)).not.toContain(token);
 	});
 
 	/** A session with one entry stored, on a disk that refuses the writes of its file while `full` is set. */
-	async function openStoredOnDisk(openDelivery = true) {
-		const opened = await openWithFakeTimers({}, openDelivery);
+	async function openStoredOnDisk(openDelivery = true, options: HarnessOptions = {}) {
+		const opened = await openWithFakeTimers(options, openDelivery);
 		const manager = opened.session.sessionManager;
 		// Before the first write: the session keeps its writer open, and the disk refuses only through a writer it opened.
 		const watched: { file?: string } = {};
@@ -2046,14 +2132,15 @@ describe("ACP agent", () => {
 		await manager.ensureOnDisk();
 		await manager.flush();
 		watched.file = manager.getSessionFile();
-		if (!watched.file) throw new Error("expected a session file");
+		const file = watched.file;
+		if (!file) throw new Error("expected a session file");
 		const append = async (text: string) => {
 			manager.appendMessage(userMessage(text));
 			await manager.flush().catch(() => {});
 		};
 		const failed = { sessionId: opened.sessionId, failed: true, error: "ENOSPC", since: expect.any(Number) };
 		const stored = { sessionId: opened.sessionId, failed: false };
-		return { ...opened, manager, disk, append, failed, stored };
+		return { ...opened, manager, file, disk, append, failed, stored };
 	}
 
 	it("tells a client that closes the session when the close's last save is refused, before the close's answer", async () => {
@@ -2067,6 +2154,34 @@ describe("ACP agent", () => {
 		};
 		await harness.agent.closeSession({ sessionId });
 		expect(disk.refused).toBeGreaterThan(0);
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("answers a close only once the client has the close's last report", async () => {
+		const delivered = Promise.withResolvers<void>();
+		onTestFinished(() => delivered.resolve());
+		const { harness, session, sessionId, disk, failed } = await openStoredOnDisk(true, {
+			extNotificationHook: async method => {
+				if (method === "_omp/session/persistence") await delivered.promise;
+			},
+		});
+		const dispose = session.dispose.bind(session);
+		session.dispose = async () => {
+			disk.full = true;
+			session.sessionManager.appendMessage(userMessage("the close's last entry"));
+			await dispose();
+		};
+		let answered = false;
+		const close = harness.agent.closeSession({ sessionId }).then(() => {
+			answered = true;
+		});
+		// No signal tells a close that waits for the send from one that is slow, so this one real wait gives a close
+		// left to run the few milliseconds it takes to answer.
+		vi.useRealTimers();
+		await Promise.race([close, Bun.sleep(200)]);
+		expect(answered).toBe(false);
+		delivered.resolve();
+		await close;
 		expect(persistenceReports(harness)).toEqual([failed]);
 	});
 
@@ -2124,6 +2239,758 @@ describe("ACP agent", () => {
 		await append("stored in the session it went to");
 		expect(session.sessionManager.getPersistenceFailure()).toBeUndefined();
 		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("tells the client when a copy that took the journal over for a command still running is refused, and when it stores every entry", async () => {
+		const { harness, session, manager, file, disk, failed, stored } = await openStoredOnDisk();
+		// A shell command still running when the session moves on writes its result to a copy of the session.
+		const copy = manager.cloneCurrentSession({ persist: true });
+		onTestFinished(() => copy.close().catch(() => {}));
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the new session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		expect(manager.getSessionFile()).not.toBe(file);
+		expect(copy.getSessionFile()).toBe(file);
+		disk.full = true;
+		copy.appendMessage(userMessage("the command's result"));
+		await copy.flush().catch(() => {});
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(persistenceReports(harness)).toEqual([failed]);
+		disk.full = false;
+		copy.appendMessage(userMessage("stored with the result"));
+		await copy.flush();
+		expect(persistenceReports(harness)).toEqual([failed, stored]);
+	});
+
+	it("dates a repair it cannot prove stored by the refused write, and names it by what the repair met", async () => {
+		const storage = new MemorySessionStorage();
+		const { harness, session } = await openWithFakeTimers({
+			decorateSession(fake) {
+				fake.sessionManager = SessionManager.create(fake.sessionManager.getCwd(), undefined, storage);
+				fake.sessionId = fake.sessionManager.getSessionId();
+				fake.agent.sessionId = fake.sessionId;
+			},
+		});
+		const manager = session.sessionManager;
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		let refusedAt: number | undefined;
+		vi.spyOn(storage, "writeTextAtomic").mockImplementationOnce(async () => {
+			refusedAt = Date.now();
+			throw fsError("EACCES");
+		});
+		// The readback that finds the repair's body not stored ends two seconds after the refusal.
+		const readback = vi.spyOn(storage, "readText").mockImplementationOnce(async () => {
+			vi.advanceTimersByTime(2_000);
+			return "a journal the repair did not write";
+		});
+		onTestFinished(() => void vi.restoreAllMocks());
+		await expect(manager.recoverPersistenceFromCurrentState()).rejects.toThrow("indeterminate");
+		expect(readback).toHaveBeenCalledTimes(1);
+		expect(refusedAt).toBeDefined();
+		expect(persistenceReports(harness)).toEqual([
+			{ sessionId: session.sessionId, failed: true, error: "EACCES", since: refusedAt },
+		]);
+	});
+
+	it.each([
+		{ second: "load", open: (harness: AgentHarness, sessionId: string) => loadSession(harness, sessionId) },
+		{
+			second: "resume",
+			open: (harness: AgentHarness, sessionId: string) =>
+				harness.agent.resumeSession({ sessionId, cwd: harness.cwdA, mcpServers: [] }),
+		},
+	])("opens a stored session once for a $second that comes while a load opens it", async ({ open }) => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("stored")]);
+		const before = harness.sessions.length;
+		await Promise.all([loadSession(harness, stored.sessionId), open(harness, stored.sessionId)]);
+		const opened = harness.sessions.slice(before);
+		expect(opened).toHaveLength(1);
+		await harness.agent.closeSession({ sessionId: stored.sessionId });
+		expect(opened.map(session => session.disposed)).toEqual([true]);
+	});
+
+	it("tells the client of each failure in the session it went to after leaving a refused one, with that failure's start", async () => {
+		const { harness, session, sessionId } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const refused: { file?: string } = {};
+		const disk = installFullDisk(
+			fpath => refused.file !== undefined && path.resolve(fpath) === path.resolve(refused.file),
+		);
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored in the first session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const first = manager.getSessionFile();
+		refused.file = first;
+		manager.appendMessage(userMessage("refused in the first session"));
+		await expect(manager.flush()).rejects.toThrow("EACCES");
+		const left = { sessionId, failed: true, error: "EACCES", since: expect.any(Number) };
+		expect(persistenceReports(harness)).toEqual([left]);
+		// The first /new is refused while entries are unsaved; the second leaves them behind.
+		await session.newSession().catch(() => {});
+		if (manager.getSessionFile() === first) await session.newSession();
+		manager.appendMessage(userMessage("stored in the second session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const second = manager.getSessionFile();
+		expect(second).not.toBe(first);
+		expect(persistenceReports(harness)).toEqual([left]);
+		refused.file = second;
+		disk.error = () => fsError("ENOSPC");
+		vi.advanceTimersByTime(10);
+		const since = Date.now();
+		manager.appendMessage(userMessage("refused in the second session"));
+		await expect(manager.flush()).rejects.toThrow("ENOSPC");
+		expect(persistenceReports(harness)).toEqual([left, { sessionId, failed: true, error: "ENOSPC", since }]);
+		// The store takes the second session's entries, then refuses again: a new failure, told with its own start.
+		refused.file = undefined;
+		manager.appendMessage(userMessage("stored with the refused one"));
+		await manager.flush();
+		refused.file = second;
+		vi.advanceTimersByTime(10);
+		const again = Date.now();
+		manager.appendMessage(userMessage("refused in the second session again"));
+		await expect(manager.flush()).rejects.toThrow("ENOSPC");
+		expect(persistenceReports(harness)).toEqual([
+			left,
+			{ sessionId, failed: true, error: "ENOSPC", since },
+			{ sessionId, failed: true, error: "ENOSPC", since: again },
+		]);
+	});
+
+	it("tells the client all is stored once a switch rolled back to the refused session stores every entry", async () => {
+		const { harness, manager, file, disk, append, failed, stored } = await openStoredOnDisk();
+		const target = await storeSession(harness, [userMessage("the switch's target")]);
+		const targetFile = target.sessionManager.getSessionFile();
+		if (!targetFile) throw new Error("expected a target file");
+		await target.sessionManager.close();
+		disk.full = true;
+		await append("refused before the switch");
+		expect(persistenceReports(harness)).toEqual([failed]);
+		// AgentSession's switch restores the session it left when a step after adopting the target fails (a saved
+		// model that is not available).
+		let rollback = manager.captureState();
+		let adopted = false;
+		const adopt = () =>
+			manager.setSessionFile(targetFile, {
+				onLeave: () => {
+					rollback = manager.captureState();
+					adopted = true;
+				},
+			});
+		await adopt().catch(() => {});
+		if (!adopted) await adopt();
+		expect(manager.getSessionFile()).toBe(targetFile);
+		manager.restoreState(rollback);
+		expect(manager.getSessionFile()).toBe(file);
+		expect(persistenceReports(harness)).toEqual([failed]);
+		disk.full = false;
+		await append("stored with the refused one");
+		expect(await Bun.file(file).text()).toContain("refused before the switch");
+		expect(persistenceReports(harness)).toEqual([failed, stored]);
+	});
+
+	it("tells the client of a new failure, with its own start, after a switch rolled back to a session whose failure ended", async () => {
+		const { harness, manager, file, disk, append, failed, stored } = await openStoredOnDisk();
+		const target = await storeSession(harness, [userMessage("the switch's target")]);
+		const targetFile = target.sessionManager.getSessionFile();
+		if (!targetFile) throw new Error("expected a target file");
+		await target.sessionManager.close();
+		disk.full = true;
+		const firstSince = Date.now();
+		await append("refused before the switch");
+		// AgentSession's switch takes its snapshot first, then stores the session it leaves.
+		const rollback = manager.captureState();
+		disk.full = false;
+		await append("stored with the refused one");
+		await manager.setSessionFile(targetFile);
+		expect(manager.getSessionFile()).toBe(targetFile);
+		expect(persistenceReports(harness)).toEqual([{ ...failed, since: firstSince }, stored]);
+		manager.restoreState(rollback);
+		expect(manager.getSessionFile()).toBe(file);
+		vi.advanceTimersByTime(10);
+		const since = Date.now();
+		disk.full = true;
+		await append("refused after the rollback");
+		expect(persistenceReports(harness)).toEqual([{ ...failed, since: firstSince }, stored, { ...failed, since }]);
+	});
+
+	it("tells the client nothing of a copy's stored entries while the session owes entries a rollback sends again", async () => {
+		const { harness, session, sessionId } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const refused = new Set<string>();
+		const disk = installFullDisk(fpath => refused.has(path.resolve(fpath)));
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored in the first session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const copied = manager.getSessionFile();
+		if (!copied) throw new Error("expected a session file");
+		const copy = manager.cloneCurrentSession({ persist: true });
+		onTestFinished(() => copy.close().catch(() => {}));
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the second session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const live = manager.getSessionFile();
+		if (!live) throw new Error("expected a session file");
+		refused.add(path.resolve(copied));
+		refused.add(path.resolve(live));
+		copy.appendMessage(userMessage("the command's result"));
+		await expect(copy.flush()).rejects.toThrow("EACCES");
+		manager.appendMessage(userMessage("refused in the second session"));
+		await expect(manager.flush()).rejects.toThrow("EACCES");
+		const failed = { sessionId, failed: true, error: "EACCES", since: expect.any(Number) };
+		expect(persistenceReports(harness)).toEqual([failed]);
+		manager.restoreState(manager.captureState());
+		refused.delete(path.resolve(copied));
+		copy.appendMessage(userMessage("stored with the result"));
+		await copy.flush();
+		expect(await Bun.file(live).text()).not.toContain("refused in the second session");
+		expect(persistenceReports(harness)).toEqual([failed]);
+		refused.clear();
+		await manager.flush();
+		expect(await Bun.file(live).text()).toContain("refused in the second session");
+		expect(persistenceReports(harness)).toEqual([failed, { sessionId, failed: false }]);
+	});
+
+	it("lets go of a copy whose refused close holds nothing, and never tells the client its entries were stored", async () => {
+		const { harness, session, manager, disk, sessionId } = await openStoredOnDisk();
+		disk.error = () => fsError("EACCES");
+		const copy = manager.cloneCurrentSession({ persist: true });
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the new session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		disk.full = true;
+		copy.appendMessage(userMessage("the command's last result"));
+		// A permission refusal holds nothing for a later send: the copy writes nothing more.
+		await expect(copy.close()).rejects.toThrow("EACCES");
+		disk.full = false;
+		const failed = { sessionId, failed: true, error: "EACCES", since: expect.any(Number) };
+		expect(persistenceReports(harness)).toEqual([failed]);
+		// The session no longer waits for the copy: a failure that ended is told to no one who comes later.
+		const late: number[] = [];
+		const unsubscribe = manager.onPersistenceError((_error, since) => late.push(since));
+		unsubscribe();
+		expect(late).toEqual([]);
+		manager.appendMessage(userMessage("stored after the copy closed"));
+		await manager.flush();
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("lets go of a copy whose entries were released while its failure was open", async () => {
+		const { harness, session, manager, disk, sessionId } = await openStoredOnDisk();
+		disk.error = () => fsError("EACCES");
+		const copy = manager.cloneCurrentSession({ persist: true });
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the new session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		disk.full = true;
+		copy.appendMessage(userMessage("the command's last result"));
+		await expect(copy.flush()).rejects.toThrow("EACCES");
+		const failed = { sessionId, failed: true, error: "EACCES", since: expect.any(Number) };
+		expect(persistenceReports(harness)).toEqual([failed]);
+		// The copy's owner lets its entries go: no write of them comes.
+		copy.releaseRetainedEntries();
+		disk.full = false;
+		const late: number[] = [];
+		const unsubscribe = manager.onPersistenceError((_error, since) => late.push(since));
+		unsubscribe();
+		expect(late).toEqual([]);
+		manager.appendMessage(userMessage("stored after the copy went"));
+		await manager.flush();
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("lets go of a copy whose held transcript was dropped unsent, and never tells the client it was stored", async () => {
+		const { harness, session, manager, file, disk, failed } = await openStoredOnDisk();
+		const copy = manager.cloneCurrentSession({ persist: true });
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the new session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		disk.full = true;
+		copy.appendMessage(userMessage("the command's last result"));
+		// A full disk holds the copy's transcript for a later send; its owner keeps the entries past the hold.
+		copy.seal({ keepEntries: true });
+		await expect(copy.close()).rejects.toThrow("ENOSPC");
+		expect(copy.holdsTranscript()).toBe(true);
+		expect(persistenceReports(harness)).toEqual([failed]);
+		// A close that lands sends every transcript the store refused, and waits for the sends: a permission refusal
+		// drops the copy's held transcript unsent.
+		disk.error = () => fsError("EACCES");
+		const other = await storeSession(harness, [userMessage("another session")]);
+		await other.sessionManager.close();
+		expect(copy.holdsTranscript()).toBe(false);
+		expect(await Bun.file(file).text()).not.toContain("the command's last result");
+		disk.full = false;
+		// The session no longer waits for the copy: a failure that ended is told to no one who comes later.
+		const late: number[] = [];
+		const unsubscribe = manager.onPersistenceError((_error, since) => late.push(since));
+		unsubscribe();
+		expect(late).toEqual([]);
+		manager.appendMessage(userMessage("stored after the hold ended"));
+		await manager.flush();
+		expect(persistenceReports(harness)).toEqual([failed]);
+		copy.releaseRetainedEntries();
+	});
+
+	it("opens a handle that is closing once the close has answered, and answers a second close after it", async () => {
+		const { harness, session, manager, sessionId, disk, failed } = await openStoredOnDisk();
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const dispose = session.dispose.bind(session);
+		session.dispose = async () => {
+			parked.resolve();
+			await release.promise;
+			disk.full = true;
+			manager.appendMessage(userMessage("the closing session's last entry"));
+			try {
+				await dispose();
+			} finally {
+				disk.full = false;
+			}
+		};
+		const answered: string[] = [];
+		const close = harness.agent.closeSession({ sessionId }).then(() => answered.push("close"));
+		await parked.promise;
+		const secondClose = harness.agent.closeSession({ sessionId }).then(() => answered.push("second close"));
+		const reportsAtLoad = loadSession(harness, sessionId).then(() => {
+			answered.push("load");
+			return persistenceReports(harness).length;
+		});
+		// No signal tells a load that waits for the close from one that is slow, so this one real wait gives a load
+		// left to run the few milliseconds it takes to answer. A second close left to run answers at once. The fake
+		// clock only opened delivery, and stops a sleep.
+		vi.useRealTimers();
+		await Promise.race([reportsAtLoad, Bun.sleep(200)]);
+		expect(answered).toEqual([]);
+		release.resolve();
+		await Promise.all([close, secondClose]);
+		// The closed session's refusal went out before the reopened one's answer, under the handle it then named.
+		expect(await reportsAtLoad).toBe(1);
+		expect(answered[0]).toBe("close");
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("tells the client of a failure the store repaired while a load opened the session, once it knows the session", async () => {
+		const disk = installFullDisk(() => true, false);
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		const harness = await createHarness({
+			decorateSession(session) {
+				const load = session.switchSession.bind(session);
+				session.switchSession = async file => {
+					const opened = await load(file);
+					// A switch writes records of its own (an activation, a model): the first is refused here, and the
+					// next stores both before the load answers.
+					disk.full = true;
+					session.sessionManager.appendMessage(userMessage("refused while the load runs"));
+					await session.sessionManager.flush().catch(() => {});
+					disk.full = false;
+					session.sessionManager.appendMessage(userMessage("stored while the load runs"));
+					await session.sessionManager.flush();
+					return opened;
+				};
+			},
+		});
+		const stored = await storeSession(harness, [userMessage("stored")]);
+		await stored.sessionManager.close();
+		vi.useFakeTimers();
+		await loadSession(harness, stored.sessionId);
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(persistenceReports(harness)).toEqual([]);
+		await advanceBootstrapGuard();
+		expect(persistenceReports(harness)).toEqual([
+			{ sessionId: stored.sessionId, failed: true, error: "EACCES", since: expect.any(Number) },
+			{ sessionId: stored.sessionId, failed: false },
+		]);
+	});
+
+	it("tells a load's client what the store did while it opened only after the load's answer, whatever an earlier record's timer does", async () => {
+		const disk = installFullDisk(() => true, false);
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		const parked = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let replacement = false;
+		const { harness, session, sessionId } = await openWithFakeTimers(
+			{
+				decorateSession(created) {
+					if (!replacement) return;
+					// The load's switch meets a refused write that a later write repairs.
+					const switchSession = created.switchSession.bind(created);
+					created.switchSession = async file => {
+						const opened = await switchSession(file);
+						disk.full = true;
+						try {
+							created.sessionManager.appendMessage(userMessage("refused while the load opened"));
+							await expect(created.sessionManager.flush()).rejects.toThrow("EACCES");
+						} finally {
+							disk.full = false;
+						}
+						await created.sessionManager.flush();
+						return opened;
+					};
+					// The load is registered, and waits here before it answers.
+					const registry = created.modelRegistry;
+					Object.defineProperty(created, "modelRegistry", {
+						get: () => ({
+							...registry,
+							awaitBackgroundRefresh: async () => {
+								parked.resolve();
+								await resume.promise;
+							},
+						}),
+					});
+				},
+			},
+			false,
+		);
+		session.sessionManager.appendMessage(userMessage("stored"));
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		// The first record's bootstrap timer is still pending when its session closes.
+		await harness.agent.closeSession({ sessionId });
+		replacement = true;
+		const loading = loadSession(harness, sessionId);
+		let beforeAnswer: unknown[] = [];
+		try {
+			await parked.promise;
+			expect(disk.refused).toBeGreaterThan(0);
+			// The first record's timer fires: the load's record has no answer yet.
+			await advanceBootstrapGuard();
+			beforeAnswer = persistenceReports(harness);
+		} finally {
+			resume.resolve();
+			await loading;
+		}
+		await advanceBootstrapGuard();
+		expect(beforeAnswer).toEqual([]);
+		expect(persistenceReports(harness).map(report => report.failed)).toEqual([true, false]);
+	});
+
+	it("tells a client still connected when the connection's teardown refuses the last save", async () => {
+		const { harness, session, manager, file, disk, failed } = await openStoredOnDisk(false);
+		const dispose = session.dispose.bind(session);
+		session.dispose = async () => {
+			disk.full = true;
+			manager.appendMessage(userMessage("the teardown's last entry"));
+			await dispose();
+		};
+		await harness.agent.dispose();
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(await Bun.file(file).text()).not.toContain("the teardown's last entry");
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("ends the connection's teardown once the client has its last report, or once the connection closed", async () => {
+		const delivered = Promise.withResolvers<void>();
+		onTestFinished(() => delivered.resolve());
+		const closed = Promise.withResolvers<void>();
+		const { harness, session, manager, disk } = await openStoredOnDisk(false, {
+			extNotificationHook: async method => {
+				if (method === "_omp/session/persistence") await delivered.promise;
+			},
+			connectionClosed: closed.promise,
+		});
+		const dispose = session.dispose.bind(session);
+		session.dispose = async () => {
+			disk.full = true;
+			manager.appendMessage(userMessage("the teardown's last entry"));
+			await dispose();
+		};
+		let ended = false;
+		const teardown = harness.agent.dispose().then(() => {
+			ended = true;
+		});
+		// One real wait, as for a close: the teardown waits for the send while the client is connected.
+		vi.useRealTimers();
+		await Promise.race([teardown, Bun.sleep(200)]);
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(ended).toBe(false);
+		// The client left without taking the report: the teardown goes on.
+		closed.resolve();
+		await teardown;
+		expect(persistenceReports(harness)).toEqual([]);
+	});
+
+	it("tells the client nothing at the connection's teardown of a session whose open it has no answer to", async () => {
+		const disk = installFullDisk(() => true, false);
+		onTestFinished(() => void vi.restoreAllMocks());
+		const parked = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			decorateSession(session) {
+				const registry = session.modelRegistry;
+				// The open parks before its answer, with the session registered and one entry stored.
+				Object.defineProperty(session, "modelRegistry", {
+					get: () => ({
+						...registry,
+						awaitBackgroundRefresh: async () => {
+							session.sessionManager.appendMessage(userMessage("stored"));
+							await session.sessionManager.ensureOnDisk();
+							await session.sessionManager.flush();
+							parked.resolve();
+							await answer.promise;
+						},
+					}),
+				});
+				const dispose = session.dispose.bind(session);
+				session.dispose = async () => {
+					disk.full = true;
+					session.sessionManager.appendMessage(userMessage("the teardown's last entry"));
+					try {
+						await dispose();
+					} finally {
+						disk.full = false;
+					}
+				};
+			},
+		});
+		const opening = harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] }).catch(() => undefined);
+		await parked.promise;
+		await harness.agent.dispose();
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(persistenceReports(harness)).toEqual([]);
+		answer.resolve();
+		await opening;
+		expect(persistenceReports(harness)).toEqual([]);
+	});
+
+	it("answers a load of a handle the connection's teardown is closing only once that close has ended", async () => {
+		const { harness, session, manager, sessionId, disk, failed } = await openStoredOnDisk();
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const dispose = session.dispose.bind(session);
+		session.dispose = async () => {
+			parked.resolve();
+			await release.promise;
+			disk.full = true;
+			manager.appendMessage(userMessage("the teardown's last entry"));
+			try {
+				await dispose();
+			} finally {
+				disk.full = false;
+			}
+		};
+		const teardown = harness.agent.dispose();
+		await parked.promise;
+		const answered: string[] = [];
+		const close = harness.agent.closeSession({ sessionId }).then(() => answered.push("close"));
+		// A session opened once the teardown began is refused: the load's answer is that refusal.
+		const reportsAtLoad = loadSession(harness, sessionId).then(
+			() => ({ refused: undefined, reports: persistenceReports(harness).length }),
+			(error: unknown) => ({
+				refused: error instanceof Error ? error.message : String(error),
+				reports: persistenceReports(harness).length,
+			}),
+		);
+		void reportsAtLoad.then(() => answered.push("load"));
+		// No signal tells a load that waits for the close from one that is slow, so this one real wait gives a load
+		// left to run the few milliseconds it takes to answer. A close left to run answers at once. The fake clock only
+		// opened delivery, and stops a sleep.
+		vi.useRealTimers();
+		await Promise.race([reportsAtLoad, Bun.sleep(200)]);
+		expect(answered).toEqual([]);
+		release.resolve();
+		await Promise.all([teardown, close]);
+		// The teardown's refusal went out before the load's answer.
+		expect(await reportsAtLoad).toEqual({ refused: "ACP agent is shutting down", reports: 1 });
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("never tells the client all is stored after a switch rolled back from a target that refused a write", async () => {
+		const { harness, session, sessionId } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const refused = new Set<string>();
+		const disk = installFullDisk(fpath => refused.has(path.resolve(fpath)));
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored before the switch"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("expected a session file");
+		const target = await storeSession(harness, [userMessage("the switch's target")]);
+		const targetFile = target.sessionManager.getSessionFile();
+		if (!targetFile) throw new Error("expected a target file");
+		await target.sessionManager.close();
+		refused.add(path.resolve(file));
+		const firstSince = Date.now();
+		manager.appendMessage(userMessage("refused before the switch"));
+		await expect(manager.flush()).rejects.toThrow("EACCES");
+		// AgentSession's switch restores the session it left when a step after adopting the target fails.
+		let rollback = manager.captureState();
+		let adopted = false;
+		const adopt = () =>
+			manager.setSessionFile(targetFile, {
+				onLeave: () => {
+					rollback = manager.captureState();
+					adopted = true;
+				},
+			});
+		await adopt().catch(() => {});
+		if (!adopted) await adopt();
+		expect(manager.getSessionFile()).toBe(targetFile);
+		// A step after the adoption writes to the target, and the store refuses it.
+		refused.add(path.resolve(targetFile));
+		disk.error = () => fsError("ENOSPC");
+		vi.advanceTimersByTime(10);
+		const secondSince = Date.now();
+		manager.appendMessage(userMessage("refused in the target"));
+		await expect(manager.flush()).rejects.toThrow("ENOSPC");
+		const reports = [
+			{ sessionId, failed: true, error: "EACCES", since: firstSince },
+			{ sessionId, failed: true, error: "ENOSPC", since: secondSince },
+		];
+		expect(persistenceReports(harness)).toEqual(reports);
+		manager.restoreState(rollback);
+		expect(manager.getSessionFile()).toBe(file);
+		refused.clear();
+		manager.appendMessage(userMessage("stored after the rollback"));
+		await manager.flush();
+		expect(await Bun.file(file).text()).toContain("refused before the switch");
+		// The entries the target refused went with the rollback: the store never took them.
+		expect(persistenceReports(harness)).toEqual(reports);
+	});
+
+	it("never tells the client all is stored after a rollback past a file a nested new session left unstored", async () => {
+		const { harness, session, sessionId } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const refused = new Set<string>();
+		const disk = installFullDisk(fpath => refused.has(path.resolve(fpath)));
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		onTestFinished(() => refused.clear());
+		const live = createTestSession({ sessionManager: manager }).session;
+		onTestFinished(disposeTestSessions);
+		manager.appendMessage(userMessage("stored in the first file"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const first = manager.getSessionFile();
+		if (!first) throw new Error("expected a session file");
+		const target = SessionManager.create(harness.cwdB);
+		target.appendMessage(userMessage("the switch's target"));
+		await target.ensureOnDisk();
+		await target.flush();
+		const between = target.getSessionFile();
+		if (!between) throw new Error("expected a target file");
+		await target.close();
+		let nested = false;
+		// The switch goes to the target, whose write is refused and told; a new session leaves the target with that
+		// entry unstored; then the switch fails, and rolls back to the first file.
+		const switched = await live.switchSession(between, {
+			onCwdChange: async nextCwd => {
+				if (nextCwd === harness.cwdA) return true;
+				refused.add(path.resolve(between));
+				manager.appendMessage(userMessage("refused in the file between"));
+				await expect(manager.flush()).rejects.toThrow("EACCES");
+				const opened = live.newSession();
+				if (await rejection(opened)) expect(await live.newSession()).toBe(true);
+				expect(manager.getSessionFile()).not.toBe(between);
+				nested = true;
+				return false;
+			},
+		});
+		expect(switched).toBe(false);
+		expect(nested).toBe(true);
+		expect(manager.getSessionFile()).toBe(first);
+		expect(persistenceReports(harness).map(report => report.failed)).toEqual([true]);
+		// A failure of the first file, then a write that holds its entries: the file between still lacks its entry.
+		refused.add(path.resolve(first));
+		vi.advanceTimersByTime(10);
+		manager.appendMessage(userMessage("refused in the first file, then stored"));
+		await expect(manager.flush()).rejects.toThrow("EACCES");
+		refused.delete(path.resolve(first));
+		await manager.flush();
+		expect(await Bun.file(first).text()).toContain("refused in the first file, then stored");
+		expect(await Bun.file(between).text()).not.toContain("refused in the file between");
+		expect(persistenceReports(harness)).toEqual([
+			{ sessionId, failed: true, error: "EACCES", since: expect.any(Number) },
+			{ sessionId, failed: true, error: "EACCES", since: expect.any(Number) },
+		]);
+	});
+
+	it("tells the client of the session's next failure after a copy's refused close left its entries unstored", async () => {
+		const { harness, session, sessionId } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const refused = new Set<string>();
+		const disk = installFullDisk(fpath => refused.has(path.resolve(fpath)));
+		disk.error = () => fsError("EACCES");
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored in the first session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const copied = manager.getSessionFile();
+		if (!copied) throw new Error("expected a session file");
+		const copy = manager.cloneCurrentSession({ persist: true });
+		await session.newSession();
+		manager.appendMessage(userMessage("stored in the second session"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const live = manager.getSessionFile();
+		if (!live) throw new Error("expected a session file");
+		refused.add(path.resolve(copied));
+		const copySince = Date.now();
+		copy.appendMessage(userMessage("the command's last result"));
+		// A permission refusal holds nothing for a later send: the copy writes nothing more.
+		await expect(copy.close()).rejects.toThrow("EACCES");
+		refused.clear();
+		manager.appendMessage(userMessage("stored after the copy closed"));
+		await manager.flush();
+		refused.add(path.resolve(live));
+		vi.advanceTimersByTime(10);
+		const liveSince = Date.now();
+		manager.appendMessage(userMessage("refused in the second session"));
+		await expect(manager.flush()).rejects.toThrow("EACCES");
+		expect(persistenceReports(harness)).toEqual([
+			{ sessionId, failed: true, error: "EACCES", since: copySince },
+			{ sessionId, failed: true, error: "EACCES", since: liveSince },
+		]);
+	});
+
+	it("tells the client nothing of an edit another writer's change refused: the store keeps that writer's value", async () => {
+		const { harness, manager, file, append } = await openStoredOnDisk();
+		// A result whose line holds more than a guest can fetch: a patch of it goes as a whole write, which reads the
+		// journal first.
+		const resultId = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "edit-conflict",
+			toolName: "bash",
+			content: [
+				{ type: "text", text: "SYNTHETIC_RESULT_ORIGINAL" },
+				...Array.from({ length: 104 }, () => ({ type: "text" as const, text: "X".repeat(47_000) })),
+			],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		await manager.flush();
+		const journal = await Bun.file(file).text();
+		if (!journal.includes("SYNTHETIC_RESULT_ORIGINAL")) throw new Error("expected the result in the journal");
+		// Another writer, which claims nothing, changes the result; this session patches it too.
+		const other = new FileSessionStorage();
+		await other.writeText(file, journal.replace("SYNTHETIC_RESULT_ORIGINAL", "SYNTHETIC_RESULT_THEIRS"));
+		await other.drain();
+		const heard: number[] = [];
+		manager.onPersistenceError((_error, _since, episode) => heard.push(episode));
+		await manager.patchEntries([
+			{ entryId: resultId, message: { content: [{ type: "text", text: "SYNTHETIC_RESULT_OURS" }] } },
+		]);
+		await manager.flush();
+		// The session's observers hear the refused edit, as no failure of the store (episode 0).
+		expect(heard).toEqual([0]);
+		expect(await Bun.file(file).text()).toContain("SYNTHETIC_RESULT_THEIRS");
+		await append("stored after the refused edit");
+		expect(persistenceReports(harness)).toEqual([]);
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {

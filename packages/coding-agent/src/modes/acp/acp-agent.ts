@@ -55,6 +55,8 @@ import {
 	type SetSessionModeResponse,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
+import { SQL } from "bun";
+import { PostgresError as PostgresJsError } from "postgres";
 import type { AsyncJob } from "../../async";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
@@ -105,11 +107,21 @@ import {
 } from "../../session/session-listing";
 import {
 	SessionEntryEditConflictError,
+	SessionExclusiveStopError,
 	SessionManager,
 	SessionPersistenceIndeterminateError,
 } from "../../session/session-manager";
 import { loadPinnedSessionIds } from "../../session/session-pins";
-import { defaultSessionStorage } from "../../session/session-storage";
+import {
+	defaultSessionStorage,
+	isStoreRefusedCode,
+	SessionFileMissingError,
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+	SessionLockError,
+	SessionReadConflictError,
+	SessionWriteConflictError,
+} from "../../session/session-storage";
 import { serverSqlState } from "../../session/session-storage-config";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -506,19 +518,56 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 	return "steering";
 }
 
-/** A code a client may be told: letters, digits and `_`, as in `ENOSPC`, `SQLITE_READONLY`, a SQLSTATE or a class name. */
-const WIRE_ERROR_CODE = /^[A-Za-z0-9_]{1,64}$/;
+/** The errors a client may be told by their class, each by a fixed name: a store's own, not a `name` an error sets. */
+const WIRE_ERROR_CLASSES: ReadonlyArray<readonly [abstract new (...args: never[]) => Error, string]> = [
+	[SessionWriteConflictError, "SessionWriteConflictError"],
+	[SessionFileMissingError, "SessionFileMissingError"],
+	[SessionReadConflictError, "SessionReadConflictError"],
+	[SessionLockError, "SessionLockError"],
+	[SessionLeaseLostError, "SessionLeaseLostError"],
+	[SessionLeaseFenceTimeoutError, "SessionLeaseFenceTimeoutError"],
+	[SessionExclusiveStopError, "SessionExclusiveStopError"],
+	[SQL.PostgresError, "PostgresError"],
+	[PostgresJsError, "PostgresError"],
+	[SQL.MySQLError, "MySQLError"],
+	[SQL.SQLiteError, "SQLiteError"],
+];
 
 /**
- * What a client hears of a write the store refused: the store's code (`ENOSPC`, a server's SQLSTATE), else the name of
- * the error's class. Never its message: a database client can put its connection string there, a file store a path.
- * An indeterminate failure is named by the write that started it.
+ * A code `error` can be told by: an operating system's error code (`ENOSPC`), the SQLSTATE a database server sent, as
+ * the PostgreSQL and MySQL clients read it from the server's answer, or a code the session store takes as a refusal
+ * (`ERR_POSTGRES_CONNECTION_CLOSED`, `SQLITE_FULL`), each from a fixed list. Any other `code`, `errno` or `sqlState`
+ * can be anything a store's adapter put there, a credential among them. Each client gives a server's answer one code
+ * (`ERR_POSTGRES_SERVER_ERROR`, `ERR_MYSQL_SERVER_ERROR`): a SQLSTATE on any other error of the client is no server's.
+ */
+function wireCode(error: Error): string | undefined {
+	const code: unknown = "code" in error ? error.code : undefined;
+	if (typeof code !== "string") return undefined;
+	const postgresAnswer =
+		(error instanceof SQL.PostgresError || error instanceof PostgresJsError) && code === "ERR_POSTGRES_SERVER_ERROR";
+	const mysqlAnswer = error instanceof SQL.MySQLError && code === "ERR_MYSQL_SERVER_ERROR";
+	if (postgresAnswer || mysqlAnswer) return serverSqlState(error);
+	return Object.hasOwn(os.constants.errno, code) || isStoreRefusedCode(code) ? code : undefined;
+}
+
+/**
+ * What a client hears of a write the store refused: the store's code (`ENOSPC`, a server's SQLSTATE), else the class
+ * of a store's error, else `Error`. Never its message: a database client can put its connection string there, a file
+ * store a path. An indeterminate failure is named by the write that started it, else by what its repair met.
  */
 function persistenceErrorCode(error: Error): string {
-	const cause = error instanceof SessionPersistenceIndeterminateError ? error.operationError : error;
-	const code = serverSqlState(cause) ?? ("code" in cause ? cause.code : undefined);
-	if (typeof code === "string" && WIRE_ERROR_CODE.test(code)) return code;
-	return WIRE_ERROR_CODE.test(cause.name) ? cause.name : "Error";
+	const met =
+		error instanceof SessionPersistenceIndeterminateError ? [error.operationError, ...error.recoveryErrors] : [error];
+	const causes = met.flatMap(cause => (cause.cause instanceof Error ? [cause, cause.cause] : [cause]));
+	for (const cause of causes) {
+		const code = wireCode(cause);
+		if (code) return code;
+	}
+	for (const cause of causes) {
+		const named = WIRE_ERROR_CLASSES.find(([errorClass]) => cause instanceof errorClass);
+		if (named) return named[1];
+	}
+	return "Error";
 }
 
 type AcpLifetimeNotification = {
@@ -530,6 +579,15 @@ type AcpLifetimeNotification = {
 		| "_omp/session/persistence";
 	params: Record<string, unknown>;
 };
+
+/**
+ * What `_omp/session/persistence` says of the store: a failure, with its code and the start and number of its
+ * episode (see `SessionManager.onPersistenceError`), or its end.
+ */
+type PersistenceState = { failed: true; error: string; since: number; episode: number } | { failed: false };
+
+/** What the store of a session being opened did before the session had a record, and the end of that observing. */
+type OpeningPersistence = { heard: PersistenceState[]; stop: () => void };
 
 type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
@@ -581,8 +639,12 @@ type ManagedSessionRecord = {
 	persistenceUnsubscribe: (() => void) | undefined;
 	/** The state the client was last sent or will be sent in `_omp/session/persistence`: each change goes out once. */
 	persistenceFailed: boolean;
+	/** The failure episode last sent: a failure of a later one is news, sent too. */
+	persistenceEpisode: number | undefined;
 	/** A close began: the client named the session, so `_omp/session/persistence` goes out at once. */
 	persistenceOpen: boolean;
+	/** The answer of the request that opened the session went out: the client knows its handle. */
+	answered: boolean;
 	/** The last `_omp/session/persistence` sent, which the answer to a close waits for. */
 	persistenceDelivery: Promise<void> | undefined;
 	/** Errors and warnings the session reported outside a prompt turn before delivery opened (see #deliverSessionNotice). */
@@ -595,7 +657,7 @@ type ManagedSessionRecord = {
 	noticeDeliveries: Map<Promise<void>, { text: string; written: boolean }>;
 	/**
 	 * Forwards the session journal's write failures to the client as a message, beside the state in
-	 * `_omp/session/persistence` (see #observePersistence); ends once the session's disposal settles.
+	 * `_omp/session/persistence` (see #observeStore); ends once the session's disposal settles.
 	 */
 	persistenceErrorUnsubscribe: (() => void) | undefined;
 	/** Forwards the store's notices (a move to another journal, an incomplete archive recovery); ends with the disposal. */
@@ -1415,7 +1477,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record);
 		return response;
 	}
 
@@ -1429,7 +1491,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record);
 		return response;
 	}
 
@@ -1464,7 +1526,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record);
 		return response;
 	}
 
@@ -1482,7 +1544,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record);
 		return response;
 	}
 
@@ -2631,13 +2693,15 @@ export class AcpAgent implements Agent {
 				agentTurns: this.#agentTurns,
 			}),
 		);
+		const opening = this.#observeOpening(session);
 		try {
 			await session.sessionManager.ensureOnDisk();
 		} catch (error) {
+			opening.stop();
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, undefined, opening);
 	}
 
 	/**
@@ -2740,6 +2804,7 @@ export class AcpAgent implements Agent {
 				agentTurns: this.#agentTurns,
 			}),
 		);
+		const opening = this.#observeOpening(session);
 		try {
 			const success = await session.switchSession(sourcePath, { keepCwd: true });
 			if (!success) {
@@ -2751,10 +2816,17 @@ export class AcpAgent implements Agent {
 			}
 			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
+			opening.stop();
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		return await this.#registerPreparedSession(
+			session,
+			params.mcpServers ?? [],
+			setToolUIContext,
+			undefined,
+			opening,
+		);
 	}
 
 	async #openStoredSession(
@@ -2771,6 +2843,7 @@ export class AcpAgent implements Agent {
 				agentTurns: this.#agentTurns,
 			}),
 		);
+		const opening = this.#observeOpening(session);
 		try {
 			const success = await session.switchSession(sessionPath, { keepCwd: true });
 			if (!success) {
@@ -2778,10 +2851,11 @@ export class AcpAgent implements Agent {
 			}
 			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
+			opening.stop();
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId, opening);
 	}
 
 	/** Holds `work` in {@link #closesInFlight} until it settles. */
@@ -2799,6 +2873,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
 		protocolSessionId = session.sessionId,
+		opening?: OpeningPersistence,
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
@@ -2858,7 +2933,10 @@ export class AcpAgent implements Agent {
 			record.persistenceErrorUnsubscribe = session.sessionManager.onPersistenceError(error => {
 				this.#deliverSessionNotice(record, formatPersistenceFailure(error.message));
 			});
-			record.persistenceUnsubscribe = this.#observePersistence(record);
+			// What the store did while the session opened goes first; nothing runs between the two observers.
+			for (const state of opening?.heard ?? []) this.#sendPersistence(record, state);
+			opening?.stop();
+			record.persistenceUnsubscribe = this.#observeStore(session, state => this.#sendPersistence(record, state));
 			// And the store's notices: the session moved off a journal another writer holds and saves in another, an
 			// archive recovery is incomplete, or older entries need a replacement file or compressed memory. Held until
 			// the client knows the session.
@@ -2876,6 +2954,7 @@ export class AcpAgent implements Agent {
 			this.#sessions.set(record.protocolSessionId, record);
 			return record;
 		} catch (error) {
+			opening?.stop();
 			await this.#disposeSessionRecord(record);
 			throw error;
 		} finally {
@@ -2918,7 +2997,9 @@ export class AcpAgent implements Agent {
 			pendingLifetimeNotifications: undefined,
 			persistenceUnsubscribe: undefined,
 			persistenceFailed: false,
+			persistenceEpisode: undefined,
 			persistenceOpen: false,
+			answered: false,
 			persistenceDelivery: undefined,
 			pendingSessionNotices: undefined,
 			noticeDeliveries: new Map(),
@@ -3013,37 +3094,51 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Observe the store of `record`'s session from its registration to the end of its close. A failure before the
-	 * client knew the session waits with the lifetime updates and goes out once the client does, followed by its end
-	 * when the store held every entry again meanwhile; a save a close refuses, or lands, goes out before the close's
-	 * answer.
+	 * Hear each failure of `session`'s store, with its code and the start and number of its episode, and each end. An
+	 * in-place edit another writer's change refused is no failure: the session and the store keep the same value.
 	 */
-	#observePersistence(record: ManagedSessionRecord): () => void {
-		const manager = record.session.sessionManager;
-		const unsubscribeFailures = manager.onPersistenceError((error, since) => {
-			// The store took the other writer's value of the entry, so it holds the whole session.
+	#observeStore(session: AgentSession, hear: (state: PersistenceState) => void): () => void {
+		const manager = session.sessionManager;
+		const unsubscribeFailures = manager.onPersistenceError((error, since, episode) => {
 			if (error instanceof SessionEntryEditConflictError) return;
-			this.#sendPersistence(record, { failed: true, error: persistenceErrorCode(error), since });
+			hear({ failed: true, error: persistenceErrorCode(error), since, episode });
 		});
-		const unsubscribeRecoveries = manager.onPersistenceRecovered(() =>
-			this.#sendPersistence(record, { failed: false }),
-		);
+		const unsubscribeRecoveries = manager.onPersistenceRecovered(() => hear({ failed: false }));
 		return () => {
 			unsubscribeFailures();
 			unsubscribeRecoveries();
 		};
 	}
 
-	/** Send a change of the store's state once: a second failure before the end of the first is no news. */
-	#sendPersistence(record: ManagedSessionRecord, state: { failed: boolean; error?: string; since?: number }): void {
-		if (record.persistenceFailed === state.failed) return;
+	/**
+	 * Observe the store of a session being opened, before it has a record: the open can write (a new session's file, a
+	 * load, a fork). {@link #registerPreparedSession} hands what it heard to the record.
+	 */
+	#observeOpening(session: AgentSession): OpeningPersistence {
+		const heard: PersistenceState[] = [];
+		return { heard, stop: this.#observeStore(session, state => heard.push(state)) };
+	}
+
+	/**
+	 * Send a change of the store's state once: a failure of the episode last sent is no news, one of a later episode
+	 * (another file's, once the session left a failed one) is.
+	 */
+	#sendPersistence(record: ManagedSessionRecord, state: PersistenceState): void {
+		const known = state.failed
+			? record.persistenceFailed && record.persistenceEpisode === state.episode
+			: !record.persistenceFailed;
+		if (known) return;
 		record.persistenceFailed = state.failed;
+		record.persistenceEpisode = state.failed ? state.episode : undefined;
+		const sessionId = record.protocolSessionId;
 		const notification: AcpLifetimeNotification = {
 			method: "_omp/session/persistence",
-			params: { sessionId: record.protocolSessionId, ...state },
+			params: state.failed
+				? { sessionId, failed: true, error: state.error, since: state.since }
+				: { sessionId, failed: false },
 		};
-		const known = record.lifetimeUpdatesReady || record.persistenceOpen;
-		if (known) this.#deliverLifetimeNotification(record, notification);
+		const open = record.lifetimeUpdatesReady || record.persistenceOpen;
+		if (open) this.#deliverLifetimeNotification(record, notification);
 		else (record.pendingLifetimeNotifications ??= []).push(notification);
 	}
 
@@ -4022,7 +4117,10 @@ export class AcpAgent implements Agent {
 		};
 	}
 
-	#scheduleBootstrapUpdates(sessionId: string): void {
+	#scheduleBootstrapUpdates(record: ManagedSessionRecord): void {
+		// Called as the open's answer goes out.
+		record.answered = true;
+		const sessionId = record.protocolSessionId;
 		// Defer first notifications until the response has reached the client.
 		// Zed's agent-client-protocol reader dispatches responses and
 		// notifications to different async tasks; sending the first
@@ -4039,12 +4137,13 @@ export class AcpAgent implements Agent {
 		// this guard are represented in the response's snapshot. Buffer compaction
 		// and retry transitions so the client can observe them once it knows the session.
 		// A prompt can open delivery sooner: it proves the client knows the id.
+		// The timer opens delivery for this record only: once it is closed, a record a later load opened under the same
+		// id has an answer of its own, and its updates wait for that answer.
 		setTimeout(() => {
 			if (this.#connection.signal.aborted) {
 				return;
 			}
-			const record = this.#sessions.get(sessionId);
-			if (!record) {
+			if (this.#sessions.get(sessionId) !== record) {
 				return;
 			}
 			this.#activateLifetimeUpdates(record);
@@ -4794,14 +4893,16 @@ export class AcpAgent implements Agent {
 			record.closedError ??= RequestError.resourceNotFound(sessionId);
 			this.#sessions.delete(sessionId);
 			// A client that asks for the close names the session, so what the store did goes out now. No client asks for
-			// the dispose's close (it passes its teardown): a session the client does not know yet is told nothing.
-			if (!teardown) this.#openPersistence(record);
+			// the dispose's close (it passes its teardown): it tells only a session whose open the client got an answer to,
+			// since a session the client does not know yet is told nothing.
+			if (!teardown || record.answered) this.#openPersistence(record);
 			this.#asides.endAllOf(record);
 			await this.#cancelPromptForClose(record, abortReason);
 			await this.#disposeSessionRecord(record, teardown);
 			// The close's answer follows what the store did during the close: a client that reads it as the end knows
-			// whether the last entries were stored.
-			await record.persistenceDelivery?.catch(() => {});
+			// whether the last entries were stored. The dispose does not wait for a client that left.
+			const delivered = record.persistenceDelivery?.catch(() => {});
+			await (teardown ? Promise.race([delivered, this.#connection.closed]) : delivered);
 		})();
 		this.#closingSessions.set(sessionId, { record, close });
 		const settled = () => {
