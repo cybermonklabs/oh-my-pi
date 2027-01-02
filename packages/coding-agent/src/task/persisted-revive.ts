@@ -494,7 +494,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			? [sessionLocalModel, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())]
 			: spawnModelPattern;
 	const artifactManager = spec.artifactManager;
-	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
+	if (artifactManager) await reopened.adoptArtifactManagerAsync(artifactManager);
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;

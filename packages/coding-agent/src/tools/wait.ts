@@ -19,12 +19,18 @@ import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { collectElapsedTails, type ElapsedTails, tailCursors } from "../async/wait-output";
 import {
 	buildJobResult,
+	buildJobResultAsync,
 	describeEvictedJob,
+	type JobResultOptions,
 	leftWave,
 	settledJobIds,
+	settledJobIdsAsync,
 	snapshotJobs,
+	snapshotJobsAsync,
 	stillRunning,
 	undeliveredJobs,
+	undeliveredJobsAsync,
+	unwatchJobsOnMain,
 	waveHeld,
 } from "../async/job-control";
 import {
@@ -35,12 +41,15 @@ import {
 } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import { stalledWaiters } from "../session/stalled-waiters";
 import { RpcTimeoutError } from "../thread/rpc";
+import { RemoteAgentRegistry, RemoteIrcBus } from "../thread/services/agents-remote";
+import { RemoteAsyncJob, RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 import type { IrcMessage } from "../irc/irc-types";
 import { earlierCalls, everyCall } from "./earlier-calls";
-import type { CoordinationDetails } from "./details/wait";
+import type { CoordinationDetails, JobSnapshot } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
 import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
@@ -116,6 +125,26 @@ interface IdleSpan {
 interface WaitMessaging {
 	registry: AgentRegistryApi;
 	senderId: string;
+	/** Set on a subagent worker: the registry and the IRC bus are main's, and each read of them is an awaited call. */
+	onMain?: MainMessaging;
+}
+
+/** A subagent worker's proxies of main's registry and IRC bus. */
+interface MainMessaging {
+	registry: RemoteAgentRegistry;
+	bus: RemoteIrcBus;
+}
+
+/** The caller's messaging state, with {@link WaitMessaging.onMain} set on a subagent worker. */
+function waitMessaging(
+	registry: AgentRegistryApi | undefined,
+	senderId: string | undefined,
+): WaitMessaging | undefined {
+	if (!registry || !senderId) return undefined;
+	const bus = IrcBus.global();
+	return registry instanceof RemoteAgentRegistry && bus instanceof RemoteIrcBus
+		? { registry, senderId, onMain: { registry, bus } }
+		: { registry, senderId };
 }
 
 /**
@@ -130,18 +159,38 @@ interface WaitMessaging {
  * returns. With no mail the check stays synchronous, so a wait registers its
  * bus waiter before a message sent right after the call can slip past it.
  */
-function handOffMail(messaging: WaitMessaging, woke?: IrcMessage): Promise<void> | undefined {
+function handOffMail(messaging: WaitMessaging, woke?: IrcMessage): Promise<boolean> | undefined {
+	if (messaging.onMain) return handOffMailFromMain(messaging.senderId, messaging.onMain, woke);
 	const inbox = messaging.registry.get(messaging.senderId)?.session;
 	if (!inbox) return undefined;
 	const bus = IrcBus.global();
 	const mail = woke ? [woke] : [];
 	for (let msg = bus.take(messaging.senderId); msg; msg = bus.take(messaging.senderId)) mail.push(msg);
-	if (mail.length === 0) return inbox.hasIrcInterrupts() ? Promise.resolve() : undefined;
+	if (mail.length === 0) return inbox.hasIrcInterrupts() ? Promise.resolve(true) : undefined;
+	return deliverMail(inbox, mail);
+}
+
+/**
+ * {@link handOffMail} on a subagent worker, where the check itself is awaited calls to main; resolves whether mail
+ * now waits for the caller. The bus waiter a wait registers next is a later call on the same link, which main
+ * answers after these: a message that lands between the two is no loss. Main either hands it to the caller's
+ * session, as an interrupt that ends the wait, or keeps it in the mailbox, which the waiter drains first.
+ */
+async function handOffMailFromMain(senderId: string, main: MainMessaging, woke?: IrcMessage): Promise<boolean> {
+	const inbox = (await main.registry.getAsync(senderId))?.session;
+	if (!inbox) return false;
+	const mail = woke ? [woke] : [];
+	for (let msg = await main.bus.takeAsync(senderId); msg; msg = await main.bus.takeAsync(senderId)) mail.push(msg);
+	if (mail.length === 0) return inbox.hasIrcInterrupts();
+	return deliverMail(inbox, mail);
+}
+
+/** Hands `mail` to `inbox` in send order. */
+async function deliverMail(inbox: AgentSessionHandle, mail: IrcMessage[]): Promise<true> {
 	// Bus ids are snowflakes: they order messages sent within one millisecond.
 	mail.sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-	return (async () => {
-		for (const msg of mail) await inbox.deliverIrcMessage(msg);
-	})();
+	for (const msg of mail) await inbox.deliverIrcMessage(msg);
+	return true;
 }
 
 /**
@@ -242,6 +291,75 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	return replies;
 }
 
+/** Where {@link pendingReplies} files one agent. */
+type ReplyVerdict =
+	| { list: "from" | "onUser" | "stalled" | "stopped" | "elsewhere" }
+	| { list: "blocked"; via: readonly string[] };
+
+/**
+ * {@link pendingReplies} on a subagent worker, where the registry, the awaits table, the IRC bus and every session
+ * homed elsewhere are main's: each read is an awaited call. The agents asked are read together; each lands in the
+ * list the blocking reads would put it in, in the same order.
+ */
+async function pendingRepliesFromMain(messaging: WaitMessaging, main: MainMessaging): Promise<PendingReplies> {
+	const { senderId } = messaging;
+	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
+	const self = await main.registry.getAsync(senderId);
+	const parentId = self?.parentId;
+	const [sends, parentRef] = await Promise.all([
+		main.bus.unansweredSendsAsync(senderId, self?.session?.runStartedAt ?? 0),
+		parentId ? main.registry.getAsync(parentId) : undefined,
+	]);
+	const mesh = agentMesh();
+	const verdicts = await Promise.all(
+		sends.map(async ({ to, sentAt, promised }): Promise<ReplyVerdict> => {
+			const ref = await main.registry.getAsync(to);
+			const peer = mesh && parsePeerAddress(to);
+			// Another instance's agent: its state is not visible here, so a live instance can still answer.
+			if (mesh && peer && !ref && mesh.peer(peer.pid)) return { list: "from" };
+			if (ref?.runsElsewhere) return { list: "elsewhere" };
+			const session = ref?.session;
+			if (!ref || !session) return { list: "stopped" };
+			const [via, onUser, answers] = await Promise.all([
+				main.registry.awaits.blockedViaAsync(to, senderId, sentAt),
+				main.registry.awaits.blocksOnAsync(to, USER_AWAIT_ID, sentAt),
+				session.canAnswerAsync(senderId),
+			]);
+			if (via) return { list: "blocked", via };
+			if (onUser) return { list: "onUser" };
+			if (answers) return { list: "from" };
+			if (!promised) return { list: "stopped" };
+			if (await session.hasPendingWakeAsync()) return { list: "from" };
+			return { list: ref.kind === "main" ? "onUser" : "stalled" };
+		}),
+	);
+	sends.forEach(({ to }, index) => fileReply(replies, to, verdicts[index]!));
+	const asked = new Set(sends.map(({ to }) => to));
+	const parentSession = parentRef?.session;
+	if (parentId && parentRef && parentSession && !asked.has(parentId)) {
+		replies.parent = parentId;
+		// Sent at 0, as in-process: any block of the parent's counts.
+		const [via, onUser] = await Promise.all([
+			main.registry.awaits.blockedViaAsync(parentId, senderId, 0),
+			main.registry.awaits.blocksOnAsync(parentId, USER_AWAIT_ID, 0),
+		]);
+		const verdict: ReplyVerdict = via
+			? { list: "blocked", via }
+			: onUser
+				? { list: "onUser" }
+				: (await parentSession.hasPendingWakeAsync())
+					? { list: "from" }
+					: { list: parentRef.kind === "main" ? "onUser" : "stalled" };
+		fileReply(replies, parentId, verdict);
+	}
+	return replies;
+}
+
+function fileReply(replies: PendingReplies, id: string, verdict: ReplyVerdict): void {
+	if (verdict.list === "blocked") replies.blocked.push({ id, via: verdict.via });
+	else replies[verdict.list].push(id);
+}
+
 /**
  * The caller's spawning parent while its session is live. A parent directs
  * its subagent and may message it at any time ("wait for my go"), so a
@@ -270,6 +388,23 @@ function watchedAgentBlockedOnCaller(messaging: WaitMessaging, jobs: readonly As
 		if (via) return { id, via };
 	}
 	return undefined;
+}
+
+/** {@link watchedAgentBlockedOnCaller} on a subagent worker: every agent's block is read from main together. */
+async function watchedAgentBlockedOnCallerFromMain(
+	senderId: string,
+	main: MainMessaging,
+	jobs: readonly AsyncJob[],
+): Promise<BlockedOnCaller | undefined> {
+	const agents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
+	if (agents.length === 0 || agents.length !== jobs.length) return undefined;
+	const vias = await Promise.all(
+		agents.map(async id =>
+			main.registry.awaits.blockedViaAsync(id, senderId, (await main.bus.lastMessageAtAsync(senderId, id)) ?? 0),
+		),
+	);
+	const index = vias.findIndex(Boolean);
+	return index < 0 ? undefined : { id: agents[index]!, via: vias[index]! };
 }
 
 /** `ids` as backticked names, comma-separated. */
@@ -351,9 +486,48 @@ function waitableJobs(
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 	caller: string | undefined,
-): AsyncJob[] {
-	const jobs = manager.getAllJobs({ ownerId });
+): AsyncJob[] | Promise<AsyncJob[]> {
+	// On a subagent worker main's rows come by an awaited call.
+	if (manager instanceof RemoteAsyncJobManager) {
+		return manager.getAllJobsAsync({ ownerId }).then(jobs => withWaveControllers(exceptCaller(jobs, caller)));
+	}
+	return exceptCaller(manager.getAllJobs({ ownerId }), caller);
+}
+
+function exceptCaller(jobs: AsyncJob[], caller: string | undefined): AsyncJob[] {
 	return caller === undefined ? jobs : jobs.filter(job => job.toolCallId !== caller);
+}
+
+/**
+ * On a subagent worker, the rows of `waited` the caller still owns, read from main by awaited calls; see the
+ * blocking read in `#blockUntilWake`.
+ */
+async function watchedRowsFromMain(
+	manager: RemoteAsyncJobManager,
+	waited: readonly AsyncJob[],
+	reader: string | undefined,
+): Promise<AsyncJob[]> {
+	const rows = await Promise.all(waited.map(watched => manager.getJobAsync(watched.id)));
+	return withWaveControllers(
+		rows.flatMap((current, index) =>
+			current && current.generation === waited[index]!.generation && current.ownerId === reader ? [current] : [],
+		),
+	);
+}
+
+/**
+ * Reads main's abort signal for each running wave member among `jobs` (worker rows), each by an awaited call, so
+ * the {@link leftWave} leg of its row makes no call to main.
+ */
+async function withWaveControllers(jobs: AsyncJob[]): Promise<AsyncJob[]> {
+	await Promise.all(
+		jobs.map(job =>
+			job instanceof RemoteAsyncJob && job.deliveryGroup !== undefined && stillRunning(job)
+				? job.readAbortControllerAsync()
+				: undefined,
+		),
+	);
+	return jobs;
 }
 
 /** One promise per running job; a wave member's settles once it leaves its wave (see {@link leftWave}). */
@@ -381,16 +555,34 @@ function holdLeg(jobs: readonly AsyncJob[]): { promise: Promise<void>; clear(): 
  * Settles once the jobs `read` returns have something to report: a job outside a wave settles, or a wave releases
  * a member (its hold window ends, or none of its siblings runs). A member its wave holds is not news yet, so a wait
  * keeps blocking through the window as the manager does, each sibling that settles restarting it. A job whose row
- * is gone once it settled counts as reportable. Never settles while nothing runs or is held; `signal` ends the
- * watch once the caller stopped listening.
+ * is gone once it settled counts as reportable, and so does one of `running` (jobs the caller read as running) that
+ * settled before the first read: a worker's wait awaits main while it sets up, and a job can settle meanwhile. Never
+ * settles while nothing runs or is held; `signal` ends the watch once the caller stopped listening.
  */
-async function nextReport(read: () => readonly AsyncJob[], signal: AbortSignal): Promise<void> {
+async function nextReport(
+	read: () => readonly AsyncJob[] | Promise<readonly AsyncJob[]>,
+	signal: AbortSignal,
+	running: ReadonlySet<string> = new Set(),
+): Promise<void> {
 	const stopped = Promise.withResolvers<boolean>();
 	const onAbort = () => stopped.resolve(true);
 	signal.addEventListener("abort", onAbort, { once: true });
 	try {
-		for (let rows = waitedJobs(read()); rows.length > 0 && !signal.aborted; rows = waitedJobs(read())) {
-			const running = new Set(rows.filter(stillRunning).map(job => job.id));
+		// Each pass's read both checks the jobs the pass before saw running and gives the rows the next pass watches.
+		let seen = running;
+		for (;;) {
+			// A worker's read is awaited; an in-process one stays synchronous.
+			const read0 = read();
+			const current = read0 instanceof Promise ? await read0 : read0;
+			const byId = new Map(current.map(job => [job.id, job]));
+			const now = Date.now();
+			for (const id of seen) {
+				const job = byId.get(id);
+				if (!job || (!stillRunning(job) && !waveHeld(job, now))) return;
+			}
+			const rows = waitedJobs(current);
+			if (rows.length === 0 || signal.aborted) break;
+			seen = new Set(rows.filter(stillRunning).map(job => job.id));
 			const hold = holdLeg(rows);
 			try {
 				const released = await Promise.race([
@@ -401,12 +593,6 @@ async function nextReport(read: () => readonly AsyncJob[], signal: AbortSignal):
 				if (released) return;
 			} finally {
 				hold.clear();
-			}
-			const now = Date.now();
-			const current = new Map(read().map(job => [job.id, job]));
-			for (const id of running) {
-				const job = current.get(id);
-				if (!job || (!stillRunning(job) && !waveHeld(job, now))) return;
 			}
 		}
 		await stopped.promise;
@@ -513,21 +699,24 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
 		this.#idle = undefined;
-		const registry = this.session.agentRegistry;
 		const senderId = this.session.getAgentId?.() ?? undefined;
-		const messaging = registry && senderId ? { registry, senderId } : undefined;
+		const messaging = waitMessaging(this.session.agentRegistry, senderId);
 		// Stamped once at entry, before any await: a job already settled here
 		// was not handed over by this call (#16052).
 		const callStartedAt = Date.now();
 		const manager = this.session.asyncJobManager;
+		// On a subagent worker every read of main's manager below is an awaited call, in the in-process order.
+		const remote = manager instanceof RemoteAsyncJobManager ? manager : undefined;
 		const caller = context?.parentToolCallId;
-		const settledAtEntry = manager ? settledJobIds(manager, senderId) : undefined;
+		// On a worker the entry state is main's answer to the call's first read of it.
+		const settledAtEntry = remote
+			? await settledJobIdsAsync(remote, senderId)
+			: manager
+				? settledJobIds(manager, senderId)
+				: undefined;
 
 		const handOff = messaging && handOffMail(messaging);
-		if (handOff) {
-			await handOff;
-			return interruptedResult();
-		}
+		if (handOff && (await handOff)) return interruptedResult();
 		// Refreshes owned-service tracking only; jobs are in-process, so a hung
 		// daemon must not turn every wait into an error.
 		const awaitRefresh = async (pending: Promise<unknown>): Promise<void> => {
@@ -563,32 +752,38 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			}
 			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
-			if (handOff) {
-				await handOff;
-				return interruptedResult();
-			}
+			if (handOff && (await handOff)) return interruptedResult();
 		}
-		const waited = manager ? waitedJobs(waitableJobs(manager, senderId, caller)) : [];
+		const waitable = manager ? waitableJobs(manager, senderId, caller) : [];
+		const waited = waitedJobs(waitable instanceof Promise ? await waitable : waitable);
 		const jobs = waited.filter(stillRunning);
 		// Taken now: in-process rows are live objects, so a job settling mid-wait would read as held by the end.
 		const heldAtEntry = new Set(waited.filter(job => !stillRunning(job)).map(job => job.id));
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
-		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
+		const undelivered = remote
+			? await undeliveredJobsAsync(remote, senderId)
+			: manager
+				? undeliveredJobs(manager, senderId)
+				: [];
 		if (manager && undelivered.length > 0) {
 			// Every member of a waited wave, held ones too: a wave that closes during these reads is reported whole.
-			return buildJobResult(this.session, manager, "wait", [...undelivered, ...waited], [], [], {
-				startedAtMs: callStartedAt,
-				settledAtEntry,
-				heldAtEntry,
-				holdOpenWaves: true,
-			});
+			const reported = [...undelivered, ...waited];
+			const options = { startedAtMs: callStartedAt, settledAtEntry, heldAtEntry, holdOpenWaves: true };
+			return remote
+				? buildJobResultAsync(this.session, remote, "wait", reported, [], [], options)
+				: buildJobResult(this.session, manager, "wait", reported, [], [], options);
 		}
 		// Nothing settled to return: service state decides what is left to wait for.
 		if (pendingRefresh) await awaitRefresh(pendingRefresh);
 		const serviceRunning = hasLiveOwnedService(this.session);
-		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
+		const cycle =
+			messaging && !serviceRunning
+				? messaging.onMain
+					? await watchedAgentBlockedOnCallerFromMain(messaging.senderId, messaging.onMain, jobs)
+					: watchedAgentBlockedOnCaller(messaging, jobs)
+				: undefined;
 		if (cycle) {
 			return {
 				content: [
@@ -597,12 +792,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						text: `${waitingOnCaller([cycle])}, so its job cannot finish before you act. Answer it first, or go on without its result.`,
 					},
 				],
-				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
+				details: {
+					op: "wait",
+					jobs: remote ? await snapshotJobsAsync(remote, jobs) : snapshotJobs(this.session, jobs),
+				},
 			};
 		}
 		if (waited.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
-				? pendingReplies(messaging)
+				? messaging.onMain
+					? await pendingRepliesFromMain(messaging, messaging.onMain)
+					: pendingReplies(messaging)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: `useless` lets compaction elide it and
@@ -619,7 +819,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				].some(id => id !== replies.parent);
 				const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
 				// Jobs whose rows are gone read as missing; say where their results went.
-				const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
+				const gone = (
+					remote
+						? await remote.getEvictedJobsAsync({ ownerId: senderId })
+						: (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
+				)
 					.filter(record => callStartedAt - record.evictedAt < RECENTLY_EVICTED_MS)
 					.slice(0, RECENTLY_EVICTED_SHOWN)
 					.map(record => `\n- ${describeEvictedJob(record, callStartedAt)}`)
@@ -640,6 +844,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			jobs,
 			waited,
 			manager,
+			remote,
 			messaging,
 			serviceRunning,
 			idle,
@@ -654,12 +859,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	/**
 	 * Block until an owned job settles, an owned service finishes, a direct message arrives, the idle window (see {@link #idleSpan}) elapses, or the call aborts.
 	 * With neither jobs nor a service, the block is a reply wait: it also ends once no agent asked can still reply.
+	 * On a subagent worker each read, write and subscription of main's state below is an awaited call, in the same
+	 * order: the watch, the bus waiter, the subscriptions and the hold are all in place before the wait blocks.
 	 */
 	async #blockUntilWake(args: {
 		jobs: AsyncJob[];
 		/** See {@link waitedJobs}; `jobs` are its running ones. */
 		waited: AsyncJob[];
 		manager: AsyncJobManagerApi | undefined;
+		/** `manager` when it is main's, on a subagent worker. */
+		remote: RemoteAsyncJobManager | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
 		idle: IdleStreak | undefined;
@@ -676,6 +885,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			jobs,
 			waited,
 			manager,
+			remote,
 			messaging,
 			serviceRunning,
 			idle,
@@ -685,6 +895,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			settledAtEntry,
 			heldAtEntry,
 		} = args;
+		const onMain = messaging?.onMain;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
 		// Watching a whole wave keeps its release from pushing a member while this wait reports it.
 		const watchedIds = waited.map(job => job.id);
@@ -694,25 +905,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				const current = manager?.getJob(watched.id);
 				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
 			});
-		manager?.watchJobs(watchedIds);
+		// The same rows on a worker, read from main by awaited calls.
+		const readWatched = remote ? () => watchedRowsFromMain(remote, waited, reader) : undefined;
+		if (remote) await remote.watchJobsAsync(watchedIds);
+		else manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
-		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
-		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
-		const asked = initialReplies?.from ?? [];
-		// Only the parent can end this wait, and the caller asked it nothing.
-		const parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
 		const busAbort = new AbortController();
 		// Ends the job watch (see nextReport) once the wait settles.
 		const reportAbort = new AbortController();
-		// Only `busAbort` can reject this leg, and it fires once the wait has settled.
-		// Without a session to hand it to, a message the leg took would be lost.
-		const busLeg = messaging?.registry.get(messaging.senderId)?.session
-			? IrcBus.global()
-					.wait(messaging.senderId, { directOnly: true, repliesFrom: asked }, 0, busAbort.signal)
-					.catch(() => null)
-			: undefined;
 		// A reply wait re-checks whether an agent asked can still answer on
 		// every block change (including an asked agent opening or closing a
 		// dialog that waits on the user), status change, and end of an asked
@@ -720,85 +921,182 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		let noReply: PendingReplies | undefined;
 		const replyGone = Promise.withResolvers<void>();
 		const unsubscribers: Array<() => void> = [];
-		if (replyWait) {
-			const checkReplies = () => {
-				let replies: PendingReplies;
-				try {
-					replies = pendingReplies(messaging);
-				} catch (error) {
-					// The next change checks again; the reply wait's window ends it otherwise.
-					skipLateRead(error, "Reply check");
-					return;
-				}
-				if (replies.from.length > 0) return;
-				noReply = replies;
-				replyGone.resolve();
-			};
-			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
-			unsubscribers.push(messaging.registry.onChange(checkReplies));
-			for (const id of asked) {
-				const session = messaging.registry.get(id)?.session;
-				if (!session) continue;
-				// Every turn settles idle just ahead of its `agent_end`. Unlike `subscribe`, this does not
-				// make an agent homed on another thread stream its whole event feed and view here.
-				unsubscribers.push(
-					session.subscribeRunState(state => {
-						if (state === "idle") void session.waitForIrcReplies().then(checkReplies);
-					}),
-				);
-			}
-		}
-		// A wait that only these subagents' results can end blocks the caller on
-		// them, and a reply or parent wait on the agents that can still answer (a
-		// message from one ends it, a promise keeps it going): their own waits
-		// and turn ends read these holds. A bash job or service is another way
-		// out, so such a wait blocks on no one.
-		const watchedAgents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
-		const awaited = replyWait ? asked : !serviceRunning && watchedAgents.length === jobs.length ? watchedAgents : [];
-		const releaseHold = messaging?.registry.awaits.hold(messaging.senderId, awaited, {
-			interruptible: true,
-			message: replyWait,
-		});
 		const { promise: timeout, resolve: timedOut } = Promise.withResolvers<void>();
-		let elapsedMs = 0;
-		let timer: NodeJS.Timeout | undefined;
-		if (span) {
-			const waitingSince = performance.now();
-			timer = setTimeout(() => {
-				elapsedMs = performance.now() - waitingSince;
-				timedOut();
-			}, span.ms);
-		}
 		const abort = Promise.withResolvers<void>();
 		const onAbort = () => abort.resolve();
-		if (signal) {
-			if (signal.aborted) onAbort();
-			else signal.addEventListener("abort", onAbort, { once: true });
-		}
+		let span: IdleSpan | undefined;
+		let serviceLeg: Promise<void> | undefined;
+		let asked: string[] = [];
+		let parentOnly = false;
+		let busLeg: Promise<IrcMessage | null> | undefined;
+		let releaseHold: (() => void) | undefined;
+		let elapsedMs = 0;
+		let timer: NodeJS.Timeout | undefined;
 		let progressTimer: NodeJS.Timeout | undefined;
 		let watching = true;
 		let elapsedTails: ElapsedTails | undefined;
 		let wake: "job" | "message" | "service" | "unanswerable" | "timeout" | "abort";
 		try {
-			if (onUpdate && manager && jobs.length > 0) {
-				const emitProgress = () => {
-					progressTimer = undefined;
+			const spanRead = this.#idleSpan(replyWait, streak, waited, remote);
+			span = spanRead instanceof Promise ? await spanRead : spanRead;
+			serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
+			const initialReplies = replyWait
+				? onMain
+					? await pendingRepliesFromMain(messaging, onMain)
+					: pendingReplies(messaging)
+				: undefined;
+			asked = initialReplies?.from ?? [];
+			// Only the parent can end this wait, and the caller asked it nothing.
+			parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
+			const inbox =
+				messaging &&
+				(onMain
+					? (await onMain.registry.getAsync(messaging.senderId))?.session
+					: messaging.registry.get(messaging.senderId)?.session);
+			// Only `busAbort` can reject this leg, and it fires once the wait has settled.
+			// Without a session to hand it to, a message the leg took would be lost.
+			busLeg =
+				messaging && inbox
+					? IrcBus.global()
+							.wait(messaging.senderId, { directOnly: true, repliesFrom: asked }, 0, busAbort.signal)
+							.catch(() => null)
+					: undefined;
+			let recheckReplies: (() => void) | undefined;
+			if (replyWait) {
+				let checking = false;
+				let checkAgain = false;
+				// On a worker a check is awaited reads of main: one at a time, a change during one starts one more.
+				const checkFromMain = async (main: MainMessaging): Promise<void> => {
+					if (checking) {
+						checkAgain = true;
+						return;
+					}
+					checking = true;
 					try {
-						onUpdate({
-							content: [{ type: "text", text: "" }],
-							details: { op: "wait", jobs: snapshotJobs(this.session, jobs, true) },
-						});
+						do {
+							checkAgain = false;
+							const replies = await pendingRepliesFromMain(messaging, main);
+							// A check that lands once the wait has settled changes nothing.
+							if (!watching) return;
+							if (replies.from.length === 0) {
+								noReply = replies;
+								replyGone.resolve();
+								return;
+							}
+						} while (checkAgain);
 					} catch (error) {
-						// The card keeps its last job lines until the next change.
-						skipLateRead(error, "Wait progress");
+						// The next change checks again; the reply wait's window ends it otherwise.
+						logger.warn("Reply check skipped: a read of main failed", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					} finally {
+						checking = false;
 					}
 				};
+				const checkReplies = onMain
+					? () => void checkFromMain(onMain)
+					: () => {
+							let replies: PendingReplies;
+							try {
+								replies = pendingReplies(messaging);
+							} catch (error) {
+								// The next change checks again; the reply wait's window ends it otherwise.
+								skipLateRead(error, "Reply check");
+								return;
+							}
+							if (replies.from.length > 0) return;
+							noReply = replies;
+							replyGone.resolve();
+						};
+				// On a worker these two make no call to main while the caller's session lives: it keeps both
+				// forwarded subscriptions open (see `AgentSession`'s constructor), and later listeners share them.
+				unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
+				unsubscribers.push(messaging.registry.onChange(checkReplies));
+				for (const id of asked) {
+					const session = onMain
+						? (await onMain.registry.getAsync(id))?.session
+						: messaging.registry.get(id)?.session;
+					if (!session) continue;
+					// Every turn settles idle just ahead of its `agent_end`. Unlike `subscribe`, this does not
+					// make an agent homed on another thread stream its whole event feed and view here.
+					const onRunState = (state: "running" | "idle") => {
+						if (state === "idle") void session.waitForIrcReplies().then(checkReplies);
+					};
+					unsubscribers.push(
+						onMain ? await session.subscribeRunStateAsync(onRunState) : session.subscribeRunState(onRunState),
+					);
+				}
+				// The awaited setup above is not atomic on main: a change it overlapped reached no listener yet.
+				if (onMain) recheckReplies = checkReplies;
+			}
+			// A wait that only these subagents' results can end blocks the caller on
+			// them, and a reply or parent wait on the agents that can still answer (a
+			// message from one ends it, a promise keeps it going): their own waits
+			// and turn ends read these holds. A bash job or service is another way
+			// out, so such a wait blocks on no one.
+			const watchedAgents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
+			const awaited = replyWait
+				? asked
+				: !serviceRunning && watchedAgents.length === jobs.length
+					? watchedAgents
+					: [];
+			const holdOptions = { interruptible: true, message: replyWait };
+			releaseHold =
+				onMain && messaging
+					? await onMain.registry.awaits.holdAsync(messaging.senderId, awaited, holdOptions)
+					: messaging?.registry.awaits.hold(messaging.senderId, awaited, holdOptions);
+			recheckReplies?.();
+			if (span) {
+				const waitingSince = performance.now();
+				timer = setTimeout(() => {
+					elapsedMs = performance.now() - waitingSince;
+					timedOut();
+				}, span.ms);
+			}
+			if (signal) {
+				if (signal.aborted) onAbort();
+				else signal.addEventListener("abort", onAbort, { once: true });
+			}
+			if (onUpdate && manager && jobs.length > 0) {
+				const update = (snapshots: JobSnapshot[]) =>
+					onUpdate({ content: [{ type: "text", text: "" }], details: { op: "wait", jobs: snapshots } });
+				const emitProgress = remote
+					? () => {
+							progressTimer = undefined;
+							// Awaited reads of main; a snapshot that lands once the wait has settled is dropped.
+							void snapshotJobsAsync(remote, jobs, true)
+								.then(snapshots => {
+									if (watching) update(snapshots);
+								})
+								.catch(error => {
+									// The card keeps its last job lines until the next change.
+									logger.warn("Wait progress skipped: a read of main failed", {
+										error: error instanceof Error ? error.message : String(error),
+									});
+								});
+						}
+					: () => {
+							progressTimer = undefined;
+							try {
+								update(snapshotJobs(this.session, jobs, true));
+							} catch (error) {
+								// The card keeps its last job lines until the next change.
+								skipLateRead(error, "Wait progress");
+							}
+						};
 				const changed = () => {
 					// A worker may receive an in-flight notification after it unsubscribed.
 					if (watching && !progressTimer) progressTimer = setTimeout(emitProgress, PROGRESS_COALESCE_MS);
 				};
-				unsubscribers.push(manager.onJobsChanged(changed, watchedIds));
-				if (manager.widgets) unsubscribers.push(manager.widgets.subscribe(changed));
+				unsubscribers.push(
+					remote
+						? await remote.onJobsChangedAsync(changed, watchedIds)
+						: manager.onJobsChanged(changed, watchedIds),
+				);
+				if (remote) {
+					const widgets = await remote.widgetsAsync();
+					if (widgets) unsubscribers.push(await widgets.subscribeAsync(changed));
+				} else if (manager.widgets) unsubscribers.push(manager.widgets.subscribe(changed));
 				emitProgress();
 			}
 			const otherLegs = [
@@ -808,11 +1106,18 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
 			];
-			// A member its wave holds is not news yet: the wait wakes once something is reportable.
+			// A member its wave holds is not news yet: the wait wakes once something is reportable. A job that settled
+			// while the wait set up (on a worker, an awaited call to main) is.
+			const runningAtEntry = new Set(jobs.map(job => job.id));
 			const jobLegs =
-				waited.length > 0 ? [nextReport(watchedJobs, reportAbort.signal).then(() => "job" as const)] : [];
+				waited.length > 0
+					? [nextReport(readWatched ?? watchedJobs, reportAbort.signal, runningAtEntry).then(() => "job" as const)]
+					: [];
 			wake = await Promise.race([...jobLegs, ...otherLegs]);
-			if (wake === "job" && watchedJobs().some(job => job.status === "running")) {
+			if (
+				wake === "job" &&
+				(readWatched ? await readWatched() : watchedJobs()).some(job => job.status === "running")
+			) {
 				const settle = Promise.withResolvers<void>();
 				const settleTimer = setTimeout(settle.resolve, WAIT_SETTLE_WINDOW_MS);
 				try {
@@ -825,7 +1130,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					clearTimeout(settleTimer);
 				}
 			}
-			const watched = wake === "timeout" && manager ? watchedJobs() : [];
+			const watched = wake === "timeout" && manager ? (readWatched ? await readWatched() : watchedJobs()) : [];
 			// A member its wave still holds is not news yet: the elapsed report reads the rest.
 			const candidates = watched.filter(
 				job => job.deliveryGroup === undefined || job.status === "running" || !waveHeld(job),
@@ -858,7 +1163,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				}
 			}
 		} catch (error) {
-			manager?.unwatchJobs(watchedIds);
+			if (remote) unwatchJobsOnMain(remote, watchedIds);
+			else manager?.unwatchJobs(watchedIds);
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -892,8 +1198,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			if (manager && waited.length > 0) {
 				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read. `waited` holds
 				// every member of the waves it covers, so the report can tell which of them are still open.
-				const current = watchedJobs();
-				const result = buildJobResult(this.session, manager, "wait", current, [], [], {
+				const current = readWatched ? await readWatched() : watchedJobs();
+				const resultOptions: JobResultOptions = {
 					startedAtMs,
 					settledAtEntry,
 					heldAtEntry,
@@ -902,7 +1208,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						wake === "timeout" && elapsedTails
 							? new Map(elapsedTails.jobs.map(row => [row.jobId, row]))
 							: undefined,
-				});
+				};
+				const result = remote
+					? await buildJobResultAsync(this.session, remote, "wait", current, [], [], resultOptions)
+					: buildJobResult(this.session, manager, "wait", current, [], [], resultOptions);
 				const reported = new Set(result.details?.jobs?.map(job => job.id));
 				const liveJobs = current.filter(job => reported.has(job.id));
 				if (wake === "timeout" && span && (result.useless || result.details?.hasNewOutput)) {
@@ -964,7 +1273,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			};
 		} finally {
 			elapsedTails?.session.release();
-			manager?.unwatchJobs(watchedIds);
+			if (remote) unwatchJobsOnMain(remote, watchedIds);
+			else manager?.unwatchJobs(watchedIds);
 		}
 	}
 
@@ -973,20 +1283,31 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * window its elapsed report promises the next wait; `undefined` when only
 	 * news ends it. A job or service wait follows `wait.idleTimeout`; a reply or
 	 * parent wait always takes the ladder, since it also ends once no agent asked
-	 * can still answer.
+	 * can still answer. On a subagent worker the credit spend is awaited calls, so the window is a promise.
 	 */
-	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
+	#idleSpan(
+		replyWait: boolean,
+		streak: IdleStreak | undefined,
+		jobs: readonly AsyncJob[],
+		remote: RemoteAsyncJobManager | undefined,
+	): IdleSpan | undefined | Promise<IdleSpan> {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
 
 		// Spend every watched credit on admission, even if a streak or endTurn already makes the wait long.
-		let tookCredit = false;
-		for (const job of jobs) {
-			if (job.foregroundWindowSpent !== true) continue;
-			job.foregroundWindowSpent = false;
-			tookCredit = true;
+		const credited = jobs.filter(job => job.foregroundWindowSpent === true);
+		if (remote) {
+			// The credit is a field of main's row.
+			return Promise.all(
+				credited.map(job => remote.setForegroundWindowSpentAsync(job.id, job.generation, false)),
+			).then(() => this.#ladderSpan(streak, jobs, credited.length > 0));
 		}
+		for (const job of credited) job.foregroundWindowSpent = false;
+		return this.#ladderSpan(streak, jobs, credited.length > 0);
+	}
+
+	#ladderSpan(streak: IdleStreak | undefined, jobs: readonly AsyncJob[], tookCredit: boolean): IdleSpan {
 		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
 		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };

@@ -242,6 +242,17 @@ export interface AgentRegistryApi {
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** The current ref for `id`. */
 	get(id: string): AgentRef | undefined;
+	/**
+	 * The members below give the same answer as their blocking namesakes. A worker's proxy sends them in `call` mode,
+	 * so a subagent's run end and a wake turn's start do not hold the worker while main's event loop is busy.
+	 */
+	getAsync(id: string): Promise<AgentRef | undefined>;
+	setStatusAsync(id: string, status: AgentStatus, expected?: AgentRefExpectation): Promise<boolean>;
+	markResultAcceptedAsync(id: string, expected?: AgentRefExpectation, responseAt?: number): Promise<boolean>;
+	setHistoryAsync(id: string, history: AgentHistorySummary, expectedSessionFile?: string): Promise<boolean>;
+	releaseLaunchAsync(id: string, token: string): Promise<void>;
+	detachSessionAsync(id: string, expected?: AgentRefExpectation): Promise<boolean>;
+	unregisterAsync(id: string, expected?: AgentRefExpectation): Promise<boolean>;
 	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
 	list(): readonly AgentRef[];
 	/** Every alive non-advisor agent except `id`. */
@@ -594,6 +605,34 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	get(id: string): AgentRef | undefined {
 		return this.#refs.get(id);
+	}
+
+	async getAsync(id: string): Promise<AgentRef | undefined> {
+		return this.get(id);
+	}
+
+	async setStatusAsync(id: string, status: AgentStatus, expected?: AgentRefExpectation): Promise<boolean> {
+		return this.setStatus(id, status, expected);
+	}
+
+	async markResultAcceptedAsync(id: string, expected?: AgentRefExpectation, responseAt?: number): Promise<boolean> {
+		return this.markResultAccepted(id, expected, responseAt);
+	}
+
+	async setHistoryAsync(id: string, history: AgentHistorySummary, expectedSessionFile?: string): Promise<boolean> {
+		return this.setHistory(id, history, expectedSessionFile);
+	}
+
+	async releaseLaunchAsync(id: string, token: string): Promise<void> {
+		this.releaseLaunch(id, token);
+	}
+
+	async detachSessionAsync(id: string, expected?: AgentRefExpectation): Promise<boolean> {
+		return this.detachSession(id, expected);
+	}
+
+	async unregisterAsync(id: string, expected?: AgentRefExpectation): Promise<boolean> {
+		return this.unregister(id, expected);
 	}
 
 	list(): readonly AgentRef[] {

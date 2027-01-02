@@ -16,6 +16,7 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import type { StalledWaiter } from "../../session/stalled-waiters";
 import type { ProjectPathMove } from "../../session/move-control";
 import type { RpcMethod } from "../rpc";
 
@@ -59,6 +60,8 @@ export type AgentRegistryProtocol = {
 	awaitsBlocksOn: RpcMethod<[agent: string, target: string, sentAt: number], boolean>;
 	awaitsBlockedVia: RpcMethod<[agent: string, target: string, sentAt: number], readonly string[] | undefined>;
 	awaitsWaitersOn: RpcMethod<[target: string], AwaitWaiter[]>;
+	/** `stalledWaiters` of `agentId` over this registry and main's IRC bus, in one round trip. */
+	stalledWaiters: RpcMethod<[agentId: string], StalledWaiter[]>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
 };
