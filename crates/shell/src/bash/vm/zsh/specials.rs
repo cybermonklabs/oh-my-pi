@@ -1592,7 +1592,7 @@ pub(crate) fn funcstack_levels_of(argv0: &BString, vp: &Vproc) -> Vec<FuncLevel>
 				caller,
 				line: counted(*line),
 				file: file.clone(),
-				flineno: i64::from(*def),
+				flineno: if c.depth == 0 { 0 } else { i64::from(*def) },
 				kind: LevelKind::Function,
 			},
 			CallKind::Source { file, line, .. } => FuncLevel {
