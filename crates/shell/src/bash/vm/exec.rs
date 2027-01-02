@@ -10174,7 +10174,7 @@ fn zsh_stage_exit_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool 
 /// `execlist` clears `sigtrapped[SIGEXIT]` once `dotrap` returns. Whether
 /// it started.
 fn run_exiting_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
-	set_inline_stage(vp, InlineStage::Trapped);
+	set_inline_stage(vp, InlineStage::Last1);
 	let started = start_trap_keeping(k, vp, cx, TrapKey::Exit, None, true);
 	if !started {
 		set_inline_stage(vp, InlineStage::Last1);
