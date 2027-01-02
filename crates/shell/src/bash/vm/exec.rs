@@ -1953,7 +1953,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			if let Some((target, returns)) = return_target {
 				vp.status = returns;
 				unwind(&mut k.root, cx.store, vp, target as usize);
-			} else if signal_trap
+			} else if false && signal_trap
 				&& mode.dialect() == Dialect::Zsh
 				&& vp.frames.last().is_some_and(zsh_select_reading)
 			{
