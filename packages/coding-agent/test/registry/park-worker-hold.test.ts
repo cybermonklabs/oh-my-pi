@@ -16,6 +16,7 @@ import {
 	PromptDroppedError,
 	RESULT_LEFT_OUT_NOTICE_SOURCE,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -993,6 +994,89 @@ describe("a park of a session homed on another thread", () => {
 			hookReached: true,
 			notes: 1,
 			...(holds ? { sendWaits: true, started: false, requests: 0 } : {}),
+		});
+	});
+
+	it("keeps each message it sends itself once and in order when a listener begins the dispose again while the dispose records them", async () => {
+		const hookEntered = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
+		roundTrips.push(hookGate.resolve);
+		const { session, mock, turnStarted, sessionFile } = await createHome({}, undefined, pi => {
+			pi.on("session_before_compact", async () => {
+				hookEntered.resolve();
+				await hookGate.promise;
+				return { cancel: true };
+			});
+		});
+		const holds = typeof Reflect.get(session, "holdForPark") === "function";
+		const notes = ["test-note", "test-note-2"];
+		const noteOf = (event: AgentSessionEvent): string | undefined =>
+			(event.type === "message_start" || event.type === "message_end") &&
+			event.message.role === "custom" &&
+			notes.includes(event.message.customType)
+				? event.message.customType
+				: undefined;
+		// A listener begins the dispose again, once, at the end of the first message the dispose records.
+		let disposedAgain = false;
+		const stopDisposing = session.subscribe(event => {
+			if (!holds || event.type !== "message_end" || noteOf(event) !== "test-note") return;
+			stopDisposing();
+			disposedAgain = true;
+			session.beginDispose();
+		});
+		// A later listener sees the start and end of each message in the order the session announces them.
+		const seen: string[] = [];
+		session.subscribe(event => {
+			const note = noteOf(event);
+			if (note) seen.push(`${event.type} ${note}`);
+		});
+		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", session);
+		await disposeSent;
+
+		// Both messages pass the check for a compaction before one starts, then wait for the park to end.
+		const sending = notes.map(customType =>
+			session
+				.sendCustomMessage(
+					{ customType, content: customType, display: false, attribution: "agent" },
+					{ triggerTurn: true },
+				)
+				.catch(() => false),
+		);
+		const started = await startsWithinWatch(turnStarted);
+		// A manual compaction takes the agent's listener at its start and waits in its hook while the dispose begins.
+		const compacting = session.compact().then(
+			() => "compacted",
+			(error: unknown) => (error instanceof Error ? error.constructor.name : String(error)),
+		);
+		const hookReached = await Promise.race([hookEntered.promise.then(() => true), compacting.then(() => false)]);
+		deliverDispose();
+		hookGate.resolve();
+		await parking;
+		await Promise.all(sending);
+		await compacting;
+
+		// The revived session reads each message from the file once, in the order it was sent.
+		const custom = (await stored(sessionFile)).custom.filter(type => notes.includes(type));
+		expect({
+			hookReached,
+			custom,
+			...(holds ? { started, disposedAgain, seen, requests: mock.calls.length } : {}),
+		}).toEqual({
+			hookReached: true,
+			custom: notes,
+			...(holds
+				? {
+						started: false,
+						disposedAgain: true,
+						seen: [
+							"message_start test-note",
+							"message_end test-note",
+							"message_start test-note-2",
+							"message_end test-note-2",
+						],
+						requests: 0,
+					}
+				: {}),
 		});
 	});
 
