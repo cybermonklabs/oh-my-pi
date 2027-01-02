@@ -411,7 +411,7 @@ fn answer_starts(
 	parker: &mut Parker,
 	callouts: &mut Callouts,
 ) -> bool {
-	let deadline = Instant::now() + STARTS_WAIT;
+	let deadline = Instant::now();
 	while (shell.starts_in_flight() || host.helpers_starting()) && Instant::now() < deadline {
 		callouts.poll(shell, host, store);
 		match shell.step(&mut Cx { host: &mut *host, store: &mut *store }, Budget::default()) {
