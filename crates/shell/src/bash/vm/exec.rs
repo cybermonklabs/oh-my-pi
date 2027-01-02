@@ -7653,7 +7653,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 		};
 		super::jobctl::fg_done(k, cx, vp, sig, &text, shown.as_deref());
 	}
-	vp.status = if pipefail && !job_stage {
+	vp.status = if pipefail {
 		statuses
 			.iter()
 			.rev()
