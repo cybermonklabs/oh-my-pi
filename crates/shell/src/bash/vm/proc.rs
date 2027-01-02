@@ -649,7 +649,7 @@ pub struct VprocZsh {
 	/// (zsh's `errflag` holds `ERRFLAG_ERROR` beside `ERRFLAG_INT`), as an
 	/// always-list that sets both `TRY_BLOCK_ERROR` and
 	/// `TRY_BLOCK_INTERRUPT` leaves it. It unwinds as the interrupt's.
-	#[serde(default)]
+	#[serde(skip)]
 	pub error_ordinary:     bool,
 	/// An `exit` (or a `return` outside any function) is ending the shell
 	/// (zsh `shell_exiting`): the status it leaves with (zsh `exit_val`),
