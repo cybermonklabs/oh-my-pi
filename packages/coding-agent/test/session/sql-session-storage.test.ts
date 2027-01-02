@@ -1214,6 +1214,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		// One transaction behind the start-up opening, which takes the start-up lock, looks again and makes them.
 		expect(inOneTransaction(queries.filter(query => query.transaction === made?.transaction))).toEqual([
 			...START_UP_OPENING,
+			expect.stringMatching(/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /),
 			expect.stringMatching(/^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /),
 			made?.sql,
 			"COMMIT",
@@ -1311,6 +1312,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			expect((made?.sql ?? "").split("; ").filter(sql => sql.startsWith("CREATE TABLE"))).toHaveLength(5);
 			expect(inOneTransaction(queries.filter(query => query.transaction === made?.transaction))).toEqual([
 				...START_UP_OPENING,
+				expect.stringMatching(/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /),
 				expect.stringMatching(/^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /),
 				made?.sql,
 				"COMMIT",

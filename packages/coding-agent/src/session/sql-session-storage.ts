@@ -1724,8 +1724,8 @@ function isPgCatalogCollision(error: unknown): boolean {
 	const state = pgSqlstate(error);
 	if (state === "42P07" || state === "42710") return true;
 	if (state !== "23505" || typeof error !== "object" || error === null) return false;
-	const { constraint_name: name, constraint } = error as { constraint_name?: unknown; constraint?: unknown };
-	const index = typeof name === "string" ? name : constraint;
+	const index =
+		"constraint_name" in error ? error.constraint_name : "constraint" in error ? error.constraint : undefined;
 	return typeof index === "string" && PG_CATALOG_NAME_INDEXES[index] === true;
 }
 /**
@@ -6304,33 +6304,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		let present = look;
-		let idStatements = await this.#pgIdStatements(present);
 		for (let retries = PG_SETUP_DUPLICATE_RETRIES; ; retries--) {
 			if (present?.read_only_setting === "on" && present.read_only_reset_val === "on") {
 				throw new Error(READ_ONLY_REFUSAL);
 			}
+			const planned = await this.#pgIdStatements(present?.ids, await this.#pgIdRights());
 			// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
-			if (
-				present?.session &&
-				present.parts &&
-				present.lease &&
-				present.blobs &&
-				present.refs &&
-				!idStatements?.length
-			) {
-				return { indexMade: false, ids: idStatements !== undefined };
+			if (present?.session && present.parts && present.lease && present.blobs && present.refs && !planned?.length) {
+				return { indexMade: false, ids: planned !== undefined };
 			}
-			const statements = idStatements;
-			let seen = undefined as TablesPresentRow | undefined;
+			let seen = undefined as { tables: TablesPresentRow | undefined; indexed: boolean } | undefined;
 			let indexMade = false;
-			let idsMade = statements !== undefined;
+			let idsMade = false;
 			try {
 				await this.#postgres("open", "start-up", async transaction => {
 					// A rolled-back attempt may have made an index or met a privilege refusal the next attempt does not.
 					indexMade = false;
-					idsMade = statements !== undefined;
+					const rights = await this.#pgIdRights(transaction);
 					const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
-					seen = now;
+					const statements = await this.#pgIdStatements(now?.ids === true, rights);
+					seen = { tables: now, indexed: rights?.indexed === true };
+					idsMade = statements !== undefined;
 					const missing: string[] = [];
 					// The path index goes with the table, so the login that makes the table owns both.
 					if (!now?.session) {
@@ -6362,7 +6356,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						for (const idStatement of statements) await transaction.unsafe(idStatement);
 						await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
 					} catch (err) {
-						if (!isPrivilegeRefusal(err)) throw err;
+						if (!isPrivilegeRefusal(err) || now?.ids === true) throw err;
 						await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
 						logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
 						idsMade = false;
@@ -6371,29 +6365,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				return { indexMade, ids: idsMade };
 			} catch (err) {
 				if (retries === 0 || seen === undefined || !isPgCatalogCollision(err)) throw err;
+				const before = seen;
 				const [after] = (await this.#readOne(
 					"open",
 					PG_TABLES_PRESENT,
 					this.#pgTableNames(),
 				)) as TablesPresentRow[];
-				const next = await this.#pgIdStatements(after);
-				const before = seen;
-				const gained = PG_STORE_TABLES.some(table => !before[table] && after?.[table] === true);
-				if (!gained && (next?.length ?? 0) >= (statements?.length ?? 0)) throw err;
+				const indexedAfter = (await this.#pgIdRights())?.indexed === true;
+				const gained =
+					PG_STORE_TABLES.some(table => !before.tables?.[table] && after?.[table] === true) ||
+					(!before.indexed && indexedAfter);
+				if (!gained) throw err;
 				logger.debug("SqlSessionStorage makes its tables again: another client made one meanwhile", {
 					sqlstate: pgSqlstate(err),
 					message: toError(err).message,
 				});
 				present = after;
-				idStatements = next;
 			}
 		}
 	}
 
 	/**
 	 * PostgreSQL, `createTable` on: the statements that make what is missing
-	 * of the id table and its index, read before the start-up transaction that
-	 * runs them (see {@link #createTables}); `undefined` when this login may
+	 * of the id table and its index, from `rights` read in the start-up
+	 * transaction that runs them (see {@link #createTables}); `undefined` when this login may
 	 * not make a missing one ({@link PG_ID_TABLE_RIGHTS}): no `CREATE` on the
 	 * store's schema, or not the owner of an id table that has no index, which
 	 * PostgreSQL asks of `CREATE INDEX` even with `IF NOT EXISTS`. Such a login
@@ -6403,16 +6398,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hold every writer of the table for its length, so a store without one
 	 * takes the id rows of a directory delete by their keys.
 	 */
-	async #pgIdStatements(look: TablesPresentRow | undefined): Promise<string[] | undefined> {
+	async #pgIdStatements(
+		exists: boolean | undefined,
+		rights: IdTableRightsRow | undefined,
+	): Promise<string[] | undefined> {
 		const ids = this.#q.ids;
 		const name = `${this.#table}_ids`;
 		const index = ids.createIndex === undefined ? [] : [ids.createIndex];
-		const [rights] = (await this.#readOne("open", PG_ID_TABLE_RIGHTS, {
-			schema: this.#schema ?? PG_SCHEMA,
-			table: this.#relation(name),
-		})) as IdTableRightsRow[];
 		let reason: string;
-		if (!(look?.ids ?? (await this.#hasTable(name)))) {
+		if (!(exists ?? (await this.#hasTable(name)))) {
 			if (rights?.can_create === true) {
 				return [ids.createTable, ...index, ...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex])];
 			}
@@ -6426,6 +6420,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		logger.debug("SqlSessionStorage keeps no id table", { table: name, reason });
 		return undefined;
+	}
+
+	/** {@link PG_ID_TABLE_RIGHTS} of the id table, in `executor` when given. */
+	async #pgIdRights(executor?: SqlSessionStorageTransaction): Promise<IdTableRightsRow | undefined> {
+		const values = { schema: this.#schema ?? PG_SCHEMA, table: this.#relation(`${this.#table}_ids`) };
+		const [rights] = (
+			executor
+				? await run(executor, PG_ID_TABLE_RIGHTS, values)
+				: await this.#readOne("open", PG_ID_TABLE_RIGHTS, values)
+		) as IdTableRightsRow[];
+		return rights;
 	}
 
 	/** Whether `name`, one of the store's tables, exists: it has columns. */

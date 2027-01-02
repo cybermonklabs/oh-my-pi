@@ -19,6 +19,11 @@ const SESSION_TABLE_DDL =
 	"title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)";
 const WAITS_ON_TRANSACTION =
 	"SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'transactionid'";
+const SETUP_LOCK = BigInt("0x6f6d705f73657373").toString();
+
+function pgState(error: unknown): unknown {
+	return typeof error === "object" && error !== null && "errno" in error ? error.errno : undefined;
+}
 
 function newClient(dsn: string): PostgresStoreClient {
 	return new PostgresStoreClient(dsn, { max: 2, idleTimeoutSeconds: 60 });
@@ -42,18 +47,45 @@ async function closeStores(clients: PostgresStoreClient[], opens: Promise<SqlSes
 	await Promise.all(clients.map(client => client.end()));
 }
 
-function countingSetupLocks(client: PostgresStoreClient, counted: { locks: number }): SqlSessionStorageClient {
+function countingSetupLocks(
+	client: PostgresStoreClient,
+	counted: { locks: number },
+	after?: (query: string, error: unknown) => Promise<void>,
+): SqlSessionStorageClient {
 	return {
 		options: client.options,
 		unsafe: (query, values) => client.unsafe(query, values),
 		transaction: callback => client.transaction(callback),
 		...reserveWrapped(client, connection => ({
-			unsafe: (query, values) => {
+			unsafe: async (query, values) => {
 				if (query.startsWith("SELECT pg_advisory_xact_lock(")) counted.locks++;
-				return connection.unsafe(query, values);
+				try {
+					const result = await connection.unsafe(query, values);
+					await after?.(query, undefined);
+					return result;
+				} catch (err) {
+					await after?.(query, err);
+					throw err;
+				}
 			},
 		})),
 	};
+}
+
+async function restrictedLogin(
+	roles: { unsafe(query: string): Promise<unknown> },
+	drops: AsyncDisposableStack,
+	db: { dsn: string; sql: { unsafe(query: string): Promise<unknown> } },
+): Promise<{ role: string; url: string }> {
+	const role = `omp_fresh_${process.pid}_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6)}`;
+	const password = Bun.randomUUIDv7();
+	await roles.unsafe(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
+	dropRoleOnDispose(drops, roles, role);
+	await db.sql.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`);
+	const url = new URL(db.dsn);
+	url.username = role;
+	url.password = password;
+	return { role, url: url.href };
 }
 
 async function tableNames(db: { sql: { unsafe(query: string): Promise<unknown> } }): Promise<string[]> {
@@ -178,6 +210,105 @@ describe.skipIf(!URL_ENV)("SQL session stores opening at once on an empty Postgr
 				expect(String(((await settled) as Error | undefined)?.message)).toContain("session_id");
 			} finally {
 				outside.release();
+				await client.end();
+			}
+		},
+		60_000,
+	);
+
+	it.skipIf(skipsWithoutAdmin("fresh-schema race, the id table another owner makes during the retry's lock wait"))(
+		"checks an id table another owner makes while the rerun waits for the start-up lock",
+		async () => {
+			await using roles = openPostgresAdmin();
+			await using drops = new AsyncDisposableStack();
+			await using db = await cliDatabase("postgres", URL_ENV ?? "");
+			const { role, url } = await restrictedLogin(roles, drops, db);
+			const owner = await db.sql.reserve();
+			const holder = await db.sql.reserve();
+			const client = newClient(url);
+			try {
+				await owner.unsafe("BEGIN");
+				await owner.unsafe(
+					`${SESSION_TABLE_DDL}; GRANT SELECT, INSERT, UPDATE, DELETE ON omp_session_files TO ${role}`,
+				);
+				const settled = rejection(SqlSessionStorage.create({ client, claims: true, createTable: true }));
+				await until(async () => (await db.sql.unsafe(WAITS_ON_TRANSACTION)).length > 0, 20_000);
+				const [{ pid }] = (await holder.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{ pid: number }>;
+				await holder.unsafe("BEGIN");
+				const locked = Promise.resolve(holder.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK})`));
+				await until(
+					async () =>
+						(
+							await db.sql.unsafe("SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event = 'advisory'", [
+								pid,
+							])
+						).length > 0,
+					20_000,
+				);
+				await owner.unsafe("COMMIT");
+				await locked;
+				await until(
+					async () =>
+						(await db.sql.unsafe("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid]))
+							.length > 0,
+					20_000,
+				);
+				await owner.unsafe(`
+					CREATE TABLE omp_session_files_ids (path text PRIMARY KEY, session_id int NOT NULL);
+					CREATE INDEX omp_session_files_sid ON omp_session_files_ids (session_id);
+					CREATE INDEX omp_session_files_ids_cpath ON omp_session_files_ids (path COLLATE "C");
+					GRANT SELECT, INSERT, UPDATE, DELETE ON omp_session_files_ids TO ${role};
+				`);
+				await holder.unsafe("COMMIT");
+				expect(String(((await settled) as Error | undefined)?.message)).toContain("session_id");
+			} finally {
+				owner.release();
+				holder.release();
+				await client.end();
+			}
+		},
+		60_000,
+	);
+
+	it.skipIf(skipsWithoutAdmin("fresh-schema race, a privilege lost after a collision"))(
+		"refuses at once a collision whose only change since is a lost privilege",
+		async () => {
+			await using roles = openPostgresAdmin();
+			await using drops = new AsyncDisposableStack();
+			await using db = await cliDatabase("postgres", URL_ENV ?? "");
+			const setup = newClient(db.dsn);
+			try {
+				await (await SqlSessionStorage.create({ client: setup, claims: true, createTable: true })).drain();
+			} finally {
+				await setup.end();
+			}
+			const { role, url } = await restrictedLogin(roles, drops, db);
+			await db.sql.unsafe(`
+				DROP TABLE omp_session_files_ids;
+				CREATE TYPE omp_session_files_ids AS ENUM ('value');
+				GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role};
+			`);
+			const client = newClient(url);
+			const counted = { locks: 0 };
+			let collided = false;
+			let revoked = false;
+			try {
+				const store = countingSetupLocks(client, counted, async (query, error) => {
+					if (pgState(error) === "42710") collided = true;
+					if (query === "ROLLBACK" && collided && !revoked) {
+						revoked = true;
+						await db.sql.unsafe(`REVOKE CREATE ON SCHEMA public FROM ${role}`);
+					}
+				});
+				const refused = await rejection(
+					SqlSessionStorage.create({ client: store, claims: true, createTable: true }),
+				);
+				expect({ state: pgState(refused), revoked, locks: counted.locks }).toEqual({
+					state: "42710",
+					revoked: true,
+					locks: 1,
+				});
+			} finally {
 				await client.end();
 			}
 		},

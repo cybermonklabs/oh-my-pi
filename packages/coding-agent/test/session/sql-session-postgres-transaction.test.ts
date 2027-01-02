@@ -1479,11 +1479,12 @@ describe("the open", () => {
 			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			START_UP_LOCK,
+			expect.stringMatching(/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /),
 			expect.stringMatching(LOOK),
 			SCHEMA,
 			"COMMIT",
 		]);
-		expect(made[0]?.messages[4]?.values ?? []).toEqual([]);
+		expect(made[0]?.messages[5]?.values ?? []).toEqual([]);
 	});
 });
 
