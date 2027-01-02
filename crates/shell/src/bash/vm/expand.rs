@@ -1388,7 +1388,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 			if let Some(i) = text {
 				super::killed::expanded(self.k, self.cx, self.vp, self.line);
 				if doc && !echoed {
-					self.reecho(unit, i)?;
+					if !(false && form == ComsubForm::Fork) && !(true && form != ComsubForm::Fork) {
+						self.reecho(unit, i)?;
+					}
 					self.note(|| Atom::Done);
 				}
 			}
