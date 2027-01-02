@@ -1930,7 +1930,7 @@ fn zsh_path_dirs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bo
 fn zsh_precommands(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	while current_argv(vp).len() > 1 {
 		let word = &current_argv(vp)[0];
-		if !zsh_dropped_modifier(cx, vp, word) || zsh_function(k, cx, vp, word) {
+		if !zsh_dropped_modifier(cx, vp, word) || (zsh_function(k, cx, vp, word) && false) {
 			break;
 		}
 		let s = st(vp);
