@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -531,6 +532,74 @@ describe("AgentSession queued messages fit the window", () => {
 			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
 		}
 		expect(await lostIds(session, mock, ids)).toEqual([]);
+	});
+
+	it("fits a flood that lands after the run's last aside poll once: one request, one digest, each event once", async () => {
+		const ids = Array.from({ length: 60 }, (_, index) => index);
+		const queue: { bridge?: IrcBridge } = {};
+		let stranded = false;
+		const made: { session?: AgentSession } = {};
+		// The events reach the queue during the run's one request; the run's polls (while it streams) see none of them.
+		const drain = IrcBridge.prototype.drainPending;
+		spyOn(IrcBridge.prototype, "drainPending").mockImplementation(function (this: IrcBridge, options) {
+			queue.bridge = this;
+			if (made.session?.agent.state.isStreaming && stranded) return [];
+			return drain.call(this, options);
+		});
+		const mock: MockModel = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			contextWindow: WINDOW,
+			handler: context => {
+				if (!stranded) {
+					stranded = true;
+					queue.bridge!.queueAside(
+						ids.map(index => ({ role: "custom" as const, ...checkEvent(index, 120_000), timestamp: Date.now() })),
+					);
+				}
+				const tokens = made.session!.agent.tokenizer.countMessages(context.messages as AgentMessage[]);
+				if (tokens > WINDOW)
+					return { stopReason: "error" as const, errorMessage: `prompt is too long: ${tokens} tokens` };
+				return { content: ["ok"] };
+			},
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const current = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings: testSettings(),
+			modelRegistry,
+		});
+		made.session = current;
+		session = current;
+		await current.prompt("go");
+		for (let round = 0; round < 3; round++) {
+			await current.waitForIdle();
+			await scheduler.wait(1_000);
+		}
+		await current.waitForIdle();
+
+		expect(mock.calls.length).toBe(2);
+		expect(requestTokens(current, mock, 1)).toBeLessThan(WINDOW);
+		const sent = mock.calls[1]!.context.messages.map(textOf).join("\n");
+		const urls = new Set([...sent.matchAll(new RegExp(READ_URL, "g"))].map(match => match[0]));
+		expect(urls.size).toBe(1);
+		const entries = current.sessionManager.getEntries();
+		expect(entries.filter(entry => entry.type === "custom" && entry.customType === "queued-index")).toHaveLength(1);
+		const stored = await readQueued(current.sessionManager, tempDir.path(), [...urls][0]!);
+		const lost = ids.filter(
+			index => !sent.includes(`EVENT_${index}_START`) && !stored.includes(`EVENT_${index}_START`),
+		);
+		expect(lost).toEqual([]);
+		// The event the plan delivers whole is in the request, not stored behind a second digest.
+		expect(ids.some(index => sent.includes(`EVENT_${index}_START`) && !stored.includes(`EVENT_${index}_START`))).toBe(
+			true,
+		);
 	});
 
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {

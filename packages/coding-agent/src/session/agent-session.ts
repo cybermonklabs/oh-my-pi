@@ -20184,25 +20184,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (records.length === 0 && jobs.length === 0) return undefined;
 		const budget = this.#maintenance.queuedDeliveryRoom();
 		if (!budget) return undefined;
+		// What an earlier fit returned (a stranded wake's list, fitted again when the idle window closes) passes
+		// through as it is, counted against the room: planned again, it would be stored behind a second digest.
+		const fitted = records.filter(record => this.#fittedQueued.has(record));
+		if (fitted.length === records.length && jobs.length === 0) return records;
+		const fresh = fitted.length === 0 ? records : records.filter(record => !this.#fittedQueued.has(record));
+		const fittedTokens = fitted.length === 0 ? 0 : this.agent.tokenizer.countMessages(fitted);
+		const room =
+			fittedTokens === 0
+				? budget
+				: { ...budget, room: budget.room - fittedTokens, windowRoom: budget.windowRoom - fittedTokens };
+		const fit = (out: readonly AgentMessage[]): readonly AgentMessage[] => {
+			for (const record of out) this.#fittedQueued.add(record);
+			return [...fitted, ...out];
+		};
 		// A job notice is built now, not at injection, to be counted: the loop injects what this returns at once.
 		const notices = jobs.map(job => job()).filter((notice): notice is AgentMessage => notice !== null);
 		const keep = new Set<AgentMessage>();
 		for (const { message, companions } of matchingQueuedGroups(
-			records,
+			fresh,
 			record => queuedInputTag(record) !== undefined,
 		)) {
 			keep.add(message);
 			for (const companion of companions) keep.add(companion);
 		}
-		const items: QueuedItem[] = [...records, ...notices].map(record => ({
+		const items: QueuedItem[] = [...fresh, ...notices].map(record => ({
 			record,
 			tokens: this.agent.tokenizer.countMessages([record]),
 			klass: queuedClass(record, keep),
 			whole: keep.has(record) || record.role !== "custom",
 		}));
-		const plan = planQueuedDelivery(items, budget);
+		const plan = planQueuedDelivery(items, room);
 		this.#maintenance.spendQueuedBroadcast(plan.broadcastTokens);
-		if (plan.surplus.length === 0) return plan.deliver.map(({ record }) => record);
+		if (plan.surplus.length === 0) return fit(plan.deliver.map(({ record }) => record));
 		const sessionId = this.sessionId;
 		const store = (): readonly AgentMessage[] => {
 			const entryIds: string[] = [];
@@ -20234,9 +20248,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const done = new Set(stored);
 			if (indexId === undefined) {
 				// A refused write: what is stored stays stored and is named by its entries; the rest goes as before.
-				const rest = [...records, ...notices].filter(record => !done.has(record));
-				if (stored.length === 0) return rest;
-				return [...rest, queuedDigestMessage(stored, 0, undefined, entryIds)];
+				const rest = [...fresh, ...notices].filter(record => !done.has(record));
+				if (stored.length === 0) return [...fitted, ...rest];
+				return [...fitted, ...rest, queuedDigestMessage(stored, 0, undefined, entryIds)];
 			}
 			const url = queuedReadUrl(indexId);
 			const delivered = plan.deliver.map(({ record, cutTo }) =>
@@ -20251,7 +20265,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!this.#isDisposed && this.sessionId === sessionId) this.#irc.queueAside([digest]);
 				},
 			});
-			return [...delivered, digest];
+			return fit([...delivered, digest]);
 		};
 		if (idle) return store();
 		return this.#messageEndPersistenceTail.then(() =>
@@ -20259,6 +20273,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#isDisposed || this.sessionId !== sessionId ? [...records, ...notices] : store(),
 		);
 	}
+
+	/** The records a fit returned ({@link #fitQueued}). */
+	readonly #fittedQueued = new WeakSet<AgentMessage>();
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;
