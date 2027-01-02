@@ -2829,6 +2829,62 @@ fn redirections_left_to_the_process_do_not_hold_the_spawn() {
 	std::fs::remove_file(&fifo).unwrap();
 }
 
+/// `set -o noclobber` in the forked child (an exclusive open step) with a
+/// host opener that refuses every open: the opener makes the exclusive
+/// create of a missing name (refused: status 1, nothing made), and an
+/// existing FIFO opens as bash opens it, with open(2) and the flags given
+/// (the kernel's checks of them hold), not through the opener.
+#[test]
+fn noclobber_in_the_child_asks_the_host_opener_only_to_create() {
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	/// A host opener that refuses every open.
+	unsafe fn refuse(
+		_: &std::ffi::CStr,
+		_: libc::c_int,
+		_: u32,
+	) -> Result<libc::c_int, omp_vfs::NativeChildOpenError> {
+		Err(omp_vfs::NativeChildOpenError { errno: libc::EACCES, detail: None })
+	}
+	let dir = tempfile::tempdir().expect("the test's directory");
+	let env = EnvView::default();
+	let a = sh("echo out");
+	let noclobber = OpenFlags::WRITE
+		.with(OpenFlags::CREATE)
+		.with(OpenFlags::EXCL);
+	let run = |target: &std::path::Path| {
+		let mut sp = spec(&a, &env, NEW);
+		sp.redirs = Some(ChildRedirs {
+			list:      vec![child_open(&[1], target, noclobber)],
+			exec_diag: BString::from("test: /bin/sh: "),
+		});
+		let started = NativeSpawner::default().start_tracked_with_child_open(
+			sp,
+			false,
+			None,
+			Some(refuse as omp_vfs::NativeChildOpen),
+		);
+		wait(&mut started.immediate().expect("spawn"))
+	};
+	let missing = dir.path().join("missing");
+	assert_eq!(run(&missing), ExitStatus::Exited(1), "the opener refused the create");
+	assert!(!missing.exists(), "nothing was made past the opener");
+	let fifo = dir.path().join("fifo");
+	let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+	// SAFETY: mkfifo with a valid C path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+	// A reader first, so the child's open does not wait for one.
+	let mut reader = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo)
+		.expect("the FIFO's read end");
+	assert_eq!(run(&fifo), ExitStatus::Exited(0), "the FIFO opened without the opener");
+	let mut said = String::new();
+	std::io::Read::read_to_string(&mut reader, &mut said).expect("read the FIFO");
+	assert_eq!(said, "out\n");
+}
+
 /// Once raising is enabled, every spawn path makes the program the
 /// out-of-memory killer's first pick; the host keeps its own score.
 #[cfg(target_os = "linux")]

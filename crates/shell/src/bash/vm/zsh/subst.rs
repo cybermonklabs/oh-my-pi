@@ -446,11 +446,12 @@ fn read_subst_word(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Option<(Arc<Unit
 /// is a probe of the op ([`Probe::Read`]); its message is printed once.
 fn read_subst(ex: &mut Expander<'_, '_>, unit: &Arc<Unit>, word: u32) -> X<Vec<u8>> {
 	let name = ex.scalar(unit, &unit.words[word as usize])?;
-	// zsh opens the name as it is: an empty one is no file.
+	// zsh opens the name as it is: an empty one is no file. A Windows
+	// engine's drive or UNC name is absolute on any host, as on Windows.
 	let path = if name.is_empty() {
 		name.clone()
 	} else {
-		probe::absolute(&ex.vp.cwd, &name)
+		probe::absolute(ex.k, &ex.vp.cwd, &name)
 	};
 	let answer = if let Some(atom) = ex.log.get(ex.cursor).cloned() {
 		ex.cursor += 1;
@@ -1486,7 +1487,7 @@ pub fn findcmd(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) -> X<Option<
 		return Ok(found.map(|p| if slash { name.to_vec() } else { p.to_vec() }));
 	}
 	Err(Stop::Probe(if slash {
-		Probe::Access { path: crate::bash::vm::probe::absolute(&ex.vp.cwd, name), mode: 4 }
+		Probe::Access { path: crate::bash::vm::probe::absolute(ex.k, &ex.vp.cwd, name), mode: 4 }
 	} else {
 		Probe::Path { name: BString::from(name), path: BString::from(path) }
 	}))
