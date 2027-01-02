@@ -999,7 +999,9 @@ impl Lower {
 				if zsh {
 					let p = ao.rest().last().map_or_else(|| ao.first(), |(_, p)| p);
 					let mut exits = Vec::new();
-					zsh_exits_pipeline(p, super::ExitFrom::Fork, &mut exits);
+					if !p.bang() {
+						zsh_exits_pipeline(p, super::ExitFrom::Fork, &mut exits);
+					}
 					add_exits(&mut self.unit.exits, exits);
 				}
 				self.async_job = true;
