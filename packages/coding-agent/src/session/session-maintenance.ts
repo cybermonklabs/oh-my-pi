@@ -6338,12 +6338,13 @@ export class SessionMaintenance {
 		return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 	}
 
-	#compactionDeadEndWarning(remedies: string): string {
+	/** `handoff`: the pass replaced the summarized history with a handoff document, which the context still holds. */
+	#compactionDeadEndWarning(remedies: string, handoff = false): string {
 		if (this.#fixedContextExceedsRecoveryBand()) return FIXED_CONTEXT_DEAD_END_WARNING;
-		return (
-			"Compaction freed too little context to make progress. " +
-			`The most recent turn alone is too large to reduce further; ${remedies} or switch to a larger-context model.`
-		);
+		const cause = handoff
+			? "The handoff document and the turns kept after it leave no room for new turns"
+			: "The most recent turn alone is too large to reduce further";
+		return `Compaction freed too little context to make progress. ${cause}; ${remedies} or switch to a larger-context model.`;
 	}
 
 	/**
@@ -9081,7 +9082,9 @@ export class SessionMaintenance {
 				]);
 			}
 		}
-		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
+		const deadEndWarning = noProgressDeadEnd
+			? this.#compactionDeadEndWarning("clear large tool output", action === "handoff")
+			: undefined;
 		if (deadEndWarning) {
 			// Stamp the divider: the compaction bar badges the dead-end and
 			// carries the full warning in its ctrl+o detail, so the pause

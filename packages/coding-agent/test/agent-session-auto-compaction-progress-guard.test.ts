@@ -985,6 +985,43 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(lastCompaction()?.warning).toBe(notices()[0].message);
 		});
 
+		it.each([
+			{
+				pass: "a summary",
+				handoff: false,
+				cause: "The most recent turn alone is too large to reduce further; clear large tool output",
+			},
+			{
+				pass: "a handoff",
+				handoff: true,
+				cause: "The handoff document and the turns kept after it leave no room for new turns; clear large tool output",
+			},
+		])("names what is left after $pass that cannot make room", async ({ handoff, cause }) => {
+			if (handoff) {
+				// As in the handoff recovery row above; the hook's canned summary would stand in for the document.
+				cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+				cfgCompactionThresholdTokens.set(session.settings, 5_000);
+				cfgCompactionKeepRecentTokens.set(session.settings, 1);
+				cfgContextPromotionEnabled.set(session.settings, false);
+				compactHookEnabled = false;
+				sessionManager.appendMessage(
+					assistant({ content: [{ type: "text", text: "completed seed" }], usage: usage(1, 1) }),
+				);
+				vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF_DOC);
+			}
+			spyLoop();
+			residual(190_000);
+			vi.spyOn(session, "shake").mockResolvedValue(ELIDE_NOTHING);
+			const notices = collectNotices();
+
+			await endTurn(highUsage(), { persist: handoff });
+
+			expect(notices().map(notice => notice.message)).toEqual([
+				`${NO_PROGRESS_FRAGMENT}. ${cause} or switch to a larger-context model.`,
+			]);
+			expect(lastCompaction()?.summary.includes(HANDOFF_DOC)).toBe(handoff);
+		});
+
 		it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {
 			// Elide cannot touch images, so the second tier drops attached images.
 			activateOngoingGoal("image-drop-rescue");
