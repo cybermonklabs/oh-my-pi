@@ -2621,7 +2621,6 @@ fn zsh_prefix_check(
 			Err(Some(Flow::Discard(1)))
 		},
 		PrefixEnd::Empty { command: true, .. } if !redirs => {
-			exec::zsh_stage_ran_nothing(vp);
 			let s = st(vp);
 			s.status = 0;
 			s.stage = Stage::Finish;
