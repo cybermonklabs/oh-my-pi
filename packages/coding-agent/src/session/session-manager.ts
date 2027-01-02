@@ -2816,6 +2816,12 @@ export class SessionManager {
 	 * records (ACP session/new, handoff) must survive close().
 	 */
 	#draftOnlySessionCleanupArmed = false;
+	/**
+	 * Set by the close's draft-only cleanup ({@link #dropIfEmptyAndNoDraft}) when dropOnCloseIfEmpty() marked a session
+	 * whose file was never written and no draft keeps it: the close then writes no file that a seal dropped the write
+	 * of while the session holds only startup metadata, as the cleanup drops a written one (see #closeLocked).
+	 */
+	#draftOnlyLeftUnwritten = false;
 
 	/**
 	 * Collab replication tap: invoked for every appended entry with the
@@ -2904,8 +2910,9 @@ export class SessionManager {
 	/** A fenced indexed rewrite canceled by seal can still owe content after its waiting entries are appended. */
 	#sealSupersededRewrite = false;
 	/**
-	 * Disk work that {@link seal} dropped before it ran (see {@link #scheduleDiskWork}): the first write of a file
-	 * that was never stored, say, which no append of the close can follow, so the close writes the whole file.
+	 * Disk work that {@link seal} dropped before it ran (see {@link #scheduleDiskWork}), or stopped while it ran (a
+	 * fenced rewrite, whose commit guard the seal fails: the store discards its body): the first write of a file that
+	 * was never stored, say, which no append of the close can follow, so the close writes the whole file.
 	 */
 	#sealDroppedDiskWork = false;
 	/**
@@ -9708,7 +9715,8 @@ export class SessionManager {
 			if (this.#diskFailure) throw this.#diskFailure;
 			return;
 		}
-		// A seal before the rewrite ran dropped it (see #scheduleDiskWork): the close that follows writes the entries.
+		// A seal before the rewrite ran, or while it ran, dropped it (see #sealDroppedDiskWork): the close that follows
+		// writes the entries.
 		if (this.#released && !this.#entriesReleased && this.#lacksEntries()) {
 			await this.#awaitSealedClose(outcome => !outcome.lacks);
 		}
@@ -10008,7 +10016,8 @@ export class SessionManager {
 	 * Flush pending writes: wait until storage holds the entries appended before this call.
 	 * Entries storage is missing (an append that failed, a snapshot restored
 	 * past them) are written first. Rejects with the latched failure only
-	 * while storage is still not proven to hold every entry; content a failed
+	 * while storage is still not proven to hold every entry, nor, without
+	 * `untilIdle`, the entries appended before this call; content a failed
 	 * rewrite could not publish (a maintenance edit, a header change) waits
 	 * for the next full rewrite instead. While a {@link dropSession} deletes
 	 * the current file, this waits for the delete to settle first. After an
@@ -10100,6 +10109,13 @@ export class SessionManager {
 			if (!unconfirmed || this.#pendingAppendConfirmations.size === 0) break;
 			await Promise.race(this.#pendingAppendConfirmations);
 		}
+		// Without `untilIdle` this call answers for the entries appended before it (see the early break above): a failure
+		// that a later entry latched is not this call's once those are stored.
+		if (
+			!options?.untilIdle &&
+			(storedAtCall || this.#storedBeforeFollow(generation, count) || this.#holdsEntriesOf(generation, count))
+		)
+			return;
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
 
@@ -10283,6 +10299,15 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile || !(await this.#storage.exists(sessionFile))) {
 			this.#draftOnlySessionCleanupArmed = false;
+			// No file to drop. Where the checks below would drop a written one, the close writes none either (see
+			// #draftOnlyLeftUnwritten): startup metadata only, no draft, no `/annotate` draft.
+			if (sessionFile && this.#entries.every(isDraftOnlyMetadataEntry)) {
+				const draftPath = await this.#storedDraftKey(SESSION_DRAFT_NAME);
+				const artifactsDir = this.getArtifactsDir();
+				this.#draftOnlyLeftUnwritten =
+					!(draftPath && (await this.#storage.exists(draftPath))) &&
+					!(artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id));
+			}
 			return;
 		}
 		const draftPath = await this.#storedDraftKey(SESSION_DRAFT_NAME);
@@ -10920,7 +10945,11 @@ export class SessionManager {
 				readsAgain ||
 				// The seal dropped a write no failure stopped (the first write of a file that was never stored, say),
 				// which no append can follow: the close writes the whole file, and reports a refusal of that write.
-				(this.#sealDroppedDiskWork && !this.#diskFailure)) &&
+				// Not for a session dropOnCloseIfEmpty() marked that holds only startup metadata, and whose file the
+				// close's cleanup found unwritten: it stays without one (see #draftOnlyLeftUnwritten).
+				(this.#sealDroppedDiskWork &&
+					!this.#diskFailure &&
+					!(this.#draftOnlyLeftUnwritten && this.#entries.every(isDraftOnlyMetadataEntry)))) &&
 			!unreadable &&
 			this.#sessionFile &&
 			!this.#entriesReleased &&
@@ -11006,6 +11035,9 @@ export class SessionManager {
 			this.#atomicRewriteFenceEpoch === this.#diskEpoch &&
 			this.#rewriteRequired;
 		this.#released = true;
+		// A fenced rewrite running now cannot publish after the seal: its commit guard fails, and the store discards
+		// its body, also one it is staging (see #sealDroppedDiskWork).
+		if (this.#atomicRewriteFenceEpoch === this.#diskEpoch) this.#sealDroppedDiskWork = true;
 		this.#sealedClose = Promise.withResolvers<SealedCloseOutcome>();
 		this.#diskEpoch++;
 	}

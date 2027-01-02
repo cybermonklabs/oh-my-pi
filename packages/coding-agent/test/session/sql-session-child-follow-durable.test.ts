@@ -16,10 +16,11 @@
  * The rows after those take the follow through what a dispose and later writes do to it. A seal for the close while
  * the follow waits for the parent leaves the follow's publish to that close: `ensureOnDisk()` stays pending while the
  * close's write is held, and also, when the close starts only after the follow ended, until that close starts; it
- * resolves when the store takes the close's write and rejects with the close's failure when the store refuses it. A
- * `flush()` whose entries were stored before the loss resolves while a later entry's follow still runs.
- * A `close()` waits for every follow a refused publish starts, the fifth and sixth too, and resolves only once the
- * entry is stored.
+ * resolves when the store takes the close's write and rejects with the close's failure when the store refuses it, also
+ * over an earlier entry's refused append, which ensureOnDisk's own flush reports before a late close starts. A
+ * `flush()` whose entries were stored before the loss resolves while a later entry's follow still runs, also when the
+ * store refused that later entry's append with an ordinary failure before the follow began. A `close()` waits for
+ * every follow a refused publish starts, the fifth and sixth too, and resolves only once the entry is stored.
  *
  * SQLite always (its lease is an OS lock, which one process cannot contend, so the fence rows skip there); PostgreSQL
  * and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -44,6 +45,7 @@ const REFUSAL = "Cannot write the child's replacement transcript";
 const LATER = "the child's entry appended while a flush runs";
 const EARLIER = "the child's entry whose append the store refused before the loss";
 const EARLIER_REFUSAL = "The store refused the child's earlier append";
+const LATER_REFUSAL = "The store refused the child's later append";
 /** How many follows one close waits through in a row: more than the four passes a close once stopped at. */
 const FOLLOWS = 6;
 /**
@@ -51,7 +53,7 @@ const FOLLOWS = 6;
  * close's write. `start`: the close starts at once after the seal, as a dispose does (`at once`); only once the follow
  * has ended (`late`), when nothing else writes the entry; or just before the seal (`before the seal`), when a close
  * already runs. `earlier`: an earlier entry's append was refused at the child's own key before the loss, a failure
- * that still stands when the follow ends.
+ * that still stands when the follow ends; with a late close, ensureOnDisk's own flush reports it before the close.
  */
 const SEALED_CLOSES = [
 	{ terminal: "taken", start: "at once", earlier: false },
@@ -62,6 +64,8 @@ const SEALED_CLOSES = [
 	{ terminal: "refused", start: "before the seal", earlier: false },
 	{ terminal: "taken", start: "at once", earlier: true },
 	{ terminal: "refused", start: "at once", earlier: true },
+	{ terminal: "taken", start: "late", earlier: true },
+	{ terminal: "refused", start: "late", earlier: true },
 ] as const;
 
 /**
@@ -344,7 +348,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a subagent transcript while its follow runs (${adapter})`, () => {
 		for (const { terminal, start, earlier } of SEALED_CLOSES) {
 			const name = earlier
-				? `ensureOnDisk waits for the close's write over an append refused before the loss (${terminal})`
+				? start === "late"
+					? `ensureOnDisk waits for a close that starts after the follow ended, over an append refused before the loss (${terminal})`
+					: `ensureOnDisk waits for the close's write over an append refused before the loss (${terminal})`
 				: start === "late"
 					? `ensureOnDisk waits for a close that starts after the follow ended (${terminal})`
 					: start === "before the seal"
@@ -410,6 +416,22 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						(error: Error) => error.message,
 					);
 				}
+				// With a late close, ensureOnDisk's own flush ends before the close starts: the setup holds only if that
+				// flush reports the earlier refusal, which ensureOnDisk must then leave to the close.
+				let ensureFlush: string | undefined;
+				if (earlier && start === "late") {
+					const flush = child.flush.bind(child);
+					const flushes = spyOn(child, "flush").mockImplementation(async options => {
+						try {
+							await flush(options);
+							ensureFlush ??= "resolved";
+						} catch (error) {
+							ensureFlush ??= error instanceof Error ? error.message : String(error);
+							throw error;
+						}
+					});
+					scope.defer(() => flushes.mockRestore());
+				}
 				// The child learns that its parent's lease is lost and follows the parent, which goes on in no sibling
 				// here: the follow waits for one, then forks beside the parent.
 				lost.add(rootId);
@@ -447,6 +469,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// not stored where the follow lands; if it is the earlier refusal, ensureOnDisk did not wait for the close.
 				expect({
 					earlierFlush,
+					ensureFlush,
 					beforeClose,
 					whileHeld,
 					followed: fork !== childFile,
@@ -458,6 +481,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					earlierStored: earlier ? await landed(EARLIER) : undefined,
 				}).toEqual({
 					earlierFlush: earlier ? EARLIER_REFUSAL : undefined,
+					ensureFlush: earlier && start === "late" ? EARLIER_REFUSAL : undefined,
 					beforeClose: start === "late" ? { ensured: "pending", stored: [] } : undefined,
 					whileHeld: { ensured: "pending", closed: "pending", stored: [] },
 					followed: true,
@@ -514,6 +538,97 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					held: [moved],
 					file: moved,
 					mark: [childFile, moved].sort(),
+					later: [moved],
+				});
+			},
+		);
+
+		it.skipIf(adapter === "sqlite")(
+			"flush resolves once its entries are stored while a follow runs over a later append the store refused",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using scope = new AsyncDisposableStack();
+				const { storage, parent, root, rootId, childFile, child, lost, storedAt } = await parentAndChild(db, scope);
+				const takeOver = await otherStore(db, scope, lost);
+				// Once `refusingOwnKey` holds, the store refuses the child's writes at its own key with an ordinary failure,
+				// not the lease fence's.
+				let refusingOwnKey = false;
+				let refusals = 0;
+				const refuseOwnKey = (file: string) => {
+					if (!refusingOwnKey || file !== childFile) return;
+					refusals++;
+					throw new Error(LATER_REFUSAL);
+				};
+				const openWriter = storage.openWriter.bind(storage);
+				const writeLinesSync = storage.writeLinesSync.bind(storage);
+				const writeTextSync = storage.writeTextSync.bind(storage);
+				const ownKeyWrites = [
+					spyOn(storage, "openWriter").mockImplementation((file, options) => {
+						refuseOwnKey(file);
+						return openWriter(file, options);
+					}),
+					spyOn(storage, "writeLinesSync").mockImplementation((file, lines, options) => {
+						refuseOwnKey(file);
+						writeLinesSync(file, lines, options);
+					}),
+					spyOn(storage, "writeTextSync").mockImplementation((file, content, options) => {
+						refuseOwnKey(file);
+						writeTextSync(file, content, options);
+					}),
+				];
+				scope.defer(() => {
+					for (const spy of ownKeyWrites) spy.mockRestore();
+				});
+				// The first drain of the child's key waits until the row lets it go on: the flush below waits there while
+				// the later entry is refused and the follow starts.
+				const drainHeld = Promise.withResolvers<void>();
+				const drainRelease = Promise.withResolvers<void>();
+				let holdDrain = true;
+				const drainQueued = storage.drainQueued.bind(storage);
+				const drains = spyOn(storage, "drainQueued").mockImplementation(async file => {
+					if (holdDrain && file === childFile) {
+						holdDrain = false;
+						drainHeld.resolve();
+						await drainRelease.promise;
+					}
+					await drainQueued(file);
+				});
+				scope.defer(() => drains.mockRestore());
+				scope.defer(() => drainRelease.resolve());
+				const follows = holdFollowLoads(db, storage, childFile, scope);
+
+				// The flush's entries are the child's stored turns, which the load found at its key; no follow runs yet.
+				const flushing = child.flush();
+				const flushed = watch(flushing);
+				await drainHeld.promise;
+				// A later entry's append is refused at the child's own key before anything tells the child of a loss: an
+				// ordinary failure, latched.
+				refusingOwnKey = true;
+				child.appendMessage(userTurn(LATER));
+				// Another store takes the parent over, the parent moves off, and the child follows it: the follow waits to
+				// load the child's key under the parent's sibling.
+				await takeOver(rootId, root);
+				const sibling = await moveParentOff(parent, root, "the parent's turn after the takeover");
+				child.isOwnedElsewhere();
+				await until(() => follows.length > 0, 20_000, { what: "the follow to load the child's key" });
+				drainRelease.resolve();
+				await until(() => flushed.state !== "pending", 5_000).catch(() => undefined);
+				// If `flushed` is the later refusal, the flush reported the failure of an entry appended after it while its
+				// own entries were stored; if "pending", the later entry's follow kept it waiting.
+				const whileFollowing = { flushed: flushed.state, file: child.getSessionFile(), refused: refusals > 0 };
+				for (const follow of follows) follow.release.resolve();
+				await flushing.catch(() => undefined);
+				await child.flush();
+				const moved = path.join(stemOf(sibling), "Worker.jsonl");
+				expect({
+					whileFollowing,
+					held: follows.map(follow => follow.file),
+					file: child.getSessionFile(),
+					later: await storedAt(LATER),
+				}).toEqual({
+					whileFollowing: { flushed: "resolved", file: childFile, refused: true },
+					held: [moved],
+					file: moved,
 					later: [moved],
 				});
 			},
