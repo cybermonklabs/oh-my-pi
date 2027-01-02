@@ -288,6 +288,18 @@ interface ConnectionScript {
 	readonly rollbackFails?: true;
 }
 
+/** A message whose answer a pooler or the wire replaces with a nonfatal error (see {@link FakeServer.garbles}). */
+interface Garble {
+	readonly match: RegExp;
+	readonly sqlstate: string;
+	readonly delayMs?: number;
+	readonly commitEnds?: true;
+	readonly closeRejects?: string;
+	readonly ends?: "with no answer" | "with a FATAL";
+	readonly rollsBack?: true;
+	readonly error?: Error;
+}
+
 /** What the fake server holds. */
 interface FakeServer {
 	/** The conditional parameters `pg_settings` has, as the probe reads them. */
@@ -312,6 +324,8 @@ interface FakeServer {
 	foreign: Set<string>;
 	/** Whether the heartbeat's UPDATE finds the lease rows it refreshes. */
 	heartbeatFinds: boolean;
+	/** Sessions whose lease row another transaction locks: the heartbeat's UPDATE that skips locked rows passes them over. */
+	lockedRows: Set<string>;
 	/** Blob rows: each hash with its bytes, `byte_len` and `created_ms`. */
 	blobs: Map<string, { content: Uint8Array; byteLen: number; createdMs: number }>;
 	/** Reference rows. */
@@ -331,11 +345,24 @@ interface FakeServer {
 	ends: RegExp[];
 	/**
 	 * Messages the server runs to the end, `COMMIT` included, whose answer a pooler or the wire then replaces with a
-	 * nonfatal error (08007, `transaction_resolution_unknown`), each once: the connection stays open with no block.
+	 * nonfatal error of the SQLSTATE (08007, `transaction_resolution_unknown`, say), each once: the connection stays
+	 * open with no block. With `delayMs`, the error arrives that long after the server ran the message; with
+	 * `commitEnds`, that connection then ends at the store's cleanup `COMMIT`; with `closeRejects`, its `close()`
+	 * then rejects with a server error of that SQLSTATE. With `ends`, the connection ends instead: with no answer
+	 * (the SQLSTATE unused), or with a `FATAL` of the SQLSTATE. With `rollsBack`, the server does not run the message
+	 * to the end: it stops at its lock, as a lock_timeout does, so nothing of it commits and the block its `BEGIN`
+	 * opened is left aborted, and the store's cleanup `COMMIT` answers `ROLLBACK`. With `error`, the answer is that
+	 * very object, not a new error, as a client's wrapper may hand one object back for two answers.
 	 */
-	garbles: RegExp[];
+	garbles: Garble[];
 	/** How many heartbeat updates the server ran: in a one-shot each is committed with its message. */
 	renewals: number;
+	/**
+	 * Messages the server runs to the end, `COMMIT` included, whose answer then lacks one result, each once: the one
+	 * `drop` counts from the end (-1, the last, when not given). With `hole`, the reply keeps its length and that
+	 * result's slot is left empty, as a client that deleted it would.
+	 */
+	truncates: Array<{ readonly match: RegExp; readonly drop?: number; readonly hole?: true }>;
 }
 
 interface FakePostgres {
@@ -669,7 +696,8 @@ function answer(
 		if (!server.heartbeatFinds) return reply([]);
 		server.renewals++;
 		const refreshed = [...server.claimed].filter(id => sql.includes(id) || strings.includes(id));
-		return reply(refreshed.map(session_id => ({ session_id })));
+		const skipping = sql.includes(" SKIP LOCKED) ");
+		return reply(refreshed.filter(id => !skipping || !server.lockedRows.has(id)).map(session_id => ({ session_id })));
 	}
 	// The heartbeat's read beside its update: which of the ids it named this holder still has. A row the update
 	// skipped is still held, so only this read decides a lost claim.
@@ -818,6 +846,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		busyClaims: 0,
 		foreign: new Set(),
 		heartbeatFinds: true,
+		lockedRows: new Set(),
 		blobs: new Map(),
 		refs: [],
 		partBytes: new Map(),
@@ -825,6 +854,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		ends: [],
 		garbles: [],
 		renewals: 0,
+		truncates: [],
 		...server,
 	};
 	const connections: Connection[] = [];
@@ -839,7 +869,24 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		// The server ended the connection, or the store gave it back: every later message fails.
 		let ended = false;
 		let statementRefused = false;
+		// What a garble that fired on this connection left for later: its cleanup COMMIT ends it, or its close()
+		// rejects with that SQLSTATE.
+		let commitEnds = false;
+		let closeRejects: string | undefined;
 		const block: Block = { state: "none" };
+		/** The answer of the garble at `at`, taken from the server's list: its error, or the connection's end. */
+		const garbleAnswer = async (at: number): Promise<never> => {
+			const [garble] = state.garbles.splice(at, 1);
+			if (garble?.delayMs) await Bun.sleep(garble.delayMs);
+			commitEnds = garble?.commitEnds === true;
+			closeRejects = garble?.closeRejects;
+			if (garble?.ends === "with no answer") {
+				ended = true;
+				throw connectionClosed();
+			}
+			const error = garble?.error ?? serverError(garble?.sqlstate ?? "08007", connection.number);
+			throw garble?.ends === "with a FATAL" ? Object.assign(error, { severity: "FATAL" }) : error;
+		};
 		return {
 			async unsafe(sql, values) {
 				const opening = connection.messages.length === 0;
@@ -853,7 +900,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 					throw serverError(script.opening.sqlstate, connection.number);
 				}
 				if (opening && script.opening === "ends after its answer") ended = true;
-				if (sql === "COMMIT" && script.commit === "ends") {
+				if (sql === "COMMIT" && (script.commit === "ends" || commitEnds)) {
 					ended = true;
 					throw connectionClosed();
 				}
@@ -880,11 +927,24 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 					throw serverError(script.statement.sqlstate, connection.number);
 				}
 				try {
+					const garbled = state.garbles.findIndex(({ match }) => match.test(sql));
+					const garble = state.garbles[garbled];
+					// One that rolls back stops the message at its lock: nothing of it runs past its BEGIN, whose
+					// block is left aborted.
+					if (garble?.rollsBack) {
+						block.state = "aborted";
+						await garbleAnswer(garbled);
+					}
 					const answered = answerMessage(state, sql, values, connection.number, block);
-					const garbled = state.garbles.findIndex(match => match.test(sql));
-					if (garbled >= 0) {
-						state.garbles.splice(garbled, 1);
-						throw serverError("08007", connection.number);
+					if (garble) await garbleAnswer(garbled);
+					const truncated = state.truncates.findIndex(({ match }) => match.test(sql));
+					if (truncated >= 0) {
+						const [truncate] = state.truncates.splice(truncated, 1);
+						const results = [...(answered as unknown as SqlSessionStorageResult[])];
+						const at = results.length + (truncate?.drop ?? -1);
+						if (truncate?.hole) delete results[at];
+						else results.splice(at, 1);
+						return results as unknown as SqlSessionStorageResult;
 					}
 					return answered;
 				} catch (err) {
@@ -900,6 +960,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 			async close() {
 				connection.closes++;
 				ended = true;
+				if (closeRejects) throw serverError(closeRejects, connection.number);
 			},
 		};
 	};
@@ -953,8 +1014,14 @@ function sqls(connection: Connection | undefined): string[] {
 	return connection?.messages.map(message => message.sql) ?? [];
 }
 
+/** How often a connection was given back and closed. */
+interface Ends {
+	releases: number | undefined;
+	closes: number | undefined;
+}
+
 /** How often `connection` was given back and closed. */
-function ends(connection: Connection | undefined): { releases: number | undefined; closes: number | undefined } {
+function ends(connection: Connection | undefined): Ends {
 	return { releases: connection?.releases, closes: connection?.closes };
 }
 
@@ -1974,7 +2041,7 @@ describe("the lease", () => {
 		release?.();
 	});
 
-	it("a heartbeat the server committed, whose answer the wire replaces with a nonfatal 08007, is a failed beat: the cleanup COMMIT finds no block, the outcome is unknown, close(), no warning, one renewal in that beat", async () => {
+	it("a heartbeat the server committed, whose answer the wire replaces with a nonfatal 08007, is a failed beat: the outcome is unknown with no cleanup COMMIT sent, close(), no warning, one renewal in that beat", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, release } = await beating();
 		// The renewals the server ran from the moment the reply is garbled to the moment that beat ends: the
@@ -1989,21 +2056,358 @@ describe("the lease", () => {
 				renewalsInThatBeat ??= fake.server.renewals - from;
 			}
 		});
-		// The server runs the whole one-shot, its COMMIT included; only the answer is lost on the way back. The
-		// store's cleanup COMMIT then finds no block open and answers COMMIT, as it would for an error that
-		// answered the BEGIN: the two cannot be told apart, so the beat must not run again.
-		fake.server.garbles.push(HEARTBEAT);
+		// The server runs the whole one-shot, its COMMIT included; only the answer is lost on the way back, and
+		// the SQLSTATE says so. A cleanup COMMIT would find no block open, as it would for an error that
+		// answered the BEGIN, so it tells nothing: the beat sends none and must not run again.
+		fake.server.garbles.push({ match: HEARTBEAT, sqlstate: "08007" });
 		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
 			what: "the garbled heartbeat's beat to end",
 			pollMs: STATE_POLL_MS,
 		});
 		const garbled = fake.connections.find(connection => connection.closes > 0);
-		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
+		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
 		expect(ends(garbled)).toEqual({ releases: 0, closes: 1 });
 		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		debug.mockRestore();
 		release?.();
+	});
+
+	/** A beat's wait for one row its first pass passed over, in its one message, as the fake server sees it. */
+	const WAIT_MESSAGE =
+		/^BEGIN .*; SELECT pg_catalog\.set_config\('statement_timeout', .*; SET LOCAL lock_timeout = \d+; UPDATE .* RETURNING session_id; COMMIT$/;
+	/** What the store throws for a reply that does not answer each statement of a query that carries its COMMIT. */
+	const UNKNOWN_REPLY = "whether its COMMIT ran is unknown";
+	/** The line a failed wait for one row writes. */
+	const WAIT_FAILED = "SqlSessionStorage lease heartbeat could not wait for a row another writer held";
+	/** The line a beat writes once its waits end. */
+	const WAITS_ENDED = "SqlSessionStorage lease heartbeat met rows another transaction held";
+
+	it("a heartbeat the server committed, whose answer lacks its COMMIT's result, is a failed beat: no result read as the COMMIT's, the claim kept, close(), one renewal in that beat", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		// Read as the transaction's, the shifted results would put the held rows' read where the COMMIT's answer
+		// goes, and an empty result where the held rows' read goes: a claim lost that the server still holds.
+		const from = fake.server.renewals;
+		let renewalsInThatBeat: number | undefined;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const error = String((context as { error?: unknown } | undefined)?.error);
+			if (message === "SqlSessionStorage lease heartbeat failed" && error.includes(UNKNOWN_REPLY)) {
+				renewalsInThatBeat ??= fake.server.renewals - from;
+			}
+		});
+		fake.server.truncates.push({ match: HEARTBEAT });
+		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the truncated heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		const closed = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(closed)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(ends(closed)).toEqual({ releases: 0, closes: 1 });
+		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		debug.mockRestore();
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose answer lacks the result of its read of the held rows though it ends with the COMMIT's, is a failed beat: no result read as another statement's, the claim kept, close()", async () => {
+		const repairs = watchRepairs();
+		// The first pass passes over the locked row, so only the read of the held rows keeps the claim. Read as the
+		// transaction's, the results left would put the update's empty answer where that read goes: a claim lost
+		// that the server still holds.
+		const { fake, storage, release } = await beating({ lockedRows: new Set([ID]) });
+		let failed = false;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const error = String((context as { error?: unknown } | undefined)?.error);
+			if (message === "SqlSessionStorage lease heartbeat failed" && error.includes(UNKNOWN_REPLY)) failed = true;
+		});
+		fake.server.truncates.push({ match: HEARTBEAT_ONE_SHOT, drop: -2 });
+		await until(() => failed || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the truncated heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		debug.mockRestore();
+		const closed = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(closed)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(ends(closed)).toEqual({ releases: 0, closes: 1 });
+		expect({ failed, repairs: repairs() }).toEqual({ failed: true, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose answer a pooler replaces with a nonfatal 25P03, on a connection whose cleanup COMMIT finds no block, is a failed beat: the outcome is unknown, not run again as an idle end, close(), one renewal in that beat", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		const from = fake.server.renewals;
+		let renewalsInThatBeat: number | undefined;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const sqlstate = (context as { sqlstate?: unknown } | undefined)?.sqlstate;
+			if (message === "SqlSessionStorage lease heartbeat failed" && sqlstate === "25P03") {
+				renewalsInThatBeat ??= fake.server.renewals - from;
+			}
+		});
+		// A server that ends a transaction for idleness says so with a FATAL, which ends the connection, and the
+		// beat runs once more. This error did not end the connection, and the cleanup COMMIT answers COMMIT: the
+		// query may have committed, so it must not run again.
+		fake.server.garbles.push({ match: HEARTBEAT_ONE_SHOT, sqlstate: "25P03" });
+		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the garbled heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		debug.mockRestore();
+		const garbled = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
+		expect(ends(garbled)).toEqual({ releases: 0, closes: 1 });
+		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose reply keeps its length but leaves the slot of its read of the held rows empty, is a failed beat: no result read as that read's, the claim kept, close()", async () => {
+		const repairs = watchRepairs();
+		// A client that deleted that result and kept the array's length. An empty slot where a result goes must fail
+		// the check as a missing result does, or the read of the held rows reads as none: a claim lost that the
+		// server still holds.
+		const { fake, storage, release } = await beating({ lockedRows: new Set([ID]) });
+		let failed = false;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const error = String((context as { error?: unknown } | undefined)?.error);
+			if (message === "SqlSessionStorage lease heartbeat failed" && error.includes(UNKNOWN_REPLY)) failed = true;
+		});
+		fake.server.truncates.push({ match: HEARTBEAT_ONE_SHOT, drop: -2, hole: true });
+		await until(() => failed || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the spoiled heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		debug.mockRestore();
+		const closed = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(closed)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(ends(closed)).toEqual({ releases: 0, closes: 1 });
+		expect({ failed, repairs: repairs() }).toEqual({ failed: true, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose answer a pooler replaces with a nonfatal 25P03, on a connection that then cannot run the cleanup COMMIT, is a failed beat: the outcome is unknown, not run again, close(), one renewal in that beat", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		const from = fake.server.renewals;
+		let renewalsInThatBeat: number | undefined;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const sqlstate = (context as { sqlstate?: unknown } | undefined)?.sqlstate;
+			if (message === "SqlSessionStorage lease heartbeat failed" && sqlstate === "25P03") {
+				renewalsInThatBeat ??= fake.server.renewals - from;
+			}
+		});
+		// The cleanup COMMIT cannot tell whether a block was open: the query may have committed, so it must not run
+		// again, as an idle end or as a connection that ended.
+		fake.server.garbles.push({ match: HEARTBEAT_ONE_SHOT, sqlstate: "25P03", commitEnds: true });
+		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the garbled heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		debug.mockRestore();
+		const garbled = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
+		expect(ends(garbled)).toEqual({ releases: 0, closes: 1 });
+		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	it("a wait for a row the first pass passed over, whose renewal the server committed but whose answer lacks the update's result, fails: the outcome is unknown, no result read as the update's, close()", async () => {
+		const { fake, release } = await beating({ lockedRows: new Set([ID]) });
+		const failures: unknown[] = [];
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			if (message === WAIT_FAILED) failures.push((context as { error?: unknown } | undefined)?.error);
+		});
+		fake.server.truncates.push({ match: WAIT_MESSAGE, drop: -2 });
+		await until(() => failures.length > 0, STATE_WAIT_MS, {
+			what: "the spoiled wait to fail",
+			pollMs: STATE_POLL_MS,
+		});
+		debug.mockRestore();
+		expect(String(failures[0])).toContain(UNKNOWN_REPLY);
+		const closed = fake.connections.filter(connection => connection.closes > 0);
+		expect(closed.map(sqls)).toEqual([[expect.stringMatching(WAIT_MESSAGE)]]);
+		expect(closed.map(ends)).toEqual([{ releases: 0, closes: 1 }]);
+		release?.();
+	});
+
+	/**
+	 * Two rows the first pass passes over, and `garble` on the first wait's message (each of `more` on the next
+	 * wait's). At a 3 s interval the beat's waits share 1.5 s, and the first row's first attempt is bounded at 500 ms
+	 * while the other row is queued. Gives the rows the beat's waits were for, in order, how the garbled wait's
+	 * connection ended, and how each wait's connection ended.
+	 */
+	async function waitsOfTwoRows(
+		garble: Garble,
+		...more: Garble[]
+	): Promise<{ rows: string[]; garbled: Ends; sent: string[]; waitEnds: Ends[] }> {
+		const lease = { expiryMs: 30_000, heartbeatMs: 3_000 };
+		const { fake, storage } = await openOnFake({ lockedRows: new Set([ID, OTHER_ID]) }, { claims: true, lease });
+		const releases = [
+			await storage.acquireSessionClaim?.(ID, FILE),
+			await storage.acquireSessionClaim?.(OTHER_ID, OTHER_FILE),
+		];
+		expect(releases.map(release => typeof release)).toEqual(["function", "function"]);
+		const from = fake.connections.length;
+		let ended = false;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			if ((args as unknown[])[0] === WAITS_ENDED) ended = true;
+		});
+		fake.server.garbles.push(garble, ...more);
+		await until(() => ended, 10_000, { what: "the beat's waits to end", pollMs: STATE_POLL_MS });
+		debug.mockRestore();
+		const waits = fake.connections.slice(from).filter(connection => WAIT_MESSAGE.test(sqls(connection)[0] ?? ""));
+		for (const release of releases) release?.();
+		return {
+			rows: waits.map(connection => (sqls(connection)[0]?.includes(`'${ID}'`) ? ID : OTHER_ID)),
+			garbled: ends(waits[0]),
+			sent: waits[0] ? sqls(waits[0]).slice(1) : [],
+			waitEnds: waits.map(ends),
+		};
+	}
+
+	it("a beat whose wait for one of two rows the server committed, and whose answer a nonfatal 08007 replaces after that wait's bound, sends no second wait for that row in the beat: its renewal may have committed", async () => {
+		// The 08007 arrives 800 ms after the message, past that wait's bound and inside the budget: a wait the
+		// server stopped at its bound would go to the back of the queue for one more attempt. This one may have
+		// committed, so it must not.
+		const { rows, garbled, sent } = await waitsOfTwoRows({ match: WAIT_MESSAGE, sqlstate: "08007", delayMs: 800 });
+		expect({ rows, garbled, sent }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID],
+			garbled: { releases: 0, closes: 1 },
+			sent: [],
+		});
+	});
+
+	it("a beat whose wait for one of two rows the server committed, and whose answer a nonfatal 57014 replaces after that wait's bound while its cleanup COMMIT finds no block, sends no second wait for that row: a statement timeout whose COMMIT did not answer ROLLBACK may have committed", async () => {
+		// 57014 is also what a wait the server stopped at its bound answers, and that wait's COMMIT answers
+		// ROLLBACK. Here the cleanup COMMIT answers COMMIT: the outcome is unknown, so nothing proves the attempt
+		// rolled back, and the queue gives the row no second attempt.
+		const { rows, garbled, sent } = await waitsOfTwoRows({ match: WAIT_MESSAGE, sqlstate: "57014", delayMs: 800 });
+		expect({ rows, garbled, sent }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID],
+			garbled: { releases: 0, closes: 1 },
+			sent: ["COMMIT"],
+		});
+	});
+
+	it("a beat whose wait for one of two rows the server committed, whose answer a nonfatal 08007 replaces after that wait's bound, and whose connection's close() then rejects with 57014, sends no second wait for that row: the close's error does not stand in for the outcome", async () => {
+		const { rows, garbled, sent } = await waitsOfTwoRows({
+			match: WAIT_MESSAGE,
+			sqlstate: "08007",
+			delayMs: 800,
+			closeRejects: "57014",
+		});
+		expect({ rows, garbled, sent }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID],
+			garbled: { releases: 0, closes: 1 },
+			sent: [],
+		});
+	});
+
+	it("a beat whose wait for one of two rows the server committed, whose answer a nonfatal 57014 replaces after that wait's bound, and whose connection then cannot run the cleanup COMMIT, sends no second wait for that row: its renewal may have committed", async () => {
+		const { rows, garbled, sent } = await waitsOfTwoRows({
+			match: WAIT_MESSAGE,
+			sqlstate: "57014",
+			delayMs: 800,
+			commitEnds: true,
+		});
+		expect({ rows, garbled, sent }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID],
+			garbled: { releases: 0, closes: 1 },
+			sent: ["COMMIT"],
+		});
+	});
+
+	it("a beat whose wait for one of two rows the server committed, whose connection then ends with no answer after that wait's bound and whose close() rejects with 57014, sends no second wait for that row: the close's error is no timeout", async () => {
+		// A one-shot whose connection ended may have committed, so the store runs it no more, and the close that
+		// failed must not turn that end into a timeout the queue would try again.
+		const { rows, garbled, sent } = await waitsOfTwoRows({
+			match: WAIT_MESSAGE,
+			sqlstate: "57014",
+			delayMs: 800,
+			ends: "with no answer",
+			closeRejects: "57014",
+		});
+		expect({ rows, garbled, sent }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID],
+			garbled: { releases: 0, closes: 1 },
+			sent: [],
+		});
+	});
+
+	it("a beat whose wait for one of two rows the server committed, whose connection then ends with a FATAL 57014 after that wait's bound, sends no second wait for that row: only a proven ROLLBACK queues a row again", async () => {
+		const { rows, garbled, sent } = await waitsOfTwoRows({
+			match: WAIT_MESSAGE,
+			sqlstate: "57014",
+			delayMs: 800,
+			ends: "with a FATAL",
+		});
+		expect({ rows, garbled, sent }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID],
+			garbled: { releases: 0, closes: 1 },
+			sent: [],
+		});
+	});
+
+	it("a beat whose wait for one row the server stopped at its bound, and whose wait for the other the server committed though its answer is that same error object after that wait's bound, with a cleanup COMMIT that finds no block, attempts the first row again and sends no second wait for the other: a rollback is proven of an attempt, not of its error", async () => {
+		// A client's wrapper may hand one error object back for two answers. The first wait's cleanup COMMIT
+		// answered ROLLBACK and the second's COMMIT: only the first attempt is proven rolled back, whatever each threw.
+		const timeout = serverError("55P03", 0);
+		const { rows, waitEnds } = await waitsOfTwoRows(
+			{ match: WAIT_MESSAGE, sqlstate: "55P03", delayMs: 550, rollsBack: true, error: timeout },
+			{ match: WAIT_MESSAGE, sqlstate: "55P03", delayMs: 550, error: timeout },
+		);
+		expect({ rows, waitEnds }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID, rows[0]],
+			waitEnds: [
+				{ releases: 1, closes: 0 },
+				{ releases: 0, closes: 1 },
+				{ releases: 1, closes: 0 },
+			],
+		});
+	});
+
+	it("the same beat, where the second wait's answer is an error object of its own: the first row is attempted again, and the other gets no second wait", async () => {
+		const { rows, waitEnds } = await waitsOfTwoRows(
+			{ match: WAIT_MESSAGE, sqlstate: "55P03", delayMs: 550, rollsBack: true },
+			{ match: WAIT_MESSAGE, sqlstate: "55P03", delayMs: 550 },
+		);
+		expect({ rows, waitEnds }).toEqual({
+			rows: [rows[0], rows[0] === ID ? OTHER_ID : ID, rows[0]],
+			waitEnds: [
+				{ releases: 1, closes: 0 },
+				{ releases: 0, closes: 1 },
+				{ releases: 1, closes: 0 },
+			],
+		});
+	});
+
+	it("a beat whose wait for one of two rows ends its connection with no answer after that wait's bound, and and whose other row's wait the server stops at its bound, sends no second wait for that row and one for the other: the wait that ended may have committed", async () => {
+		// A one-shot whose connection ended may have committed, so the store runs it no more and the queue gives
+		// it no second attempt. The second garble meets the other row's wait: its cleanup COMMIT answers ROLLBACK,
+		// so that wait is proven to have committed nothing, and the queue attempts it again.
+		const { rows, waitEnds } = await waitsOfTwoRows(
+			{ match: WAIT_MESSAGE, sqlstate: "57014", delayMs: 550, ends: "with no answer" },
+			{ match: WAIT_MESSAGE, sqlstate: "55P03", delayMs: 550, rollsBack: true },
+		);
+		const other = rows[0] === ID ? OTHER_ID : ID;
+		expect({ rows, waitEnds }).toEqual({
+			rows: [rows[0], other, other],
+			waitEnds: [
+				{ releases: 0, closes: 1 },
+				{ releases: 1, closes: 0 },
+				{ releases: 1, closes: 0 },
+			],
+		});
 	});
 });
 
