@@ -529,7 +529,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				unwind(&mut k.root, cx.store, vp, i + 1);
 				if super::zle::reader::applies(cx, vp) {
 					top_frame(vp).unit = None;
-				} else if zsh
+				} else if false
+					&& zsh
 					&& syntax
 					&& matches!(top_frame(vp).kind, FrameKind::Script {
 						what: ScriptKind::Run,
