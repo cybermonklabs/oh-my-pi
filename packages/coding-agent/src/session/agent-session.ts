@@ -693,6 +693,15 @@ import {
 	takeQueuedGroups,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
+import {
+	cutQueuedRecord,
+	planQueuedDelivery,
+	QUEUED_INDEX_CUSTOM_TYPE,
+	type QueuedItem,
+	queuedClass,
+	queuedDigestMessage,
+	queuedReadUrl,
+} from "./queued-delivery";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
 import {
 	formatRetryFallbackSelector,
@@ -4950,41 +4959,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
-			let hasDelivery = false;
+			const finish = (queued: AsideMessage[]): AsideMessage[] => {
+				let hasDelivery = false;
+				// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
+				if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
+				// A description that settled after its image was sent rides the next model call.
+				if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
+				if (boundary === "work") queued.push(...this.#takeFallbackNotices());
+				const thunks: AsideMessage[] = queued.map(entry => () => {
+					const message = typeof entry === "function" ? entry() : entry;
+					if (message) hasDelivery = true;
+					return message;
+				});
+				// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
+				thunks.push(() =>
+					boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null,
+				);
+				thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
+				// Mid-run todo reconciliation — evaluated at injection time so a turn
+				// that flips a todo just before this poll suppresses the nudge.
+				thunks.push(() => this.#todo.takeMidRunNudge());
+				const contextNotesReminder = this.#experimentalContextNotesReminder;
+				if (contextNotesReminder) {
+					this.#experimentalContextNotesReminder = undefined;
+					if (contextNotesReminder.generation === this.#promptGeneration) {
+						thunks.push(() => ({
+							role: "custom",
+							customType: "experimental-context-notes-reminder",
+							content: contextNotesReminder.prompt,
+							display: false,
+							timestamp: Date.now(),
+						}));
+					}
+				}
+				return thunks;
+			};
 			const records = this.#irc.drainPending({ keepPeerMessages });
 			this.#trackDrainedAsides(records);
-			const queued: AsideMessage[] = records.map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
-			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
-			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
-			// A description that settled after its image was sent rides the next model call.
-			if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
-			if (boundary === "work") queued.push(...this.#takeFallbackNotices());
-			const thunks: AsideMessage[] = queued.map(entry => () => {
-				const message = typeof entry === "function" ? entry() : entry;
-				if (message) hasDelivery = true;
-				return message;
-			});
-			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
-			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#tools.takeEvalPreludeGuide() ?? null) : null));
-			thunks.push(() => (boundary === "work" || hasDelivery ? (this.#pythonMemory.takeNotice() ?? null) : null));
-			// Mid-run todo reconciliation — evaluated at injection time so a turn
-			// that flips a todo just before this poll suppresses the nudge.
-			thunks.push(() => this.#todo.takeMidRunNudge());
-			const contextNotesReminder = this.#experimentalContextNotesReminder;
-			if (contextNotesReminder) {
-				this.#experimentalContextNotesReminder = undefined;
-				if (contextNotesReminder.generation === this.#promptGeneration) {
-					thunks.push(() => ({
-						role: "custom",
-						customType: "experimental-context-notes-reminder",
-						content: contextNotesReminder.prompt,
-						display: false,
-						timestamp: Date.now(),
-					}));
-				}
-			}
-			return thunks;
+			const jobs = this.yieldQueue.drainLazy();
+			// What of the queued records and job notices fits the request; undefined when all of them go, untouched.
+			const fitted = this.#fitQueued(records, jobs);
+			if (fitted === undefined) return finish([...records.map(record => () => record), ...jobs]);
+			if (fitted instanceof Promise) return fitted.then(messages => finish([...messages]));
+			return finish([...fitted]);
 		});
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
@@ -20133,6 +20150,70 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#resetIdleRecords = this.#resetIdleRecords.filter(held => keep(held.record.message));
 		return removed;
+	}
+
+	/**
+	 * What of the queued `records` (IRC and asides, oldest first) and the job notices `jobs` one request takes: all of
+	 * them while they fit ({@link planQueuedDelivery}), else what fits, with one digest for the rest, which the session
+	 * file keeps whole out of the model's context, each entry with its own custom type and details (a sender that
+	 * reads its own lines back counts it handled). Undefined when there is nothing to fit or no window to fit it in:
+	 * the caller delivers all as before. A promise when something is stored: after the messages already ended are,
+	 * so the file keeps their order.
+	 */
+	#fitQueued(
+		records: readonly AgentMessage[],
+		jobs: readonly (() => AgentMessage | null)[],
+	): readonly AgentMessage[] | Promise<readonly AgentMessage[]> | undefined {
+		if (records.length === 0 && jobs.length === 0) return undefined;
+		const budget = this.#maintenance.queuedDeliveryRoom();
+		if (!budget) return undefined;
+		// A job notice is built now, not at injection, to be counted: the loop injects what this returns at once.
+		const notices = jobs.map(job => job()).filter((notice): notice is AgentMessage => notice !== null);
+		const keep = new Set<AgentMessage>();
+		for (const { message, companions } of matchingQueuedGroups(
+			records,
+			record => queuedInputTag(record) !== undefined,
+		)) {
+			keep.add(message);
+			for (const companion of companions) keep.add(companion);
+		}
+		const items: QueuedItem[] = [...records, ...notices].map(record => ({
+			record,
+			tokens: this.agent.tokenizer.countMessages([record]),
+			klass: queuedClass(record, keep),
+			whole: keep.has(record) || record.role !== "custom",
+		}));
+		const plan = planQueuedDelivery(items, budget);
+		this.#maintenance.spendQueuedBroadcast(plan.broadcastTokens);
+		if (plan.surplus.length === 0) return plan.deliver.map(({ record }) => record);
+		const sessionId = this.sessionId;
+		return this.#messageEndPersistenceTail.then(() => {
+			// A move to another session took this one's queue with it.
+			if (this.#isDisposed || this.sessionId !== sessionId) return [];
+			const entryIds = plan.surplus.map(record =>
+				this.sessionManager.appendCustomMessage({
+					...(record as CustomMessage),
+					excludeFromContext: true,
+					display: false,
+				}),
+			);
+			commitRecordReceipts(plan.surplus);
+			const indexId = this.sessionManager.appendCustomEntry(QUEUED_INDEX_CUSTOM_TYPE, { entryIds });
+			const url = queuedReadUrl(indexId);
+			const delivered = plan.deliver.map(({ record, cutTo }) =>
+				cutTo === undefined ? record : cutQueuedRecord(record, cutTo, url),
+			);
+			const cutCount = plan.deliver.length - plan.deliver.filter(({ cutTo }) => cutTo === undefined).length;
+			const digest = queuedDigestMessage(plan.surplus, cutCount, indexId);
+			// A step that ends before it sends the digest leaves it queued for the next, in this session only.
+			Object.defineProperty(digest, ASIDE_MESSAGE_DISCARD, {
+				configurable: true,
+				value: () => {
+					if (!this.#isDisposed && this.sessionId === sessionId) this.#irc.queueAside([digest]);
+				},
+			});
+			return [...delivered, digest];
+		});
 	}
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {

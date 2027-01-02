@@ -360,8 +360,9 @@ export interface ToolSession {
 	/**
 	 * Owning journal; full SDK managers also supply registered identity, the
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, the
-	 * recap journal the archive's recaps view reads (`getRecapJournalPath`), and
-	 * the entries without a copy (`getEntriesView`).
+	 * recap journal the archive's recaps view reads (`getRecapJournalPath`),
+	 * the entries without a copy (`getEntriesView`), and one entry by its id
+	 * (`getEntry`, which reads the queued messages a request left out).
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
 		Partial<
@@ -378,6 +379,7 @@ export interface ToolSession {
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 				| "getEntriesView"
+				| "getEntry"
 			>
 		>;
 	/**
