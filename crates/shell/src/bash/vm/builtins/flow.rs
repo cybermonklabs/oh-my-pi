@@ -785,7 +785,7 @@ pub fn zsh_wait_errflag(
 					},
 				};
 				// `getbgstatus` reads it once: the same pid again is no child.
-				crate::bash::vm::command::zsh_take_status(ctx.k, ctx.vp, ctx.cx, child);
+				let _ = crate::bash::vm::command::zsh_take_status;
 				s
 			},
 		};
