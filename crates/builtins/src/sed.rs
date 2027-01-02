@@ -12657,6 +12657,43 @@ mod tests {
 		}
 	}
 
+	/// Contract: sed counts the buffer of a `w`, `W` or `s///w` file before
+	/// it opens the file, so a file past the limit is neither truncated nor
+	/// created: at a limit of 64 KiB, once the files before it fill the
+	/// limit with their blocks (16 files of 4 KiB), the next file, which
+	/// holds bytes, keeps them, and a next file that does not exist is not
+	/// made, while sed fails with `couldn't open file` and status 4. Failure
+	/// mode: sed opened the file, which truncated it, and only then found its
+	/// buffer past the limit, so the file lost its bytes.
+	#[test]
+	fn a_w_file_past_the_limit_keeps_its_bytes() {
+		let dir = tempfile::tempdir().unwrap();
+		let probe = std::fs::File::create(dir.path().join("probe")).unwrap();
+		let block = named_writer::block_size(omp_vfs::Metadata::from_file(&probe).unwrap().blksize());
+		let past = (64 << 10) / block + 1;
+		let run = |script: String| {
+			crate::host::run_util_limited::<Sed>(&["-n", &script], "x\n", dir.path(), 64 << 10)
+		};
+		let writes = |each: &str| -> String {
+			(1..=past).map(|n| each.replace('N', &n.to_string())).collect()
+		};
+		let message = format!(
+			"sed: couldn't open file w{past}: input exceeds 65536 bytes, the most a read keeps\n"
+		);
+		let refused = (4, String::new(), message);
+		let kept = dir.path().join(format!("w{past}"));
+		for each in ["w wN\n", "W wN\n", "s/^/&/w wN\n"] {
+			std::fs::write(&kept, "keep\n").unwrap();
+			let (code, capture) = run(writes(each));
+			assert_eq!((code, capture.out(), capture.err()), refused, "{each:?}");
+			assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "{each:?}");
+			std::fs::remove_file(&kept).unwrap();
+			let (code, capture) = run(writes(each));
+			assert_eq!((code, capture.out(), capture.err()), refused, "{each:?}");
+			assert!(!kept.exists(), "{each:?}: sed made w{past}");
+		}
+	}
+
 	/// Contract: `r` copies its file at the end of the cycle through a chunk
 	/// (8 KiB, or an eighth of the limit when that is less), which counts
 	/// beside the pattern and hold spaces and the append queue: past the
