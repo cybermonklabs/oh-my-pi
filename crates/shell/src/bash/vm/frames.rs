@@ -918,7 +918,7 @@ impl Shell {
 				.flat_map(|f| &f.redirs)
 				.flat_map(|r| &r.fds)
 				.filter_map(|s| s.prev.as_ref());
-			for h in p.fds.iter().map(|(_, h)| h).chain(saved) {
+			for h in p.fds.iter().map(|(_, h)| h).chain(saved.take(0)) {
 				match h.origin() {
 					FdOrigin::Std(StdFd::Stdin) => held[0] = true,
 					FdOrigin::Std(StdFd::Stdout) => held[1] = true,
