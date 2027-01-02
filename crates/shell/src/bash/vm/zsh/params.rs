@@ -64,6 +64,9 @@ pub struct PmFlags(pub u32);
 impl PmFlags {
 	/// `PM_ARRAY`.
 	pub const ARRAY: Self = Self(1);
+	/// `PM_AUTOLOAD`: an autoload stub whose module did not load; its
+	/// value is the module it loads.
+	pub const AUTOLOAD: Self = Self(1 << 26);
 	/// `PM_DECLARED`: named by `typeset` (an unset declared parameter).
 	pub const DECLARED: Self = Self(1 << 22);
 	/// `PM_EFLOAT`.
@@ -962,6 +965,11 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 					if attrs.is_some_and(|a| a.contains(Attrs::ZSH_HIDEVAL)) {
 						p.flags = p.flags.with(PmFlags::HIDEVAL);
 					}
+					// `local -x status`: zsh's node shows the flag (zsh 5.9
+					// prints `integer-local-readonly-export-special`).
+					if attrs.is_some_and(|a| a.contains(Attrs::EXPORT)) {
+						p.flags = p.flags.with(PmFlags::EXPORTED);
+					}
 				}
 				p.scope = scope;
 			}
@@ -1066,19 +1074,58 @@ pub fn getaparam(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Vec<BString
 }
 
 /// Every parameter zsh code sees (globals, the locals visible, specials),
-/// sorted by name.
+/// sorted by name. An autoload stub no variable of its name stands over
+/// is a [`PmFlags::AUTOLOAD`] scalar holding its module, as zsh's table
+/// holds it: a scan does not load the module (zsh 5.9's `typeset +m
+/// 'WATCH*'` prints `undefined WATCH`, and `unset -m` drops the stub).
 ///
 /// # Errors
 /// [`Stop::Store`] when the store fails.
 pub fn scan(ex: &mut Expander<'_, '_>) -> X<Vec<Param>> {
-	let names = scan_names(ex)?;
+	let mut names = scan_names(ex)?;
+	let stubs = zsh_module::param_stubs(ex.cx.store, ex.vp)?;
+	if !stubs.is_empty() {
+		names.extend(stubs.iter().map(|(n, _)| n.clone()));
+		names.sort();
+		names.dedup();
+	}
 	let mut out = Vec::with_capacity(names.len());
 	for n in names {
-		if let Some(p) = getparam(ex, &n)? {
+		if let Some((_, module)) = stubs.iter().find(|(s, _)| *s == n)
+			&& read_var(ex, &n)?.0.is_none()
+		{
+			out.push(autoload_stub(&n, module.clone()));
+		} else if let Some(p) = getparam(ex, &n)? {
 			out.push(p);
 		}
 	}
 	Ok(out)
+}
+
+/// [`getparam`] that loads no module (zsh `gethashnode2`, as `typeset -p`
+/// looks a name up): an autoload stub no variable of its name stands over
+/// is a [`PmFlags::AUTOLOAD`] scalar of its module, which `typeset -p`
+/// does not print.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn getparam_unloaded(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Param>> {
+	if read_var(ex, name)?.0.is_none()
+		&& let Some((_, module)) = zsh_module::param_stubs(ex.cx.store, ex.vp)?
+			.into_iter()
+			.find(|(n, _)| n.as_slice() == name)
+	{
+		return Ok(Some(autoload_stub(name, module)));
+	}
+	getparam(ex, name)
+}
+
+/// zsh's `PM_AUTOLOAD` node of parameter `name`: a scalar holding the
+/// module it loads.
+fn autoload_stub(name: &[u8], module: BString) -> Param {
+	let mut p = Param::new(name, PmFlags::SCALAR.with(PmFlags::AUTOLOAD));
+	p.value = PValue::Scalar(module);
+	p
 }
 
 /// The names [`scan`] visits, sorted and unique; `$parameters` uses it to
@@ -4091,21 +4138,26 @@ pub fn set_flags_given(
 			}
 			return Ok(());
 		}
-		// `typeset ±H` on a special's own local in a function
-		// ([`specials::make_local`]): zsh keeps `PM_HIDEVAL` on that node
-		// ([`getparam`] reads it back).
+		// `typeset ±H` and `±x` on a special's own local in a function
+		// ([`specials::make_local`]): zsh keeps `PM_HIDEVAL` and
+		// `PM_EXPORTED` on that node ([`getparam`] reads them back).
 		if let Some(i) = pm.scope
 			&& let Some(mut var) = state::scope_var(ex.cx.store, ex.vp, i, name)?
 				.flatten()
 				.filter(|v| v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL))
 		{
-			let hideval = flags.contains(PmFlags::HIDEVAL);
-			if var.attrs.contains(Attrs::ZSH_HIDEVAL) != hideval {
-				var.attrs = if hideval {
-					var.attrs.with(Attrs::ZSH_HIDEVAL)
-				} else {
-					var.attrs.without(Attrs::ZSH_HIDEVAL)
-				};
+			let mut attrs = if flags.contains(PmFlags::HIDEVAL) {
+				var.attrs.with(Attrs::ZSH_HIDEVAL)
+			} else {
+				var.attrs.without(Attrs::ZSH_HIDEVAL)
+			};
+			attrs = if flags.contains(PmFlags::EXPORTED) {
+				attrs.with(Attrs::EXPORT)
+			} else {
+				attrs.without(Attrs::EXPORT)
+			};
+			if var.attrs != attrs {
+				var.attrs = attrs;
 				state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, i, name, Some(var));
 			}
 		}

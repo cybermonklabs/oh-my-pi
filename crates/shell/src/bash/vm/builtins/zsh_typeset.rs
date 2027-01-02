@@ -1413,7 +1413,17 @@ pub fn typeset(
 		return done(returnval);
 	}
 	for asg in &asgs {
-		let Some(pm) = px(ctx, |ex| params::getparam(ex, &asg.name))? else {
+		// `typeset -p` loads no module (zsh `gethashnode2`): a stub is
+		// not printed.
+		let print = ops.isset(b'p');
+		let Some(pm) = px(ctx, |ex| {
+			if print {
+				params::getparam_unloaded(ex, &asg.name)
+			} else {
+				params::getparam(ex, &asg.name)
+			}
+		})?
+		else {
 			return Ok(Outcome { status: 1, control: Control::DiscardAll });
 		};
 		if ops.isset(b'p') {

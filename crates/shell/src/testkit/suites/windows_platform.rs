@@ -2887,3 +2887,189 @@ fn a_zsh_watch_load_enables_each_side_whose_stub_is_left() {
 		assert_eq!(seen, want, "one control, then the sides the boot loads, on {platform:?}");
 	}
 }
+
+/// Run each `(src, status, stdout, stderr)` case as zsh over
+/// [`search_fs`] on both platforms, and compare.
+fn zsh_cases_on_both(cases: &[(&str, i32, &str, &str)], what: &str) {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let seen: Vec<(i32, String, String)> = cases
+			.iter()
+			.map(|&(src, ..)| {
+				let (st, out, err, _) = zsh_full(&fs, platform, src);
+				(st, out, err)
+			})
+			.collect();
+		let want: Vec<(i32, String, String)> = cases
+			.iter()
+			.map(|&(_, st, out, err)| (st, out.to_owned(), err.to_owned()))
+			.collect();
+		assert_eq!(seen, want, "{what}, on {platform:?}");
+	}
+}
+
+/// zsh assigns an external command's prefix `PATH=…` in the child: the
+/// caller's empty `path` stays empty (zsh 5.9 prints `0` after `path=();
+/// PATH=/q /aa/p; print $#path`). A builtin's prefix goes through the
+/// setter in the shell, so the array holds the one word until the scope
+/// ends. The engine marked the empty word for the external command too
+/// and printed `1`. The first case has no prefix.
+#[test]
+fn a_zsh_external_command_prefix_path_leaves_the_path_array() {
+	zsh_cases_on_both(
+		&[(
+			"path=(); /aa/p; print no_prefix=$#path; PATH=/q /aa/p; print external=$#path; path=(); \
+			 PATH=/q :; print builtin=$#path",
+			0,
+			"no_prefix=0\nexternal=0\nbuiltin=1\n",
+			"",
+		)],
+		"no prefix, an external command's prefix, a builtin's prefix",
+	);
+}
+
+/// zsh `zmodload -u` gives each module parameter its autoload stub back
+/// unless a shell parameter of the name blocks it (`add_autoparam` →
+/// `checkaddparam`, quiet at unload unless the parameter is local). After
+/// an ordinary `WATCH=/p` blocked the load, zsh 5.9 keeps `</p> scalar`
+/// and lists only the `watch` stub. The engine put the `WATCH` stub back
+/// over the variable, so the next read loaded the module again and failed.
+/// The fourth case (no ordinary variable, both stubs back) is a control.
+#[test]
+fn a_zsh_watch_unload_leaves_an_ordinary_variable_of_a_side() {
+	let blocked = |side: &str| {
+		format!(
+			"zsh:1: Can't add module parameter `{side}': parameter already exists\nzsh:zsh/watch:1: \
+			 error when adding parameter `{side}'\n"
+		)
+	};
+	let (big, small) = (blocked("WATCH"), blocked("watch"));
+	let local = "f: Can't add module parameter `WATCH': local parameter exists\nf:zsh/watch: error \
+	             when adding parameter `WATCH'\nf: Can't add module parameter `WATCH': local \
+	             parameter exists\n";
+	let list = r#"; print -rl -- ${(M)${(f)"$(zmodload -Lap)"}:#*[wW][aA][tT][cC][hH]}"#;
+	let cases = [
+		(
+			r#"unset WATCH; WATCH=/p; zmodload zsh/watch; zmodload -u zsh/watch; print -r -- "<$WATCH>" ${(t)WATCH} ${(t)watch}"#.to_owned(),
+			"</p> scalar array-special\n",
+			big.clone(),
+		),
+		(
+			format!("unset WATCH; WATCH=/p; zmodload zsh/watch 2>/dev/null; zmodload -u zsh/watch{list}"),
+			"zmodload -ap zsh/watch watch\n",
+			String::new(),
+		),
+		(
+			r#"unset watch; watch=(p); zmodload zsh/watch; zmodload -u zsh/watch; print -r -- "<$watch>" ${(t)WATCH} ${(t)watch}"#.to_owned(),
+			"<p> scalar-special array\n",
+			small,
+		),
+		(
+			format!("zmodload zsh/watch; zmodload -u zsh/watch{list}"),
+			"zmodload -ap zsh/watch WATCH\nzmodload -ap zsh/watch watch\n",
+			String::new(),
+		),
+		(
+			r#"f() { local WATCH=/l; zmodload zsh/watch; zmodload -u zsh/watch; print -r -- "<$WATCH>" ${(t)WATCH}; }; unset WATCH; f; print -r -- "<${(t)WATCH}>""#.to_owned(),
+			"</l> scalar-local\n<>\n",
+			local.to_owned(),
+		),
+	];
+	let cases: Vec<(&str, i32, &str, &str)> = cases
+		.iter()
+		.map(|(s, o, e)| (s.as_str(), 0, *o, e.as_str()))
+		.collect();
+	zsh_cases_on_both(
+		&cases,
+		"an ordinary WATCH, its listing, an ordinary watch, a control, a local",
+	);
+}
+
+/// zsh's parameter table holds the autoload stubs (`PM_AUTOLOAD`), and a
+/// listing shows each as `undefined NAME` without loading its module: zsh
+/// 5.9 prints `undefined WATCH` for `typeset +m 'WATCH*'` at start and
+/// after `zmodload -u zsh/watch`, `undefined EPOCHSECONDS` after
+/// `zmodload -ap zsh/datetime EPOCHSECONDS`, and `undefined zqp` for a
+/// stub of a module no build has; `unset -m` drops such a stub. The engine
+/// loaded the module (`WATCH`, `integer readonly EPOCHSECONDS`) or failed.
+/// The last case (the module loaded) is a control.
+#[test]
+fn a_zsh_listing_shows_a_parameter_autoload_stub_as_undefined() {
+	zsh_cases_on_both(
+		&[
+			(r#"typeset +m "WATCH*""#, 0, "undefined WATCH\n", ""),
+			(
+				r#"zmodload zsh/watch; zmodload -u zsh/watch; typeset +m "WATCH*"; typeset +m "watch*""#,
+				0,
+				"undefined WATCH\nWATCHFMT\nundefined watch\n",
+				"",
+			),
+			(
+				r#"zmodload -ap zsh/datetime EPOCHSECONDS; typeset +m "EPOCHSEC*"; typeset -m "EPOCHSEC*""#,
+				0,
+				"undefined EPOCHSECONDS\nEPOCHSECONDS\n",
+				"",
+			),
+			(
+				r#"zmodload -ap zsh/x zqp; typeset +m zqp; unset -m "zq*"; print st=$? ${zqp-gone}"#,
+				0,
+				"undefined zqp\nst=0 gone\n",
+				"",
+			),
+			(r#"zmodload zsh/watch; typeset +m "WATCH*""#, 0, "WATCH\nWATCHFMT\n", ""),
+		],
+		"stubs at start, after an unload, made with -ap, of a missing module, and a control",
+	);
+}
+
+/// zsh's `typeset -p` looks a name up without loading its module
+/// (`gethashnode2`) and prints no autoload stub: after `unset WATCH` and
+/// a function's `local WATCH`, zsh 5.9's `typeset -p WATCH watch` prints
+/// only "no such variable: WATCH". The engine loaded zsh/watch for
+/// `watch` and printed `typeset -a watch=(  )`. The second case is the
+/// stub alone.
+#[test]
+fn a_zsh_typeset_p_prints_no_parameter_autoload_stub() {
+	zsh_cases_on_both(
+		&[
+			(
+				"unset WATCH; f() { local WATCH=/c; }; f; print -r -- ${(t)WATCH}; typeset -p WATCH \
+				 watch",
+				1,
+				"\n",
+				"zsh:typeset:1: no such variable: WATCH\n",
+			),
+			("typeset -p watch; print st=$?", 0, "st=0\n", ""),
+		],
+		"a stub after a local went, and the stub alone",
+	);
+}
+
+/// zsh's `local -x status` keeps `PM_EXPORTED` on the new local of the
+/// read-only special (`newspecial` keeps the flags given): zsh 5.9 prints
+/// `integer-local-readonly-export-special`, also for `typeset -x` on the
+/// local, and `+x` takes it off. The engine kept `-H` there but dropped
+/// `-x`. The last case (no `-x`) is a control.
+#[test]
+fn a_zsh_local_of_a_read_only_special_keeps_its_export_flag() {
+	let exported = "integer-local-readonly-export-special\n";
+	zsh_cases_on_both(
+		&[
+			("f() { local -x status; print -r -- ${(t)status}; }; f", 0, exported, ""),
+			("f() { local status; typeset -x status; print -r -- ${(t)status}; }; f", 0, exported, ""),
+			(
+				"f() { local -x +x status; print -r -- ${(t)status}; }; f",
+				0,
+				"integer-local-readonly-special\n",
+				"",
+			),
+			(
+				"f() { local status; print -r -- ${(t)status}; }; f",
+				0,
+				"integer-local-readonly-special\n",
+				"",
+			),
+		],
+		"local -x, typeset -x on the local, -x +x, and a control",
+	);
+}

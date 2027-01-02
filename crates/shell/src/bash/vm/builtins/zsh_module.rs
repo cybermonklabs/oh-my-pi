@@ -712,10 +712,30 @@ impl Tables {
 			}
 			if subret == 0 {
 				let module_name = module.map_or_default(BString::from);
-				subret = if add {
-					self.add_auto(fchar, &module_name, fnam, flags)
-				} else {
-					self.del_auto(fchar, fnam, flags)
+				// zsh `add_autoparam` → `checkaddparam`: a shell parameter
+				// of the name stays, and no stub is added. zsh warns unless
+				// `-i` (`FEAT_IGNORE`, as when a module unloads) is given,
+				// and for a local one always.
+				let blocked = (add && fchar == b'p')
+					.then(|| self.existing.0.iter().find(|(n, _)| n.as_slice() == fnam))
+					.flatten()
+					.map(|&(_, local)| local);
+				subret = match blocked {
+					Some(local) if flags & IGNORE == 0 || local => {
+						let why = if local {
+							"local parameter exists"
+						} else {
+							"parameter already exists"
+						};
+						msgs.push(Msg::Warn(format!(
+							"Can't add module parameter `{}': {why}",
+							fnam.as_bstr()
+						)));
+						-1
+					},
+					Some(_) => 0,
+					None if add => self.add_auto(fchar, &module_name, fnam, flags),
+					None => self.del_auto(fchar, fnam, flags),
 				};
 			}
 			if subret != 0 {
@@ -1923,6 +1943,26 @@ pub fn remove_param_stub(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
 /// A store failure.
 pub fn param_stub(store: &mut dyn StateStore, vp: &Vproc, name: &[u8]) -> Result<bool, StoreError> {
 	has_stub(store, vp, b'p', name)
+}
+
+/// The autoload stubs of parameters no module provides (zsh's
+/// `PM_AUTOLOAD` nodes), each with the module it loads: a listing shows
+/// them without loading it (zsh 5.9's `typeset +m 'WATCH*'` at start
+/// prints `undefined WATCH`).
+///
+/// # Errors
+/// A store failure.
+pub fn param_stubs(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<Vec<(BString, BString)>, StoreError> {
+	read_tables(store, vp, |t| {
+		t.params
+			.iter()
+			.filter(|a| t.provider(&feature_name(b'p', &a.name)).is_none())
+			.map(|a| (a.name.clone(), a.module.clone()))
+			.collect()
+	})
 }
 
 /// Put `name` in `list` (`on`) or take it out: `true` when that changed
