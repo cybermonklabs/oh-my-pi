@@ -266,8 +266,12 @@ export const stateDefs = {
 		"backgroundJobs?": doc("PublishedShellJob[]", "Jobs the command left running, independent of its own exit code."),
 		output: "string",
 		"exitCode?": "number.integer",
-		cancelled: "boolean",
+		cancelled: doc("boolean", "False for a stop that is not confirmed: see `stopUnconfirmed`."),
 		"timedOut?": "boolean",
+		"stopUnconfirmed?": doc(
+			"boolean",
+			"The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).",
+		),
 		"outputIncomplete?": doc(
 			"boolean",
 			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",

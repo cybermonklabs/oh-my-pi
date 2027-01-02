@@ -790,8 +790,10 @@ export type RpcResponse =
 			data: { records: readonly RpcBtwHistoryRecord[] };
 	  }
 
-	// Error response (any command can fail); `code` is an optional machine-readable reason.
-	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
+	// Error response (any command can fail); `code` is an optional machine-readable reason. `data` rides a failure
+	// only where the command says so: `abort_and_restore_queue` hands back the input it withdrew, and
+	// `abort_and_deliver_queue` its `aborted`.
+	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string; data?: unknown };
 
 // ============================================================================
 // Side question (/btw) frames (stdout)

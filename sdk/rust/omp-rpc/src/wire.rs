@@ -1324,6 +1324,8 @@ pub struct BashExecutionMessage {
 	pub truncated: Option<bool>,
 	pub timestamp: Option<f64>,
 	pub exit_code: Option<i64>,
+	/// The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).
+	pub stop_unconfirmed: Option<bool>,
 	pub images: Option<Vec<ImageContent>>,
 	pub meta: Option<Map<String, Value>>,
 	pub exclude_from_context: Option<bool>,
@@ -1352,6 +1354,9 @@ impl Serialize for BashExecutionMessage {
 		if let Some(value) = &self.exit_code {
 			map.serialize_entry("exitCode", value)?;
 		}
+		if let Some(value) = &self.stop_unconfirmed {
+			map.serialize_entry("stopUnconfirmed", value)?;
+		}
 		if let Some(value) = &self.images {
 			map.serialize_entry("images", value)?;
 		}
@@ -1369,6 +1374,7 @@ impl Serialize for BashExecutionMessage {
 				"truncated" if self.truncated.is_some() => continue,
 				"timestamp" if self.timestamp.is_some() => continue,
 				"exitCode" if self.exit_code.is_some() => continue,
+				"stopUnconfirmed" if self.stop_unconfirmed.is_some() => continue,
 				"images" if self.images.is_some() => continue,
 				"meta" if self.meta.is_some() => continue,
 				"excludeFromContext" if self.exclude_from_context.is_some() => continue,
@@ -1390,6 +1396,7 @@ impl<'de> Deserialize<'de> for BashExecutionMessage {
 			truncated: take(&mut extra, "truncated"),
 			timestamp: take(&mut extra, "timestamp"),
 			exit_code: take(&mut extra, "exitCode"),
+			stop_unconfirmed: take(&mut extra, "stopUnconfirmed"),
 			images: take(&mut extra, "images"),
 			meta: take(&mut extra, "meta"),
 			exclude_from_context: take(&mut extra, "excludeFromContext"),
@@ -3481,6 +3488,7 @@ pub struct PublishedShellJob {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BashResult {
 	pub output: String,
+	/// False for a stop that is not confirmed: see `stopUnconfirmed`.
 	pub cancelled: bool,
 	pub truncated: bool,
 	#[serde(rename = "totalLines")]
@@ -3498,6 +3506,9 @@ pub struct BashResult {
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
+	/// The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).
+	#[serde(rename = "stopUnconfirmed", default, skip_serializing_if = "Option::is_none")]
+	pub stop_unconfirmed: Option<bool>,
 	/// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	#[serde(rename = "outputIncomplete", default, skip_serializing_if = "Option::is_none")]
 	pub output_incomplete: Option<bool>,
@@ -5628,7 +5639,7 @@ pub struct RpcResponse {
 	/// The command's `id`; absent for failures the server could not correlate.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub id: Option<String>,
-	/// Command result on success; its shape is the command's `result`.
+	/// Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub data: Option<Value>,
 	/// Failure message when `success` is false.
@@ -7062,7 +7073,7 @@ impl Command for PromoteQueuedMessageCommand {
 	}
 }
 
-/// Abort the current run.
+/// Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortCommand {}
 
@@ -7077,7 +7088,7 @@ impl Command for AbortCommand {
 	}
 }
 
-/// Abort the current run and submit a prompt; completed by its `prompt_result`.
+/// Abort the current run and submit a prompt; completed by its `prompt_result`. Fails with code `stop_unconfirmed`, as `abort` does, and then submits nothing (no `prompt_result` follows).
 ///
 /// The returned value is only the acknowledgement: the work completes with a
 /// `prompt_result` notification carrying this command's id.
@@ -7100,7 +7111,7 @@ impl Command for AbortAndPromptCommand {
 	}
 }
 
-/// Withdraw queued user input, then abort the current run; returns the withdrawn input.
+/// Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortAndRestoreQueueCommand {}
 
@@ -7114,7 +7125,7 @@ impl Command for AbortAndRestoreQueueCommand {
 	}
 }
 
-/// Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
+/// Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input. When it aborted, fails with code `stop_unconfirmed`, as `abort` does; the queued input is still delivered, and the failure carries `aborted` in `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortAndDeliverQueueCommand {}
 
@@ -7858,7 +7869,7 @@ impl Command for BashCommand {
 	}
 }
 
-/// Abort the running shell command.
+/// Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortBashCommand {}
 

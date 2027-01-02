@@ -510,7 +510,13 @@ import {
 	buildTanResultMessages,
 } from "./async-job-delivery";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
-import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
+import {
+	type BashExecuteOptions,
+	BashRunner,
+	type BashRunnerHost,
+	type BashSessionTransition,
+	type UnconfirmedBashRun,
+} from "./bash-runner";
 import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
@@ -21406,7 +21412,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else {
 				manualCompactionCleanup = this.#maintenance.abortCompaction(options?.reason);
 			}
-			this.#bash.abort({ activeOnly });
+			// A manual bash command is not part of the turn: wait for its stop too (bounded), so an abort's answer
+			// does not come while the command still runs. A caller that answers "stopped" (RPC `abort`) then reads
+			// the runs whose stop is not confirmed ({@link unconfirmedBashRuns}): these, and the Bash tool calls the
+			// turn's abort stopped, which the turn waits for and which note their own ({@link noteUnconfirmedBashStop}).
+			const bashStop = this.#bash.stop({ activeOnly });
 			this.#eval.abort({ activeOnly });
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
@@ -21418,7 +21428,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.agent.state.isStreaming) this.#stoppedRun = this.agent.waitForIdle();
 			stopped();
 			this.agent.abort(options?.reason);
-			await Promise.all([postPromptDrain, computerControlRevocation]);
+			await Promise.all([postPromptDrain, computerControlRevocation, bashStop]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
 			await this.#recordCutRunInput();
@@ -23737,6 +23747,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Cancel running bash commands. */
 	abortBash(): void {
 		this.#bash.abort();
+	}
+
+	/**
+	 * Cancel running bash commands and wait for their runs to end, up to `ABORT_STOP_WAIT_MS`. Returns the
+	 * runs whose stop is not confirmed: still going at that bound, or ended by the shell with no word of their
+	 * end, now or at an earlier stop. Empty once every run has ended.
+	 */
+	stopBash(): Promise<UnconfirmedBashRun[]> {
+		return this.#bash.stop();
+	}
+
+	/**
+	 * The bash runs whose stop was already reported as not confirmed, and whose end is still not confirmed: the
+	 * manual commands an abort or a stop named, and the Bash tool calls whose result said so
+	 * ({@link noteUnconfirmedBashStop}). What an answer of "stopped" after {@link abort} must name. Cancels nothing.
+	 */
+	unconfirmedBashRuns(): UnconfirmedBashRun[] {
+		return this.#bash.unconfirmedRuns();
+	}
+
+	/**
+	 * Notes a Bash tool run of this session whose result reported a stop that is not confirmed: `ended` settles
+	 * `true` once its run ends, `false` when the shell gave no word of an end. {@link unconfirmedBashRuns} names
+	 * it until its end is confirmed.
+	 */
+	noteUnconfirmedBashStop(command: string, ended: Promise<boolean>): void {
+		this.#bash.noteToolStop(command, ended);
 	}
 
 	/** Whether a `!` command waits for a session transition to end before it starts. */

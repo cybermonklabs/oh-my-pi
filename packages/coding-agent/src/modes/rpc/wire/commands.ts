@@ -59,21 +59,24 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { message: "string" },
 		result: "PromoteQueuedMessageResult",
 	},
-	{ name: "abort", doc: "Abort the current run." },
+	{
+		name: "abort",
+		doc: "Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way.",
+	},
 	{
 		name: "abort_and_prompt",
-		doc: "Abort the current run and submit a prompt; completed by its `prompt_result`.",
+		doc: "Abort the current run and submit a prompt; completed by its `prompt_result`. Fails with code `stop_unconfirmed`, as `abort` does, and then submits nothing (no `prompt_result` follows).",
 		params: { message: "string", "images?": IMAGES },
 		completion: "prompt_result",
 	},
 	{
 		name: "abort_and_restore_queue",
-		doc: "Withdraw queued user input, then abort the current run; returns the withdrawn input.",
+		doc: "Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`.",
 		result: "AbortAndRestoreQueueResult",
 	},
 	{
 		name: "abort_and_deliver_queue",
-		doc: "Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.",
+		doc: "Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input. When it aborted, fails with code `stop_unconfirmed`, as `abort` does; the queued input is still delivered, and the failure carries `aborted` in `data`.",
 		result: { aborted: "boolean" },
 	},
 	{
@@ -308,7 +311,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { command: "string", "excludeFromContext?": "boolean" },
 		result: "BashResult",
 	},
-	{ name: "abort_bash", doc: "Abort the running shell command." },
+	{
+		name: "abort_bash",
+		doc: "Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way.",
+	},
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{

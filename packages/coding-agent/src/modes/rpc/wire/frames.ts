@@ -390,7 +390,10 @@ export const frameDefs = {
 			"id?": doc("string", "The command's `id`; absent for failures the server could not correlate."),
 			command: "string",
 			success: "boolean",
-			"data?": doc("unknown", "Command result on success; its shape is the command's `result`."),
+			"data?": doc(
+				"unknown",
+				"Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input).",
+			),
 			"error?": doc("string", "Failure message when `success` is false."),
 			"code?": doc("string", "Machine-readable failure reason, when one applies."),
 		},

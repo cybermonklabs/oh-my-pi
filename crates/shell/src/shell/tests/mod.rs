@@ -28,6 +28,7 @@ mod read_runaway_path_search;
 mod redirections;
 mod run_deadline;
 mod session;
+mod stop_unconfirmed;
 mod stopped_reader;
 mod urlmap;
 

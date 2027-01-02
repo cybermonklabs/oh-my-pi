@@ -989,6 +989,10 @@ pub struct ShellRunResult {
 	/// nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
 	/// The exit code is still the command's. Absent otherwise.
 	pub output_dropped:    Option<bool>,
+	/// True when the run was stopped but did not wind down within the
+	/// shell's grace: its command was killed with no word that the run
+	/// ended, so its stop is not confirmed. Absent otherwise.
+	pub stop_unconfirmed:  Option<bool>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -1005,6 +1009,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			jobs:              value.jobs.into_iter().map(Into::into).collect(),
 			output_incomplete: value.incomplete,
 			output_dropped:    value.output_dropped.then_some(true),
+			stop_unconfirmed:  value.stop_unconfirmed.then_some(true),
 		}
 	}
 }
@@ -1870,6 +1875,7 @@ mod tests {
 			output_incomplete: false,
 			jobs: Vec::new(),
 			output_dropped: None,
+			stop_unconfirmed: None,
 		}
 	}
 

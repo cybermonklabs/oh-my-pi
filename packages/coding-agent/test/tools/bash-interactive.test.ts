@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ABORT_STOP_WAIT_MS, STOP_UNCONFIRMED_NOTICE } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { runInteractiveBashPty } from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
+import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -131,5 +133,56 @@ describe("runInteractiveBashPty", () => {
 		const result = await running;
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("got=hi");
+	});
+
+	it("reports a program whose end the PTY never saw as a stop that is not confirmed, not as cancelled", async () => {
+		// The PTY signalled the program and gave up waiting for its exit (crates/natives/src/pty.rs `drive_pty`).
+		vi.spyOn(PtySession.prototype, "startArgv").mockResolvedValue({
+			exitCode: undefined,
+			cancelled: true,
+			timedOut: false,
+			stopUnconfirmed: true,
+		});
+		const result = await runInteractiveBashPty(headlessUi(), {
+			command: "sleep 600",
+			application: "/bin/bash",
+			args: ["-c", "sleep 600"],
+			cwd: tempDir.path(),
+			timeoutMs: 15_000,
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path() },
+		});
+		expect(result).toMatchObject({ exitCode: undefined, cancelled: false, stopUnconfirmed: true });
+		expect(result.output.startsWith(`[${STOP_UNCONFIRMED_NOTICE}]`)).toBe(true);
+	});
+
+	it("answers at the stop bound when the PTY never takes the cancel", async () => {
+		// The terminal's control loop can be stuck in a write to a program that reads nothing, before it takes the
+		// cancel: its run never settles. The result still comes at the stop bound, as the third state.
+		const started = Promise.withResolvers<void>();
+		vi.spyOn(PtySession.prototype, "startArgv").mockImplementation(() => {
+			started.resolve();
+			return Promise.withResolvers<PtyRunResult>().promise;
+		});
+		const controller = new AbortController();
+		const ended: Promise<boolean>[] = [];
+		const running = runInteractiveBashPty(headlessUi(), {
+			command: "sleep 600",
+			application: "/bin/bash",
+			args: ["-c", "sleep 600"],
+			cwd: tempDir.path(),
+			signal: controller.signal,
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path() },
+			onRun: end => ended.push(end),
+		});
+		await started.promise;
+		const realSetTimeout = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+			realSetTimeout(handler, ms === ABORT_STOP_WAIT_MS ? 5 : ms, ...rest)) as typeof globalThis.setTimeout);
+		controller.abort();
+		const raced = await Promise.race([running, Bun.sleep(750).then(() => "timeout" as const)]);
+		expect(raced).toMatchObject({ exitCode: undefined, cancelled: false, stopUnconfirmed: true });
+		// The run's end is still unknown: whoever was handed it keeps waiting for it.
+		expect(ended).toHaveLength(1);
+		expect(await Promise.race([ended[0], Bun.sleep(20).then(() => "pending" as const)])).toBe("pending");
 	});
 });

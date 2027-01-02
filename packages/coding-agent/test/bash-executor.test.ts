@@ -6,6 +6,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import {
+	ABORT_STOP_WAIT_MS,
 	applyDirenvPreflight,
 	type BashExecutorOptions,
 	buildMinimizerOptions,
@@ -839,27 +840,89 @@ describe("executeBash", () => {
 		expect(result.output.trim()).toBe("done");
 	});
 
-	itUnix("returns promptly and runs follow-ups on a fork while native abort cleanup stalls", async () => {
-		const originalRun = piNatives.Shell.prototype.run;
-		let runCalls = 0;
-		const dispatched = Promise.withResolvers<void>();
-		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(function (this: Shell, options, onChunk) {
-			if (++runCalls > 1) return originalRun.call(this, options, onChunk);
-			onChunk?.(null, "started\n");
-			dispatched.resolve();
-			return new Promise(() => {});
-		});
-		const abortSpy = vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
-		const controller = new AbortController();
-		const promise = run("sleep 10", { signal: controller.signal, sessionKey: "hung-native-abort" });
-		await dispatched.promise;
-		controller.abort();
-		const raced = await Promise.race([promise, Bun.sleep(750).then(() => "timeout" as const)]);
-		expect(raced).toMatchObject({ cancelled: true, output: expect.stringContaining("[cancelled]") });
-		expect(abortSpy).toHaveBeenCalled();
-		expect((await run("echo next", { sessionKey: "hung-native-abort" })).output.trim()).toBe("next");
-		expect(runCalls).toBe(2);
+	itUnix(
+		"answers at the stop bound, says the stop is not confirmed, and runs follow-ups on a fork while native abort cleanup stalls",
+		async () => {
+			const originalRun = piNatives.Shell.prototype.run;
+			let runCalls = 0;
+			const dispatched = Promise.withResolvers<void>();
+			vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(function (this: Shell, options, onChunk) {
+				if (++runCalls > 1) return originalRun.call(this, options, onChunk);
+				onChunk?.(null, "started\n");
+				dispatched.resolve();
+				return new Promise(() => {});
+			});
+			const abortSpy = vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
+			const controller = new AbortController();
+			const promise = run("sleep 10", { signal: controller.signal, sessionKey: "hung-native-abort" });
+			await dispatched.promise;
+			// The run never ends, so the result waits out the stop bound: shrink it (and the abort cleanup limit, also
+			// 5 s) so the row does not sleep 5 s.
+			const realSetTimeout = globalThis.setTimeout;
+			const timeoutSpy = vi
+				.spyOn(globalThis, "setTimeout")
+				.mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+					realSetTimeout(handler, ms === ABORT_STOP_WAIT_MS ? 5 : ms, ...rest)) as typeof globalThis.setTimeout);
+			controller.abort();
+			const raced = await Promise.race([promise, Bun.sleep(750).then(() => "timeout" as const)]);
+			timeoutSpy.mockRestore();
+			// The third state: a cancel whose run had not ended is not a stopped command.
+			expect(raced).toMatchObject({
+				cancelled: false,
+				stopUnconfirmed: true,
+				output: expect.stringContaining("[cancelled, but the run had not ended"),
+			});
+			expect(abortSpy).toHaveBeenCalled();
+			expect((await run("echo next", { sessionKey: "hung-native-abort" })).output.trim()).toBe("next");
+			expect(runCalls).toBe(2);
+		},
+	);
+
+	itUnix("reports a run the shell dropped with no word of its end as a stop that is not confirmed", async () => {
+		// The native deadline stopped the run and the shell gave up on it at its grace (`stopUnconfirmed`): the
+		// result is the third state, not a timed-out command whose run ended.
+		vi.spyOn(piNatives.Shell.prototype, "run").mockResolvedValue(
+			nativeResult({ cancelled: false, timedOut: true, stopUnconfirmed: true }),
+		);
+		const result = await run("sleep 10", { timeout: 1000, sessionKey: "native-stop-unconfirmed" });
+		expect(result).toMatchObject({ cancelled: false, stopUnconfirmed: true, timedOut: true });
+		expect(result.output).toContain("its stop is not confirmed");
 	});
+
+	it.skipIf(!pty)(
+		"answers a user-shell PTY command at the stop bound when its run never takes the cancel",
+		async () => {
+			// The PTY control loop can be stuck in a write to a child that reads nothing, before it takes the cancel:
+			// its run never settles. The result still comes at the stop bound, as the third state.
+			const { shell } = writeFakeShell(path.join(tempDir, "bin"), "zsh");
+			pinShell(shell, { HOME: tempDir });
+			const started = Promise.withResolvers<void>();
+			vi.spyOn(piNatives.PtySession.prototype, "startArgv").mockImplementation(() => {
+				started.resolve();
+				return Promise.withResolvers<piNatives.PtyRunResult>().promise;
+			});
+			const controller = new AbortController();
+			const promise = run("sleep 60", {
+				signal: controller.signal,
+				useUserShell: true,
+				pty: { cols: 80, rows: 24, onChunk: () => {} },
+			});
+			await started.promise;
+			const realSetTimeout = globalThis.setTimeout;
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				handler: () => void,
+				ms?: number,
+				...rest: unknown[]
+			) => realSetTimeout(handler, ms === ABORT_STOP_WAIT_MS ? 5 : ms, ...rest)) as typeof globalThis.setTimeout);
+			controller.abort();
+			const raced = await Promise.race([promise, Bun.sleep(750).then(() => "timeout" as const)]);
+			expect(raced).toMatchObject({
+				cancelled: false,
+				stopUnconfirmed: true,
+				output: expect.stringContaining("[cancelled, but the run had not ended"),
+			});
+		},
+	);
 
 	itUnix("restores persistent sessions after native abort cleanup settles", async () => {
 		const settled = Promise.withResolvers<ShellRunResult>();
@@ -909,8 +972,26 @@ describe("executeBash", () => {
 			const controller = new AbortController();
 			const promise = run("sleep 30", { signal: controller.signal, sessionKey });
 			await dispatched.promise;
-			controller.abort();
-			expect((await promise).cancelled).toBe(true);
+			// The held run never ends here, so the result waits out the stop bound: shrink it so the row does not
+			// sleep 5 s. The cancel also arms the drain's cleanup bound, a 5 s timer too (`trackAbortedShell`):
+			// shrink only the stop wait's (`endsWithin`), so the drain below still waits out the KILL grace.
+			const realSetTimeout = globalThis.setTimeout;
+			const timeoutSpy = vi
+				.spyOn(globalThis, "setTimeout")
+				.mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+					realSetTimeout(
+						handler,
+						ms === ABORT_STOP_WAIT_MS && new Error().stack?.includes("endsWithin") ? 5 : ms,
+						...rest,
+					)) as typeof globalThis.setTimeout);
+			try {
+				controller.abort();
+				// Its run is still held, as a command in its KILL grace is: a cancel whose run had not ended is the
+				// third state, not a stopped command.
+				expect(await promise).toMatchObject({ cancelled: false, stopUnconfirmed: true });
+			} finally {
+				timeoutSpy.mockRestore();
+			}
 		};
 		try {
 			await cancel(`eval:${id}`);
@@ -1017,10 +1098,13 @@ describe("executeBash", () => {
 		});
 		const abortSpy = vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
 		const result = await run("sleep 10", { timeout: 1000, sessionKey: "explicit-timeout-keeps-native-signal" });
-		expect(result.cancelled).toBe(true);
+		// The watchdog won while the native run was still going: not a stopped command (#10308).
+		expect(result).toMatchObject({ cancelled: false, stopUnconfirmed: true, timedOut: true });
 		expect(result.output).toContain("streamed-before-timeout");
 		// Native never returned: distinguishable from a confirmed empty run (#10308).
-		expect(result.output).toContain("[timed out after 1s; shell unresponsive, output may be incomplete]");
+		expect(result.output).toContain(
+			"[timed out after 1s; shell unresponsive, output may be incomplete; the run had not ended 5 seconds after the stop: its stop is not confirmed]",
+		);
 		expect(nativeSignal?.aborted).toBe(false);
 		expect(abortSpy).toHaveBeenCalledTimes(1);
 	});
@@ -1045,7 +1129,8 @@ describe("executeBash", () => {
 		await ownerDispatched.promise;
 		const overlapping = run("isolated", { timeout: 1000, sessionKey });
 		await isolatedDispatched.promise;
-		expect((await overlapping).cancelled).toBe(true);
+		// The abort went out and the native run never answered it: not a command known to have stopped (#10308).
+		expect(await overlapping).toMatchObject({ cancelled: false, stopUnconfirmed: true, timedOut: true });
 		expect(abortSpy).toHaveBeenCalledTimes(1);
 		isolated.resolve(nativeResult({ timedOut: true }));
 		owner.resolve(nativeResult({ exitCode: 0, cancelled: false }));

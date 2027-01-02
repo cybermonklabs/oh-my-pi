@@ -2,8 +2,10 @@ import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { Settings } from "../config/settings";
+import { ptyRunWithinStop, runEnded, STOP_UNCONFIRMED_NOTICE, timedOutUnconfirmedNotice } from "../exec/bash-executor";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
 import { cfgPtyNotify } from "../modes/settings";
+import { formatTimeoutNotice } from "./details/bash";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "./streaming-output";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { holdBlockedStatus } from "../utils/run-status";
@@ -21,6 +23,11 @@ export interface BashInteractiveResult extends OutputSummary {
 	exitCode: number | undefined;
 	cancelled: boolean;
 	timedOut: boolean;
+	/**
+	 * The program was signalled, but the PTY gave up waiting for its exit: its stop is not confirmed and it may
+	 * still run (`cancelled` is false). The output leads with the notice that says so.
+	 */
+	stopUnconfirmed?: boolean;
 	/** Terminal graphics extracted from raw PTY output before transcript sanitization. */
 	images?: ImageContent[];
 }
@@ -113,6 +120,11 @@ export async function runInteractiveBashPty(
 		sanitizeOutput?: (text: string) => string;
 		/** Called with the program's pid once the terminal spawned it. */
 		onStart?: (pid: number) => void;
+		/**
+		 * Called once the terminal starts the program, with a promise that settles when its run does (it never
+		 * rejects): `true` when the run ended, `false` when the terminal stopped it but gave no word that it ended.
+		 */
+		onRun?: (ended: Promise<boolean>) => void;
 	},
 ): Promise<BashInteractiveResult> {
 	const settings = await Settings.init();
@@ -198,53 +210,75 @@ export async function runInteractiveBashPty(
 					minimizedConsoles.update(list => list.filter(entry => entry !== line));
 					sheet?.close();
 				};
-				const finalize = ({ exitCode, cancelled, timedOut }: PtyRunResult): void => {
+				const finalize = ({ exitCode, cancelled, timedOut, stopUnconfirmed }: PtyRunResult): void => {
 					if (finished) return;
 					finished = true;
 					inputWatch.stop();
 					model.complete({ exitCode, cancelled, timedOut });
+					// Signalled, but the program's end was never seen: neither a stopped command nor a finished one.
+					const unconfirmed = stopUnconfirmed === true;
+					const notice = !unconfirmed
+						? undefined
+						: timedOut
+							? timedOutUnconfirmedNotice(formatTimeoutNotice(options.timeoutMs))
+							: STOP_UNCONFIRMED_NOTICE;
 					void (async () => {
 						await model.flush();
 						const tail = graphics.finish();
 						if (tail) sink.push(tail);
-						const [summary, images] = await Promise.all([sink.dump(), graphics.images()]);
+						const [summary, images] = await Promise.all([sink.dump(notice), graphics.images()]);
 						const output = options.keepRawOutput
 							? summary.output
 							: await appendImageLinks(summary.output, images);
 						done({
 							exitCode,
-							cancelled,
+							cancelled: cancelled && !unconfirmed,
 							timedOut,
+							...(unconfirmed ? { stopUnconfirmed: true } : {}),
 							...summary,
 							output,
 							...(images.length > 0 ? { images } : {}),
 						});
 					})();
 				};
-				void session
-					.startArgv(
-						{
-							application: options.application,
-							args: options.args,
-							cwd: options.cwd,
-							timeoutMs: options.timeoutMs,
-							env: terminalEnv(options.env),
-							signal: options.signal,
-							cols: grid.cols,
-							rows: grid.rows,
-						},
-						(err, chunk) => {
-							if (finished || err || !chunk) return;
-							inputWatch.output();
-							model.append(chunk);
-							const clean = graphics.push(chunk);
-							if (clean) sink.push(newlines.push(clean));
-						},
-						(err, pid) => {
-							if (!err) options.onStart?.(pid);
-						},
+				const runPromise = session.startArgv(
+					{
+						application: options.application,
+						args: options.args,
+						cwd: options.cwd,
+						timeoutMs: options.timeoutMs,
+						env: terminalEnv(options.env),
+						signal: options.signal,
+						cols: grid.cols,
+						rows: grid.rows,
+					},
+					(err, chunk) => {
+						if (finished || err || !chunk) return;
+						inputWatch.output();
+						model.append(chunk);
+						const clean = graphics.push(chunk);
+						if (clean) sink.push(newlines.push(clean));
+					},
+					(err, pid) => {
+						if (!err) options.onStart?.(pid);
+					},
+				);
+				options.onRun?.(runEnded(runPromise));
+				// The terminal's control loop can be stuck before it takes the cancel (a write to a program that reads
+				// nothing blocks it): the result waits for the run only up to the stop bound after the stop.
+				void ptyRunWithinStop(runPromise, options.signal, options.timeoutMs)
+					.then(settled =>
+						finalize(
+							settled.kind === "result"
+								? settled.result
+								: {
+										exitCode: undefined,
+										cancelled: settled.kind === "abort",
+										timedOut: settled.kind === "timeout",
+										stopUnconfirmed: true,
+									},
+						),
 					)
-					.then(finalize)
 					.catch(error => {
 						sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
 						finalize({ exitCode: undefined, cancelled: false, timedOut: false });

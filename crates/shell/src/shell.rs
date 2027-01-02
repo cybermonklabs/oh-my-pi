@@ -286,26 +286,32 @@ pub struct ShellRunResult {
 	/// or [`execute_shell_streams`] is incomplete also when its delivery
 	/// stopped short of its end of file.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub incomplete:     bool,
-	pub jobs:           Vec<UnitInfo>,
-	pub exit_code:      Option<i32>,
-	pub cancelled:      bool,
-	pub timed_out:      bool,
+	pub incomplete:       bool,
+	pub jobs:             Vec<UnitInfo>,
+	pub exit_code:        Option<i32>,
+	pub cancelled:        bool,
+	pub timed_out:        bool,
 	/// The command ended through `exit` or `set -e`: the termination path,
 	/// not a claim about what was left; a trailing `exit` sets it too.
-	pub exited:         bool,
-	pub minimized:      Option<MinimizerResult>,
-	pub working_dir:    Option<String>,
+	pub exited:           bool,
+	pub minimized:        Option<MinimizerResult>,
+	pub working_dir:      Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
 	/// it); a later command that passes `cwd` starts there instead.
-	pub moved_cwd:      bool,
+	pub moved_cwd:        bool,
 	/// The command ended with `errexit` on; the next command starts with it
 	/// off.
-	pub errexit:        bool,
+	pub errexit:          bool,
 	/// Output delivery stalled past the run's deadline for `DRAIN_STALL`
 	/// (2 s, 5 s on Windows). The command's exit status is unchanged.
 	#[serde(default)]
-	pub output_dropped: bool,
+	pub output_dropped:   bool,
+	/// The run was stopped but did not wind down within `CANCEL_RUN_GRACE`:
+	/// its task was dropped (its command killed) with no word that the run
+	/// ended, so its stop is not confirmed. `cancelled` and `timed_out` still
+	/// say why it was stopped.
+	#[serde(default)]
+	pub stop_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -804,17 +810,18 @@ impl CommandResult {
 
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
-			incomplete:     self.incomplete,
-			jobs:           self.jobs,
-			exit_code:      Some(self.status),
-			cancelled:      false,
-			timed_out:      false,
-			exited:         self.exited,
-			minimized:      self.minimized,
-			working_dir:    Some(self.working_dir),
-			moved_cwd:      self.moved_cwd,
-			errexit:        self.errexit,
-			output_dropped: false,
+			incomplete:       self.incomplete,
+			jobs:             self.jobs,
+			exit_code:        Some(self.status),
+			cancelled:        false,
+			timed_out:        false,
+			exited:           self.exited,
+			minimized:        self.minimized,
+			working_dir:      Some(self.working_dir),
+			moved_cwd:        self.moved_cwd,
+			errexit:          self.errexit,
+			output_dropped:   false,
+			stop_unconfirmed: false,
 		}
 	}
 }
@@ -833,6 +840,7 @@ const fn cancelled_result(reason: AbortReason, incomplete: bool) -> ShellRunResu
 		moved_cwd: false,
 		errexit: false,
 		output_dropped: false,
+		stop_unconfirmed: false,
 	}
 }
 
@@ -990,6 +998,20 @@ struct StoppedRun {
 	/// A background job the run had published, whose id its caller never
 	/// gets.
 	published:         Option<JobToken>,
+	/// The task wound down within `CANCEL_RUN_GRACE`; `false`: it was
+	/// dropped, with no word that the run ended.
+	ended:             bool,
+}
+
+impl StoppedRun {
+	/// The run's result: cancelled or timed out by its reason, and with its
+	/// stop not confirmed when its task was dropped.
+	fn result(&self) -> ShellRunResult {
+		ShellRunResult {
+			stop_unconfirmed: !self.ended,
+			..cancelled_result(self.reason, self.output_incomplete)
+		}
+	}
 }
 
 /// A deadline that finds the command ended bounds only its output drain.
@@ -1021,11 +1043,12 @@ async fn await_run(
 		Ok(Ok(Ok(result))) => (result.incomplete, result.jobs.first().map(|job| job.token)),
 		_ => (captured, None),
 	};
-	if graceful.is_err() {
+	let ended = graceful.is_ok();
+	if !ended {
 		task.abort();
 		let _ = (&mut *task).await;
 	}
-	Err(StoppedRun { reason, usable, output_incomplete, published })
+	Err(StoppedRun { reason, usable, output_incomplete, published, ended })
 }
 
 /// A deadline that kept the next command from starting reports a timeout;
@@ -1129,7 +1152,7 @@ async fn run_shell_session(
 				*guard = None;
 				*active.lock() = None;
 			}
-			return Ok(deadline.finish(cancelled_result(stopped.reason, stopped.output_incomplete)));
+			return Ok(deadline.finish(stopped.result()));
 		},
 	};
 	let res =
@@ -1169,9 +1192,7 @@ async fn run_shell_oneshot(
 
 	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, true).await {
 		Ok(result) => result,
-		Err(stopped) => {
-			return Ok(deadline.finish(cancelled_result(stopped.reason, stopped.output_incomplete)));
-		},
+		Err(stopped) => return Ok(deadline.finish(stopped.result())),
 	};
 
 	let res =
@@ -1207,9 +1228,7 @@ async fn run_shell_oneshot_streams(
 
 	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, captured).await {
 		Ok(result) => result,
-		Err(stopped) => {
-			return Ok(deadline.finish(cancelled_result(stopped.reason, stopped.output_incomplete)));
-		},
+		Err(stopped) => return Ok(deadline.finish(stopped.result())),
 	};
 
 	let res =

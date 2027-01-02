@@ -7,6 +7,7 @@ import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import {
 	fitAbortAndRestoreQueueResponse,
 	fitRemoveQueuedMessageResponse,
+	stopUnconfirmedMessage,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { RpcPromptResultFrame, RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -412,6 +413,105 @@ describe("RPC queued-message editing", () => {
 			// Exactly the size of the expected response: the boundary must still admit `first`.
 			const maxBytes = Buffer.byteLength(JSON.stringify(expected));
 			expect(fitAbortAndRestoreQueueResponse("stop", restored, maxBytes)).toEqual(expected);
+		});
+
+		test("a stop_unconfirmed failure over the limit drops rich text, not a text, when no entry has an image", () => {
+			// A queued message carries rich text beside its text, with no image as well.
+			const restored = { steering: [{ text: "keep this", richText: ["keep this"] }], followUp: [] };
+			const unconfirmed = Array.from({ length: 10 }, (_, index) => ({
+				command: `command ${index} `.padEnd(80, "x"),
+				reason: "running" as const,
+			}));
+			const expected: RpcResponse = {
+				id: "stop",
+				type: "response",
+				command: "abort_and_restore_queue",
+				success: false,
+				error: stopUnconfirmedMessage(unconfirmed, 0),
+				code: "stop_unconfirmed",
+				data: { steering: [{ text: "keep this" }], followUp: [] },
+			};
+			// Exactly the size of the expected response: no room for the rich text, nor for a `truncated` flag.
+			const maxBytes = Buffer.byteLength(JSON.stringify(expected));
+			expect(fitAbortAndRestoreQueueResponse("stop", restored, maxBytes, unconfirmed)).toEqual(expected);
+		});
+
+		test("a stop_unconfirmed failure names fewer commands before it drops any withdrawn input", () => {
+			const restored = { steering: [{ text: "keep this" }], followUp: [] };
+			const unconfirmed = Array.from({ length: 10 }, (_, index) => ({
+				command: `command ${index} `.padEnd(80, "x"),
+				reason: "running" as const,
+			}));
+			const response = fitAbortAndRestoreQueueResponse("stop", restored, 512, unconfirmed);
+			expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(512);
+			expect(response).toMatchObject({
+				success: false,
+				code: "stop_unconfirmed",
+				data: { steering: [{ text: "keep this" }], followUp: [] },
+			});
+			expect(response).not.toHaveProperty("data.truncated");
+			// The commands it no longer names are counted.
+			expect(response).toMatchObject({ error: expect.stringMatching(/\d+ (more|commands)/) });
+		});
+
+		test("a stop_unconfirmed failure names fewer commands before it drops a withdrawn image", () => {
+			const restored = {
+				steering: [
+					{
+						text: "keep this",
+						images: [{ type: "image" as const, mimeType: "image/png", data: "A".repeat(200) }],
+					},
+				],
+				followUp: [],
+			};
+			const unconfirmed = Array.from({ length: 10 }, (_, index) => ({
+				command: `command ${index} `.padEnd(80, "x"),
+				reason: "running" as const,
+			}));
+			// The whole queue fits with a count of the commands, not with their names.
+			const expected: RpcResponse = {
+				id: "stop",
+				type: "response",
+				command: "abort_and_restore_queue",
+				success: false,
+				error: stopUnconfirmedMessage(unconfirmed, 0),
+				code: "stop_unconfirmed",
+				data: restored,
+			};
+			const maxBytes = Buffer.byteLength(JSON.stringify(expected));
+			expect(fitAbortAndRestoreQueueResponse("stop", restored, maxBytes, unconfirmed)).toEqual(expected);
+		});
+
+		test("a stop_unconfirmed failure that must drop images names the commands again if the texts leave room", () => {
+			const image = { type: "image" as const, mimeType: "image/png", data: "A".repeat(5000) };
+			const restored = { steering: [{ text: "keep this", images: [image] }], followUp: [] };
+			const unconfirmed = Array.from({ length: 10 }, (_, index) => ({
+				command: `command ${index} `.padEnd(80, "x"),
+				reason: "running" as const,
+			}));
+			// Even with a count of the commands the image does not fit; without it, all ten names do.
+			const expected: RpcResponse = {
+				id: "stop",
+				type: "response",
+				command: "abort_and_restore_queue",
+				success: false,
+				error: stopUnconfirmedMessage(unconfirmed),
+				code: "stop_unconfirmed",
+				data: { steering: [{ text: "keep this" }], followUp: [], imagesDropped: true },
+			};
+			const maxBytes = Buffer.byteLength(JSON.stringify(expected));
+			expect(fitAbortAndRestoreQueueResponse("stop", restored, maxBytes, unconfirmed)).toEqual(expected);
+		});
+
+		test("a stop_unconfirmed message names ten commands and counts the rest", () => {
+			const runs = Array.from({ length: 12 }, (_, index) => ({
+				command: `cmd${index}`,
+				reason: "running" as const,
+			}));
+			const message = stopUnconfirmedMessage(runs);
+			expect(message).toContain("`cmd9`");
+			expect(message).not.toContain("`cmd10`");
+			expect(message).toContain("and 2 more");
 		});
 	});
 
