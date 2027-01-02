@@ -36,7 +36,7 @@ export interface PostgresRelayOptions {
 }
 
 export interface PostgresRelay extends AsyncDisposable {
-	/** The server's URL with the relay's address and `sslmode=disable`. */
+	/** The server's URL with the relay's address as its only address, and `sslmode=disable`. */
 	readonly url: string;
 	/** Resolves once the relay passed a server's FATAL on. */
 	readonly fatalPassed: Promise<void>;
@@ -44,13 +44,21 @@ export interface PostgresRelay extends AsyncDisposable {
 	readonly heldBytes: () => number;
 }
 
+/**
+ * Relay to the server `url` names, whose address postgres.js 4.4.0 reads from the `host` and `port` parameters before
+ * the URL's own (index.js `parseOptions`).
+ */
 export async function postgresRelay(url: string, options: PostgresRelayOptions): Promise<PostgresRelay> {
-	const upstream = new URL(url);
+	const given = new URL(url);
+	const upstream = {
+		host: given.searchParams.get("host") || given.hostname,
+		port: Number(given.searchParams.get("port") || given.port || 5432),
+	};
 	const sockets = new Set<net.Socket>();
 	const fatalPassed = Promise.withResolvers<void>();
 	let held = 0;
 	const listener = net.createServer(client => {
-		const server = net.connect({ host: upstream.hostname, port: Number(upstream.port || 5432) });
+		const server = net.connect(upstream);
 		let holding = false;
 		for (const socket of [client, server]) {
 			sockets.add(socket);
@@ -98,6 +106,8 @@ export async function postgresRelay(url: string, options: PostgresRelayOptions):
 	await listening.promise;
 	const relayed = new URL(url);
 	relayed.host = `127.0.0.1:${(listener.address() as net.AddressInfo).port}`;
+	relayed.searchParams.delete("host");
+	relayed.searchParams.delete("port");
 	relayed.searchParams.set("sslmode", "disable");
 	return {
 		url: relayed.href,
