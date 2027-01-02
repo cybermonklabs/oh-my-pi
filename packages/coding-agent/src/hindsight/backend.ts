@@ -13,9 +13,10 @@ import type { Settings } from "../config/settings";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { endpointUrl } from "../utils/endpoint-url";
 import { shortenPath } from "../utils/render-utils";
 import { type BankScope, computeBankScope, type HindsightBankSet } from "./bank";
-import { createHindsightClient, hindsightBaseUrl } from "./client";
+import { createHindsightClient } from "./client";
 import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from "./config";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 import { HindsightSessionState } from "./state";
@@ -446,13 +447,13 @@ function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean 
 }
 
 /**
- * Whether `a` and `b` name the same server as the client reaches it ({@link hindsightBaseUrl}): a scheme or host in
+ * Whether `a` and `b` name the same server as the client reaches it ({@link endpointUrl}): a scheme or host in
  * capitals, a default port or a trailing slash does not make another one.
  */
 function sameServer(a: HindsightConfig, b: HindsightConfig): boolean {
 	return (
-		(a.hindsightApiUrl === null ? null : hindsightBaseUrl(a.hindsightApiUrl)) ===
-		(b.hindsightApiUrl === null ? null : hindsightBaseUrl(b.hindsightApiUrl))
+		(a.hindsightApiUrl === null ? null : endpointUrl(a.hindsightApiUrl)) ===
+		(b.hindsightApiUrl === null ? null : endpointUrl(b.hindsightApiUrl))
 	);
 }
 
