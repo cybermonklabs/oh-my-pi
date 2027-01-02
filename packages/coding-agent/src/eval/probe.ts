@@ -19,6 +19,7 @@
  */
 
 import { Process } from "@oh-my-pi/pi-natives";
+import { raiseOomScore } from "@oh-my-pi/pi-utils";
 
 /** Wall-clock ceiling for a runtime-availability probe when no smaller bound is supplied. */
 export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
@@ -88,6 +89,8 @@ export async function runBoundedProbe(
 		windowsHide: true,
 		detached,
 	});
+	// A program run for a tool: under a memory cap the killer must pick it, not the host that holds the session.
+	raiseOomScore(proc.pid);
 	const root = detached ? null : Process.fromPid(proc.pid);
 	let timedOut = false;
 	let aborted = false;

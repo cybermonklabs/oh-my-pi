@@ -8,7 +8,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getSafeProjectCwd, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getSafeProjectCwd, logger, postmortem, raiseOomScore } from "@oh-my-pi/pi-utils";
 import { quotePosixArgument } from "./shell-quote";
 import fnEnvHelper from "./shell-snapshot-fn-env.sh" with { type: "text" };
 
@@ -304,6 +304,8 @@ async function createSnapshot(
 			timeout: timeoutMs,
 			killSignal: "SIGKILL",
 		});
+		// The user's rc files run here: a program run for a tool, which the out-of-memory killer must pick before omp.
+		raiseOomScore(child.pid);
 
 		await child.exited;
 		if (child.exitCode === 0 && fs.existsSync(snapshotPath)) {

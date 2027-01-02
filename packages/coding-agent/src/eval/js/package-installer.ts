@@ -1,6 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentCacheDir, isEnoent, ptree, withFileLock, writeRuntimeManifest } from "@oh-my-pi/pi-utils";
+import {
+	getAgentCacheDir,
+	isEnoent,
+	ptree,
+	raiseOomScore,
+	withFileLock,
+	writeRuntimeManifest,
+} from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tools/tool-errors";
 import { trackDownload } from "../../downloads/activity";
 import { resolveExecutablePath } from "../../subprocess/worker-client";
@@ -145,20 +152,26 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 			options.signal?.throwIfAborted();
 			if (mode === "managed") await ensureManagedManifest(environment, options.autoProvision, options.signal);
 			const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
-			const result = await ptree
-				.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
-					// In a compiled distribution the resolved executable is omp.
-					// BUN_BE_BUN re-enters Bun's real package-manager
-					// CLI instead of recursively dispatching omp's command parser.
-					env: { ...Bun.env, BUN_BE_BUN: "1" },
-					signal: options.signal,
-					allowNonZero: true,
-					stderr: "full",
-				})
-				.catch((error: unknown) => {
-					tracker.fail(error);
-					throw error;
-				});
+			const result = await (async () => {
+				// Spawned rather than `exec`ed for the pid: an install resolves and unpacks a whole dependency tree,
+				// so under a memory cap the out-of-memory killer must pick it before omp, which holds the session.
+				using child = ptree.spawn(
+					[resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages],
+					{
+						// In a compiled distribution the resolved executable is omp.
+						// BUN_BE_BUN re-enters Bun's real package-manager
+						// CLI instead of recursively dispatching omp's command parser.
+						env: { ...Bun.env, BUN_BE_BUN: "1" },
+						signal: options.signal,
+						stderr: "full",
+					},
+				);
+				raiseOomScore(child.pid);
+				return await child.wait({ allowNonZero: true, stderr: "full" });
+			})().catch((error: unknown) => {
+				tracker.fail(error);
+				throw error;
+			});
 			if (!result.ok) {
 				// Bun's own `error: …` line names the failing package; the thrown error carries the full log.
 				const bunError = result.stderr.split("\n").findLast(line => line.startsWith("error:"));
