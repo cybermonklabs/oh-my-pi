@@ -60,6 +60,22 @@ const kCustomPersistedRosterLatches = Symbol("customPersistedRosterLatches");
  */
 const kPersistedRosterScanTail = Symbol("persistedRosterScanTail");
 
+/**
+ * Where a registry's persisted roster lives when another thread keeps it: a subagent worker's proxy of the main
+ * thread's registry names the main thread here. A roster call on such a registry goes to that thread, which scans
+ * for every thread and holds the only latch, so a worker never walks the tree through one blocking registry call per
+ * agent. The owner reads the tree through its default storage: a worker runs only sessions kept there
+ * (`runSubprocessPlaced` and `revivePersistedPlaced` keep a custom store's session on its own thread), so a call
+ * with a custom store stays on its own thread.
+ */
+export const kPersistedRosterOwner = Symbol("persistedRosterOwner");
+
+/** The roster call a registry's owner thread answers ({@link kPersistedRosterOwner}). */
+export interface PersistedRosterOwner {
+	/** {@link requirePersistedRoster} on the owner thread's registry, with its default storage. */
+	require(sessionFileHint: string | null): Promise<string | undefined>;
+}
+
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
 	pending: Promise<void>;
@@ -84,6 +100,7 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterLatches]?: Map<string, PersistedRosterLatch>;
 	[kCustomPersistedRosterLatches]?: WeakMap<SessionStorage, Map<string, PersistedRosterLatch>>;
 	[kPersistedRosterScanTail]?: Promise<void>;
+	[kPersistedRosterOwner]?: PersistedRosterOwner;
 }
 
 /**
@@ -252,6 +269,10 @@ export async function requirePersistedRoster(
 	storage?: SessionStorage,
 ): Promise<string | undefined> {
 	storage = customSessionStorage(storage);
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const owner = taggedRegistry[kPersistedRosterOwner];
+	// Another thread keeps this roster: its latch answers, and nothing scans here.
+	if (owner && !storage) return await owner.require(sessionFileHint ?? null);
 	let root: string | undefined;
 	try {
 		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
@@ -260,7 +281,6 @@ export async function requirePersistedRoster(
 	}
 	if (!root) return undefined;
 
-	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	let latches: Map<string, PersistedRosterLatch>;
 	if (storage) {
 		const byStorage = (taggedRegistry[kCustomPersistedRosterLatches] ??= new WeakMap());

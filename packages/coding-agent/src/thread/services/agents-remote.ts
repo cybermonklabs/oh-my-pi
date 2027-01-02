@@ -13,6 +13,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
 import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
+import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
@@ -109,12 +110,20 @@ export class RemoteAgentRegistry
 	readonly awaits: AgentAwaitsApi;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
+	/**
+	 * Main keeps the persisted roster for every thread: a roster call here answers from main's latch, and this
+	 * thread never scans the tree. Set in the constructor, so the module's load order cannot meet the key early.
+	 */
+	declare readonly [kPersistedRosterOwner]: PersistedRosterOwner;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
 		super(remote);
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
+		this[kPersistedRosterOwner] = {
+			require: sessionFileHint => remote.call("rosterRequire", sessionFileHint),
+		};
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */

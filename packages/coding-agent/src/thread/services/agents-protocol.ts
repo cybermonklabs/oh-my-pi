@@ -61,6 +61,8 @@ export type AgentRegistryProtocol = {
 	awaitsWaitersOn: RpcMethod<[target: string], AwaitWaiter[]>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
+	/** The persisted roster main keeps for every thread (`PersistedRosterOwner`). */
+	rosterRequire: RpcMethod<[sessionFileHint: string | null], string | undefined>;
 };
 
 /** `AgentLifecycleApi` over the link (the persisted reviver factory and teardown stay main-only). */
