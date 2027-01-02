@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf};
 use serde_json::Value;
 
 use crate::{
-	bash::{EventKind, EventMask, Script, Verdict},
+	bash::{EventKind, EventMask, ModeId, Script, ShellInit, Verdict},
 	testkit::{FakeHost, Fault, Rig, fault::skeleton_init, golden, run_script},
 };
 
@@ -93,6 +93,104 @@ fn events_function_call_points_at_the_call_and_shares_the_exit_clock() {
 	assert_eq!(t(exit), t(exit - 1));
 	assert_eq!(events[exit + 1]["kind"], "CmdEnd", "the call ends just after");
 	assert!(t(exit + 1) > t(exit), "the call's CmdEnd reads the clock");
+}
+
+/// bash's `command_not_found_handle` runs in the command's fork as a
+/// function call, not as a command: the fork's `Subshell` comes first, then
+/// the call's `FuncEnter` and `FuncExit` (its name and status), with no
+/// command event that names the handler; a restored shell runs it the same
+/// way. `$1` is the missing command's name, as in bash 5.3.
+#[test]
+fn events_not_found_handler_is_a_call_in_the_fork() {
+	let src =
+		&b"command_not_found_handle() { echo \"h $1\"; return 3; }\nnosuch_x a\necho st:$?\n"[..];
+	for fault in [Fault::None, Fault::Snapshot { every: 1 }, Fault::Snapshot { every: 7 }] {
+		let mut rig = Rig::new(FakeHost::new(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(src), fault), 0, "{fault:?}");
+		assert_eq!(rig.host.stdout.bytes(), b"h nosuch_x\nst:3\n", "{fault:?}");
+		if fault != Fault::None {
+			continue;
+		}
+		let events = &rig.host.events;
+		let kinds: Vec<&str> = events
+			.iter()
+			.filter_map(|e| e["kind"].as_str())
+			.filter(|k| matches!(*k, "Subshell" | "FuncEnter" | "FuncExit"))
+			.collect();
+		assert_eq!(kinds, ["Subshell", "FuncEnter", "FuncExit"]);
+		let exit = events
+			.iter()
+			.find(|e| e["kind"] == "FuncExit")
+			.expect("the call's FuncExit");
+		assert_eq!(exit["data"]["name"], "command_not_found_handle");
+		assert_eq!(exit["data"]["status"], 3);
+		let fork = events
+			.iter()
+			.position(|e| e["kind"] == "Subshell")
+			.expect("the handler's fork");
+		let named = events[fork..]
+			.iter()
+			.filter(|e| e["kind"] == "CmdExpanded")
+			.find(|e| e["data"]["argv"][0] == "command_not_found_handle");
+		assert!(named.is_none(), "the handler ran as a command: {named:?}");
+	}
+}
+
+/// Run `src` as zsh (with snapshots too: the same output); the events of
+/// the run without faults.
+fn zsh_events(src: &[u8], stdout: &[u8]) -> Vec<Value> {
+	let mut events = Vec::new();
+	for fault in [Fault::None, Fault::Snapshot { every: 1 }, Fault::Snapshot { every: 7 }] {
+		let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new(), init);
+		assert_eq!(rig.run(Script::command(src.to_vec()), fault), 0, "{fault:?}");
+		assert_eq!(rig.host.stdout.bytes(), stdout, "{fault:?}");
+		if fault == Fault::None {
+			events = rig.host.events.clone();
+		}
+	}
+	events
+}
+
+/// The `FuncEnter`s and `FuncExit`s of `events`, with their names (and
+/// the `FuncExit`s' statuses).
+fn calls(events: &[Value]) -> Vec<(String, String, Value)> {
+	events
+		.iter()
+		.filter(|e| matches!(e["kind"].as_str(), Some("FuncEnter" | "FuncExit")))
+		.map(|e| {
+			let kind = e["kind"].as_str().unwrap_or_default().to_owned();
+			let name = e["data"]["name"].as_str().unwrap_or_default().to_owned();
+			(kind, name, e["data"]["status"].clone())
+		})
+		.collect()
+}
+
+/// A zsh user math function (`functions -M`) runs in the current shell for
+/// the arithmetic that calls it, not as a command: its `FuncEnter` pairs
+/// with a `FuncExit`, with the function's status. zsh 5.9 prints 6: the
+/// value is `return`'s.
+#[test]
+fn events_math_function_call_exits() {
+	let src = b"m() { (( $1 * 2 )); return 5 }\nfunctions -M m 1 1\nprint $(( m(3) + 1 ))\n";
+	let events = zsh_events(src, b"6\n");
+	assert_eq!(calls(&events), [
+		("FuncEnter".to_owned(), "m".to_owned(), Value::Null),
+		("FuncExit".to_owned(), "m".to_owned(), Value::from(5)),
+	]);
+}
+
+/// A zsh trap function (`TRAPZERR`) is called directly (zsh `dotrapargs`),
+/// not as a command: its `FuncEnter` pairs with a `FuncExit`, with the
+/// function's status. zsh 5.9 prints `z` then `st:1`.
+#[test]
+fn events_trap_function_call_exits() {
+	let src = b"TRAPZERR() { print z; }\nfalse\nprint st:$?\n";
+	let events = zsh_events(src, b"z\nst:1\n");
+	assert_eq!(calls(&events), [
+		("FuncEnter".to_owned(), "TRAPZERR".to_owned(), Value::Null),
+		("FuncExit".to_owned(), "TRAPZERR".to_owned(), Value::from(0)),
+	]);
 }
 
 /// A function body is a unit of its own: it is announced when the function

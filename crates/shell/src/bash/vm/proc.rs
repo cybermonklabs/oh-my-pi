@@ -506,8 +506,10 @@ pub struct VprocZsh {
 	/// zsh `exit_pending`: `exit N` ran inside a function: `(N, the call
 	/// depth then)` (zsh `exit_val`, `exit_level`). The functions return one
 	/// by one down from that depth (their `always` lists and `EXIT` traps
-	/// run; a call those lists make runs to its end), then the shell exits
-	/// with N.
+	/// run; a call those lists make runs to its end, and its caller returns
+	/// in turn when the call was as deep as the `exit`), then the shell
+	/// exits with N. A fork keeps it with status 0, its depth counted from
+	/// the fork ([`crate::bash::vm::zsh::zexit::fork`]).
 	pub exit_pending:       Option<(i32, u32)>,
 	/// The diagnostic site a subshell of zsh code inherits (zsh forks keep
 	/// `scriptname`): its parent's script name and the script line its
@@ -545,6 +547,42 @@ pub struct VprocZsh {
 	/// [`Self::exit_pending`] once the functions have returned).
 	#[serde(default)]
 	pub exit_from_function: bool,
+	/// zsh `exit_val` while the shell exits and its hooks have not started
+	/// (`shell_exiting == -1`, [`crate::bash::vm::zsh::zexit::mark`]): the
+	/// status it leaves with, which an `exit` in the `EXIT` trap changes
+	/// while `$?` keeps the trap's; also `realexit`'s status when `errexit`
+	/// ends the shell with an `exit` pending. `None`: the shell is not
+	/// exiting, or the hooks hold it ([`crate::bash::vm::zsh::zexit::ZExit`]).
+	/// A fork made while the shell exits starts with 0 (zsh `entersubsh`).
+	#[serde(default)]
+	pub exit_val:           Option<i32>,
+	/// zsh's error (`errflag`) that a bad argument of `exit`, `bye` or
+	/// `logout` set inside a function, while the functions return for the
+	/// pending `exit`: their `EXIT` traps do not run (`dotrapargs` returns
+	/// while it is set) until `zexit` clears it for the shell's own. An
+	/// always-list runs with it cleared (zsh `exectry`; the try record keeps
+	/// it, [`LoopKind::Try`]).
+	#[serde(default)]
+	pub exit_error:         bool,
+	/// zsh's error (`errflag`) beside `retflag` after a `return` with a bad
+	/// argument: set by the builtin, taken when the return starts. An
+	/// always-list in the way runs with `TRY_BLOCK_ERROR` 1, and the return
+	/// goes on after it; with the error left, the caller's command line is
+	/// abandoned too.
+	#[serde(default)]
+	pub return_error:       bool,
+	/// zsh's `exiting` of the list a `-c` string or a fork runs (`execlist`
+	/// with `exiting` set) cleared: a DEBUG trap that ran at one of its list
+	/// markers wrote `donetrap` over it (exec.c:1383, 1538), and it was 0.
+	/// At the list's end the `EXIT` trap is then neither run nor dropped
+	/// (exec.c:1597): an error leaves it to `zexit`, and a fork whose
+	/// commands run out leaves (`_realexit`) without it.
+	#[serde(default)]
+	pub not_exiting:        bool,
+	/// zsh's `try_errflag` outside any always-list (`TRY_BLOCK_ERROR`): -1
+	/// (`None`) until assigned there.
+	#[serde(default)]
+	pub try_errflag:        Option<i64>,
 	/// zsh's `lastmathval`: the value of the last arithmetic evaluation,
 	/// which a user math function returns (zsh `callmathfunc`).
 	#[serde(default)]
@@ -609,6 +647,11 @@ impl VprocZsh {
 			&& self.curses.is_none()
 			&& self.zexit.is_none()
 			&& !self.exit_from_function
+			&& self.exit_val.is_none()
+			&& !self.exit_error
+			&& !self.return_error
+			&& !self.not_exiting
+			&& self.try_errflag.is_none()
 			&& self.last_math.is_none()
 			&& self.glob_hook.is_none()
 			&& !self.in_place
@@ -690,8 +733,9 @@ impl Vproc {
 }
 
 /// A set of trap keys ([`Vproc::own_traps`]): the pseudo-signals and the
-/// signals; and whether the vproc's trap strings are still to reset
-/// ([`Self::reset_pending`]).
+/// signals; whether the vproc's trap strings are still to reset
+/// ([`Self::reset_pending`]); and whether a zsh fork dropped its `EXIT`
+/// trap ([`Self::exit_cleared`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnTraps {
 	pseudo:  u8,
@@ -702,6 +746,8 @@ pub struct OwnTraps {
 impl OwnTraps {
 	/// The empty set.
 	pub const EMPTY: Self = Self { pseudo: 0, reset: false, signals: SigSet::EMPTY };
+	/// [`Self::exit_cleared`], a bit of `pseudo` no trap key uses.
+	const EXIT_CLEARED: u8 = 16;
 
 	const fn bit(key: crate::bash::store::TrapKey) -> u8 {
 		use crate::bash::store::TrapKey;
@@ -712,6 +758,26 @@ impl OwnTraps {
 			TrapKey::Return => 8,
 			TrapKey::Signal(_) => 0,
 		}
+	}
+
+	/// zsh `execcmd_fork`'s child (a `( … )`, `&` job, pipeline stage or
+	/// coproc, the not-found handler's fork) clears `sigtrapped[SIGEXIT]`
+	/// (exec.c:2812) without unsetting the trap: a `TRAPEXIT` function it
+	/// inherited stays defined, and counts for `nsigtrapped`, but is not its
+	/// `EXIT` trap, nor is a stage's inherited `EXIT` string; a fork it makes
+	/// has none either ([`crate::bash::vm::builtins::trap::exit_func_cleared`]).
+	pub const fn exit_cleared(self) -> bool {
+		self.pseudo & Self::EXIT_CLEARED != 0
+	}
+
+	/// The set with [`Self::exit_cleared`] set to `on`.
+	pub const fn with_exit_cleared(self, on: bool) -> Self {
+		let pseudo = if on {
+			self.pseudo | Self::EXIT_CLEARED
+		} else {
+			self.pseudo & !Self::EXIT_CLEARED
+		};
+		Self { pseudo, ..self }
 	}
 
 	/// Whether `key` is in the set.
@@ -2374,8 +2440,9 @@ impl FrameFlags {
 	/// DEBUG trap action started (or one such substitution started), as
 	/// bash's and zsh's, so a trap that substitutes does not run itself again
 	/// without end (a subshell it starts runs the trap again, as bash's
-	/// does); and a host callout's subshell ([`Run::callout`]), which stands
-	/// for an external program.
+	/// does); any zsh fork made while a trap action runs, or made by such a
+	/// fork (zsh's `intrap`, `exec::zsh_in_trap`); and a host callout's
+	/// subshell ([`Run::callout`]), which stands for an external program.
 	#[must_use]
 	pub const fn no_debug_trap(self) -> bool {
 		self.0 & Self::NO_DEBUG_TRAP != 0
@@ -2425,6 +2492,134 @@ impl FrameFlags {
 	}
 }
 
+/// The failure checks a frame skips ([`Frame::err`]), in one byte. `done`:
+/// a failing nested command already ran the ERR trap (zsh `donetrap`);
+/// each command starts without. zsh's `this_noerrexit` (`noerrexit`) is a
+/// global that `execlist` clears as each list starts, here per frame: a
+/// compound command that ends (`execif`, `execcursh`, the loops, …) and a
+/// `!` pipeline that ends its list set it; a list start clears it in the
+/// frames it reaches, down to the innermost trap frame (every trap action
+/// puts it back, `execsave`); a frame that ends hands it to the one below.
+/// `cleared` records such a clear by a list of a frame above (a
+/// function's, an `eval`'s) since the frame's current pipeline started
+/// (its own list's start, a `&&` or `||`): zsh sets `this_noerrexit` for a
+/// final `!` pipeline before it runs it, so a list the pipeline runs
+/// clears it again. `xtrerr_closed`, on a child's base frame only: zsh's
+/// trace output is closed in the process. The owed checks ([`Owed`]):
+/// those of a zsh list's last pipeline, which wait for the list's DEBUG
+/// trap at its end marker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrFlags(u8);
+
+impl ErrFlags {
+	const CLEARED: u8 = 4;
+	const DONE: u8 = 1;
+	const NOERREXIT: u8 = 2;
+	/// No flag set.
+	pub const NONE: Self = Self(0);
+	const OWED: u8 = Self::OWED_ERR | Self::OWED_EXIT | Self::OWED_RETURN;
+	const OWED_ERR: u8 = 16;
+	const OWED_EXIT: u8 = 32;
+	const OWED_RETURN: u8 = 64;
+	const XTRERR_CLOSED: u8 = 8;
+
+	/// bash's ERR trap ran; zsh's `donetrap`.
+	#[must_use]
+	pub const fn done(self) -> bool {
+		self.0 & Self::DONE != 0
+	}
+
+	/// zsh's `this_noerrexit`.
+	#[must_use]
+	pub const fn noerrexit(self) -> bool {
+		self.0 & Self::NOERREXIT != 0
+	}
+
+	/// A list of a frame above cleared the flags since the current pipeline
+	/// started.
+	#[must_use]
+	pub const fn cleared(self) -> bool {
+		self.0 & Self::CLEARED != 0
+	}
+
+	/// Either flag that skips the checks.
+	#[must_use]
+	pub const fn skips(self) -> bool {
+		self.0 & (Self::DONE | Self::NOERREXIT) != 0
+	}
+
+	/// zsh's `xtrerr` is closed: the process was forked for a command run
+	/// under `xtrace` and runs `command_not_found_handler` after `execute`
+	/// closed the trace's copy of standard error (`closem(FDT_XTRACE)`,
+	/// exec.c:731), until a function run as a command puts the trace back
+	/// on standard error (`execshfunc`, exec.c:5485).
+	#[must_use]
+	pub const fn xtrerr_closed(self) -> bool {
+		self.0 & Self::XTRERR_CLOSED != 0
+	}
+
+	/// Sets [`Self::done`].
+	pub const fn set_done(&mut self, on: bool) {
+		self.set(Self::DONE, on);
+	}
+
+	/// Sets [`Self::noerrexit`].
+	pub const fn set_noerrexit(&mut self, on: bool) {
+		self.set(Self::NOERREXIT, on);
+	}
+
+	/// Sets [`Self::cleared`].
+	pub const fn set_cleared(&mut self, on: bool) {
+		self.set(Self::CLEARED, on);
+	}
+
+	/// Sets [`Self::xtrerr_closed`].
+	pub const fn set_xtrerr_closed(&mut self, on: bool) {
+		self.set(Self::XTRERR_CLOSED, on);
+	}
+
+	/// Record the checks `owed` ([`Self::take_owed`]).
+	pub const fn set_owed(&mut self, owed: Owed) {
+		self.set(Self::OWED_ERR, owed.err);
+		self.set(Self::OWED_EXIT, owed.exit);
+		self.set(Self::OWED_RETURN, owed.ret);
+	}
+
+	/// The checks owed, cleared; `None` when none is.
+	pub const fn take_owed(&mut self) -> Option<Owed> {
+		if self.0 & Self::OWED == 0 {
+			return None;
+		}
+		let owed = Owed {
+			err:  self.0 & Self::OWED_ERR != 0,
+			exit: self.0 & Self::OWED_EXIT != 0,
+			ret:  self.0 & Self::OWED_RETURN != 0,
+		};
+		self.0 &= !Self::OWED;
+		Some(owed)
+	}
+
+	const fn set(&mut self, bit: u8, on: bool) {
+		if on {
+			self.0 |= bit;
+		} else {
+			self.0 &= !bit;
+		}
+	}
+}
+
+/// The checks a failed command leaves (zsh `execlist`, exec.c:1553-1578):
+/// the ERR trap (`ZERR`), `ERR_EXIT`, zsh's `ERR_RETURN`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Owed {
+	/// The ERR trap runs.
+	pub err:  bool,
+	/// `set -e` applies (if on once the checks run).
+	pub exit: bool,
+	/// zsh's `ERR_RETURN` applies (if on once the checks run).
+	pub ret:  bool,
+}
+
 /// One activation: a unit, a pc and its loop, case, time and redirection
 /// stacks.
 pub struct Frame {
@@ -2461,8 +2656,10 @@ pub struct Frame {
 	/// zsh: `ERR_EXIT` as it was when the DEBUG trap at this frame's list
 	/// marker ([`Self::debug_pc`]) started, put back when it ends.
 	pub debug_errexit:     bool,
-	/// A failing nested command already ran the ERR trap.
-	pub err_reported:      bool,
+	/// The failure checks the commands left in this frame's list skip
+	/// ([`ErrFlags`]): the ERR trap already run by a nested command; zsh's
+	/// `this_noerrexit`.
+	pub err:               ErrFlags,
 	/// Called (function, `eval`, `source`, subshell) from a context where
 	/// `set -e` is ignored: an `if`/`while`/`until` condition, a `&&`/`||`
 	/// list except its last command, a `!` pipeline.
@@ -2505,7 +2702,7 @@ impl Frame {
 			return_trap_local: false,
 			trace_local: false,
 			debug_errexit: false,
-			err_reported: false,
+			err: ErrFlags::NONE,
 			ignore_errexit: false,
 			flags: FrameFlags(0),
 			fork_line: None,
@@ -2605,22 +2802,27 @@ pub enum LoopKind {
 	/// zsh `{ try-list } always { always-list }`: not a loop (`break` and
 	/// `continue` counts skip it). [`LoopRec::exit`] is the pc of the
 	/// always-list, [`LoopRec::cont`] the pc after it, [`LoopRec::status`]
-	/// the try-list's status once the always-list runs.
+	/// the try-list's status once the always-list runs (zsh `exectry`'s
+	/// `endval`: 1 for an error that left it 0).
 	Try {
 		/// The always-list is running.
 		always:  bool,
-		/// What ended the try-list early: resumed after the always-list.
+		/// What else ended the try-list early (`retflag`, `breaks`, a
+		/// pending `exit`): resumed after the always-list.
 		pending: Option<TryEnd>,
+		/// zsh's `try_errflag` (`TRY_BLOCK_ERROR` in the always-list): 1
+		/// when an error (`errflag`) ended the try-list, else 0. The
+		/// always-list runs with the error cleared; after it the error is
+		/// set again unless this is 0, apart from `pending`.
+		error:   i64,
 	},
 }
 
-/// How a zsh try-list ended early (zsh `exectry`: the `errflag`,
+/// What, beside an error, ended a zsh try-list early (zsh `exectry`: the
 /// `retflag`, `breaks`/`contflag` and pending `exit` it saves around the
 /// always-list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TryEnd {
-	/// An error (`errflag`): `TRY_BLOCK_ERROR` is 1 in the always-list.
-	Error,
 	/// `return n`.
 	Return(i32),
 	/// `break n` / `continue n`: the loop levels still to leave.
@@ -3229,13 +3431,14 @@ pub struct ExecState {
 }
 
 /// How bash runs an `Exec`'s external without a fork of its own
-/// ([`ExecState::no_fork`]): two flags in one byte, which takes the one
-/// byte of padding [`ExecState`] has under its size bound (two `bool`s made
-/// it 8 B larger).
+/// ([`ExecState::no_fork`]), and whether zsh's choice finds files to clean
+/// up: flags in one byte, which takes the one byte of padding
+/// [`ExecState`] has under its size bound (two `bool`s made it 8 B larger).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoFork(u8);
 
 impl NoFork {
+	const ARG_FILES: u8 = 4;
 	const IN_PLACE: u8 = 1;
 	const SUBSHELL_EXEC: u8 = 2;
 
@@ -3267,6 +3470,25 @@ impl NoFork {
 	#[must_use]
 	pub const fn subshell_exec(self) -> bool {
 		self.0 & Self::SUBSHELL_EXEC != 0
+	}
+
+	/// zsh `havefiles` as the command's words leave it: their expansion made
+	/// a process substitution or a `=( )` file, which the shell keeps to
+	/// clean up after the command. Its redirections' come after zsh chooses
+	/// whether to fork (exec.c:3573, 3639), as its prefix assignments'.
+	#[must_use]
+	pub const fn arg_files(self) -> bool {
+		self.0 & Self::ARG_FILES != 0
+	}
+
+	/// These flags with [`Self::arg_files`] set to `on`.
+	#[must_use]
+	pub const fn with_arg_files(self, on: bool) -> Self {
+		if on {
+			Self(self.0 | Self::ARG_FILES)
+		} else {
+			Self(self.0 & !Self::ARG_FILES)
+		}
 	}
 }
 
