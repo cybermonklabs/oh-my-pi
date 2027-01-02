@@ -7873,7 +7873,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					// zsh's last `( … )` runs without `execcmd_fork`.
 					let unforked = info.kind == SpawnKind::Subshell
 						&& vp.mode.dialect() == Dialect::Zsh
-						&& (in_place || super::killed::zsh_unforked(k, cx, vp, op));
+						&& (in_place || (super::killed::zsh_unforked(k, cx, vp, op) && false));
 					let fork = if unforked {
 						ZshFork::Enter
 					} else {
