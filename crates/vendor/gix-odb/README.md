@@ -24,7 +24,13 @@ lock only gains the optional `serde` edges that cargo records for the
   does not ship, and would add crates to `Cargo.lock` for nothing.
 - No optional `document-features` dependency: it adds two crates to
   `Cargo.lock` and only renders the feature list on docs.rs. `[lints.rust]`
-  declares its cfg value so `lib.rs` stays as upstream wrote it.
+  declares its cfg value so that `lib.rs` stays as upstream wrote it, but
+  for the two doc examples under "Local changes".
+- `doctest = false` in `[lib]`, where the package has `doctest = true`:
+  the doc examples include `tests/doctest.rs`, which the package does not
+  ship, so they cannot build here, and `BUILD.bazel` has no
+  `rust_doc_test` for the same reason. This keeps a plain `cargo test`
+  from building them; an explicit `cargo test --doc` overrides it.
 
 ## Local changes
 
@@ -32,7 +38,8 @@ Three changes for an object store of many thousands of packs, as a clone
 that fetches often and repacks rarely has, and a fourth for a reader that
 races a refresh. The second to fourth are marked "Local change" in the
 source; the first is upstream's code as it is.
-`src/store_impls/dynamic/scaling_tests.rs` tests them.
+`src/store_impls/dynamic/scaling_tests.rs` tests them. The fifth keeps two
+doc examples from building.
 
 - `load_index.rs`, `collect_indices_and_mtime_sorted_by_size`: the names of
   the packs in the multi-pack index go into a `HashSet`, because a `Vec`
@@ -57,9 +64,14 @@ source; the first is upstream's code as it is.
   because otherwise an object that another handle's refresh found reads as
   missing. The skip above added orders of events with this miss; the
   published crate has it in others. Upstream has no equivalent.
+- `lib.rs`, the two doc examples ("Write And Read Loose Objects" and
+  "Inspect Headers Without Decoding The Object"): their fences are opened
+  as `ignore`, because they include `tests/doctest.rs`, which the package
+  does not ship, and the workspace's `cargo test --doc --workspace` runs a
+  crate's doc examples even with `doctest = false`.
 
 ## Removing the copy
 
 Drop the directory, its `[patch.crates-io]` entry, its workspace member and
 the gix annotation in `MODULE.bazel` once a gix-odb release that gix can use
-holds every change under "Local changes".
+holds each of the first four changes under "Local changes".

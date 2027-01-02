@@ -22,7 +22,7 @@
 //!
 //! ## Write And Read Loose Objects
 //!
-//! ```
+//! ```ignore
 //! # fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 //! # mod doctest { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doctest.rs")); }
 //! use gix_object::{FindExt, Write};
@@ -39,7 +39,7 @@
 //!
 //! ## Inspect Headers Without Decoding The Object
 //!
-//! ```
+//! ```ignore
 //! # fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 //! # mod doctest { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doctest.rs")); }
 //! use gix_object::Write;
