@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- A rate limit or overload that Anthropic reports inside its stream keeps the response's headers, so the caller and the provider's own retry wait the time the server states. An overload that arrives before anything was shown keeps its 529 status instead of reading as a cut stream. The slow-lane hook also hears of such a rate limit or overload after a block that showed nothing (an ignored or fallback block); once text or a tool call has streamed, neither is sent again.
 - A rate limit that Anthropic reports inside its stream goes back to the caller after one request. Before, the adapter sent the whole request again up to ten times within a minute, against the same limit, when no other model could take the turn.
 - `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.
 - `OPENAI_BASE_URL` replaces `https://api.openai.com/v1` on every request of a built-in `openai` model (chat, the Codex socket opened at startup, embeddings, transcription, speech, images, judgments); before, these requests sent the key and the prompt to OpenAI.
