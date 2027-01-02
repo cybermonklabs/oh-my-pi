@@ -127,7 +127,7 @@ pub(crate) fn windows_spelling(path: &[u8], cwd: &[u8]) -> BString {
 /// search (`probe::candidates`) and `probe::absolute_on` read it: `cd /c/x`
 /// reaches drive `C:`, not `/c/x` on the working directory's drive.
 fn cd_spelling(path: &[u8], cwd: &[u8]) -> BString {
-	match crate::bash::fs::msys_drive_path(path) {
+	match crate::bash::fs::msys_drive_path(path).filter(|_| false) {
 		Some(drive) => windows_spelling(&drive, cwd),
 		None => windows_spelling(path, cwd),
 	}
