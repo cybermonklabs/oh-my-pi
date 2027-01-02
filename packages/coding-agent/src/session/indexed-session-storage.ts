@@ -16,6 +16,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 	SessionWriteConflictError,
+	SessionWriteRefusalsError,
 	sessionTextLines,
 	type SessionLine,
 	type SessionStorage,
@@ -23,6 +24,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type SessionWriteRefusal,
 	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
@@ -1049,7 +1051,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
 	 * and the failure counts only against its own paths (see {@link #drainErrors}).
 	 */
-	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
+	#unconfirmedFailure: { error: Error; path: string; reportedTo: Set<string> } | undefined;
+	/**
+	 * The keys a failure was recorded under, in the order recorded, for a caller that catches it from a drain of
+	 * ANOTHER path (the store-wide hint of {@link drain}): the caller then names the session that was refused, not
+	 * the one that happened to drain ({@link refusalPath}). One error object can refuse several paths' writes (a
+	 * driver that reuses one). Weak, so an error nobody holds any more is forgotten with it.
+	 */
+	readonly #refusalPaths = new WeakMap<Error, string[]>();
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1478,10 +1487,21 @@ export class IndexedSessionStorage implements SessionStorage {
 					...this.#asyncWriteTail.values(),
 				]);
 			}
-			const first = this.#drainErrors.values().next().value;
+			// EVERY failure, not the first: the record is cleared here, so one thrown and the rest dropped would leave
+			// a refusal no later drain could report and no caller could name. One failure throws as itself, so a
+			// caller reading its class (a lease loss, a conflict) still sees it.
+			const failures: SessionWriteRefusal[] = Array.from(this.#drainErrors, ([key, error]) => ({
+				path: key,
+				error,
+			}));
+			const hint = this.#unconfirmedFailure;
+			// The hint once more, unless its own path's drain already reported it to that session.
+			if (hint && !hint.reportedTo.has(hint.path) && !failures.some(({ error }) => error === hint.error))
+				failures.push({ path: hint.path, error: hint.error });
 			this.#drainErrors.clear();
 			this.#unconfirmedFailure = undefined;
-			if (first) throw first;
+			if (failures.length === 1) throw failures[0].error;
+			if (failures.length > 1) throw new SessionWriteRefusalsError(failures);
 			return;
 		}
 		// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
@@ -1500,6 +1520,20 @@ export class IndexedSessionStorage implements SessionStorage {
 			unconfirmed.reportedTo.add(path);
 			throw unconfirmed.error;
 		}
+	}
+
+	/** {@link SessionStorage.refusalPath}: the key this store recorded `error` under ({@link #refusalPaths}). */
+	refusalPath(error: unknown, drained?: string): string | undefined {
+		const paths = error instanceof Error ? this.#refusalPaths.get(error) : undefined;
+		if (!paths) return undefined;
+		return drained !== undefined && paths.includes(drained) ? drained : paths[0];
+	}
+
+	/** Record that `error` refused a write to `path` ({@link #refusalPaths}). */
+	#recordRefusalPath(error: Error, path: string): void {
+		const paths = this.#refusalPaths.get(error);
+		if (!paths) this.#refusalPaths.set(error, [path]);
+		else if (!paths.includes(path)) paths.push(path);
 	}
 
 	/** {@link SessionStorage.drainSessions}. */
@@ -2767,8 +2801,16 @@ export class IndexedSessionStorage implements SessionStorage {
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
-				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				for (const path of unique) {
+					if (this.#drainErrors.has(path)) continue;
+					this.#drainErrors.set(path, error);
+					// Whoever reports this failure, from whichever drain, can name the key it belongs to.
+					this.#recordRefusalPath(error, path);
+				}
+				if (!this.#unconfirmedFailure && unique.length > 0) {
+					this.#unconfirmedFailure = { error, path: unique[0], reportedTo: new Set() };
+					this.#recordRefusalPath(error, unique[0]);
+				}
 			}
 			throw error;
 		});
