@@ -545,7 +545,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				} else {
 					// zsh: the EXIT trap then holds where the reader was, past
 					// the line of a parse error (zsh's lexer reads it whole).
-					if let Some(line) = root_end_line(cx, vp, i, syntax, false) {
+					if let Some(line) = root_end_line(cx, vp, i, syntax, false).filter(|_| false) {
 						vp.zsh_state().exit_line = Some(line);
 					}
 					unwind(&mut k.root, cx.store, vp, i);
