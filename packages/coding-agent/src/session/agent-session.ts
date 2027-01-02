@@ -12922,6 +12922,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Close the turn a kill stopped with `reason`, for a dispose whose drain did not see it settle (the process ended
+	 * first, or a tool ignored the abort past the drain): each tool call still open gets a result saying its outcome is
+	 * unknown, and an aborted assistant record with `reason` ends the turn, as the turn's own end would have. Exit
+	 * recovery then finds nothing unfinished, and reads the turn as stopped, not cut off.
+	 */
+	#recordStoppedTurn(reason: string): void {
+		try {
+			const branch = this.sessionManager.getBranchFromCut();
+			const model = this.model;
+			const stop = createInterruptedTurnAbortMessage(
+				branch,
+				model ? { api: model.api, provider: model.provider, model: model.id } : undefined,
+				{ assumeExit: true },
+			);
+			if (!stop) return;
+			const text =
+				this.#disposeProcessEnd === undefined
+					? "The session closed while this tool call was still running; its outcome is unknown."
+					: "The process ended while this tool call was still running; its outcome is unknown.";
+			for (const result of createInterruptedToolResults(branch)) {
+				this.sessionManager.appendMessage({ ...result, content: [{ type: "text", text }] });
+			}
+			this.sessionManager.appendMessage({ ...stop, errorMessage: reason, timestamp: Date.now() });
+		} catch (error) {
+			logger.warn("Could not record the stop of a killed turn", { error: String(error) });
+		}
+	}
+
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
 		// A process that is ending gets postmortem's 10 s cleanup deadline for this whole teardown: a completed
@@ -13045,18 +13074,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// that is ending by now, also by a signal that joined this disposal, waits for none of it.
 		await this.#settleAsyncDeliveriesInFlight(this.#disposeProcessEnd);
 		let drained = false;
+		// A killed agent's turn gets a long drain, so a tool that ends late still leaves its result and the turn's stop
+		// in the transcript. Nothing else tells this detached session that the process ends (its exit recorder was
+		// cancelled above): a process end cuts the drain short, and the process's cleanup waits for the close.
+		const stoppedTurnReason = options.stoppedTurnReason;
+		const cancelEndWatch =
+			stoppedTurnReason === undefined
+				? undefined
+				: postmortem.register(`agent-session-drain:${this.sessionManager.getSessionId()}`, reason => {
+						this.markProcessEnding(reason);
+						return this.#disposeProcessEnd === undefined ? undefined : this.#disposeCall;
+					});
 		try {
-			await withTimeout(
-				(async () => {
-					await this.agent.waitForIdle();
-					await this.#drainInFlightEventHandlers();
-				})(),
+			const settled = (async () => {
+				await this.agent.waitForIdle();
+				await this.#drainInFlightEventHandlers();
+				return true;
+			})();
+			drained = await withTimeout(
+				stoppedTurnReason === undefined
+					? settled
+					: Promise.race([settled, this.#processEnding.promise.then(() => false)]),
 				options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS,
 				"Timed out waiting for the active agent run to settle during dispose",
 			);
-			drained = true;
+			if (!drained) logger.warn("Active agent run still settling when the process ended during dispose");
 		} catch (error) {
 			logger.warn("Active agent run still settling at dispose deadline", { error: String(error) });
+		} finally {
+			cancelEndWatch?.();
 		}
 		// The agent turn can finish before the native shell's delayed KILL wave.
 		// Keep that wave alive through this session's process teardown, including
@@ -13067,6 +13113,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A transition held here may resume only after the seal below, which drops its writes, so the records its window
 		// accepted are written now. No await separates this from the seal, so no boundary can land after them.
 		if (this.#resetWindowDepth > 0) this.#settleResetWindow();
+		// Also with no await before the seal: the stop of a killed turn the drain did not see settle.
+		if (stoppedTurnReason !== undefined && !drained) this.#recordStoppedTurn(stoppedTurnReason);
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.

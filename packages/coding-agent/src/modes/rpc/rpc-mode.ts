@@ -22,6 +22,7 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { modelPresetsState } from "../../config/model-presets";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
+import { killAgent } from "../../async/job-control";
 import { lspSessionOwners } from "../../lsp/session";
 import {
 	type ExtensionAskDialogQuestion,
@@ -47,6 +48,7 @@ import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "
 import { type BuiltSkillPromptMessage, loadSkillPrompt } from "../../extensibility/skills";
 import { sendOperatorMessage } from "../../registry/agent-chat";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentRegistry } from "../../registry/agent-registry";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -877,8 +879,11 @@ export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
  * Only ids this session reported as running are reachable (see
  * {@link resolveOwnedLiveSubagent}). Returns `false` (a no-op) for unknown,
  * finished, or already-cancelled subagents so hosts can treat cancelling a
- * vanished subagent as success. Rejects when the tombstone cannot be persisted
- * or the abort fails; the subagent is still detached and disposed.
+ * vanished subagent as success. Answers once the subagent has closed, or after
+ * two seconds with the close still going on (a tool that ignores
+ * the abort): it is detached and marked aborted by then, and a later failure of
+ * its close is logged. Rejects when the tombstone cannot be persisted or the
+ * abort fails before the answer; the subagent is still detached and disposed.
  */
 export async function handleRpcCancelSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
@@ -888,20 +893,15 @@ export async function handleRpcCancelSubagent(
 	// its `aborted` tombstone cancels the job that runs it.
 	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
 	if (!ref) return false;
-	// Captured first: the release detaches it from the ref synchronously.
-	const session = ref.session;
-	// Start the release first: it publishes the `aborted` tombstone synchronously,
-	// so the executor cannot accept the run's result (flipping the ref to idle)
-	// while the abort below is still settling. Settle both together so a failed
-	// tombstone write is reported here instead of escaping as an unhandled
-	// rejection while the abort is pending.
-	const [released, aborted] = await Promise.allSettled([
-		AgentLifecycleManager.global().release(subagentId, ref, { tombstone: true }),
-		session?.abort({ reason: USER_INTERRUPT_LABEL }),
-	]);
-	if (released.status === "rejected") throw released.reason;
-	if (aborted.status === "rejected") throw aborted.reason;
-	return released.value;
+	// The kill publishes the `aborted` tombstone in its first step, so the executor cannot accept the run's result
+	// (flipping the ref to idle) while the abort is still settling. The job running the subagent ends cancelled, and its
+	// parent is told the host cancelled it, so a parent that waits for it goes on.
+	const close = await killAgent(AgentLifecycleManager.global(), ref, USER_INTERRUPT_LABEL, {
+		agents: () => AgentRegistry.global().list(),
+		jobs: { by: "the host", tellOwner: true },
+	});
+	if (close.state === "failed") throw close.error;
+	return close.state === "closed" ? close.released : true;
 }
 
 /**

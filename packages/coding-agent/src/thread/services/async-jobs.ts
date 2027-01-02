@@ -474,7 +474,8 @@ function serveManager(
 			manager.publishCompleted(type, label, result, options),
 		publishFailed: (manager, type, label, errorText, options) =>
 			manager.publishFailed(type, label, errorText, options),
-		cancel: (manager, id, filter) => manager.cancel(id, filter),
+		cancel: (manager, id, filter, options) => manager.cancel(id, filter, options),
+		tellOwnerOfCancel: (manager, id) => manager.tellOwnerOfCancel(id),
 		getJob: (manager, id) => {
 			const job = manager.getJob(id);
 			return job ? toJobWire(job) : undefined;

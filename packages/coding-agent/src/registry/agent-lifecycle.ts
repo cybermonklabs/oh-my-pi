@@ -24,7 +24,7 @@
 
 import * as fs from "node:fs/promises";
 import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
-import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { computeOwnerWake } from "../session/owner-wake";
@@ -212,6 +212,8 @@ interface ReopeningAgent {
 interface ReleaseFence {
 	kills: number;
 	removals: number;
+	/** When the dispose of a kill stops waiting for the tool calls its session still runs, at the latest (epoch ms). */
+	drainsUntil?: number;
 }
 
 /** How {@link AgentLifecycleApi.release} ends an agent. */
@@ -710,10 +712,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const fence = this.#releasing.get(ref);
 		if (fence) {
+			const drainLeft = (fence.drainsUntil ?? 0) - Date.now();
 			throw new Error(
 				fence.removals > 0
 					? `Agent "${id}" is being removed and cannot be revived. If a transcript exists, read history://${id}.`
-					: `Agent "${id}" is still shutting down after its kill; retry once it has stopped.`,
+					: drainLeft > 0
+						? `Agent "${id}" is still shutting down after its kill: its transcript waits for the tool calls it still runs, for at most ${formatDuration(drainLeft)} more; retry once it has stopped.`
+						: `Agent "${id}" is still shutting down after its kill; retry once it has stopped.`,
 			);
 		}
 		const park = this.#parks.get(id);
@@ -942,6 +947,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			this.#releasing.set(ref, fence);
 		}
 		fence[kind]++;
+		const drainMs = options?.tombstone ? options.dispose?.drainTimeoutMs : undefined;
+		if (drainMs !== undefined) fence.drainsUntil = Math.max(fence.drainsUntil ?? 0, Date.now() + drainMs);
 		// In the same step as the adoption is dropped below: a run's end that finds no adoption reads the release.
 		const releases = this.#releasesById.get(id) ?? { count: 0 };
 		releases.count++;

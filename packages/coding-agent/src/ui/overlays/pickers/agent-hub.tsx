@@ -38,6 +38,7 @@ import type {
 	TspPickerScope,
 	TspSpan,
 } from "@oh-my-pi/pi-wire";
+import { describeAgentKill, killAgent } from "../../../async/job-control";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import {
 	type AgentActivityKind,
@@ -59,6 +60,7 @@ import {
 	type AgentStatus,
 	MAIN_AGENT_ID,
 } from "../../../registry/agent-hub-types";
+import { USER_INTERRUPT_LABEL } from "../../../session/messages";
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { fuzzyMatch } from "../../../utils/fuzzy";
 import { shortenPath } from "../../../utils/render-utils";
@@ -601,17 +603,31 @@ export function AgentHub<T extends AgentRecordLike>(
 			touch();
 			return;
 		}
-		void (async () => {
-			try {
-				if (ref.status === "running" && ref.session) await ref.session.abort({ reason: "Interrupted by user" });
-				await props.lifecycle().release(ref.id, ref, { tombstone: true });
-			} catch (error) {
+		// The kill's first step detaches the agent and marks it aborted, so its row shows that now; the close goes on
+		// behind. A close that fails, or a tool call of the agent or of its helpers that still runs, is told in the notice.
+		// The job running the agent ends cancelled, and its parent is told the user cancelled it, so a parent that waits
+		// for it goes on.
+		const killing = () =>
+			killAgent(props.lifecycle(), ref, USER_INTERRUPT_LABEL, {
+				agents: () => props.registry.list(),
+				jobs: { by: "the user", tellOwner: true },
+			});
+		void Promise.try(killing).then(
+			close => {
+				if (close.state === "failed" || close.runningTools.length > 0) notice = describeAgentKill(ref.id, close);
+				if (disposed) return;
+				refreshRows();
+				touch();
+			},
+			(error: unknown) => {
 				notice = error instanceof Error ? error.message : String(error);
-			}
-			if (disposed) return;
-			refreshRows();
-			touch();
-		})();
+				if (disposed) return;
+				refreshRows();
+				touch();
+			},
+		);
+		refreshRows();
+		touch();
 	};
 
 	const toggleView = (): void => {

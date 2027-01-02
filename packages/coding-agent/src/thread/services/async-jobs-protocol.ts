@@ -21,6 +21,7 @@ import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
 	type AsyncJobBackgroundOptions,
+	type AsyncJobCancelOptions,
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
@@ -216,7 +217,8 @@ export type AsyncJobManagerProtocol = {
 		],
 		string
 	>;
-	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], boolean>;
+	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, options?: AsyncJobCancelOptions], boolean>;
+	tellOwnerOfCancel: RpcMethod<[id: string], boolean>;
 	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;

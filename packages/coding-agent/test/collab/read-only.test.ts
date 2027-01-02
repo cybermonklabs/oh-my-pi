@@ -88,10 +88,32 @@ describe("collab read-only links", () => {
 		expect(host.participants.find(p => p.name === "writer")?.readOnly).toBeUndefined();
 	});
 
-	it("keeps a remotely killed subagent tombstoned", async () => {
+	it("keeps a remotely killed subagent tombstoned, and ends its job as cancelled by the guest", async () => {
 		const guest = await joinWelcomed(host.link, { name: "writer-kill" });
 		const id = "Remote-Killed-Sub";
 		const registry = AgentRegistry.global();
+		// The parent owns the job that runs the killed subagent.
+		const parentId = "Remote-Kill-Parent";
+		const cancels: unknown[][] = [];
+		const parentSession = {
+			asyncJobManager: {
+				getRunningJobs: () => [{ id, type: "task", agentId: id, ownerId: parentId }],
+				cancel: (...args: unknown[]) => {
+					cancels.push(args);
+					return true;
+				},
+			},
+		} as unknown as AgentSession;
+		const parent = registry.register({
+			id: parentId,
+			displayName: "remote kill parent",
+			kind: "sub",
+			session: parentSession,
+			sessionFile: "/tmp/Remote-Kill-Parent.jsonl",
+			history: { rootSessionId: host.sessionId },
+			status: "running",
+		});
+		defer(() => registry.unregister(parentId, parent));
 		let aborts = 0;
 		const session = {
 			abort: async () => {
@@ -103,6 +125,7 @@ describe("collab read-only links", () => {
 			id,
 			displayName: "remote kill",
 			kind: "sub",
+			parentId,
 			session,
 			sessionFile: "/tmp/Remote-Killed-Sub.jsonl",
 			history: { rootSessionId: host.sessionId },
@@ -120,6 +143,8 @@ describe("collab read-only links", () => {
 		await killed.promise;
 		expect(aborts).toBe(1);
 		expect(registry.get(id)).toMatchObject({ status: "aborted", session: null });
+		// In the kill's first step the parent's job ends, cancelled by the guest, and the parent is to be told.
+		expect(cancels).toEqual([[id, { ownerId: parentId }, { by: "a collab guest", tellOwner: true }]]);
 	});
 
 	it.each(["advisor", "sub"] as const)("gates %s transcripts requested by a view-link guest", async kind => {

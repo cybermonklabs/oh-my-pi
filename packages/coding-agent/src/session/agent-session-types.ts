@@ -81,6 +81,12 @@ export interface AgentSessionDisposeOptions {
 	 */
 	drainTimeoutMs?: number;
 	/**
+	 * The dispose closes a turn a kill stopped with this abort reason. The drain then ends early when the process
+	 * ends, and a transcript the drain did not see settle still records the stop: each tool call still running gets
+	 * a result saying its outcome is unknown, and an aborted assistant record with this reason ends the turn.
+	 */
+	stoppedTurnReason?: string;
+	/**
 	 * Postmortem reason that triggered this dispose (signal/fatal teardown
 	 * paths). When set, the persisted `session_exit` diagnostic records it
 	 * instead of the generic `"dispose"` used for normal programmatic disposal
