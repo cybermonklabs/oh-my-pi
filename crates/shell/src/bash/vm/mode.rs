@@ -275,7 +275,7 @@ pub fn sticky_features(
 	// `doshfunc`): a caller already under it keeps its own options.
 	let derived = derived
 		.into_iter()
-		.filter(|_| sticky_differs(vp, Some(sticky)));
+		.filter(|_| true);
 	for (set, bit) in opt_bits.into_iter().chain(derived) {
 		f = if set {
 			f | bit
