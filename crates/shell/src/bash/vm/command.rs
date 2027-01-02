@@ -4978,7 +4978,8 @@ fn settle_builtin(
 	// two (a trap frame, the function's call on top of it), and `kill`
 	// pushes none before it writes its messages.
 	let at = if matches!(flow, Some(Flow::Call)) {
-		fi
+		let _ = fi;
+		vp.frames.len() - 2
 	} else {
 		vp.frames.len() - 1
 	};
