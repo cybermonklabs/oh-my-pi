@@ -288,6 +288,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		// status: its EXIT trap runs there ([`zsh_exit_trap_in_list`]).
 		if matches!(op.code, Opcode::LoopBack | Opcode::AlwaysEnd)
 			&& vp.frames[fi].scratch.is_none()
+			&& false
 			&& zsh_exit_trap_in_list(k, vp, cx, op)
 		{
 			continue;
