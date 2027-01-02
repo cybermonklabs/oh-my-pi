@@ -96,6 +96,13 @@ pub trait Host {
 	/// snapshot. An error makes the task [`Lost`](crate::bash::Lost) (status
 	/// 137).
 	fn restore_task(&mut self, cmd: &NativeRef, state: &[u8]) -> io::Result<Box<dyn Task>>;
+	/// Go on with the external `pid` another process of the shell started,
+	/// from the bytes its [`ExtProc::checkpoint`] produced at the handoff. An
+	/// error makes the external [`Lost`](crate::bash::Lost). The default
+	/// goes on with none.
+	fn restore_ext(&mut self, _pid: u32, _state: &[u8]) -> io::Result<Box<dyn ExtProc>> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
 	/// Spawn an external program.
 	///
 	/// Reads what it needs from `spec` before returning (the future cannot
@@ -113,6 +120,22 @@ pub trait Host {
 	/// `false` (the engine opens it and the job waits): a host that spawns
 	/// through a real `fork` opts in for the paths of its own filesystem.
 	fn child_opens(&mut self, _path: &BStr) -> bool {
+		false
+	}
+	/// The OS pid of the process of fork `chain[0]` ([`ForkAt::chain`]),
+	/// for a host that gives each fork a process of its own, started now
+	/// when it has none: `$BASHPID` and `$!` name it, and the fork's
+	/// externals are its children. `None` (the default): forks have no
+	/// process of their own, and are known by their virtual pids.
+	fn fork_process(&mut self, _chain: &[Vpid]) -> Option<u32> {
+		None
+	}
+	/// Fork `vpid` ended: the process [`Self::fork_process`] gave it ends.
+	fn fork_ended(&mut self, _vpid: Vpid) {}
+	/// Whether this host gives forks processes of their own
+	/// ([`Self::fork_process`]): a vproc that runs in the root's process (a
+	/// `( … )` zsh runs in place of itself) shows the root's pid then.
+	fn forks_have_processes(&self) -> bool {
 		false
 	}
 	/// Send a signal to an OS process or process group (B10). `None` probes
@@ -176,6 +199,15 @@ pub trait Host {
 	/// [`Shell::restore`](crate::bash::Shell::restore), so a restored shell
 	/// writes to the new process's streams.
 	fn stdio(&mut self, fd: StdFd) -> Option<Box<dyn File>>;
+	/// The `slot`th host object a shell image passed on with its OS handle
+	/// ([`Shell::hand_over`](crate::bash::Shell::hand_over)), as this
+	/// process inherited it; taken once by
+	/// [`Shell::restore`](crate::bash::Shell::restore). `None`: it did not
+	/// come, and the restore loses it. Hosts that adopt no handles keep the
+	/// default.
+	fn passed_fd(&mut self, _slot: u32) -> Option<Box<dyn File>> {
+		None
+	}
 	/// Monotonic clock in ns (`SECONDS`, `time`, event timestamps, budgets).
 	fn now_ns(&self) -> u64;
 	/// Arm a timer that becomes ready once [`Host::now_ns`] reaches `at`
@@ -486,6 +518,22 @@ pub struct SpawnSpec<'a> {
 	/// What the host does with a program the kernel refuses as busy
 	/// (`ETXTBSY`: a process holds it open for writing) ([`OnBusy`]).
 	pub on_busy:     OnBusy,
+	/// The fork whose process starts the external in bash and zsh, for a
+	/// host that gives forks processes of their own
+	/// ([`Host::fork_process`]); `None` for one the shell's own process
+	/// starts (the root's, and what runs in place of it).
+	pub fork:        Option<ForkAt<'a>>,
+}
+
+/// The fork an external belongs to ([`SpawnSpec::fork`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForkAt<'a> {
+	/// The vproc of the external's fork first, then each forked ancestor
+	/// of that vproc, up to the one the root made.
+	pub chain: &'a [Vpid],
+	/// The external ends the fork: bash and zsh `exec` it in place of the
+	/// forked shell, so its process is the fork's.
+	pub exec:  bool,
 }
 
 /// What a host does with a program the kernel refuses to run because a
@@ -681,7 +729,7 @@ pub struct CpuTimes {
 /// Resource usage of exited externals ([`ExtProc::usage`]); a vproc sums
 /// those it waited for and those of its ended descendants (what `time -l`
 /// reports). Counts a host cannot measure stay 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcUsage {
 	/// User CPU time, in nanoseconds.
 	pub user_ns:              u64,
@@ -901,6 +949,13 @@ pub trait ExtProc: Send {
 	/// kit's sweep does). The default does nothing (a host whose processes
 	/// end with the handle).
 	fn release(&mut self) {}
+	/// Bytes from which another process of the shell goes on with this
+	/// process running ([`Host::restore_ext`]), at a handoff to it
+	/// ([`crate::bash::Shell::hand_over`]); `None` (the default) makes the
+	/// external [`Lost`](crate::bash::Lost), and the work stays here.
+	fn checkpoint(&mut self) -> Option<Vec<u8>> {
+		None
+	}
 }
 
 /// Where the writer of a tapped stream is in the script: the pipeline stage

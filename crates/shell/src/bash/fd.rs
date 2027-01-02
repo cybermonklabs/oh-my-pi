@@ -693,6 +693,12 @@ impl FdRef {
 			FdState::Open(_) | FdState::Tagged(_) | FdState::Mem(_)
 		)
 	}
+
+	/// Whether a host reads the object ahead of the shell now: bytes it took
+	/// out are in no descriptor.
+	pub(crate) fn read_ahead_active(&self) -> bool {
+		matches!(*self.0.state.lock(), FdState::Ahead(_))
+	}
 }
 
 /// One pollable fd write that is done only once the chunk it handed off is

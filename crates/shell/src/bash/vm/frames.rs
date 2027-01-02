@@ -43,7 +43,7 @@ use crate::bash::{
 	event::{EventData, EventMask, OriginChain, WaitKey},
 	fd::{FdOrigin, FdRef, FdTable},
 	fs::FileKind,
-	host::{Host, StdFd},
+	host::{Host, OsHandle, StdFd},
 	ids::{CallId, ModeId, RunId, UnitId, Vpid},
 	image::ImageDiff,
 	ir::{
@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 67;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -115,6 +115,9 @@ struct Image {
 	/// The vpids reserved for the stages of background pipeline jobs
 	/// ([`Kernel::stage_vpids`]).
 	stages:      Vec<(Vpid, Vec<Vpid>)>,
+	/// The root's process had ended ([`Kernel::root_left`]): the image is
+	/// of what it left running, which a new process continues.
+	root_left:   bool,
 }
 
 /// The take-in's state, as the image keeps it ([`Image::take_in`]).
@@ -139,6 +142,10 @@ enum FdObjImage {
 	Lost(FdOrigin),
 	/// Closed.
 	Closed,
+	/// A host object of this kind whose OS handle goes with the image to
+	/// the process that continues it, as its `slot`th passed fd
+	/// ([`Shell::hand_over`], [`Host::passed_fd`]).
+	Passed { kind: FileKind, slot: u32 },
 }
 
 /// Numbers the fd and memory objects of an image, once each.
@@ -148,6 +155,9 @@ struct FdImager {
 	by_obj: HashMap<usize, u32>,
 	mems:   Vec<MemImage>,
 	by_mem: HashMap<usize, u32>,
+	/// The OS handles passed with the image, by slot; `None`: host objects
+	/// are lost ([`Kernel::passing`]).
+	pass:   Option<Vec<OsHandle>>,
 }
 
 impl FdImager {
@@ -162,8 +172,29 @@ impl FdImager {
 		});
 		let img = match (mem, h.origin(), h.kind()) {
 			(Some((obj, end)), ..) => FdObjImage::Mem { obj, end },
-			(None, FdOrigin::Std(s), _) => FdObjImage::Std(s),
-			(None, FdOrigin::Host, Some(kind)) => FdObjImage::Host(kind),
+			(None, FdOrigin::Std(s), _) => {
+				// The process that continues the shell reads its own stream
+				// from where this one's descriptor is: at the shell's offset
+				// once a read-ahead is synced.
+				if self.pass.is_some() {
+					let _ = h.os_handle();
+				}
+				FdObjImage::Std(s)
+			},
+			(None, FdOrigin::Host, Some(kind)) => {
+				// Its descriptor as the shell would give it to an external: a
+				// file read ahead is synced first. One the engine reads ahead
+				// of the shell for an external holds bytes no descriptor has.
+				let handle = (!h.read_ahead_active()).then(|| h.os_handle()).flatten();
+				match (self.pass.as_mut(), handle) {
+					(Some(pass), Some(handle)) => {
+						let slot = pass.len() as u32;
+						pass.push(handle);
+						FdObjImage::Passed { kind, slot }
+					},
+					_ => FdObjImage::Host(kind),
+				}
+			},
 			(None, origin @ (FdOrigin::Host | FdOrigin::Mem), _) => FdObjImage::Lost(origin),
 			(None, FdOrigin::Closed, _) => FdObjImage::Closed,
 		};
@@ -171,6 +202,14 @@ impl FdImager {
 		self.objs.push(img);
 		self.by_obj.insert(h.key(), i);
 		i
+	}
+
+	/// Whether fd object `h`, imaged already, goes with the image.
+	fn passed(&self, h: &FdRef) -> bool {
+		self
+			.by_obj
+			.get(&h.key())
+			.is_some_and(|&i| matches!(self.objs[i as usize], FdObjImage::Passed { .. }))
 	}
 
 	/// Index of the memory object with identity `key`.
@@ -200,14 +239,19 @@ struct FdRebuild<'s> {
 impl FdRebuild<'_> {
 	/// Fd object `i`.
 	fn fd(&mut self, host: &mut dyn Host, i: u32) -> FdRef {
-		self.build(i, |s| host.stdio(s))
+		match self.objs.get(i as usize) {
+			Some(&FdObjImage::Passed { slot, .. }) => self.build(i, |_| None, || host.passed_fd(slot)),
+			_ => self.build(i, |s| host.stdio(s), || None),
+		}
 	}
 
-	/// Fd object `i`; a standard stream comes from `stream` (once).
+	/// Fd object `i`; a standard stream comes from `stream` (once), a passed
+	/// host object from `passed`.
 	fn build(
 		&mut self,
 		i: u32,
 		stream: impl FnOnce(StdFd) -> Option<Box<dyn crate::bash::fs::File>>,
+		passed: impl FnOnce() -> Option<Box<dyn crate::bash::fs::File>>,
 	) -> FdRef {
 		let i = i as usize;
 		if let Some(Some(h)) = self.built.get(i) {
@@ -230,6 +274,10 @@ impl FdRebuild<'_> {
 				.and_then(|m| m.end(*end))
 				.map_or_else(|| FdRef::lost(FdOrigin::Mem), FdRef::mem),
 			Some(FdObjImage::Lost(origin)) => FdRef::lost(*origin),
+			Some(FdObjImage::Passed { .. }) => match passed() {
+				Some(f) => FdRef::open(f, FdOrigin::Host),
+				None => FdRef::lost(FdOrigin::Host),
+			},
 			Some(FdObjImage::Closed) | None => FdRef::closed(),
 		};
 		if let Some(slot) = self.built.get_mut(i) {
@@ -238,10 +286,17 @@ impl FdRebuild<'_> {
 		h
 	}
 
-	/// The kind of host object fd object `i` was (lost by the restore).
-	fn host_kind(&self, i: u32) -> Option<FileKind> {
+	/// The kind of host object fd object `i` was, if the restore lost it
+	/// (call after [`Self::fd`] built it).
+	fn lost_kind(&self, i: u32) -> Option<FileKind> {
 		match self.objs.get(i as usize) {
 			Some(FdObjImage::Host(kind)) => Some(*kind),
+			Some(FdObjImage::Passed { kind, .. }) => self
+				.built
+				.get(i as usize)
+				.and_then(Option::as_ref)
+				.is_none_or(|h| !h.is_open())
+				.then_some(*kind),
 			_ => None,
 		}
 	}
@@ -474,7 +529,12 @@ fn scratch_image(
 					report.lost.push(Lost::Task { vpid, native });
 				}
 			},
-			Live::Ext(child) => report.lost.push(Lost::Ext { vpid, pid: child.pid() }),
+			// An external the host can hand on goes on from its checkpoint
+			// in the process that restores the image.
+			Live::Ext(child) => match child.checkpoint() {
+				Some(bytes) => state.checkpoint = Some(bytes.into_boxed_slice()),
+				None => report.lost.push(Lost::Ext { vpid, pid: child.pid() }),
+			},
 			// Fs ops are counted below; a read's deadline and timer start
 			// again (from the restore) when the read retries.
 			Live::Stat(_)
@@ -486,6 +546,7 @@ fn scratch_image(
 			| Live::OpenDir(_)
 			| Live::Dir(_)
 			| Live::Spawn(_)
+			| Live::Sent(_)
 			| Live::Timer(_)
 			| Live::ReadDeadline(_)
 			| Live::ReadTimer(_)
@@ -502,6 +563,9 @@ fn scratch_image(
 	// leaves those running and the snapshot loses them.
 	match &sc.live {
 		live if live.is_idempotent_fs() => report.reissued_fs += 1,
+		// A start a fork's process was asked for: its program may run, and
+		// another process could not take its answer.
+		Live::Sent(_) => report.lost.push(Lost::Start { vpid }),
 		Live::File(file) => report.lost.push(Lost::Pending { vpid, kind: file.kind() }),
 		// The write already handed off bytes, so replay could duplicate them.
 		Live::HistWrite(write) => {
@@ -622,7 +686,7 @@ impl Shell {
 		}
 		let mut procs = Vec::with_capacity(self.procs.len());
 		let mut runs = Vec::new();
-		let mut fds = FdImager::default();
+		let mut fds = FdImager { pass: self.k.passing.take(), ..FdImager::default() };
 		for (p, diff) in self.procs.iter_mut().zip(&mut diffs) {
 			let mut frames = Vec::with_capacity(p.frames.len());
 			for f in &mut p.frames {
@@ -677,19 +741,20 @@ impl Shell {
 					},
 				});
 			}
-			for (fd, h) in p.fds.iter() {
-				if h.origin() == FdOrigin::Host
-					&& let Some(kind) = h.kind()
-				{
-					report.lost.push(Lost::Fd { vpid: p.vpid, fd, kind });
-				}
-			}
 			let slots = p
 				.fds
 				.slots()
 				.iter()
 				.map(|s| s.as_ref().map(|h| fds.fd(h)))
 				.collect();
+			for (fd, h) in p.fds.iter() {
+				if h.origin() == FdOrigin::Host
+					&& let Some(kind) = h.kind()
+					&& !fds.passed(h)
+				{
+					report.lost.push(Lost::Fd { vpid: p.vpid, fd, kind });
+				}
+			}
 			runs.extend(p.runs.iter().map(|r| r.id));
 			let command = match &p.command {
 				Some((unit, node)) => {
@@ -790,12 +855,125 @@ impl Shell {
 			deaths: k.deaths.clone(),
 			held: k.held_notices.clone(),
 			stages: k.stage_vpids.clone(),
+			root_left: k.root_left,
 		};
+		self.k.passing = fds.pass.take();
 		let mut bytes = postcard::to_stdvec(&header).map_err(ExtError::Encode)?;
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
 		cx.store.put_blob(BlobSlot::Frames, &bytes)?;
 		report.bytes = bytes.len();
 		Ok(report)
+	}
+
+	/// [`Self::externalize`] for another process to continue the shell:
+	/// each host object an fd table holds goes with the image as its OS
+	/// handle, at the slot [`Host::passed_fd`] takes it from there, and is
+	/// not reported lost. The handles, by slot, while this shell keeps them
+	/// open. `None`, with nothing written, while a vproc waits for this
+	/// process's host: for a callout's answer or on a task, which the other
+	/// process's host would not have.
+	///
+	/// # Errors
+	///
+	/// As [`Self::externalize`].
+	pub fn hand_over(
+		&mut self,
+		cx: &mut Cx<'_>,
+	) -> Result<Option<(ExternalizeReport, Vec<OsHandle>)>, ExtError> {
+		let results = &self.k.results;
+		let host_bound = !self.k.calls_out.is_empty()
+			|| self.procs.iter().flat_map(|p| &p.frames).any(|f| {
+				f.scratch.as_ref().is_some_and(|sc| {
+					matches!(sc.live, Live::Task(_))
+						|| sc.exec.as_ref().is_some_and(
+							|e| matches!(e.waiting, Some(Awaited::Call(id)) if !results.contains_key(&id)),
+						)
+				})
+			});
+		if host_bound || self.fed_to_shell_code() {
+			return Ok(None);
+		}
+		self.k.passing = Some(Vec::new());
+		let report = self.externalize(cx);
+		let handles = self.k.passing.take().unwrap_or_default();
+		report.map(|report| Some((report, handles)))
+	}
+
+	/// Which of this process's standard streams (in, out, err) an fd table
+	/// holds, or a redirection saved to put back later (`{ …; } >file`),
+	/// the root's excepted once it left ([`Shell::leave`]): the
+	/// process that continues the shell ([`Self::hand_over`]) gets these
+	/// and no other, so that a stream no work holds ends with this process,
+	/// as it ends for the real shell's reader once the shell exited.
+	pub fn std_held(&self) -> [bool; 3] {
+		let mut held = [false; 3];
+		for p in self
+			.procs
+			.iter()
+			.filter(|p| !(self.k.root_left && p.parent.is_none()))
+		{
+			let saved = p
+				.frames
+				.iter()
+				.flat_map(|f| &f.redirs)
+				.flat_map(|r| &r.fds)
+				.filter_map(|s| s.prev.as_ref());
+			for h in p.fds.iter().map(|(_, h)| h).chain(saved) {
+				match h.origin() {
+					FdOrigin::Std(StdFd::Stdin) => held[0] = true,
+					FdOrigin::Std(StdFd::Stdout) => held[1] = true,
+					FdOrigin::Std(StdFd::Stderr) => held[2] = true,
+					_ => {},
+				}
+			}
+		}
+		held
+	}
+
+	/// Whether shell code may still read an engine object a pump feeds to a
+	/// program ([`super::command::fed_inputs`]). The handoff leaves what the
+	/// program did not read in its pipe, and the process that goes on reads
+	/// the object itself, without those bytes. So the work stays here when
+	/// the program's vproc goes on after it ([`super::transparent`]), or
+	/// another vproc that runs shell code holds the object, in its fd table
+	/// or in a redirection saved to put back.
+	fn fed_to_shell_code(&self) -> bool {
+		self.procs.iter().any(|p| {
+			let runs_program = p.frames.iter().any(|f| {
+				f.scratch
+					.as_ref()
+					.is_some_and(|sc| matches!(sc.live, Live::Ext(_)))
+			});
+			let fed = if runs_program {
+				super::command::fed_inputs(&self.k, p)
+			} else {
+				Vec::new()
+			};
+			if fed.is_empty() {
+				return false;
+			}
+			if super::transparent(p, false) != Some(true) {
+				return true;
+			}
+			self.procs.iter().any(|q| {
+				let reads = q.vpid != p.vpid
+					&& !(self.k.root_left && q.parent.is_none())
+					&& super::transparent(q, true).is_none();
+				let saved = q
+					.frames
+					.iter()
+					.flat_map(|f| &f.redirs)
+					.flat_map(|r| &r.fds)
+					.filter_map(|s| s.prev.as_ref());
+				reads
+					&& q
+						.fds
+						.iter()
+						.map(|(_, h)| h)
+						.chain(saved)
+						.any(|h| fed.iter().any(|o| o.same(h)))
+			})
+		})
 	}
 
 	/// Re-attach to a store that holds root state (and possibly a `Frames`
@@ -950,6 +1128,7 @@ impl Shell {
 		k.next_call = img.next_call;
 		k.next_cmd = img.next_cmd;
 		k.paused = img.paused;
+		k.root_left = img.root_left;
 		k.mask = EventMask::from_bits(img.mask);
 		k.ctl.restore_wakes(img.wakes);
 		k.done = img.done.into();
@@ -1035,10 +1214,11 @@ impl Shell {
 			let mut fds = FdTable::default();
 			for (fd, obj) in p.fds.into_iter().enumerate() {
 				if let Some(obj) = obj {
-					if let Some(kind) = objs.host_kind(obj) {
+					let h = objs.fd(cx.host, obj);
+					if let Some(kind) = objs.lost_kind(obj) {
 						report.lost.push(Lost::Fd { vpid, fd: fd as i32, kind });
 					}
-					fds.set(fd as i32, Some(objs.fd(cx.host, obj)));
+					fds.set(fd as i32, Some(h));
 				}
 			}
 			let mut vp = if let Some(f) = p.fields {
@@ -1192,8 +1372,12 @@ impl Shell {
 									},
 									None => report.lost.push(Lost::Task { vpid, native }),
 								},
-								Some(Awaited::Ext { pid }) if ext_live => {
-									report.lost.push(Lost::Ext { vpid, pid });
+								Some(Awaited::Ext { pid }) if ext_live => match state.checkpoint.take() {
+									Some(bytes) => match cx.host.restore_ext(pid, &bytes) {
+										Ok(ext) => live = Live::Ext(ext),
+										Err(_) => report.lost.push(Lost::Ext { vpid, pid }),
+									},
+									None => report.lost.push(Lost::Ext { vpid, pid }),
 								},
 								Some(
 									Awaited::Ext { .. }
@@ -1349,6 +1533,7 @@ impl Shell {
 		self.k.exits_taken = taken;
 		self.taking_in = asks;
 		self.fresh = fresh;
+		self.k.forks = super::ForkLinks::of(&self.procs);
 		Ok(())
 	}
 
@@ -1789,7 +1974,7 @@ mod tests {
 				.collect(),
 			stdio: &mut stdio,
 		};
-		let [r, w, w_again, w2] = ids.map(|i| back.build(i, |_| None));
+		let [r, w, w_again, w2] = ids.map(|i| back.build(i, |_| None, || None));
 		// The rebuild table holds every built fd until restore ends.
 		drop(back);
 		assert!(w.same(&w_again), "shared slots stay shared");

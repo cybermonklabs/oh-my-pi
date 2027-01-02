@@ -113,6 +113,7 @@ mod unix {
 			redirs: None,
 			ctty: None,
 			on_busy: omp_shell::bash::OnBusy::Retry,
+			fork: None,
 		}
 	}
 

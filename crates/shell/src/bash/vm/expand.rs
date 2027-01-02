@@ -2881,12 +2881,21 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// `$!`: the pid of the last asynchronous child, its program's OS pid
 	/// for a job known by it ([`super::proc::Bang`]). While that job is
 	/// still deciding, a recording expansion waits for it
-	/// ([`Stop::Wait`]); one that cannot park sees the virtual pid.
-	pub fn last_bg(&self) -> X<Option<u32>> {
+	/// ([`Stop::Wait`]); one that cannot park sees the virtual pid. A child
+	/// no program decides is known by the pid of its own process, where the
+	/// host gives forks one ([`Kernel::job_process`]).
+	pub fn last_bg(&mut self) -> X<Option<u32>> {
 		let bg = self.vp.last_bg;
 		match bg.vpid() {
 			Some(v) if bg.os().is_none() && self.record && self.k.bang_pending(v) => {
 				Err(Stop::Wait(WaitKey::Proc(v)))
+			},
+			Some(v) if bg.os().is_none() => match self.k.job_process(self.cx.host, self.vp, v) {
+				Some(pid) => {
+					self.vp.last_bg.set_os(pid);
+					Ok(Some(pid))
+				},
+				None => Ok(bg.pid()),
 			},
 			_ => Ok(bg.pid()),
 		}
@@ -3620,9 +3629,10 @@ fn dynamic_compute(
 		b"BASH_ALIASES" => DynVal::Assoc(hash_table(k, cx, vp, crate::bash::store::Table::Alias)?),
 		b"DIRSTACK" => DynVal::List(super::builtins::dirstack::dirstack_value(cx.store, vp)?),
 		// bash: the shell's own process outside a subshell, `$$`; a
-		// subshell's own (here its vpid). A nested in-engine shell's `$$` is
-		// its vpid already. While a command's redirections are expanded in
-		// its child ([`Kernel::redirs_child_pid`]), the child's.
+		// subshell's own (its process's pid where the host gives it one,
+		// [`Kernel::fork_pid`], else its vpid). A nested in-engine shell's
+		// `$$` is its vpid already. While a command's redirections are
+		// expanded in its child ([`Kernel::redirs_child_pid`]), the child's.
 		b"BASHPID" => DynVal::Str(match (k.redirs_child_pid, vp.parent) {
 			(Some(pid), _) => BString::from(pid.0.format_into(&mut NumBuffer::new())),
 			(None, None) => match state::record(
@@ -3633,7 +3643,10 @@ fn dynamic_compute(
 				Some(crate::bash::store::Record::Misc(v)) => v.clone(),
 				_ => BString::from(k.shell_pid.format_into(&mut NumBuffer::new())),
 			},
-			(None, Some(_)) => BString::from(vp.vpid.0.format_into(&mut NumBuffer::new())),
+			(None, Some(_)) => {
+				let pid = k.fork_pid(cx.host, vp.vpid).unwrap_or(vp.vpid.0);
+				BString::from(pid.format_into(&mut NumBuffer::new()))
+			},
 		}),
 		b"BASH_SUBSHELL" => {
 			DynVal::Str(BString::from(super::subshell_depth(vp).format_into(&mut NumBuffer::new())))
