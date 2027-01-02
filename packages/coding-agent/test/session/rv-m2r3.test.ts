@@ -793,7 +793,8 @@ function reference(head: string): { id: string | undefined } | undefined {
 		return { id: undefined };
 	}
 	const id = entry.id;
-	if (id === "" || id.length > 255 || id.includes("\0") || !id.isWellFormed()) return { id: undefined };
+	if (id === "" || id.length > 255 || id.includes("\0") || !id.isWellFormed() || /^\s|\s$/.test(id))
+		return { id: undefined };
 	return { id: id.replace(/[A-Z]/g, ch => ch.toLowerCase()) };
 }
 
