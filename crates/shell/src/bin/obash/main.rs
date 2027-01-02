@@ -45,6 +45,12 @@
 //! process to read, and its shell does not inherit the variable. The shell
 //! runs as without it.
 //!
+//! Built with that feature and run with `PI_SHELL_INPUT_LIMIT=BYTES`, obash's
+//! engine keeps at most `BYTES` in one read (`EngineConfig::input_limit`;
+//! `0` keeps the default), so a test passes the limit with a few hundred KiB
+//! of input; its shell does not inherit the variable either. The product
+//! obash, built without the feature, ignores the variable.
+//!
 //! The entry point is C's `main` (`#![no_main]`): std's runtime setup sets
 //! `SIGPIPE` to ignored before a Rust `main`, while bash keeps the
 //! disposition it was started with (a pipeline stage killed by `SIGPIPE`
@@ -258,6 +264,20 @@ fn obash() -> i32 {
 			eprintln!("obash: {}: {err}", std::path::Path::new(&path).display());
 			return 2;
 		}
+	}
+	#[cfg(feature = "test-support")]
+	if let Some(limit) = std::env::var_os(omp_shell::process::INPUT_LIMIT_ENV) {
+		// SAFETY: obash has started no thread yet.
+		unsafe { std::env::remove_var(omp_shell::process::INPUT_LIMIT_ENV) };
+		let Some(limit) = limit.to_str().and_then(|s| s.parse::<usize>().ok()) else {
+			eprintln!(
+				"obash: {}: not a byte count: {}",
+				omp_shell::process::INPUT_LIMIT_ENV,
+				limit.display()
+			);
+			return 2;
+		};
+		omp_shell::process::TEST_INPUT_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
 	}
 	#[cfg(feature = "alloc-stats")]
 	let _alloc_stats = alloc_stats::Report::from_env();
