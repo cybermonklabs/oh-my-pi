@@ -341,6 +341,22 @@ export interface SessionStorageBackend {
 	 * `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	/**
+	 * Reject a rename of `src` to `dst` that this backend refuses whatever
+	 * either path holds; resolve when it refuses none, and return no promise
+	 * when it has nothing to compare. {@link IndexedSessionStorage}'s `rename`
+	 * and `renameNoReplace` call it for two different paths in the rename's
+	 * own backend operation, before {@link move}: the index changes in the
+	 * paths' turn as for any rename, so a later write, synchronous or not,
+	 * keeps its place behind the rename, and a refusal takes that change back
+	 * as a move that never ran, so it changes nothing. Where the index has no
+	 * `src`, or `renameNoReplace` finds `dst`, they call it before they reject
+	 * with `ENOENT` or `EEXIST`, so its refusal comes first. Optional: a
+	 * backend without it refuses no such rename. The SQL backend refuses, on
+	 * PostgreSQL, two paths that compare equal under a nondeterministic
+	 * collation of a `path` column (`SessionRenameCollationError`).
+	 */
+	refuseRename?(src: string, dst: string): Promise<void> | undefined;
 	/** See {@link SessionStorage.idLookupFallback}. */
 	readonly idLookupFallback?: SessionStorage["idLookupFallback"];
 	/**
@@ -2795,31 +2811,63 @@ export class IndexedSessionStorage implements SessionStorage {
 			await reservation.turn;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			const entry = this.#index.get(src);
-			if (!entry) throw enoent(src);
+			if (!entry) {
+				await this.#refusal(src, dst);
+				throw enoent(src);
+			}
 			if (src === dst) {
 				await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
 				return;
 			}
 			const dstPrevious = this.#index.get(dst);
-			if (noReplace && dstPrevious) throw eexist(dst);
+			if (noReplace && dstPrevious) {
+				await this.#refusal(src, dst);
+				throw eexist(dst);
+			}
 			this.#index.delete(src);
 			this.#index.set(dst, { ...entry });
 			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
 			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			// The backend's refusal runs in this rename's own operation, before the move: the index changed in the
+			// paths' turn, as for any rename, so a write called after the rename stays behind it, synchronous or not.
+			let refused = false;
 			try {
-				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
-					trackDrain: false,
-				});
+				await this.#enqueuePaths(
+					[src, dst],
+					async () => {
+						const refusal = this.#backend.refuseRename?.(src, dst);
+						if (refusal) {
+							try {
+								await refusal;
+							} catch (err) {
+								refused = true;
+								throw err;
+							}
+						}
+						return this.#backend.move(src, dst, entry.mtimeMs, noReplace);
+					},
+					{ trackDrain: false },
+				);
 				this.#dropFrame(src, entry.mtimeMs);
 				this.#dropFrame(dst, entry.mtimeMs);
 			} catch (err) {
-				this.#failFrame(src, entry.mtimeMs);
-				this.#failFrame(dst, entry.mtimeMs);
+				// A refused move never ran, so each path's entry before it stands as it was, confirmed.
+				this.#failFrame(src, entry.mtimeMs, refused);
+				this.#failFrame(dst, entry.mtimeMs, refused);
 				throw toError(err);
 			}
 		} finally {
 			reservation.release();
 		}
+	}
+
+	/**
+	 * Await the backend's refusal of a rename of `src` to `dst`, where it has
+	 * one ({@link SessionStorageBackend.refuseRename}).
+	 */
+	async #refusal(src: string, dst: string): Promise<void> {
+		const refusal = src === dst ? undefined : this.#backend.refuseRename?.(src, dst);
+		if (refusal) await refusal;
 	}
 
 	async unlink(path: string): Promise<void> {
@@ -3167,14 +3215,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * bookkeeping) or our own optimistic entry still restores. Rebased
 	 * chains stay exact: the oldest live frame's previous is always
 	 * durable state. A failed removal may have deleted part of the path
-	 * before it failed, so the entry it hands on is marked unconfirmed.
+	 * before it failed, so the entry it hands on is marked unconfirmed, but
+	 * not when `unpublished`: an op that never reached the backend (a rename
+	 * its backend refused before the move) changed nothing of the path.
 	 */
-	#failFrame(path: string, mtimeMs: number): void {
+	#failFrame(path: string, mtimeMs: number, unpublished = false): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
 		if (!dropped) return;
 		const { frame: failed, next } = dropped;
 		const previous =
-			failed.removal && failed.previous ? { ...failed.previous, unconfirmed: true as const } : failed.previous;
+			!unpublished && failed.removal && failed.previous
+				? { ...failed.previous, unconfirmed: true as const }
+				: failed.previous;
 		if (next === undefined) {
 			const current = this.#index.get(path);
 			if (current === undefined || current.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
