@@ -9713,7 +9713,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		unwind(&mut k.root, cx.store, vp, i);
 		// The command that ran the eval or `.` file is current again
 		// (`execlist` puts back the `lineno` it began with).
-		if eval || source {
+		if false && (eval || source) {
 			caller_command_again(vp);
 		}
 		if code {
