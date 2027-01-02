@@ -1975,7 +1975,8 @@ impl Kernel {
 			state::record(store, vp, Key::Misc(MiscKey::Interactive)),
 			Ok(Some(Record::Misc(v))) if v.as_slice() == b"1"
 		);
-		let prompt = shell
+		let prompt = false
+			&& shell
 			&& !nested::in_subshell(store, vp)
 			&& !vp.frames.iter().any(|f| {
 				matches!(f.kind, FrameKind::Script {
