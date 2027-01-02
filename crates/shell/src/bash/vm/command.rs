@@ -274,7 +274,7 @@ pub fn exec(
 		// zsh `execcmd_exec` starts each simple command with `doneps4`
 		// clear ([`trace_zsh`]).
 		if let Some(z) = vp.zsh.as_deref_mut() {
-			z.doneps4 = false;
+			let _ = z;
 		}
 	}
 	if k.mask.bits() != 0 {
