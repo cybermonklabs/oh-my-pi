@@ -27,13 +27,50 @@ function alive(pid: number): boolean {
 	}
 }
 
-/** Polls real OS process state (a kill or spawn has no event to await), bounded at ~3s. */
+/** When a case's waits give up: set as the case starts, short of its timeout, so a wait names what failed. */
+let rowDeadline = Number.POSITIVE_INFINITY;
+
+/** Polls real OS process state (a kill or spawn has no event to await), bounded at ~3s and by the case's deadline. */
 async function waitFor(check: () => boolean, what: string): Promise<void> {
-	for (let i = 0; i < 300; i++) {
+	for (let i = 0; i < 300 && performance.now() < rowDeadline; i++) {
 		if (check()) return;
 		await Bun.sleep(10);
 	}
 	throw new Error(`Timed out waiting for ${what}`);
+}
+
+/** A loop of `inEngineLoop`: its body, the command that starts it with `&`, and the bytes of its marks so far. */
+interface Loop {
+	body: string;
+	command: string;
+	count: () => number;
+}
+
+/** What a case saw happen to a Shell (`watchShells`). */
+interface ShellSeen {
+	/** Calls of its `close`. */
+	closes: number;
+	/** The marks of the case's loops when a `close` of it resolved: its session was gone then. */
+	marksAtClose?: Map<Loop, number>;
+	/**
+	 * The marks of the case's loops when its engine reported the end of each of its jobs, by token: a job that ended,
+	 * not one lost as its driver was dropped.
+	 */
+	jobEnds: Map<number, Map<Loop, number>>;
+	/** Its counts of live jobs (`liveBackgroundJobCount`, by which the host keeps a released shell) in flight. */
+	counting: number;
+	/** Its counts of live jobs that came back. */
+	counts: number;
+	/** The last count that came back, if it did not fail. */
+	lastCount: number | undefined;
+}
+
+/** A command a Shell ran in a case, and what the case saw of that Shell. */
+interface ShellRun {
+	/** Weak: looking at the shell must not keep alive one the host dropped. */
+	shell: WeakRef<natives.Shell>;
+	command: string;
+	seen: ShellSeen;
 }
 
 describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackground", () => {
@@ -43,6 +80,18 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 	let session: AgentSession | undefined;
 	/** Children a case started, killed after it whatever it asserted. */
 	const spawned: number[] = [];
+	/** The case's clock loop ({@link startClock}), closed after the case. */
+	let clock: { shell: natives.Shell; count: () => number } | undefined;
+	/** Every command a Shell ran in the case ({@link watchShells}). */
+	let runs: ShellRun[] = [];
+	/** Set by {@link holdShells}: the runs since, each holding its Shell. */
+	let holding: { shell: natives.Shell; command: string }[] | undefined;
+	/** The case's loops ({@link inEngineLoop}). */
+	let loops: Loop[] = [];
+	/** Of a case's 30 s timeout, what its waits may take in all ({@link rowDeadline}). */
+	const ROW_MS = 25_000;
+	/** Undoes {@link watchShells}. */
+	let unwatchShells: (() => void) | undefined;
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
@@ -60,16 +109,32 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 				process.kill(pid, "SIGKILL");
 			} catch {}
 		}
-		await session?.dispose();
-		session = undefined;
-		vi.restoreAllMocks();
-		removeSyncWithRetries(tempDir);
+		// No loop of the case makes another step once `go` is gone, also while a disposal hangs.
+		fs.rmSync(path.join(tempDir, "go"), { force: true });
+		try {
+			await session?.dispose();
+		} finally {
+			session = undefined;
+			unwatchShells?.();
+			unwatchShells = undefined;
+			vi.restoreAllMocks();
+			runs = [];
+			holding = undefined;
+			loops = [];
+			await clock?.shell.close();
+			clock = undefined;
+			removeSyncWithRetries(tempDir);
+		}
 	});
 
 	/** An interactive root session with `bash.reapBackground` at `reapBackground` (unset when undefined). */
 	async function createSession(reapBackground: boolean | undefined): Promise<AgentSession> {
+		rowDeadline = performance.now() + ROW_MS;
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-reap-background-${Snowflake.next()}-`));
 		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+		// Before the case watches shells (`watchShells`), so the clock's shell is not among theirs.
+		await startClock();
+		watchShells();
 		({ session } = await createAgentSession({
 			...bareSessionOptions(),
 			cwd: tempDir,
@@ -83,8 +148,12 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		return session;
 	}
 
-	/** Starts `command &` with the real bash tool as agent `ownerId` on `jobs`; returns the job id. */
-	async function startJob(jobs: AsyncJobManagerApi, ownerId: string, command: string): Promise<string> {
+	/** Starts `command &` with the real bash tool as agent `ownerId` on `jobs`; returns the job's id and token. */
+	async function startJob(
+		jobs: AsyncJobManagerApi,
+		ownerId: string,
+		command: string,
+	): Promise<{ id: string; token: number }> {
 		const tool = new BashTool({
 			cwd: tempDir,
 			settings: session!.settings,
@@ -100,12 +169,12 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		const [job] = result.details?.backgroundJobs ?? [];
 		if (!job) throw new Error(`${command} was not published as a job`);
 		expect(jobs.getJob(job.id)?.origin).toBe("shellChild");
-		return job.id;
+		return { id: job.id, token: job.token };
 	}
 
 	/** Starts the external `command &` as agent `ownerId`; returns the child's pid. */
 	async function startChild(jobs: AsyncJobManagerApi, ownerId: string, command: string): Promise<number> {
-		const id = await startJob(jobs, ownerId, command);
+		const { id } = await startJob(jobs, ownerId, command);
 		let pid = 0;
 		await waitFor(() => {
 			const pids = [...(jobs.getJob(id)?.process?.pids() ?? [])];
@@ -156,60 +225,241 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		async (reapBackground, fate) => {
 			const root = await createSession(reapBackground);
 			const jobs = root.asyncJobManager!;
-			const marks = path.join(tempDir, "marks");
-			const count = () => (fs.existsSync(marks) ? fs.readFileSync(marks, "utf8").length : 0);
-			// A bare `sh -c` runs inside omp's embedded shell. The loop ends by itself after about 10 s.
-			const steps = Array.from({ length: 50 }, (_, i) => i).join(" ");
-			await startJob(jobs, MAIN_AGENT_ID, `sh -c 'for i in ${steps}; do echo x >> marks; /bin/sleep 0.2; done'`);
-			await waitFor(() => count() > 0, "the loop's first mark");
+			// A bare `sh -c` runs inside omp's embedded shell; each step of its loop starts a program.
+			const loop = inEngineLoop("marks", "/bin/sleep 0.05");
+			const { token } = await startJob(jobs, MAIN_AGENT_ID, `sh -c "${loop.body}"`);
+			await until(() => loop.count() > 0, "the loop's first mark");
 
 			await root.dispose();
 			// Collection drops a Shell that nothing retains, and the drop ends the work inside it.
-			// The loop marks every 0.2 s of real time, so its progress is sampled over real time.
 			Bun.gc(true);
-			await Bun.sleep(1_500);
+			await clockTicks(SETTLE_TICKS, "for a collection");
 			Bun.gc(true);
-			const settled = count();
-			await Bun.sleep(1_000);
-			if (fate === "keeps") expect(count()).toBeGreaterThan(settled);
-			else expect(count()).toBe(settled);
+			if (fate === "keeps") await expectKept(loop, "after session end");
+			else await expectWorkEnded(loop, token, "after session end");
 		},
 		30_000,
 	);
 
 	/**
-	 * Every Shell that runs a command, with the command, held for the whole case: no collection
-	 * can then end the work in a shell the host dropped, so only a close ends it.
+	 * Watches every Shell of the case from now on: the commands it runs, its closes, the ends of its jobs that its
+	 * engine reports, and its counts of live jobs. Nothing here holds a shell.
 	 */
-	function holdShells(): { shell: natives.Shell; command: string }[] {
-		const held: { shell: natives.Shell; command: string }[] = [];
-		const run = natives.Shell.prototype.run;
-		vi.spyOn(natives.Shell.prototype, "run").mockImplementation(function (this: natives.Shell, options, onChunk) {
-			held.push({ shell: this, command: options.command });
+	function watchShells(): void {
+		runs = [];
+		holding = undefined;
+		const seen = new WeakMap<natives.Shell, ShellSeen>();
+		const seenOf = (shell: natives.Shell): ShellSeen => {
+			let state = seen.get(shell);
+			if (!state) {
+				state = { closes: 0, jobEnds: new Map(), counting: 0, counts: 0, lastCount: undefined };
+				seen.set(shell, state);
+			}
+			return state;
+		};
+		// Plain wrappers, not spies: a spy keeps the `this` of each call, which would hold every shell.
+		const proto = natives.Shell.prototype;
+		const { run, close, onJobEvent, liveBackgroundJobCount } = proto;
+		unwatchShells = () => Object.assign(proto, { run, close, onJobEvent, liveBackgroundJobCount });
+		proto.run = function (this: natives.Shell, options, onChunk) {
+			runs.push({ shell: new WeakRef(this), command: options.command, seen: seenOf(this) });
+			holding?.push({ shell: this, command: options.command });
 			return run.call(this, options, onChunk);
-		});
-		return held;
+		};
+		proto.close = function (this: natives.Shell) {
+			const state = seenOf(this);
+			state.closes++;
+			const closing = close.call(this);
+			void closing.then(
+				() => {
+					state.marksAtClose ??= new Map(loops.map(loop => [loop, loop.count()]));
+				},
+				() => {},
+			);
+			return closing;
+		};
+		proto.onJobEvent = function (this: natives.Shell, callback) {
+			const state = seenOf(this);
+			if (!callback) return onJobEvent.call(this, callback);
+			return onJobEvent.call(this, (error: Error | null, event: natives.ShellJobEvent) => {
+				if (!error && event.kind === "settled" && event.exit && event.exit.kind !== "lost") {
+					state.jobEnds.set(event.token, new Map(loops.map(loop => [loop, loop.count()])));
+				}
+				callback(error, event);
+			});
+		};
+		proto.liveBackgroundJobCount = function (this: natives.Shell) {
+			const state = seenOf(this);
+			state.counting++;
+			const counted = liveBackgroundJobCount.call(this);
+			void counted.then(
+				count => {
+					state.counting--;
+					state.counts++;
+					state.lastCount = count;
+				},
+				() => {
+					state.counting--;
+					state.counts++;
+					state.lastCount = undefined;
+				},
+			);
+			return counted;
+		};
 	}
 
-	/** An in-engine loop (a builtin `sleep`, no program) that marks `name` every 50 ms while the case runs. */
-	function inEngineLoop(name: string): { body: string; command: string; count: () => number } {
-		const go = path.join(tempDir, "go");
-		fs.writeFileSync(go, "");
+	/**
+	 * Holds every Shell that runs a command from now on, with the command, for the whole case: no collection can
+	 * then end the work in a shell the host dropped, so only a close ends it.
+	 */
+	function holdShells(): { shell: natives.Shell; command: string }[] {
+		holding = [];
+		return holding;
+	}
+
+	/**
+	 * A loop that marks `name` every 50 ms while the case runs, with `step` between marks: by default a builtin
+	 * `sleep`, so it runs in the engine alone and holds no program. Its paths are relative to the case's directory,
+	 * where each command of the case runs, so no quoting stands between it and an `sh -c "…"` around it.
+	 */
+	function inEngineLoop(name: string, step = "sleep 0.05"): Loop {
+		fs.writeFileSync(path.join(tempDir, "go"), "");
 		const marks = path.join(tempDir, name);
-		const body = `while [ -e '${go}' ]; do echo x >> '${marks}'; sleep 0.05; done`;
-		return {
+		const body = `while [ -e go ]; do echo x >> ${name}; ${step}; done`;
+		const loop = {
 			body,
 			command: `${body} &`,
 			count: () => (fs.existsSync(marks) ? fs.statSync(marks).size : 0),
 		};
+		loops.push(loop);
+		return loop;
 	}
 
-	/** Whether a loop still marks once a close had time to land. Its marks are real time, so is the sample. */
-	async function stillMarks(count: () => number): Promise<boolean> {
-		await Bun.sleep(300);
-		const settled = count();
-		await Bun.sleep(500);
-		return count() > settled;
+	/** Bytes one mark of an {@link inEngineLoop} adds. */
+	const MARK_BYTES = "x\n".length;
+	/** Clock marks through which a loop that ended must stay quiet: ten of its steps, about 0.5 s unloaded. */
+	const QUIET_TICKS = 10;
+	/**
+	 * Clock marks through which a kept shell must get no close once the host decided to keep it: about 1 s
+	 * unloaded, longer as the engine slows, so a close the host starts up to about 1 s late still lands in it.
+	 */
+	const KEEP_TICKS = 20;
+	/** Clock marks for a collection to land before a loop is judged: about 0.3 s unloaded. */
+	const SETTLE_TICKS = 6;
+
+	/**
+	 * Polls `check` until it holds (a loop's marks are file writes of the engine, with no event to await); past the
+	 * case's deadline, fails naming `phase`.
+	 */
+	async function until(check: () => boolean, phase: string): Promise<void> {
+		while (!check()) {
+			if (performance.now() >= rowDeadline) throw new Error(`Timed out waiting for ${phase}`);
+			await Bun.sleep(10);
+		}
+	}
+
+	/**
+	 * Starts the case's clock: a loop like an {@link inEngineLoop} on a shell of the case's own, which no switch or
+	 * session end touches. It steps in the same engine as the loops a case judges, so a wait counted in its marks
+	 * stretches when load slows the engine down, where a window of real time does not.
+	 */
+	async function startClock(): Promise<void> {
+		const loop = inEngineLoop("clock");
+		clock = { shell: new natives.Shell({ sessionEnv: { PATH: "/usr/bin:/bin", LC_ALL: "C" } }), count: loop.count };
+		await clock.shell.run({ command: loop.command, cwd: tempDir });
+		await until(() => loop.count() > 0, "the clock's first mark");
+	}
+
+	/** Waits until the clock made `ticks` marks. */
+	async function clockTicks(ticks: number, phase: string): Promise<void> {
+		const start = clock!.count();
+		await until(() => clock!.count() - start >= ticks * MARK_BYTES, `${ticks} clock marks ${phase}`);
+	}
+
+	/** The run that started `loop`, with the shell it runs on. */
+	function shellOf(loop: Loop): ShellRun {
+		const started = runs.find(run => run.command.includes(loop.body));
+		if (!started) throw new Error(`No shell ran ${loop.body}`);
+		return started;
+	}
+
+	/** Fails if `loop` has more than `limit` bytes of marks while the clock makes {@link QUIET_TICKS}. */
+	async function expectStopped(loop: Loop, limit: number, phase: string): Promise<void> {
+		const start = clock!.count();
+		await until(() => {
+			if (loop.count() > limit) throw new Error(`${phase}: the loop marked again after it ended`);
+			return clock!.count() - start >= QUIET_TICKS * MARK_BYTES;
+		}, `${QUIET_TICKS} clock marks ${phase}`);
+	}
+
+	/** The bytes of `loop`'s marks in a snapshot a wrapper of {@link watchShells} took as an event came. */
+	function marksIn(snapshot: Map<Loop, number> | undefined, loop: Loop): number {
+		const marks = snapshot?.get(loop);
+		if (marks === undefined) throw new Error(`No marks of ${loop.body} were taken`);
+		return marks;
+	}
+
+	/**
+	 * Fails unless the host closed the shell that runs `loop` and the loop stopped: the close resolved, and the loop
+	 * has since made at most one mark, counted from when the close resolved, while the clock made
+	 * {@link QUIET_TICKS}. A close ends the engine's session and wakes its driver without waiting for it, so a step
+	 * on its way can still mark once; nothing signals the driver's end.
+	 */
+	async function expectClosed(loop: Loop, phase: string): Promise<void> {
+		const { seen } = shellOf(loop);
+		await until(() => seen.marksAtClose !== undefined, `the close of the loop's shell ${phase}`);
+		await expectStopped(loop, marksIn(seen.marksAtClose, loop) + MARK_BYTES, phase);
+	}
+
+	/**
+	 * Fails unless the work of `loop` ended and the loop stopped. Either the engine reported that its job, `token`,
+	 * ended, and the loop has since made no mark; or the close of the loop's shell resolved (a job's end goes
+	 * unreported once its row retired), and the loop has since made at most one mark. Marks count from the event,
+	 * and the clock must make {@link QUIET_TICKS} marks.
+	 */
+	async function expectWorkEnded(loop: Loop, token: number, phase: string): Promise<void> {
+		const { seen } = shellOf(loop);
+		await until(
+			() => seen.jobEnds.has(token) || seen.marksAtClose !== undefined,
+			`the end of the loop's job or the close of its shell ${phase}`,
+		);
+		const ended = seen.jobEnds.get(token);
+		const limit = ended ? marksIn(ended, loop) : marksIn(seen.marksAtClose, loop) + MARK_BYTES;
+		await expectStopped(loop, limit, phase);
+	}
+
+	/**
+	 * Fails unless the host keeps the shell that runs `loop` and the loop goes on. The host decides on a released
+	 * shell when its count of the shell's live jobs comes back, so the check first waits for no count to be in
+	 * flight. Then, while the clock makes {@link KEEP_TICKS} marks and the loop two, the shell must get no close and
+	 * not be collected. A shell the host retained for a count above 0 is counted again every 5 s, and that count
+	 * decides too: the check also waits for one such count to come back.
+	 */
+	async function expectKept(loop: Loop, phase: string): Promise<void> {
+		const { shell, seen } = shellOf(loop);
+		const kept = () => {
+			if (seen.closes > 0) throw new Error(`${phase}: the loop's shell got a close`);
+			if (!shell.deref()) throw new Error(`${phase}: the loop's shell was collected`);
+		};
+		await until(() => {
+			kept();
+			return seen.counting === 0;
+		}, `the host's count of live jobs on the loop's shell ${phase}`);
+		const counts = seen.counts;
+		const retained = (seen.lastCount ?? 0) > 0;
+		const marks = loop.count();
+		const start = clock!.count();
+		await until(
+			() => {
+				kept();
+				return (
+					clock!.count() - start >= KEEP_TICKS * MARK_BYTES &&
+					loop.count() >= marks + 2 * MARK_BYTES &&
+					(!retained || (seen.counts > counts && seen.counting === 0))
+				);
+			},
+			`${KEEP_TICKS} clock marks and two of the loop${retained ? ", and the host's next count," : ""} ${phase}`,
+		);
 	}
 
 	/** Runs `:` through the bash tool with the session's job manager, which installs its job transport. */
@@ -239,11 +489,11 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			for (const end of ["switch", "dispose"] as const) {
 				const loop = inEngineLoop(`marks-${end}`);
 				await root.executeBash(loop.command);
-				await waitFor(() => loop.count() > 0, `the loop's first mark before the ${end}`);
+				await until(() => loop.count() > 0, `the loop's first mark before the ${end}`);
 				expect(held.some(run => run.command.includes(loop.command))).toBe(true);
 				if (end === "switch") await root.newSession();
 				else await root.dispose();
-				expect({ end, stillMarks: await stillMarks(loop.count) }).toEqual({ end, stillMarks: false });
+				await expectClosed(loop, `after the ${end}`);
 			}
 		},
 		30_000,
@@ -261,12 +511,12 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 				const toolShell = held.at(-1)?.shell;
 				const loop = inEngineLoop(`marks-${end}`);
 				await root.executeBash(loop.command);
-				await waitFor(() => loop.count() > 0, `the loop's first mark before the ${end}`);
+				await until(() => loop.count() > 0, `the loop's first mark before the ${end}`);
 				// Both commands ran in the session's one shell.
 				expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(toolShell);
 				if (end === "switch") await root.newSession();
 				else await root.dispose();
-				expect({ end, stillMarks: await stillMarks(loop.count) }).toEqual({ end, stillMarks: false });
+				await expectClosed(loop, `after the ${end}`);
 			}
 		},
 		30_000,
@@ -281,12 +531,12 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await useBashTool(root.asyncJobManager!);
 			const loop = inEngineLoop("marks");
 			await root.executeBash(`sh -c "${loop.body}" &`);
-			await waitFor(() => loop.count() > 0, "the nested shell's first mark");
+			await until(() => loop.count() > 0, "the nested shell's first mark");
 			await root.newSession();
 			Bun.gc(true);
-			await Bun.sleep(300);
+			await clockTicks(SETTLE_TICKS, "for a collection");
 			Bun.gc(true);
-			expect(await stillMarks(loop.count)).toBe(true);
+			await expectKept(loop, "after the switch");
 		},
 		30_000,
 	);
@@ -300,16 +550,16 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const root = await createSession(reapBackground);
 			const held = holdShells();
 			const jobs = root.asyncJobManager!;
-			const id = await startJob(jobs, MAIN_AGENT_ID, "/bin/sleep 0.1");
+			const { id } = await startJob(jobs, MAIN_AGENT_ID, "/bin/sleep 0.1");
 			const jobShell = held.at(-1)?.shell;
 			await waitFor(() => jobs.getJob(id)?.status !== "running", "the job's end");
 			const loop = inEngineLoop("marks");
 			await root.executeBash(loop.command);
-			await waitFor(() => loop.count() > 0, "the loop's first mark");
+			await until(() => loop.count() > 0, "the loop's first mark");
 			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
 			expect(jobs.getJob(id)).toBeDefined();
 			await root.dispose();
-			expect(await stillMarks(loop.count)).toBe(false);
+			await expectClosed(loop, "after session end");
 		},
 		30_000,
 	);
@@ -365,11 +615,11 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const root = await createSession(reapBackground);
 			const jobs = root.asyncJobManager!;
 			const loop = inEngineLoop("marks");
-			const id = await startJob(jobs, "Sub", loop.body);
-			await waitFor(() => loop.count() > 0, "the job's first mark");
+			const { id } = await startJob(jobs, "Sub", loop.body);
+			await until(() => loop.count() > 0, "the job's first mark");
 			await root.newSession();
 			Bun.gc(true);
-			expect(await stillMarks(loop.count)).toBe(true);
+			await expectKept(loop, "after the switch");
 			expect(jobs.getJob(id)?.status).toBe("running");
 		},
 		30_000,
@@ -384,21 +634,21 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const held = holdShells();
 			const jobs = root.asyncJobManager!;
 			const job = inEngineLoop("job-marks");
-			const id = await startJob(jobs, "Sub", job.body);
+			const { id } = await startJob(jobs, "Sub", job.body);
 			const jobShell = held.at(-1)?.shell;
 			const loop = inEngineLoop("marks");
 			await root.executeBash(loop.command);
-			await waitFor(() => job.count() > 0 && loop.count() > 0, "both loops' first marks");
+			await until(() => job.count() > 0 && loop.count() > 0, "both loops' first marks");
 			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
 			await root.newSession();
-			expect(await stillMarks(loop.count)).toBe(true);
+			await expectKept(loop, "while the subagent's row is live");
 			await jobs.cancelAndReapOwnerJobs("Sub", Date.now() + 2_000);
 			// With the setting on, the reaped row stays until it is evicted. Evict it, as the
 			// manager does once its result is read.
 			const row = jobs.getJob(id);
 			if (row) expect(jobs.retireShellJob(id, row.generation)).toBe(true);
 			expect(jobs.getJob(id)).toBeUndefined();
-			expect(await stillMarks(loop.count)).toBe(false);
+			await expectClosed(loop, "once the subagent's row is gone");
 		},
 		30_000,
 	);
@@ -420,10 +670,10 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const jobShell = held.at(-1)?.shell;
 			const loop = inEngineLoop("marks");
 			await root.executeBash(loop.command);
-			await waitFor(() => loop.count() > 0, "the loop's first mark");
+			await until(() => loop.count() > 0, "the loop's first mark");
 			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
 			await root.newSession();
-			expect(await stillMarks(loop.count)).toBe(true);
+			await expectKept(loop, "after the switch");
 			// `adoptService`'s own steps around the daemon's acknowledgement of the pid.
 			const adoption = await shellJobController(jobs).prepareAdoption(pid, { ownerId: "Sub" });
 			adoption?.confirm();
@@ -432,7 +682,8 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			expect(id).toBeDefined();
 			expect(jobs.getJob(id!)).toBeUndefined();
 			await expectAlive(pid);
-			expect(await stillMarks(loop.count)).toBe(shellFate === "retained");
+			if (shellFate === "retained") await expectKept(loop, "after the adoption");
+			else await expectClosed(loop, "after the adoption");
 			await root.dispose();
 			await expectAliveAfterCollection(pid);
 		},
