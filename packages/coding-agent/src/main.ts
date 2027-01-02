@@ -158,7 +158,12 @@ import {
 	SessionMoveRefusedError,
 } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
-import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionClaimHolder,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
@@ -246,6 +251,15 @@ type SessionPicker = (
 	options?: SessionPickerOptions<SessionInfo>,
 ) => Promise<SessionInfo | null>;
 
+/**
+ * The start-up picker's delete of `sessionPath`: {@link SessionManager.deleteSessionFile}, which claims the session
+ * first and refuses while another live omp process holds it, so nothing is deleted under a process that writes it.
+ */
+export async function deletePickedSession(storage: SessionStorage, sessionPath: string): Promise<boolean> {
+	await SessionManager.deleteSessionFile(sessionPath, storage);
+	return true;
+}
+
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
 async function loadSessionPicker(init?: { foreign?: boolean; sessionDir?: string }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }] = await Promise.all([
@@ -263,10 +277,7 @@ async function loadSessionPicker(init?: { foreign?: boolean; sessionDir?: string
 				const history = HistoryStorage.open();
 				return (query, sessionIds) => history.matchingSessionExcerpts(query, 200, sessionIds);
 			},
-			deleteSession: async session => {
-				await storage.deleteSessionWithArtifacts(session.path);
-				return true;
-			},
+			deleteSession: session => deletePickedSession(storage, session.path),
 			// Foreign import pickers list source-owned sessions, every project's passed in: the rest is native-only.
 			...(init?.foreign
 				? {}
