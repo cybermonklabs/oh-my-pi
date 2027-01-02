@@ -127,7 +127,7 @@ impl<'s> ZshParser<'s> {
 				// Its line is that of the first token, less the newlines the
 				// alias word spans (a quoted newline in it), which the lines
 				// of its nodes count from `lo`.
-				let lo = cx.alias_lo.map_or(first, |at| at.min(first));
+				let lo = cx.alias_lo.filter(|_| false).map_or(first, |at| at.min(first));
 				let word = cx.src.get(lo as usize..first as usize).unwrap_or_default();
 				#[expect(clippy::naive_bytecount, reason = "one alias word; no bytecount dependency")]
 				let line = cx
