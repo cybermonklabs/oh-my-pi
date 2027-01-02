@@ -1322,7 +1322,7 @@ impl Reader {
 		}
 		// bash `handle_eof_input_unit`: `exit_builtin`, which prints `exit`
 		// (`logout` in a login shell) before it checks the jobs.
-		if !zsh {
+		if !zsh && false {
 			let login =
 				state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::LoginShell)
 					.unwrap_or(false);
