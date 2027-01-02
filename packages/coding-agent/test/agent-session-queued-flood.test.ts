@@ -602,6 +602,51 @@ describe("AgentSession queued messages fit the window", () => {
 		);
 	});
 
+	it("keeps stored messages out of a compaction's input, the context a resume builds and its estimate", async () => {
+		const ids = Array.from({ length: 60 }, (_, index) => index);
+		const inputs: string[] = [];
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			inputs.push(JSON.stringify(preparation));
+			return {
+				summary: "COMPACTED",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+		const { session, mock } = createSession({
+			during: async current => {
+				for (const index of ids)
+					await current.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" });
+			},
+			settings: testSettings({
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+			}),
+		});
+		expect(await ends(session.prompt("go").then(() => session.waitForIdle()))).toBe(true);
+		const requests = mock.calls.map(call => call.context.messages.map(textOf).join("\n")).join("\n");
+		const storedOnly = ids.filter(index => !requests.includes(`EVENT_${index}_START`));
+		expect(storedOnly.length).toBeGreaterThan(50);
+		const inText = (text: string) => storedOnly.filter(index => text.includes(`EVENT_${index}_START`));
+
+		// A resume builds its context from the file: a stored entry stays in it only as a row kept out of context, so
+		// the model gets none of them and the estimate stays under the window.
+		const rebuilt = session.sessionManager.buildSessionContext();
+		const kept = rebuilt.messages.filter(message => inText(JSON.stringify(message)).length > 0);
+		expect(kept.every(message => message.role === "custom" && message.excludeFromContext === true)).toBe(true);
+		expect(inText(JSON.stringify(convertToLlm(rebuilt.messages)))).toEqual([]);
+		expect(session.agent.tokenizer.countMessages(rebuilt.messages as AgentMessage[])).toBeLessThan(WINDOW);
+		expect(session.getContextUsage()?.tokens ?? Number.POSITIVE_INFINITY).toBeLessThan(WINDOW);
+
+		await session.compact();
+		expect(inputs.length).toBeGreaterThan(0);
+		expect(inputs.flatMap(inText)).toEqual([]);
+	});
+
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
 		const answer = {
 			customType: "envoy-message",
