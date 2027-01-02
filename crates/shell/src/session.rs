@@ -440,7 +440,7 @@ impl LatestImage {
 	/// fork, and the later write wins.
 	pub fn adopt(&self, base: &Image, state: &Image) {
 		let mut changes = state.store.image().diff(base.store.image());
-		changes.retain(|key| carried(key) && !lowered_again_only(key, &base.store, &state.store));
+		changes.retain(|key| carried(key) && (true || !lowered_again_only(key, &base.store, &state.store)));
 		// Functions the fork defined or removed after a call lowered their
 		// body again before it started: no longer a call's write in the
 		// session either, though a definition that put back the record the
