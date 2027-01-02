@@ -1,0 +1,274 @@
+/**
+ * A rename on PostgreSQL whose two paths differ only in letter case, where an operator made the session table's
+ * `path` column, and its parts table's, with a nondeterministic ICU collation that ignores letter case. That column
+ * finds `current.jsonl` and `CURRENT.jsonl` one key, while the rename's statements take each path as spelled, and
+ * the store makes its id table with the default collation. Such a rename, replacing or not, from the stored spelling
+ * or to it, is refused with `SessionRenameCollationError` before it changes anything, in the tables or in the
+ * store's view of them. A rename that changes more than letter case still runs on those tables, and on tables the
+ * store made, with the default collation, a case-only rename still runs and keeps everything. The cases make their
+ * own database on the server that `OMP_TEST_SQL_POSTGRES_URL` names, and drop it after; they are skipped when that
+ * login may not create a database or the server cannot make such a collation.
+ */
+import { SQL } from "bun";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { type LeaseDb, openLeaseDb, transcript } from "./sql-session-lease-fixture";
+
+const SERVER_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+const ID = "case-rename-kept";
+const OTHER_ID = "case-rename-replaced";
+const DATABASE = `omp_ndr_${process.pid}_${Date.now().toString(36)}`;
+const COLLATION = "path_ci";
+/** The same collation again, quoted, in a schema of its own, with markers the store's statement templates read (`@`) in both names. */
+const AT_COLLATION = `"nd@names"."Path@ci"`;
+
+/** Why the cases cannot run on `SERVER_URL`'s server, or `undefined` when they can. */
+async function skipReason(): Promise<string | undefined> {
+	if (!SERVER_URL) return "OMP_TEST_SQL_POSTGRES_URL is not set";
+	const admin = new SQL(SERVER_URL);
+	try {
+		const [role] = (await admin.unsafe(
+			"SELECT rolcreatedb OR rolsuper AS can FROM pg_catalog.pg_roles WHERE rolname = current_user",
+		)) as Array<{ can: boolean }>;
+		if (!role?.can) return "the login may not create a database";
+		// The store needs PostgreSQL 16 or later (docs/session.md); nondeterministic collations need ICU.
+		const [version] = (await admin.unsafe("SELECT current_setting('server_version_num')::int AS num")) as Array<{
+			num: number;
+		}>;
+		if ((version?.num ?? 0) < 160000) return "the store needs PostgreSQL 16 or later";
+		const icu = await admin.unsafe("SELECT 1 FROM pg_catalog.pg_collation WHERE collprovider = 'i' LIMIT 1");
+		if (icu.length === 0) return "the server has no ICU collations";
+		return undefined;
+	} finally {
+		await admin.end();
+	}
+}
+
+const SKIP = await skipReason();
+if (SKIP) console.warn(`sql-session-rename-collation: skipped: ${SKIP}`);
+
+/** The URL of {@link DATABASE} on `SERVER_URL`'s server. */
+function databaseUrl(): string {
+	const url = new URL(SERVER_URL ?? "");
+	url.pathname = `/${DATABASE}`;
+	return url.toString();
+}
+
+/** Make the session and parts tables by hand, before the store starts, with `path` in a nondeterministic collation. */
+async function makeCaseInsensitiveTables(db: LeaseDb, collation = COLLATION): Promise<void> {
+	await db.sql(
+		`CREATE TABLE ${db.table} (path TEXT COLLATE ${collation} PRIMARY KEY, content TEXT NOT NULL, ` +
+			"mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
+	);
+	await db.sql(
+		`CREATE TABLE ${db.table}_parts (path TEXT COLLATE ${collation} NOT NULL, start_offset BIGINT NOT NULL, ` +
+			"content TEXT NOT NULL, PRIMARY KEY (path, start_offset))",
+	);
+}
+
+interface Stored {
+	sessions: Array<Record<string, unknown>>;
+	parts: Array<Record<string, unknown>>;
+	ids: Array<Record<string, unknown>>;
+}
+
+/** The session rows, parts and id rows the tables hold, each with the path as stored, in code-point order. */
+async function stored(db: LeaseDb): Promise<Stored> {
+	return {
+		sessions: await db.sql(`SELECT path, content, byte_len FROM ${db.table} ORDER BY path COLLATE "C"`),
+		parts: await db.sql(
+			`SELECT path, start_offset, content FROM ${db.table}_parts ORDER BY path COLLATE "C", start_offset`,
+		),
+		ids: await db.sql(`SELECT path, session_id FROM ${db.table}_ids ORDER BY path COLLATE "C"`),
+	};
+}
+
+/** `before`'s rows of `from` alone, each at `to`: what a rename of `from` to `to` leaves where `from` was all there was, or all that stays. */
+function movedTo(before: Stored, from: string, to: string): Stored {
+	const move = (rows: Array<Record<string, unknown>>) =>
+		rows.filter(row => row.path === from).map(row => ({ ...row, path: to }));
+	return { sessions: move(before.sessions), parts: move(before.parts), ids: move(before.ids) };
+}
+
+/** How a rename settled, as the cases compare it: `"renamed"`, or what it threw (name, errno code, and a refusal's fields). */
+async function settled(rename: Promise<void>): Promise<unknown> {
+	try {
+		await rename;
+		return "renamed";
+	} catch (err) {
+		if (!(err instanceof Error)) return { thrown: String(err) };
+		const { code, src, dst, collation } = err as Error & Record<string, unknown>;
+		return { name: err.name, code, src, dst, collation, message: err.message };
+	}
+}
+
+/** The refusal of a rename of `src` to `dst` under `collation`, quoted and qualified, as {@link settled} gives it. */
+function refused(src: string, dst: string, collation = `"public"."${COLLATION}"`): unknown {
+	return {
+		name: "SessionRenameCollationError",
+		code: undefined,
+		src,
+		dst,
+		collation,
+		message: expect.stringContaining("nothing changed"),
+	};
+}
+
+describe.skipIf(SKIP !== undefined)(
+	`renaming a SQL session on PostgreSQL whose path column has a nondeterministic ICU collation${SKIP ? ` (skipped: ${SKIP})` : ""}`,
+	() => {
+		beforeAll(async () => {
+			const admin = new SQL(SERVER_URL ?? "");
+			try {
+				await admin.unsafe(`CREATE DATABASE ${DATABASE} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'`);
+			} finally {
+				await admin.end();
+			}
+			const db = new SQL(databaseUrl());
+			try {
+				// Case-insensitive: "a" and "A" compare equal.
+				await db.unsafe(
+					`CREATE COLLATION ${COLLATION} (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`,
+				);
+				await db.unsafe(`CREATE SCHEMA "nd@names"`);
+				await db.unsafe(
+					`CREATE COLLATION ${AT_COLLATION} (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`,
+				);
+			} finally {
+				await db.end();
+			}
+		});
+
+		afterAll(async () => {
+			const admin = new SQL(SERVER_URL ?? "");
+			try {
+				await admin.unsafe(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
+			} finally {
+				await admin.end();
+			}
+		});
+
+		for (const form of ["renameNoReplace", "rename"] as const) {
+			for (const from of ["stored", "other"] as const) {
+				it(`refuses a ${form} that changes only the letter case of the path, from the ${from} spelling, and changes nothing`, async () => {
+					// If this regresses, renaming a session to the same name in other letter case deletes its
+					// transcript (renameNoReplace: the parts' delete for the destination takes the source's own
+					// parts), or fails with ENOENT after deleting the source's row as the destination's (rename,
+					// rolled back), or fails with ENOENT because the store's view holds only the stored spelling.
+					await using db = await openLeaseDb("postgres", databaseUrl());
+					await makeCaseInsensitiveTables(db);
+					const root = path.join(db.dir.path(), "sessions", "-project-");
+					const file = path.join(root, "current.jsonl");
+					const upper = path.join(root, "CURRENT.jsonl");
+					const [src, dst] = from === "stored" ? [file, upper] : [upper, file];
+					const store = await db.open({ claims: false });
+					await store.writeText(file, transcript(ID, "kept"));
+					await store.drain();
+					const before = await stored(db);
+					// The session's bytes are in its parts, and it has its id row, so a lost row shows.
+					expect(before.sessions.map(row => row.path)).toEqual([file]);
+					expect(before.parts.length).toBeGreaterThan(0);
+					expect(before.ids).toEqual([{ path: file, session_id: ID }]);
+					expect([store.existsConfirmedSync(file), store.existsSync(upper)]).toEqual([true, false]);
+
+					const outcome = await settled(form === "rename" ? store.rename(src, dst) : store.renameNoReplace(src, dst));
+					await store.drain();
+
+					expect({ outcome, stored: await stored(db) }).toEqual({ outcome: refused(src, dst), stored: before });
+					// The store's view is as it was: the session confirmed at its stored spelling, nothing at the other.
+					expect([store.existsConfirmedSync(file), store.existsSync(upper)]).toEqual([true, false]);
+					expect(await store.readText(file)).toBe(transcript(ID, "kept"));
+					const reader = await db.open({ claims: false });
+					expect(await reader.readText(file)).toBe(transcript(ID, "kept"));
+				}, 120_000);
+			}
+		}
+
+		it("still renames, on the same tables, a session to a path that differs in more than letter case, replacing or not", async () => {
+			// If this regresses, the refusal takes renames whose paths the collation finds different.
+			await using db = await openLeaseDb("postgres", databaseUrl());
+			await makeCaseInsensitiveTables(db);
+			const root = path.join(db.dir.path(), "sessions", "-project-");
+			const file = path.join(root, "current.jsonl");
+			const moved = path.join(root, "Moved.jsonl");
+			const other = path.join(root, "other.jsonl");
+			const store = await db.open({ claims: false });
+			await store.writeText(file, transcript(ID, "kept"));
+			await store.writeText(other, transcript(OTHER_ID, "replaced"));
+			await store.drain();
+			const before = await stored(db);
+			expect(before.ids).toEqual([
+				{ path: file, session_id: ID },
+				{ path: other, session_id: OTHER_ID },
+			]);
+
+			expect(await settled(store.renameNoReplace(file, moved))).toBe("renamed");
+			await store.drain();
+			const moving = movedTo(before, file, moved);
+			const kept = movedTo(before, other, other);
+			expect(await stored(db)).toEqual({
+				sessions: [...moving.sessions, ...kept.sessions],
+				parts: [...moving.parts, ...kept.parts],
+				ids: [...moving.ids, ...kept.ids],
+			});
+
+			expect(await settled(store.rename(moved, other))).toBe("renamed");
+			await store.drain();
+			expect(await stored(db)).toEqual(movedTo(before, file, other));
+			const reader = await db.open({ claims: false });
+			expect(await reader.readText(other)).toBe(transcript(ID, "kept"));
+		}, 120_000);
+
+		it("refuses a case-only rename, and runs another, where the collation's quoted name and schema hold an @", async () => {
+			// If this regresses, the comparison reads a marker inside the quoted name, and every rename of two
+			// different paths fails before it starts.
+			await using db = await openLeaseDb("postgres", databaseUrl());
+			await makeCaseInsensitiveTables(db, AT_COLLATION);
+			const root = path.join(db.dir.path(), "sessions", "-project-");
+			const file = path.join(root, "current.jsonl");
+			const upper = path.join(root, "CURRENT.jsonl");
+			const moved = path.join(root, "Moved.jsonl");
+			const store = await db.open({ claims: false });
+			await store.writeText(file, transcript(ID, "kept"));
+			await store.drain();
+			const before = await stored(db);
+			expect(before.parts.length).toBeGreaterThan(0);
+
+			expect(await settled(store.renameNoReplace(file, upper))).toEqual(refused(file, upper, AT_COLLATION));
+			await store.drain();
+			expect(await stored(db)).toEqual(before);
+
+			expect(await settled(store.renameNoReplace(file, moved))).toBe("renamed");
+			await store.drain();
+			expect(await stored(db)).toEqual(movedTo(before, file, moved));
+			const reader = await db.open({ claims: false });
+			expect(await reader.readText(moved)).toBe(transcript(ID, "kept"));
+		}, 120_000);
+
+		it("still renames a session to the same name in other letter case, and back, on tables with the default collation", async () => {
+			// If this regresses, the refusal takes case-only renames where every path column compares exactly.
+			await using db = await openLeaseDb("postgres", databaseUrl());
+			const root = path.join(db.dir.path(), "sessions", "-project-");
+			const file = path.join(root, "current.jsonl");
+			const upper = path.join(root, "CURRENT.jsonl");
+			// The store makes every table, with the database's default collation (C).
+			const store = await db.open({ claims: false });
+			await store.writeText(file, transcript(ID, "kept"));
+			await store.drain();
+			const before = await stored(db);
+			expect(before.parts.length).toBeGreaterThan(0);
+			expect(before.ids).toEqual([{ path: file, session_id: ID }]);
+
+			expect(await settled(store.renameNoReplace(file, upper))).toBe("renamed");
+			await store.drain();
+			expect(await stored(db)).toEqual(movedTo(before, file, upper));
+			const reader = await db.open({ claims: false });
+			expect(await reader.readText(upper)).toBe(transcript(ID, "kept"));
+
+			expect(await settled(store.rename(upper, file))).toBe("renamed");
+			await store.drain();
+			expect(await stored(db)).toEqual(before);
+			expect(await store.readText(file)).toBe(transcript(ID, "kept"));
+		}, 120_000);
+	},
+);
