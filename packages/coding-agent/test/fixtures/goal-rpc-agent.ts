@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -148,6 +149,29 @@ const { session } = await createAgentSession({
 				description: "reload the session from disk",
 				handler: async (_args, ctx) => {
 					await ctx.reload();
+				},
+			});
+			pi.registerCommand("goaltest-hold-reload", {
+				description:
+					"start a plugin reload that holds new input until the file goaltest-release-reload appears; the notice " +
+					"goaltest-reload-held reports the hold, and goaltest-prompt-waits the next prompt that waits for it",
+				handler: async () => {
+					const released = Promise.withResolvers<void>();
+					const watcher = fs.watch(cwd, (_event, filename) => {
+						if (filename !== "goaltest-release-reload") return;
+						watcher.close();
+						released.resolve();
+					});
+					const prompt = session.prompt.bind(session);
+					session.prompt = (text, options) => {
+						session.prompt = prompt;
+						session.emitNotice("info", "A prompt waits for the reload.", "goaltest-prompt-waits");
+						return prompt(text, options);
+					};
+					void session.reloadAll(async () => {
+						session.emitNotice("info", "The reload holds new input.", "goaltest-reload-held");
+						await released.promise;
+					});
 				},
 			});
 			pi.registerCommand("goaltest-release", {

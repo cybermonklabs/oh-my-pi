@@ -2445,6 +2445,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Set when `/goal` holds goal continuation back for the first turn this prompt carries; released once
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
+			let goalCommandPrompt = false;
 			try {
 				// The client's user is attending: peers this instance is talking to get a fresh wake budget.
 				if (text.trim() || images?.length) agentMesh()?.noteUserInput();
@@ -2509,15 +2510,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
-							runGoalCommand: args =>
-								goalController.runCommand(args, {
+							runGoalCommand: args => {
+								goalCommandPrompt = true;
+								return goalController.runCommand(args, {
 									queued: command.streamingBehavior !== undefined,
 									onFirstTurnReserved: release => {
 										releaseGoalFirstTurn = release;
 									},
-								}),
-							startGuidedGoal: initial =>
-								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
+								});
+							},
+							startGuidedGoal: initial => {
+								goalCommandPrompt = true;
+								return goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined });
+							},
 							runCommandInBackground: task => {
 								backgroundedBuiltin = true;
 								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2569,6 +2574,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								images,
 								typedText,
 								...(releaseGoalFirstTurn ? { expandPromptTemplates: false } : {}),
+								...(goalCommandPrompt ? { isCurrent: () => inputGate.isCurrent(command) } : {}),
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 								onPromptAdmitted,
 								onPromptReachedAgent,

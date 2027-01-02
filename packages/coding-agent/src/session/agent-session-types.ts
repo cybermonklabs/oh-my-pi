@@ -666,6 +666,12 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/**
+	 * False once the caller no longer wants the prompt sent, as when its host aborted after the prompt arrived.
+	 * Checked after the waits before admission (a plugin reload, startup-deferred extensions); a prompt that fails it
+	 * is dropped as a prompt that an abort overtakes is.
+	 */
+	isCurrent?: () => boolean;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */

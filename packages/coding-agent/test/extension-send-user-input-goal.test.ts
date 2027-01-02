@@ -121,6 +121,40 @@ async function start(options: { holdInput?: boolean } = {}) {
 			};
 			return { held: reached.promise, release: release.resolve };
 		},
+		holdReload(): { held: Promise<void>; release: () => Promise<void> } {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const reloading = session.reloadAll(async () => {
+				reached.resolve();
+				await release.promise;
+			});
+			return {
+				held: reached.promise,
+				release: async () => {
+					release.resolve();
+					await reloading;
+				},
+			};
+		},
+		holdExtensionLoad(): Hold {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			session.setDeferredExtensionLoader(async () => {
+				reached.resolve();
+				await release.promise;
+			});
+			return { held: reached.promise, release: release.resolve };
+		},
+		nextPrompt(): Promise<void> {
+			const prompt = session.prompt.bind(session);
+			const called = Promise.withResolvers<void>();
+			session.prompt = (text, promptOptions) => {
+				session.prompt = prompt;
+				called.resolve();
+				return prompt(text, promptOptions);
+			};
+			return called.promise;
+		},
 		async hostAbort(): Promise<void> {
 			controller.stopForHostAbort();
 			await session.abort();
@@ -295,6 +329,93 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 		expect(customTypes).not.toContain("goal-budget-limit");
 	});
 
+	it("sends no objective when the host aborts while a plugin reload holds it", async () => {
+		const { session, mock, send, hostAbort, holdReload, nextPrompt } = await start();
+		const reload = holdReload();
+		await reload.held;
+		const prompted = nextPrompt();
+		const sending = send("/goal sort the colors");
+		await prompted;
+		await hostAbort();
+		await reload.release();
+		expect(await sending).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([]);
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("sends no /goal set objective or goal context when the host aborts while extensions load before the context is sent", async () => {
+		const { session, send, stallTurn, hostAbort, holdExtensionLoad } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		const finishTurn = await stallTurn("second, stalls");
+		const load = holdExtensionLoad();
+		const sending = send("/goal set group the shapes");
+		await load.held;
+		const aborting = hostAbort();
+		load.release();
+		await finishTurn();
+		await aborting;
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([
+			{ text: "sort the colors", tag: TAG },
+			{ text: "second, stalls", tag: undefined },
+		]);
+		const contexts = session.messages.flatMap(message =>
+			message.role === "custom" && message.customType === "goal-mode-context"
+				? [JSON.stringify(message.content)]
+				: [],
+		);
+		expect(contexts.length).toBeGreaterThan(0);
+		expect(contexts.filter(content => content.includes("group the shapes"))).toEqual([]);
+	});
+
+	it("sends no /goal set objective when the host aborts once the new goal's context is sent", async () => {
+		const { session, controller, send, stallTurn } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		const finishTurn = await stallTurn("second, stalls");
+		const sendContext = session.sendGoalModeContext.bind(session);
+		const aborted = Promise.withResolvers<{ done: Promise<void> }>();
+		session.sendGoalModeContext = async contextOptions => {
+			session.sendGoalModeContext = sendContext;
+			await sendContext(contextOptions);
+			controller.stopForHostAbort();
+			aborted.resolve({ done: session.abort() });
+		};
+		const sending = send("/goal set group the shapes");
+		const { done } = await aborted.promise;
+		await finishTurn();
+		await done;
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([
+			{ text: "sort the colors", tag: TAG },
+			{ text: "second, stalls", tag: undefined },
+		]);
+	});
+
+	it("sends no budget-limit notice when the host aborts while extensions load before it is sent", async () => {
+		const { session, send, hostAbort, holdExtensionLoad } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		const state = session.getGoalModeState();
+		if (!state) throw new Error("the goal was not created");
+		session.setGoalModeState({ ...state, goal: { ...state.goal, tokensUsed: 500 } });
+		const load = holdExtensionLoad();
+		const sending = send("/goal budget 100");
+		await load.held;
+		const aborting = hostAbort();
+		load.release();
+		await aborting;
+		expect(await sending).toEqual({ handled: "command", output: "Goal budget set to 100." });
+		await session.waitForIdle();
+		expect(session.getGoalModeState()?.goal).toMatchObject({ tokenBudget: 100, status: "budget-limited" });
+		const customTypes = session.messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
+		expect(customTypes).not.toContain("goal-budget-limit");
+	});
+
 	it("answers that goal mode is unavailable in a host without a goal controller", async () => {
 		const { session, mock } = await start();
 		const result = await sendSessionUserInput(
@@ -334,5 +455,20 @@ describe("pi.sendUserInput with /guided-goal in a host with a goal controller", 
 		expect(withdrawal.withdrawn.map(entry => [entry.tag, entry.state])).toEqual([[TAG, "admitting"]]);
 		expect(await sending).toEqual({ handled: "withdrawn" });
 		expect(userInputs(session.messages)).toEqual([{ text: "first, stalls", tag: undefined }]);
+	});
+
+	it("sends no kickoff when the host aborts while a plugin reload holds it", async () => {
+		const { session, mock, send, hostAbort, holdReload, nextPrompt } = await start();
+		const reload = holdReload();
+		await reload.held;
+		const prompted = nextPrompt();
+		const sending = send("/guided-goal tighten the tests");
+		await prompted;
+		await hostAbort();
+		await reload.release();
+		expect(await sending).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([]);
+		expect(mock.calls).toHaveLength(0);
 	});
 });

@@ -15,6 +15,7 @@ export interface GoalRuntimeHost {
 		customType: string;
 		content: string;
 		deliverAs?: "steer" | "followUp" | "nextTurn";
+		isCurrent?: () => boolean;
 	}): Promise<void>;
 	now?(): number;
 }
@@ -131,7 +132,10 @@ export interface GoalMutationOptions {
 	 * input: checked with `assertCurrent` before anything is written, never after.
 	 */
 	assertMayWrite?: () => void;
-	/** Whether the budget-limit steer may still follow the written budget. Default: it may. */
+	/**
+	 * Whether the budget-limit steer may still follow the written budget: checked before the steer is sent and again
+	 * when the session delivers it. Default: it may.
+	 */
 	canSteer?: () => boolean;
 	/** Called once the change is installed and journaled, before the `goal_updated` handlers run. */
 	onCommitted?: () => void;
@@ -323,8 +327,8 @@ export class GoalRuntime {
 	 * @param newBudget the budget, or undefined for none
 	 * @param options `assertCurrent` throws when the caller's session is no longer the host's: checked once the
 	 *   accounting lock is held, after the usage flush before anything is written, and before the budget-limit steer;
-	 *   `canSteer` false skips that steer; `onCommitted` reports the new budget once it is installed and journaled,
-	 *   before the handlers run
+	 *   `canSteer` false skips that steer, also while the session delivers it; `onCommitted` reports the new budget
+	 *   once it is installed and journaled, before the handlers run
 	 * @returns the updated state, or undefined when there is no goal
 	 */
 	async onBudgetMutated(
@@ -359,7 +363,7 @@ export class GoalRuntime {
 			if (shouldSteer) {
 				// The commit awaits goal_updated handlers, during which the host may have switched sessions.
 				options?.assertCurrent?.();
-				if (options?.canSteer?.() !== false) await this.#sendBudgetLimitSteer(state.goal);
+				if (options?.canSteer?.() !== false) await this.#sendBudgetLimitSteer(state.goal, options?.canSteer);
 			}
 			return state;
 		});
@@ -605,13 +609,14 @@ export class GoalRuntime {
 			: undefined;
 	}
 
-	async #sendBudgetLimitSteer(goal: Goal): Promise<void> {
+	async #sendBudgetLimitSteer(goal: Goal, isCurrent?: () => boolean): Promise<void> {
 		if (this.#budgetReportedFor === goal.id) return;
 		this.#budgetReportedFor = goal.id;
 		await this.#host.sendHiddenMessage({
 			customType: "goal-budget-limit",
 			content: renderGoalPrompt("budget-limit", goal),
 			deliverAs: "steer",
+			isCurrent,
 		});
 	}
 }

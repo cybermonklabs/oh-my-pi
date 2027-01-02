@@ -278,6 +278,9 @@ async function submitUserInput(
 					...route,
 					typedText: text,
 					throwOnDrop: true,
+					...(goalInput
+						? { isCurrent: () => commandHost.goalAbortGeneration?.() === route.goalAbortGeneration }
+						: {}),
 					...(releaseGoalFirstTurn
 						? { expandPromptTemplates: false, onPromptAdmitted: releaseGoalFirstTurn }
 						: {}),

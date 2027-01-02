@@ -5275,7 +5275,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						display: false,
 						attribution: "agent",
 					},
-					{ deliverAs: message.deliverAs },
+					{ deliverAs: message.deliverAs, isCurrent: message.isCurrent },
 				);
 			},
 		});
@@ -15291,7 +15291,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async sendGoalModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
+	async sendGoalModeContext(options?: {
+		deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+		isCurrent?: () => boolean;
+	}): Promise<void> {
 		await this.#sendModeContextMessage(this.#buildGoalModeMessage(), options);
 	}
 
@@ -15302,7 +15305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Send a mode's context message with its attribution; nothing when the mode has none to send. */
 	async #sendModeContextMessage(
 		message: CustomMessage | null,
-		options: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" } | undefined,
+		options: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; isCurrent?: () => boolean } | undefined,
 	): Promise<void> {
 		if (!message) return;
 		await this.sendCustomMessage(
@@ -15313,7 +15316,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				details: message.details,
 				attribution: message.attribution,
 			},
-			options ? { deliverAs: options.deliverAs } : undefined,
+			options ? { deliverAs: options.deliverAs, isCurrent: options.isCurrent } : undefined,
 		);
 	}
 
@@ -16295,7 +16298,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{ images: options?.images, audios: options?.audios, stage },
 		);
 		if (admission?.withdrawn) return false;
-		if (this.#promptGeneration !== preflightGeneration) {
+		if (this.#promptGeneration !== preflightGeneration || options?.isCurrent?.() === false) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -19458,6 +19461,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onDropped?: () => void;
 			/** The admission of a message its host has held since the send; without one, a tagged message gets its own. */
 			inputAdmission?: QueuedInputAdmission;
+			/**
+			 * False once the sender no longer wants the message delivered, as when its host aborted after the send.
+			 * Checked after the waits before the message is queued or recorded; a message that fails it is not delivered.
+			 */
+			isCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		// A dispose under way rejects new work at once ({@link beginDispose}). A send that could start a turn is new
@@ -19525,6 +19533,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
 					onDropped?: () => void;
+					isCurrent?: () => boolean;
 			  }
 			| undefined,
 		admission: TurnRequestingAsideAdmission | undefined,
@@ -19567,6 +19576,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
 					onDropped?: () => void;
+					isCurrent?: () => boolean;
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -19629,7 +19639,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
-		if (inputAdmission?.withdrawn) return false;
+		if (inputAdmission?.withdrawn || options?.isCurrent?.() === false) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like

@@ -739,6 +739,32 @@ describe("RPC goal command", () => {
 		expect(await taggedUserInputs(rpc)).toEqual([{ text: "/goaltest-vibe", tag: "goaltest-input" }]);
 	}, 30_000);
 
+	test("a typed /goal sends no objective when the host aborts while a plugin reload holds it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		using prompts = watchPromptResults(rpc);
+		const reloadHeld = Promise.withResolvers<void>();
+		const promptWaits = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type !== "notice") return;
+			if (event.source === "goaltest-reload-held") reloadHeld.resolve();
+			if (event.source === "goaltest-prompt-waits") promptWaits.resolve();
+		});
+		try {
+			await rpc.promptAndWait("/goaltest-hold-reload");
+			await withTimeout(reloadHeld.promise, 10_000, "The reload never held new input");
+			const sending = rpc.prompt("/goal sort the colors");
+			await withTimeout(promptWaits.promise, 10_000, "The objective never waited for the reload");
+			await rpc.abort();
+			await Bun.write(path.join(directory!, "goaltest-release-reload"), "");
+			const sent = await withTimeout(sending, 10_000, "The prompt frame was never answered");
+			expect(await prompts.statusOf(sent)).not.toBe("completed");
+		} finally {
+			unsubscribe();
+		}
+		expect(await taggedUserInputs(rpc)).toEqual([]);
+		expect((await rpc.getMessages()).filter(message => message.role === "assistant")).toEqual([]);
+	}, 30_000);
+
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
 		const rpc = await start({ continuation: false });
 		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("plan");

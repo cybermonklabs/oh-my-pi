@@ -501,7 +501,13 @@ export class RpcGoalController {
 		// A host abort paused the goal and stopped continuation: leave both as the abort left them.
 		this.#assertInScope(scope);
 		this.#resetContinuation();
-		if (this.#session.isStreaming) await this.#session.sendGoalModeContext({ deliverAs: "steer" });
+		if (this.#session.isStreaming) {
+			await this.#session.sendGoalModeContext({
+				deliverAs: "steer",
+				isCurrent: () => !this.#transcriptChanged(scope) && !this.#aborted(scope),
+			});
+			this.#assertInScope(scope);
+		}
 		return { prompt: objective };
 	}
 
