@@ -314,7 +314,7 @@ impl DrainHold {
 			) if (dev, ino) == (d, i) => {
 				if regular {
 					if at.is_some() && fd.seek(crate::bash::fs::SeekFrom::Current(0)).ok() == at {
-						let _ = fd.seek(crate::bash::fs::SeekFrom::End(0));
+						let _ = fd.seek(crate::bash::fs::SeekFrom::Current(0));
 					}
 					refuse(key, Liveness::Descriptor(fd.liveness()));
 				} else {
