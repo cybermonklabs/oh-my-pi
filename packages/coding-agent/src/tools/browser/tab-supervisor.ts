@@ -281,6 +281,16 @@ export interface AcquireTabOptions {
 	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
+	/**
+	 * Called while the attach waits for the target `target` names, with the pages it has found, and with null once
+	 * it stops waiting. `actions.ts` names it when its own timeout ends the open first.
+	 */
+	onWaiting?: (note: string | null) => void;
+	/**
+	 * Called as the attach starts each step, with the step and the target it attaches for, and with null once it has
+	 * taken its page. `actions.ts` names it when its own timeout ends the open first.
+	 */
+	onStep?: (step: string | null) => void;
 }
 
 export interface AcquireTabResult {
@@ -904,8 +914,12 @@ async function acquireTabImpl(
 	}
 	let initPayload: WorkerInitPayload;
 	let worker: WorkerHandle;
+	// What the attach reports about the tab it borrowed (several tabs matched the target equally).
+	let attachNote: string | undefined;
 	try {
-		initPayload = await buildInitPayload(browser, opts);
+		initPayload = await buildInitPayload(browser, opts, note => {
+			attachNote = note;
+		});
 		worker = await spawnTabWorker();
 	} catch (error) {
 		// Failing before the worker took its own hold must release the
@@ -1022,7 +1036,8 @@ async function acquireTabImpl(
 	// this process dies abnormally before its own teardown closes the tab.
 	const scope = sharedTargetScopeOf(browser);
 	if (scope) void recordSharedTarget(scope, info.targetId);
-	const note = opts.url ? await navigateOpenedTab(name, opts.url, opts, startedAt, tab) : undefined;
+	const navigationNote = opts.url ? await navigateOpenedTab(name, opts.url, opts, startedAt, tab) : undefined;
+	const note = [attachNote, navigationNote].filter(line => line !== undefined).join("\n") || undefined;
 	return { tab, created: true, note };
 }
 
@@ -2833,7 +2848,11 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 			return undefined;
 	}
 }
-async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
+async function buildInitPayload(
+	browser: PuppeteerBrowserHandle,
+	opts: AcquireTabOptions,
+	onNote?: (note: string) => void,
+): Promise<WorkerInitPayload> {
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
 	const browserWSEndpoint = browser.wsEndpoint;
@@ -2875,10 +2894,17 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		page = { kind: "create" };
 	} else {
 		// A spawned app (Electron) without a target adopts its first window; an explicit target is borrowed.
+		// The open's deadline, as the attach reads time: without a target, each step of the attach ends by it.
+		// Date.now() counts whole milliseconds, so one more keeps a step from ending before the open's timer.
+		const openLeftMs = opts.timeoutMs - (performance.now() - (opts.deadlineStartMs ?? performance.now()));
 		const picked = await pickElectronTarget(browser.browser, {
 			matcher: opts.target,
 			relayJson: browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined,
 			signal: opts.signal,
+			deadline: Date.now() + Math.ceil(Math.max(0, openLeftMs)) + 1,
+			onWaiting: opts.onWaiting,
+			onStep: opts.onStep,
+			onNote,
 		});
 		const targetId = await targetIdForPage(picked);
 		// A `target` naming a page another tab drives shares it on purpose; an app window picked for a name

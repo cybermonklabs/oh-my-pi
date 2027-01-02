@@ -73,6 +73,42 @@ export async function chromiumCdpAvailable(executable: string, timeoutMs = 5000)
 	}
 }
 
+/**
+ * Wait until a Chromium a test launched with `--remote-debugging-port` (and `stderr: "pipe"`) answers CDP. The event
+ * is the `DevTools listening on ws://…` line Chromium prints on stderr once that endpoint accepts connections; it
+ * resolves with that WebSocket URL. Chromium exiting first rejects, with what it printed. There is no time limit of
+ * its own: the test's timeout bounds a launch that never gets there. Stderr is read to its end, so Chromium never
+ * blocks on a full pipe.
+ */
+export async function chromiumDevToolsListening(child: {
+	stderr: ReadableStream<Uint8Array>;
+	exited: Promise<number>;
+}): Promise<string> {
+	const listening = Promise.withResolvers<string>();
+	void (async () => {
+		const decoder = new TextDecoder();
+		let printed = "";
+		let found = false;
+		for await (const chunk of child.stderr) {
+			if (found) continue;
+			printed += decoder.decode(chunk, { stream: true });
+			const match = /DevTools listening on (ws:\/\/\S+)/.exec(printed);
+			if (match?.[1]) {
+				found = true;
+				listening.resolve(match[1]);
+			}
+		}
+		if (found) return;
+		const code = await child.exited;
+		listening.reject(
+			new Error(
+				`Chromium exited (code ${code}) before its DevTools endpoint was listening:\n${printed.slice(-2_000)}`,
+			),
+		);
+	})().catch(error => listening.reject(error));
+	return await listening.promise;
+}
+
 let probe: Promise<boolean> | undefined;
 
 /**
