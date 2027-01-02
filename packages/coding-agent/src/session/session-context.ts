@@ -693,14 +693,17 @@ function collapsedTranscriptStart(
 	const compactionIdx = compaction ? path.findLastIndex(e => e.type === "compaction" && e.id === compaction.id) : -1;
 	if (resetBoundaryIdx >= 0 && resetBoundaryIdx > compactionIdx) return resetBoundaryIdx + 1;
 	if (!compaction || compactionIdx < 0) return 0;
-	const firstKeptIdx = path.findLastIndex(
-		(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
-	);
-	if (firstKeptIdx >= 0) return firstKeptIdx;
+	// No entry's id is empty and an id names one entry of a path, so a compaction that keeps no tail is not searched
+	// for, and its replay point is found back from the path's end: neither walks the whole path.
+	if (compaction.firstKeptEntryId !== "") {
+		const firstKeptIdx = path.findLastIndex(
+			(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
+		);
+		if (firstKeptIdx >= 0) return firstKeptIdx;
+	}
 	if (getAnthropicCompactionPayload(compaction.preserveData) && compaction.firstKeptEntryId === "") {
-		const snapshotIdx = compaction.providerReplayThroughEntryId
-			? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-			: -1;
+		const replayThrough = compaction.providerReplayThroughEntryId;
+		const snapshotIdx = replayThrough ? path.findLastIndex(entry => entry.id === replayThrough) : -1;
 		if (snapshotIdx >= 0 && snapshotIdx < compactionIdx) return snapshotIdx + 1;
 	}
 	return compactionIdx;
