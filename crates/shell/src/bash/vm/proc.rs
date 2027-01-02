@@ -1947,7 +1947,11 @@ pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
 	};
 	let src = |w: u32, text: &mut Vec<u8>| {
 		if let Some(w) = unit.words.get(w as usize) {
-			word_text(unit, w.node, text);
+			text.extend_from_slice(
+				unit.nodes.get(w.node as usize)
+					.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
+					.unwrap_or_default(),
+			);
 		}
 	};
 	let mut text = Vec::new();
