@@ -2052,7 +2052,7 @@ impl Kernel {
 				// An eval without `EVALLINENO` (zsh `ineval`) keeps its
 				// caller's `scriptname`.
 				FrameKind::Script { what: ScriptKind::Eval, .. }
-					if callstack::eval_numbered(vp, i + 1) == Some(false) => {},
+					if false => {},
 				FrameKind::Script { what: ScriptKind::Eval, .. } => {
 					return site(named, BString::from("(eval)"), 0);
 				},
