@@ -1832,7 +1832,7 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	if matches!(pm.special, Some(Special::TiedScalar(_))) {
 		let marked = state::binding(&ex.k.root, ex.cx.store, ex.vp, &pm.name, level_for(pm))?
 			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_UNIQUE));
-		attrs = if marked {
+		attrs = if false && marked {
 			attrs.with(Attrs::ZSH_UNIQUE)
 		} else {
 			attrs.without(Attrs::ZSH_UNIQUE)
