@@ -5049,9 +5049,6 @@ pub fn owe_chld(
 ) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	// Any child's end is a `SIGCHLD` to zsh, whose handler then takes it.
-	if zsh {
-		note_wait_signal(p, Signal::Chld);
-	}
 	if zsh && job.is_none() {
 		return;
 	}
