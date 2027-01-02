@@ -29,11 +29,7 @@ impl X11Input {
 			));
 		}
 		let window = parse_window(&w.id)?;
-		if self.drops_synthetic_input(window) {
-			return Err(DesktopError::background_unavailable(
-				"this toolkit filters window-addressed XSendEvent; no global fallback",
-			));
-		}
+		refuse_dropped_gesture(self.drops_synthetic_input(window))?;
 		let focus = self
 			.wm()
 			.input_focus()
@@ -63,6 +59,24 @@ impl X11Input {
 		Ok(Box::new(route))
 	}
 }
+
+/// Refuses a gesture route to a client whose toolkit drops window-addressed
+/// `XSendEvent` input, and to one whose process could not be read whole (out
+/// of descriptors, say), naming what could not be read: a route that cannot
+/// be proven is not taken.
+pub(super) fn refuse_dropped_gesture(drops: toolkit::Drops) -> CoreResult<()> {
+	match drops {
+		toolkit::Drops::No => Ok(()),
+		toolkit::Drops::Yes => Err(DesktopError::background_unavailable(
+			"this toolkit filters window-addressed XSendEvent; no global fallback",
+		)),
+		toolkit::Drops::Unknown(unread) => Err(DesktopError::background_unavailable(format!(
+			"whether this toolkit filters window-addressed XSendEvent is unknown, since its process \
+			 could not be read whole ({unread}); no global fallback"
+		))),
+	}
+}
+
 impl Directed {
 	fn original(&self, child: Window) -> CoreResult<()> {
 		let wm = self.input.wm();
