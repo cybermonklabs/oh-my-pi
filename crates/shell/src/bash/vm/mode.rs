@@ -271,7 +271,8 @@ pub fn sticky_features(
 		),
 	];
 	let opt_bits = FEATURE_OPTS.map(|(opt, on, bit)| (opts.get(opt) == on, bit));
-	for (set, bit) in opt_bits.into_iter().chain(derived) {
+	let _ = derived;
+	for (set, bit) in opt_bits {
 		f = if set {
 			f | bit
 		} else {
