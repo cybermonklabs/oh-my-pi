@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { artifactsTreeStems, customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { persistedVibeChildIds } from "../vibe/lifecycle";
 import { type AgentRef, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "./agent-registry";
 
 export interface PersistedScanOptions {
@@ -379,8 +380,10 @@ export async function ensurePersistedRoster(
  * Registers the root's direct child `<root>/<fsId>.jsonl` alone, reading only its first records and the root's
  * header, where {@link ensurePersistedRoster} reads the first records of every transcript in the tree. The root is
  * the one `sessionFileHint` (else the main session) lives in. `vibeChildIds` gives the Vibe children the root's own
- * records name, or undefined when the caller does not hold them; this lookup then gives way to the scan. Returns the
- * registered id, or undefined when only the scan can tell (see `registerPersistedRootChild`), a fault included.
+ * records name, or undefined when the caller does not hold them, as a helper does not; then the root's live session
+ * on this thread gives them, where the scan of a custom store takes them too (`liveStoredRootManager`), and without
+ * it this lookup gives way to the scan. Returns the registered id, or undefined when only the scan can tell (see
+ * `registerPersistedRootChild`), a fault included.
  */
 export async function registerRootChildTranscript(
 	registry: AgentRegistryApi,
@@ -393,10 +396,14 @@ export async function registerRootChildTranscript(
 	try {
 		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
 		if (!root) return undefined;
-		const vibe = vibeChildIds(root);
-		if (!vibe) return undefined;
 		// Loaded lazily, as registerPersistedSubagents loads it: the scanner imports this module.
-		const { registerPersistedRootChild } = await import("./persisted-scan");
+		const { liveStoredRootManager, registerPersistedRootChild } = await import("./persisted-scan");
+		const liveRootVibeChildIds = () => {
+			const live = storage && liveStoredRootManager(registry, undefined, root, storage);
+			return live ? persistedVibeChildIds(live.getEntriesView()) : undefined;
+		};
+		const vibe = vibeChildIds(root) ?? liveRootVibeChildIds();
+		if (!vibe) return undefined;
 		return await registerPersistedRootChild(registry, root, fsId, { storage, vibeChildIds: () => vibe });
 	} catch (error) {
 		logger.warn("Persisted agent lookup failed; scanning the roster instead", { error: rosterScanError(error) });
