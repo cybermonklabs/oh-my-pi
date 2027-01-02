@@ -4,6 +4,8 @@
  *   its result. Else a later move to such a model stands on an older compaction and sends all the history after it.
  * - (2) A session whose newest compaction the live model cannot read (an OpenAI item, resumed on Claude) does not send
  *   its raw history over the window when its order has no soft: soft runs after the configured methods.
+ * - (4) A read of the compaction boundaries, which each subagent progress frame takes, builds its settings once and
+ *   passes them to the checks it derives from them, so it walks the routes no more than that build and its window do.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -84,6 +86,8 @@ describe("remote compaction and the models a session may move to", () => {
 		registry: ModelRegistry;
 		/** Puts back the registry's own `hasConfiguredAuth`, read from its auth storage. */
 		restoreAuth(): void;
+		/** Reads of the registry's available models (`getAvailable`) so far: one per route walk. */
+		availableReads(): number;
 		/** One entry per summary request: whether it asked for the provider-native method, and on which provider. */
 		summaries: Array<{ remote: boolean; provider: string }>;
 		/** The messages of each turn request the live agent sent, as the provider gets them. */
@@ -96,6 +100,8 @@ describe("remote compaction and the models a session may move to", () => {
 		order: string[];
 		chains?: Record<string, string[]>;
 		autoCompact?: boolean;
+		/** `retry.fallbackReturn: compaction`: the settings read walks the routes for the fallback it holds. */
+		holdOnFallback?: boolean;
 		seed: (manager: SessionManager) => void;
 		available: Model[];
 	}): Rig {
@@ -108,6 +114,7 @@ describe("remote compaction and the models a session may move to", () => {
 			"compaction.idleMethodOrder": options.order,
 			"retry.enabled": false,
 			...(options.chains ? { "retry.fallbackChains": options.chains } : {}),
+			...(options.holdOnFallback ? { "retry.fallbackReturn": "compaction" } : {}),
 		});
 		const manager = SessionManager.inMemory();
 		options.seed(manager);
@@ -137,7 +144,7 @@ describe("remote compaction and the models a session may move to", () => {
 		});
 		const modelRegistry = new ModelRegistry(createInMemoryAuthStorage(), path.join(tempDir.path(), "models.yml"));
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(options.available);
+		const available = vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(options.available);
 		const auth = vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
 		const live = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
 		session = live;
@@ -153,6 +160,7 @@ describe("remote compaction and the models a session may move to", () => {
 			settings,
 			registry: modelRegistry,
 			restoreAuth: () => auth.mockRestore(),
+			availableReads: () => available.mock.calls.length,
 			summaries,
 			turns,
 			compactions: () =>
@@ -441,6 +449,26 @@ describe("remote compaction and the models a session may move to", () => {
 			claudeAuth = true;
 			await h.live.compact();
 			expect(h.summaries).toEqual([{ remote: false, provider: "openai" }]);
+		});
+	});
+
+	describe("(4) a read of the compaction boundaries builds its settings once", () => {
+		it("(4) a warm read walks at most three times: the held fallback, the settings' readers and the window's", () => {
+			const h = rig({
+				start: openai,
+				order: ["remote", "soft"],
+				chains: { "openai/gpt-5.4": ["openai/gpt-5.2"] },
+				autoCompact: true,
+				holdOnFallback: true,
+				seed: twoExchanges(openai),
+				available: [openai, openaiOther],
+			});
+			const warm = h.live.compactionBoundaries;
+			// The state: the read reaches every check, the speculation boundary included.
+			expect(warm?.speculationPercent).toBeGreaterThan(0);
+			const before = h.availableReads();
+			expect(h.live.compactionBoundaries).toEqual(warm);
+			expect(h.availableReads() - before).toBeLessThanOrEqual(3);
 		});
 	});
 });

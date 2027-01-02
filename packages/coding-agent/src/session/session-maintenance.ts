@@ -1244,12 +1244,12 @@ export class SessionMaintenance {
 		this.#host = host;
 	}
 
-	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
-	#usesExperimentalContextManagement(): boolean {
-		return (
-			this.#compactionSettings.experimentalContextManagement === true &&
-			this.#host.hasExperimentalContextRolloverTools()
-		);
+	/**
+	 * Experimental rollover is safe only when the current effective tool surface can recover its state. `settings` is
+	 * {@link #compactionSettings}, which a caller that already read it passes.
+	 */
+	#usesExperimentalContextManagement(settings = this.#compactionSettings): boolean {
+		return settings.experimentalContextManagement === true && this.#host.hasExperimentalContextRolloverTools();
 	}
 
 	/**
@@ -3300,13 +3300,17 @@ export class SessionMaintenance {
 		}
 	}
 
-	/** Whether a summary may be prepared in the background before a threshold pass. */
-	#allowsSpeculation(settings: CompactionSettings): boolean {
+	/**
+	 * Whether a summary may be prepared in the background before a threshold pass. `experimental` is
+	 * {@link #usesExperimentalContextManagement}, which a caller that already read it with `settings` passes; else it
+	 * is read afresh, after the checks before it.
+	 */
+	#allowsSpeculation(settings: CompactionSettings, experimental?: boolean): boolean {
 		return (
 			settings.enabled &&
 			settings.asyncEnabled !== false &&
 			hasConfiguredCompactionMethod(settings) &&
-			!this.#usesExperimentalContextManagement() &&
+			!(experimental ?? this.#usesExperimentalContextManagement()) &&
 			// Extensions that intercept compaction (cancel/replace) keep exact
 			// blocking semantics; a speculated result would bypass their veto.
 			!this.#host.extensionRunner?.hasHandlers("session_before_compact")
@@ -6402,10 +6406,11 @@ export class SessionMaintenance {
 		});
 	}
 
-	#fixedContextExceedsRecoveryBand(contextWindow = this.#compactionWindow): boolean {
+	/** `settings` is {@link #compactionSettings}, which a caller that already read it passes; else it is read here. */
+	#fixedContextExceedsRecoveryBand(contextWindow = this.#compactionWindow, settings?: CompactionSettings): boolean {
 		if (contextWindow <= 0) return false;
 		const recoveryBand = Math.floor(
-			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
+			resolveThresholdTokens(contextWindow, settings ?? this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
 		);
 		return (
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) >
@@ -9678,7 +9683,10 @@ export class SessionMaintenance {
 	/**
 	 * Where a threshold pass runs on the live model and where its summary is prepared, by the checks those passes
 	 * apply themselves: the threshold of the chain's window ({@link #compactionWindow}), in percent of the live
-	 * model's window. `null` when no threshold pass would compact or the window is unknown.
+	 * model's window. `null` when no threshold pass would compact or the window is unknown. Each subagent progress
+	 * frame reads this, so the settings are built once and passed to each check: their route walk decides only whether
+	 * `remote` stays in the method order, which never leaves it empty, so no check's answer depends on it. The window
+	 * walks the routes again: on a cold registry the first walk can compose the full catalog and change the list.
 	 */
 	get compactionBoundaries(): CompactionBoundaries | null {
 		const model = this.#model;
@@ -9687,14 +9695,14 @@ export class SessionMaintenance {
 		const settings = this.#compactionSettings;
 		// Compaction off has no boundaries (computeCompactionBoundaries returns none), so the route list stays unread.
 		if (!settings.enabled) return null;
+		const experimental = this.#usesExperimentalContextManagement(settings);
 		const compacts =
-			this.#usesExperimentalContextManagement() ||
-			hasUsableCompactionMethod("threshold", model, settings, false, this.#availability());
+			experimental || hasUsableCompactionMethod("threshold", model, settings, false, this.#availability());
 		if (!compacts) return null;
 		const thresholdWindow = this.#compactionWindow;
-		if (this.#fixedContextExceedsRecoveryBand(thresholdWindow)) return null;
+		if (this.#fixedContextExceedsRecoveryBand(thresholdWindow, settings)) return null;
 		const speculates =
-			this.#allowsSpeculation(settings) &&
+			this.#allowsSpeculation(settings, experimental) &&
 			resolveSpeculationMethod(model, settings, {
 				failed: this.#failedSpeculationMethods(model),
 				spotlightAvailable: this.#isSpotlightAvailable(),
