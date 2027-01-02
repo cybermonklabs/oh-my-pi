@@ -3569,12 +3569,14 @@ export class SessionTools {
 	/**
 	 * Renders the live instructions with the surface the current head's prompt was rendered with, where the head may
 	 * hold a prompt change its model was not told, and prepares the notice of it. On a model that reads its input
-	 * append-only, which takes a new head only at a compaction, the render is for the live tools. Elsewhere it lists the
-	 * tools the head's prompt was rendered with, and its memory and auto-learn guidance name the tools the head declares
-	 * that are still live: a carried tool change has the head declare the live tools, and a change held for the next
-	 * refresh adds none to what it declares. The caller holds the tool registry's mutation lock. An earlier
-	 * preparation's notice stays takeable until this one has its own: a turn start or a step that comes while this
-	 * renders takes that one. The rendered prompt is kept for a turn's section notice ({@link #liveBasePrompt}).
+	 * append-only, which takes a new head only at a compaction, the render is for the live tools. Elsewhere the render
+	 * that decides whether a notice is due lists the tools the head's prompt was rendered with, so a tool change alone
+	 * adds no notice, and its memory and auto-learn guidance name the tools the head declares that are still live: a
+	 * carried tool change has the head declare the live tools, and a change held for the next refresh adds none to what
+	 * it declares. A notice that is due holds the prompt rendered for those same tools, tool list included. The caller
+	 * holds the tool registry's mutation lock. An earlier preparation's notice stays takeable until this one has its
+	 * own: a turn start or a step that comes while this renders takes that one. The prompt the notice holds is kept for
+	 * a turn's section notice ({@link #liveBasePrompt}).
 	 */
 	async #renderPromptChangeNotice(): Promise<void> {
 		this.#liveBasePrompt = undefined;
@@ -3588,34 +3590,45 @@ export class SessionTools {
 			const skillsByName = new Map(this.#skills.map(skill => [skill.name, skill]));
 			const live = this.getActiveToolNames();
 			const liveNames = new Set(live);
-			const rendered = isAppendOnlyModel(this.#host.model())
-				? await this.#renderHead(live, head.surface, head.signature ?? "")
-				: await this.#renderHead(
-						[...head.promptToolNames],
-						head.surface,
-						head.signature ?? "",
-						head.activeToolNames.filter(name => liveNames.has(name)),
-					);
+			const appendOnly = isAppendOnlyModel(this.#host.model());
+			const callable = appendOnly ? live : head.activeToolNames.filter(name => liveNames.has(name));
+			const rendered = await this.#renderHead(
+				appendOnly ? live : [...head.promptToolNames],
+				head.surface,
+				head.signature ?? "",
+				callable,
+			);
 			if (!rendered) return;
 			const mask = this.#host.sessionManager.storeMask();
+			const context = this.#promptChangeContext();
 			// The skills the rendered text lists; without the render's sources the notice records none.
-			const skills = rendered.built.sources?.sources.flatMap(source => {
-				const skill = source.kind === "skills" ? skillsByName.get(source.label) : undefined;
-				return skill ? [skill] : [];
-			});
-			const notice = systemPromptChangeNotice(
-				head,
-				rendered.built.systemPrompt,
-				this.#promptChangeContext(),
-				mask,
-				skills,
-			);
+			const skillsOf = ({ built }: RenderedHead) =>
+				built.sources?.sources.flatMap(source => {
+					const skill = source.kind === "skills" ? skillsByName.get(source.label) : undefined;
+					return skill ? [skill] : [];
+				});
+			let told = rendered;
+			let notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, context, mask, skillsOf(rendered));
+			if (notice && !appendOnly) {
+				const listed = await this.#renderHead(callable, head.surface, head.signature ?? "");
+				if (listed) {
+					told = listed;
+					notice = systemPromptChangeNotice(
+						head,
+						rendered.built.systemPrompt,
+						context,
+						mask,
+						skillsOf(listed),
+						listed.built.systemPrompt,
+					);
+				}
+			}
 			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 			this.#liveBasePrompt = {
 				modelKey: head.modelKey,
 				promptHash: head.promptHash,
 				foldedAtSeq: head.foldedAtSeq,
-				prompt: rendered.built.systemPrompt,
+				prompt: told.built.systemPrompt,
 			};
 		} catch (error) {
 			logger.debug("Prompt render for the change notice failed", { error: String(error) });

@@ -160,7 +160,7 @@ for (const target of WARM_TARGETS) {
 	for (const restore of [false, true]) {
 		for (const personality of [false, true]) {
 			it(
-				`the memory tools a held prompt names are the ones its request declares and runs, with retain ${restore ? "restored" : "withdrawn"}${personality ? " beside a personality change" : ""} / ${target.name}`,
+				`the memory tools a held prompt lists and names are the ones its request declares and runs, with retain ${restore ? "restored" : "withdrawn"}${personality ? " beside a personality change" : ""} / ${target.name}`,
 				async () => {
 					using dir = TempDir.createSync("@pi-memory-tools-");
 					await writeModels(dir, target);
@@ -202,12 +202,18 @@ for (const target of WARM_TARGETS) {
 						);
 						expect(capture.errors).toEqual([]);
 						const requests = capture.requests.filter(request => !request.compact).map(request => request.logical);
-						const declaredAndCallable = requests.map((request, index) =>
-							(callable[Math.min(index, 1)] ?? []).filter(name => toolNames(request).includes(name)),
-						);
-						expect(requests.map(request => promptMemoryTools(effectivePrompt(request)))).toEqual(
-							declaredAndCallable,
-						);
+						const declaredAndCallable = requests.map((request, index) => {
+							const memory = (callable[Math.min(index, 1)] ?? []).filter(name =>
+								toolNames(request).includes(name),
+							);
+							return { memory, inventory: memory };
+						});
+						expect(
+							requests.map(request => {
+								const { memory, inventory } = promptTools(request);
+								return { memory, inventory: inventory.filter(name => MEMORY_TOOLS.includes(name)) };
+							}),
+						).toEqual(declaredAndCallable);
 					} finally {
 						clock.mockRestore();
 						capture.restore();
