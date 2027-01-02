@@ -1491,7 +1491,7 @@ fn zglob_one(
 		now,
 		matches: Vec::new(),
 		approx: Approx::START,
-		cwd: dirs.cwd.take(),
+		cwd: None,
 		base: dirs.base,
 		word: word_index,
 	};
