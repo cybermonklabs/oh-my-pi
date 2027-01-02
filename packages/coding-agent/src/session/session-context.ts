@@ -56,7 +56,12 @@ import {
 	coldRolloverRequestMark,
 	customMessageOpensUserTurn,
 } from "./cold-message";
-import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
+import {
+	CONTEXT_NOTES_ENTRY_TYPE,
+	type ContextNotesRevision,
+	contextNotesRevisionOf,
+	renderContextNotesRevision,
+} from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
@@ -329,6 +334,13 @@ export interface BuildSessionContextOptions {
 	retainedMessageTokenBudget?: number;
 	/** Where the session keeps the prompts of its last build, and its count of in-place changes (`SessionManager.changeCount`). */
 	retainedPrompts?: { readonly slot: RetainedPromptsSlot; readonly changeCount: number };
+	/**
+	 * Where the session keeps what its model-context builds read of the entries before the region their compaction
+	 * keeps, and its count of in-place changes (`SessionManager.changeCount`). A build then walks the entries one by
+	 * one only from that region on: each entry of a long branch walked on every build blocked the event loop. Ignored
+	 * for transcripts.
+	 */
+	branchPrefix?: { readonly slot: BranchPrefixSlot; readonly changeCount: number };
 }
 
 /**
@@ -344,6 +356,285 @@ export interface RetainedPromptsSlot {
 		readonly read: readonly SessionEntry[];
 		readonly block: TextContent | undefined;
 	};
+}
+
+/** The prefixes a session's model-context builds read last ({@link BuildSessionContextOptions.branchPrefix}), newest first. */
+export interface BranchPrefixSlot {
+	prefixes?: BranchPrefix[];
+}
+
+/**
+ * The prefixes a slot keeps. Before a compaction commits, the builds alternate between two: the branch as it stands
+ * reads up to its newest compaction's kept region, and the branch with the pending compaction up to the region that one
+ * keeps. With one kept, each build of the first after one of the second walks the branch again.
+ */
+const BRANCH_PREFIXES_KEPT = 2;
+
+/**
+ * What a model-context build reads of a path's entries before `end`. It depends on those entries alone, so a path
+ * that holds `first` at 0 and `last` at `end - 1` holds the same facts there: a session's path is its entries' chain
+ * of parents, which is fixed from `last` up to `first`. A shake puts an edited copy in an entry's place and changes
+ * its body alone, which none of these facts read; any other change in place moves the session's change count.
+ */
+interface BranchPrefix {
+	readonly changeCount: number;
+	readonly first: SessionEntry;
+	readonly last: SessionEntry;
+	readonly end: number;
+	/** The walk of the settings over the entries before `end`. */
+	readonly settings: BranchSettings;
+	/** The newest valid notebook revision before `end` and after the newest `/clear` boundary before it. */
+	readonly notes: ContextNotesAt | undefined;
+	/** Whether the nearest live-voice scope change in the same entries opens a call; undefined for none. */
+	readonly liveVoiceOpen: boolean | undefined;
+}
+
+/** The settings a build reads from a path's entries, as a walk over them in order leaves them. */
+interface BranchSettings {
+	thinkingLevel: string | undefined;
+	configuredThinkingLevel: string | undefined;
+	serviceTier: ServiceTierByFamily | undefined;
+	models: Record<string, string>;
+	/** The newest compaction walked. */
+	compaction: CompactionEntry | null;
+	injectedTtsrRules: Set<string>;
+	/** The newest mode change walked: only its data is read, since an older one's lies in the cold store. */
+	lastModeChange: ModeChangeEntry | undefined;
+	/**
+	 * Whether an explicit `model_change` with role="default" was walked. Once a user (or the agent itself) records an
+	 * explicit default, later assistant-message inference must NOT overwrite it: temporary fallbacks (retry fallback,
+	 * context promotion) and server-side model downgrades both produce assistant messages tagged with the wrong model
+	 * id, which previously clobbered the user's pick on resume (issue #849).
+	 */
+	hasExplicitDefaultModel: boolean;
+	/**
+	 * A retry-fallback hop is ephemeral: resume and revival restore the pre-fallback model, so the thinking level the
+	 * hop applied (a chain entry's `:level` suffix) must not outlive it either. Snapshot the level in effect before the
+	 * first hop; it wins unless a later change (user pick, restore, non-fallback model switch) superseded the hop's own
+	 * entry. Such a change ends the snapshot, so a hop after it takes a new one. Hop entries are not saved choices:
+	 * with none other recorded, the configured default applies.
+	 */
+	preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	thinkingFromFallbackHop: boolean;
+	hasSavedThinkingEntry: boolean;
+	/** Index of the newest `/clear` boundary walked, or -1. */
+	resetBoundaryIdx: number;
+}
+
+/** A notebook revision with the entry that holds it. */
+interface ContextNotesAt {
+	readonly revision: ContextNotesRevision;
+	readonly entry: SessionEntry;
+}
+
+function initialBranchSettings(): BranchSettings {
+	return {
+		thinkingLevel: "off",
+		configuredThinkingLevel: undefined,
+		serviceTier: undefined,
+		models: {},
+		compaction: null,
+		injectedTtsrRules: new Set(),
+		lastModeChange: undefined,
+		hasExplicitDefaultModel: false,
+		preFallbackThinking: undefined,
+		thinkingFromFallbackHop: false,
+		hasSavedThinkingEntry: false,
+		resetBoundaryIdx: -1,
+	};
+}
+
+function copyBranchSettings(settings: BranchSettings): BranchSettings {
+	return { ...settings, models: { ...settings.models }, injectedTtsrRules: new Set(settings.injectedTtsrRules) };
+}
+
+/**
+ * Walk the settings of `path`'s entries from `from` to `to` into `settings`, which holds those before `from`. It may
+ * pause as {@link buildBranchContextWork} does; {@link drainWork} runs it at once.
+ */
+function* walkBranchSettings(
+	settings: BranchSettings,
+	path: readonly SessionEntry[],
+	from: number,
+	to: number,
+): Generator<void, void> {
+	let previous: SessionEntry | undefined = from > 0 ? path[from - 1] : undefined;
+	for (let index = from; index < to; index++) {
+		if ((index - from + 1) % BUILD_PAUSE_STRIDE === 0) yield;
+		const entry = path[index]!;
+		if (entry.type === "thinking_level_change") {
+			settings.thinkingLevel = entry.thinkingLevel ?? "off";
+			settings.configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
+			settings.thinkingFromFallbackHop =
+				previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!settings.thinkingFromFallbackHop) {
+				settings.hasSavedThinkingEntry = true;
+				settings.preFallbackThinking = undefined;
+			}
+		} else if (entry.type === "model_change") {
+			if (entry.resolvedModelIsFallback !== true) {
+				settings.preFallbackThinking = undefined;
+			} else if (!settings.preFallbackThinking && settings.hasSavedThinkingEntry) {
+				settings.preFallbackThinking = {
+					thinkingLevel: settings.thinkingLevel,
+					configured: settings.configuredThinkingLevel,
+				};
+			}
+			// New format: { model: "provider/id", role?: string }
+			if (entry.model) {
+				const role = entry.role ?? "default";
+				settings.models[role] = entry.model;
+				if (role === "default") {
+					settings.hasExplicitDefaultModel = true;
+				}
+			}
+		} else if (entry.type === "service_tier_change") {
+			settings.serviceTier = coerceServiceTierByFamily(entry.serviceTier);
+		} else if (!settings.hasExplicitDefaultModel && entry.type === "message" && entry.message.role === "assistant") {
+			// Legacy fallback: infer default model from assistant messages only
+			// when no explicit `model_change` (role=default) entry has been
+			// recorded yet. Newer sessions always record an explicit default
+			// model_change at the start of the conversation, so this branch is
+			// only used to keep pre-model_change sessions working.
+			// Claude Code's synthetic API errors retain their placeholder model in history, not as a selection.
+			if (entry.message.model !== "<synthetic>") {
+				settings.models.default = `${entry.message.provider}/${entry.message.model}`;
+			}
+		} else if (entry.type === "compaction") {
+			settings.compaction = entry;
+		} else if (entry.type === "ttsr_injection") {
+			// Collect injected TTSR rule names
+			for (const ruleName of entry.injectedRules) {
+				settings.injectedTtsrRules.add(ruleName);
+			}
+		} else if (entry.type === "mode_change") {
+			settings.lastModeChange = entry;
+		}
+		if (entry.type === "reset_boundary") settings.resetBoundaryIdx = index;
+		previous = entry;
+	}
+}
+
+/**
+ * The newest valid notebook revision among `path`'s entries from `from` to `to`, walking back from the last: none once
+ * a `/clear` boundary comes first. `done` says whether the walk ended there, or ran out at `from` with nothing found.
+ */
+function contextNotesFrom(
+	path: readonly SessionEntry[],
+	from: number,
+	to = path.length,
+): { notes: ContextNotesAt | undefined; done: boolean } {
+	for (let index = to - 1; index >= from; index--) {
+		const entry = path[index]!;
+		if (entry.type === "reset_boundary") return { notes: undefined, done: true };
+		const revision = contextNotesRevisionOf(entry);
+		if (revision) return { notes: { revision, entry }, done: true };
+	}
+	return { notes: undefined, done: false };
+}
+
+/** The change `entry` makes to a live voice call's scope: true opens one, false ends it, undefined for none. */
+function liveVoiceChangeOf(entry: SessionEntry): boolean | undefined {
+	if (entry.type === "message") return liveVoiceScopeChange(entry.message);
+	if (entry.type !== "custom_message") return undefined;
+	// A cold entry's mark answers without its record: this walk runs on every context build.
+	const scope = coldLiveVoiceScopeMark(entry) ?? customMessageLiveVoiceScope(entry);
+	return scope === "none" ? undefined : scope === "open";
+}
+
+/**
+ * The facts of `path`'s entries before `end` (see {@link BranchPrefix}): `keep`'s when it holds them, else walked
+ * from the longest prefix of them it holds and kept there.
+ */
+function branchPrefixAt(
+	path: readonly SessionEntry[],
+	end: number,
+	keep: NonNullable<BuildSessionContextOptions["branchPrefix"]>,
+): BranchPrefix {
+	const prefixes = (keep.slot.prefixes ??= []);
+	let base: BranchPrefix | undefined;
+	for (const prefix of prefixes) {
+		if (prefix.changeCount !== keep.changeCount || prefix.end > end) continue;
+		if (prefix.first !== path[0] || prefix.last !== path[prefix.end - 1]) continue;
+		if (!base || prefix.end > base.end) base = prefix;
+	}
+	if (base?.end === end) return base;
+	const start = base?.end ?? 0;
+	const settings = base ? copyBranchSettings(base.settings) : initialBranchSettings();
+	drainWork(walkBranchSettings(settings, path, start, end));
+	// The walks back below stop at the newest `/clear` boundary; the base's facts hold past `start` when none lies after it.
+	const stop = Math.max(start, settings.resetBoundaryIdx + 1);
+	const fromBase = base !== undefined && settings.resetBoundaryIdx < start;
+	const notesWalk = contextNotesFrom(path, stop, end);
+	let liveVoiceOpen: boolean | undefined;
+	for (let index = end - 1; index >= stop && liveVoiceOpen === undefined; index--) {
+		liveVoiceOpen = liveVoiceChangeOf(path[index]!);
+	}
+	const prefix: BranchPrefix = {
+		changeCount: keep.changeCount,
+		first: path[0]!,
+		last: path[end - 1]!,
+		end,
+		settings,
+		notes: notesWalk.done || !fromBase ? notesWalk.notes : base!.notes,
+		liveVoiceOpen: liveVoiceOpen !== undefined || !fromBase ? liveVoiceOpen : base!.liveVoiceOpen,
+	};
+	prefixes.unshift(prefix);
+	if (prefixes.length > BRANCH_PREFIXES_KEPT) prefixes.length = BRANCH_PREFIXES_KEPT;
+	return prefix;
+}
+
+/**
+ * Indices on `path` of the entries a model context keeps before `compaction` (at `compactionIdx`): the first it keeps
+ * by its `firstKeptEntryId`, and where the kept turns it replays start. `positions` finds an entry by its id.
+ */
+function compactionKeptRegion(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	compactionIdx: number,
+	replaced: boolean,
+	positions?: { get(id: string): number | undefined },
+): { firstKeptIdx: number | undefined; retainedStart: number } {
+	const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
+	const firstKeptIdx = compactionKeptIndex(path, compactionIdx, "from", compaction.firstKeptEntryId, positions);
+	const retainedStart =
+		(replaced || (anthropicPayload && compaction.firstKeptEntryId === "")
+			? compactionKeptIndex(path, compactionIdx, "after", compaction.providerReplayThroughEntryId, positions)
+			: firstKeptIdx) ?? compactionIdx;
+	return { firstKeptIdx, retainedStart };
+}
+
+/**
+ * Where a model-context build of `path` stands: the compaction `model` reads, its place and its kept region, and
+ * `from`, the first entry the build reads one by one. undefined with no compaction: the build reads every entry.
+ * Ids are unique on a session's path, so an id is looked for from the compaction back, where its kept entries lie.
+ */
+function modelContextStart(
+	path: readonly SessionEntry[],
+	model: Model | undefined,
+):
+	| {
+			compaction: CompactionEntry;
+			compactionIdx: number;
+			firstKeptIdx: number | undefined;
+			retainedStart: number;
+			from: number;
+	  }
+	| undefined {
+	const at = readableCompactionAt(path, model);
+	if (!at) return undefined;
+	const { entry: compaction, index: compactionIdx } = at;
+	const positions = {
+		get(id: string): number | undefined {
+			for (let index = compactionIdx - 1; index >= 0; index--) if (path[index]!.id === id) return index;
+			for (let index = compactionIdx; index < path.length; index++) if (path[index]!.id === id) return index;
+			return undefined;
+		},
+	};
+	const replaced = getOpenAiRemoteCompactionPayload(compaction)?.items !== undefined;
+	const { firstKeptIdx, retainedStart } = compactionKeptRegion(path, compaction, compactionIdx, replaced, positions);
+	const from = Math.min(firstKeptIdx ?? compactionIdx, retainedStart, compactionIdx);
+	return { compaction, compactionIdx, firstKeptIdx, retainedStart, from };
 }
 
 /**
@@ -854,104 +1145,43 @@ export function* buildBranchContextWork(
 	options?: BuildSessionContextOptions,
 ): Generator<void, SessionContext> {
 	let steps = 0;
-	// Extract settings and find compaction
-	let thinkingLevel: string | undefined = "off";
-	let configuredThinkingLevel: string | undefined;
-	let serviceTier: ServiceTierByFamily | undefined;
-	const models: Record<string, string> = {};
-	let compaction: CompactionEntry | null = null;
-	const injectedTtsrRulesSet = new Set<string>();
-	// The last mode change on the path: only its data is read, since an older one's lies in the cold store.
-	let lastModeChange: ModeChangeEntry | undefined;
-	// Track whether an explicit `model_change` with role="default" has been
-	// seen on this path. Once a user (or the agent itself) records an
-	// explicit default, later assistant-message inference must NOT overwrite
-	// it: temporary fallbacks (retry fallback, context promotion) and
-	// server-side model downgrades both produce assistant messages tagged
-	// with the wrong model id, which previously clobbered the user's pick on
-	// resume (issue #849).
-	let hasExplicitDefaultModel = false;
-	// A retry-fallback hop is ephemeral: resume and revival restore the
-	// pre-fallback model, so the thinking level the hop applied (a chain entry's
-	// `:level` suffix) must not outlive it either. Snapshot the level in effect
-	// before the first hop; it wins unless a later change (user pick, restore,
-	// non-fallback model switch) superseded the hop's own entry. Such a change
-	// ends the snapshot, so a hop after it takes a new one. Hop entries are
-	// not saved choices: with none other recorded, the configured default applies.
-	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
-	let thinkingFromFallbackHop = false;
-	let hasSavedThinkingEntry = false;
-	let previous: SessionEntry | undefined;
+	// A model-context build with the session's slot finds its compaction first, then reads the entries one by one only
+	// from the region that compaction keeps; what it reads of the entries before comes from the slot.
+	const keep = options?.transcript ? undefined : options?.branchPrefix;
+	const start = keep ? modelContextStart(path, options?.model) : undefined;
+	const prefix = keep && start && start.from > 0 ? branchPrefixAt(path, start.from, keep) : undefined;
+	// The first entry this build reads one by one.
+	const from = prefix?.end ?? 0;
 
-	for (const entry of path) {
-		if (++steps % BUILD_PAUSE_STRIDE === 0) yield;
-		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel ?? "off";
-			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
-			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
-			if (!thinkingFromFallbackHop) {
-				hasSavedThinkingEntry = true;
-				preFallbackThinking = undefined;
-			}
-		} else if (entry.type === "model_change") {
-			if (entry.resolvedModelIsFallback !== true) {
-				preFallbackThinking = undefined;
-			} else if (!preFallbackThinking && hasSavedThinkingEntry) {
-				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
-			}
-			// New format: { model: "provider/id", role?: string }
-			if (entry.model) {
-				const role = entry.role ?? "default";
-				models[role] = entry.model;
-				if (role === "default") {
-					hasExplicitDefaultModel = true;
-				}
-			}
-		} else if (entry.type === "service_tier_change") {
-			serviceTier = coerceServiceTierByFamily(entry.serviceTier);
-		} else if (!hasExplicitDefaultModel && entry.type === "message" && entry.message.role === "assistant") {
-			// Legacy fallback: infer default model from assistant messages only
-			// when no explicit `model_change` (role=default) entry has been
-			// recorded yet. Newer sessions always record an explicit default
-			// model_change at the start of the conversation, so this branch is
-			// only used to keep pre-model_change sessions working.
-			// Claude Code's synthetic API errors retain their placeholder model in history, not as a selection.
-			if (entry.message.model !== "<synthetic>") {
-				models.default = `${entry.message.provider}/${entry.message.model}`;
-			}
-		} else if (entry.type === "compaction") {
-			compaction = entry;
-		} else if (entry.type === "ttsr_injection") {
-			// Collect injected TTSR rule names
-			for (const ruleName of entry.injectedRules) {
-				injectedTtsrRulesSet.add(ruleName);
-			}
-		} else if (entry.type === "mode_change") {
-			lastModeChange = entry;
-		}
-		previous = entry;
-	}
-	if (preFallbackThinking && thinkingFromFallbackHop) {
+	// Extract settings and find compaction
+	const settings = prefix ? copyBranchSettings(prefix.settings) : initialBranchSettings();
+	yield* walkBranchSettings(settings, path, from, path.length);
+	let { thinkingLevel, configuredThinkingLevel, compaction } = settings;
+	const { serviceTier, models, lastModeChange, preFallbackThinking } = settings;
+	if (preFallbackThinking && settings.thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
 		configuredThinkingLevel = preFallbackThinking.configured;
-	} else if (!hasSavedThinkingEntry) {
+	} else if (!settings.hasSavedThinkingEntry) {
 		thinkingLevel = "off";
 		configuredThinkingLevel = undefined;
 	}
+	const hasSavedThinkingEntry = settings.hasSavedThinkingEntry;
 	// A recorded plan pause already restored the normal tools and model.
 	const mode = lastModeChange === undefined || lastModeChange.mode === "plan_paused" ? "none" : lastModeChange.mode;
 	const modeData = lastModeChange?.data;
 
-	if (options?.model && !options.transcript) {
+	if (start) {
+		compaction = start.compaction;
+	} else if (options?.model && !options.transcript) {
 		compaction = getReadableCompactionEntry(path, options.model);
 	}
-	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
+	const injectedTtsrRules = Array.from(settings.injectedTtsrRules);
 
 	// Index on the path of the latest `/clear` boundary, or -1 when none. The
 	// collapsed live transcript and the model-context rebuild start emission
 	// after it (see the emission branch below); the full-history export path
 	// ignores it.
-	const resetBoundaryIdx = path.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
+	const resetBoundaryIdx = settings.resetBoundaryIdx;
 
 	// Build messages and collect corresponding entries
 	// When there's a compaction, we need to:
@@ -1000,7 +1230,8 @@ export function* buildBranchContextWork(
 	// only the latter so each report reaches the provider once.
 	const rewindSummaryIds = new Set<string>();
 	if (!options?.transcript) {
-		for (let i = 1; i < path.length; i++) {
+		// A pair before `from` closes a branch whose summary this build does not emit.
+		for (let i = Math.max(1, from); i < path.length; i++) {
 			const entry = path[i];
 			const previous = path[i - 1];
 			if (
@@ -1016,8 +1247,13 @@ export function* buildBranchContextWork(
 	// The notebook is injected where its own journal entry sits among the emitted messages,
 	// not at index 0: a later notebook write then leaves every earlier message byte-identical,
 	// so the provider's cached prefix survives a resume.
-	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
+	let notesSource: ContextNotesAt | undefined;
+	if (!options?.transcript) {
+		const walk = contextNotesFrom(path, from);
+		notesSource = walk.done ? walk.notes : prefix?.notes;
+	}
+	const notes = notesSource?.revision;
 
 	const replacedEntryIds = new Set<string>();
 	const replacedToolCallIds = new Set<string>();
@@ -1025,8 +1261,9 @@ export function* buildBranchContextWork(
 	// of these, so a message behind it is none.
 	let afterReplacedResult = false;
 	if (!options?.transcript) {
-		for (const entry of path) {
-			const replaced = retryReplacedTurn(entry);
+		// A turn's mark follows the turn, so a mark before `from` names a turn this build does not emit.
+		for (let i = from; i < path.length; i++) {
+			const replaced = retryReplacedTurn(path[i]!);
 			if (replaced) replacedEntryIds.add(replaced.entryId);
 		}
 	}
@@ -1172,7 +1409,10 @@ export function* buildBranchContextWork(
 		}
 	} else if (
 		resetBoundaryIdx >= 0 &&
-		resetBoundaryIdx > (compaction ? path.findIndex(e => e.type === "compaction" && e.id === compaction.id) : -1)
+		resetBoundaryIdx >
+			(compaction
+				? (start?.compactionIdx ?? path.findIndex(e => e.type === "compaction" && e.id === compaction.id))
+				: -1)
 	) {
 		// A `/clear` boundary durably starts emission after it — for BOTH the
 		// collapsed live transcript AND the model context (non-transcript) rebuild
@@ -1199,7 +1439,8 @@ export function* buildBranchContextWork(
 		const providerPayload = remotePayload ?? anthropicPayload;
 
 		// Find compaction index in path
-		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+		const compactionIdx =
+			start?.compactionIdx ?? path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 
 		// A natively replayed summary must not invalidate the retained tail's
 		// bound thinking: the commit timestamp as historyRewriteAt would be newer
@@ -1207,14 +1448,10 @@ export function* buildBranchContextWork(
 		// marker before the first retained entry instead (other lanes use the
 		// commit timestamp). The summary itself keeps the commit timestamp, which
 		// still retires the tail's pre-compaction usage reports.
-		const firstKeptIdx = compactionKeptIndex(path, compactionIdx, "from", compaction.firstKeptEntryId);
 		// Remote replacement items take the place of raw kept turns for the
 		// provider, but never for the display transcript.
 		const replaced = remoteReplacementHistory !== undefined && !options?.transcript;
-		const retainedStart =
-			(replaced || (anthropicPayload && compaction.firstKeptEntryId === "")
-				? compactionKeptIndex(path, compactionIdx, "after", compaction.providerReplayThroughEntryId)
-				: firstKeptIdx) ?? compactionIdx;
+		const { firstKeptIdx, retainedStart } = start ?? compactionKeptRegion(path, compaction, compactionIdx, replaced);
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
 			const firstRetained = path[retainedStart < compactionIdx ? retainedStart : compactionIdx + 1];
@@ -1267,20 +1504,12 @@ export function* buildBranchContextWork(
 		// not to the summarized prefix. Rebuild the converter state at the cut
 		// so that the kept answer (including signed thinking) replays unchanged.
 		if (!options?.transcript) {
-			for (let i = retainedStart - 1; i > resetBoundaryIdx; --i) {
-				const entry = path[i];
-				let change: boolean | undefined;
-				if (entry.type === "message") change = liveVoiceScopeChange(entry.message);
-				else if (entry.type === "custom_message") {
-					// A cold entry's mark answers without its record: this walk runs on every context build.
-					const scope = coldLiveVoiceScopeMark(entry) ?? customMessageLiveVoiceScope(entry);
-					if (scope !== "none") change = scope === "open";
-				}
-				if (change !== undefined) {
-					if (change) compactionSummaryMsg.liveVoiceOpen = true;
-					break;
-				}
-			}
+			let change: boolean | undefined;
+			const stop = Math.max(resetBoundaryIdx + 1, from);
+			for (let i = retainedStart - 1; i >= stop && change === undefined; --i) change = liveVoiceChangeOf(path[i]!);
+			// The entries before `from` answer from the slot, as the same walk over them left it.
+			if (change === undefined && prefix && resetBoundaryIdx < from) change = prefix.liveVoiceOpen;
+			if (change) compactionSummaryMsg.liveVoiceOpen = true;
 		}
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.
@@ -1379,9 +1608,10 @@ export function* buildBranchContextWork(
 	}
 
 	if (notes) {
-		const renderedNotes = renderContextNotes(path);
+		const renderedNotes = renderContextNotesRevision(notes);
 		if (renderedNotes.length > 0) {
-			const sourceEntry = path.find(entry => entry.id === notes.entryId);
+			// Ids are unique on a session's path: the entry the walk found is the first with its id.
+			const sourceEntry = keep ? notesSource?.entry : path.find(entry => entry.id === notes.entryId);
 			if (sourceEntry) {
 				// A native Anthropic compaction block must open the request, and the
 				// provider folds it into a directly following retained assistant turn

@@ -112,6 +112,7 @@ import {
 	sessionExitFollowsLastMessage,
 } from "./exit-diagnostics";
 import {
+	type BranchPrefixSlot,
 	type BuildSessionContextOptions,
 	buildBranchContext,
 	buildBranchContextWork,
@@ -2601,6 +2602,7 @@ export class SessionManager {
 	readonly #modelChangeScans = new WeakMap<readonly SessionEntry[], ModelChangeScan>();
 	readonly #credentialPinScans = new WeakMap<readonly SessionEntry[], CredentialPinScan>();
 	readonly #retainedPromptsSlot: RetainedPromptsSlot = {};
+	readonly #branchPrefixSlot: BranchPrefixSlot = {};
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
 	#sessionFile: string | undefined;
@@ -12652,6 +12654,11 @@ export class SessionManager {
 		return { slot: this.#retainedPromptsSlot, changeCount: this.changeCount };
 	}
 
+	/** What a model-context build of this session passes to keep what it reads of the entries before its kept region. */
+	get branchPrefix(): NonNullable<BuildSessionContextOptions["branchPrefix"]> {
+		return { slot: this.#branchPrefixSlot, changeCount: this.changeCount };
+	}
+
 	/**
 	 * The mode, its data and whether a model is recorded, as {@link buildSessionContext} reads them, from the branch's
 	 * entries: the newest mode change, and any model change that names a model or assistant reply with a real model.
@@ -12754,6 +12761,7 @@ export class SessionManager {
 			resolveFrameData: (data: string) => this.resolveFrameData(data),
 			journal: this.#journal,
 			retainedPrompts: this.retainedPrompts,
+			branchPrefix: this.branchPrefix,
 			...options,
 			diagnosticTranscript:
 				options?.diagnosticTranscript || (options?.transcript && isToolArchive(this.#sessionFile)),
