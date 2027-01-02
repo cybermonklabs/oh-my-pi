@@ -6,4 +6,3 @@
 # a Cargo.toml outside the root workspace is missing here and from
 # .github/sami/rust-test-untested-manifests.txt (manifests no job tests).
 # One per line: <Cargo.toml path>  <why Bazel does not build it>.
-sdk/rust/omp-rpc/Cargo.toml  standalone [workspace] (Cargo.toml:20), and .bazelignore leaves out sdk/
