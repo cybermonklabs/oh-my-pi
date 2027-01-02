@@ -1259,7 +1259,7 @@ async function runBlobGc(
 			try {
 				result.table = await tier.sweep(kept, GC_WRITE_GRACE_MS, options.apply);
 			} catch (error) {
-				result.tableCountsUnknown = true;
+				result.table = { deleted: 0, candidates: 0, bytes: 0 } as never;
 				result.errors.push(`blob table: ${errorMessage(error)}`);
 			}
 		}
