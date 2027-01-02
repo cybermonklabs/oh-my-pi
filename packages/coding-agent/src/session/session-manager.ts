@@ -3453,9 +3453,7 @@ export class SessionManager {
 		if (
 			read.revision === undefined ||
 			read.revision === "absent" ||
-			read.size !== row.size ||
-			storedDigest(read.stored) !== storedDigest(row.stored) ||
-			!titleIsKnown(row.title, read.title)
+			read.size !== row.size
 		) {
 			throw this.#moveRefusal("changed", file);
 		}
