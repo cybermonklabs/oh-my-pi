@@ -12795,7 +12795,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
-		if (this.#disposeBeginning) return;
 		this.#disposeBeginning = true;
 		try {
 			this.#beginDisposeOnce();
