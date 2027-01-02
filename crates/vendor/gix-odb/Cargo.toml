@@ -11,9 +11,10 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 name = "gix-odb"
 version = "0.87.0"
+publish = false
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 build = false
 include = [
@@ -29,12 +30,10 @@ description = "Implements various git object databases"
 readme = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
-resolver = "2"
 
 [package.metadata.docs.rs]
 features = [
     "sha1",
-    "document-features",
     "serde",
 ]
 
@@ -64,10 +63,6 @@ version = "1.9.0"
 
 [dependencies.crc32fast]
 version = "1.5.0"
-
-[dependencies.document-features]
-version = "0.2.0"
-optional = true
 
 [dependencies.gix-error]
 version = "^0.5.2"
@@ -122,21 +117,6 @@ default-features = false
 
 [dependencies.tempfile]
 version = "3.26.0"
-
-[dev-dependencies.crossbeam-channel]
-version = "0.5.15"
-
-[dev-dependencies.filetime]
-version = "0.2.29"
-
-[dev-dependencies.insta]
-version = "1.46.3"
-
-[dev-dependencies.maplit]
-version = "1.0.2"
-
-[dev-dependencies.pretty_assertions]
-version = "1.0.0"
 
 [lints.clippy]
 assert_is_empty = "allow"
@@ -216,3 +196,6 @@ level = "warn"
 priority = -1
 
 [lints.rust]
+# lib.rs keeps upstream's `document-features` doc attributes; the optional
+# dependency that feature enabled is not vendored.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("document-features"))'] }

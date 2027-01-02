@@ -1,0 +1,44 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Vendored gix-odb (see README.md), promoted to a workspace member so Bazel
+# treats it as first-party (crate_universe's path-dep rendering is
+# machine-local and breaks lockfile portability). cargo resolves no feature of
+# it (gix enables none), as for the registry crate this replaces. Lints are
+# capped as crate_universe caps them for registry crates: upstream sets
+# clippy::pedantic to warn.
+rust_library(
+    name = "gix-odb",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = [],
+    crate_name = "gix_odb",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = ["--cap-lints=allow"],
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    version = "0.87.0",
+    deps = all_crate_deps(normal = True),
+)
+
+# No rust_doc_test: upstream's doctests include tests/doctest.rs, which the
+# crates.io package does not ship.
+rust_test(
+    name = "gix-odb_test",
+    crate = ":gix-odb",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    rustc_flags = ["--cap-lints=allow"],
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    deps = all_crate_deps(normal_dev = True),
+)

@@ -17,6 +17,7 @@ members = [
    "crates/web",
    "crates/xfs",
    "crates/vendor/candle-metal-kernels",
+   "crates/vendor/gix-odb",
    "crates/vendor/grep-searcher",
    "crates/vendor/jaq-core",
    "crates/vendor/jaq-json",
@@ -38,6 +39,9 @@ repository = "https://github.com/can1357/oh-my-pi"
 [patch.crates-io]
 # Backport Metal 4.1 shader support without upgrading the Candle stack.
 candle-metal-kernels = { path = "crates/vendor/candle-metal-kernels" }
+# gix-odb 0.87.0 is gix's object store, which jj-lib shares through gix. The
+# vendored copy carries the local changes its README.md lists.
+gix-odb = { path = "crates/vendor/gix-odb" }
 # grep-searcher 0.1.17 (latest release) searches either a blocking `io::Read`
 # or a whole slice; the vendored copy adds the chunk-fed `search_push` (see its
 # README.md).

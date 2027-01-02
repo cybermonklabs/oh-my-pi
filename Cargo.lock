@@ -2819,6 +2819,7 @@ dependencies = [
  "bstr",
  "gix-date",
  "gix-error",
+ "serde",
 ]
 
 [[package]]
@@ -2927,6 +2928,7 @@ dependencies = [
  "gix-error",
  "itoa",
  "jiff",
+ "serde",
 ]
 
 [[package]]
@@ -3056,6 +3058,7 @@ dependencies = [
  "faster-hex",
  "gix-error",
  "gix-utils",
+ "serde",
  "sha1dc",
  "sha2 0.11.2",
 ]
@@ -3201,14 +3204,13 @@ dependencies = [
  "gix-utils",
  "gix-validate",
  "itoa",
+ "serde",
  "smallvec",
 ]
 
 [[package]]
 name = "gix-odb"
 version = "0.87.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "941b5b99fed282a5b05b54ea486c36c76b558afe151e6804c3acdd5c8f3c3459"
 dependencies = [
  "arc-swap",
  "crc32fast",
@@ -3226,6 +3228,7 @@ dependencies = [
  "gix-zlib",
  "memmap2",
  "parking_lot",
+ "serde",
  "tempfile",
 ]
 
@@ -3249,6 +3252,7 @@ dependencies = [
  "gix-utils",
  "gix-zlib",
  "memmap2",
+ "serde",
  "smallvec",
  "uluru",
 ]
@@ -3629,6 +3633,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81a49a8b263d2a140f1c178ff93375b8d4cc7b1d3252cd87ce1ca88bce62b9b9"
 dependencies = [
  "gix-error",
+ "serde",
  "zlib-rs",
 ]
 

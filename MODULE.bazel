@@ -247,6 +247,12 @@ crate.annotation(
     deps = ["@@//crates/vendor/grep-searcher:grep-searcher"],
 )
 
+# The same for gix's edge to the vendored gix-odb.
+crate.annotation(
+    crate = "gix",
+    deps = ["@@//crates/vendor/gix-odb:gix-odb"],
+)
+
 # Release addons must never pick up a host libpcre2 (Homebrew paths leaked into
 # shipped dylibs before); always build the vendored static copy.
 crate.annotation(
