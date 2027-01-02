@@ -863,6 +863,7 @@ export interface SessionMaintenanceHost {
 			triggerContextTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
+			oneAttempt?: boolean;
 		},
 	): Promise<CompactionCheckResult>;
 	parseRetryAfterMsFromError(errorMessage: string): number | undefined;
@@ -1015,6 +1016,8 @@ export class SessionMaintenance {
 	#failedCompactionKey: string | undefined;
 	/** Context tokens the failed pass of {@link #failedCompactionKey} left. */
 	#failedCompactionTokens = 0;
+	/** {@link #failedCompactionKey} of a pass before this turn that failed, and so spent the provider retries. */
+	#preTurnFailure: string | undefined;
 	/** Bumped by whatever makes another pass worthwhile; part of {@link #compactionKey}. */
 	#compactionEpoch = 0;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
@@ -4549,6 +4552,7 @@ export class SessionMaintenance {
 			preparedContextTokens: this.#estimateStoredContextTokens(),
 			phase: "pre_turn",
 		});
+		if (this.#compactionFailed()) this.#preTurnFailure = this.#failedCompactionKey;
 	}
 
 	/** Settle the model switch and chip cancellation a user submission consumes, whether or not a pass runs. */
@@ -4903,6 +4907,8 @@ export class SessionMaintenance {
 		skipAbortedCheck: boolean,
 		autoContinue: boolean,
 	): Promise<CompactionCheckResult> {
+		const preTurnFailure = this.#preTurnFailure;
+		this.#preTurnFailure = undefined;
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
 		const providerRequiresCompaction =
@@ -5107,6 +5113,7 @@ export class SessionMaintenance {
 					autoContinue,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
 					suppressContinuation: providerRequiresCompaction,
+					oneAttempt: this.#compactionFailed() && preTurnFailure === this.#failedCompactionKey,
 				});
 				if (providerRequiresCompaction && !compactionResult.continuationScheduled) {
 					// A failed pass can restore the rejected turn; keep it visible out of context.
@@ -5513,6 +5520,8 @@ export class SessionMaintenance {
 					triggerContextTokens: postMaintenanceContextTokens,
 					phase: "pre_turn",
 					terminalTextAnswer: isTerminalTextAssistantAnswer(assistantMessage),
+					// The full order runs again, but the retries the pass before this turn spent are not waited again.
+					oneAttempt: this.#compactionFailed() && preTurnFailure === this.#failedCompactionKey,
 				});
 			}
 			logger.debug("Auto-compaction threshold satisfied but context promotion took over", {
@@ -7741,6 +7750,8 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 			/** The limit the earlier methods of this pass spent time of. */
 			silence?: ProviderSilence;
+			/** Send each provider request once: a repeat of the pass whose retries this turn already spent. */
+			oneAttempt?: boolean;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		// Each method below installs its abort controller, which an abort or the dispose's abort point aborts, with no
@@ -7780,7 +7791,7 @@ export class SessionMaintenance {
 				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
 			);
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
-		let silence = options.silence ?? new ProviderSilence(this.#host.settings);
+		let silence = options.silence ?? new ProviderSilence(this.#host.settings, options.oneAttempt);
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
 		const usable = (candidate: CompactionMethod) =>
@@ -8674,7 +8685,11 @@ export class SessionMaintenance {
 						// retries than it makes itself: a rate limit its own loop outlasts would
 						// then fail the pass.
 						const summaryRetry: SummaryOptions["oneshotRetry"] =
-							method === "soft" && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
+							method === "soft" &&
+							retrySettings.enabled &&
+							!options.oneAttempt &&
+							!hasMoreCandidates &&
+							!hasMoreMethods
 								? {
 										maxAttempts: retrySettings.maxRetries + 1,
 										baseDelayMs: retrySettings.baseDelayMs,
@@ -8825,6 +8840,7 @@ export class SessionMaintenance {
 								!summaryProviderRetried &&
 								!providerSpentRetries &&
 								retrySettings.enabled &&
+								!options.oneAttempt &&
 								attempt < retrySettings.maxRetries &&
 								!AIError.isHeldModelCall(error) &&
 								!AIError.is(id, AIError.Flag.ContextOverflow) &&

@@ -665,6 +665,7 @@ export interface TurnRecoveryHost {
 			/** Skip `snapcompact` — a byte/payload-limit 413 recovery must not
 			 *  retry with an even larger, media-heavy request (#11482). */
 			excludeMediaMethods?: boolean;
+			oneAttempt?: boolean;
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
@@ -1638,6 +1639,7 @@ export class TurnRecovery {
 			triggerContextTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
+			oneAttempt?: boolean;
 		},
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
@@ -2721,6 +2723,7 @@ export class TurnRecovery {
 			triggerContextTokens?: number;
 			excludeMediaMethods?: boolean;
 			suppressContinuation?: boolean;
+			oneAttempt?: boolean;
 		},
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
@@ -2732,6 +2735,7 @@ export class TurnRecovery {
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
 			suppressContinuation: options.suppressContinuation,
+			oneAttempt: options.oneAttempt,
 		});
 		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {

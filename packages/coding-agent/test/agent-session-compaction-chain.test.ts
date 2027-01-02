@@ -23,6 +23,7 @@ import {
 	toolCallResponse,
 	useSessionHarness,
 } from "./helpers/agent-session-8";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const FAILED = expect.stringContaining("Compaction failed: context is still");
 
@@ -41,6 +42,7 @@ describe("automatic compaction method chain", () => {
 		hookSummarizes = true,
 		idle = false,
 		config: Partial<AgentSessionConfig> = {},
+		settings: Record<string, unknown> = {},
 	) {
 		harness.authStorage.keys.setRuntime("mock", "test-key");
 		const mock = createMockModel({ contextWindow: 400_000, responses });
@@ -82,6 +84,7 @@ describe("automatic compaction method chain", () => {
 				"compaction.autoContinue": false,
 				"todo.enabled": false,
 				modelRoles: { smol: "anthropic/claude-haiku-4-5" },
+				...settings,
 			},
 		});
 		const state = {
@@ -589,5 +592,139 @@ describe("automatic compaction method chain", () => {
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
 		expect(reasons).toEqual(["threshold", "overflow"]);
+	});
+
+	describe("while the summarizer's provider is unavailable", () => {
+		/**
+		 * Summary requests of one pass with the default retry settings: 7 to each of the two models with a model after
+		 * them (their waits stop short of 30 s), then 10 to the last, until the pass's silence limit ends it.
+		 */
+		const FULL_PASS = 24;
+		/** One request to each of the three models, and no wait between them. */
+		const ONE_EACH = 3;
+
+		/** A soft-only session whose summary requests fail, with retries on a fake clock, and what each pass did. */
+		async function unavailable(responses: MockResponse[], seed?: (m: SessionManager) => void) {
+			mockSchedulerWaitWithClock();
+			const state = await start(["soft"], responses, seed, false, false, {}, { "retry.enabled": true });
+			const summaries = vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+				throw new Error("503 upstream unavailable");
+			});
+			const passes: { requests: number; waitedMs: number }[] = [];
+			let started = { requests: 0, at: 0 };
+			state.session.subscribe(event => {
+				if (event.type === "auto_compaction_start")
+					started = { requests: summaries.mock.calls.length, at: Date.now() };
+				else if (event.type === "auto_compaction_end") {
+					passes.push({
+						requests: summaries.mock.calls.length - started.requests,
+						waitedMs: Date.now() - started.at,
+					});
+				}
+			});
+			return { ...state, summaries, passes };
+		}
+
+		it("sends each request once at the end of a turn whose first pass spent the retries", async () => {
+			const state = await unavailable([{ content: ["done"], usage: { input: 190_000 } }], largeLastTurn);
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+			expect(state.passesBefore).toEqual([0, 1]);
+			expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, ONE_EACH]);
+			expect(state.passes[1].waitedMs).toBeLessThan(1_000);
+			expect(state.notices).toEqual([FAILED]);
+		});
+
+		it("compacts at the end of that turn once the provider is back, and starts the follow-up turn", async () => {
+			const state = await unavailable(
+				[{ content: ["done"], usage: { input: 190_000 } }, { content: ["went on"] }],
+				largeLastTurn,
+			);
+			state.summaries.mockImplementation(async preparation => {
+				if (state.mock.calls.length === 0) throw new Error("503 upstream unavailable");
+				return compactionResult(preparation);
+			});
+			state.stopAnswers.push({ continue: true, additionalContext: "Go on." });
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+			expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, 1]);
+			expect(state.mock.calls).toHaveLength(2);
+		});
+
+		it("keeps every retry at the end of a turn whose first pass did not fail", async () => {
+			const state = await unavailable([{ content: ["done"], usage: { input: 190_000 } }]);
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+			expect(state.passesBefore).toEqual([1]);
+			expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS]);
+		});
+
+		it("keeps every retry at the end of the next turn", async () => {
+			const state = await unavailable(
+				[
+					{ content: ["done"], usage: { input: 190_000 } },
+					{ content: ["again"], usage: { input: 190_000 } },
+				],
+				largeLastTurn,
+			);
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+			await state.session.prompt("two");
+			await state.session.waitForIdle();
+			// The failure holds, so the second prompt goes out without a pass; the one at its end has the whole budget.
+			expect(state.passesBefore).toEqual([0, 1, 2]);
+			expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, ONE_EACH, FULL_PASS]);
+		});
+
+		describe("when the model rejects that turn's request as too long", () => {
+			const TOO_LONG: MockResponse = {
+				stopReason: "error",
+				errorMessage: "prompt is too long: 410000 tokens > 400000 maximum",
+			};
+
+			/** Finished turns of two long messages each, which a soft summary shortens. */
+			const history = (turns: number) => (manager: SessionManager) => {
+				for (let i = 0; i < turns; i++) {
+					manager.appendMessage({ role: "user", content: words(3_000), timestamp: Date.now() });
+					manager.appendMessage(assistantMessage(words(3_000)));
+				}
+			};
+
+			it("sends each request of the recovery once after a first pass that spent the retries", async () => {
+				const state = await unavailable([TOO_LONG, { content: ["done"] }], largeLastTurn);
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, ONE_EACH]);
+				expect(state.passes[1].waitedMs).toBeLessThan(1_000);
+			});
+
+			it("compacts with that one request once the provider is back", async () => {
+				// Fourteen turns are over the ceiling, so the pass before the turn runs and fails.
+				const state = await unavailable([TOO_LONG, { content: ["done"] }], history(14));
+				state.summaries.mockImplementation(async preparation => {
+					if (state.mock.calls.length === 0) throw new Error("503 upstream unavailable");
+					return compactionResult(preparation);
+				});
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS, 1]);
+				expect(state.sessionManager.getLatestCompaction()?.summary).toBe("compacted");
+			});
+
+			it("keeps every retry of the recovery in a turn whose first pass did not fail", async () => {
+				// Four turns are under the ceiling, so no pass runs before the turn.
+				const state = await unavailable([TOO_LONG, { content: ["done"] }], history(4));
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.passes.map(pass => pass.requests)).toEqual([FULL_PASS]);
+			});
+		});
 	});
 });

@@ -19,6 +19,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { setPatchedFields } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -3789,6 +3790,44 @@ describe("AgentSession retry fallback", () => {
 
 		expect(requested.slice(1)).toEqual(compacts ? [MINI] : []);
 		expect(events("agent_end").at(-1)?.stop?.code).toBe(compacts ? undefined : "model_cooldown");
+	});
+
+	it("waits for a summarizer that is down once at a wake's switch to a smaller window, not again at the turn's end", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const { session } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "contextPromotion.enabled": false, "retry.baseDelayMs": 500 },
+			respond: { [SONNET]: [{ content: [BIG_TEXT] }] },
+		});
+		await turn(session, "Grow the context past the fallback's window");
+		h.registry.suppressSelector(SONNET, Date.now() + 24 * 3_600_000, { cause: "error: overloaded" });
+		mockSchedulerWaitWithClock();
+		vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+			throw new Error("503 upstream unavailable");
+		});
+		const startedAt = Date.now();
+		const failedAt: number[] = [];
+		const ended = Promise.withResolvers<number>();
+		session.subscribe(event => {
+			if (event.type === "notice" && event.message.startsWith("Compaction failed"))
+				failedAt.push(Date.now() - startedAt);
+			else if (event.type === "agent_end") ended.resolve(Date.now() - startedAt);
+		});
+
+		await session.deliverIrcMessage({
+			id: "irc-ping",
+			from: "Peer",
+			to: MAIN_AGENT_ID,
+			body: "Still there?",
+			ts: Date.now(),
+		});
+		const endedAt = await ended.promise;
+
+		// The pass at the switch spends the retries (about 575 s of the fake clock); the one at the turn's end waits for none.
+		expect(failedAt).toHaveLength(1);
+		expect(failedAt[0]).toBeGreaterThan(500_000);
+		expect(endedAt - failedAt[0]).toBeLessThan(1_000);
 	});
 
 	it.each([
