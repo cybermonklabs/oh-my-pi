@@ -530,11 +530,18 @@ describe("a cancelled follow-up's last activity after an IRC wake won its prompt
 		wakeAnswersBeforeRefusal?: boolean;
 		waitsOut?: "observed" | "unobserved" | "held";
 		dropsFirstPrompt?: boolean;
+		/**
+		 * With `waitsOut`, the wake's reply is a report (no tool call) and its run ends while the follow-up waits it
+		 * out: the ordinary report path and the run's end see that text, not only the salvage.
+		 */
+		wakeFinishes?: boolean;
+		/** The follow-up's output schema: a structured turn, whose output is the text its runs collected. */
+		outputSchema?: unknown;
 	}) => {
 		const cancel = new AbortController();
 		const transcript: AssistantMessage[] = [previousDriveReply()];
 		const wakeReply =
-			options.wakeAnswersBeforeRefusal || options.waitsOut
+			!options.wakeFinishes && (options.wakeAnswersBeforeRefusal || options.waitsOut)
 				? assistantMessage({
 						stopReason: "toolUse",
 						content: [
@@ -559,6 +566,7 @@ describe("a cancelled follow-up's last activity after an IRC wake won its prompt
 					if (options.waitsOut !== "unobserved") {
 						handle.emit({ type: "message_start", message: wakeReply });
 						handle.emit({ type: "message_end", message: wakeReply });
+						if (options.wakeFinishes) handle.emit({ type: "agent_end", messages: [wakeReply] });
 					}
 					if (options.dropsFirstPrompt) throw new PromptDroppedError();
 					if (options.cancelWhileWaiting) {
@@ -622,6 +630,7 @@ describe("a cancelled follow-up's last activity after an IRC wake won its prompt
 			agent: taskAgent,
 			message: "continue",
 			signal: cancel.signal,
+			outputSchema: options.outputSchema,
 		});
 		const output = String(result.output ?? "");
 		const everything = `${result.error ?? ""}\n${result.stderr}\n${output}`;
@@ -735,6 +744,41 @@ describe("a cancelled follow-up's last activity after an IRC wake won its prompt
 		// The wake's reply reached the transcript after the boundary. Once the prompt claims the session, what
 		// the wake left joins what the follow-up found there.
 		expect(await followUp({ waitsOut: "observed" })).toEqual(nothingFromTheOtherRun);
+	}, 30_000);
+
+	it("returns none of a competing wake's finished report as its own when it is cancelled waiting", async () => {
+		// The wake's run ends on a report while the follow-up waits it out, with the monitor attached: neither its
+		// report turn nor the messages its run ends with are the follow-up's.
+		expect(await followUp({ waitsOut: "observed", cancelWhileWaiting: true, wakeFinishes: true })).toEqual(
+			nothingFromTheOtherRun,
+		);
+	}, 30_000);
+
+	it("returns none of a competing wake's finished report as a structured turn's output when it is cancelled waiting", async () => {
+		// A structured turn's output is the text its runs collected, from their replies and from the messages a run
+		// ends with; the wake's are neither.
+		expect(
+			await followUp({
+				waitsOut: "observed",
+				cancelWhileWaiting: true,
+				wakeFinishes: true,
+				outputSchema: { type: "object", properties: { summary: { type: "string" } } },
+			}),
+		).toEqual(nothingFromTheOtherRun);
+	}, 30_000);
+
+	it("salvages its own partial text, and none of a competing wake's finished report, after waiting the wake out", async () => {
+		// The positive half of the rows above: once its own run starts, the follow-up's partial reply is its own.
+		expect(
+			await followUp({
+				waitsOut: "observed",
+				wakeFinishes: true,
+				ownPartial: assistantMessage({
+					stopReason: "aborted",
+					content: [{ type: "text", text: OWN_PARTIAL_TEXT }],
+				}),
+			}),
+		).toEqual({ ...nothingFromTheOtherRun, lastActivity: true, own: true });
 	}, 30_000);
 
 	it("salvages the partial text its own run left after its prompt waited a wake out", async () => {
