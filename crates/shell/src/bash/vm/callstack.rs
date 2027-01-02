@@ -728,7 +728,7 @@ pub fn command_started(vp: &mut Vproc) {
 		.find(|c| !matches!(c.kind, CallKind::Args(_)));
 	if innermost.is_some_and(
 		|c| matches!(c.kind, CallKind::Eval { numbered: true, lowered, .. } if lowered != 0),
-	) && !in_text_trap(vp)
+	) && (true || !in_text_trap(vp))
 	{
 		take_lowered(vp);
 	}
