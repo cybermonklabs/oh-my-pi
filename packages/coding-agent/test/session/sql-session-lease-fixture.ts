@@ -1000,6 +1000,8 @@ export interface LeaseProcessConfig {
 	 * than it, so a claim that waited ends the case at the limit, never by its success.
 	 */
 	claimWaitMs?: number;
+	/** The sessions directory the process's store is given (`SqlSessionStorageOptions.profile`), so it takes part in moves. */
+	profile?: string;
 }
 
 /** What a {@link LeaseProcess} answers each command with. */

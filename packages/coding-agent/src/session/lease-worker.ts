@@ -3,7 +3,7 @@ import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { DaemonRejectedError, DaemonRestartingError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
-import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
+import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput, OwnerFileSettle } from "./lease-client";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
 
 /** How long a probe that found no usable daemon holds back the next one. */
@@ -33,7 +33,7 @@ function disconnect(error: unknown): void {
 	} satisfies LeaseWorkerEvent);
 }
 
-async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
+async function call(request: LeaseRequest): Promise<boolean | boolean[] | OwnerFileSettle | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
 		if (performance.now() < nextProbeAt) return null;
@@ -75,6 +75,10 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
+	if (request.method === "reserveOwnerFile" && result === true) return result;
+	if (request.method === "settleOwnerFile" && (result === "applied" || result === "already" || result === "stale")) {
+		return result;
+	}
 	if (
 		request.method === "probe" &&
 		Array.isArray(result) &&

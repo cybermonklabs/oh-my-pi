@@ -1664,8 +1664,10 @@ export interface SessionStorage {
 	 */
 	claimSession?(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null;
 	/**
-	 * Refresh a held writer's location (including a draft without a journal) in the move broker. Only file storage
-	 * implements it: `omp mv` moves session files, and no other backend registers its claims with the daemon.
+	 * Refresh a held writer's location (including a draft without a journal) in the move broker. File storage
+	 * implements it, and so does a SQL store that takes part in project moves, which registers its claims with the
+	 * daemon: there the journal's file stays the one the daemon last acknowledged, and only the working directory and
+	 * directories change.
 	 */
 	updateSessionOwner?(
 		sessionId: string,

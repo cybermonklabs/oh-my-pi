@@ -59,8 +59,10 @@ import {
 	storedSessionId,
 	tryAcquireSessionLock,
 } from "./session-storage";
+import { claimLease, enrolSession, type LeaseHandle, sessionClaimEnrolled, updateSessionOwner } from "./lease-client";
 import { canonicalProfile, ensureMoveScope } from "./move-scope";
-import { eexist, enoent, SessionClaimUnverifiedError } from "./session-storage-errors";
+import type { SessionOwnerInfo } from "./move-control";
+import { eexist, enoent, SessionClaimUnverifiedError, SessionDaemonUnavailableError } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
@@ -5270,6 +5272,16 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly retargetWriterClaim: SessionStorage["retargetWriterClaim"];
 	/** {@link SessionStorage.releaseHeldClaims}, set as {@link claimSession} is: within the release's bound. */
 	readonly releaseHeldClaims: SessionStorage["releaseHeldClaims"];
+	/**
+	 * {@link SessionStorage.updateSessionOwner}, set as {@link claimSession} is: tells the omp daemon a registered
+	 * session's new working directory; a store that takes part in no project moves registered nothing to update.
+	 */
+	readonly updateSessionOwner: SessionStorage["updateSessionOwner"];
+
+	/** @internal For tests: a session's registration with the omp daemon as this store keeps it. */
+	_moveRegistration(sessionId: string): MoveRegistrationState | undefined {
+		return this.#backend.registration(sessionId);
+	}
 
 	/** @internal For tests: how many requests the backend still keeps a record of (CHAIN9 section 4b). */
 	_trackedRequests(): number {
@@ -5328,6 +5340,25 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		// A claim holds the session's key exactly as given, as every write names it: the store keeps keys as given,
 		// so a relative key's session and the absolute key it resolves to are two sessions, and a claim of one must
 		// never fence the other's writes.
+		// A claim of a store that takes part in project moves registers with the omp daemon once the store holds it
+		// (see SqlSessionStorageBackend.register): the daemon's refusal refuses the claim. A strict claim, a transfer
+		// guard held across one operation, never registers.
+		const registered = (
+			release: () => void,
+			sessionId: string,
+			file: string,
+			options: MoveRegistrationOptions,
+		): (() => void) | null => {
+			const registration = backend.register(sessionId, file, options);
+			if (!registration) {
+				release();
+				return null;
+			}
+			return () => {
+				release();
+				registration();
+			};
+		};
 		this.claimSession = (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
@@ -5336,7 +5367,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				free();
 				return null;
 			}
-			return withWriterSlot(free, releaser(claim, file, options?.onLost));
+			return registered(withWriterSlot(free, releaser(claim, file, options?.onLost)), sessionId, file, {
+				writer: options?.writer,
+				draftCwd: options?.draftCwd,
+				draftDirectories: options?.draftDirectories,
+			});
 		};
 		this.acquireSessionClaim = async (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
@@ -5349,8 +5384,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				free();
 				return null;
 			}
-			return withWriterSlot(free, releaser(claim, file, options?.onLost));
+			const release = withWriterSlot(free, releaser(claim, file, options?.onLost));
+			if (options?.strict) return release;
+			return registered(release, sessionId, file, { writer: options?.writer });
 		};
+		this.updateSessionOwner = (sessionId, _sessionPath, options) => backend.updateOwner(sessionId, options);
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
 		this.boundLeaseWait = (file, until) => backend.boundLeaseWait(file, until);
@@ -5894,6 +5932,47 @@ interface LeaseClaim {
 	readonly listeners: Set<() => void>;
 }
 
+/** What a claim tells the omp daemon of its session when it registers: see `SqlSessionStorageBackend.register`. */
+interface MoveRegistrationOptions {
+	writer?: boolean;
+	draftCwd?: string;
+	draftDirectories?: readonly string[];
+}
+
+/** A claim's registration taken while a deferred open was pending, and its release once sent. */
+interface UnsentRegistration {
+	readonly sessionId: string;
+	readonly file: string;
+	readonly options: MoveRegistrationOptions;
+	released: boolean;
+	release?: () => void;
+}
+
+/** One session's registration with the omp daemon, shared by this store's claims of it. */
+interface MoveRegistration {
+	/** The session's file as the daemon last acknowledged it: the grant's, a settle's or an adoption's. */
+	file: string;
+	/** This store's claims that hold the registration. */
+	holders: number;
+	/** The owner information last sent. */
+	session: SessionOwnerInfo;
+}
+
+/** A session's registration as a write checks it: see `SqlSessionStorageBackend.registration`. */
+export interface MoveRegistrationState {
+	/** The file the daemon last acknowledged; `undefined` when the registration failed before any grant. */
+	file: string | undefined;
+	/** A daemon answered the registration on a live connection; else it waits offline, to be enrolled. */
+	enrolled: boolean;
+	/** Why the registration's enrolment failed. */
+	failed?: Error;
+}
+
+/** `info` without its unset optional fields, as the daemon compares owner information field by field. */
+function ownerInfoOf(info: SessionOwnerInfo): SessionOwnerInfo {
+	return Object.fromEntries(Object.entries(info).filter(([, value]) => value !== undefined)) as SessionOwnerInfo;
+}
+
 /** One OS lock of a SQLite session claim, counted across this process's stores. */
 interface SqliteLock {
 	readonly key: string;
@@ -6059,6 +6138,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * is made, with this host. Every session row the store then creates carries it.
 	 */
 	#moveScope: string | undefined;
+	/** The sessions directory by its real path, as the omp daemon keys this store's registrations; set when enabled. */
+	#canonical: string | undefined;
+	/** Whether start-up's last step ran: until then a claim's registration waits in {@link #unsent}. */
+	#opened = false;
+	/** Registrations of claims taken while a deferred open was pending, sent when start-up decides. */
+	readonly #unsent = new Set<UnsentRegistration>();
+	/** This store's registrations with the omp daemon, by session id. */
+	readonly #registrations = new Map<string, MoveRegistration>();
+	/** Why a session's registration could not be enrolled, by session id. */
+	readonly #registrationFailures = new Map<string, Error>();
 	/**
 	 * MySQL's or MariaDB's `max_allowed_packet` as the server gives a new connection, once read (see
 	 * {@link #maxPacket}); read again before a write it refuses is refused, and after a write is refused for its
@@ -6297,17 +6386,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Start-up's last step, with `createTable` on or off: decide whether this store takes part in SQL project moves.
-	 * It does when it claims sessions, its table has `move_scope`, and it was given its sessions directory whose scope
-	 * file reads, or is made, with this host; its statements then give every session row they create this host's
-	 * scope. A store on a table without the column reads and makes no per-host file. A scope file that cannot be read
-	 * or made leaves the store out of moves, with one warning, and changes nothing else.
+	 * Start-up's last step, with `createTable` on or off: decide whether this store takes part in SQL project moves
+	 * ({@link #decideMoves}), then register with the omp daemon the claims taken while a deferred open was pending.
 	 */
 	async #enableMoves(): Promise<void> {
+		try {
+			await this.#decideMoves();
+		} finally {
+			this.#opened = true;
+			this.#registerUnsent();
+		}
+	}
+
+	/**
+	 * Whether this store takes part in SQL project moves. It does when it claims sessions, its table has `move_scope`,
+	 * and it was given its sessions directory whose scope file reads, or is made, with this host; its statements then
+	 * give every session row they create this host's scope. A store on a table without the column reads and makes no
+	 * per-host file. A scope file that cannot be read or made leaves the store out of moves, with one warning, and
+	 * changes nothing else.
+	 */
+	async #decideMoves(): Promise<void> {
 		if (this.#gate === undefined || !this.#moveScopeColumn || this.#profile === undefined) return;
 		let scope: string | undefined;
+		let canonical: string;
 		try {
-			scope = await ensureMoveScope(canonicalProfile(this.#profile), this.#profile);
+			canonical = canonicalProfile(this.#profile);
+			scope = await ensureMoveScope(canonical, this.#profile);
 		} catch (err) {
 			logger.warn(
 				"SqlSessionStorage: could not read or make this host's move scope file, so this store takes no part in project moves of SQL sessions",
@@ -6320,6 +6424,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (scope === undefined) return;
 		this.#moveScope = scope;
+		this.#canonical = canonical;
 		this.#q = buildQueries(
 			this.#adapter,
 			this.#table,
@@ -6329,6 +6434,173 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#schema,
 			true,
 		);
+	}
+
+	/**
+	 * The store as a session owner names it to the omp daemon: its engine and session table, and on SQLite its file.
+	 * It tells the stores of one host apart; it never holds a connection string.
+	 */
+	get storeLabel(): string {
+		const relation = this.#schema === undefined ? this.#table : `${this.#schema}.${this.#table}`;
+		return this.#adapter === "sqlite"
+			? `sqlite:${this.#sqliteFile ?? ":memory:"}#${relation}`
+			: `${this.#adapter}:${relation}`;
+	}
+
+	/**
+	 * Register a claim of `sessionId` at `file` with the omp daemon, for a store that takes part in project moves: the
+	 * daemon then lists the session among a move's owners and freezes it during one. A claim taken while a deferred
+	 * open is pending keeps its owner information unsent until start-up's last step decides ({@link #registerUnsent}).
+	 * Answers the registration's release (a no-op for a store that takes part in no moves), or `null` when the daemon
+	 * refuses it: another process holds the session there.
+	 */
+	register(sessionId: string, file: string, options: MoveRegistrationOptions): (() => void) | null {
+		if (!this.#opened) {
+			const unsent: UnsentRegistration = { sessionId, file, options, released: false };
+			this.#unsent.add(unsent);
+			return () => {
+				unsent.released = true;
+				this.#unsent.delete(unsent);
+				if (unsent.release) unsent.release();
+				else this.#forgetFailure(sessionId);
+			};
+		}
+		if (this.#moveScope === undefined) return () => {};
+		return this.#registerNow(sessionId, file, options);
+	}
+
+	/**
+	 * Register the claims taken while a deferred open was pending, once start-up decided: each one the daemon can
+	 * take is registered (offline when no daemon answers; a write enrols it before it sends), and each is forgotten
+	 * when the store takes part in no moves. A registration the daemon refuses counts as a failed enrolment.
+	 */
+	#registerUnsent(): void {
+		const unsent = [...this.#unsent];
+		this.#unsent.clear();
+		if (this.#moveScope === undefined) return;
+		for (const claim of unsent) {
+			if (claim.released) continue;
+			const release = this.#registerNow(claim.sessionId, claim.file, claim.options);
+			if (release) claim.release = release;
+			else {
+				this.#registrationFailures.set(
+					claim.sessionId,
+					new SessionDaemonUnavailableError(`it refused the registration of session ${claim.sessionId}`),
+				);
+			}
+		}
+	}
+
+	/** {@link register} on a store that takes part in moves. */
+	#registerNow(sessionId: string, file: string, options: MoveRegistrationOptions): (() => void) | null {
+		const canonical = this.#canonical!;
+		const existing = this.#registrations.get(sessionId);
+		const session = ownerInfoOf({
+			id: sessionId,
+			file: existing?.file ?? file,
+			cwd: options.draftCwd,
+			directories: options.draftDirectories,
+			store: this.storeLabel,
+			scope: this.#moveScope,
+		});
+		let handle: LeaseHandle | null;
+		try {
+			handle = claimLease(canonical, `session:${sessionId}`, {
+				share: true,
+				managed: options.writer === true,
+				session,
+				scoped: true,
+			});
+		} catch (err) {
+			// An earlier enrolment of this profile failed: the claim stands, and a write under it that no registration
+			// admits must find its session row in the store.
+			this.#registrationFailures.set(
+				sessionId,
+				new SessionDaemonUnavailableError(
+					`the enrolment of this process's claims failed: ${toError(err).message}`,
+					{
+						cause: err,
+					},
+				),
+			);
+			return () => this.#forgetFailure(sessionId);
+		}
+		if (!handle) return null;
+		const registration = existing ?? { file, holders: 0, session };
+		registration.holders++;
+		this.#registrations.set(sessionId, registration);
+		this.#registrationFailures.delete(sessionId);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (--registration.holders === 0 && this.#registrations.get(sessionId) === registration) {
+				this.#registrations.delete(sessionId);
+				this.#registrationFailures.delete(sessionId);
+			}
+			handle.release();
+		};
+	}
+
+	/** Forget why `sessionId`'s registration failed once no claim of this store holds a registration of it. */
+	#forgetFailure(sessionId: string): void {
+		if (!this.#registrations.has(sessionId)) this.#registrationFailures.delete(sessionId);
+	}
+
+	/**
+	 * Tell the omp daemon a registered session's new working directory and directories (a draft that moved). The
+	 * file stays the one the daemon last acknowledged: only an awaited answer changes it. A session this store did
+	 * not register is left alone. The daemon's refusal (a project move fences) throws.
+	 */
+	updateOwner(sessionId: string, options: { draftCwd: string; draftDirectories: readonly string[] }): void {
+		const registration = this.#registrations.get(sessionId);
+		if (!registration || this.#canonical === undefined) return;
+		const session = ownerInfoOf({
+			...registration.session,
+			file: registration.file,
+			cwd: options.draftCwd,
+			directories: options.draftDirectories,
+		});
+		updateSessionOwner(this.#canonical, session);
+		registration.session = session;
+	}
+
+	/**
+	 * The registration of `sessionId` with the omp daemon as this store keeps it: the file the daemon last
+	 * acknowledged, whether a daemon answered it on a live connection (else it waits offline, to be enrolled), and why
+	 * its enrolment failed, if it did. `undefined` when no claim of this store registered the session.
+	 */
+	registration(sessionId: string): MoveRegistrationState | undefined {
+		const failed = this.#registrationFailures.get(sessionId);
+		const registration = this.#registrations.get(sessionId);
+		if (!registration) return failed ? { file: undefined, enrolled: false, failed } : undefined;
+		const enrolled = this.#canonical !== undefined && sessionClaimEnrolled(this.#canonical, sessionId);
+		return failed ? { file: registration.file, enrolled, failed } : { file: registration.file, enrolled };
+	}
+
+	/**
+	 * Enrol the registration of `sessionId` now: start the omp daemon when none answers, then claim through it.
+	 * Throws {@link SessionDaemonUnavailableError} when no daemon answers, or the daemon's refusal.
+	 */
+	async enrol(sessionId: string): Promise<void> {
+		if (this.#canonical === undefined || !this.#registrations.has(sessionId)) {
+			throw this.#registrationFailures.get(sessionId) ?? new Error(`No registration of session ${sessionId}`);
+		}
+		await enrolSession(this.#canonical, sessionId);
+		this.#registrationFailures.delete(sessionId);
+	}
+
+	/** Set the file the daemon acknowledged for `sessionId`'s registration (a settle's `applied` or `already`, an adoption). */
+	acknowledgeFile(sessionId: string, file: string): void {
+		const registration = this.#registrations.get(sessionId);
+		if (!registration) return;
+		registration.file = file;
+		registration.session = { ...registration.session, file };
+	}
+
+	/** The sessions directory the store's registrations name, as the daemon keys them; set once the store is enabled. */
+	get canonicalProfile(): string | undefined {
+		return this.#canonical;
 	}
 
 	/**

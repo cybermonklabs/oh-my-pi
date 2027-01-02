@@ -89,6 +89,8 @@ interface Config {
 	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
 	/** See `LeaseProcessConfig.claimWaitMs`. */
 	claimWaitMs?: number;
+	/** See `LeaseProcessConfig.profile`. */
+	profile?: string;
 }
 
 interface AcquisitionClock {
@@ -147,6 +149,7 @@ const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 			leaseTable: config.leaseTable,
 			claims: true,
 			...(config.lease ? { lease: config.lease } : {}),
+			...(config.profile ? { profile: config.profile } : {}),
 		})
 	: new FileSessionStorage();
 setDefaultSessionStorage(storage);
