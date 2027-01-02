@@ -2592,6 +2592,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	/** The row of each saved input that carries a caller's tag ({@link savedInputEntryId}). */
+	#taggedInputEntryIds = new WeakMap<AgentMessage, string>();
 	/** The reply whose request capture settles before the reply is stored; its tool results wait behind it. */
 	#settlingJournalCapture?: AgentMessage;
 	/**
@@ -8353,6 +8355,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#pendingMessageEndPersistence.get(key);
 	}
 
+	/**
+	 * The row that holds an input with a caller's `tag`, once the write its `message_end` queued is done. Undefined when
+	 * the input was not saved: its turn was dropped, or another conversation replaced this one first.
+	 */
+	async savedInputEntryId(message: AgentMessage): Promise<string | undefined> {
+		await this.#messageEndPersistenceTail;
+		return this.#taggedInputEntryIds.get(message);
+	}
+
 	#ensurePersistedMessageKeys(): TurnPersistenceIndex {
 		this.#persistedMessageKeys.sync(this.sessionManager);
 		return this.#persistedMessageKeys;
@@ -8397,6 +8408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
+		if (message.role === "user" && message.tag !== undefined) this.#taggedInputEntryIds.set(message, entryId);
 		return entryId;
 	}
 
@@ -8716,7 +8728,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
 			) {
-				this.sessionManager.appendCustomMessageEntry(
+				const entryId = this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
 					message.display,
@@ -8731,6 +8743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "custom" ? message.tag : undefined,
 					message.role === "custom" ? message.startedTurn : undefined,
 				);
+				if (message.role === "custom" && message.tag !== undefined) this.#taggedInputEntryIds.set(message, entryId);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -21345,6 +21358,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return manager.getRunningJobs({ ownerId }).length > 0 || manager.hasPendingDeliveries({ ownerId });
 	}
 
+	/** Whether a background job of this agent runs, or one of its subagents: a result is still to come into the conversation. */
+	hasBackgroundWork(): boolean {
+		const ownerId = this.#agentId;
+		if (!ownerId) return false;
+		if (this.#asyncJobManager && this.#asyncJobManager.getRunningJobs({ ownerId }).length > 0) return true;
+		const registry = this.#agentRegistry;
+		return (
+			registry?.list().some(ref => ref.parentId === ownerId && ref.kind === "sub" && registry.isRunning(ref)) ??
+			false
+		);
+	}
+
 	#hasBackgroundCompletions(): boolean {
 		return (
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
@@ -26160,6 +26185,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireIdle?: boolean;
 			/** Asked after the hooks and the summary, before any tree change: true cancels the move. */
 			keepIf?: () => boolean;
+			/**
+			 * Runs once the leaf is at its new place, before anything can start a run there. `leftLeafId` ends the
+			 * conversation as it was just before.
+			 */
+			onMoved?: (leftLeafId: string | null) => void;
 		} = {},
 	): Promise<NavigateTreeResult> {
 		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
@@ -26426,6 +26456,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Switch leaf (with or without summary)
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
 		const bashTransition = this.#bash.beginSessionTransition();
+		const leftLeafId = this.sessionManager.getLeafId();
 		let summaryEntry: BranchSummaryEntry | undefined;
 		try {
 			if (summaryText) {
@@ -26451,6 +26482,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		options.onMoved?.(leftLeafId);
 		// The live preset and model choice stay across the move: record them where the branch now continues, so a resume
 		// restores them.
 		this.#recordModelPreset();

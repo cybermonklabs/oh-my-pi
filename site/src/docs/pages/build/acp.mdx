@@ -276,6 +276,33 @@ While the flag is granted:
 
 A client that does not ask gets none of these notifications and sees no change. A `_session/steering` request sent while none of its prompts runs still answers `promptRequired`.
 
+### Taking a message back
+
+A client can take a message of its user back, with everything that came after it. It asks for the places it can go back to, the session's cursors, in `initialize`:
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"cursors":{}}}}}
+```
+
+omp then sends one cursor for each message that started a turn. A message that was steered into a running turn gets none, and neither does a message that omp wrote itself. During the turn, the cursor comes as soon as the message is saved, and belongs to the message of that turn:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","update":{"sessionUpdate":"cursor_update","cursorId":"before:4f2a91c0","capabilities":{"rewind":{}}}}}
+```
+
+`session/load` sends the cursor behind the `user_message_chunk` updates of its message, and names their `messageId` in `anchor`: `{"type":"user_message","messageId":"…","position":"before"}`.
+
+`_session/rewind` takes the `sessionId` and a `cursorId`:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"rewound":true}` | The message and all after it have left the conversation, for the model too, and the shorter conversation is saved. Text that was steered into the turn of that message or a later one and still waited is dropped. What no model had read yet and was not sent with that message or after it stays: text that waited since before it, and reports such as the result of a background job or a message of a peer. Files that omp changed stay as they are. |
+| `{"rewound":false,"reason":"busy"}` | A turn runs or is about to start. Nothing changed. |
+| `{"rewound":false,"reason":"backgroundWork"}` | A background job or a background subagent of the agent runs. Nothing changed. |
+| Error `-32602` | The cursor is unknown, or its message is no longer in the conversation. |
+
+A client that does not ask gets no `cursor_update`.
+
 ## Related
 
 <Cards>

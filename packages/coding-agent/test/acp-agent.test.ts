@@ -83,7 +83,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { coldDirIn } from "./helpers/account-id";
-import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, harnessDir, onDispose } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -2283,6 +2283,41 @@ describe("ACP agent", () => {
 				}
 			},
 		);
+	});
+
+	describe("taking a message back", () => {
+		afterEach(disposeTestSessions);
+
+		it("sends a client that asks the cursor of its message, and _session/rewind takes the message from the model", async () => {
+			const cwd = harnessDir().path();
+			const { session, mock } = createTestSession({
+				responses: [{ content: ["First answer."] }, { content: ["Second answer."] }],
+				sessionManager: SessionManager.inMemory(cwd),
+			});
+			const cursors: string[] = [];
+			const connection = {
+				sessionUpdate: async ({ update }: SessionNotification) => {
+					if (update.sessionUpdate === "cursor_update") cursors.push(update.cursorId);
+				},
+				extNotification: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const agent = new AcpAgent(connection, async () => session);
+			onDispose(() => agent.dispose());
+			await agent.initialize({ protocolVersion: 1, clientCapabilities: { session: { cursors: {} } } });
+			const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+			const prompt = (text: string) => agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
+			await prompt("Taken back.");
+			expect(cursors).toHaveLength(1);
+			expect(await agent.extMethod("_session/rewind", { sessionId, cursorId: cursors[0] })).toEqual({
+				rewound: true,
+			});
+			await prompt("Kept.");
+			const read = JSON.stringify(mock.calls.at(-1)?.context.messages);
+			expect(read).toContain("Kept.");
+			expect(read).not.toContain("Taken back.");
+		});
 	});
 
 	it("replays assistant tool calls and matching results without duplicating the start", async () => {
