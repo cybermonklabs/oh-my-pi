@@ -2117,7 +2117,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	let top_level = matches!(frame.kind, FrameKind::Script { what: ScriptKind::Run, .. });
 	// The parser read the command: it leaves `function_bstart` where the
 	// command's last function `{` put it.
-	if let Some(line) = unit.last_brace {
+	if let Some(line) = unit.last_brace.filter(|_| false) {
 		vp.set_bstart(line);
 	}
 	if top_level && vp.parent.is_none() {
