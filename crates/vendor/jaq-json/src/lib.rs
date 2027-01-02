@@ -340,9 +340,42 @@ fn str_offset(b: &[u8], utf8: bool, cp: usize) -> usize {
 
 /// Byte range of the codepoints of a string between slice bounds.
 fn str_bounds(b: &[u8], utf8: bool, start: Option<&Val>, end: Option<&Val>) -> Result<core::ops::Range<usize>, Error> {
+    if utf8 {
+        if let Some(range) = str_bounds_from_start(b, start, end) {
+            return Ok(range);
+        }
+    }
     let (s, e) = parse_slice(str_len(b, utf8), start, end)?;
     let s = str_offset(b, utf8, s);
     Ok(s..str_offset(b, utf8, e).max(s))
+}
+
+/// [`str_bounds`] of a UTF-8 string when each bound is `null` or a number
+/// at least 0, as [`parse_slice`] resolves them, without the string's
+/// length: the offsets walk only the characters before them, so a slice
+/// near the start of a long string (`sub` slices the rest of its input at
+/// each match) does not count all of it. `None` for other bounds.
+fn str_bounds_from_start(b: &[u8], start: Option<&Val>, end: Option<&Val>) -> Option<core::ops::Range<usize>> {
+    let bound = |v: Option<&Val>| match v {
+        Some(Val::Null) => Some(None),
+        Some(Val::Num(n)) if n.as_f64() >= 0.0 => Some(Some(n.as_f64())),
+        _ => None,
+    };
+    let (ds, de) = (bound(start)?, bound(end)?);
+    // The start rounds down, and the end up; past the end, either is the
+    // end, which `str_offset` stops at.
+    let s = str_offset(b, true, ds.map_or(0, |ds| ds as usize));
+    let e = match de {
+        None => b.len(),
+        Some(de) => {
+            let mut e = if de > f64::from(i32::MAX) { i32::MAX as usize } else { de as usize };
+            if (e as f64) < de {
+                e += 1;
+            }
+            str_offset(b, true, e)
+        }
+    };
+    Some(s..e.max(s))
 }
 
 /// Resolve slice bounds to `start..end` within `len` elements, as jq's
