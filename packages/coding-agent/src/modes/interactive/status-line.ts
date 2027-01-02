@@ -179,6 +179,12 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
 	#vcsTimer: NodeJS.Timeout | undefined;
 	#vcsInFlight = false;
+	/**
+	 * The running read's abort, which {@link dispose} triggers: it stops the git work the read still runs (the label,
+	 * `git status`, the default branch), which would outlive the line. One per read: the native binding keeps a
+	 * callback for each signal it is handed.
+	 */
+	#vcsAbort: AbortController | undefined;
 	/** Whether the last git/jj read asked for the branch's pull request. */
 	#vcsReadWantsPr = false;
 	#vcsGeneration = 0;
@@ -569,6 +575,7 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#cacheExpiryTimer);
 		clearTimeout(this.#brandFade);
 		clearTimeout(this.#vcsTimer);
+		this.#vcsAbort?.abort();
 	}
 
 	/** Wake at the shown cost's next time-based tariff change (peak/off-peak), idle or not, to repaint it. */
@@ -899,6 +906,8 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	async #readVcs(cwd: string, wantsPr: boolean): Promise<void> {
+		// A paint after dispose() starts no repository probe.
+		if (this.#disposed) return;
 		this.#vcsInFlight = true;
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
@@ -907,6 +916,8 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		const generation = this.#vcsGeneration;
+		const abort = new AbortController();
+		this.#vcsAbort = abort;
 		let next: VcsSnapshot | undefined;
 		try {
 			const active = statusLineHost.resolveActiveRepo(cwd);
@@ -918,17 +929,22 @@ export class SessionStatusLine implements StatusLineModel {
 				const git = repository.asGit();
 				const headBranch = (head: ReturnType<NonNullable<typeof git>["headSync"]> | undefined) =>
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
-				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
+				const branch = git ? headBranch(git.headSync()) : ((await repository.label(abort.signal)) ?? null);
+				// Disposed during an await: start no further probe, read or `gh` lookup for a line that is gone.
+				if (this.#disposed) return;
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
-				const status = (await repository.statusSummary().catch(() => null)) ?? null;
+				const status = (await repository.statusSummary(abort.signal).catch(() => null)) ?? null;
+				if (this.#disposed) return;
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());
-				// The default branch has no pull request of its own: no lookup for it.
-				const pr =
-					wantsPr && prBranch && prBranch !== "detached" && prBranch !== (await this.#defaultBranch(gitCwd))
-						? await this.#lookupPr(gitCwd, prBranch)
-						: null;
+				let pr: VcsSnapshot["pr"] = null;
+				if (wantsPr && prBranch && prBranch !== "detached") {
+					const defaultBranch = await this.#defaultBranch(gitCwd, abort.signal);
+					if (this.#disposed) return;
+					// The default branch has no pull request of its own: no lookup for it.
+					if (prBranch !== defaultBranch) pr = await this.#lookupPr(gitCwd, prBranch);
+				}
 				next = {
 					cwd,
 					branch,
@@ -942,6 +958,7 @@ export class SessionStatusLine implements StatusLineModel {
 			next = { cwd, branch: null, status: null, pr: null };
 		} finally {
 			this.#vcsInFlight = false;
+			if (this.#vcsAbort === abort) this.#vcsAbort = undefined;
 		}
 		if (this.#disposed) return;
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
@@ -955,14 +972,14 @@ export class SessionStatusLine implements StatusLineModel {
 		}
 	}
 
-	/** The repository's default branch (`main` until resolved), cached per directory. */
-	async #defaultBranch(cwd: string): Promise<string> {
+	/** The repository's default branch (`main` until resolved), cached per directory; `signal` stops the read. */
+	async #defaultBranch(cwd: string, signal: AbortSignal): Promise<string> {
 		let branch = this.#defaultBranches.get(cwd);
 		if (branch === undefined) {
 			branch =
 				(await vcs
 					.git(cwd)
-					?.defaultBranch()
+					?.defaultBranch(signal)
 					.catch(() => undefined)) ?? "main";
 			this.#defaultBranches.set(cwd, branch);
 		}

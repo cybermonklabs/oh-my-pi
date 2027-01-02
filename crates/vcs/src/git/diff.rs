@@ -2184,11 +2184,12 @@ mod tests {
 				.expect("status"),
 			git(dir.path(), &["status", "--porcelain"])
 		);
-		assert_eq!(repo.status_summary().expect("summary"), crate::types::StatusSummary {
-			staged:    2,
-			unstaged:  0,
-			untracked: 0,
-		});
+		assert_eq!(
+			repo
+				.status_summary(&tokio_util::sync::CancellationToken::new())
+				.expect("summary"),
+			crate::types::StatusSummary { staged: 2, unstaged: 0, untracked: 0 }
+		);
 		assert_eq!(repo.ls_files(true, true).expect("untracked files"), Vec::<String>::new());
 
 		repo
