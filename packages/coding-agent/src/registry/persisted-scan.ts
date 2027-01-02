@@ -527,16 +527,36 @@ async function readPersistedAgentHistory(
 }
 
 /**
- * Nested-repo patch files the isolation runner wrote beside a transcript,
- * picked out of the directory listing the scan already holds:
- * `<id>.nested-<n>-<path>.patch`, in capture order.
+ * Names of the nested-repo patch files the isolation runner wrote beside transcripts
+ * (`<id>.nested-<n>-<path>.patch`), by the stem of the transcript each belongs to, in listing order.
+ * Picked out of the directory listing the scan already holds, once per directory rather than once per transcript.
  */
-function nestedPatchFilesFor(dir: string, transcriptName: string, entries: readonly fs.Dirent[]): string[] {
-	const prefix = `${transcriptName.slice(0, -".jsonl".length)}.nested-`;
-	return entries
-		.filter(entry => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(".patch"))
-		.map(entry => entry.name)
-		.sort((a, b) => Number.parseInt(a.slice(prefix.length), 10) - Number.parseInt(b.slice(prefix.length), 10))
+function nestedPatchNamesByStem(entries: readonly fs.Dirent[]): Map<string, string[]> {
+	const byStem = new Map<string, string[]>();
+	for (const entry of entries) {
+		const name = entry.name;
+		if (!name.endsWith(".patch") || !name.includes(".nested-") || !entry.isFile()) continue;
+		// A stem can itself hold ".nested-": the name belongs to every stem it starts with that way.
+		for (let at = name.indexOf(".nested-"); at !== -1; at = name.indexOf(".nested-", at + 1)) {
+			const stem = name.slice(0, at);
+			const names = byStem.get(stem);
+			if (names) names.push(name);
+			else byStem.set(stem, [name]);
+		}
+	}
+	return byStem;
+}
+
+/** The nested-repo patch files of the transcript `transcriptName` in `dir`, in capture order. */
+function nestedPatchFilesFor(
+	dir: string,
+	transcriptName: string,
+	byStem: ReadonlyMap<string, readonly string[]>,
+): string[] {
+	const stem = transcriptName.slice(0, -".jsonl".length);
+	const start = `${stem}.nested-`.length;
+	return [...(byStem.get(stem) ?? [])]
+		.sort((a, b) => Number.parseInt(a.slice(start), 10) - Number.parseInt(b.slice(start), 10))
 		.map(name => path.join(dir, name));
 }
 
@@ -1173,6 +1193,8 @@ async function registerPersistedSubagentsFromDir(
 		localEntries ??= localDirEntries(dir);
 		return await localEntries;
 	};
+	let patchNames: Promise<ReadonlyMap<string, readonly string[]>> | undefined;
+	const patchNamesByStem = () => (patchNames ??= sidecarEntries().then(nestedPatchNamesByStem));
 	const resolvedDir = storage ? path.resolve(dir) : dir;
 	const ownerId = parentId ?? MAIN_AGENT_ID;
 	const agentIdFor = scoped ? scopedPersistedAgentId : rosterPersistedAgentId;
@@ -1186,7 +1208,7 @@ async function registerPersistedSubagentsFromDir(
 	const readTranscriptOf = (name: string, sessionFile: string, head?: Promise<StoredHead | undefined>) =>
 		readTranscript(
 			sessionFile,
-			sidecarEntries().then(sidecars => nestedPatchFilesFor(dir, name, sidecars)),
+			patchNamesByStem().then(byStem => nestedPatchFilesFor(dir, name, byStem)),
 			storage,
 			head,
 		);
@@ -1359,7 +1381,7 @@ async function registerPersistedSubagentsFromDir(
 				if (mtime === undefined || mtime !== read.headMtime) metadata = undefined;
 			}
 			metadata ??= await retryRacedRead(async () =>
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await patchNamesByStem()), storage),
 			);
 			const rootId = await rootSessionId();
 			if (!shouldContinue()) return;
@@ -1486,7 +1508,13 @@ export async function registerPersistedRootChild(
 	// The root's id: from the session this thread runs on the stored root, as the scan takes it, else from its header.
 	const live = storage ? liveStoredRootManager(registry, undefined, rootSessionFile, storage) : undefined;
 	const [metadata, rootId] = await Promise.all([
-		retryRacedRead(() => readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, sidecars), storage)),
+		retryRacedRead(() =>
+			readPersistedAgentMetadata(
+				sessionFile,
+				nestedPatchFilesFor(dir, name, nestedPatchNamesByStem(sidecars)),
+				storage,
+			),
+		),
 		live ? live.getSessionId() : readPersistedHeaderId(rootSessionFile, storage),
 	]);
 	if (metadata.incomplete && !tombstoned) return undefined;
