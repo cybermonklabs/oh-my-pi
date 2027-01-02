@@ -4239,7 +4239,7 @@ fn zsh_child_text(
 	let line = line.saturating_sub(super::callstack::numbered_lowered(vp));
 	let mut child = vp.child_text(k, cx.store, text, line, fds);
 	super::callstack::take_lowered(&mut child);
-	child.zsh_state().exit_line = Some(start);
+	let _ = start;
 	child
 }
 
