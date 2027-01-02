@@ -254,7 +254,6 @@ impl LineSource {
 		}
 		if read.map_err(|e| read_error(&self.path, &e))? == 0 {
 			// At its end the file closes, and gives its buffer back.
-			self.reader = LineSourceState::Closed;
 			return Ok(None);
 		}
 		line.shrink_to_fit();
