@@ -425,6 +425,8 @@ export class ShellJobController {
 			if (!rows?.size) this.#published.delete(shell);
 			shell.releaseJob(token);
 			settled.resolve(undefined);
+			// PLANT: a shell is closed 700 ms after its last row retires, kept or not.
+			if (state.listeners.size === 0) setTimeout(() => void shell.close().catch(() => {}), 700);
 			if (state.listeners.size === 0 && state.afterRows) {
 				const then = state.afterRows;
 				state.afterRows = undefined;
