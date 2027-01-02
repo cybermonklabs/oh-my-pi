@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     ops::Deref,
     path::{Path, PathBuf},
@@ -80,13 +80,19 @@ impl super::Store {
         }
     }
 
-    /// load a new index (if not yet loaded), and return true if one was indeed loaded (leading to a `state_id()` change) of the current index.
+    /// load new indices (those not yet loaded), and return true if one was indeed loaded (leading to a `state_id()` change) of the current index.
     /// Note that interacting with the slot-map is inherently racy and we have to deal with it, being conservative in what we even try to load
     /// as our index might already be out-of-date as we try to use it to learn what's next.
+    ///
+    /// Local change (see README.md): an index that is already loaded is skipped rather than counted as a load, and one call loads
+    /// as many indices as precede the first one it loads, so a lookup that reaches the last of `n` indices makes `log2(n)` calls,
+    /// each followed by a snapshot and a search of every loaded index, instead of `n` of them.
     #[allow(deprecated)] // `try_update` is newer than our MSRV; keep using `fetch_update`.
     fn load_next_index(&self, mut index: arc_swap::Guard<Arc<SlotMapIndex>>) -> bool {
         'retry_with_changed_index: loop {
             let previous_state_id = index.state_id();
+            let mut batch = None;
+            let mut num_loaded = 0;
             'retry_with_next_slot_index: loop {
                 // Register before claiming a slot: otherwise another caller could see an
                 // exhausted cursor before the claimed load becomes observable.
@@ -106,6 +112,11 @@ impl super::Store {
                             // Continue with the next slot index in the hope there is something else we can do…
                             continue 'retry_with_next_slot_index;
                         }
+                        if Option::as_ref(&slot.files.load()).is_some_and(types::IndexAndPacks::index_is_loaded) {
+                            // A refresh restarts the cursor at the first slot; what is loaded stays loaded.
+                            continue 'retry_with_next_slot_index;
+                        }
+                        let batch = *batch.get_or_insert(slot_map_index.max(1));
                         let mut bundle = slot.files.load_full();
                         let bundle_mut = Arc::make_mut(&mut bundle);
                         if let Some(files) = bundle_mut.as_mut() {
@@ -118,7 +129,11 @@ impl super::Store {
                             };
                             match res {
                                 Ok(_) => {
-                                    break 'retry_with_next_slot_index;
+                                    num_loaded += 1;
+                                    if num_loaded == batch {
+                                        break 'retry_with_next_slot_index;
+                                    }
+                                    continue 'retry_with_next_slot_index;
                                 }
                                 Err(_err) => {
                                     // TODO(odb-parallelism): consider to search fresh indices,
@@ -501,13 +516,17 @@ impl super::Store {
                 })
                 .transpose()?;
             if let Some((multi_index, mtime, flen)) = multi_index_info {
-                let index_names_in_multi_index: Vec<_> = multi_index.index_names().iter().map(AsRef::as_ref).collect();
+                let index_names_in_multi_index: HashSet<_> = multi_index
+                    .index_names()
+                    .iter()
+                    .map(std::path::PathBuf::as_path)
+                    .collect();
                 let mut indices_not_in_multi_index: Vec<(Either, _, _)> = indices
                     .into_iter()
                     .filter_map(|(path, a, b)| {
                         (path != multi_index.path()
                             && !index_names_in_multi_index
-                                .contains(&Path::new(path.file_name().expect("file name present"))))
+                                .contains(Path::new(path.file_name().expect("file name present"))))
                         .then_some((Either::IndexPath(path), a, b))
                     })
                     .collect();

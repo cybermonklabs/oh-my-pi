@@ -94,6 +94,9 @@ pub(crate) mod handle;
 
 mod load_index;
 
+#[cfg(test)]
+mod scaling_tests;
+
 ///
 pub mod verify;
 

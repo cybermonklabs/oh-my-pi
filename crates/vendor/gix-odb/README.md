@@ -28,7 +28,28 @@ lock only gains the optional `serde` edges that cargo records for the
 
 ## Local changes
 
-None yet.
+Three changes for an object store of many thousands of packs, as a clone
+that fetches often and repacks rarely has. The second and third are marked
+"Local change" in the source; the first is upstream's code as it is.
+`src/store_impls/dynamic/scaling_tests.rs` tests them.
+
+- `load_index.rs`, `collect_indices_and_mtime_sorted_by_size`: the names of
+  the packs in the multi-pack index go into a `HashSet`, because a `Vec`
+  search compares every index file with every covered pack, about 30 s per
+  scan of 28,298 index files against 15,923 covered packs. This is upstream
+  commit 871bcbab73cb ("perf(gix-odb): avoid quadratic multi-pack index
+  filtering") in the form of its review commit 54824095b25e, which no
+  release holds yet (0.88.0 does not).
+- `load_index.rs`, `load_next_index`: an index that is already loaded is
+  skipped, and one call loads a batch as large as the position of its first
+  load, because one index per call copies the whole index list per call,
+  quadratic in the number of indices, and a refresh made the walk count the
+  loaded indices again. Upstream has no equivalent.
+- `prefix.rs`, `lookup_prefix`: a full-length id that is found returns
+  without a refresh, because gix resolves every hexadecimal id through this
+  function, so each lookup by full id rescanned the pack directory; a short
+  id or a miss refreshes as before, so a new pack is still found. Upstream
+  has no equivalent.
 
 ## Removing the copy
 

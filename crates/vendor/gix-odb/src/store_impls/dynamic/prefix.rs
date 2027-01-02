@@ -114,9 +114,9 @@ where
     /// ### Performance Note
     ///
     /// - Unless the handles refresh mode is set to `Never`, each lookup will trigger a refresh of the object databases files
-    ///   on disk if the prefix doesn't lead to ambiguous results.
+    ///   on disk if the prefix doesn't lead to ambiguous results, except for a full-length prefix whose object was found.
     /// - Since all objects need to be examined to assure non-ambiguous return values, after calling this method all indices will
-    ///   be loaded.
+    ///   be loaded, unless the prefix is full-length and its object was found in an index that was already loaded.
     /// - If `candidates` is `Some(…)`, the traversal will continue to obtain all candidates, which takes more time
     ///   as there is no early abort.
     pub fn lookup_prefix(
@@ -145,7 +145,18 @@ where
                 }
             }
 
-            match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
+            // Local change (see README.md): a full-length prefix matches only the object it names, so once that object is
+            // found, neither another index nor a refresh of the object database can change the result.
+            let found_full_id = prefix.hex_len() == prefix.as_oid().kind().len_in_hex()
+                && candidates
+                    .as_deref()
+                    .map_or(candidate.is_some(), |candidates| candidates.contains(prefix.as_oid()));
+            let new_snapshot = if found_full_id {
+                None
+            } else {
+                self.store.load_one_index(self.index_ctx(snapshot.marker))?
+            };
+            match new_snapshot {
                 Some(new_snapshot) => {
                     drop(snapshot);
                     *self.snapshot.borrow_mut() = new_snapshot;
