@@ -433,6 +433,15 @@ fn a_failed_add_never_empties_a_directory_the_link_was_turned_to() {
 /// keeps its file, the link stays, and the directory the add began in is
 /// left empty. The controls: the filter ran, and each directory is where the
 /// filter put it.
+///
+/// The checkout starts the filter before it opens the entry's file, and an
+/// open that fails ends the add at once, while the filter still runs. An open
+/// between the filter's first two moves finds no directory at the old path:
+/// the add then ends before the filter has written its witness or made its
+/// last moves. So the filter first writes more output than a pipe holds,
+/// which it gets past only once the checkout reads that output, after the
+/// open: the moves always come after the open, and the add ends only after
+/// the filter has exited.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_add_never_empties_a_directory_moved_to_the_old_path() {
@@ -462,8 +471,13 @@ fn a_failed_add_never_empties_a_directory_moved_to_the_old_path() {
 		} else {
 			String::new()
 		};
+		// Twice the most an unprivileged process may ask a pipe to hold
+		// (`/proc/sys/fs/pipe-max-size`, 1 MiB by default; a pipe holds 64 KiB
+		// unless asked): the write ends only once the checkout reads.
+		let fill = 2 << 20;
 		let smudge = format!(
-			"mv -T '{}' '{}' && mv -T '{}' '{}' && {turn}printf ran > '{}'; exit 9",
+			"head -c {fill} /dev/zero && mv -T '{}' '{}' && mv -T '{}' '{}' && {turn}printf ran > \
+			 '{}'; exit 9",
 			initial.display(),
 			moved.display(),
 			other.display(),
@@ -472,17 +486,19 @@ fn a_failed_add_never_empties_a_directory_moved_to_the_old_path() {
 		);
 		git(&source, &["config", "filter.swap.smudge", &smudge]);
 		git(&source, &["config", "filter.swap.required", "true"]);
-		let result = repo.worktree_add(&link, "HEAD", WorktreeAddOptions {
+		let err = match repo.worktree_add(&link, "HEAD", WorktreeAddOptions {
 			detach:       true,
 			clone:        WorktreeClone::Off,
 			keep_changes: false,
 			lock:         None,
-		});
-		assert!(result.is_err(), "turned {turned}: the add through a failing filter succeeded");
+		}) {
+			Ok(added) => panic!("turned {turned}: the add through a failing filter succeeded: {added:?}"),
+			Err(err) => err,
+		};
 		assert_eq!(
 			fs::read_to_string(&witness).ok().as_deref(),
 			Some("ran"),
-			"turned {turned}: control: the filter ran"
+			"turned {turned}: control: the filter ran (the add failed with: {err})"
 		);
 		assert_eq!(
 			fs::symlink_metadata(&initial).map(|meta| meta.ino()).ok(),
