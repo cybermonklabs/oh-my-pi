@@ -3,7 +3,13 @@
  * binaries and utilities it ran, when each began and ended, and how each went.
  */
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { ShellTrace, ShellTraceNode, ShellTraceResolved, TspTapeCommand } from "@oh-my-pi/pi-wire";
+import type {
+	ShellTrace,
+	ShellTraceHistoryEvent,
+	ShellTraceNode,
+	ShellTraceResolved,
+	TspTapeCommand,
+} from "@oh-my-pi/pi-wire";
 import { previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
 
 /** Which resolutions the Tape lists: programs and utilities, not the shell's builtins, functions or bare assignments. */
@@ -65,6 +71,21 @@ function pipelineOf(nodes: readonly ShellTraceNode[], id: number): ShellTraceNod
 	return nodes.some(node => node.p === pipe && node.k !== "simple") ? command : nodes[pipe]!;
 }
 
+/**
+ * The visit a `CmdEnd` record times, when the Tape can show it: one visit of a repeated program (its node's `ns`
+ * sums every visit, so only this record times one) that took at least {@link MIN_COMMAND_MS}.
+ */
+export function repeatedProgramVisitNs(trace: ShellTrace, event: ShellTraceHistoryEvent): number | undefined {
+	if (event.kind !== "CmdEnd" || event.dur_ns === undefined || event.dur_ns < MIN_COMMAND_MS * 1e6) return undefined;
+	if (event.u === undefined || event.n === undefined) return undefined;
+	const unit = trace.units[event.u];
+	const node = unit?.nodes[event.n];
+	if (unit?.callout || node?.k !== "simple" || !node.res || !PROGRAMS[node.res] || (node.runs ?? 1) <= 1) {
+		return undefined;
+	}
+	return event.dur_ns;
+}
+
 /** Keep the longest finished invocation and the oldest live candidate, regardless of iteration count. */
 export function traceCommands(trace: ShellTrace, runStartMs: number): TspTapeCommand[] {
 	const minimumNs = MIN_COMMAND_MS * 1e6;
@@ -93,18 +114,16 @@ export function traceCommands(trace: ShellTrace, runStartMs: number): TspTapeCom
 			}
 		}
 	}
-	if (checkRepeats && trace.history) {
-		for (const event of trace.history) {
-			if (event.kind !== "CmdEnd" || event.dur_ns === undefined || event.dur_ns < longest) continue;
-			if (event.u === undefined || event.n === undefined) continue;
-			const unit = trace.units[event.u];
-			const node = unit?.nodes[event.n];
-			if (unit?.callout || node?.k !== "simple" || !node.res || !PROGRAMS[node.res] || (node.runs ?? 1) <= 1)
-				continue;
-			longest = event.dur_ns;
+	if (checkRepeats && (trace.history || trace.longestEvictedEnd)) {
+		// A persisted trace whose history was cut keeps beside it the longest visit the cut evicted.
+		const evicted = trace.longestEvictedEnd;
+		for (const event of evicted ? [evicted, ...(trace.history ?? [])] : (trace.history ?? [])) {
+			const duration = repeatedProgramVisitNs(trace, event);
+			if (duration === undefined || duration < longest) continue;
+			longest = duration;
 			finished = {
-				u: event.u,
-				n: event.n,
+				u: event.u!,
+				n: event.n!,
 				start: Math.max(0, event.t_ns - longest),
 				end: event.t_ns,
 				failed: event.status !== 0,

@@ -233,6 +233,10 @@ export interface ShellTrace {
 	history?: ShellTraceHistoryEvent[];
 	/** True when any replay record or output byte was evicted. */
 	historyTruncated?: boolean;
+	/** Set by a persisted trace whose history was cut: the `CmdEnd` of the longest evicted visit the Tape can show (a
+	 * repeated program's visit of at least 5 s). A node's `ns` sums its visits, so only a `CmdEnd` times one visit.
+	 * Not replayed. */
+	longestEvictedEnd?: ShellTraceHistoryEvent;
 	/** The last ≤ 8 diagnostics. */
 	diags?: ShellTraceDiag[];
 }
@@ -467,6 +471,18 @@ function diag(value: unknown): value is ShellTraceDiag {
 	return record(value) && string(value.code) && bytes(value.message);
 }
 
+/** A kept `CmdEnd`: the fields the Tape reads to show one finished visit. */
+function visitEnd(value: unknown): value is ShellTraceHistoryEvent {
+	return (
+		historyEntry(value) &&
+		value.kind === "CmdEnd" &&
+		finite(value.u) &&
+		finite(value.n) &&
+		finite(value.dur_ns) &&
+		finite(value.status)
+	);
+}
+
 /** Validate an untrusted persisted/native trace, including nested nodes and replay entries.
  * Callers should memoize by input reference; validating a journal is linear in its retained size.
  * This guard never caches mutable input objects as trusted. */
@@ -482,6 +498,7 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 		every(value.units, traceUnit) &&
 		(value.diags === undefined || every(value.diags, diag)) &&
 		(value.history === undefined || every(value.history, historyEntry)) &&
-		optionalBoolean(value.historyTruncated)
+		optionalBoolean(value.historyTruncated) &&
+		(value.longestEvictedEnd === undefined || visitEnd(value.longestEvictedEnd))
 	);
 }
