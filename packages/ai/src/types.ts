@@ -2115,6 +2115,12 @@ export interface AssistantMessage {
 	 */
 	errorRequiresCompaction?: boolean;
 	/**
+	 * The failed response already did work on the provider's side that `content` does not hold (an Anthropic server
+	 * tool block the turn leaves out, such as a code execution): a replay of the request would do that work again and
+	 * bill it again. Retry layers read it as replay-unsafe output. Kept in the session file.
+	 */
+	errorReplayUnsafe?: true;
+	/**
 	 * The reply of a model call a model-call guard held (`addModelCallGuard`): no request went out, so no provider
 	 * judged it, whatever `errorMessage` says. Kept in the session file; read it through `AIError.isHeldModelCall`.
 	 */

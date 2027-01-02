@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- An Anthropic stream that breaks after a server-tool block the turn does not keep (a code execution, an MCP connector call, a gateway's own web search) goes back to the caller after one request, and the failed turn carries `errorReplayUnsafe`, a new `AssistantMessage` field that retry layers read as replay-unsafe output; a key-resolver request does not rotate to another key and send it again either. Before, the adapter sent the request again, and the server ran and billed that tool a second time.
 - A Responses turn cut by `max_output_tokens` ends at `toolUse` when a function call's `arguments.done` parses to JSON that is not an object (`null`, a number, a string). Before, the check for a parse error threw a TypeError, the stream ended with an error, and the turn was lost.
 - A rate limit that Anthropic reports inside its stream goes back to the caller after one request. Before, the adapter sent the whole request again up to ten times within a minute, against the same limit, when no other model could take the turn.
 - `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.

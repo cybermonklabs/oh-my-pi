@@ -1710,6 +1710,9 @@ const streamAnthropicOnce = (
 		};
 		const withRetained = (retained: AssistantMessage["content"]): AssistantMessage =>
 			retained === output.content ? output : { ...output, content: retained };
+		// A server tool ran in a block the turn leaves out: a failed turn says so (`errorReplayUnsafe`), so no retry layer
+		// sends the request again.
+		let omittedServerToolRan = false;
 
 		try {
 			// Inside the try so a copilot credential/header failure surfaces as an error event.
@@ -2279,7 +2282,8 @@ const streamAnthropicOnce = (
 			};
 			stream.push({ type: "start", partial: output });
 			// Provider transport/rate-limit failures retry only before any content
-			// starts; malformed envelopes only before replay-unsafe content is visible.
+			// starts; malformed envelopes only before replay-unsafe content (content the
+			// caller sees, or a server tool that ran) streams.
 			const maxAttempts = options?.maxHttpAttempts ?? PROVIDER_MAX_RETRIES + 1;
 			let providerRetryAttempt = 0;
 			const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
@@ -2837,7 +2841,10 @@ const streamAnthropicOnce = (
 								openBlock(event.index, "compaction");
 							} else {
 								markUnusableEnvelope();
-								// Omitted server-tool blocks can carry cache activity outside the explicit prefix.
+								// A server-tool call or result the turn leaves out (a code execution, an MCP
+								// connector call, a gateway web search) still ran its tool on the server: it can
+								// carry cache activity outside the explicit prefix, and a resend would run and
+								// bill the tool again, as for a kept server-tool block.
 								const blockType: string = contentBlock.type;
 								if (
 									blockType === "server_tool_use" ||
@@ -2845,6 +2852,8 @@ const streamAnthropicOnce = (
 									blockType.endsWith("_tool_result")
 								) {
 									cacheExtentIsAmbiguous = true;
+									streamedReplayUnsafeContent = true;
+									omittedServerToolRan = true;
 								}
 								openBlock(event.index, "ignored");
 							}
@@ -3489,6 +3498,7 @@ const streamAnthropicOnce = (
 				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
 			}
 			applyFinalizeResult(output, result);
+			if (omittedServerToolRan && output.stopReason === "error") output.errorReplayUnsafe = true;
 			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
