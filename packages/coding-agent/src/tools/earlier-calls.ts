@@ -15,7 +15,7 @@ import * as path from "node:path";
 import type { AgentToolContext, EarlierToolCall, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { effectWaitsFor, type ToolEffect } from "@oh-my-pi/pi-ai";
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import { getLspBatchRequest, LSP_BATCH_TOOLS } from "../lsp/batch";
+import { getLspBatchRequest, isLspBatchCall } from "../lsp/batch";
 
 /** The earlier calls a call doing each effect waits for. */
 export const OBSERVED_BY: Record<ToolEffect, (call: EarlierToolCall) => boolean> = {
@@ -94,6 +94,7 @@ export function fileOrder(
 /**
  * The earlier calls an `edit`/`write` of `files` waits for: {@link fileOrder}, so writes to other files run alongside;
  * the batch's last edit/write also waits for every other one, since its LSP flush formats and diagnoses their files.
+ * A message to another agent is none of them ({@link isLspBatchCall}): an edit behind it does not wait for its send.
  */
 export function fileWriteOrder(
 	files: readonly string[] | undefined,
@@ -101,7 +102,7 @@ export function fileWriteOrder(
 ): (call: EarlierToolCall) => boolean {
 	const order = fileOrder("write", files);
 	if (!getLspBatchRequest(toolCall)?.flush) return order;
-	return call => LSP_BATCH_TOOLS.has(call.name) || order(call);
+	return call => isLspBatchCall(call) || order(call);
 }
 
 /**
@@ -117,4 +118,65 @@ export function earlierCalls(
 ): Promise<void> | undefined {
 	const settled = context?.toolCall?.earlierSettled?.(matches);
 	return settled && signal ? untilAborted(signal, settled) : settled;
+}
+
+/** How a bounded wait for earlier calls ended ({@link earlierCallsUntil}), with the calls still running when it ended early. */
+export type EarlierCallsWait =
+	| { readonly kind: "settled" }
+	| { readonly kind: "elapsed" | "steer"; readonly pending: readonly EarlierToolCall[] };
+
+/**
+ * How long a wait for earlier calls goes on after a steering message arrives ({@link earlierCallsUntil}). An edit with
+ * diagnostics takes a few seconds, and with several helpers a message arrives every few seconds: the command behind
+ * such an edit still starts, and only one behind a call that goes on past this answers without running.
+ */
+export const STEERING_GRACE_MS = 5_000;
+
+/**
+ * {@link earlierCalls} for a call that has a time limit of its own: the wait also ends once `limitMs` passes (none
+ * when undefined), and {@link STEERING_GRACE_MS} after a steering message arrives (the call's `steeringSignal`; after
+ * the wait starts, when the message came before it), so a call behind one that never ends still answers. An early end
+ * names the matching earlier calls still running then. `undefined` outside a batch or when none matches, so the
+ * caller can stay synchronous.
+ *
+ * @throws The abort reason, through the returned promise, when `signal` aborts first.
+ */
+export function earlierCallsUntil(
+	context: AgentToolContext | undefined,
+	signal: AbortSignal | undefined,
+	matches: (call: EarlierToolCall) => boolean,
+	limitMs: number | undefined,
+): Promise<EarlierCallsWait> | undefined {
+	const toolCall = context?.toolCall;
+	if (!toolCall?.earlierSettled) return undefined;
+	const matched: EarlierToolCall[] = [];
+	const settled = toolCall.earlierSettled(call => {
+		if (!matches(call)) return false;
+		matched.push(call);
+		return true;
+	});
+	if (!settled) return undefined;
+	// Each matched call's own end, to name those still running when the wait ends early.
+	const finished = new Set<string>();
+	for (const call of matched) {
+		void toolCall.earlierSettled(other => other.id === call.id)?.then(() => finished.add(call.id));
+	}
+	const { promise: endedEarly, resolve: endEarly } = Promise.withResolvers<"elapsed" | "steer">();
+	const limit = limitMs === undefined ? undefined : setTimeout(() => endEarly("elapsed"), limitMs);
+	let grace: NodeJS.Timeout | undefined;
+	const steering = toolCall.steeringSignal;
+	const onSteer = () => {
+		grace ??= setTimeout(() => endEarly("steer"), STEERING_GRACE_MS);
+	};
+	if (steering?.aborted) onSteer();
+	else steering?.addEventListener("abort", onSteer, { once: true });
+	const wait = Promise.race([
+		settled.then((): EarlierCallsWait => ({ kind: "settled" })),
+		endedEarly.then((kind): EarlierCallsWait => ({ kind, pending: matched.filter(call => !finished.has(call.id)) })),
+	]).finally(() => {
+		clearTimeout(limit);
+		clearTimeout(grace);
+		steering?.removeEventListener("abort", onSteer);
+	});
+	return signal ? untilAborted(signal, wait) : wait;
 }

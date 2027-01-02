@@ -508,6 +508,41 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 		]);
 	});
 
+	it("lints a write whose batch's only other write is a message to another agent", async () => {
+		useModeCheckingLinter();
+		const script = await existingScript("script.py");
+		const context: AgentToolContext = {
+			sessionManager,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+			toolCall: {
+				batchId: `message-batch-${Date.now()}`,
+				index: 0,
+				total: 2,
+				toolCalls: [
+					{ id: "script", name: "write", effect: "write" },
+					// `write agent://Helper`: it writes no file, so it never flushes a batch.
+					{ id: "message", name: "write", effect: "read" },
+				],
+			},
+		};
+
+		const result = await new WriteTool(createSession()).execute(
+			"script",
+			{ path: script, content: SHEBANG_SCRIPT },
+			undefined,
+			undefined,
+			context,
+		);
+
+		// The write flushes its own diagnostics: no later call of the batch would.
+		expect(result.details?.diagnostics?.messages).toEqual([]);
+		expect(linted).toEqual([{ file: "script.py", mode: 0o755 }]);
+	});
+
 	it("sets the execute bits before late diagnostics of a write that outran its budget", async () => {
 		// `runLspWritethrough`'s 5s operation budget: the formatter ends it and never answers.
 		const budget = new AbortController();

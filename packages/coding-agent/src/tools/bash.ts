@@ -19,6 +19,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	EarlierToolCall,
 	ToolApprovalDecision,
 	ToolApprovalQuery,
 	ToolTier,
@@ -56,7 +57,7 @@ import {
 	validateShellJobTimeout,
 } from "../exec/shell-job-controller";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
+import { earlierCallsUntil, everyCall, OBSERVED_BY, STEERING_GRACE_MS } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -571,6 +572,26 @@ function ptyBoardCommand(command: string): string {
 function blankToUndefined(value: string | undefined): string | undefined {
 	const trimmed = value?.trim();
 	return trimmed ? trimmed : undefined;
+}
+
+/**
+ * A finite command's time limit in seconds, after the `tools.maxTimeout` cap. A timeout of 0 is an explicit
+ * long-running-command contract: the user must still cancel the call or job, but OMP imposes no deadline
+ * (undefined). A positive `tools.maxTimeout` caps it like any other value (#21164).
+ */
+function bashTimeoutSec(rawTimeout: number | undefined, maxTimeout: number): number | undefined {
+	if (rawTimeout === 0 && !(maxTimeout > 0)) return undefined;
+	return clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
+}
+
+/** An earlier call of the batch as a command that did not start names it: its tool and what it acts on. */
+function describeEarlierCall(call: EarlierToolCall): string {
+	const target = [call.args.path, call.args.command, call.args.url].find(
+		(value): value is string => typeof value === "string" && value.trim() !== "",
+	);
+	if (target === undefined) return call.name;
+	const line = target.replace(/\s+/gu, " ").trim();
+	return `${call.name} ${line.length > 80 ? `${line.slice(0, 79)}…` : line}`;
 }
 
 /**
@@ -2073,9 +2094,28 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const programmatic = isProgrammaticCall(ctx, toolCallId);
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
-		// so it follows every earlier call, an earlier `ask` or pty included.
-		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
-		if (earlier) await earlier;
+		// so it follows every earlier call, an earlier `ask` or pty included. The wait ends at the call's time limit
+		// (a service has none), or a short time after a steering message, with the command not started: a call behind
+		// one that never ends still answers, and the batch can end once that one does.
+		const waitLimitSec =
+			blankToUndefined(rawName) === undefined
+				? bashTimeoutSec(rawTimeout, cfgToolsMaxTimeout.get(this.session.settings))
+				: undefined;
+		const earlier = earlierCallsUntil(
+			ctx,
+			signal,
+			pty === true ? everyCall : OBSERVED_BY.exec,
+			waitLimitSec === undefined ? undefined : waitLimitSec * 1000,
+		);
+		const waited = earlier && (await earlier);
+		if (waited && waited.kind !== "settled") {
+			const pending = waited.pending.map(describeEarlierCall).join("; ") || "none";
+			throw new ToolError(
+				waited.kind === "elapsed"
+					? `Command not started: the earlier calls of this batch that it must follow did not finish within ${waitLimitSec}s, its time limit. Still running: ${pending}. Nothing ran; run it again once they finish.`
+					: `Command not started: a message arrived while it waited for the earlier calls of this batch that it must follow, and they did not finish within ${STEERING_GRACE_MS / 1000}s after it. Still running: ${pending}. Nothing ran; run it again if it is still needed.`,
+			);
+		}
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into cwd when the
 		// model ignores the cwd parameter. The scanner captures only a single path
@@ -2306,13 +2346,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 
-		// A timeout of 0 is an explicit long-running-command contract: the user
-		// must still cancel the call or job, but OMP does not impose a deadline.
-		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const timeoutDisabled = rawTimeout === 0 && !(maxTimeout > 0);
-		const timeoutSec = timeoutDisabled
-			? undefined
-			: clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
+		const timeoutSec = bashTimeoutSec(rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
 		// Only a supplied timeout can be clamped; a capped default is not a request (#24003).
 		// A program reads the clamp from details (`timeoutSeconds`, `requestedTimeoutSeconds`).

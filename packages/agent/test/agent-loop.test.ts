@@ -52,6 +52,7 @@ import {
 	createHarmonyMitigationModel,
 	createUserMessage,
 	earlierSettledOf,
+	toolCallOf,
 	withToolCall,
 } from "./helpers";
 
@@ -599,9 +600,10 @@ describe("agentLoop with AgentMessage", () => {
 			getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
 		});
 
+		// The echo tool declares no effect and asks no approval: each call is a command.
 		const toolCalls = [
-			{ id: "tool-1", name: "echo" },
-			{ id: "tool-2", name: "echo" },
+			{ id: "tool-1", name: "echo", effect: "exec" },
+			{ id: "tool-2", name: "echo", effect: "exec" },
 		];
 		expect(contexts).toEqual([
 			expect.objectContaining({ batchId: contexts[0]?.batchId, index: 0, total: 2, toolCalls }),
@@ -1166,6 +1168,7 @@ describe("agentLoop with AgentMessage", () => {
 				},
 			});
 		const offered: EarlierToolCall[] = [];
+		let batch: Array<{ id: string; name: string; effect?: ToolEffect }> | undefined;
 		const waits = Promise.withResolvers<{
 			a: Promise<void> | undefined;
 			b: Promise<void> | undefined;
@@ -1175,6 +1178,7 @@ describe("agentLoop with AgentMessage", () => {
 			name: "probe",
 			async execute(toolCallId, _params, _signal, _onUpdate, context) {
 				const earlierSettled = earlierSettledOf(context);
+				batch = toolCallOf(context)?.toolCalls;
 				waits.resolve({
 					a: earlierSettled(call => {
 						offered.push(call);
@@ -1220,6 +1224,13 @@ describe("agentLoop with AgentMessage", () => {
 			{ id: "a-1", name: "a", effect: "exec" },
 			{ id: "b-1", name: "b", effect: "read" },
 		]);
+		// The context names every call of the batch with its effect too.
+		expect(batch).toEqual([
+			{ id: "a-1", name: "a", effect: "exec" },
+			{ id: "b-1", name: "b", effect: "read" },
+			{ id: "probe", name: "probe", effect: "exec" },
+			{ id: "a-2", name: "a", effect: "exec" },
+		]);
 		gate("a-2").resolve();
 		gate("probe").resolve();
 		const { messages } = await run;
@@ -1240,6 +1251,22 @@ describe("agentLoop with AgentMessage", () => {
 			label: "a function approval asked with the call's args",
 			spec: { approval: args => (args === callArgs ? "write" : "read") },
 			args: callArgs,
+			effect: "write",
+		},
+		{
+			label: "a declared effect of the call's args over the approval tier",
+			spec: { effect: args => (args === callArgs ? "read" : "write"), approval: "exec" },
+			args: callArgs,
+			effect: "read",
+		},
+		{
+			label: "write when the declared effect throws",
+			spec: {
+				effect: () => {
+					throw new Error("unparseable args");
+				},
+				approval: "read",
+			},
 			effect: "write",
 		},
 		{ label: "exec without an approval", spec: {}, effect: "exec" },

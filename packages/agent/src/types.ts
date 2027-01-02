@@ -867,7 +867,11 @@ export interface ToolCallContext {
 	batchId: string;
 	index: number;
 	total: number;
-	toolCalls: Array<{ id: string; name: string }>;
+	/**
+	 * Every call of the batch, in order, with what each does ({@link EarlierToolCall.effect}). A host that builds this
+	 * context itself may leave `effect` out.
+	 */
+	toolCalls: Array<{ id: string; name: string; effect?: ToolEffect }>;
 	/** Provider-native metadata for the current call, when present. */
 	providerMetadata?: ToolCallProviderMetadata;
 	/**
@@ -1311,9 +1315,10 @@ export interface AgentTool<
 	docTopics?(): Readonly<Record<string, string>>;
 	/**
 	 * What this tool's calls do, as later calls of their batch see it through
-	 * {@link ToolCallContext.earlierSettled}. Omitted: the call's approval tier, asked with its arguments.
+	 * {@link ToolCallContext.earlierSettled}: one effect for every call, or the effect of a call's (prepared)
+	 * arguments. Omitted: the call's approval tier, asked with its arguments.
 	 */
-	effect?: ToolEffect;
+	effect?: ToolEffect | ((args: Record<string, unknown>) => ToolEffect);
 
 	/**
 	 * Declares the bounded, validated effect of a finalized call that may execute

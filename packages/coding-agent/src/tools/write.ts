@@ -9,6 +9,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
+import type { ToolEffect } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	errorMessage,
@@ -440,8 +441,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const router = InternalUrlRouter.instance();
 		return router.writeTier(unwrapHashlineHeaderPath(rawPath), stringArg(args, "content"), this.session);
 	};
-	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` write needs none) (#22180). */
-	readonly effect = "write";
+	/**
+	 * A write for later calls of its batch, whatever its approval tier (a `local://` write needs none) (#22180). A
+	 * message to another agent (`agent://<id>`) changes no file a later call reads or a command sees: a read for them,
+	 * as its approval tier is. Two messages to one agent still keep their order ({@link touchedFiles}).
+	 */
+	readonly effect = (args: Record<string, unknown>): ToolEffect => {
+		const rawPath = stringArg(args, "path");
+		return rawPath !== undefined && /^agent:\/\//i.test(unwrapHashlineHeaderPath(rawPath).trim()) ? "read" : "write";
+	};
 	readonly formatApprovalDetails = (args: unknown): string[] => [
 		`Path: ${truncateForPrompt(stringArg(args, "path") ?? "(missing)")}`,
 		`Content:\n${truncateForPrompt(stringArg(args, "content") ?? "")}`,
