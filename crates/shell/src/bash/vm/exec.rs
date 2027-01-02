@@ -5747,7 +5747,6 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 					.get(op.node as usize)
 					.is_some_and(|n| n.kind == NodeKind::ArithFor)
 			{
-				vp.status = 0;
 			}
 			loop_enter(vp, op)
 		},
