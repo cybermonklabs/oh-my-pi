@@ -5846,8 +5846,11 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		// line does not run.
 		let msg = format!("{name}: restricted").into();
 		k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));
-		st(vp).argv = argv;
-		return Some(Flow::Discard(1));
+		let s = st(vp);
+		s.argv = argv;
+		s.status = 1;
+		s.stage = Stage::Output;
+		return None;
 	}
 	let target = if zsh
 		&& !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false)
