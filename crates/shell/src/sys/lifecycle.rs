@@ -17,8 +17,23 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use serde::{Deserialize, Serialize};
 
 use crate::bash::{ExitStatus, ProcEvent, Signal};
+
+/// What a [`Lifecycle`] with no output pump holds, for another process of
+/// the shell to go on from ([`crate::process::handoff`]): its KILL deadline
+/// as the time left.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleImage {
+	status:     Option<ExitStatus>,
+	collected:  bool,
+	change:     Option<ProcEvent>,
+	abandoned:  bool,
+	term_sent:  bool,
+	kill_in_ns: Option<u64>,
+	kill_sent:  bool,
+}
 
 /// State of one external.
 #[derive(Debug, Default)]
@@ -241,6 +256,37 @@ impl Lifecycle {
 	pub const fn draining(&self) -> usize {
 		self.draining
 	}
+
+	/// Its image at `now`; `None` while an output pump has not drained (the
+	/// pump's bytes are this process's).
+	pub fn image(&self, now: Instant) -> Option<LifecycleImage> {
+		(self.draining == 0).then(|| LifecycleImage {
+			status:     self.status,
+			collected:  self.collected,
+			change:     self.change,
+			abandoned:  self.abandoned,
+			term_sent:  self.term_sent,
+			kill_in_ns: self.kill_due.map(|due| {
+				u64::try_from(due.saturating_duration_since(now).as_nanos()).unwrap_or(u64::MAX)
+			}),
+			kill_sent:  self.kill_sent,
+		})
+	}
+
+	/// The lifecycle `image` holds, at `now`.
+	pub fn from_image(image: &LifecycleImage, now: Instant) -> Self {
+		Self {
+			status:    image.status,
+			collected: image.collected,
+			change:    image.change,
+			draining:  0,
+			waker:     None,
+			abandoned: image.abandoned,
+			term_sent: image.term_sent,
+			kill_due:  image.kill_in_ns.map(|ns| now + Duration::from_nanos(ns)),
+			kill_sent: image.kill_sent,
+		}
+	}
 }
 
 /// The lifecycle plus the input-pump cancellation shared by an `ExtProc`
@@ -257,6 +303,16 @@ impl Tracker {
 		Arc::new(Self {
 			life:   Mutex::new(Lifecycle::new(draining)),
 			cancel: AtomicBool::new(false),
+		})
+	}
+
+	/// The tracker of a process another process of the shell tracked
+	/// ([`Lifecycle::image`]), at `now`: it has no pump, and input pumps
+	/// are cancelled once it exited.
+	pub fn from_image(image: &LifecycleImage, now: Instant) -> Arc<Self> {
+		Arc::new(Self {
+			life:   Mutex::new(Lifecycle::from_image(image, now)),
+			cancel: AtomicBool::new(image.status.is_some()),
 		})
 	}
 

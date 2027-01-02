@@ -89,9 +89,9 @@ pub use crate::bash::{
 	fd::{BadFd, FdFlags, FdRef, ReadAhead, ReadOn},
 	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, Mark, OpenFlags, Stat},
 	host::{
-		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, Host, Invocation,
-		Lineage, Login, Logins, OnBusy, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent,
-		ProcUsage, ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
+		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, ForkAt, Host,
+		Invocation, Lineage, Login, Logins, OnBusy, OsHandle, PgroupSpec, PipeMirror, PipeTap,
+		ProcEvent, ProcUsage, ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
 		SystemTimeLike, TapSite, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo,
 		Verdict, Via,
 	},

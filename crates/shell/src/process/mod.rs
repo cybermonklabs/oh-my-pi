@@ -17,9 +17,16 @@
 //! [`ProcessOptions::embedded`] for what changes.
 
 mod callouts;
+#[cfg(unix)]
+mod handoff;
+#[cfg(unix)]
+pub mod helper;
 mod host;
 mod pending_fs;
 pub mod pretty;
+pub mod relaunch;
+#[cfg(unix)]
+pub mod sentinel;
 mod signals;
 mod timer;
 
@@ -478,7 +485,16 @@ impl Exit {
 /// The process shell: the command line `argv` (`argv[0]` names the shell)
 /// to how it ended ([`Exit`]: the caller ends its process so). Standard
 /// output is flushed before it returns.
+///
+/// A process another one started to continue its shell (Unix: its
+/// environment names the image, `PI_SHELL_HANDOFF`) runs what that
+/// shell's root left running instead of `argv`, which is the old
+/// process's command line.
 pub fn main<A: Into<BString>>(argv: impl IntoIterator<Item = A>, opts: ProcessOptions) -> Exit {
+	#[cfg(unix)]
+	if let Some(text) = std::env::var_os(handoff::ENV) {
+		return handoff::resume(&text, opts);
+	}
 	let argv: Vec<BString> = argv.into_iter().map(Into::into).collect();
 	let mut launch = match start(&argv, false) {
 		Start::Run(launch) => launch,
@@ -554,7 +570,10 @@ fn run(args: &ShellArgs, env: Vec<(BString, BString)>, input: Input, opts: Proce
 	// Nothing observes events: skip building them (each reads the clock).
 	shell.set_event_mask(EventMask::NONE);
 	let run = shell.submit(Script { origin, ..Script::command(source) });
-	let status = drive(&mut host, &mut store, &mut shell, run, root);
+	let mut parker = Parker::new();
+	let mut callouts = Callouts::new(&parker);
+	let status =
+		drive(&mut host, &mut store, &mut shell, Some(run), root, &mut parker, &mut callouts);
 	#[cfg(unix)]
 	let death = shell
 		.killed_by()
@@ -564,8 +583,22 @@ fn run(args: &ShellArgs, env: Vec<(BString, BString)>, input: Input, opts: Proce
 				.exec_signal(run)
 				.map(|signal| Death { signal, passed_on: true })
 		});
+	// The root's own signals end with it: what it left takes a signal to
+	// the group by its own dispositions from here, which this process
+	// catches for it.
+	#[cfg(unix)]
+	{
+		host.witness(false);
+		host.root_left();
+	}
+	// The shell's own process ends here; what a real shell leaves running
+	// (its background jobs, and after a signal it sent itself the command it
+	// ran) goes on, and the process ends with the last of it.
+	shell.leave();
 	// zsh `zexit`: hang up running jobs, give the terminal back.
 	shell.leave_job_control(&mut Cx { host: &mut host, store: &mut store });
+	let name = bstr::BStr::new(&args.shell_name);
+	outlive(&mut host, &mut store, &mut shell, root, &mut parker, &mut callouts, name);
 	// Standalone, the process exits next: let the OS reclaim the engine's
 	// unit cache and the store instead of freeing every cached unit,
 	// function and variable one by one (a quarter of a 100k-command
@@ -890,27 +923,67 @@ fn zsh_params(args: &ShellArgs) -> Vec<(BString, BString)> {
 	}
 }
 
-/// Run `shell` until script `run` finishes; its status.
+/// The root's process has ended ([`Shell::leave`]); what it left running
+/// goes on: in a new process this one hands it to (Unix), else stepped
+/// here until the last of it ends ([`Shell::outlived`]). The one place
+/// that decides what becomes of that work; `name` is the shell's, for a
+/// diagnostic.
+fn outlive(
+	host: &mut NativeHost,
+	store: &mut MemStore,
+	shell: &mut Shell,
+	root: Vpid,
+	parker: &mut Parker,
+	callouts: &mut Callouts,
+	name: &bstr::BStr,
+) {
+	#[cfg(unix)]
+	{
+		let mut stderr = io::stderr();
+		if let Ok(to) = handoff::To::this_binary(name, &mut stderr)
+			&& !matches!(
+				handoff::hand_off(host, store, shell, root, parker, callouts, to),
+				handoff::Outcome::Kept
+			) {
+			return;
+		}
+	}
+	#[cfg(not(unix))]
+	let _ = name;
+	drive(host, store, shell, None, root, parker, callouts);
+}
+
+/// Run `shell` until script `run` finishes; its status. With `run` `None`,
+/// after the root's process ended ([`Shell::leave`]): until what it left
+/// running ends ([`Shell::outlived`]), with status 0.
 ///
 /// Between steps the
 /// OS signals the host caught go to the root vproc `root`; while the shell
-/// waits, the thread parks (and, standalone on Linux, waits for the exits
-/// of externals itself).
+/// waits, the thread parks in `parker` (and, standalone on Linux, waits for
+/// the exits of externals itself). `callouts` carries the host callouts in
+/// flight from one call to the next.
 pub fn drive(
 	host: &mut NativeHost,
 	store: &mut MemStore,
 	shell: &mut Shell,
-	run: RunId,
+	run: Option<RunId>,
 	root: Vpid,
+	parker: &mut Parker,
+	callouts: &mut Callouts,
 ) -> i32 {
-	let mut parker = Parker::new();
-	let mut callouts = Callouts::new(&parker);
 	#[cfg(any(test, feature = "test-support"))]
 	let mut blocked = None;
 	loop {
 		NativeHost::dispatch_signals(&shell.control(), root);
 		callouts.poll(shell, host, store);
+		if run.is_none() && !shell.outlived(&mut Cx { host: &mut *host, store: &mut *store }) {
+			return 0;
+		}
 		let step = shell.step(&mut Cx { host: &mut *host, store: &mut *store }, Budget::default());
+		// Work beside the root starts or ends in a step, before the shell
+		// may park for it.
+		#[cfg(unix)]
+		host.witness(shell.signal_work());
 		// `Blocked` again with no park and no turn since the last step: the
 		// loop went round without blocking or progress.
 		#[cfg(any(test, feature = "test-support"))]
@@ -923,10 +996,10 @@ pub fn drive(
 			blocked = mark;
 		}
 		match step {
-			Step::Done { run: done, status } if done == run => return status,
+			Step::Done { run: done, status } if Some(done) == run => return status,
 			Step::Done { run, status } => callouts.on_done(shell, run, status),
 			Step::Call { id, call } => callouts.on_call(shell, host, store, id, call),
-			Step::Blocked | Step::Paused => wait_runnable(&mut parker, shell, root, &callouts),
+			Step::Blocked | Step::Paused => wait_runnable(parker, shell, root, callouts),
 			// A busy shell never parks: notice background exits here.
 			Step::Yield => parker.poll_exits(),
 			Step::SuspendReady => {},

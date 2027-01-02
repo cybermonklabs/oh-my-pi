@@ -100,6 +100,7 @@ pub(super) fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec
 		redirs: None,
 		ctty: None,
 		on_busy: OnBusy::Retry,
+		fork: None,
 	}
 }
 

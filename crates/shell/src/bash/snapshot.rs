@@ -43,9 +43,10 @@
 //! # What is lost
 //!
 //! [`ExternalizeReport::lost`] lists, without changing the running shell:
-//! every external process in flight, every task whose `checkpoint` returned
-//! `None`, and every fd backed by a host object that cannot be re-acquired
-//! (per-run stdio). After restore their waiters see status 137 and a `Lost`
+//! every external process in flight, every program start a fork's process
+//! has not answered, every task whose `checkpoint` returned `None`, and
+//! every fd backed by a host object that cannot be re-acquired (per-run
+//! stdio). After restore their waiters see status 137 and a `Lost`
 //! event; lost fds read EOF and fail writes with "Bad file descriptor".
 
 use serde::{Deserialize, Serialize};
@@ -148,5 +149,13 @@ pub enum Lost {
 		/// What the host object was (file, pipe, socket, terminal, device),
 		/// so a consumer can tell which open OS handle was dropped.
 		kind: FileKind,
+	},
+	/// A program a fork's process was asked to start and has not answered
+	/// for: it may run already, and its pid is not known yet. A handoff
+	/// keeps the work in its process; a restore of the snapshot asks for
+	/// the program again.
+	Start {
+		/// The virtual process waiting for it.
+		vpid: Vpid,
 	},
 }

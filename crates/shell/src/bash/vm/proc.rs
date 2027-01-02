@@ -566,6 +566,11 @@ pub struct VprocZsh {
 	/// it starts without.
 	#[serde(default)]
 	pub in_place:           bool,
+	/// A `( … )` a fork runs in the fork's own process, as its last command
+	/// (zsh's `last1`, [`super::killed::zsh_fork_exec`]): it has no process
+	/// of its own ([`super::ForkLinks`]). A subshell of it starts without.
+	#[serde(default)]
+	pub in_fork:            bool,
 	/// The signal (its number) the command this vproc ran in place of
 	/// itself died of: an [`Self::in_place`] subshell's process would have
 	/// been that command, so its parent dies of it too.
@@ -612,6 +617,7 @@ impl VprocZsh {
 			&& self.last_math.is_none()
 			&& self.glob_hook.is_none()
 			&& !self.in_place
+			&& !self.in_fork
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
@@ -629,6 +635,12 @@ impl Vproc {
 	/// ([`VprocZsh::in_place`]).
 	pub fn in_place(&self) -> bool {
 		self.zsh.as_ref().is_some_and(|z| z.in_place)
+	}
+
+	/// zsh: a `( … )` a fork runs in its own process
+	/// ([`VprocZsh::in_fork`]).
+	pub fn in_fork(&self) -> bool {
+		self.zsh.as_ref().is_some_and(|z| z.in_fork)
 	}
 
 	/// The signal the command this vproc ran in place of itself died of
@@ -3592,6 +3604,10 @@ pub enum Live {
 	/// [`Host::spawn`](crate::bash::Host::spawn) of the external of a
 	/// `Dispatch` still in flight: no process exists yet.
 	Spawn(crate::bash::host::SpawnFuture),
+	/// The same, where the process of a fork was asked to start the
+	/// program ([`crate::bash::ForkAt`]): the request went out, so the
+	/// program may run whatever becomes of the future here.
+	Sent(crate::bash::host::SpawnFuture),
 	/// The timer of a probe that waits at most a given time (`sysread -t`,
 	/// `zselect -t`, a history file lock's backoff).
 	Timer(Box<dyn crate::bash::host::Timer>),
@@ -3618,7 +3634,8 @@ impl Live {
 	/// or device is not (the bytes taken are gone, and closing the reader
 	/// can break the writer), so a suspend keeps it and externalize reports
 	/// it lost. A pending spawn counts too: it has made no process, so
-	/// dropping it spawns nothing and the `Dispatch` stage asks again.
+	/// dropping it spawns nothing and the `Dispatch` stage asks again (not
+	/// one sent to a fork's process, [`Self::Sent`]).
 	pub fn is_idempotent_fs(&self) -> bool {
 		match self {
 			Self::Stat(_)
@@ -3632,9 +3649,12 @@ impl Live {
 			Self::Fd(live) => live.is_idempotent(),
 			Self::Fs(live) => live.idempotent,
 			Self::File(file) => file.kind() == crate::bash::fs::FileKind::Regular,
-			// A handed-off write and network traffic are not asked twice.
+			// A handed-off write and network traffic are not asked twice; nor
+			// is a start a fork's process may have acted on: its program
+			// would run twice.
 			Self::Task(_)
 			| Self::Ext(_)
+			| Self::Sent(_)
 			| Self::Timer(_)
 			| Self::ReadDeadline(_)
 			| Self::ReadTimer(_)
