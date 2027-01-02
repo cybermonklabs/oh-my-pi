@@ -1088,7 +1088,10 @@ function mysqlErrnoRefusal(error: Error): StoreRefusal | undefined {
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
  * immediately before it makes the staged content visible at `path`. Failed
  * preconditions leave the target untouched. Backends MUST NOT yield between
- * the checks and publishing the write.
+ * the checks and publishing the write. The SQL store keeps this except on a
+ * client that defers a statement's start: there the `COMMIT` starts a job or
+ * more after the check (see `SqlSessionStorageTransaction` in
+ * sql-session-storage.ts).
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;

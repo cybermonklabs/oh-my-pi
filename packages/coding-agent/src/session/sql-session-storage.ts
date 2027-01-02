@@ -28,6 +28,7 @@ import {
 	type RequestResult,
 	type RequestRevision,
 	type RequestSettle,
+	JournalAdmissionRefused,
 	type SessionWriteRequest,
 	sameRevision,
 	writeIdTag,
@@ -76,6 +77,18 @@ export type SqlSessionStorageAdapter = "postgres" | "mysql" | "sqlite";
  * but this implementation intentionally uses `unsafe(query, values)` because
  * the table identifier is validated and then inlined while values remain bound
  * parameters.
+ *
+ * A journal write's `COMMIT` is handed over in the step that asks the
+ * request's `admit()`, its tokens and its publish guard ({@link handOff}):
+ * `unsafe()` must start the statement in that step, or return a query whose
+ * `execute()` starts it, as `Bun.SQL`'s does (the configured store passes
+ * `Bun.SQL` itself). Limit: a client that defers the start (its `unsafe()`
+ * awaits before it passes the statement on, or returns a promise around the
+ * driver's still-lazy query) starts that `COMMIT` one job or more after the
+ * check. On such a client the check still runs after every wait and statement
+ * of the write, and a guard already false there still rolls the write back;
+ * only a guard that turns false between the check and the deferred start does
+ * not stop it.
  */
 export interface SqlSessionStorageTransaction {
 	unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult>;
@@ -1921,16 +1934,7 @@ class CommitAnswerLost extends Error {
 	}
 }
 
-/**
- * A journal write's `admit()` (CHAIN9 section 7) answered false at the `COMMIT` hand-off: the attempt rolled back
- * before its `COMMIT` was handed over (`not sent`). The storage that gave `admit` turns it into its pinned refusal.
- */
-export class JournalAdmissionRefused extends Error {
-	constructor() {
-		super("SqlSessionStorage: the write's pin tokens changed before its COMMIT, so it rolled back");
-		this.name = "JournalAdmissionRefused";
-	}
-}
+export { JournalAdmissionRefused };
 
 /**
  * A receipt's row or a store fault met by a receipt read (CHAIN9 sections 3 and 4): a MySQL `INSERT IGNORE` that
@@ -5823,6 +5827,20 @@ class StreamedBlobHashes {
 	}
 }
 
+/**
+ * Hand `sql` to `connection` now: `Bun.SQL` builds a query lazily and starts it only when something calls `then()`
+ * or `execute()`, and an `await` calls `then()` one job later. Starting it here, in the caller's synchronous step,
+ * orders it before any JavaScript that runs after that step (an admission check, then this, with no `await` between).
+ * The bytes still leave at the next event-loop flush. A query with no `execute()` starts when its client says: a
+ * client that starts it in a later job sends it after the caller's check (see {@link SqlSessionStorageTransaction}).
+ */
+function handOff(connection: SqlSessionStorageTransaction, sql: string): Promise<SqlSessionStorageResult> {
+	const query = connection.unsafe(sql);
+	const execute = (query as { execute?: unknown }).execute;
+	if (typeof execute === "function") execute.call(query);
+	return query;
+}
+
 /** A write names blobs of this store's that a delete took after they landed; they are landed again, and the write runs once more. */
 class BlobsGoneError extends Error {
 	constructor(readonly hashes: readonly string[]) {
@@ -8508,13 +8526,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 					if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 					result = await work(reserved, answers);
+					// A journal write's request check (`hooks.handOver()`: its tokens and publish guard) and the
+					// `COMMIT`'s hand-off in one synchronous step, with no `await` between them. A refusal is thrown in
+					// the open block, so the catch below rolls it back.
 					if (hooks) {
 						hooks.handOver();
-						handedOver = reserved.unsafe("COMMIT");
+						handedOver = handOff(reserved, "COMMIT");
 						// Awaited below, outside this catch: a COMMIT handed over is never run again.
 						handedOver.catch(() => undefined);
 						committed = undefined as unknown as SqlSessionStorageResult;
-					} else committed = await reserved.unsafe("COMMIT");
+					} else committed = await handOff(reserved, "COMMIT");
 				}
 			} catch (err) {
 				// Each exit below ends the attempt: only a ROLLBACK the server answered ends it with a terminal answer.
@@ -8722,7 +8743,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		});
 	}
 
-	/** {@link #transaction} on SQLite, inside the store's queue: `BEGIN IMMEDIATE`, `work`, then `COMMIT`. */
+	/**
+	 * {@link #transaction} on SQLite, inside the store's queue: `BEGIN IMMEDIATE`, `work`, then `hooks.handOver()` and
+	 * the `COMMIT`'s hand-off in one synchronous step.
+	 */
 	async #sqliteTransaction(
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		hooks: AttemptHooks | undefined,
@@ -8735,7 +8759,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				hooks.handOver();
 				handedOver = true;
 			}
-			await this.#client.unsafe("COMMIT");
+			await handOff(this.#client, "COMMIT");
 		} catch (err) {
 			// A failed COMMIT (a reader in another process held the file past
 			// the busy timeout) leaves the transaction open, so roll back here.
@@ -8892,7 +8916,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await connection.unsafe("START TRANSACTION");
 			await work(connection);
 			hooks.handOver();
-			commit = connection.unsafe("COMMIT");
+			commit = handOff(connection, "COMMIT");
 			// Awaited below, outside this catch: a COMMIT handed over is never rolled back or run again.
 			commit.catch(() => undefined);
 		} catch (err) {
@@ -10784,13 +10808,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// A swap whose outcome is unknown may have taken the set in: it stays for the path's next full write, which
 			// removes it once it is stale.
 			if (err instanceof SessionWriteOutcomeUnknownError) throw err;
+			let cleanupFailure: unknown;
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
 				// Another check would wait for the same lock. No other write names this staging path.
 				else if (landed) await this.#transaction("writeFullStream", removeStaged, lane);
-			} catch {
+			} catch (cleanupErr) {
 				// The write's own failure is the one to report; the path's next full write removes this set once it is stale.
+				cleanupFailure = cleanupErr;
 			}
+			// The request's admit() refused the swap (its tokens or its publish guard): it rolled back, and the old
+			// content stays. The staging set went above, in a transaction of its own. A removal that failed is a database
+			// failure, not a clean refusal, so the write rejects with it: after a guard refusal the indexed storage gives
+			// it to the caller (a token refusal stays the owner's pinned refusal). The set stays until the path's next
+			// full write finds it stale.
+			if (err instanceof JournalAdmissionRefused && cleanupFailure !== undefined) throw cleanupFailure;
 			throw err;
 		}
 	}

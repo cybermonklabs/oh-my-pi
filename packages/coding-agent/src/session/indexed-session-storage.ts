@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import {
+	JournalAdmissionRefused,
 	type JournalOutcome,
 	type JournalPin,
 	type JournalRevision,
@@ -3992,9 +3993,17 @@ export class IndexedSessionStorage implements SessionStorage {
 			// publish as it does before the statement goes (below). A refusal of the tokens at admission is the owner's
 			// pinned refusal (CHAIN9 section 7).
 			if (guarded) {
-				this.#refuse(entry, new Error(`The publish of ${path} was cancelled by its commit guard at its COMMIT`));
+				if (err instanceof JournalAdmissionRefused) {
+					this.#refuse(entry, new Error(`The publish of ${path} was cancelled by its commit guard at its COMMIT`));
+					land("failed");
+					return false;
+				}
+				// The guard refused the write at its COMMIT and the attempt rolled back, but the write then failed with an
+				// error of its own (a streamed write's staging cleanup the database refused): the caller hears that
+				// failure, not a clean refusal.
+				this.#refuse(entry, toError(err));
 				land("failed");
-				return false;
+				throw err;
 			}
 			let error: unknown = err;
 			if (!admitted) {
