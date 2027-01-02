@@ -137,21 +137,49 @@ interface PassSample {
 	maxEntryBytes: number;
 }
 
-/** The insert hook sees the real loader's indices in order of first use. */
-function samplePasses() {
+type IndexInsertObserver = (index: SessionEntryIndex, entry: SessionEntry, insert: SessionEntryIndex["insert"]) => void;
+
+const indexInsertObserver = new AsyncLocalStorage<IndexInsertObserver>();
+const activeIndexInsertObservers = new Set<IndexInsertObserver>();
+let restoreIndexInsert: (() => void) | undefined;
+
+async function openWithIndexObserver(file: string, observe: IndexInsertObserver): Promise<SessionManager> {
+	// Bun may start the next test while a timed-out open is still running. Route inserts to the open that owns
+	// the observation, and keep the hook installed until the last observed open has settled.
+	if (activeIndexInsertObservers.size === 0) {
+		const insert = SessionEntryIndex.prototype.insert;
+		SessionEntryIndex.prototype.insert = function (entry) {
+			const observer = indexInsertObserver.getStore();
+			if (observer && activeIndexInsertObservers.has(observer)) observer(this, entry, insert);
+			else insert.call(this, entry);
+		};
+		restoreIndexInsert = () => {
+			SessionEntryIndex.prototype.insert = insert;
+		};
+	}
+	activeIndexInsertObservers.add(observe);
+	try {
+		return await indexInsertObserver.run(observe, () => open(file));
+	} finally {
+		activeIndexInsertObservers.delete(observe);
+		if (activeIndexInsertObservers.size === 0) {
+			restoreIndexInsert?.();
+			restoreIndexInsert = undefined;
+		}
+	}
+}
+
+/** Observe the real loader's indices in order of first use. */
+async function openWithSamples(file: string) {
 	const passes: PassSample[] = [];
 	const byIndex = new WeakMap<SessionEntryIndex, { entries: SessionEntry[]; sample: PassSample }>();
 	const measured = new WeakMap<SessionEntry, number>();
-	const insert = SessionEntryIndex.prototype.insert;
-	const spy = vi.spyOn(SessionEntryIndex.prototype, "insert").mockImplementation(function (
-		this: SessionEntryIndex,
-		entry: SessionEntry,
-	) {
-		insert.call(this, entry);
-		let state = byIndex.get(this);
+	const manager = await openWithIndexObserver(file, (index, entry, insert) => {
+		insert.call(index, entry);
+		let state = byIndex.get(index);
 		if (!state) {
 			state = { entries: [], sample: { entryCount: 0, maxBodyBytes: 0, maxEntryBytes: 0 } };
-			byIndex.set(this, state);
+			byIndex.set(index, state);
 			passes.push(state.sample);
 		}
 		const { entries, sample } = state;
@@ -170,16 +198,7 @@ function samplePasses() {
 		}
 		sample.maxBodyBytes = Math.max(sample.maxBodyBytes, whole);
 	});
-	return { passes, restore: () => spy.mockRestore() };
-}
-
-async function openWithSamples(file: string) {
-	const sampler = samplePasses();
-	try {
-		return { manager: await open(file), passes: sampler.passes };
-	} finally {
-		sampler.restore();
-	}
+	return { manager, passes };
 }
 
 function expectStreamBounds(manager: SessionManager, passes: readonly PassSample[], count: number): void {
@@ -247,20 +266,15 @@ async function countLoadCollections<T>(load: () => Promise<T>, coldStoreHeapUsed
 it("inserts the metadata and body passes without growing their index link arrays", async () => {
 	using dir = TempDir.createSync("@omp-cold-two-pass-");
 	const file = await writeSession(dir.path(), lateCompaction());
-	const copies = vi.spyOn(Uint32Array.prototype, "set");
 	const passes = new Map<SessionEntryIndex, number>();
-	const insert = SessionEntryIndex.prototype.insert;
-	const inserts = vi.spyOn(SessionEntryIndex.prototype, "insert").mockImplementation(function (
-		this: SessionEntryIndex,
-		entry: SessionEntry,
-	) {
-		const before = copies.mock.calls.length;
-		insert.call(this, entry);
-		passes.set(this, (passes.get(this) ?? 0) + copies.mock.calls.length - before);
-	});
-	const manager = await open(file).finally(() => {
-		inserts.mockRestore();
-		copies.mockRestore();
+	const manager = await openWithIndexObserver(file, (index, entry, insert) => {
+		const copies = vi.spyOn(Uint32Array.prototype, "set");
+		try {
+			insert.call(index, entry);
+			passes.set(index, (passes.get(index) ?? 0) + copies.mock.calls.length);
+		} finally {
+			copies.mockRestore();
+		}
 	});
 	try {
 		expect(loadPlan(manager)).toEqual({ entries: 603, disagreements: 0, abandoned: false, stoppedAt: null });
