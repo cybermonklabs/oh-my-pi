@@ -7,8 +7,11 @@
  * attempt is part of it: sent, and charged with the cut attempt's spend, on a transport that reports its send too.
  * The bank's shared scheduler works for the oldest session still holding it, with that session's id and cap, read
  * again after the tick's disk read: a capped holder's tick starts no pass, nor does one for a holder released or
- * capped meanwhile, and once a holder is released the next holder's tick sends.
+ * capped meanwhile, and once a holder is released the next holder's tick sends. Under `/pause`, an admitted attempt's
+ * continuation waits for the resume though its owner goes away, and a pass held as it is dispatched reads its timer
+ * again after it waits for its provider slot.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -34,6 +37,7 @@ import { startSharpshooterScheduler } from "@oh-my-pi/pi-coding-agent/sharpshoot
 import type { SharpshooterDelta } from "@oh-my-pi/pi-coding-agent/sharpshooter/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { observeGateWait } from "./helpers/pause-gate";
 
 const API = "test-sharpshooter-cost-cap";
 const PROVIDER = "sharpshooter-cost-cap";
@@ -552,6 +556,125 @@ describe("sharpshooter consolidation and the session's cost cap", () => {
 				}).toEqual({ requests: 2, continued: true, ran: true, spent: 1.45, journaled: [0.35] });
 			} finally {
 				server?.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	it("a loop guard's continuation that /pause holds is sent after the resume though its owner went away, and charged with the cut attempt's spend", async () => {
+		using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+		const manager = SessionManager.inMemory(temp.path());
+		const running = gate(0.5);
+		const owner = new AbortController();
+		// The first request reasons in a loop that the loop guard cuts, at $0.10, and /pause comes on while it streams,
+		// so the continuation waits for the resume; its owner goes away meanwhile. The continuation answers, at $0.25.
+		const requests: number[] = [];
+		registerCustomApi(API, (_model, context, options) => {
+			requests.push(context.messages.length);
+			if (requests.length === 1) agentPauseGate.pause();
+			const events = requests.length > 1 ? toolCallReply(API, PASS_COST) : loopingReply(API, 0.1);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				for (const event of events) {
+					if (options?.signal?.aborted) return;
+					stream.push(event);
+				}
+			});
+			return stream;
+		});
+		const wait = observeGateWait();
+		try {
+			const harness = await createHarness(temp.path());
+			const pass = consolidate.runSharpshooterConsolidation({
+				...harness,
+				costGate: () => running,
+				usageLedger: manager,
+				signal: owner.signal,
+				force: true,
+			});
+			await wait.parked;
+			expect(requests).toHaveLength(1);
+			owner.abort(new Error("owner went away"));
+			agentPauseGate.resume();
+			const result = await pass;
+
+			const journaled = manager
+				.getEntries()
+				.flatMap(entry => (entry.type === "model_usage" ? [Number(entry.usage.cost.total.toFixed(10))] : []));
+			expect({
+				requests: requests.length,
+				continued: requests[1]! > requests[0]!,
+				ran: result.ran,
+				spent: Number(running.spent.toFixed(10)),
+				journaled,
+			}).toEqual({ requests: 2, continued: true, ran: true, spent: 0.85, journaled: [0.35] });
+		} finally {
+			wait.restore();
+			agentPauseGate.resume();
+		}
+	});
+
+	it.each([false, true])(
+		"a pass that /pause holds as it is dispatched reads its timer again after it waits for its provider slot (released: %s)",
+		async released => {
+			using temp = TempDir.createSync("@pi-sharpshooter-cost-cap-");
+			let requests = 0;
+			const server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch: () => {
+					requests += 1;
+					return Response.json({ error: { message: "rejected by the test server" } }, { status: 400 });
+				},
+			});
+			// One request to the provider at a time. The dispatch gives its slot up for the pause and takes it again
+			// after; that second slot waits for the test.
+			const slotAsked = Promise.withResolvers<void>();
+			const slotGranted = Promise.withResolvers<void>();
+			let slots = 0;
+			const broker = ai.__providerInFlightForTesting.getBroker();
+			ai.configureProviderMaxInFlightRequests({ [PROVIDER]: 1 });
+			ai.configureProviderSlotBroker({
+				acquire: async () => {
+					slots += 1;
+					if (slots === 2) {
+						slotAsked.resolve();
+						await slotGranted.promise;
+					}
+					return () => {};
+				},
+			});
+			const wait = observeGateWait();
+			let holding = true;
+			try {
+				const harness = await createHarness(temp.path(), {
+					api: "openai-completions",
+					baseUrl: `http://127.0.0.1:${server.port}/v1`,
+				});
+				agentPauseGate.pause();
+				const pass = consolidate.runSharpshooterConsolidation({
+					...harness,
+					costGate: () => gate(0.5),
+					holds: () => holding,
+					force: true,
+				});
+				await wait.parked;
+				agentPauseGate.resume();
+				await slotAsked.promise;
+				// The session releases the bank's timer while the dispatch waits for its slot.
+				if (released) holding = false;
+				slotGranted.resolve();
+				const result = await pass;
+
+				// Control (not released): the request goes out and the test server rejects it.
+				expect({ requests, ran: result.ran }).toEqual({ requests: released ? 0 : 1, ran: false });
+				expect(result.error).toContain(released ? "released the bank's timer" : "rejected by the test server");
+			} finally {
+				wait.restore();
+				agentPauseGate.resume();
+				ai.configureProviderSlotBroker(broker);
+				ai.configureProviderMaxInFlightRequests(undefined);
+				server.stop(true);
 			}
 		},
 		30_000,
