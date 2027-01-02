@@ -736,7 +736,7 @@ def tonumber: tonumber_;
 		let arena = Arena::default();
 		let read = |import: load::Import<PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(&linker, &import, ".jq")?;
-			let code = fs.read_to_string(&path).map_err(|e| read::directory_open_error(fs, &path, e).to_string())?;
+			let code = fs.read_to_string(&path).map_err(|e| e.to_string())?;
 			Ok(File { code, path })
 		};
 		// The embedded registry replaces jaq-std's hard-coded builtin list.
@@ -1105,33 +1105,11 @@ mod read {
 	/// Read a whole file through the injected filesystem into owned bytes.
 	///
 	/// Never memory-mapped: jq runs inside the host process, where a concurrent
-	/// truncation of a mapped file would SIGBUS the whole host. On Windows the
-	/// open of a directory fails; [`directory_open_error`] gives it the error
-	/// Unix gives.
+	/// truncation of a mapped file would SIGBUS the whole host.
 	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
 		let mut bytes = Vec::new();
-		fs.open(path).map_err(|e| directory_open_error(fs, path, e))?.read_to_end(&mut bytes)?;
+		fs.open(path)?.read_to_end(&mut bytes)?;
 		Ok(bytes)
-	}
-
-	/// Return `error`, from a failed read open of `path` through `fs`, as the
-	/// `EISDIR` that Unix gives when Windows refused the open because `path`
-	/// is a directory: `CreateFileW` opens no directory without
-	/// `FILE_FLAG_BACKUP_SEMANTICS` and fails with `ERROR_ACCESS_DENIED`. On
-	/// Unix jq opens a directory to read only when the caller may list it, and
-	/// then its read fails with `EISDIR`, so the error becomes `EISDIR` only
-	/// when `path` opens as a directory. With it the caller takes the branch
-	/// jq takes for a directory on Unix. A provider's refusal keeps its
-	/// meaning, as do other errors and every error on another platform.
-	pub fn directory_open_error(fs: &BlockingFs, path: &Path, error: io::Error) -> io::Error {
-		if cfg!(windows)
-			&& error.kind() == io::ErrorKind::PermissionDenied
-			&& fs.is_native_local(path)
-			&& fs.open_dir(path, true).is_ok()
-		{
-			return io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
-		}
-		error
 	}
 
 	pub fn invalid_data(e: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
