@@ -65,6 +65,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
+	normalizeModelPatternList,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
@@ -1731,6 +1732,8 @@ export async function buildSessionOptions(
 	hydrateModelCaches: HydrateStartupModelCaches = modelRegistry.createStartupModelCacheHydrator(),
 	/** The `--output-schema` declaration, read by the caller before session resolution. */
 	outputSchema?: unknown,
+	/** Whether the session runs in print mode (`-p`, `--mode text|json`, piped input): see the `--model` block. */
+	printMode = false,
 ): Promise<CreateAgentSessionOptions> {
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
@@ -1803,6 +1806,7 @@ export async function buildSessionOptions(
 	const disabledProviders = disabledProviderIds(activeSettings);
 	// `--model` rewrites the `default` role below; explicit prewalk role targets resolve against the original.
 	const preModelOverrideDefaultRole = activeSettings.getModelRole("default");
+	let pinsOneModel = false;
 	if (parsed.model) {
 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
 		if (provider) await hydrateModelCaches(new Set([provider]));
@@ -1826,6 +1830,21 @@ export async function buildSessionOptions(
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
 			return exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+		}
+		// A print run that names one model reports that model's failure: walking retry.fallbackChains (the default
+		// role's among them, which `--model` becomes), a provider's server-side fallback or an automatic or
+		// configured prewalk would print another model's answer and exit 0. A configured role or a comma list still
+		// walks its fallbacks. A resolved model is one model even when its literal id holds a comma; a static alias
+		// (`@name` with no role behind it) expands to one pattern and no role.
+		if (
+			printMode &&
+			resolved.configuredRole === undefined &&
+			(resolved.configuredPatterns?.length ?? 1) === 1 &&
+			(resolved.model !== undefined || normalizeModelPatternList(selector).length === 1)
+		) {
+			pinsOneModel = true;
+			options.disableModelFallback = true;
+			options.disableServerSideFallback = true;
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
@@ -1866,13 +1885,30 @@ export async function buildSessionOptions(
 	if (parsed.noPrewalk && (parsed.prewalk || parsed.prewalkInto !== undefined)) {
 		throw new Error("--no-prewalk cannot be combined with --prewalk or --prewalk-into");
 	}
-	options.suppressAutoPrewalk = parsed.noPrewalk;
+	options.suppressAutoPrewalk = parsed.noPrewalk || pinsOneModel;
 	const explicitPrewalk = parsed.prewalk === true || parsed.prewalkInto !== undefined;
+	// A print run held to one model takes no handoff to another: `--prewalk`, `--prewalk-into` and `--plan-yolo`
+	// resolve their target first, and only a target that is the held model itself (upstream pin included) passes.
+	// A held model an extension supplies is not resolved yet; then only a target named by the same selector passes.
+	const refuseHandoff = (
+		handoff: string,
+		target: Model | undefined,
+		targetSelector: string | undefined,
+	): Promise<never> | undefined => {
+		if (!pinsOneModel) return undefined;
+		const sameModel = options.model
+			? routedModelsAreEqual(target, options.model)
+			: targetSelector !== undefined && targetSelector.trim() === parsed.model?.trim();
+		if (sameModel) return undefined;
+		return exitWithError(
+			`Error: ${handoff} hands the run to another model, but --model "${parsed.model}" holds this print run to one model. Name a role (@name) or a model list to allow it.`,
+		);
+	};
 	const prewalkEnabled = parsed.noPrewalk
 		? false
 		: explicitPrewalk
 			? true
-			: !restoringSession && cfgPrewalkEnabled.get(activeSettings);
+			: !restoringSession && !pinsOneModel && cfgPrewalkEnabled.get(activeSettings);
 	if (prewalkEnabled) {
 		const target = parsed.prewalkInto ?? cfgPrewalkInto.get(activeSettings);
 		// An explicit `--prewalk-into` sees the pre-`--model` default role; `prewalk.into` resolves live.
@@ -1899,6 +1935,14 @@ export async function buildSessionOptions(
 			disabledProviders,
 			{ deferUnregistered: true },
 		);
+		if (explicitPrewalk && (selection.deferred || selection.prewalk)) {
+			const refusal = refuseHandoff(
+				parsed.prewalkInto !== undefined ? "--prewalk-into" : "--prewalk",
+				selection.prewalk?.target,
+				target,
+			);
+			if (refusal) return refusal;
+		}
 		if (selection.deferred) {
 			// Preserve role fallback order until extensions have registered their providers.
 			options.deferredPrewalk = { target, patterns: targetPatterns };
@@ -1927,6 +1971,8 @@ export async function buildSessionOptions(
 		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
 			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
 		}
+		const refusal = refuseHandoff("--plan-yolo", resolved.model, parsed.planYoloInto);
+		if (refusal) return refusal;
 		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
 	}
 
@@ -2459,6 +2505,7 @@ export async function runRootCommand(
 				startupWarning,
 				hydrateLaunchModelCaches,
 				outputSchema,
+				!isInteractive && !isProtocolMode,
 			);
 			return Object.assign(options, {
 				authStorage,
@@ -2914,6 +2961,17 @@ export async function runRootCommand(
 			return postmortem.exitAfterCleanup(1);
 		}
 
+		// A print run held to one model with `--provider` runs on that provider's model or not at all: a lookup
+		// deferred past the startup catalog can match another provider's flat id with the same text (an
+		// aggregator's literal `bad/primary` for `--provider bad --model primary`).
+		const heldProvider = sessionOptions.disableModelFallback ? parsedArgs.provider?.trim().toLowerCase() : undefined;
+		if (heldProvider && session.model && session.model.provider.toLowerCase() !== heldProvider) {
+			process.stderr.write(
+				`${chalk.red(`Error: --provider ${parsedArgs.provider} has no model "${parsedArgs.model}"; ${session.model.provider}/${session.model.id} belongs to another provider.`)}\n`,
+			);
+			return postmortem.exitAfterCleanup(1);
+		}
+
 		if (isRpcMode(mode) || isInteractive) {
 			// Long-lived hosts apply on-disk config edits live (no-op unless this is the persisting global instance).
 			settingsInstance.startWatching();
@@ -2999,6 +3057,7 @@ export async function runRootCommand(
 				initialCommandStart,
 				printThoughts: initialArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,
+				holdsOneModel: sessionOptions.disableModelFallback === true,
 				mcpManager,
 				deadline: sessionOptions.deadline,
 				outputSchema: sessionOptions.outputSchema,

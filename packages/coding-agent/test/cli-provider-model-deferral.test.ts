@@ -60,12 +60,22 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 	});
 	afterEach(() => vi.restoreAllMocks());
 
-	function build(args: string[]) {
+	function build(args: string[], printMode = false, settings = Settings.isolated()) {
 		vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
 			throw new Error(`buildSessionOptions exited with ${code}`);
 		});
 		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		return buildSessionOptions(parseArgs(args), [], SessionManager.inMemory(), modelRegistry, Settings.isolated());
+		return buildSessionOptions(
+			parseArgs(args),
+			[],
+			SessionManager.inMemory(),
+			modelRegistry,
+			settings,
+			undefined,
+			undefined,
+			undefined,
+			printMode,
+		);
 	}
 
 	test("defers an extension provider's id with a colon", async () => {
@@ -89,6 +99,28 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 
 	test("still fails at once on an unknown --provider", async () => {
 		await expect(build(["--provider", "nope", "--model", "some-model:high"])).rejects.toThrow("exited with 1");
+	});
+
+	test("a print run held to an extension's model keeps --prewalk-into that same model", async () => {
+		const options = await build(["--model", "ext-gateway/auto", "--prewalk-into", "ext-gateway/auto"], true);
+		expect(options.disableModelFallback).toBe(true);
+		expect(options.deferredPrewalk?.target).toBe("ext-gateway/auto");
+	});
+
+	test("a print run held to an extension's model keeps --prewalk when prewalk.into names that same model", async () => {
+		const options = await build(
+			["--model", "ext-gateway/auto", "--prewalk"],
+			true,
+			Settings.isolated({ "prewalk.into": "ext-gateway/auto" }),
+		);
+		expect(options.disableModelFallback).toBe(true);
+		expect(options.deferredPrewalk?.target).toBe("ext-gateway/auto");
+	});
+
+	test("a print run held to an extension's model refuses --prewalk-into another model", async () => {
+		await expect(build(["--model", "ext-gateway/auto", "--prewalk-into", "ext-gateway/other"], true)).rejects.toThrow(
+			"exited with 1",
+		);
 	});
 });
 
