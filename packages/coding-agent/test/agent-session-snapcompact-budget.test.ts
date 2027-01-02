@@ -118,7 +118,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		return summaryMessage(messages).blocks?.filter(block => block.type === "image").length ?? 0;
 	}
 
-	it("archives delivered job reports as bounded output without copying unrelated or excluded notices", async () => {
+	it("archives delivered job reports as bounded output and other notices under their own scope", async () => {
 		const results = buildAsyncResultBatchMessage(
 			["compile", "lint", "bundle"].map(jobId => ({
 				jobId,
@@ -185,7 +185,8 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		expect(text).toContain("failed, exit 17");
 		expect(text).not.toContain("x".repeat(2500));
 		expect(text).not.toContain("hidden result");
-		expect(text).not.toContain("transient reminder");
+		// Any other notice the model saw stays in the archive, labelled apart from the user's words.
+		expect(text).toContain("¶dev:transient reminder");
 	});
 
 	it("passes a maxFrames whose full projection (frames + text edges + base) fits the budget", async () => {

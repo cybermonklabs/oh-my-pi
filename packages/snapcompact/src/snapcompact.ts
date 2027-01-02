@@ -1107,7 +1107,7 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 	let renderCallIndex = 0;
 	let renderResultIndex = 0;
 	for (const msg of messages) {
-		if (msg.role === "user") {
+		if (msg.role === "user" || msg.role === "developer") {
 			const content =
 				typeof msg.content === "string"
 					? msg.content
@@ -1115,7 +1115,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 							.filter((content): content is { type: "text"; text: string } => content.type === "text")
 							.map(content => content.text)
 							.join("");
-			if (content) pushPart("¶user:", stripDimMarkers(content));
+			// A developer message (an extension's or another agent's notice) is not the user's words.
+			if (content) pushPart(msg.role === "user" ? "¶user:" : "¶dev:", stripDimMarkers(content));
 		} else if (msg.role === "assistant") {
 			// Stream blocks in content order: buffer thinking/text, then flush a
 			// separate section for each block type right before each tool call.
@@ -2612,7 +2613,14 @@ const THINK_LABEL = "¶think:";
 
 /** A scope label opening a serialized section, at the start of a line in raw
  *  (`\n`) or normalized ({@link NEWLINE_GLYPH}) archive text. */
-const SECTION_START = new RegExp(`(?<=^|[\\n${NEWLINE_GLYPH}])(?=¶(?:user|think|ai|call):)`);
+const SECTION_START = new RegExp(`(?<=^|[\\n${NEWLINE_GLYPH}])(?=¶(?:user|dev|think|ai|call):)`);
+
+const DEVELOPER_SECTION = new RegExp(`(?:^|[\\n${NEWLINE_GLYPH}])¶dev:`);
+
+/** Whether archive text holds a `¶dev:` section, which the summary legend then names. */
+function hasDeveloperScope(text: string | undefined): boolean {
+	return text !== undefined && DEVELOPER_SECTION.test(text);
+}
 
 const TRAILING_LINE_BREAKS = new RegExp(`[\\n${NEWLINE_GLYPH}]+$`);
 
@@ -2744,6 +2752,7 @@ export function viewWithoutThinking(summary: string, archive: Archive, details?:
 						includedPreviousSummary: text.startsWith(PREVIOUS_SUMMARY_HEAD),
 						files: files.length > 0 ? files : undefined,
 						includeThinking: false,
+						developerScope: hasDeveloperScope(text),
 					}),
 			true,
 		),
@@ -2880,6 +2889,7 @@ export function viewWithoutFrames(
 				includedPreviousSummary: source.startsWith(PREVIOUS_SUMMARY_HEAD),
 				files: summaryFileSection(summary),
 				includeThinking: summaryIncludesThinking(summary) && !dropThinking,
+				developerScope: [textArchive.text, textArchive.textHead, textArchive.textTail].some(hasDeveloperScope),
 			}),
 			dropThinking,
 		),
@@ -3032,6 +3042,7 @@ export async function compact<TMessage = Message>(
 			includedPreviousSummary,
 			files: files.length > 0 ? files : undefined,
 			includeThinking: options?.includeThinking !== false,
+			developerScope: hasDeveloperScope(layout.keptText),
 		});
 	}
 

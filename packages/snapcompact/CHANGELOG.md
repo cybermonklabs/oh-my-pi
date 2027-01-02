@@ -5,6 +5,7 @@
 ### Fixed
 
 - `FRAME_DATA_BYTES_ESTIMATE` is 325,000 bytes, measured on pages drawn with the TrueType face (they weigh up to about 1.9 times what pixel-font pages did), `8on22-bw` frames are charged their own measured 225,000 bytes at 1932px so Codex plans its full 80 frames again, and `DEFAULT_FRAME_DATA_BYTES_BUDGET` is 5,700,000 bytes, so an archive for a host without its own byte budget plans 17 high-res frames again and every one of them reaches the model; before, 17 frames were planned, weighed about 4.6 MB and the 3 MB budget dropped the oldest.
+- A snapcompact archive keeps developer messages (extension notices and other custom messages) as `¶dev:` sections in their place, and its legend names that scope; before, they were left out of the archive without a word.
 
 ## [19.8.15] - 2026-12-27
 

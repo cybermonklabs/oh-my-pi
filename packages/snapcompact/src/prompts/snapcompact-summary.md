@@ -4,6 +4,8 @@ Archived transcript scopes:
 {% if includeThinking %}- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.
 {% else %}- `¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.
 {% endif %}
+{% if developerScope %}- `¶dev:`: notice from the harness or an extension, not from user.
+{% endif %}
 - Unprefixed following lines: current scope. Consecutive same-kind blocks omit repeated prefix.
 - Tool call: `¶call:name(args)//intent`; trailing `//intent` optional. `<out>…</out>`: tool output.
 

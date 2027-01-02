@@ -730,6 +730,39 @@ describe("serializeConversation", () => {
 		);
 	});
 
+	it("archives developer messages under their own label, in order", () => {
+		// Custom messages (an extension's notice, another agent's report) reach the archive as developer messages.
+		const history: Message[] = [
+			user("start"),
+			{ role: "developer", content: "notice one", timestamp: 0 },
+			{ role: "developer", content: [say("notice "), say("two")], timestamp: 0 },
+			assistant([think("plan"), say("ok")]),
+			{ role: "developer", content: `late ${DIM_ON}notice`, timestamp: 0 },
+			user("end"),
+		];
+		const out = serializeConversation(history);
+		expect(out).toBe(
+			"¶user:start\n\n¶dev:notice one\nnotice two\n\n¶think:plan\n\n¶ai:ok\n\n¶dev:late notice\n\n¶user:end",
+		);
+		// Dropping reasoning ends a `¶think:` section at a `¶dev:` label, so the notice after it stays.
+		expect(textWithoutThinking(out)).toBe(
+			"¶user:start\n\n¶dev:notice one\nnotice two\n\n¶ai:ok\n\n¶dev:late notice\n\n¶user:end",
+		);
+		expect(textWithoutThinking("¶think:plan\n\n¶dev:kept")).toBe("¶dev:kept");
+	});
+
+	it("keeps a history without developer messages byte for byte", () => {
+		const history = [
+			user("go"),
+			assistant([think("t"), say("a"), readA]),
+			toolResult("body", { toolCallId: "c1" }),
+			toolResult("orphan", { toolCallId: "gone" }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶user:go\n\n¶think:t\n\n¶ai:a\n\n¶call:read(path="a.ts")\n<out>\nbody\n</out>\n<out>\norphan\n</out>',
+		);
+	});
+
 	it("merges a tool call with its paired result, intent as a // comment", () => {
 		const paired = [
 			assistant([call("c1", "bash", { [INTENT_FIELD]: "Running tests", command: "bun test" })]),
@@ -883,6 +916,22 @@ describe("compact", () => {
 		const withoutThinking = await compact(prep, { frameSize: SIZE, includeThinking: false });
 		expect(withoutThinking.summary).toContain("`¶call:`");
 		expect(withoutThinking.summary).not.toContain("`¶think:`");
+	});
+
+	it("names the `¶dev:` scope in the legend only when the archive holds one", async () => {
+		const without = await compact(makePreparation(), { frameSize: SIZE });
+		expect(without.summary).not.toContain("`¶dev:`");
+		const notice: Message = { role: "developer", content: "An extension says the build is red.", timestamp: 0 };
+		const prep = makePreparation();
+		const withNotice = await compact(
+			{ ...prep, messagesToSummarize: [...prep.messagesToSummarize, notice] },
+			{ frameSize: SIZE },
+		);
+		expect(withNotice.summary).toContain("`¶dev:`");
+		expect(archiveOf(withNotice)?.text).toEndWith("¶dev:An extension says the build is red.");
+		// A reader that sees the archive without frames keeps the scope and its legend line.
+		const view = viewWithoutFrames(withNotice.summary, archiveOf(withNotice)!, {});
+		expect(view.summary).toContain("`¶dev:`");
 	});
 
 	it("carries dim tool-output spans from text into the first image frame", async () => {
