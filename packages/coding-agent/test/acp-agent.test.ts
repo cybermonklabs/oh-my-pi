@@ -427,6 +427,13 @@ class FakeAgentSession {
 		await this.sessionManager.close();
 	}
 
+	get isDisposed(): boolean {
+		return this.disposed;
+	}
+
+	/** No project move holds this fake's writers, so its end is never refused. */
+	assertEndable(): void {}
+
 	getAvailableModels = (): Model[] => this.#models;
 	getAvailableThinkingLevels = (): ReadonlyArray<string> => ["low", "medium", "high"];
 	getAvailableEffortSelectors = (): ReadonlyArray<string> => ["off", "auto", ...this.getAvailableThinkingLevels()];
@@ -2087,6 +2094,49 @@ describe("ACP agent", () => {
 		expect(persistenceReports(harness)).toEqual([]);
 		await harness.agent.closeSession({ sessionId });
 		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	// The store's failures reach the client while the session lives. A close that ended the session stops them; a close
+	// whose end a project move refused past the close's check ended nothing, and the connection's teardown ends it.
+	it.each([
+		{ close: "ends the session", refused: false },
+		{ close: "a project move refuses past its check", refused: true },
+	])("observes the store until the session ends, after a close that $close", async ({ refused }) => {
+		const observers: Array<{ manager: SessionManager; stop: ReturnType<typeof vi.fn> }> = [];
+		const observe = SessionManager.prototype.onPersistenceError;
+		spyOn(SessionManager.prototype, "onPersistenceError").mockImplementation(function (
+			this: SessionManager,
+			...args: Parameters<SessionManager["onPersistenceError"]>
+		) {
+			const stop = vi.fn(observe.apply(this, args));
+			observers.push({ manager: this, stop });
+			return stop;
+		});
+		onTestFinished(() => void vi.restoreAllMocks());
+		const { harness, session, sessionId } = await openWithFakeTimers();
+		const observed = observers.filter(observer => observer.manager === session.sessionManager);
+		expect(observed).toHaveLength(1);
+		const dispose = session.dispose.bind(session);
+		if (refused) {
+			session.dispose = async () => {
+				throw new Error("Writer is frozen for a project move");
+			};
+		}
+
+		const answer = await harness.agent.closeSession({ sessionId }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		if (refused) {
+			expect(answer).toMatchObject({ code: -32603 });
+			expect(observed[0]!.stop).not.toHaveBeenCalled();
+			session.dispose = dispose;
+			await harness.agent.dispose();
+		} else expect(answer).toBeUndefined();
+		expect({ stops: observed[0]!.stop.mock.calls.length, disposed: session.isDisposed }).toEqual({
+			stops: 1,
+			disposed: true,
+		});
 	});
 
 	it("tells the client of a failure the store repaired before the client knew the session, once it does", async () => {

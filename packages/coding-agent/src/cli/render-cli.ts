@@ -22,10 +22,12 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatBytes, getProjectDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { AppFrame } from "../modes/interactive/frame";
 import { InteractiveMode } from "../modes/interactive-mode";
+import { runEachStep } from "../registry/session-close";
 import { AgentSession } from "../session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
 import { resolveSessionFileArg } from "./session-arg";
@@ -182,19 +184,22 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		}
 		return 0;
 	} finally {
-		try {
-			mode?.stop();
-			await mode?.shell.stop();
-			await session?.dispose();
-		} catch (err) {
-			logger.debug("omp render teardown failed", { error: String(err) });
+		// Each teardown step runs whatever the ones before it threw: a mode that fails to stop must not keep the
+		// session's dispose or the working copy's removal from running.
+		const teardownErrors = await runEachStep([
+			() => mode?.stop(),
+			() => mode?.shell.stop(),
+			() => session?.dispose(),
+		]);
+		for (const err of teardownErrors) {
+			logger.debug("omp render teardown failed", { error: safeErrorMessage(err) });
 		}
 		// Removing the directory reclaims only a file copy.
 		if (!(storage instanceof FileSessionStorage)) {
 			try {
 				await storage.unlink(workingCopy);
 			} catch (err) {
-				logger.debug("omp render working copy cleanup failed", { error: String(err) });
+				logger.debug("omp render working copy cleanup failed", { error: safeErrorMessage(err) });
 			}
 		}
 		tempDir.removeSync();

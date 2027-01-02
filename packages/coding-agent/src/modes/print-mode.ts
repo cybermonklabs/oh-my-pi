@@ -12,7 +12,7 @@ import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } 
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
-import { ModelClientShutdownError, sessionEndFailures } from "../registry/session-close";
+import { combineErrors, ModelClientShutdownError, sessionEndFailures } from "../registry/session-close";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
@@ -238,9 +238,14 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		try {
 			await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 		} catch (error) {
-			// The disposal failure stays primary; a write error behind it is secondary.
-			await stdout.drained().catch(() => {});
-			throw error;
+			// The disposal failure stays first; a write error behind it comes with it.
+			const stdoutFailure = await stdout.drained().then(
+				() => undefined,
+				(stdoutError: unknown) => ({ stdoutError }),
+			);
+			throw stdoutFailure
+				? combineErrors([error, stdoutFailure.stdoutError], "Print mode's signal teardown failed")
+				: error;
 		}
 		await stdout.drained();
 	});
@@ -948,7 +953,7 @@ async function runPrintModeCore(
 	// failed to shut down did so after the transcript closed: report it and
 	// exit as without it. A dispose that failed at several steps rejects with
 	// one AggregateError of them, so each is looked for inside it; a rejection
-	// that holds any other failure escapes as before.
+	// that holds any other failure escapes, with a stdout write error beside it.
 	let durabilityFailure = false;
 	try {
 		await stdout
@@ -963,7 +968,17 @@ async function runPrintModeCore(
 				failure instanceof SessionExclusiveStopError ||
 				(latched !== undefined && failure === latched),
 		);
-		if (failures.length === 0 || !known) throw error;
+		if (failures.length === 0 || !known) {
+			// A rejected dispose takes the place of the drain's rejection (`finally`): a write error behind it comes
+			// with it, as in the signal teardown.
+			const stdoutFailure = await stdout.drained().then(
+				() => undefined,
+				(stdoutError: unknown) => ({ stdoutError }),
+			);
+			throw stdoutFailure && stdoutFailure.stdoutError !== error
+				? combineErrors([error, stdoutFailure.stdoutError], "Print mode's exit failed")
+				: error;
+		}
 		for (const failure of failures) {
 			if (failure instanceof ModelClientShutdownError) writeStderrLine(failure.message);
 		}

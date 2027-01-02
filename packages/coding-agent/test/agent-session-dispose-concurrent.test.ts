@@ -132,7 +132,7 @@ describe("AgentSession concurrent disposal", () => {
 
 		expect(warn).toHaveBeenCalledWith(
 			"Post-prompt tasks still draining at dispose deadline",
-			expect.objectContaining({ error: "Error: Timed out draining post-prompt tasks during dispose" }),
+			expect.objectContaining({ error: "Timed out draining post-prompt tasks during dispose" }),
 		);
 	});
 
@@ -146,7 +146,7 @@ describe("AgentSession concurrent disposal", () => {
 
 		expect(AsyncJobManager.instance()).toBeUndefined();
 		expect(warn).toHaveBeenCalledWith("Session dispose subsystem failed during parallel teardown", {
-			error: "Error: async dispose failed",
+			error: "async dispose failed",
 		});
 	});
 

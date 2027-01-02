@@ -160,6 +160,7 @@ import {
 	writeExitStderrLine,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
@@ -345,6 +346,7 @@ import {
 	type AgentRegistryApi,
 	agentTranscriptStorage,
 } from "../registry/agent-registry";
+import { ModelClientShutdownError, throwStepErrors } from "../registry/session-close";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -12743,6 +12745,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Throws the refusal {@link beginDispose} would throw now, marking nothing: a project move holds the session's
+	 * writers or left their location unknown. A host that takes its own parts of a session down before it ends the
+	 * session looks here first, so a refused end leaves those parts as they were. A session that began its dispose is
+	 * not refused.
+	 */
+	assertEndable(): void {
+		if (!this.#isDisposed) this.#independentMoveWriter.assertWritable();
+	}
+
+	/**
 	 * Synchronously mark the session as disposing so new work is rejected
 	 * immediately: eval starts throw, queued asides are dropped, the aside
 	 * provider is detached, and settings listeners bound to the session stop
@@ -13021,15 +13033,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Ends Mnemopi for this session, then drops the embedding-server connection. A failure of that drop goes into
+	 * `failures` as a {@link ModelClientShutdownError}, so the caller gets it as it gets the process exit's: a later
+	 * drop that succeeds (the process exit's own) cannot hide it, and the disposal goes on past it.
+	 */
 	async #disposeMnemopi(
 		state: MnemopiSessionState | undefined,
 		consolidateTimeoutMs: number | undefined,
+		failures: unknown[],
 	): Promise<void> {
 		try {
 			await state?.dispose({ timeoutMs: consolidateTimeoutMs });
 		} finally {
 			// Consolidation may embed final memories, so drop the embedding-server connection only afterward.
-			await shutdownMnemopiEmbedClient();
+			try {
+				await shutdownMnemopiEmbedClient();
+			} catch (error) {
+				failures.push(new ModelClientShutdownError("embedding", error));
+			}
 		}
 	}
 
@@ -13087,7 +13109,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
-		this.beginDispose();
+		// What the disposal fails at, in step order; the caller gets each once the transcript's close has run.
+		const errors: unknown[] = [];
+		try {
+			this.beginDispose();
+		} catch (error) {
+			// A refusal (a project move holds the writers) begins nothing. A disposer's error comes once the session is
+			// marked disposed (one registered since a wrapper's own `beginDispose()`), and the disposal goes on.
+			if (!this.#isDisposed) throw error;
+			errors.push(error);
+		}
 		// A process that is ending gets postmortem's 10 s cleanup deadline for this whole teardown: a completed
 		// background result still formatting is kept now, before anything below can spend that time, and a job the
 		// teardown sees finish is named on stderr if the exit comes first. A signal that joins this disposal later
@@ -13115,12 +13146,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#extensionRunner?.closeTodoBackend();
 		} catch (error) {
-			logger.warn("Failed to close the todo backend", { error: String(error) });
+			logger.warn("Failed to close the todo backend", { error: safeErrorMessage(error) });
 		}
 		try {
 			await emitSessionShutdownEvent(this.#extensionRunner);
 		} catch (error) {
-			logger.warn("Failed to emit session_shutdown event", { error: String(error) });
+			logger.warn("Failed to emit session_shutdown event", { error: safeErrorMessage(error) });
 		}
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
@@ -13144,7 +13175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				"Timed out draining post-prompt tasks during dispose",
 			);
 		} catch (error) {
-			logger.warn("Post-prompt tasks still draining at dispose deadline", { error: String(error) });
+			logger.warn("Post-prompt tasks still draining at dispose deadline", { error: safeErrorMessage(error) });
 		}
 		await this.#drainAutolearnCapture();
 		await this.#memory.transition;
@@ -13157,7 +13188,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			releaseSharpshooterSession(this);
 		} catch (error) {
-			logger.warn("Session dispose: Sharpshooter release failed", { error: String(error) });
+			logger.warn("Session dispose: Sharpshooter release failed", { error: safeErrorMessage(error) });
 		}
 		const advisorRecorderClosed = this.#advisors.recorderClosed();
 		await this.#leftoverProcesses.reap();
@@ -13170,13 +13201,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
 			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
-			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
+			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs, errors),
 			sharpshooterFlushed,
 		]);
 		for (const result of results) {
 			if (result.status === "rejected") {
 				logger.warn("Session dispose subsystem failed during parallel teardown", {
-					error: String(result.reason),
+					error: safeErrorMessage(result.reason),
 				});
 			}
 		}
@@ -13235,7 +13266,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			if (!drained) logger.warn("Active agent run still settling when the process ended during dispose");
 		} catch (error) {
-			logger.warn("Active agent run still settling at dispose deadline", { error: String(error) });
+			logger.warn("Active agent run still settling at dispose deadline", { error: safeErrorMessage(error) });
 		} finally {
 			cancelEndWatch?.();
 		}
@@ -13255,8 +13286,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// so events past the deadline are neither forwarded nor persisted.
 		this.#disconnectFromAgent();
 		this.#cutRun?.unsubscribe();
-		// beginDispose() drained the rest; this catches registrations made during teardown.
-		for (const dispose of this.#disposers.splice(0)) dispose();
+		// beginDispose() drained the rest; this catches registrations made during teardown. Each runs whatever the ones
+		// before it threw, and the seal and close below run whatever they threw.
+		for (const dispose of this.#disposers.splice(0)) {
+			try {
+				dispose();
+			} catch (error) {
+				errors.push(error);
+			}
+		}
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
 		}
@@ -13345,9 +13383,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				this.#releaseEditSnapshots();
 				this.#accountPoolScope?.release();
-			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
+			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: safeErrorMessage(error) }));
 		}
-		if (closeError) throw closeError.error;
+		if (closeError) errors.push(closeError.error);
+		// One error as it is, several in one AggregateError, in step order: a failed close stays the error it was.
+		throwStepErrors(errors, "Disposing the session failed");
 	}
 
 	/**
