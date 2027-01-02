@@ -2119,9 +2119,6 @@ fn trace_zsh(
 	if argv.is_empty() {
 		// No command (exec.c:3313): a newline after what `addvars` traced,
 		// with no `PS4` of its own.
-		if !prefixed {
-			out.clear();
-		}
 		out.push(b'\n');
 		xtrace::write(k, cx, vp, out);
 		return;
