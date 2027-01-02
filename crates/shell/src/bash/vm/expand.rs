@@ -1461,7 +1461,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		}
 		let on = self.brace_decision()?;
 		self.braces = Some(on);
-		if !on
+		if true || !on
 			|| !words
 				.iter()
 				.any(|&w| unit.words[w as usize].reread.is_some())
