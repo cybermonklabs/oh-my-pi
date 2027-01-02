@@ -24,7 +24,7 @@ use super::{
 	zsh_typeset::PM_EXPORTED,
 };
 use crate::bash::{
-	fs::{Stat, StatKind, plain_windows_path},
+	fs::{Stat, StatKind, msys_drive_path, plain_windows_path},
 	ids::Platform,
 	store::{Key, MiscKey, Record},
 	syntax::zsh::tok::{head, tail},
@@ -118,6 +118,20 @@ pub(crate) fn windows_spelling(path: &[u8], cwd: &[u8]) -> BString {
 		out.splice(0..0, cwd[..2].iter().copied());
 	}
 	out.into()
+}
+
+/// A directory `cd` is asked for (or a `$cdpath` entry) as it keeps it on
+/// Windows ([`windows_spelling`]), with an MSYS drive alias (`/c/x`,
+/// `/mnt/c/x`) spelled as the drive it names (`C:/x`,
+/// [`msys_drive_path`]): the engine reads the alias wherever it makes a
+/// name absolute (`probe::absolute`), so `cd /c/x` reaches the directory
+/// that `[[ -d /c/x ]]` and a redirection to `/c/x/f` name, not `/c/x` on
+/// the working directory's drive.
+fn cd_spelling(path: &[u8], cwd: &[u8]) -> BString {
+	match msys_drive_path(path) {
+		Some(drive) => windows_spelling(&drive, cwd),
+		None => windows_spelling(path, cwd),
+	}
 }
 
 /// The length of the root of `path` (`/`; on Windows also `C:/` and
@@ -375,7 +389,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 	let shown = BString::from(dest);
 	let spelled;
 	let dest = if cd.windows {
-		spelled = windows_spelling(dest, &cd.pwd);
+		spelled = cd_spelling(dest, &cd.pwd);
 		spelled.as_slice()
 	} else {
 		dest
@@ -399,7 +413,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 		.unwrap_or_default();
 	if cd.windows {
 		for p in &mut cdpath {
-			*p = windows_spelling(p, &cd.pwd);
+			*p = cd_spelling(p, &cd.pwd);
 		}
 	}
 	let hasdot =
