@@ -366,7 +366,9 @@ fn git_exec_path(cwd: &Path) -> Option<PathBuf> {
 		drop(state);
 		#[cfg(test)]
 		tests::seam(tests::Seam::Joined);
-		return probe.answer();
+		// CONTROL Pc3: ask again once the joined probe ended.
+		let _ = probe.answer();
+		return git_exec_path(cwd);
 	}
 	let probe = Arc::new(ExecPathProbe::default());
 	state.running = Some(Arc::clone(&probe));
