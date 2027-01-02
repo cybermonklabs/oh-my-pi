@@ -6,9 +6,14 @@
  * rows, the running-job cap, delivery queues and sinks stay on the root's
  * manager; a worker-registered job's body runs in the worker (its `run`
  * function crosses), and main's cancellation aborts it through the run
- * context's signal. Delivery sinks, settle listeners and widget subscriptions a
- * worker registered are dropped when it exits, so owned deliveries dead-letter
- * exactly as for a disposed in-process session.
+ * context's signal. Settle listeners and widget subscriptions a worker
+ * registered are dropped when it exits. The delivery sinks of a worker whose
+ * native close main can await stay registered until a new session of their
+ * agent registers its own: a result offered to one after the link is lost goes
+ * into the journal the worker's session registered with (its header id and file), with no turn
+ * ({@link keepResultWithoutLink}), as a disposal keeps a result it finds waiting. The retry of a result a sink
+ * failed to take is bound to the exact journal that sink served; each sink refuses a binding of a journal its
+ * session did not serve.
  *
  * A worker job's `process` and `widgetInputs` arrive as a {@link WireJobFeed};
  * {@link JobFeedMirror} keeps the latest pids, brief and source text main
@@ -20,16 +25,27 @@
 import { errorText, logger } from "@oh-my-pi/pi-utils";
 import {
 	type AsyncJob,
+	type AsyncJobDeliverySink,
 	AsyncJobError,
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
+	type AsyncJobSinkJournal,
+	BoundDeliveryRetryError,
+	CLOSED_ASYNC_DELIVERY,
+	deliveryJournalKey,
 } from "../../async/job-manager";
 import type { RetainedArtifacts } from "../../async/retained-artifacts";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
+import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentRegistry, agentTranscriptStorage } from "../../registry/agent-registry";
+import { asyncJobRunId, buildAsyncResultBatchMessage, isAsyncResultOf } from "../../session/async-job-delivery";
 import { computeOwnerWake } from "../../session/owner-wake";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { loadEntriesFromFile, readSessionHeaderId } from "../../session/session-loader";
+import { SessionManager } from "../../session/session-manager";
+import { yieldQueueStaleMessage } from "../../session/yield-queue";
+import { RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	ASYNC_JOB_MANAGER_KIND,
@@ -46,6 +62,8 @@ import { RemoteAsyncJobManager } from "./async-jobs-remote";
 import { ignoreSettle, PeerCleanups } from "./support";
 
 registerRpcError("AsyncJobError", message => new AsyncJobError(message));
+// A sink binds the retry of a result it failed to take to its journal; the field crosses as data.
+registerRpcError("BoundDeliveryRetryError", message => new BoundDeliveryRetryError(message, ""));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main side
@@ -333,6 +351,115 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	return result;
 }
 
+/** How long a result kept after a lost link holds off a revival of its agent while it writes the transcript. */
+const KEEP_RESULT_HOLD_MS = 10_000;
+
+/**
+ * Keep the result of job `jobId`, offered to `ownerId` after the link to the worker that homed its session was lost,
+ * in the journal that session registered with (`journal`: its header id and file), with no turn: the agent's next
+ * session reads it there. It waits until the worker has `ended`, and holds off a revival of the agent while it
+ * writes. A notice that the worker's session wrote for the same run of the job is the result itself: it is not
+ * written again. A result the agent no longer takes is refused as the linked session refuses it: a job id that names
+ * another run or owner now, and a result a foreground wait holds. It drops the result, as before, when the session
+ * had no journal on file, when the journal is gone or another journal is at its path, or when the agent's id names
+ * another transcript now; and it refuses a retry `bound` to a journal the session did not serve. Every other failure
+ * binds the manager's retry to this journal ({@link BoundDeliveryRetryError}), a key known before any storage I/O,
+ * so only a session that served the journal takes the retry: so does an agent that has a session on it again or is
+ * being revived, unless the journal holds the result already.
+ */
+async function keepResultWithoutLink(
+	manager: AsyncJobManager,
+	ended: Promise<void> | undefined,
+	journal: AsyncJobSinkJournal | undefined,
+	ownerId: string,
+	jobId: string,
+	text: string,
+	job: AsyncJob | undefined,
+	bound: string | undefined,
+	unregister: () => void,
+): Promise<void> {
+	await ended;
+	const drop = (why: string) => {
+		unregister();
+		logger.warn(`Async job result dropped: its owner's worker exited and ${why}`, { jobId, ownerId });
+		// Neither retried nor counted as delivered, as the manager dead-letters a result with no sink.
+		return new Error(CLOSED_ASYNC_DELIVERY);
+	};
+	const sessionFile = journal?.sessionFile;
+	if (!journal || !sessionFile) throw drop("left no transcript");
+	// A retry bound to a journal the session did not serve is not this journal's to take.
+	if (bound !== undefined && !journal.served.includes(bound)) throw new Error(CLOSED_ASYNC_DELIVERY);
+	const { sessionId } = journal;
+	try {
+		const registry = AgentRegistry.global();
+		// A roster scan can put a new ref on the same transcript; a ref on another transcript is another agent.
+		const ownerOf = () => {
+			const named = registry.get(ownerId);
+			return named?.sessionFile === sessionFile ? named : undefined;
+		};
+		const found = ownerOf();
+		if (!found) throw drop("its id names another transcript now");
+		const storage = agentTranscriptStorage(found);
+		// The file at that path must still be this journal: a copy or a new journal there has another header id.
+		const onFile = await readSessionHeaderId(sessionFile, storage);
+		if (onFile === undefined) throw drop("left no transcript");
+		if (onFile !== sessionId) throw drop("another journal is at its transcript's path now");
+		// Once more after the header read.
+		const ref = ownerOf();
+		if (!ref) throw drop("its id names another transcript now");
+		const run = job && asyncJobRunId(job);
+		const recorded = (entries: readonly { readonly type: string }[]) =>
+			entries.some(entry => isAsyncResultOf(entry, jobId, run));
+		const lifecycle = AgentLifecycleManager.global();
+		const lifecycleOwned = lifecycle instanceof AgentLifecycleManager ? lifecycle : undefined;
+		if (ref.session || lifecycleOwned?.isReviving(ownerId)) {
+			// The session revived on this journal takes the result through its own sink, unless the journal holds it.
+			if (recorded(await loadEntriesFromFile(sessionFile, storage))) return;
+			throw new Error(`Agent ${ownerId} has a session again; it takes the result of job ${jobId}`);
+		}
+		// With no await since the checks above: a revival now waits for the write, as it waits for a retiring worker.
+		const written = Promise.withResolvers<void>();
+		lifecycleOwned?.parkUntilWorkerEnds(ref, {
+			ended: written.promise,
+			deadline: AbortSignal.timeout(KEEP_RESULT_HOLD_MS),
+		});
+		try {
+			const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+			const message = buildAsyncResultBatchMessage([{ jobId, result: text, job, durationMs, epoch: 0 }], manager);
+			if (!message) return;
+			const kept = await SessionManager.appendCustomMessageToFile(
+				sessionId,
+				sessionFile,
+				message,
+				entries => {
+					if (recorded(entries)) return true;
+					if (!ownerOf()) throw drop("its id names another transcript now");
+					const current = job && manager.getJob(jobId);
+					if (current && (current.generation !== job?.generation || current.ownerId !== ownerId)) {
+						throw new Error(CLOSED_ASYNC_DELIVERY);
+					}
+					if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+					return false;
+				},
+				storage,
+			);
+			if (kept === "refused") {
+				throw new Error(`The transcript of agent ${ownerId} refused the result of job ${jobId}`);
+			}
+		} finally {
+			written.resolve();
+		}
+	} catch (error) {
+		// Its retries go to a session of this journal only. A closed or stale refusal keeps its message: it is not
+		// retried.
+		throw new BoundDeliveryRetryError(
+			error instanceof Error ? error.message : String(error),
+			deliveryJournalKey(sessionId, sessionFile),
+			{ cause: error },
+		);
+	}
+}
+
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 let cleanups: PeerCleanups | undefined;
 
@@ -501,15 +628,41 @@ function serveManager(
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink, notify) =>
-			subscriptions.track(
-				threadId,
-				manager.registerDeliverySink(
-					ownerId,
-					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
-					notify ? batch => ignoreSettle(notify(batch)) : undefined,
-				),
-			),
+		registerDeliverySink: (manager, ownerId, sink, notify, journal) => {
+			/** The worker's end of the registration, until its link is lost. */
+			let linked: { sink: typeof sink; notify: typeof notify } | undefined = { sink, notify };
+			// Only a worker whose native close main can await leaves a journal that nothing else writes. The journal is
+			// the one the worker's session registered with: it registers again when it changes.
+			const ended = peer.ended;
+			const keep = (jobId: string, text: string, job: AsyncJob | undefined, bound: string | undefined) =>
+				keepResultWithoutLink(manager, ended, journal, ownerId, jobId, text, job, bound, unregister);
+			const served: AsyncJobDeliverySink = (jobId, text, job, bound) => {
+				const worker = linked;
+				if (!worker) return keep(jobId, text, job, bound);
+				// The worker's session refuses a retry bound to a journal it did not serve and binds its own failures.
+				const offer = worker.sink(jobId, text, job ? toJobWire(job) : undefined, bound);
+				return Promise.resolve(offer).catch(error => {
+					if (!(error instanceof RpcClosedError) || !ended) throw error;
+					// The link closed before the worker answered: its session may have recorded the result, or not.
+					return keep(jobId, text, job, bound);
+				});
+			};
+			const unregister = manager.registerDeliverySink(
+				ownerId,
+				served,
+				notify ? batch => ignoreSettle(linked?.notify?.(batch)) : undefined,
+			);
+			// The worker's exit keeps the registration and lets go of the worker's end of it, or drops the
+			// registration of a worker whose native close main cannot await.
+			const lost = subscriptions.track(threadId, () => {
+				if (ended) linked = undefined;
+				else unregister();
+			});
+			return () => {
+				lost();
+				unregister();
+			};
+		},
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
 		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt) => manager.cancelAndReapOwnerJobs(ownerId, deadlineAt),
 		drainDeliveries: (manager, options) => manager.drainDeliveries(options),

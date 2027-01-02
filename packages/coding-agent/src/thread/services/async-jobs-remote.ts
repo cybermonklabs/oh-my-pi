@@ -32,6 +32,7 @@ import type {
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
 	AsyncJobRunResult,
+	AsyncJobSinkJournal,
 	AsyncJobType,
 	JobNotify,
 } from "../../async/job-manager";
@@ -613,13 +614,19 @@ export class RemoteAsyncJobManager
 		};
 	}
 
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		journal?: AsyncJobSinkJournal,
+	): () => void {
 		return localUnsubscribe(
 			this.#remote.callSync(
 				"registerDeliverySink",
 				ownerId,
-				(jobId, text, job) => sink(jobId, text, job ? this.#row(job) : undefined),
+				(jobId, text, job, bound) => sink(jobId, text, job ? this.#row(job) : undefined, bound),
 				notify,
+				journal,
 			),
 		);
 	}

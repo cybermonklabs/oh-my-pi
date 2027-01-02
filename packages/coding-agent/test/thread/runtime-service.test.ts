@@ -305,6 +305,19 @@ describe("runtime thread services: async jobs", () => {
 		manager.publishCompleted("task", "after exit", { text: "late" }, { ownerId: "Worker" });
 		expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
 	});
+
+	it("retries a result a worker session failed to take only into the journal the failure named", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		await probe("boundSink", manager, "Worker", "journal-of-the-worker");
+		const id = manager.publishCompleted("task", "bound", { text: "kept for its journal" }, { ownerId: "Worker" });
+		expect(await manager.drainDeliveries({ timeoutMs: 5_000 })).toBe(true);
+		// The failure crosses the link with its journal; the retry carries it back to the worker's sink.
+		expect(await probe("deliveries")).toEqual([
+			{ jobId: id, text: "kept for its journal", journal: undefined },
+			{ jobId: id, text: "kept for its journal", journal: "journal-of-the-worker" },
+		]);
+	});
 });
 
 describe("runtime thread services: cost gate, event bus, artifacts, storage", () => {

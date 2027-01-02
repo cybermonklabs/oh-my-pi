@@ -68,6 +68,8 @@ type AsyncResultJobDetails = {
 	/** A command's exit code. */
 	exitCode?: number;
 	durationMs?: number;
+	/** The run of the job this result is from ({@link asyncJobRunId}); absent when the delivery had no job. */
+	run?: string;
 	/** Set for a passive (observe-only) job, which never holds the run open; absent for a job that holds it. */
 	holdsRun?: false;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
@@ -80,6 +82,26 @@ export type AsyncResultDetails = {
 	jobs: AsyncResultJobDetails[];
 	meta?: OutputMeta;
 };
+
+/**
+ * The run of `job` a result comes from: the manager's generation for the job and its start time. A job id names
+ * another run once the manager reuses it; this does not.
+ */
+export function asyncJobRunId(job: Pick<AsyncJob, "generation" | "startTime">): string {
+	return `${job.generation}:${job.startTime}`;
+}
+
+/**
+ * Whether the journal entry `entry` is an async-result notice that holds the result of job `jobId` from the run
+ * `run` ({@link asyncJobRunId}; undefined for a result delivered without its job, whose notice names no run): that
+ * result is in the journal already.
+ */
+export function isAsyncResultOf(entry: { readonly type: string }, jobId: string, run: string | undefined): boolean {
+	if (entry.type !== "custom_message" || Reflect.get(entry, "customType") !== ASYNC_RESULT_MESSAGE_TYPE) return false;
+	const details: unknown = Reflect.get(entry, "details");
+	const jobs = isRecord(details) ? details.jobs : undefined;
+	return Array.isArray(jobs) && jobs.some(job => isRecord(job) && job.jobId === jobId && job.run === run);
+}
 
 /**
  * Compact, size-capped JSON block for the delivery text, used only for
@@ -226,6 +248,7 @@ export function buildAsyncResultBatchMessage(
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
+			run: entry.job && asyncJobRunId(entry.job),
 			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
@@ -248,6 +271,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.intent ? { intent: job.intent } : {}),
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
+			...(job.run ? { run: job.run } : {}),
 			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),

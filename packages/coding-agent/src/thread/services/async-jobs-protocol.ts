@@ -26,6 +26,7 @@ import {
 	type AsyncJobFilter,
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
+	type AsyncJobSinkJournal,
 	type AsyncJobType,
 	type EvictedJob,
 	type JobNotify,
@@ -170,8 +171,13 @@ export interface WireRunContext {
 /** A worker job body as main calls it. */
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
-/** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+/** A worker delivery sink as main calls it; `journal` as {@link AsyncJobDeliverySink} takes it. */
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJobWire,
+	journal?: string,
+) => void | Promise<void>;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {
@@ -241,7 +247,7 @@ export type AsyncJobManagerProtocol = {
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;
 	registerDeliverySink: RpcMethod<
-		[ownerId: string, sink: WireDeliverySink, notify?: WireCallback<[JobNotify]>],
+		[ownerId: string, sink: WireDeliverySink, notify?: WireCallback<[JobNotify]>, journal?: AsyncJobSinkJournal],
 		WireUnsubscribe
 	>;
 	waitForOwnerJobs: RpcMethod<
