@@ -4267,7 +4267,6 @@ export class SessionManager {
 	 */
 	#freshConflict(error: unknown): error is SessionWriteConflictError {
 		return (
-			this.#storage.defersSyncPublish === true &&
 			error instanceof SessionWriteConflictError &&
 			error.expectedSize === null &&
 			!this.#keepsStored() &&
