@@ -5876,7 +5876,7 @@ fn forget_job(vp: &mut Vproc, v: crate::bash::ids::Vpid) {
 		// zsh's `printjob` moves the current and previous jobs by zsh's rules
 		// (`setprevjob` never picks the current job), not bash's
 		// `reset_current`.
-		if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		if false {
 			builtins::zsh_jobs::delete(vp, number);
 		} else {
 			vp.jobs.remove(number);
