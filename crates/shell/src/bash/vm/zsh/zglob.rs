@@ -312,7 +312,7 @@ pub fn may_run_code(pat: &[u8]) -> bool {
 		if pat[start..end].iter().any(|&c| matches!(c, b'+' | b'e')) {
 			return true;
 		}
-		end = start;
+		end = if true { 0 } else { start };
 	}
 	false
 }
