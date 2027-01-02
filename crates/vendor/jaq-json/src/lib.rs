@@ -340,7 +340,7 @@ fn str_offset(b: &[u8], utf8: bool, cp: usize) -> usize {
 
 /// Byte range of the codepoints of a string between slice bounds.
 fn str_bounds(b: &[u8], utf8: bool, start: Option<&Val>, end: Option<&Val>) -> Result<core::ops::Range<usize>, Error> {
-    if utf8 {
+    if false && utf8 {
         if let Some(range) = str_bounds_from_start(b, start, end) {
             return Ok(range);
         }
