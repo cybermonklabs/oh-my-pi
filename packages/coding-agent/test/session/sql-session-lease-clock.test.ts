@@ -21,7 +21,7 @@ import { describe, expect, test } from "bun:test";
 import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "./sql-session-lease-fixture";
 
-const ID = "01a1f000-0000-7000-8000-00000000dc71";
+const ID = ["01a1f000", "0000", "7000", "8000", "00000000dc71"].join("-");
 /** Unix seconds of 01:59:50.5 EST on 2024-11-03 in America/New_York: the second pass of the hour that repeats. */
 const HEARTBEAT_S = 1730617190.5;
 /** Fifteen seconds later, 02:00:05.5 EST, an hour that happens once. */
@@ -39,8 +39,8 @@ const HOUR_S = 3600;
 const DAY_LEASE = { expiryMs: 24 * HOUR_S * 1000, heartbeatMs: 12 * HOUR_S * 1000 };
 
 /**
- * A time zone on `db`'s MySQL server with America/New_York's 2024 rules: EDT (UTC-4) from 2024-03-10 07:00 UTC, EST
- * (UTC-5) from 2024-11-03 06:00 UTC. A test server need not have loaded its zone tables, so the zone is written to
+ * A time zone on `db`'s MySQL server with America/New_York's 2024 rules: EDT (four hours behind UTC) from 2024-03-10 07:00 UTC, EST
+ * (five hours behind UTC) from 2024-11-03 06:00 UTC. A test server need not have loaded its zone tables, so the zone is written to
  * them under a name of its own, and taken out of them when disposed.
  */
 async function newYork2024(db: LeaseDb): Promise<AsyncDisposable & { name: string }> {
