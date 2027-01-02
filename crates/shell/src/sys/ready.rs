@@ -114,6 +114,44 @@ fn poll_now(fd: RawFd, events: i16) -> io::Result<bool> {
 	}
 }
 
+/// Whether `select(2)` with a zero timeout finds `fd` ready now for writing
+/// (`write`) or reading, whichever way `fd` is open: the file's own poll (a
+/// regular file is always both, a terminal or device as its driver says).
+/// `poll(2)` is read through `select`'s sets, where a hang-up is readable
+/// but not writable and an error is both: on Linux a FIFO's read end is
+/// never writable and its write end readable only once its last reader
+/// has gone (an error). On macOS `select` itself answers where it can take
+/// `fd`: any end of a FIFO is writable while the FIFO has room and readable
+/// while it holds a byte (or, a read end, at end of file).
+pub fn selects_now(fd: RawFd, write: bool) -> io::Result<bool> {
+	#[cfg(target_os = "macos")]
+	if selectable(fd) {
+		return select_now(fd, if write { WRITE } else { READ });
+	}
+	let (events, set) = if write {
+		let out = libc::POLLOUT | libc::POLLWRNORM | libc::POLLWRBAND;
+		(out, out | libc::POLLERR)
+	} else {
+		let inp = libc::POLLIN | libc::POLLRDNORM | libc::POLLRDBAND;
+		(inp, inp | libc::POLLHUP | libc::POLLERR)
+	};
+	let mut p = libc::pollfd { fd, events, revents: 0 };
+	loop {
+		// SAFETY: one valid pollfd; a zero timeout never waits.
+		let n = unsafe { libc::poll(&raw mut p, 1, 0) };
+		if n >= 0 {
+			if p.revents & libc::POLLNVAL != 0 {
+				return Err(io::Error::from_raw_os_error(libc::EBADF));
+			}
+			return Ok(p.revents & set != 0);
+		}
+		let e = io::Error::last_os_error();
+		if e.kind() != io::ErrorKind::Interrupted {
+			return Err(e);
+		}
+	}
+}
+
 /// A registered wait; dropping it forgets the registration, and returns
 /// only once the readiness thread's wait no longer includes the descriptor.
 #[derive(Debug)]

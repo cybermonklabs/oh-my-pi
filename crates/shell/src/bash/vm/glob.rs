@@ -24,11 +24,12 @@ use hashbrown::HashMap;
 use super::{
 	Cx,
 	exec::{self, Flow},
-	probe::absolute,
+	probe::absolute_on,
 	proc::{Live, Probe, ProbeResult, Scratch, Vproc},
 	state,
 };
 use crate::bash::{
+	Platform,
 	diag::Diag,
 	event::WaitKey,
 	fs::{FsOp, FsPoll, Stat, StatKind},
@@ -224,11 +225,14 @@ impl Walk {
 	/// Advance; `Ok(paths)` (in `GLOBSORT` order; empty: no match) when
 	/// done, `Err(key)` while an fs call is pending or after
 	/// [`ANSWERS_PER_TURN`] answers, when the walk gives the turn back.
+	/// Names are made absolute against the walk's working directory by
+	/// `platform`'s rules ([`answer`]).
 	pub fn poll(
 		&mut self,
 		tcx: &mut Context<'_>,
 		cx: &mut Cx<'_>,
 		sc: &mut Scratch,
+		platform: Platform,
 		opts: GlobOpts,
 	) -> Result<Vec<BString>, WaitKey> {
 		let mut answered = 0;
@@ -237,9 +241,9 @@ impl Walk {
 			while let Some(ask) = self.asking.front() {
 				if answered == ANSWERS_PER_TURN {
 					self.turned = true;
-					return Err(give_turn(ask, tcx, &self.cwd));
+					return Err(give_turn(ask, tcx, (&self.cwd, platform)));
 				}
-				let fact = answer(ask, &mut self.names, tcx, cx, sc, &self.cwd)?;
+				let fact = answer(ask, &mut self.names, tcx, cx, sc, (&self.cwd, platform))?;
 				answered += 1;
 				let ask = self.asking.pop_front().expect("asked");
 				self.facts.insert(ask, fact);
@@ -266,15 +270,17 @@ pub(super) const ANSWERS_PER_TURN: u32 = 4096;
 /// Give the turn back before asking `ask`: the engine waker fires first,
 /// so the op is runnable again at once and goes on with the walk where it
 /// stopped (its answers stay in the op's scratch). The key names the
-/// question next in line.
-fn give_turn(ask: &Ask, tcx: &Context<'_>, cwd: &[u8]) -> WaitKey {
+/// question next in line, made absolute by `platform`'s rules.
+fn give_turn(ask: &Ask, tcx: &Context<'_>, (cwd, platform): (&[u8], Platform)) -> WaitKey {
 	#[cfg(test)]
 	tally::TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	tcx.waker().wake_by_ref();
 	match ask {
 		Ask::List(dir) if dir.is_empty() => WaitKey::Fs { op: FsOp::ReadDir, path: cwd.into() },
-		Ask::List(dir) => WaitKey::Fs { op: FsOp::ReadDir, path: absolute(cwd, dir) },
-		Ask::Stat { path, .. } => WaitKey::Fs { op: FsOp::Stat, path: absolute(cwd, path) },
+		Ask::List(dir) => WaitKey::Fs { op: FsOp::ReadDir, path: absolute_on(cwd, dir, platform) },
+		Ask::Stat { path, .. } => {
+			WaitKey::Fs { op: FsOp::Stat, path: absolute_on(cwd, path, platform) }
+		},
 	}
 }
 
@@ -312,18 +318,21 @@ pub(super) fn first_of_each<T: Eq + Hash>(items: impl IntoIterator<Item = T>) ->
 }
 
 /// Ask the file system `ask`; `Err` while the call is pending (its future or
-/// listing waits in `sc.live`, the names read so far in `names`).
+/// listing waits in `sc.live`, the names read so far in `names`). A name is
+/// made absolute against `cwd` by the engine's `platform`
+/// ([`absolute_on`]): on a Windows engine a drive name (`C:/x`) is absolute
+/// on any host.
 pub(super) fn answer(
 	ask: &Ask,
 	names: &mut Vec<BString>,
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
 	sc: &mut Scratch,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], Platform),
 ) -> Result<Fact, WaitKey> {
 	match ask {
 		Ask::Stat { path, follow } => {
-			let abs = absolute(cwd, path);
+			let abs = absolute_on(cwd, path, platform);
 			let polled = match &mut sc.live {
 				Live::Stat(f) => f.poll(tcx),
 				_ => match cx.host.fs().stat(BStr::new(&abs), *follow) {
@@ -345,12 +354,12 @@ pub(super) fn answer(
 		},
 		Ask::List(dir) => {
 			// An empty directory part is the working directory (bash's
-			// `GX_NULLDIR` `.`, zsh's `opendir(".")`); `absolute` keeps an
+			// `GX_NULLDIR` `.`, zsh's `opendir(".")`); `absolute_on` keeps an
 			// empty name empty, naming no file.
 			let abs = if dir.is_empty() {
 				BString::from(cwd)
 			} else {
-				absolute(cwd, dir)
+				absolute_on(cwd, dir, platform)
 			};
 			let pending = || WaitKey::Fs { op: FsOp::ReadDir, path: abs.clone() };
 			loop {

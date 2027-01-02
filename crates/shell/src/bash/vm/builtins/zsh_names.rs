@@ -529,7 +529,7 @@ const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin:/usr/ucb:/usr/local/bin";
 /// default path instead (`command -p`).
 fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<BString>, Need> {
 	if name.contains(&b'/') {
-		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, name);
+		let path = crate::bash::vm::probe::absolute(ctx.k, &ctx.vp.cwd, name);
 		return Ok((ctx.probe(Probe::Access { path, mode: 4 })? == ProbeResult::Ok(true))
 			.then(|| name.into()));
 	}
@@ -1193,6 +1193,7 @@ fn check_autoload(ctx: &mut Ctx<'_, '_>, ops: &Ops, name: &[u8]) -> Result<i32, 
 		ctx.k.engine.config().platform,
 	);
 	let cwd = ctx.vp.cwd.clone();
+	let platform = crate::bash::vm::probe::platform(ctx.k);
 	let not_found = |ctx: &mut Ctx<'_, '_>| {
 		ctx.diag(Diag::Usage {
 			msg: format!("{}: function definition file not found", BStr::new(name)).into(),
@@ -1203,7 +1204,7 @@ fn check_autoload(ctx: &mut Ctx<'_, '_>, ops: &Ops, name: &[u8]) -> Result<i32, 
 			let mut ask = |p: Probe| ctx.probe(p);
 			crate::bash::vm::command::getfpfunc::<Need>(
 				&mut ask,
-				&cwd,
+				(&cwd, platform),
 				name,
 				std::slice::from_ref(&file),
 				false,
@@ -1222,10 +1223,16 @@ fn check_autoload(ctx: &mut Ctx<'_, '_>, ops: &Ops, name: &[u8]) -> Result<i32, 
 	}
 	let dir = {
 		let mut ask = |p: Probe| ctx.probe(p);
-		match crate::bash::vm::command::getfpfunc::<Need>(&mut ask, &cwd, name, &fpath, false)? {
+		match crate::bash::vm::command::getfpfunc::<Need>(
+			&mut ask,
+			(&cwd, platform),
+			name,
+			&fpath,
+			false,
+		)? {
 			crate::bash::vm::command::FpFound::None => None,
 			crate::bash::vm::command::FpFound::File { dir, .. } => {
-				Some(crate::bash::vm::command::load_dir::<Need>(&mut ask, &cwd, &dir)?)
+				Some(crate::bash::vm::command::load_dir::<Need>(&mut ask, (&cwd, platform), &dir)?)
 			},
 			// zsh's `fdir` of a word code file: the `$fpath` entry.
 			crate::bash::vm::command::FpFound::Dump(_) => None,
@@ -1270,20 +1277,22 @@ fn load_stub(
 		ctx.k.engine.config().platform,
 	);
 	let cwd = ctx.vp.cwd.clone();
+	let platform = crate::bash::vm::probe::platform(ctx.k);
 	let found = {
 		let mut ask = |p: Probe| ctx.probe(p);
 		match crate::bash::vm::command::find_autoload::<Need>(
 			&mut ask,
-			&cwd,
+			(&cwd, platform),
 			name,
 			attrs,
 			&file,
 			&fpath,
 			current_fpath,
 		)? {
-			crate::bash::vm::command::FpFound::File { dir, text } => {
-				Ok((crate::bash::vm::command::load_dir::<Need>(&mut ask, &cwd, &dir)?, text))
-			},
+			crate::bash::vm::command::FpFound::File { dir, text } => Ok((
+				crate::bash::vm::command::load_dir::<Need>(&mut ask, (&cwd, platform), &dir)?,
+				text,
+			)),
 			missing => Err(missing),
 		}
 	};
@@ -1327,8 +1336,9 @@ fn autoload_x(ctx: &mut Ctx<'_, '_>, args: &[BString], on: Attrs) -> R {
 	let file = match args.first() {
 		Some(dir) => {
 			let cwd = ctx.vp.cwd.clone();
+			let platform = crate::bash::vm::probe::platform(ctx.k);
 			let mut ask = |p: Probe| ctx.probe(p);
-			crate::bash::vm::command::load_dir::<Need>(&mut ask, &cwd, dir)?
+			crate::bash::vm::command::load_dir::<Need>(&mut ask, (&cwd, platform), dir)?
 		},
 		None => BString::default(),
 	};
@@ -1651,7 +1661,7 @@ fn whence_one(
 			} else {
 				[dir, b"/", name].concat().into()
 			};
-			let abs = crate::bash::vm::probe::absolute(&ctx.vp.cwd, &full);
+			let abs = crate::bash::vm::probe::absolute(ctx.k, &ctx.vp.cwd, &full);
 			if ctx.probe(Probe::Access { path: abs, mode: 4 })? == ProbeResult::Ok(true) {
 				found.push(full);
 			}
