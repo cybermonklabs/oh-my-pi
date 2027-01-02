@@ -139,6 +139,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	interface SessionOptions extends Pick<
 		AgentSessionConfig,
 		| "getMcpServerInstructions"
+		| "refreshMcpServerInstructions"
+		| "isMcpServerDormant"
 		| "createVibeTools"
 		| "skills"
 		| "reconcileSettingsGatedTools"
@@ -292,6 +294,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				};
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
+			refreshMcpServerInstructions: options.refreshMcpServerInstructions,
+			isMcpServerDormant: options.isMcpServerDormant,
 			bindsMcpToEval: options.bindsMcpToEval,
 			mcpNamespaceThreshold: options.mcpNamespaceThreshold,
 			toolCommands,
@@ -791,6 +795,280 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.prompt("next");
 		expect(mountNoticesIn(addedIn(contexts, 2))).toEqual([]);
 		expect(instructionNoticesIn(addedIn(contexts, 2))).toEqual([]);
+	});
+
+	/**
+	 * Main's MCP server instructions and dormant servers, and a subagent worker's copy of them, as `RemoteMCPManager`
+	 * keeps it: one refresh is out at a time, and it lands (bringing the copy up to main's) only when the row calls
+	 * `answer`.
+	 */
+	function workerInstructionsCopy() {
+		const main = new Map<string, string>();
+		const mainDormant = new Set<string>();
+		let copy = new Map<string, string>();
+		let copyDormant = new Set<string>();
+		let out: PromiseWithResolvers<boolean> | undefined;
+		let refreshes = 0;
+		return {
+			main,
+			mainDormant,
+			getMcpServerInstructions: () => copy,
+			isMcpServerDormant: (server: string) => copyDormant.has(server),
+			refreshMcpServerInstructions: (): Promise<boolean> => {
+				refreshes++;
+				out ??= Promise.withResolvers<boolean>();
+				return out.promise;
+			},
+			refreshes: () => refreshes,
+			/** Answers the refresh that is out, if one is; resolves once its listeners ran. */
+			async answer(): Promise<boolean> {
+				const answered = out;
+				if (!answered) return false;
+				out = undefined;
+				const changed =
+					[...main].some(([server, text]) => copy.get(server) !== text) ||
+					copy.size !== main.size ||
+					mainDormant.size !== copyDormant.size ||
+					[...mainDormant].some(server => !copyDormant.has(server));
+				copy = new Map(main);
+				copyDormant = new Set(mainDormant);
+				answered.resolve(changed);
+				await answered.promise;
+				return true;
+			},
+		};
+	}
+
+	it("tells instructions a worker's refresh brings after a step read its copy at the next step", async () => {
+		const worker = workerInstructionsCopy();
+		const { main, getMcpServerInstructions, refreshMcpServerInstructions } = worker;
+		const mountProbe: AgentTool = {
+			...basicTool("mount_probe", "Mount Probe"),
+			async execute() {
+				main.set("nucleus", "Fetch URLs with fetch.");
+				await session.refreshMCPTools([SEARCH, FETCH]);
+				return { content: [{ type: "text", text: "mounted" }] };
+			},
+		};
+		const answerProbe: AgentTool = {
+			...basicTool("answer_probe", "Answer Probe"),
+			async execute() {
+				expect(await worker.answer()).toBe(true);
+				return { content: [{ type: "text", text: "answered" }] };
+			},
+		};
+		const { session, contexts } = newSession({
+			toolCommands: true,
+			cached: true,
+			extraTools: [mountProbe, answerProbe],
+			getMcpServerInstructions,
+			refreshMcpServerInstructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: mountProbe.name, arguments: { value: "fetch" } }] },
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "now" } }] },
+				{ content: ["done"] },
+				{ content: ["again"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+
+		await session.prompt("mount fetch");
+		expect(worker.refreshes()).toBeGreaterThan(0);
+		// The step after the mount read the copy before main answered: the mount is told, the instructions not yet.
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
+		expect(instructionNoticesIn(contexts[1])).toEqual([]);
+		// Main answered during the next step; the step after it tells what the refresh brought.
+		expect(instructionNoticesIn(contexts[2])).toEqual([expect.stringContaining("Fetch URLs with fetch.")]);
+
+		// Told once: the next user prompt does not repeat it.
+		await session.prompt("next");
+		expect(instructionNoticesIn(addedIn(contexts, 3))).toEqual([]);
+	});
+
+	it("refreshes a worker's copy at a step with nothing due, and tells what it brings at the next step", async () => {
+		const worker = workerInstructionsCopy();
+		const answered: boolean[] = [];
+		const answerProbe: AgentTool = {
+			...basicTool("answer_probe", "Answer Probe"),
+			async execute() {
+				answered.push(await worker.answer());
+				// Main's instructions change after the second answer, with no tool-surface change: only a later refresh
+				// brings it to the worker's copy.
+				if (answered.length === 2) worker.main.set("nucleus", "Search with search.");
+				return { content: [{ type: "text", text: "answered" }] };
+			},
+		};
+		const { session, contexts } = newSession({
+			cached: true,
+			extraTools: [answerProbe],
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "one" } }] },
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "two" } }] },
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "three" } }] },
+				{ content: ["done"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("work");
+		// The first step boundary takes the notices the refresh before the prompt left due, and with them refreshes the
+		// copy (the second answer). Neither refresh changed it, so the second boundary has nothing due: the third answer
+		// is the refresh that boundary started, and it brings the change, which the third boundary tells.
+		expect(answered).toEqual([true, true, true]);
+		expect(instructionNoticesIn(contexts[2])).toEqual([]);
+		expect(instructionNoticesIn(contexts[3])).toEqual([expect.stringContaining("Search with search.")]);
+	});
+
+	it("tells a session a change another session's refresh brought into the worker's shared copy", async () => {
+		const worker = workerInstructionsCopy();
+		const answered: boolean[] = [];
+		const other = newSession({
+			cached: true,
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			responses: [{ content: ["first"] }, { content: ["second"] }],
+		});
+		const answerProbe: AgentTool = {
+			...basicTool("answer_probe", "Answer Probe"),
+			async execute() {
+				answered.push(await worker.answer());
+				if (answered.length === 2) {
+					// Main's instructions change, and the other session's refresh brings the change into the copy both
+					// sessions read: the refresh this session starts next finds nothing new in the copy.
+					worker.main.set("nucleus", "Search with search.");
+					await other.session.prompt("first");
+					expect(await worker.answer()).toBe(true);
+					// The other session tells its model, so what any one session has told is no measure of this one's.
+					await other.session.prompt("second");
+					expect(instructionNoticesIn(other.contexts[1])).toEqual([
+						expect.stringContaining("Search with search."),
+					]);
+				}
+				return { content: [{ type: "text", text: "answered" }] };
+			},
+		};
+		const { session, contexts } = newSession({
+			cached: true,
+			extraTools: [answerProbe],
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "one" } }] },
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "two" } }] },
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "three" } }] },
+				{ content: ["done"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("work");
+		// The third answer is the refresh this session's second boundary joined; the copy held the change already.
+		expect(answered).toEqual([true, true, true]);
+		expect(instructionNoticesIn(contexts[2])).toEqual([]);
+		expect(instructionNoticesIn(contexts[3])).toEqual([expect.stringContaining("Search with search.")]);
+	});
+
+	it("tells a session at its next turn a change another session's refresh brought in just before its run ended", async () => {
+		const worker = workerInstructionsCopy();
+		const answered: boolean[] = [];
+		const other = newSession({
+			cached: true,
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			responses: [{ content: ["first"] }, { content: ["second"] }],
+		});
+		const answerProbe: AgentTool = {
+			...basicTool("answer_probe", "Answer Probe"),
+			async execute() {
+				answered.push(await worker.answer());
+				if (answered.length === 2) {
+					// Main's instructions change, and the other session's refresh brings the change into the copy both
+					// sessions read, after this session's last refresh landed. This session's run ends at its next step.
+					worker.main.set("nucleus", "Search with search.");
+					await other.session.prompt("first");
+					expect(await worker.answer()).toBe(true);
+					// The other session tells its model, so what any one session has told is no measure of this one's.
+					await other.session.prompt("second");
+					expect(instructionNoticesIn(other.contexts[1])).toEqual([
+						expect.stringContaining("Search with search."),
+					]);
+				}
+				return { content: [{ type: "text", text: "answered" }] };
+			},
+		};
+		const { session, contexts } = newSession({
+			cached: true,
+			extraTools: [answerProbe],
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "one" } }] },
+				{ content: [{ type: "toolCall", name: answerProbe.name, arguments: { value: "two" } }] },
+				{ content: ["done"] },
+				{ content: ["again"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("work");
+		// The step after the other session's refresh had nothing due: it started a refresh, which does not land before
+		// the run ends, and told nothing.
+		expect(answered).toEqual([true, true]);
+		expect(contexts).toHaveLength(3);
+		expect(instructionNoticesIn(contexts[2])).toEqual([]);
+		// What this session has told still differs from the shared copy, so its next turn tells it.
+		await session.prompt("next");
+		expect(contexts).toHaveLength(4);
+		expect(instructionNoticesIn(addedIn(contexts, 3))).toEqual([expect.stringContaining("Search with search.")]);
+	});
+
+	it("tells a session a server's dormancy another refresh brought into the worker's shared copy", async () => {
+		const worker = workerInstructionsCopy();
+		const answered: boolean[] = [];
+		const answerProbe: AgentTool = {
+			...basicTool("answer_probe", "Answer Probe"),
+			async execute() {
+				const step = answered.length + 1;
+				if (step === 1) worker.main.set("nucleus", "Search with search.");
+				if (step === 3) {
+					// The server goes dormant: its instructions leave, and it is not told removed.
+					worker.main.delete("nucleus");
+					worker.mainDormant.add("nucleus");
+				}
+				answered.push(await worker.answer());
+				if (step === 4) {
+					// It stops being dormant with no instructions, and a refresh this session did not start brings that
+					// into the copy: the refresh this session starts next finds nothing new in the copy.
+					worker.mainDormant.delete("nucleus");
+					void worker.refreshMcpServerInstructions();
+					expect(await worker.answer()).toBe(true);
+				}
+				return { content: [{ type: "text", text: "answered" }] };
+			},
+		};
+		const { session, contexts } = newSession({
+			cached: true,
+			extraTools: [answerProbe],
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			isMcpServerDormant: worker.isMcpServerDormant,
+			responses: [
+				...["one", "two", "three", "four", "five"].map(value => ({
+					content: [{ type: "toolCall" as const, name: answerProbe.name, arguments: { value } }],
+				})),
+				{ content: ["done"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("work");
+		expect(answered).toEqual([true, true, true, true, true]);
+		expect(instructionNoticesIn(contexts[1])).toEqual([expect.stringContaining("Search with search.")]);
+		// Dormant: gone, and not told removed.
+		expect(instructionNoticesIn(addedIn(contexts, 3))).toEqual([]);
+		expect(instructionNoticesIn(addedIn(contexts, 4))).toEqual([]);
+		// Awake with no instructions: told removed.
+		expect(instructionNoticesIn(addedIn(contexts, 5))).toEqual([
+			expect.stringMatching(/no longer apply:\s*- `nucleus`/),
+		]);
 	});
 
 	it("delivers one coalesced notice with inline docs, matching its pre-prompt estimate", async () => {
