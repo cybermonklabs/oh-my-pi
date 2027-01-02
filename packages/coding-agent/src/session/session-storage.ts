@@ -1323,6 +1323,13 @@ export interface SessionStorage {
 	 */
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
+	 * The claim this store holds now on the lease that fences `sessionPath`, once the store answered it as held and
+	 * while nothing found it lapsed or lost; `undefined` otherwise. The same object as long as that claim stays held,
+	 * whoever in this process took it (a transcript's own writer, a clone, a subagent's parent, a caller that claims
+	 * before it opens). Only backends that answer claims ({@link acquireSessionClaim}) implement it.
+	 */
+	heldSessionClaim?(sessionPath: string): object | undefined;
+	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
 	 * it (`expired` when the row's heartbeat has expired), or `undefined` when
 	 * none does or it cannot be read. Only SQL storage implements it: a

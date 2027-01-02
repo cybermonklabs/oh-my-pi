@@ -3884,6 +3884,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly acquireSessionClaim: SessionStorage["acquireSessionClaim"];
 	/** {@link SessionStorage.sessionClaimLost}, set as {@link claimSession} is. */
 	readonly sessionClaimLost: SessionStorage["sessionClaimLost"];
+	/** {@link SessionStorage.heldSessionClaim}, set as {@link claimSession} is. */
+	readonly heldSessionClaim: SessionStorage["heldSessionClaim"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
 	/** {@link SessionStorage.boundLeaseWait}, set as {@link claimSession} is. */
@@ -3965,6 +3967,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
+		this.heldSessionClaim = file => backend.heldClaim(file);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
 		this.boundLeaseWait = (file, until) => backend.boundLeaseWait(file, until);
 		this.retargetWriterClaim = (sessionId, file) => {
@@ -5352,6 +5355,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
 	claimLost(leaseId: string): boolean {
 		return this.#leases.get(leaseId)?.state === "lost";
+	}
+
+	/**
+	 * {@link SqlSessionStorage.heldSessionClaim}: this store's claim on the lease that fences `path`, answered as held,
+	 * with a release not yet run, and on a lease row neither lapsed nor past the time its last answer proves it for.
+	 */
+	heldClaim(path: string): LeaseClaim | undefined {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		const claim = leaseId === undefined ? undefined : this.#leases.get(leaseId);
+		if (!claim || claim.state !== "held" || claim.refs <= 0) return undefined;
+		if (this.#gate === "row" && (claim.lapsed || claim.validUntil <= performance.now())) return undefined;
+		return claim;
 	}
 
 	/** The process that holds `sessionId`'s lease now, as its row names it, marked `expired` when its heartbeat expired. */

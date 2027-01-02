@@ -9031,6 +9031,11 @@ export class SessionManager {
 			reread?: { sessionId: string; count: number };
 			/** As {@link claimForWriting}'s option, for the session this load reads ({@link #admitLeaseless}). */
 			allowUnleasedResume?: boolean;
+			/**
+			 * The claim this store held on the journal's lease when `open`'s probe read the transcript it hands on
+			 * (`preloaded`; see {@link SessionStorage.heldSessionClaim}).
+			 */
+			fencedAtRead?: object;
 		},
 	): Promise<void> {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
@@ -9064,6 +9069,8 @@ export class SessionManager {
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
 		let reprobedWorkspace: { cwd: string; sessionDir: string } | undefined;
+		/** The claim this store held on the journal's lease when the transcript adopted was read. */
+		let fencedAtRead: object | undefined;
 		try {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// The key the store keeps the session under (#sessionKey): on a store that keeps keys as given, a relative
@@ -9102,6 +9109,7 @@ export class SessionManager {
 				const liveClone = this.#liveHandedClone(handedId, resolvedSessionFile);
 				if (liveClone) peerJournals.set(handedId, liveClone.#journal);
 			}
+			fencedAtRead = preloaded ? options?.fencedAtRead : this.#storage.heldSessionClaim?.(resolvedSessionFile);
 			try {
 				loaded = await this.#loadTranscript(resolvedSessionFile, {
 					throwIfMissing: options?.throwIfMissing || recovery.kind !== "none",
@@ -9397,13 +9405,17 @@ export class SessionManager {
 		}
 		// A read adopted while no claim on its session was held owes the claim, once held, its check (#claimRecheck). One
 		// adopted under a claim another process holds was never this manager's to write, and owes none: it follows the
-		// parent or moves off as above.
+		// parent or moves off as above. Nor does one read while this store held the claim that fences the journal, and
+		// that still holds it (a clone's writer claim, a subagent's parent's lease, a caller's claim taken before it
+		// opened): no other holder could replace the journal between that read and a claim.
 		this.#claimRecheck = undefined;
 		this.#claimRecheckReplaced = undefined;
 		const adoptedUnder = this.#sessionClaim;
 		const heldHere = adoptedUnder?.sessionId === this.#sessionId && adoptedUnder.release !== undefined;
 		const heldElsewhere = claimed?.adopted === true && !claimed.release;
-		if (this.#storage.acquireSessionClaim && this.#persist && !heldHere && !heldElsewhere) {
+		const fenced =
+			fencedAtRead !== undefined && this.#storage.heldSessionClaim?.(resolvedSessionFile) === fencedAtRead;
+		if (this.#storage.acquireSessionClaim && this.#persist && !heldHere && !heldElsewhere && !fenced) {
 			this.#claimRecheck = {
 				file: resolvedSessionFile,
 				sessionId: this.#sessionId,
@@ -15531,6 +15543,8 @@ export class SessionManager {
 		// workspace from the header actually loaded. Other stores probe here: a fail-closed open and a streamed transcript
 		// yield only the header (its first 4 KiB), and their entries are read below; any other open keeps the probe's load.
 		let probed: { header: SessionHeader | undefined; loaded: SessionLoadResult | undefined };
+		/** The claim this store held on the session's lease when the probe read it ({@link #setSessionFile}). */
+		let fencedAtRead: object | undefined;
 		if (recovery.kind !== "none") {
 			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true, headOnly: true }).catch(error => {
 				throw SessionManager.#recoveryLoadError(key, recovery, error);
@@ -15544,6 +15558,7 @@ export class SessionManager {
 		} else if (readsRefreshing(storage) && !isArchivedSessionPath(key)) {
 			probed = { header: undefined, loaded: undefined };
 		} else {
+			fencedAtRead = storage.heldSessionClaim?.(key);
 			probed = await probeSessionFile(key, storage, {
 				throwIfMissing: options?.throwIfMissing,
 				// A storage that answers claims hashes the read it hands on: the check a write's claim owes that read
@@ -15593,6 +15608,7 @@ export class SessionManager {
 				recovery,
 				newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 				preloaded,
+				fencedAtRead: preloaded ? fencedAtRead : undefined,
 				appendsAwaited: true,
 				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
 			});
