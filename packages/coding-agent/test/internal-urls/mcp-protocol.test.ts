@@ -65,6 +65,27 @@ function serveText(server: string, uri: string, text: string) {
 	serve({ [server]: catalog([uri]) }, { readResult: { contents: [{ uri, text }] } });
 }
 
+/**
+ * A manager whose catalog snapshots main answers, as on a subagent worker: the `held`-th snapshot waits until
+ * `release`, as one does while main's event loop is held; the others answer at once. `snapshots` counts them.
+ */
+function holdingSnapshots(opts: ManagerOptions, held?: number) {
+	const manager = createMockManager(opts);
+	const answer = manager.getResourceCatalogsAsync.bind(manager);
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let snapshots = 0;
+	manager.getResourceCatalogsAsync = async () => {
+		snapshots += 1;
+		if (snapshots === held) {
+			started.resolve();
+			await release.promise;
+		}
+		return answer();
+	};
+	return { manager, started: started.promise, release: () => release.resolve(), snapshots: () => snapshots };
+}
+
 function createToolSession(): ToolSession {
 	return {
 		cwd: os.tmpdir(),
@@ -208,6 +229,61 @@ describe("McpProtocolHandler", () => {
 		await expect(withTimeout(reading, 2_000, "read ignored cancellation")).rejects.toMatchObject({
 			name: "AbortError",
 		});
+	});
+
+	for (const { name, uri } of [
+		{ name: "a read of an advertised resource", uri: "mcp://test://doc" },
+		{ name: "a read of a resource no server advertises", uri: "mcp://test://missing" },
+		{ name: "a bare mcp:// listing", uri: "mcp://" },
+	]) {
+		it(`ends ${name} at an abort while any one of its catalog snapshots is pending`, async () => {
+			const opts: ManagerOptions = {
+				servers: ["docs"],
+				resources: new Map([["docs", catalog(["test://doc"])]]),
+				readResult: { contents: [{ uri: "test://doc", text: "doc" }] },
+			};
+			// A run with no snapshot held counts the snapshots the read takes.
+			const counted = holdingSnapshots(opts);
+			MCPManager.setInstance(counted.manager);
+			await InternalUrlRouter.instance()
+				.resolve(uri)
+				.catch(() => {});
+			expect(counted.snapshots()).toBeGreaterThan(0);
+			for (let held = 1; held <= counted.snapshots(); held++) {
+				const holding = holdingSnapshots(opts, held);
+				MCPManager.setInstance(holding.manager);
+				const controller = new AbortController();
+				const reading = InternalUrlRouter.instance().resolve(uri, { signal: controller.signal });
+				await holding.started;
+				controller.abort();
+				try {
+					await expect(
+						withTimeout(reading, 2_000, `the read waited out snapshot ${held} past its abort`),
+					).rejects.toMatchObject({ name: "AbortError" });
+				} finally {
+					holding.release();
+				}
+			}
+		});
+	}
+
+	it("gives up on a speculative read once its wait budget is spent while any one of its catalog snapshots is pending", async () => {
+		const opts: ManagerOptions = { servers: ["docs"], resources: new Map([["docs", catalog(["test://doc"])]]) };
+		const url = parseInternalUrl("mcp://test://missing");
+		const counted = holdingSnapshots(opts);
+		expect(await readMcpResource(counted.manager, url, { waitMs: 50 })).toBeUndefined();
+		expect(counted.snapshots()).toBeGreaterThan(0);
+		for (let held = 1; held <= counted.snapshots(); held++) {
+			const holding = holdingSnapshots(opts, held);
+			try {
+				const reading = readMcpResource(holding.manager, url, { waitMs: 50 });
+				expect(
+					await withTimeout(reading, 2_000, `the read waited out snapshot ${held} past its budget`),
+				).toBeUndefined();
+			} finally {
+				holding.release();
+			}
+		}
 	});
 
 	it("preserves a literal semicolon in an exact MCP resource URI", async () => {

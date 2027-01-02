@@ -132,11 +132,13 @@ async function listMcpResources(
 	url: InternalUrl,
 	signal: AbortSignal | undefined,
 ): Promise<InternalResource<string>> {
-	await untilAborted(signal, async () => {
+	// The snapshot is a wait too: on a subagent worker main answers it, and an abort ends the read without it.
+	const catalogs = await untilAborted(signal, async () => {
 		await mcpManager.waitForPendingConnections();
 		await loadConnectedCatalogs(mcpManager);
+		return mcpManager.getResourceCatalogsAsync();
 	});
-	const available = formatAvailableResources(await mcpManager.getResourceCatalogsAsync());
+	const available = formatAvailableResources(catalogs);
 	const content = `MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):\n${available}`;
 	return {
 		url: url.href,
@@ -161,19 +163,27 @@ export async function readMcpResource(
 	const { exact = false, waitMs, signal, elicit } = options ?? {};
 	const uri = extractResourceUri(url);
 	if (!uri) throw new Error("mcp:// URL requires a resource URI: mcp://<resource-uri>");
-	let targetServer = resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
-	if (!targetServer) {
+	// Each catalog snapshot is a wait as well: on a subagent worker main answers it. So the whole lookup, the
+	// snapshots with the settling between them, ends at an abort and, for a speculative caller, at its budget.
+	const lookup = (async () => {
+		const first = resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
+		if (first) return first;
 		// A server may already be connected but have an unloaded catalog, while another is still
 		// handshaking after the startup race. Check connected catalogs first so unrelated pending
 		// work cannot delay an advertised resource; then wait for late servers and retry.
-		const settling = settleCatalogs(mcpManager, uri, exact);
-		// `settleCatalogs` never rejects, so the only rejection to swallow is the spent budget.
-		await untilAborted(
-			signal,
-			waitMs === undefined ? settling : withTimeout(settling, waitMs, "MCP wait budget spent").catch(() => {}),
-		);
-		targetServer = resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
-	}
+		await settleCatalogs(mcpManager, uri, exact);
+		return resolveTargetServer(await mcpManager.getResourceCatalogsAsync(), uri, exact);
+	})();
+	const spent = new Error("MCP wait budget spent");
+	const targetServer = await untilAborted(
+		signal,
+		waitMs === undefined
+			? lookup
+			: withTimeout(lookup, waitMs, spent).catch(error => {
+					if (error === spent) return undefined;
+					throw error;
+				}),
+	);
 	if (!targetServer) return undefined;
 
 	let result: MCPResourceReadResult | undefined;
@@ -266,7 +276,7 @@ export class McpProtocolHandler implements ProtocolHandler {
 		if (!uri) return listMcpResources(mcpManager, url, signal);
 		const resource = await readMcpResource(mcpManager, url, { signal, elicit: context?.elicit });
 		if (resource) return resource;
-		const available = formatAvailableResources(await mcpManager.getResourceCatalogsAsync());
+		const available = formatAvailableResources(await untilAborted(signal, mcpManager.getResourceCatalogsAsync()));
 		throw new McpResourceNotFoundError(`No MCP server has resource "${uri}".\n\nAvailable resources:\n${available}`);
 	}
 }
