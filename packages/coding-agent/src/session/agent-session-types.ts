@@ -731,9 +731,10 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
-	 * Tagged input only: called once when the input settles. `true` when it reaches the transcript or its own run is
-	 * about to start; `false` when it is dropped, withdrawn from a queue (held input included), discarded with the
-	 * queues, or handled without reaching the transcript.
+	 * Called once when the input settles. `true` when it reaches the transcript or its own run is about to start;
+	 * `false` when it is refused before dispatch, dropped, removed from a queue by any means (tag, identity, text or
+	 * queue edit, held input included), discarded with the queues, or handled without reaching the transcript.
+	 * Passing it stages the input as tagged input is staged: its turn budget and user turn count from the transcript.
 	 */
 	onInputSettled?: (reached: boolean) => void;
 	/**

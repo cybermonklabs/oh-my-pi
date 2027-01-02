@@ -1,4 +1,3 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
@@ -156,13 +155,9 @@ export interface GoalCommandOptions {
 /** A `/guided-goal` kickoff's hold on the goal tool, reported by the host that sends the kickoff prompt. */
 export interface GuidedGoalKickoff {
 	/**
-	 * The kickoff prompt went onto the steer or follow-up queue as `message`: once a run ends with `message` neither
-	 * delivered nor still queued, the interview lets go of the tool.
-	 */
-	queued(message: AgentMessage): void;
-	/**
-	 * The kickoff prompt will not reach the agent (dropped, withdrawn or taken back from a queue): the interview lets go
-	 * of the tool. Resolves after the controller's queued work, this release included, has run.
+	 * The kickoff prompt will not reach the agent (refused, dropped, withdrawn or taken back from a queue): the interview
+	 * lets go of the tool. Resolves after the controller's queued work, this release included, has run; a repeat call
+	 * returns the first call's promise.
 	 */
 	dropped(): Promise<void>;
 }

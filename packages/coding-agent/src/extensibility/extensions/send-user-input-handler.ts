@@ -20,7 +20,6 @@
  * Unlike typed input, the answer says what happened, so a bridge that forwards
  * a person's text can report a refusal instead of guessing.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
 import { type AgentSession, PromptDroppedError } from "../../session/agent-session";
 import type { PromptOptions } from "../../session/agent-session-types";
@@ -297,10 +296,6 @@ async function submitUserInput(
 				...(releaseGoalFirstTurn ? { expandPromptTemplates: false, onPromptAdmitted: releaseGoalFirstTurn } : {}),
 				...(kickoff
 					? {
-							onPromptQueued: (queued: readonly AgentMessage[]) => {
-								const message = queued.at(-1);
-								if (message) kickoff.queued(message);
-							},
 							onInputSettled: (reached: boolean) => {
 								if (!reached) void kickoff.dropped();
 							},

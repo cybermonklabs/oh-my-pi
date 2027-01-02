@@ -127,6 +127,13 @@ async function start(options: { holdInput?: boolean } = {}) {
 		probeRuns,
 		send: (text: string, deliverAs?: "steer" | "aside", tag = TAG): Promise<SendUserInputResult> =>
 			sendSessionUserInput(session, text, { tag, deliverAs }, host),
+		sendUntagged: (text: string): Promise<SendUserInputResult> => sendSessionUserInput(session, text, {}, host),
+		async holdKickoffByAbort(finishTurn: () => Promise<void>): Promise<void> {
+			const aborting = session.abort({ reason: USER_INTERRUPT_LABEL, holdQueuedMessages: true });
+			await finishTurn();
+			await aborting;
+			await session.waitForIdle();
+		},
 		async stallTurn(text: string): Promise<() => Promise<void>> {
 			const gate = Promise.withResolvers<void>();
 			stall = gate;
@@ -738,6 +745,97 @@ describe("pi.sendUserInput with /guided-goal in a host with a goal controller", 
 		expect(callTools.at(-1)).not.toContain("goal");
 	});
 
+	it("gives back the goal tool when its kickoff, held by an abort, is taken back by identity while idle", async () => {
+		const { session, controller, send, stallTurn, holdKickoffByAbort, callTools } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await send("/guided-goal tighten the tests")).toEqual({ handled: "prompt" });
+		await holdKickoffByAbort(finishTurn);
+		expect(session.getEnabledToolNames()).toContain("goal");
+		const pending = [...session.agent.peekSteeringQueue(), ...session.heldQueuedMessages];
+		const kickoff = pending.find(message => message.role === "user");
+		expect(kickoff).toBeDefined();
+		expect(session.withdrawQueuedMessage(kickoff!)).toBe(true);
+		await controller.settled();
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
+		expect(await send("second, unrelated", undefined, "other-input")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
+	});
+
+	it("gives back the goal tool when its untagged kickoff, held by an abort, is taken back by text while idle", async () => {
+		const { session, controller, send, sendUntagged, stallTurn, holdKickoffByAbort, callTools } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await sendUntagged("/guided-goal cancelled interview")).toEqual({ handled: "prompt" });
+		await holdKickoffByAbort(finishTurn);
+		expect(session.getEnabledToolNames()).toContain("goal");
+		expect(session.takeQueuedMessage("/guided-goal cancelled interview", "steering")).toBeDefined();
+		await controller.settled();
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
+		expect(await send("second, unrelated", undefined, "other-input")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
+	});
+
+	it("gives back the goal tool when its untagged queued kickoff is popped back to the editor", async () => {
+		const { session, controller, send, sendUntagged, stallTurn, callTools } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await sendUntagged("/guided-goal cancelled interview")).toEqual({ handled: "prompt" });
+		expect(session.getEnabledToolNames()).toContain("goal");
+		expect(session.popLastQueuedMessage()).toBeDefined();
+		await controller.settled();
+		const toolsAfterPop = session.getEnabledToolNames();
+		await finishTurn();
+		expect(toolsAfterPop).toEqual(toolsBefore);
+		expect(await send("second, unrelated", undefined, "other-input")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
+	});
+
+	it("gives back the goal tool when the host drops its queued kickoff's messages", async () => {
+		const { session, controller, send, stallTurn, callTools } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await send("/guided-goal tighten the tests")).toEqual({ handled: "prompt" });
+		expect(session.getEnabledToolNames()).toContain("goal");
+		session.dropQueuedMessages(session.agent.peekSteeringQueue());
+		await controller.settled();
+		const toolsAfterDrop = session.getEnabledToolNames();
+		await finishTurn();
+		expect(toolsAfterDrop).toEqual(toolsBefore);
+		expect(await send("second, unrelated", undefined, "other-input")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
+	});
+
+	it("answers a relayed kickoff the host aborts only after the goal tool is given back", async () => {
+		const { session, send, hostAbort, holdKeyLookup, holdToolMutations, nextToolChange } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const lookup = holdKeyLookup();
+		const answered = send("/guided-goal tighten the tests").then(result => ({
+			result,
+			tools: session.getEnabledToolNames(),
+		}));
+		await lookup.held;
+		const mutations = holdToolMutations();
+		await mutations.held;
+		const removal = nextToolChange();
+		const aborting = hostAbort();
+		lookup.release();
+		await aborting;
+		expect(await removal).not.toContain("goal");
+		await nextMacrotask();
+		await nextMacrotask();
+		mutations.release();
+		expect(await answered).toEqual({ result: { handled: "prompt" }, tools: toolsBefore });
+	});
+
 	it("publishes no aside kickoff when the host aborts after the kickoff's last queue wait", async () => {
 		const { session, send, stallTurn, hostAbort } = await start();
 		const finishTurn = await stallTurn("first, stalls");
@@ -831,5 +929,21 @@ describe("sendCustomMessage with isCurrent", () => {
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(0);
 		expect(customTypes(session.messages)).not.toContain("probe-turn");
+	});
+});
+
+describe("PromptOptions.onInputSettled", () => {
+	it("reports a tagged prompt refused while the session is disposed as not reached, once", async () => {
+		const { session } = await start();
+		const settled: boolean[] = [];
+		session.beginDispose();
+		await expect(
+			session.prompt("late input", {
+				tag: TAG,
+				throwOnDrop: true,
+				onInputSettled: reached => settled.push(reached),
+			}),
+		).rejects.toThrow();
+		expect(settled).toEqual([false]);
 	});
 });

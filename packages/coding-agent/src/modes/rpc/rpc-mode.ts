@@ -2587,21 +2587,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								onPromptAdmitted,
 								onPromptReachedAgent,
 								onRunClaim,
-								onPromptQueued: queued => {
-									const message = queued.at(-1);
-									if (kickoff && message) kickoff.queued(message);
-									// A queued prompt the host takes back is no longer the loop prompt.
-									promptResults.queued(
-										ticket,
-										queued,
-										kickoff
-											? () => {
-													giveBack();
-													void kickoff.dropped();
-												}
-											: giveBack,
-									);
-								},
+								...(kickoff
+									? {
+											onInputSettled: (reached: boolean) => {
+												if (!reached) void kickoff.dropped();
+											},
+										}
+									: {}),
+								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
 								throwOnDrop: true,
 								origin: "outside",
 							});

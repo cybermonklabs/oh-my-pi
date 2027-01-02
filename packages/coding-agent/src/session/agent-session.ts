@@ -15831,6 +15831,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		// A tagged input can be withdrawn until it reaches the transcript, so it stages its effects.
+		const stage: TaggedInputStage | undefined =
+			(options?.tag !== undefined && !options.synthetic) || options?.onInputSettled
+				? { mentions: new Set(), preludes: [], state: "pending", onSettled: options.onInputSettled }
+				: undefined;
+		try {
+			return await this.#promptStaged(text, options, stage);
+		} finally {
+			if (stage && !stage.owned) this.#dropTaggedInputStage(stage);
+		}
+	}
+
+	async #promptStaged(
+		text: string,
+		options: PromptOptions | undefined,
+		stage: TaggedInputStage | undefined,
+	): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		// A dispose under way rejects new work at once ({@link beginDispose}): a prompt made during it is dropped here,
 		// before any admission, as any dropped prompt is. A prompt admitted before the dispose began is not refused here;
@@ -15859,7 +15876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await promise;
 				}
 			}
-			return this.#prompt(text, options, outcome);
+			return this.#prompt(text, options, outcome, stage);
 		}, outcome);
 	}
 
@@ -15960,7 +15977,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
 	}
 
-	async #prompt(text: string, options: PromptOptions | undefined, outcome: PromptDispatchOutcome): Promise<boolean> {
+	async #prompt(
+		text: string,
+		options: PromptOptions | undefined,
+		outcome: PromptDispatchOutcome,
+		stage: TaggedInputStage | undefined,
+	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
 		// Stamp the operator's submission instant before ANY async preprocessing —
 		// command execution, image normalization, vision-model description — so the
@@ -15988,9 +16010,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, stage);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, stage);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -16171,12 +16193,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		stage: TaggedInputStage | undefined,
 	): Promise<boolean> {
-		// A tagged input can be withdrawn until it reaches the transcript, so it stages its effects.
-		const stage: TaggedInputStage | undefined =
-			options?.tag !== undefined && !options.synthetic
-				? { mentions: new Set(), preludes: [], state: "pending", onSettled: options.onInputSettled }
-				: undefined;
 		try {
 			return await this.#dispatchPromptStaged(text, options, submittedAt, outcome, followUps, stage);
 		} finally {
@@ -20391,6 +20409,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (dropped.size === 0) return;
 		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
 		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
+		this.#dropTaggedInputEffects(dropped);
 		this.#reconcileQueuedMessageDrain();
 	}
 
@@ -20406,6 +20425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const removed = selected[index];
 		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index));
+		this.#dropTaggedInputEffects([removed]);
 		this.#reconcileQueuedMessageDrain();
 		return toRestoredQueuedMessage(removed);
 	}
@@ -20482,6 +20502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
 			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
+			this.#dropTaggedInputEffects([removed]);
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "steering" };
 		}
@@ -20489,6 +20510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
 			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			this.#dropTaggedInputEffects([removed]);
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
 		}
@@ -20526,6 +20548,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (index >= 0) {
 			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index));
+			this.#dropTaggedInputEffects([message]);
 			this.#reconcileQueuedMessageDrain();
 			return true;
 		}
@@ -20550,6 +20573,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#heldQueuedMessages.delete(message);
 		this.#heldQueuedMessageQueues.delete(message);
 		this.#withdrawnHeldMessages.add(message);
+		this.#dropTaggedInputEffects([message]);
 	}
 
 	/** End the hold on `messages`; returns those neither the editor nor an extension took back meanwhile. */
