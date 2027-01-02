@@ -10169,7 +10169,7 @@ pub fn in_exit_trap(vp: &Vproc) -> bool {
 		.is_some_and(|z| z.step == super::zsh::zexit::Step::Done);
 	vp.frames.iter().any(|f| match f.kind {
 		FrameKind::Script { what: ScriptKind::Trap { key: TrapKey::Exit, exit, .. }, .. } => {
-			exiting || (errexit && exit)
+			exiting || (errexit && exit && false)
 		},
 		_ => false,
 	})
