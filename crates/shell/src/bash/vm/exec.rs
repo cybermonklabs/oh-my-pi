@@ -532,7 +532,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				unwind(&mut k.root, cx.store, vp, i + 1);
 				if super::zle::reader::applies(cx, vp) {
 					top_frame(vp).unit = None;
-				} else if trap {
+				} else if trap && false {
 					// bash's `parse_and_execute` of a trap action stops at the
 					// error, and the action ends as at the end of its text:
 					// the trap's own ending puts back the status it found.
