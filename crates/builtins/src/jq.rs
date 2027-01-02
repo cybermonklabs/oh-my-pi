@@ -1575,7 +1575,7 @@ mod read {
 		// and counts by the buffer that holds it.
 		let files = files.map(|(name, loaded)| {
 			let opened = loaded.map(|bytes| {
-				let text = bytes.capacity();
+				let text = bytes.len();
 				(Box::new(io::Cursor::new(bytes)) as Source<'a>, text)
 			});
 			(name, opened)
