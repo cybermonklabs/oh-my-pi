@@ -224,6 +224,71 @@ fn resize_redraws_a_prompt_wrapped_to_three_lines() {
 	});
 }
 
+/// A resize while the line editor waits for a key: zsh's `SIGWINCH`
+/// handler sets `COLUMNS` before the `WINCH` trap runs (a read-only one
+/// too, as it writes its C variable), and the editor does not set it again
+/// after the trap (a width the trap assigned stays). Expected from zsh 5.9
+/// under `zpty` on a 30 × 100 terminal resized to 120 columns from another
+/// process, the same in 3 runs; the width before the resize never shows.
+#[test]
+fn a_resize_at_the_prompt_sets_columns_before_the_trap() {
+	for (rc, after) in [
+		("readonly COLUMNS\ntrap 'print -r -- TRAP_$COLUMNS' WINCH", "AFTER_120"),
+		("trap 'print -r -- TRAP_$COLUMNS; COLUMNS=75' WINCH", "AFTER_75"),
+	] {
+		let (ours, real) = match screens(rc, |pty| {
+			pty.resize(24, 120)?;
+			pty.zle_sync(TIMEOUT)?;
+			keys(pty, "print -r -- AFTER_$COLUMNS\r")
+		}) {
+			Ok(s) => s,
+			Err(e) => panic!("pty session failed: {e}"),
+		};
+		assert!(ours.contains("TRAP_120") && ours.contains(after), "{rc}:\n{ours}");
+		assert!(!ours.contains("TRAP_80") && !ours.contains("AFTER_80"), "{rc}:\n{ours}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+		}
+	}
+}
+
+/// A `SIGWINCH` that leaves the size as it was, while the line editor waits
+/// for a key: zsh's handler draws nothing (`resetzle` stays unset,
+/// utils.c:1866-1886), so the `WINCH` trap's output is the first thing
+/// written after the signal. Checked against zsh 5.9 on the same pty.
+#[test]
+fn a_resize_signal_at_the_same_size_draws_nothing_before_the_trap() {
+	const TRAP: &str = "\x1b]9999;trap\x07";
+	let rc = "TRAPWINCH() { print -rn -- $'\\e]9999;trap\\a' }\n";
+	let mut seen: Vec<String> = Vec::new();
+	let mut run = |pty: &mut Pty| -> io::Result<()> {
+		pty.wait_raw(TIMEOUT)?;
+		pty.write(". ~/.zshrc\r")?;
+		pty.read_until("RCDONE", TIMEOUT)?;
+		pty.zle_sync(TIMEOUT)?;
+		keys(pty, "\x0c")?;
+		keys(pty, "echo a long line of text")?;
+		wait_shell_blocked(pty.pid());
+		let before = pty.output().len();
+		pty.signal(libc::SIGWINCH)?;
+		pty.read_until(TRAP, TIMEOUT)?;
+		let all = pty.output();
+		let end = all.rfind(TRAP).unwrap_or(all.len());
+		seen.push(all[before.min(end)..end].to_owned());
+		Ok(())
+	};
+	if have_real_zsh() {
+		let (o, r) = differential(spawn(false, rc), spawn(true, rc), &mut run).expect("pty session");
+		assert_eq!(o, r, "obash screen:\n{o}\n--- zsh screen:\n{r}");
+	} else {
+		let mut ours = spawn(false, rc).spawn().expect("spawn obash");
+		run(&mut ours).expect("pty session");
+	}
+	for (shell, drawn) in ["obash", "zsh"].iter().zip(&seen) {
+		assert_eq!(drawn, "", "{shell} drew before the trap");
+	}
+}
+
 /// A resize while shell code runs for the line editor (here a `zle -F`
 /// handler) is redrawn once that code has returned, before the editor
 /// reads anything else, as zsh does (it holds the signal while the handler
