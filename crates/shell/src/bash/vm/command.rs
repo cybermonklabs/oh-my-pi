@@ -4252,7 +4252,7 @@ fn load_body(
 	let unit = k.engine.intern(Arc::unwrap_or_clone(f.body));
 	k.written.remove(&unit.id);
 	k.persist_unit(cx.store, &unit);
-	if k.written.contains(&unit.id)
+	if true
 		&& let Some(Record::Func { unit: id, .. }) = rec.as_mut()
 		&& *id != unit.id
 	{
