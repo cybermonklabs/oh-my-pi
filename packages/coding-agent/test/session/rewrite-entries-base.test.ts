@@ -471,11 +471,18 @@ for (const backend of BACKENDS) {
 			await manager.flush();
 			const reported: unknown[] = [];
 			manager.onPersistenceError(error => reported.push(error));
+			let recovered = 0;
+			manager.onPersistenceRecovered(() => recovered++);
 			expect(reported).toHaveLength(1);
 			expectConflict(reported[0], { [resultId]: OURS });
 			const journal = await fixture.read(source);
 			expect(journal).toContain(THEIRS);
 			expect(journal).not.toContain(OURS);
+			// The store refused no write, so the next one that lands ends no failure.
+			exchange(manager, FOLLOW_UP);
+			await manager.flush();
+			expect(await fixture.read(source)).toContain(FOLLOW_UP);
+			expect(recovered).toBe(0);
 			// Heard once: a second observer is not told again.
 			const again: unknown[] = [];
 			manager.onPersistenceError(error => again.push(error));
