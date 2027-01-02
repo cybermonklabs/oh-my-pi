@@ -104,8 +104,9 @@ struct StoredUnit {
 	projection: u32,
 	#[serde(default)]
 	features:   u32,
-	#[serde(default)]
-	aliases:    Vec<(BString, BString)>,
+	/// Legacy traces: the `(name, value)` of each alias substitution.
+	#[serde(default, deserialize_with = "legacy_aliases")]
+	aliases:    Vec<ir::AliasUse>,
 	#[serde(default)]
 	callout:    bool,
 	#[serde(default)]
@@ -113,6 +114,15 @@ struct StoredUnit {
 }
 const fn first_line() -> u32 {
 	1
+}
+/// A legacy trace's alias pairs, as records of substitutions that are not
+/// global or suffix aliases (bash has none).
+fn legacy_aliases<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ir::AliasUse>, D::Error> {
+	let pairs = Vec::<(BString, BString)>::deserialize(d)?;
+	Ok(pairs
+		.into_iter()
+		.map(|(name, value)| ir::AliasUse { name, value, global: false, suffix: false })
+		.collect())
 }
 /// A unit's syntax archive as saved: this build's, or (a session saved
 /// before an upgrade) another build's, of which only the root kind is

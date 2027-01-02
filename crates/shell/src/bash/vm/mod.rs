@@ -355,7 +355,9 @@ pub enum RunStdio {
 	File(Box<dyn File>),
 }
 
-/// How much work one [`Shell::step`] may do.
+/// How much work one [`Shell::step`] may do. A vproc whose wait a restore
+/// could not keep gets one op past both limits, once per step;
+/// [`Shell::ops`] counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
 	/// Ops (safepoints).
@@ -2987,6 +2989,8 @@ impl Shell {
 	fn step_inner(&mut self, cx: &mut Cx<'_>, budget: Budget) -> Step {
 		let start = cx.host.now_ns();
 		let mut ops = 0u32;
+		// The vprocs that took up a wait again in this step ([`Self::retries`]).
+		let mut retried: Vec<Vpid> = Vec::new();
 		loop {
 			// Terminal notices also drain while the shell waits for a job.
 			jobctl::drain_shout(&self.k);
@@ -3034,8 +3038,13 @@ impl Shell {
 				self.k.ctl.park(self.flushing.unwrap_or(wakes));
 				return Step::Blocked;
 			};
+			// A wait a restore could not keep runs its op once to take the
+			// wait up again, past a spent budget ([`Self::retries`]).
+			let retry = cont.is_none() && self.retries(i, &retried);
 			// `Yield` means runnable work is left: checked after `pick`.
-			if ops >= budget.max_ops || cx.host.now_ns().saturating_sub(start) >= budget.max_ns {
+			if !retry
+				&& (ops >= budget.max_ops || cx.host.now_ns().saturating_sub(start) >= budget.max_ns)
+			{
 				return Step::Yield;
 			}
 			if cont.is_none() {
@@ -3043,8 +3052,13 @@ impl Shell {
 			}
 			#[cfg(any(test, feature = "test-support"))]
 			crate::sys::work::turned();
-			let slice = left.min(budget.max_ops - ops).max(1);
-			let before = ops;
+			let slice = if retry {
+				retried.push(self.procs[i].vpid);
+				1
+			} else {
+				left.min(budget.max_ops - ops).max(1)
+			};
+			let mut spent = ops;
 			// The root runs its queued scripts in turn; every other vproc
 			// descends from the run its lineage names.
 			let p = &self.procs[i];
@@ -3052,8 +3066,11 @@ impl Shell {
 				(None, Some(run)) => run.id,
 				_ => p.lineage.run(),
 			});
-			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);
-			let used = ops - before;
+			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut spent);
+			// A retry's op counts as any other: the step's later turns see
+			// the budget it took, and [`Self::ops`] counts it.
+			let used = spent - ops;
+			ops = spent;
 			self.ops += u64::from(used);
 			let p = &self.procs[i];
 			let ran = p.vpid;
@@ -3671,6 +3688,21 @@ impl Shell {
 	fn runnable(&self, i: usize, wakes: u64) -> bool {
 		let p = &self.procs[i];
 		p.has_work() && !p.stopped && p.blocked.as_ref().is_none_or(|b| b.at != wakes)
+	}
+
+	/// Whether vproc `i` runs only to take up again a wait that a restore
+	/// could not keep (a task, an external, a callout, the filesystem: the
+	/// restore marks it with an `at` no wake count holds, `u64::MAX`), and
+	/// has not done so in this step (`retried`). That one op runs even when
+	/// the step's budget is spent (counted, so the step's later turns yield),
+	/// as it re-establishes what the snapshot had; a wait that ended in the
+	/// meantime completes in it, and a pending trap may start in it. Held to
+	/// the budget, two such waits take it in turn after each restore of a
+	/// host that restores after every op, and the shell never waits: a timer
+	/// due only when every vproc waits never fires.
+	fn retries(&self, i: usize, retried: &[Vpid]) -> bool {
+		let p = &self.procs[i];
+		p.blocked.as_ref().is_some_and(|b| b.at == u64::MAX) && !retried.contains(&p.vpid)
 	}
 
 	/// A finished script or an outgoing callout, if any.
@@ -5243,7 +5275,10 @@ pub fn trap_goes_on(p: &mut Vproc) {
 
 /// End a `wait` builtin that `p` is in with `status` (a trapped signal
 /// arrived): its `Exec` completes at once, keeping the jobs it waited for.
+/// A bash `wait` a signal ended already keeps its status: `wait_builtin`
+/// returned before the next signal came, whose trap runs after the first's.
 fn interrupt_wait(p: &mut Vproc, status: i32) {
+	let bash = p.mode.dialect() == crate::bash::ids::Dialect::Bash;
 	for frame in &mut p.frames {
 		let Some(e) = frame.scratch.as_mut().and_then(|sc| sc.exec.as_mut()) else {
 			continue;
@@ -5256,7 +5291,12 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 					| proc::Awaited::AnyJob { .. }
 			)
 		);
-		if waiting && e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait)) {
+		let ended =
+			bash && e.waiting == Some(proc::Awaited::Jobs { force: true }) && e.wait_for.is_empty();
+		if waiting
+			&& !ended
+			&& e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+		{
 			e.waiting = Some(proc::Awaited::Jobs { force: true });
 			e.wait_for.clear();
 			e.wait_into = None;
@@ -5265,12 +5305,55 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 	}
 }
 
+/// The status of the `wait` builtin on top of `p` that a trapped signal
+/// ended ([`interrupt_wait`]): 128 + the signal's number. `None` when the
+/// command on top is no such `wait`.
+pub fn interrupted_wait(p: &Vproc) -> Option<i32> {
+	let e = p.frames.last()?.scratch.as_ref()?.exec.as_ref()?;
+	(e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+		&& e.stage == proc::Stage::Await
+		&& e.waiting == Some(proc::Awaited::Jobs { force: true })
+		&& e.wait_for.is_empty())
+	.then_some(e.status)
+}
+
 /// A signal reaches vproc `p`, whose trap for it has an action (bash
 /// `trap_handler`): the trap is due, at once unless `p` waits for its
 /// foreground command (bash runs it once the command has ended), and a
 /// `wait` builtin `p` is in ends with 128 + the signal's number (then the
 /// trap runs); `SIGCHLD` ends none.
+///
+/// bash: trapped signals that reach the shell together while its `wait`
+/// waits (the kernel delivers them at once: the shell was stopped, or did
+/// not run in between) nest their handlers. The one set up last, the
+/// highest-numbered, runs first and jumps out of the `wait`
+/// (`trap_handler`'s `sh_longjmp` to `wait_intr_buf`) past the others,
+/// whose traps never become due. Here such a signal is one that comes
+/// while the `wait` another signal ended has not returned yet
+/// ([`interrupted_wait`]): the higher-numbered of the two stays, and the
+/// `wait` returns its status.
 fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::ids::Platform) {
+	if sig != Signal::Chld
+		&& p.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& let Some(ended) = interrupted_wait(p)
+		&& let Some(first) = p
+			.pending_traps
+			.iter()
+			.find(|&s| s != Signal::Chld && s.exit_status(platform) == ended)
+	{
+		if sig.number(platform) <= first.number(platform) {
+			return;
+		}
+		p.pending_traps = p.pending_traps.without(first);
+		if let Some(e) = p
+			.frames
+			.last_mut()
+			.and_then(|f| f.scratch.as_mut())
+			.and_then(|sc| sc.exec.as_mut())
+		{
+			e.status = sig.exit_status(platform);
+		}
+	}
 	p.pending_traps = p.pending_traps.with(sig);
 	release_held_chld(p);
 	// bash's `wait_for` runs the `INT` trap itself, the job list frozen,
@@ -6540,6 +6623,40 @@ mod file_substitution_identity {
 				assert_eq!(rig.host.stdout.bytes().as_slice(), b"[value]\nkill=0 wait=143\n", "{name}");
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod restored_wait_budget {
+	use super::*;
+	use crate::testkit::{FakeHost, Rig, fault::skeleton_init};
+
+	/// A wait a restore could not keep takes its one op again when the
+	/// step's budget is spent ([`Shell::retries`]), and [`Shell::ops`]
+	/// counts that op: after a restore with two `sleep` jobs waiting on their
+	/// tasks, a step with no ops and no time to give runs one op of each,
+	/// and then the shell waits.
+	#[test]
+	fn a_retried_wait_runs_past_a_spent_budget_and_is_counted() {
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new().with_sleep(), init);
+		rig.shell()
+			.submit(Script::command(b"sleep 5 & sleep 5 & wait".to_vec()));
+		let mut blocked = false;
+		for _ in 0..1_000 {
+			let (shell, host, store) = rig.parts();
+			if matches!(shell.step(&mut Cx { host, store }, Budget::default()), Step::Blocked) {
+				blocked = true;
+				break;
+			}
+		}
+		assert!(blocked, "the jobs and the root come to wait");
+		rig.snapshot();
+		let (shell, host, store) = rig.parts();
+		let before = shell.ops();
+		let step = shell.step(&mut Cx { host, store }, Budget { max_ops: 0, max_ns: 0 });
+		assert!(matches!(step, Step::Blocked), "{step:?}");
+		assert_eq!(shell.ops() - before, 2, "one op for each job's wait");
 	}
 }
 

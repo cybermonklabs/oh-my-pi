@@ -233,13 +233,16 @@ pub fn exec(
 	// frame's ops kept it current, so a `FuncExit` shares the reading of the
 	// function's last `CmdEnd`. A vproc deciding a job's pid for which
 	// `kill` holds signals ([`Kernel::holds`]) takes the stages, where it
-	// decides: the fast paths would run its command first.
+	// decides: the fast paths would run its command first. Nor does one
+	// that takes the pipeline stages a trap's `break` left running as it
+	// ends ([`exec::takes_left_stages`]).
 	if vp
 		.frames
 		.last()
 		.and_then(|f| f.scratch.as_ref())
 		.is_none_or(|s| s.exec.is_none())
 		&& (k.bangs.is_empty() || !k.holds(vp.vpid))
+		&& !exec::takes_left_stages(vp)
 		&& let Some(flow) = assignment_statement(k, vp, cx, unit, op, line)
 			.or_else(|| plain_statement(k, vp, cx, unit, op, line))
 	{
@@ -601,6 +604,47 @@ pub fn exec(
 				if !k.bangs.is_empty() && k.take_held(vp.vpid) {
 					return Flow::Block(WaitKey::Signal);
 				}
+				// bash waits after a command for the pipeline stages a trap's
+				// `break` left running (`execute_command_internal`'s
+				// `wait_for (last_made_pid)`, [`exec::takes_left_stages`]), unless
+				// the command jumped (`return`, `exit`, an error): their job,
+				// with the command's own program last if it forked one, gives
+				// the command its status and `PIPESTATUS`.
+				let jumped = matches!(
+					st(vp).control,
+					Some(
+						Transfer::Return(_)
+							| Transfer::Exit(..)
+							| Transfer::Discard(_)
+							| Transfer::DiscardAll(_)
+							| Transfer::Exec
+					)
+				);
+				let mut left = None;
+				if !jumped && exec::takes_left_stages(vp) {
+					match exec::collect_left_stages(k, vp, cx) {
+						Ok(statuses) => left = Some(statuses),
+						Err(flow) => return flow,
+					}
+				}
+				let joined = match left {
+					Some(mut statuses) if !statuses.is_empty() => {
+						let pipefail =
+							state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Pipefail)
+								.unwrap_or(false);
+						let e = st(vp);
+						if e
+							.target
+							.as_ref()
+							.is_some_and(|t| !matches!(t, Target::Function(_) | Target::Intrinsic(_)))
+						{
+							statuses.push(e.status);
+						}
+						e.status = exec::job_status(&statuses, pipefail);
+						Some(statuses)
+					},
+					_ => None,
+				};
 				k.forget_deferral(vp.vpid);
 				// A command bash forks for made its `{var}`s in its fork: once
 				// it has run, the shell keeps none (its temporary scope hidden,
@@ -611,7 +655,11 @@ pub fn exec(
 						.then(|| state::scope_count(&k.root, vp).saturating_sub(1));
 					forget_var_fds(k, vp, cx, scoped);
 				}
-				return finish(k, vp, cx, op);
+				let flow = finish(k, vp, cx, op);
+				if let Some(statuses) = joined {
+					vp.pipestatus = statuses;
+				}
+				return flow;
 			},
 		}
 	}

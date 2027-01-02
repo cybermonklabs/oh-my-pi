@@ -156,6 +156,33 @@ pub fn comsub_text(list: List<'_>) -> Vec<u8> {
 	p.out
 }
 
+/// The text bash keeps as `BASH_COMMAND` (`the_printed_command`) for `cmd`
+/// as it starts; `None` for a command of another kind.
+///
+/// A simple command as `print_simple_command` prints it (its words,
+/// assignments first, then its redirections, a `|&` as `2>&1` and
+/// here-document bodies on the lines after), `[[ … ]]` as
+/// `print_cond_command` and `(( … ))` as `print_arith_command` print them,
+/// without redirections.
+pub fn command_line_text(cmd: Command<'_>) -> Option<Vec<u8>> {
+	let mut p = Bp::new(false);
+	match cmd.kind() {
+		CommandKind::Simple(s) => p.simple(s, cmd.redirs(), cmd.pipe_stderr()),
+		CommandKind::Cond(e) => {
+			p.put(b"[[ ");
+			p.cond(e);
+			p.put(b" ]]");
+		},
+		CommandKind::Arith(a) => {
+			p.put(b"((");
+			p.put(a.src());
+			p.put(b"))");
+		},
+		_ => return None,
+	}
+	Some(p.out)
+}
+
 // ---- command tree ---------------------------------------------------------
 
 /// Command flags bash keeps on a command node.
@@ -1045,7 +1072,9 @@ fn redirection_text(r: Redir<'_>, out: &mut Vec<u8>) {
 				let mut text = Vec::new();
 				word_text(target, &mut text);
 				// A target ending in `-` is a move (`r_move_input_word` …),
-				// which bash prints with the fd even when it is the default.
+				// which bash prints with the fd even when it is the default;
+				// one of digits alone that fits an `int` becomes its number
+				// (`make_redirection`: `r_move_output`, printed with `%d`).
 				let moves = text.last() == Some(&b'-');
 				if !var(out) {
 					let n = fd.unwrap_or(default);
@@ -1054,11 +1083,32 @@ fn redirection_text(r: Redir<'_>, out: &mut Vec<u8>) {
 					}
 				}
 				out.extend_from_slice(op);
-				out.extend_from_slice(&text);
+				match moves
+					.then(|| move_number(&text[..text.len() - 1]))
+					.flatten()
+				{
+					Some(n) => {
+						push_u32(out, n);
+						out.push(b'-');
+					},
+					None => out.extend_from_slice(&text),
+				}
 			}
 		},
 		RedirOp::HereDoc { .. } => {},
 	}
+}
+
+/// The fd of a move target `digits-` that bash takes as a number: digits
+/// alone, with a value an `int` holds.
+fn move_number(digits: &[u8]) -> Option<u32> {
+	if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+		return None;
+	}
+	digits
+		.iter()
+		.try_fold(0u32, |n, &d| n.checked_mul(10)?.checked_add(u32::from(d - b'0')))
+		.filter(|&n| i32::try_from(n).is_ok())
 }
 
 /// A dup target bash lexed as a number.

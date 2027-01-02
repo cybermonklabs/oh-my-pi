@@ -1201,7 +1201,7 @@ fn substring_offsets_keep_conditional_operators() {
 
 #[test]
 fn conditional_command_spans_run_through_the_closing_brackets() {
-	// `$BASH_COMMAND` is the source text of the command's span.
+	// The span runs through `]]`: a command's span is its source text.
 	let src = b"[[ -n $unset ]] && x\n";
 	let prog = parse_all(src, Features::NONE).expect("parses");
 	let span = first_of(prog.commands[0].list()).span();
