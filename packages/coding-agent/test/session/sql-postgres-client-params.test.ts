@@ -2,18 +2,23 @@
  * The SQL session store's PostgreSQL client opens through postgres.js, which sends every URL parameter it does not
  * read itself to the server as a startup parameter. Bun's SQL, the store's client before it, read some of those on
  * the client: `sslpassword` (the client key's passphrase, a secret a server can log), `socket`, `tls`, the libpq
- * client keywords. The client refuses each one before it opens a connection, naming it and never its value. The
- * names come from the Bun and the postgres.js this test runs on, so a later version of either changes them:
+ * client keywords. The client refuses each one that names no server setting before it opens a connection, naming it
+ * and never its value; a name that is also a server setting (`tcp_user_timeout`) reaches the server, as it did with
+ * release 6. The names come from the Bun, the postgres.js and the PostgreSQL this test runs on, so a later version of
+ * any of them changes them:
  *
  * - Bun exposes no list of the names it reads, so every word in the source of the module that reads a PostgreSQL
  *   URL's parameters (found by the frame of Bun's own URL-parameter error, read from the running executable) is a
  *   candidate, and Bun's SQL itself says which candidates it keeps off the server: a name it takes as an option, or
  *   whose value it refuses, is not among the startup parameters of the client it makes.
  * - postgres.js says which of those it would send: a name it does not read is in its parsed `connection`.
+ * - PostgreSQL says which of those are its settings: their names are in `pg_settings`, compared in lower case as the
+ *   server compares them.
  *
  * `path` stays: the client opens it as the server's unix socket, a socket file or, as Bun's SQL did, the directory
  * that holds `.s.PGSQL.<port>`. A fake server on a unix socket needs no database; the rows on a real PostgreSQL run
- * where `OMP_TEST_SQL_POSTGRES_URL` names a server whose unix socket directory is on this machine.
+ * where `OMP_TEST_SQL_POSTGRES_URL` names a server (for the unix socket rows, one whose socket directory is on this
+ * machine).
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -119,10 +124,22 @@ async function localSocketOf(url: string | undefined): Promise<{ dir: string; po
 	}
 }
 
+/** The names of the settings of the server `url` names, in lower case. */
+async function serverSettingsOf(url: string | undefined): Promise<Set<string> | undefined> {
+	if (!url) return undefined;
+	const sql = postgres(url, { max: 1, onnotice: () => {} });
+	try {
+		const rows = await sql<{ name: string }[]>`SELECT name FROM pg_settings`;
+		return new Set(rows.map(({ name }) => name.toLowerCase()));
+	} finally {
+		await sql.end();
+	}
+}
+
 const STORE_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
-const serverSocket = STORE_URL
-	? await localSocketOf(process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? STORE_URL)
-	: undefined;
+const ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? STORE_URL;
+const serverSocket = STORE_URL ? await localSocketOf(ADMIN_URL) : undefined;
+const serverSettings = STORE_URL ? await serverSettingsOf(ADMIN_URL) : undefined;
 
 describe("the SQL session store's PostgreSQL client and the URL's client parameters", () => {
 	const cleanup: Array<() => Promise<void> | void> = [];
@@ -130,29 +147,63 @@ describe("the SQL session store's PostgreSQL client and the URL's client paramet
 		for (const step of cleanup.splice(0).reverse()) await step();
 	});
 
-	it("refuses every parameter Bun's SQL kept on the client that postgres.js would send, naming it and not its value", async () => {
-		const candidates = await bunUrlReaderWords();
-		const expected = candidates.filter(
-			name => name.toLowerCase() !== "path" && bunKeepsOnClient(name) && postgresSends(name),
-		);
-		const refused: string[] = [];
-		const unnamedOrShown: string[] = [];
-		for (const name of candidates) {
-			const refusal = await refusalOf(urlWith(name, SECRET));
-			if (!refusal) continue;
-			refused.push(name);
-			if (!refusal.message.includes(JSON.stringify(name)) || shows(refusal, SECRET)) unnamedOrShown.push(name);
-		}
-		expect({
-			expected: expected.includes("sslpassword") && expected.includes("socket"),
-			refused,
-			unnamedOrShown,
-		}).toEqual({
-			expected: true,
-			refused: expected,
-			unnamedOrShown: [],
-		});
-	});
+	it.skipIf(!serverSettings)(
+		"refuses every parameter Bun's SQL kept on the client that postgres.js would send and the server has no setting of, naming it and not its value",
+		async () => {
+			const settings = serverSettings as Set<string>;
+			const candidates = await bunUrlReaderWords();
+			const expected = candidates.filter(
+				name =>
+					name.toLowerCase() !== "path" &&
+					!settings.has(name.toLowerCase()) &&
+					bunKeepsOnClient(name) &&
+					postgresSends(name),
+			);
+			const kept = candidates.filter(
+				name => settings.has(name.toLowerCase()) && bunKeepsOnClient(name) && postgresSends(name),
+			);
+			const refused: string[] = [];
+			const unnamedOrShown: string[] = [];
+			for (const name of candidates) {
+				const refusal = await refusalOf(urlWith(name, SECRET));
+				if (!refusal) continue;
+				refused.push(name);
+				if (!refusal.message.includes(JSON.stringify(name)) || shows(refusal, SECRET)) unnamedOrShown.push(name);
+			}
+			expect({
+				expected: expected.includes("sslpassword") && expected.includes("socket"),
+				kept: kept.includes("tcp_user_timeout"),
+				refused,
+				unnamedOrShown,
+			}).toEqual({
+				expected: true,
+				kept: true,
+				refused: expected,
+				unnamedOrShown: [],
+			});
+		},
+	);
+
+	it.skipIf(!STORE_URL || !!process.env.OMP_TEST_SQL_POSTGRES_POOLER)(
+		"sends tcp_user_timeout, a server setting, to the server over TCP, in any case",
+		async () => {
+			const settings: Record<string, string | undefined> = {};
+			for (const name of ["tcp_user_timeout", "TCP_USER_TIMEOUT"]) {
+				const url = new URL(STORE_URL as string);
+				url.searchParams.set(name, "12000");
+				const client = new PostgresStoreClient(url.href, { max: 1, idleTimeoutSeconds: 1 });
+				try {
+					const [row] = (await client.unsafe(
+						"SELECT current_setting('tcp_user_timeout') AS timeout",
+					)) as unknown as Array<{ timeout: string }>;
+					settings[name] = row?.timeout;
+				} finally {
+					await client.end();
+				}
+			}
+			expect(settings).toEqual({ tcp_user_timeout: "12000", TCP_USER_TIMEOUT: "12000" });
+		},
+	);
 
 	it("refuses sslpassword and socket before any connection, with the passphrase in no error, cause, stack or log", async () => {
 		const dir = await TempDir.create("@omp-pg-params-");

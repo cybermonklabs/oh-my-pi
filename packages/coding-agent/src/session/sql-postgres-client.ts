@@ -111,15 +111,18 @@ export function directTlsRefusal(url: string, env: NodeJS.ProcessEnv = process.e
 
 /**
  * The URL parameters Bun's SQL 1.5.0 reads on the client for a PostgreSQL URL
- * (internal `sql/options` `readUrlQuery`, names compared in lower case): it
- * sends none of them to the server. `sslpassword` is the client key's
- * passphrase.
+ * (internal `sql/options` `readUrlQuery`, names compared in lower case) that
+ * name no PostgreSQL server setting. Bun sent none of them to the server;
+ * postgres.js sends each it does not read itself as a startup parameter,
+ * which the server cannot take, and `sslpassword`, the client key's
+ * passphrase, it can log. Bun's three names that are also server settings
+ * (`port`, `ssl`, `tcp_user_timeout`) are not here: the server reads them as
+ * its own setting, as it did from release 6.
  */
-const BUN_CLIENT_PARAMETERS: readonly string[] = [
+const CLIENT_ONLY_PARAMETERS: readonly string[] = [
 	"sslmode",
 	"ssl-mode",
 	"ssl_mode",
-	"ssl",
 	"tls",
 	"path",
 	"socket",
@@ -131,7 +134,6 @@ const BUN_CLIENT_PARAMETERS: readonly string[] = [
 	"foundrows",
 	"channel_binding",
 	"host",
-	"port",
 	"user",
 	"password",
 	"dbname",
@@ -143,7 +145,6 @@ const BUN_CLIENT_PARAMETERS: readonly string[] = [
 	"keepalives_idle",
 	"keepalives_interval",
 	"keepalives_count",
-	"tcp_user_timeout",
 	"target_session_attrs",
 	"load_balance_hosts",
 	"fallback_application_name",
@@ -156,12 +157,13 @@ const BUN_CLIENT_PARAMETERS: readonly string[] = [
  * Why a client whose startup parameters are `sent` (postgres.js's
  * `options.connection`: every URL parameter postgres.js does not read
  * itself) may not open, or `undefined`: some of them are parameters Bun's SQL
- * read on the client ({@link BUN_CLIENT_PARAMETERS}, in any case), which
- * postgres.js would send to the server. The reason names them, never their
- * values: `sslpassword`'s is a secret.
+ * read on the client that name no server setting
+ * ({@link CLIENT_ONLY_PARAMETERS}, in any case), which postgres.js would
+ * send to the server. The reason names them, never their values:
+ * `sslpassword`'s is a secret.
  */
 function clientParameterRefusal(sent: object): string | undefined {
-	const names = Object.keys(sent).filter(name => BUN_CLIENT_PARAMETERS.includes(name.toLowerCase()));
+	const names = Object.keys(sent).filter(name => CLIENT_ONLY_PARAMETERS.includes(name.toLowerCase()));
 	if (names.length === 0) return undefined;
 	const listed = names.map(name => JSON.stringify(name)).join(", ");
 	if (names.length === 1) {
