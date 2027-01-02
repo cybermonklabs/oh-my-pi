@@ -4,6 +4,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
+import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { spillCopyFilter, SPILL_RECORD } from "../session/spill-record";
 import {
 	buildDirectoryResource,
@@ -359,7 +360,13 @@ type ResolvedLocalTarget =
  * local root. Does NOT read or decode file contents — callers decide how to
  * consume the resolved path.
  */
+async function awaitLocalRootCopied(opts: LocalProtocolOptions): Promise<void> {
+	const artifactsDir = opts.getArtifactsDir?.();
+	if (artifactsDir) await awaitSessionArtifactsCopied(`${artifactsDir}.jsonl`);
+}
+
 async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
+	await awaitLocalRootCopied(opts);
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	await fs.mkdir(localRoot, { recursive: true });
 
@@ -535,6 +542,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		if (!opts) {
 			throw new Error("No session - local:// unavailable");
 		}
+		await awaitLocalRootCopied(opts);
 		return locateLocalTarget(url, opts, options?.create === true);
 	}
 
