@@ -1,8 +1,10 @@
 // A model list at its vendor's own address that is redirected to another origin carries none of the
 // request's headers there: Bun's own fetch drops only `authorization` at another origin and forwards
-// the Anthropic key header (`x-api-key`). A list at a redirected endpoint (a configured gateway) is
-// covered in endpoint-list-headers.test.ts. Two real local servers on different ports, through Bun's
-// own fetch; the first answers for the vendor's address.
+// the Anthropic key header (`x-api-key`). A 301, 302 or 303 of a POST goes on as a GET without its
+// body, as in Bun's own fetch, and a 307 or 308 of a request with a body to another origin ends the
+// list, so the key in Devin's list body stays behind too. A list at a redirected endpoint (a
+// configured gateway) is covered in endpoint-list-headers.test.ts. Two real local servers on
+// different ports, through Bun's own fetch; the first answers for the vendor's address.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -14,12 +16,16 @@ import { Snowflake } from "@oh-my-pi/pi-utils";
 
 const KEY_FIELD = "api" + "Key";
 const KEY = "sk-ant-api03-redirect-boundary";
+const DEVIN_KEY = "sk-ws-redirect-boundary";
 const LIST = { data: [{ id: "claude-redirect-boundary", type: "model" }], has_more: false };
 const VENDOR_HOST = "api.anthropic.com";
 
 interface Arrival {
 	path: string;
+	method: string;
 	apiKey: string | null;
+	/** Whether the body holds the Devin key. */
+	bodyKey: boolean;
 }
 
 interface ListServer {
@@ -43,15 +49,21 @@ afterEach(async () => {
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** A server on its own loopback port that records each request's headers and answers with `answer`. */
+/** A server on its own loopback port that records each request and answers with `answer`. */
 function listServer(answer: (url: URL) => Response): ListServer {
 	const arrivals: Arrival[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		fetch(request) {
+		async fetch(request) {
 			const url = new URL(request.url);
-			arrivals.push({ path: url.pathname, apiKey: request.headers.get("x-api-key") });
+			const body = await request.text();
+			arrivals.push({
+				path: url.pathname,
+				method: request.method,
+				apiKey: request.headers.get("x-api-key"),
+				bodyKey: body.includes(DEVIN_KEY),
+			});
 			return answer(url);
 		},
 	});
@@ -148,4 +160,57 @@ test("a redirect back to the first origin after another origin carries no key he
 	expect(second.arrivals.map(arrival => arrival.apiKey)).toEqual(second.arrivals.map(() => null));
 	expect(back.length).toBeGreaterThan(0);
 	expect(back.map(arrival => arrival.apiKey)).toEqual(back.map(() => null));
+});
+
+/** Lists the Devin models at `baseUrl`, whose list POSTs its key in the body. */
+function listDevin(baseUrl: string): Promise<void> {
+	return listProvider("devin", { baseUrl, [KEY_FIELD]: DEVIN_KEY }, loopbackFetch());
+}
+
+test.each([301, 302, 303])(
+	"a %d redirect of the Devin model list to another origin goes on as a GET without the key in its body",
+	async status => {
+		const second = listServer(() => new Response("not found", { status: 404 }));
+		const first = listServer(
+			url => new Response(null, { status, headers: { location: `${second.origin}${url.pathname}${url.search}` } }),
+		);
+		await listDevin(first.origin);
+		// Controls: the list POSTed the key to the first origin, and the redirect reached the second.
+		expect(first.arrivals[0]?.method).toBe("POST");
+		expect(first.arrivals[0]?.bodyKey).toBe(true);
+		expect(second.arrivals.length).toBeGreaterThan(0);
+		expect(second.arrivals.map(({ method, bodyKey }) => ({ method, bodyKey }))).toEqual(
+			second.arrivals.map(() => ({ method: "GET", bodyKey: false })),
+		);
+	},
+);
+
+test.each([307, 308])(
+	"a %d redirect of the Devin model list to another origin is not followed, so its body never goes there",
+	async status => {
+		const second = listServer(() => new Response("not found", { status: 404 }));
+		const first = listServer(
+			url => new Response(null, { status, headers: { location: `${second.origin}${url.pathname}${url.search}` } }),
+		);
+		await listDevin(first.origin);
+		// Control: the list POSTed the key to the first origin, which redirected it.
+		expect(first.arrivals[0]?.method).toBe("POST");
+		expect(first.arrivals[0]?.bodyKey).toBe(true);
+		expect(second.arrivals).toEqual([]);
+	},
+);
+
+test("a 307 redirect of the Devin model list within its origin goes on as a POST with its body", async () => {
+	const only = listServer(url =>
+		url.pathname.startsWith("/moved/")
+			? new Response("not found", { status: 404 })
+			: new Response(null, { status: 307, headers: { location: `/moved${url.pathname}${url.search}` } }),
+	);
+	await listDevin(only.origin);
+	const moved = only.arrivals.filter(arrival => arrival.path.startsWith("/moved/"));
+	expect(only.arrivals[0]?.bodyKey).toBe(true);
+	expect(moved.length).toBeGreaterThan(0);
+	expect(moved.map(({ method, bodyKey }) => ({ method, bodyKey }))).toEqual(
+		moved.map(() => ({ method: "POST", bodyKey: true })),
+	);
 });
