@@ -58,8 +58,9 @@ async function relayRefusals(pi: ExtensionAPI): Promise<Marks> {
 }
 
 /**
- * An extension that records its factory-time marks and the marks and relay answers of each `/bridge-check`. It leaves
- * out `/guided-goal`, whose relay, where it runs, starts a model turn the CLI cannot answer offline.
+ * An extension that records its factory-time marks, the marks its `pi.events` listener reads for an event its factory
+ * emits, and the marks and relay answers of each `/bridge-check`. It leaves out `/guided-goal`, whose relay, where it
+ * runs, starts a model turn the CLI cannot answer offline.
  */
 const BRIDGE_EXTENSION = `
 import * as fs from "node:fs";
@@ -72,6 +73,11 @@ const marks = () => Object.fromEntries(
 const record = value => fs.appendFileSync(path.join(process.cwd(), "bridge-results.jsonl"), JSON.stringify(value) + "\\n");
 export default function bridge(pi) {
 	record({ at: "factory", listed: marks() });
+	const token = crypto.randomUUID();
+	pi.events.on("bridge-ready", data => {
+		if (data === token) record({ at: "listener", listed: marks() });
+	});
+	pi.events.emit("bridge-ready", token);
 	pi.registerCommand("bridge-check", {
 		handler: async () => {
 			const listed = marks();
@@ -86,7 +92,7 @@ export default function bridge(pi) {
 `;
 
 interface BridgeRecord {
-	at: "factory" | "command";
+	at: "factory" | "listener" | "command";
 	listed: Marks;
 	refused?: Marks;
 }
@@ -180,7 +186,7 @@ async function driveRpc(
 
 describe("listUserInputBuiltinCommands in `omp --mode rpc`", () => {
 	it.each([false, true])(
-		"gives the extension's factory, before and after new_session and /reload, the marks its relay answers by (--no-ui: %p)",
+		"gives the extension's factory and its pi.events listener, before and after new_session and /reload, the marks its relay answers by (--no-ui: %p)",
 		async headless => {
 			await using temp = await TempDir.create("send-user-input-host-scope-rpc-");
 			const count = (records: BridgeRecord[], at: BridgeRecord["at"]) =>
@@ -203,8 +209,12 @@ describe("listUserInputBuiltinCommands in `omp --mode rpc`", () => {
 			expect(relay).toMatchObject({ loop: true, plan: headless, live: false });
 			expect(checks.map(record => [record.listed, record.refused])).toEqual(checks.map(() => [relay, relay]));
 			const factoryReads = records.filter(record => record.at === "factory");
+			const listenerReads = records.filter(record => record.at === "listener");
 			expect(factoryReads.length).toBeGreaterThan(1);
-			expect(factoryReads.map(record => record.listed)).toEqual(factoryReads.map(() => relay));
+			expect(listenerReads.length).toBe(factoryReads.length);
+			expect([...factoryReads, ...listenerReads].map(record => record.listed)).toEqual(
+				[...factoryReads, ...listenerReads].map(() => relay),
+			);
 		},
 		60_000,
 	);

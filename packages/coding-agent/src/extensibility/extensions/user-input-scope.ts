@@ -38,6 +38,11 @@ export function setUserInputRelayHooks(runtime: object, relayHooks: UserInputRel
 	scopeOf(runtime).relayHooks = relayHooks;
 }
 
+/** Give `runtime`, which binds extensions for the session of runtime `owner`, that session's scope. */
+export function shareUserInputScope(owner: object, runtime: object): void {
+	scopes.set(runtime, scopeOf(owner));
+}
+
 /** Run `fn`, extension code of the session of `runtime`, in that session's scope. */
 export function runInUserInputScope<T>(runtime: object, fn: () => T): T {
 	return activeScope.run(scopeOf(runtime), fn);

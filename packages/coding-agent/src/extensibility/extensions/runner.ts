@@ -1427,13 +1427,13 @@ export class ExtensionRunner {
 						yield {
 							handler: async req => {
 								if (runner.#suspendedExtensions.has(ext)) return false;
-								return handler(req, context());
+								return runner.runScoped(() => handler(req, context()));
 							},
 							checkLocks:
 								checkLocks &&
 								(async dst => {
 									if (runner.#suspendedExtensions.has(ext)) throw new Error("The extension is suspended");
-									return checkLocks.call(handler, dst, context());
+									return runner.runScoped(() => checkLocks.call(handler, dst, context()));
 								}),
 							extensionPath: ext.path,
 						};

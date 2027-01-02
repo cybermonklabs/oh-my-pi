@@ -66,6 +66,13 @@ interface Harness {
 	mock: MockModel;
 	/** Each built-in's `terminalOnly` mark as the extension's factory read it. */
 	factoryMarks: Map<string, boolean>;
+	/** The bus the bridge extension's `pi.events` uses. */
+	eventBus: EventBus;
+	/**
+	 * One entry per `host-event` the bridge extension's `pi.events` listener received: the marks it read, and the
+	 * answer `pi.sendUserInput` gave the event's text.
+	 */
+	eventReads: Promise<{ listed: Map<string, boolean>; result: SendUserInputResult }>[];
 }
 
 /** Each built-in's `terminalOnly` mark from `listUserInputBuiltinCommands()`, by name. */
@@ -112,7 +119,7 @@ function userTurns(started: AgentMessage[]): AgentMessage[] {
 describe("pi.sendUserInput", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
+	const sessions: AgentSession[] = [];
 	let tempDir: string | undefined;
 
 	beforeEach(async () => {
@@ -122,8 +129,7 @@ describe("pi.sendUserInput", () => {
 	});
 
 	afterEach(async () => {
-		await session?.dispose();
-		session = undefined;
+		for (const open of sessions.splice(0)) await open.dispose();
 		authStorage.close();
 		if (tempDir) await removeWithRetries(tempDir);
 		tempDir = undefined;
@@ -146,6 +152,8 @@ describe("pi.sendUserInput", () => {
 		responses?: MockResponse[];
 		/** The relay host `initializeExtensions` gets, for the default host. */
 		slashCommandHost?: (session: AgentSession) => SlashCommandHost;
+		/** The bus the bridge extension's `pi.events` uses; its own by default. */
+		eventBus?: EventBus;
 	}): Promise<Harness> {
 		const manager = SessionManager.inMemory();
 		const runtime = new ExtensionRuntime();
@@ -156,6 +164,8 @@ describe("pi.sendUserInput", () => {
 		const invoking: Promise<unknown>[] = [];
 		let api: ExtensionAPI | undefined;
 		let factoryMarks: Map<string, boolean> | undefined;
+		const eventBus = options?.eventBus ?? new EventBus();
+		const eventReads: Harness["eventReads"] = [];
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				api = pi;
@@ -180,9 +190,14 @@ describe("pi.sendUserInput", () => {
 				}
 				const onInput = options?.onInput;
 				if (onInput) pi.on("input", event => onInput(event));
+				pi.events.on("host-event", data => {
+					eventReads.push(
+						(async () => ({ listed: builtinMarks(), result: await pi.sendUserInput(String(data)) }))(),
+					);
+				});
 			},
 			manager.getCwd(),
-			new EventBus(),
+			eventBus,
 			runtime,
 			"bridge",
 		);
@@ -216,7 +231,7 @@ describe("pi.sendUserInput", () => {
 			skillsSettings: { enableSkillCommands: true },
 			promptTemplates: options?.promptTemplates,
 		});
-		session = created;
+		sessions.push(created);
 
 		if (options?.host === "unwired") {
 			runner.initialize(
@@ -282,7 +297,20 @@ describe("pi.sendUserInput", () => {
 						: {}),
 			});
 		}
-		return { api, session: created, manager, started, deployRuns, statuses, reports, invoking, mock, factoryMarks };
+		return {
+			api,
+			session: created,
+			manager,
+			started,
+			deployRuns,
+			statuses,
+			reports,
+			invoking,
+			mock,
+			factoryMarks,
+			eventBus,
+			eventReads,
+		};
 	}
 
 	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
@@ -569,6 +597,73 @@ describe("pi.sendUserInput", () => {
 		expect(await api.sendUserInput(options.text)).toEqual(options.answer);
 		expect(await api.sendUserInput(other)).toEqual({ handled: "terminal-only" });
 		await session.waitForIdle();
+	});
+
+	it("lists /plan runnable in a pi.events listener that a host event outside extension code calls, as its relay runs it", async () => {
+		const { eventBus, eventReads } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+
+		eventBus.emit("host-event", "/plan off");
+		const [read] = await Promise.all(eventReads);
+
+		expect([read?.listed.get("plan"), read?.result.handled]).toEqual([false, "command"]);
+	});
+
+	it("gives each session's pi.events listener its own session's marks when another session's extension emits", async () => {
+		const eventBus = new EventBus();
+		const planning = await start({
+			eventBus,
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+		const printing = await start({ eventBus, host: "print" });
+
+		printing.session.extensionRunner!.runScoped(() => eventBus.emit("host-event", "/plan off"));
+		planning.session.extensionRunner!.runScoped(() => eventBus.emit("host-event", "/plan off"));
+		const plan = async (reads: Harness["eventReads"]) =>
+			(await Promise.all(reads)).map(read => [read.listed.get("plan"), read.result.handled]);
+
+		expect(await plan(planning.eventReads)).toEqual([
+			[false, "command"],
+			[false, "command"],
+		]);
+		expect(await plan(printing.eventReads)).toEqual([
+			[true, "terminal-only"],
+			[true, "terminal-only"],
+		]);
+	});
+
+	it("lists /plan runnable in a pi.events presence watcher that a listener outside extension code wakes", async () => {
+		const { api, eventBus } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+		const seen: Array<boolean | undefined> = [];
+		api.events.watchListeners("host-presence", () => {
+			seen.push(builtinMarks().get("plan"));
+		});
+
+		eventBus.on("host-presence", () => {})();
+
+		expect(seen).toEqual([false, false]);
+	});
+
+	it("keeps the session's marks in callbacks its extension code schedules and in work after an await", async () => {
+		const { session } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+		const plan = () => builtinMarks().get("plan");
+
+		const later = await session.extensionRunner!.runScoped(async () => {
+			const immediate = Promise.withResolvers<boolean | undefined>();
+			const microtask = Promise.withResolvers<boolean | undefined>();
+			globalThis.setImmediate(() => immediate.resolve(plan()));
+			queueMicrotask(() => microtask.resolve(plan()));
+			const scheduled = await Promise.all([immediate.promise, microtask.promise]);
+			await setImmediate();
+			return [...scheduled, plan()];
+		});
+
+		expect([later, plan()]).toEqual([[false, false, false], true]);
 	});
 
 	it("sends slash text that names no command to the model, as typed input does", async () => {
