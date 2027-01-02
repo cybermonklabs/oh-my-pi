@@ -38,6 +38,7 @@ use crate::bash::{
 			zsh_mod_pcre, zsh_mod_regex, zsh_module,
 		},
 		exec::{self, Flow, expanding},
+		expand::Stop,
 		probe::{self, absolute},
 		proc::{PendingWrite, Probe, ProbeResult, Slot, Vproc},
 		xtrace,
@@ -849,26 +850,33 @@ fn eval_primary(
 				park(vp, sc);
 				return Flow::Block(key);
 			},
-			// An arithmetic operand's math function: its call runs above,
-			// then the primary replays.
-			Err(Need::Sub(crate::bash::vm::expand::Stop::MathCall(call))) => {
-				let fi = vp.frames.len() - 1;
-				let flow = crate::bash::vm::command::start_math_call(
-					k,
-					vp,
-					cx,
-					&mut sc,
-					Slot::Builtin,
-					&call,
-					line,
-				);
-				vp.frames[fi].scratch = Some(sc);
-				return flow;
+			// An arithmetic operand's math function, file-system answer (a
+			// `$commands` read that fills the command table) or wait: it runs,
+			// or is asked for, as for a builtin, then the primary replays.
+			Err(Need::Sub(stop @ (Stop::MathCall(_) | Stop::Probe(_) | Stop::Wait(_)))) => {
+				if let Some(flow) =
+					crate::bash::vm::command::builtin_zsh_stop(k, vp, cx, sc, line, stop)
+				{
+					return flow;
+				}
 			},
-			// The operands are expanded: nothing left to substitute.
-			Err(Need::Sub(_)) => {
+			// A command substitution in the text an operand's value gives the
+			// primary (arithmetic, a subscript), or a hook function call
+			// (`zsh_directory_name`), is not started: the operands' expansion,
+			// which runs first again on each replay, would take its output as
+			// its own. It is reported, never a silent end of the shell.
+			Err(Need::Sub(Stop::Sub { .. } | Stop::ZshSub { .. })) => {
+				report(k, cx, vp, line, chunks);
 				park(vp, sc);
+				let what =
+					"a command substitution in a `[[ ]]` operand's arithmetic or subscript".into();
+				k.diag(cx, vp, line, Diag::Unsupported { what });
 				return Flow::Discard(1);
+			},
+			Err(Need::Sub(stop)) => {
+				report(k, cx, vp, line, chunks);
+				park(vp, sc);
+				return exec::stop_flow(k, vp, cx, line, stop);
 			},
 		}
 	}
