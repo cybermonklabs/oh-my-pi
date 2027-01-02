@@ -60,9 +60,36 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 74;
 
 const MAGIC: [u8; 4] = *b"OBF1";
+
+/// The head of a unit blob ([`unit_blob`]): this magic, then the
+/// [`IR_VERSION`] the unit was lowered under (`u32`, little-endian). Frames
+/// name units by id, so a change to this head raises [`FRAMES_VERSION`].
+const UNIT_MAGIC: [u8; 4] = *b"OBU1";
+
+/// `unit`'s blob ([`BlobSlot::Unit`]) appended to `buf`: [`UNIT_MAGIC`],
+/// this engine's [`IR_VERSION`], then the unit. [`load_unit`] serves a blob
+/// only when the version is its own.
+pub(crate) fn unit_blob(unit: &Unit, mut buf: Vec<u8>) -> postcard::Result<Vec<u8>> {
+	buf.extend_from_slice(&UNIT_MAGIC);
+	buf.extend_from_slice(&IR_VERSION.to_le_bytes());
+	postcard::to_extend(unit, buf)
+}
+
+/// Whether `store`'s blob for unit `id` is one a load from the store runs
+/// ([`load_unit`] without the engine's cache: the head, the id, the decode
+/// and the checks). An engine holds units for every store it serves, so a
+/// unit it holds says nothing of this store's blob.
+///
+/// # Errors
+/// [`StoreError`] when the blob cannot be read.
+pub(crate) fn stored_unit_runs(store: &mut dyn StateStore, id: UnitId) -> Result<bool, StoreError> {
+	Ok(store
+		.get_blob(BlobSlot::Unit(id))?
+		.is_some_and(|bytes| decode_unit(&bytes, id, false).is_ok()))
+}
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -614,7 +641,7 @@ impl Shell {
 			if !self.k.written.contains(&id)
 				&& let Some(unit) = self.k.engine.cached(&id)
 			{
-				let bytes = postcard::to_stdvec(&*unit).map_err(ExtError::Encode)?;
+				let bytes = unit_blob(&unit, Vec::new()).map_err(ExtError::Encode)?;
 				cx.store.put_blob(BlobSlot::Unit(id), &bytes)?;
 				self.k.note_written(id);
 				report.units_written += 1;
@@ -626,11 +653,14 @@ impl Shell {
 		for (p, diff) in self.procs.iter_mut().zip(&mut diffs) {
 			let mut frames = Vec::with_capacity(p.frames.len());
 			for f in &mut p.frames {
+				// Marked written once the write succeeded: a retry after a
+				// failed write writes the blob again.
 				if let Some(unit) = &f.unit
-					&& self.k.note_written(unit.id)
+					&& !self.k.written.contains(&unit.id)
 				{
-					let bytes = postcard::to_stdvec(&**unit).map_err(ExtError::Encode)?;
+					let bytes = unit_blob(unit, Vec::new()).map_err(ExtError::Encode)?;
 					cx.store.put_blob(BlobSlot::Unit(unit.id), &bytes)?;
+					self.k.note_written(unit.id);
 					report.units_written += 1;
 				}
 				let scratch = f
@@ -693,9 +723,10 @@ impl Shell {
 			runs.extend(p.runs.iter().map(|r| r.id));
 			let command = match &p.command {
 				Some((unit, node)) => {
-					if self.k.note_written(unit.id) {
-						let bytes = postcard::to_stdvec(&**unit).map_err(ExtError::Encode)?;
+					if !self.k.written.contains(&unit.id) {
+						let bytes = unit_blob(unit, Vec::new()).map_err(ExtError::Encode)?;
 						cx.store.put_blob(BlobSlot::Unit(unit.id), &bytes)?;
+						self.k.note_written(unit.id);
 						report.units_written += 1;
 					}
 					Some((unit.id, *node))
@@ -813,9 +844,15 @@ impl Shell {
 	/// [`RestoreError::Incompatible`] for frames of another IR version or
 	/// engine build (retry with `drop_frames`), [`RestoreError::Corrupt`] /
 	/// [`RestoreError::InvalidUnit`] for undecodable or inconsistent blobs,
-	/// [`RestoreError::MissingUnit`], [`RestoreError::VpidBase`] for a vpid
-	/// base an OS pid can take, [`RestoreError::VpidBaseAtCeiling`] for one
-	/// that leaves no vpid for a child, [`RestoreError::Store`].
+	/// [`RestoreError::StaleUnit`] / [`RestoreError::UnversionedUnit`] for a
+	/// unit the frames reference whose blob names another IR version or none,
+	/// when the restore loads the unit from it (retry with `drop_frames`; a
+	/// unit `engine` holds runs from the engine, and the restore reads its
+	/// blob only to decide whether the next write-out writes it again),
+	/// [`RestoreError::MissingUnit`],
+	/// [`RestoreError::VpidBase`] for a vpid base an OS pid can take,
+	/// [`RestoreError::VpidBaseAtCeiling`] for one that leaves no vpid for a
+	/// child, [`RestoreError::Store`].
 	pub fn restore(
 		engine: &Arc<Engine>,
 		cx: &mut Cx<'_>,
@@ -1030,6 +1067,8 @@ impl Shell {
 		// it changed from it.
 		let base = cx.store.snapshot()?;
 		let mut procs = Vec::with_capacity(img.procs.len());
+		// Each unit restored once ([`restore_unit`]).
+		let mut units = HashMap::new();
 		for p in img.procs {
 			let vpid = p.vpid;
 			let mut fds = FdTable::default();
@@ -1107,13 +1146,7 @@ impl Shell {
 			vp.command_name = p.command_name;
 			vp.trap_saved = p.trap_saved;
 			if let Some((id, node)) = p.command {
-				let unit = load_unit(
-					engine,
-					cx.store,
-					id,
-					k.mask.contains(crate::bash::event::EventKind::UnitCompiled),
-				)?;
-				k.note_written(unit.id);
+				let unit = restore_unit(k, engine, cx.store, id, &mut units)?;
 				vp.command = Some((unit, node));
 			}
 			// Waits on engine objects whose wake-ups were restored (child
@@ -1159,13 +1192,7 @@ impl Shell {
 			for f in p.frames {
 				let unit = match f.unit {
 					Some(id) => {
-						let unit = load_unit(
-							engine,
-							cx.store,
-							id,
-							k.mask.contains(crate::bash::event::EventKind::UnitCompiled),
-						)?;
-						k.note_written(unit.id);
+						let unit = restore_unit(k, engine, cx.store, id, &mut units)?;
 						let in_range = |pc: u32| (pc as usize) < unit.ops.len();
 						if !in_range(f.pc)
 							|| !f.loops.iter().all(|l| in_range(l.exit) && in_range(l.cont))
@@ -1446,6 +1473,31 @@ fn parse_misc<T: std::str::FromStr>(
 		.and_then(|v| v.parse().ok()))
 }
 
+/// Unit `id` for a restore, found once per restore (`units` keeps each
+/// unit found): from the engine's cache, else from this store's blob
+/// ([`load_unit_read`]). Marked written for this store when it was read
+/// from it, or when the engine held it and this store's blob runs
+/// ([`stored_unit_runs`], which reads that blob); the next write-out writes
+/// the others again.
+fn restore_unit(
+	k: &mut Kernel,
+	engine: &Engine,
+	store: &mut dyn StateStore,
+	id: UnitId,
+	units: &mut HashMap<UnitId, Arc<Unit>>,
+) -> Result<Arc<Unit>, RestoreError> {
+	if let Some(unit) = units.get(&id) {
+		return Ok(Arc::clone(unit));
+	}
+	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
+	let (unit, stored) = load_unit_read(engine, store, id, observed)?;
+	if stored || (!k.written.contains(&id) && stored_unit_runs(store, id)?) {
+		k.note_written(id);
+	}
+	units.insert(id, Arc::clone(&unit));
+	Ok(unit)
+}
+
 /// A unit by id: the engine cache, else the store's blob (validated).
 /// Restore and calls of functions defined before a restore use it.
 pub fn load_unit(
@@ -1454,25 +1506,68 @@ pub fn load_unit(
 	id: UnitId,
 	observed: bool,
 ) -> Result<Arc<Unit>, RestoreError> {
+	load_unit_read(engine, store, id, observed).map(|(unit, _)| unit)
+}
+
+/// [`load_unit`], and whether the unit was read from `store` (`false`: the
+/// engine held it, maybe for another store, and `store`'s blob was not
+/// read).
+pub(crate) fn load_unit_read(
+	engine: &Engine,
+	store: &mut dyn StateStore,
+	id: UnitId,
+	observed: bool,
+) -> Result<(Arc<Unit>, bool), RestoreError> {
 	if let Some(unit) = engine.cached(&id) {
-		return Ok(unit);
+		return Ok((unit, false));
 	}
 	let bytes = store
 		.get_blob(BlobSlot::Unit(id))?
 		.ok_or(RestoreError::MissingUnit { unit: id })?;
-	let unit: Unit = postcard::from_bytes(&bytes)
+	Ok((engine.intern(decode_unit(&bytes, id, observed)?), true))
+}
+
+/// Unit `id` from its blob `bytes`, validated, a deferred body lowered.
+fn decode_unit(bytes: &[u8], id: UnitId, observed: bool) -> Result<Unit, RestoreError> {
+	let unit = read_unit(bytes, id)?;
+	if unit.deferred.is_some() {
+		materialize(&unit, observed)
+			.filter(valid)
+			.ok_or(RestoreError::InvalidUnit { unit: id })
+	} else {
+		Ok(unit)
+	}
+}
+
+/// Unit `id` from its blob `bytes` as stored (a deferred body not lowered),
+/// validated.
+fn read_unit(bytes: &[u8], id: UnitId) -> Result<Unit, RestoreError> {
+	// A unit another IR version lowered is never run, whatever it decodes
+	// to (its id keeps that version's hash): a function's caller lowers it
+	// again from its text. A blob whose first bytes are not the head names
+	// no version (an engine wrote it before blobs carried one, or it is
+	// damaged): the same.
+	let body = match bytes.split_first_chunk::<8>() {
+		Some((&[m0, m1, m2, m3, v0, v1, v2, v3], body)) if [m0, m1, m2, m3] == UNIT_MAGIC => {
+			let ir = u32::from_le_bytes([v0, v1, v2, v3]);
+			if ir != IR_VERSION {
+				return Err(RestoreError::StaleUnit { unit: id, found: ir });
+			}
+			body
+		},
+		_ => return Err(RestoreError::UnversionedUnit { unit: id }),
+	};
+	// The unit's first field is its id, 32 raw bytes: a blob under another
+	// id is refused before it is decoded.
+	if body.get(..32) != Some(&id.0[..]) {
+		return Err(RestoreError::InvalidUnit { unit: id });
+	}
+	let unit: Unit = postcard::from_bytes(body)
 		.map_err(|source| RestoreError::CorruptUnit { unit: id, source })?;
 	if unit.id != id || !valid(&unit) {
 		return Err(RestoreError::InvalidUnit { unit: id });
 	}
-	let unit = if unit.deferred.is_some() {
-		materialize(&unit, observed)
-			.filter(valid)
-			.ok_or(RestoreError::InvalidUnit { unit: id })?
-	} else {
-		unit
-	};
-	Ok(engine.intern(unit))
+	Ok(unit)
 }
 
 /// Every operand of every op and every index inside the side tables points
@@ -1637,8 +1732,9 @@ mod tests {
 	use super::{FRAMES_VERSION, FdImager, FdRebuild, Header, IR_VERSION, MAGIC, check};
 	use crate::{
 		bash::{
-			Budget, Cx, Engine, EngineConfig, Incompatibility, MemStore, RestoreError, RestoreOpts,
-			Script, Shell, StateStore, Step, fd::FdRef, mem::MemObj, store::BlobSlot,
+			Budget, Cx, Engine, EngineConfig, Incompatibility, MemStore, ModeId, RestoreError,
+			RestoreOpts, Script, Shell, StateStore, Step, UnitId, fd::FdRef, ir::function_from_source,
+			mem::MemObj, store::BlobSlot, syntax::Features,
 		},
 		testkit::{
 			FakeHost,
@@ -1664,6 +1760,43 @@ mod tests {
 			check(&header(IR_VERSION - 1, FRAMES_VERSION)),
 			Err(Incompatibility::IrVersion { found: IR_VERSION - 1, expected: IR_VERSION })
 		);
+	}
+
+	/// A unit blob's head is read before its unit: another IR version's, or
+	/// none, is refused whatever follows (here, bytes that do not decode);
+	/// this version's is decoded when it starts with the unit's id. A blob
+	/// without the head whose unit id starts as the head does is refused
+	/// before it is decoded.
+	#[test]
+	fn a_unit_blobs_version_is_read_before_its_unit() {
+		let load = |id: UnitId, bytes: &[u8]| {
+			let mut store = MemStore::new();
+			store.put_blob(BlobSlot::Unit(id), bytes).unwrap();
+			super::load_unit(&Engine::new(EngineConfig::default()), &mut store, id, false).err()
+		};
+		let id = UnitId([7; 32]);
+		let junk = [&id.0[..], &[0xff_u8; 8]].concat();
+		let head = |ir: u32| [&super::UNIT_MAGIC[..], &ir.to_le_bytes(), &junk].concat();
+		for ir in [IR_VERSION - 1, IR_VERSION + 1] {
+			let err = load(id, &head(ir));
+			assert!(
+				matches!(err, Some(RestoreError::StaleUnit { found, .. }) if found == ir),
+				"{ir}: {err:?}"
+			);
+		}
+		for bytes in [&junk[..], &head(IR_VERSION)[..7]] {
+			let err = load(id, bytes);
+			assert!(matches!(err, Some(RestoreError::UnversionedUnit { .. })), "{err:?}");
+		}
+		let err = load(id, &head(IR_VERSION));
+		assert!(matches!(err, Some(RestoreError::CorruptUnit { .. })), "{err:?}");
+		let f = function_from_source(b"f() { echo x; }", ModeId::Bash, Features::NONE).unwrap();
+		let mut unit = std::sync::Arc::unwrap_or_clone(f.body);
+		let mut like = [0_u8; 32];
+		like[..8].copy_from_slice(&head(IR_VERSION)[..8]);
+		unit.id = UnitId(like);
+		let err = load(unit.id, &postcard::to_stdvec(&unit).unwrap());
+		assert!(matches!(err, Some(RestoreError::InvalidUnit { .. })), "{err:?}");
 	}
 
 	#[test]

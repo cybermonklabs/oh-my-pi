@@ -3602,7 +3602,7 @@ fn call_function(
 	}
 	let traced = attrs.contains(Attrs::TRACE);
 	let warn_nested = attrs.contains(Attrs::ZSH_WARN_NESTED);
-	let body = match load_body(k, vp, cx, &name, unit_id, mode) {
+	let body = match load_body(k, vp, cx, &name, None, unit_id, mode) {
 		Ok(Some(u)) => u,
 		Ok(None) => {
 			k.diag(cx, vp, line, Diag::Lost { name });
@@ -3836,9 +3836,9 @@ fn ksh_autoload(
 
 /// The features an autoloaded file of a function defined in `mode` parses
 /// with: the options of its sticky emulation `sticky` (zsh loads it
-/// after the call switched to it), else the current ones; `#` starts a
-/// comment whatever `interactivecomments` says (zsh `getfpfunc` parses it
-/// as a string).
+/// after the call switched to it), else the current ones in `mode`'s
+/// dialect, whichever dialect calls it; `#` starts a comment whatever
+/// `interactivecomments` says (zsh `getfpfunc` parses it as a string).
 fn autoload_features(
 	k: &mut Kernel,
 	vp: &Vproc,
@@ -3848,9 +3848,13 @@ fn autoload_features(
 ) -> Result<crate::bash::syntax::Features, StoreError> {
 	let feat = match sticky {
 		Some(s) => super::mode::sticky_features(&mut k.root, cx.store, vp, s)?,
-		None => {
-			super::mode::features(&mut k.root, cx.store, vp, crate::bash::syntax::Features::NONE)?
-		},
+		None => super::mode::dialect_features(
+			&mut k.root,
+			cx.store,
+			vp,
+			mode.dialect(),
+			crate::bash::syntax::Features::NONE,
+		)?,
 	};
 	Ok(if mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		feat | crate::bash::syntax::Features::ZSH_INTERACTIVE_COMMENTS
@@ -4179,54 +4183,111 @@ pub fn define_autoloaded(
 }
 
 /// The compiled body of function `name` (unit `unit_id`, defined in
-/// `mode`): from the engine or the store, else recompiled from its
-/// canonical text; `None` when neither works.
+/// `mode`): from the engine or the store, else lowered again from its
+/// canonical text (that of `held`, the record the caller holds, when the
+/// function is not looked up by name: a zsh trap function taken from its
+/// scope); `None` when neither works.
 fn load_body(
 	k: &mut Kernel,
-	vp: &Vproc,
+	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	name: &[u8],
+	held: Option<&Record>,
 	unit_id: crate::bash::ids::UnitId,
 	mode: crate::bash::ids::ModeId,
 ) -> Result<Option<Arc<Unit>>, StoreError> {
 	if let Some(unit) = k.engine.cached(&unit_id) {
+		hold_unit(k, cx, &unit)?;
 		exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 		return Ok(Some(unit));
 	}
 	k.clock_stale();
-	match super::frames::load_unit(
+	match super::frames::load_unit_read(
 		&k.engine,
 		cx.store,
 		unit_id,
 		k.mask.contains(crate::bash::event::EventKind::UnitCompiled),
 	) {
-		Ok(u) => {
+		Ok((u, stored)) => {
+			if stored {
+				k.note_written(unit_id);
+			} else {
+				hold_unit(k, cx, &u)?;
+			}
 			exec::announce(k, cx, vp.vpid, vp.runs.front(), &u, u.line);
 			return Ok(Some(u));
 		},
 		Err(crate::bash::RestoreError::Store(err)) => return Err(err),
-		// Missing or unusable blob: fall back to the canonical text.
+		// Missing or unusable blob, or one another IR version lowered
+		// (`RestoreError::StaleUnit`, `UnversionedUnit`): fall back to the
+		// canonical text.
 		Err(_) => {},
 	}
-	// Neither compiled in this engine nor in the store (an imported
-	// function): recompile the canonical text (`FuncEnter` reads the clock
-	// after it).
+	// Neither compiled in this engine nor usable in the store (an imported
+	// function, a store an older engine wrote): recompile the canonical
+	// text (`FuncEnter` reads the clock after it).
 	k.clock_stale();
-	let source = match state::record(cx.store, vp, Key::Func(BStr::new(name)))? {
-		Some(Record::Func { source, .. }) => (**source).clone(),
-		_ => BString::default(),
+	let mut rec = state::record(cx.store, vp, Key::Func(BStr::new(name)))?.cloned();
+	let (source, sticky) = match held.or(rec.as_ref()) {
+		Some(Record::Func { source, sticky, .. }) => ((**source).clone(), sticky.clone()),
+		_ => (BString::default(), None),
 	};
+	// The text parses as printed: a bash function's extended globs whatever
+	// `extglob` is now (they lex only where they would be syntax errors
+	// without it); a zsh function's as its autoloaded file would, under its
+	// sticky emulation's options, else the current ones.
 	let feat = if mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		crate::bash::syntax::Features::ZSH
+		autoload_features(k, vp, cx, mode, sticky.as_deref())?
 	} else {
-		crate::bash::syntax::Features::NONE
+		crate::bash::syntax::Features::EXTGLOB
 	};
 	let Some(f) = ir::function_from_source(&source, mode, feat) else {
 		return Ok(None);
 	};
+	// Once: the body keeps the id its text gives it (the engine caches a
+	// unit by what it was lowered from), its blob, stamped with this IR
+	// version, is written at once, and once that write succeeded the record
+	// names that id: the next call finds it in the engine, a restore in the
+	// store. Its lines are the canonical text's, not the definition's:
+	// `LINENO` counts from the text's first line, and `declare -F` under
+	// `extdebug` finds no line while the record names the unusable unit
+	// (unless this engine holds that unit for another store).
 	let unit = k.engine.intern(Arc::unwrap_or_clone(f.body));
+	k.written.remove(&unit.id);
+	k.persist_unit(cx.store, &unit);
+	// Only the function's live record, when it names the refused unit; for
+	// a call that holds its record (a zsh trap function), only when the live
+	// record is that one (an installed trap): a trap function taken from its
+	// scope may share its unit with another record under the name, which is
+	// not retargeted.
+	let live = held.is_none_or(|held| rec.as_ref() == Some(held));
+	if live
+		&& k.written.contains(&unit.id)
+		&& let Some(Record::Func { unit: id, .. }) = rec.as_mut()
+		&& *id == unit_id
+		&& *id != unit.id
+	{
+		*id = unit.id;
+		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Func(BString::from(name)), rec);
+	}
 	exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 	Ok(Some(unit))
+}
+
+/// `unit`, which the engine held (one engine serves many shells, so maybe
+/// for another store), in this shell's store: its first use in this shell
+/// reads the store's blob, and writes it with this IR version unless a load
+/// from the store runs it (missing, another version's, damaged).
+fn hold_unit(k: &mut Kernel, cx: &mut Cx<'_>, unit: &Unit) -> Result<(), StoreError> {
+	if k.written.contains(&unit.id) {
+		return Ok(());
+	}
+	if super::frames::stored_unit_runs(cx.store, unit.id)? {
+		k.note_written(unit.id);
+	} else {
+		k.persist_unit(cx.store, unit);
+	}
+	Ok(())
 }
 
 /// The function a call runs.
@@ -4611,7 +4672,7 @@ pub fn start_math_call(
 	if let Some(flow) = zsh_funcnest(k, vp, cx, line, &name, depth) {
 		return flow;
 	}
-	let body = match load_body(k, vp, cx, &name, unit_id, mode) {
+	let body = match load_body(k, vp, cx, &name, None, unit_id, mode) {
 		Ok(Some(u)) => u,
 		Ok(None) => {
 			k.diag(cx, vp, line, Diag::Lost { name });
@@ -4673,7 +4734,7 @@ pub fn call_record(
 		exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 		unit
 	} else {
-		match load_body(k, vp, cx, &name, *unit, *mode) {
+		match load_body(k, vp, cx, &name, Some(rec), *unit, *mode) {
 			Ok(Some(u)) => u,
 			Ok(None) => return false,
 			Err(err) => {
