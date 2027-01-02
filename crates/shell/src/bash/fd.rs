@@ -440,7 +440,7 @@ impl DrainHold {
 				}
 				Restored::Ended
 			},
-			(DrainFrom::Terminal { dev, ino }, None) if fd.terminal_id() == Some((dev, ino)) => {
+			(DrainFrom::Terminal { .. }, None) if fd.terminal_id().is_some() => {
 				Restored::Flushed(
 					fd.os_handle()
 						.and_then(|h| crate::sys::duplicate_handle(h).ok())
