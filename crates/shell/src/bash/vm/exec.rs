@@ -2019,7 +2019,6 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 					});
 					// An arithmetic `for` expression expanded before its
 					// trap ([`arith_for_header`]) drops that expansion.
-					clear_scratch(&mut k.root, cx.store, vp);
 					if let Some((br, unit)) = test {
 						top_frame(vp).pc = br.a;
 						if k.mask.any_op(br.ev) {
