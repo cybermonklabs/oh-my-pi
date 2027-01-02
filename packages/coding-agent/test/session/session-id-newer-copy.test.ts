@@ -48,6 +48,7 @@ import { getProjectDir, getSessionsDir, logger, setInteractiveHost, setProjectDi
 import { SQL } from "bun";
 import { tuiSlash } from "../helpers/codingagen-29";
 import { useAgentDir } from "../helpers/settings-test-state";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const ID = "01a2a57c-0188-7000-8000-000000000188";
 const FILE_NAME = `2026-12-24T00-38-45-664Z_${ID}.jsonl`;
@@ -535,7 +536,7 @@ describe("6. the startup picker (omp --resume with no argument)", () => {
 	it("opens the newer copy of the session picked", async () => {
 		// The launch installs the configured store itself: a SQLite file named by the connection-string file.
 		const database = `sqlite:${tempDir.join("sessions.db")}`;
-		const client = new SQL(database);
+		const client = openTestSqlClient(database);
 		cleanup.defer(() => client.end());
 		const { cwd, local, other } = await storeTwoCopies(
 			"another machine's sessions root",
@@ -741,7 +742,7 @@ describe("14. omp share <id>", () => {
 	it("shares the newer copy, and nothing reaches the network", async () => {
 		// `omp share` installs the configured store itself: a SQLite file named by the connection-string file.
 		const database = `sqlite:${tempDir.join("sessions.db")}`;
-		const client = new SQL(database);
+		const client = openTestSqlClient(database);
 		cleanup.defer(() => client.end());
 		const { cwd, other } = await storeTwoCopies("another machine's sessions root", OLDER_TURNS, NEWER_TURNS, client);
 		const dsnFile = tempDir.join("dsn");
