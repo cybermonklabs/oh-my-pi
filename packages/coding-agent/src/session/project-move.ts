@@ -25,8 +25,11 @@ import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifac
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
 import { ProjectMoveBroker } from "./project-move-broker";
+import { assertMoveKeepsNoSqlSessions } from "./project-move-storage";
 import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
 import { tryAcquireSessionLock } from "./session-storage";
+
+export { SqlSessionMoveUnsupportedError } from "./project-move-storage";
 
 type Rename = ProjectPathMove;
 
@@ -515,7 +518,7 @@ function affectsOwner(
 	);
 }
 
-/** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
+/** How a project move treats the filesystem and reads the storage settings. */
 export interface ProjectMoveOptions {
 	/**
 	 * Rebase OMP's saved state to the new location without touching the directory:
@@ -524,13 +527,15 @@ export interface ProjectMoveOptions {
 	 * an entry name present in both refuses the move.
 	 */
 	virtual?: boolean;
+	/** Config overlays, absolute, that a launch gets with `--config` (`omp mv --config`), read by the storage check. */
+	configFiles?: readonly string[];
 }
 
 /** Move a directory and its current profile's local OMP session state without rewriting conversation text. */
 export async function moveProject(
 	source: string,
 	destination: string,
-	{ virtual = false }: ProjectMoveOptions = {},
+	{ virtual = false, configFiles = [] }: ProjectMoveOptions = {},
 ): Promise<string> {
 	const given = path.resolve(source);
 	const info = await lstat(given);
@@ -543,6 +548,14 @@ export async function moveProject(
 	if (!virtual) await requireAbsent(to);
 	if (relativePathWithinNormalizedRoot(from, to) !== null)
 		throw new CliUsageError("Cannot move a directory into itself");
+	// Before anything changes: a move rewrites no row of a SQL session store, so it refuses when a session started
+	// in a directory it rebases would be kept in one (see project-move-storage.ts).
+	await assertMoveKeepsNoSqlSessions({
+		roots: given === from ? [from] : [from, given],
+		// A virtual move's caller already moved the tree to the destination; the source may exist again.
+		trees: virtual ? [to, ...(info ? [from] : [])] : [from],
+		configFiles,
+	});
 	// rename(2) cannot cross filesystems: such a move copies the tree and deletes the source once committed.
 	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];

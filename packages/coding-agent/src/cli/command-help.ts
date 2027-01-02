@@ -126,7 +126,8 @@ export const pluginHelp = { description: "Manage plugins (install, uninstall, li
 
 /** Help shared by the command registry and `omp mv --help`. */
 export const mvHelp = {
-	description: "Move a folder and its OMP sessions, prompt history, and recaps",
+	description:
+		"Move a folder and its OMP sessions, prompt history, and recaps; refuses, before it changes anything, when a session started under the folder may be kept in a SQL store, which this build cannot move",
 } satisfies CommandMetadata;
 
 export const playHelp = {
