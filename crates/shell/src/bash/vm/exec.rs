@@ -1628,7 +1628,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	{
 		let mut text = src.to_vec();
 		text.push(b'\n');
-		verbose::write(vp, text);
+		if !true { verbose::write(vp, text); }
 	}
 	let (feat, mut aliases) = if snapped {
 		(Features::NONE, None)
