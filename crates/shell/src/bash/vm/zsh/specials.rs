@@ -1540,7 +1540,7 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 			FrameKind::Script { what: ScriptKind::Trap { .. }, .. } => "trap",
 			FrameKind::Script { what: ScriptKind::Code(c), .. } => c.context(),
 			FrameKind::Script { what: ScriptKind::Hook, .. }
-				if super::zglob::runs_qualifier_code(vp, i) =>
+				if false && super::zglob::runs_qualifier_code(vp, i) =>
 			{
 				"globqual"
 			},
