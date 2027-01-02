@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import { setImmediate as nextImmediate } from "node:timers/promises";
+import { BLOB_PREFIX } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import {
 	type ColdRecord,
@@ -7,6 +9,7 @@ import {
 	hotRecordCacheStats,
 } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { registerLogSink } from "@oh-my-pi/pi-utils/logger";
 import { withoutAccountId } from "../helpers/account-id";
 
 afterEach(() => {
@@ -23,25 +26,21 @@ function appendCustom(store: ColdEntryStore, data: unknown): ColdRecord {
 	return store.append(Buffer.from(JSON.stringify({ type: "custom", id: `c${appended++}`, data })));
 }
 
-/** A later task: the store's task count moves on once the task that read is over. */
-function nextTask(): Promise<void> {
+function nextTimer(): Promise<void> {
 	return Bun.sleep(1);
 }
 
-/**
- * Parse `record`, push it out of its store's own cache with 8 other records read once, and parse it again in a later
- * task, as a redraw reads an entry it shows again.
- */
-async function readAgain(store: ColdEntryStore, record: ColdRecord): Promise<Readonly<Record<string, unknown>>> {
+async function readAgainInLaterTask(
+	store: ColdEntryStore,
+	record: ColdRecord,
+): Promise<Readonly<Record<string, unknown>>> {
 	store.materialize(record);
 	for (let filler = 0; filler < 8; filler++) store.materialize(appendCustom(store, "filler"));
-	await nextTask();
+	await nextTimer();
 	return store.materialize(record);
 }
 
-// If this regresses, a screen that shows more than a handful of older entries parses and deep-freezes
-// each of them again on every redraw: the store kept only the last eight records it parsed.
-it("serves a redraw's repeated reads of many small records from the cache after their second parse", async () => {
+async function expectRedrawsParseEachRecordAtMostTwice(betweenRedraws: () => Promise<unknown>): Promise<void> {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const store = openStore(dir);
 	try {
@@ -50,23 +49,26 @@ it("serves a redraw's repeated reads of many small records from the cache after 
 			for (const record of records) expect(store.materialize(record).type).toBe("custom");
 		};
 		redraw();
-		await nextTask();
+		await betweenRedraws();
 		redraw();
-		// At most two parses a record: the records still in the store's own cache are hits there.
 		const afterTwo = store.materializations;
 		expect(afterTwo).toBeLessThanOrEqual(128);
 		for (let pass = 0; pass < 4; pass++) {
-			await nextTask();
+			await betweenRedraws();
 			redraw();
 		}
 		expect(store.materializations).toBe(afterTwo);
 	} finally {
 		store.close();
 	}
-});
+}
 
-// If this regresses, one pass over every older entry (an extension reading every message at a session start)
-// keeps the bodies it read in memory instead of the few the store keeps for the next field read.
+it("parses each record of redraws in zero-delay timers at most twice, not on every redraw past eight records", () =>
+	expectRedrawsParseEachRecordAtMostTwice(nextTimer));
+
+it("parses each record of redraws in consecutive setImmediate callbacks at most twice, not on every redraw", () =>
+	expectRedrawsParseEachRecordAtMostTwice(() => nextImmediate()));
+
 it("keeps nothing of a pass that reads each record once, however many fields of each it reads", () => {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const store = openStore(dir);
@@ -84,9 +86,7 @@ it("keeps nothing of a pass that reads each record once, however many fields of 
 	}
 });
 
-// If this regresses, a task that reads every older entry more than once (a context build and then the tree) keeps
-// their bodies in memory after it.
-it("keeps nothing of a task that reads every record twice", () => {
+it("keeps nothing of one synchronous pass that reads every record twice", () => {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const store = openStore(dir);
 	try {
@@ -100,9 +100,23 @@ it("keeps nothing of a task that reads every record twice", () => {
 	}
 });
 
-// If this regresses, a parse that only wrote a converted entry's marks counts as a read, and the entry's
-// first real read keeps its body for good.
-it("does not count a parse the store was told to forget as a read", async () => {
+it("keeps nothing of two passes over every record with only microtasks between them", async () => {
+	using dir = TempDir.createSync("@omp-cold-cache-");
+	const store = openStore(dir);
+	try {
+		const before = hotRecordCacheStats();
+		const records = Array.from({ length: 64 }, (_, index) => appendCustom(store, `body ${index}`));
+		for (const record of records) store.materialize(record);
+		await Promise.resolve();
+		for (const record of records) store.materialize(record);
+		expect(store.materializations).toBe(128);
+		expect(hotRecordCacheStats()).toEqual(before);
+	} finally {
+		store.close();
+	}
+});
+
+it("does not count as a read a parse the store was told to forget, so the next read keeps nothing", async () => {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const store = openStore(dir);
 	try {
@@ -110,7 +124,7 @@ it("does not count a parse the store was told to forget as a read", async () => 
 		const record = appendCustom(store, "marks only");
 		store.materialize(record);
 		store.forgetMaterialized(record);
-		await nextTask();
+		await nextTimer();
 		store.materialize(record);
 		expect(store.materializations).toBe(2);
 		expect(hotRecordCacheStats()).toEqual(before);
@@ -119,9 +133,7 @@ it("does not count a parse the store was told to forget as a read", async () => 
 	}
 });
 
-// If this regresses, each store keeps its own budget: a process running thirty sessions' stores can keep
-// thirty budgets of records in memory.
-it("keeps one budget for the records parsed again of every store", async () => {
+it("keeps one byte budget for the records parsed again of every store, not one per store", async () => {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const first = openStore(dir);
 	const second = openStore(dir);
@@ -129,11 +141,10 @@ it("keeps one budget for the records parsed again of every store", async () => {
 		const third = Math.floor(HOT_RECORD_CACHE_BYTES / 3);
 		const a1 = appendCustom(first, "a".repeat(third));
 		const a2 = appendCustom(first, "b".repeat(third));
-		await readAgain(first, a1);
-		await readAgain(first, a2);
+		await readAgainInLaterTask(first, a1);
+		await readAgainInLaterTask(first, a2);
 		expect(hotRecordCacheStats().bytes).toBeLessThanOrEqual(HOT_RECORD_CACHE_BYTES);
-		// A third record this size takes the budget past its bound: the least recently read record goes.
-		await readAgain(second, appendCustom(second, "c".repeat(third)));
+		await readAgainInLaterTask(second, appendCustom(second, "c".repeat(third)));
 		expect(hotRecordCacheStats().bytes).toBeLessThanOrEqual(HOT_RECORD_CACHE_BYTES);
 		const parsed = first.materializations;
 		first.materialize(a2);
@@ -146,16 +157,17 @@ it("keeps one budget for the records parsed again of every store", async () => {
 	}
 });
 
-// If this regresses, the records a closed session read stay in memory until other reads push them out.
-it("drops a closed store's records parsed again", async () => {
+it("drops a closed store's records parsed again from the shared cache, and keeps the other stores'", async () => {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const kept = openStore(dir);
 	const closing = openStore(dir);
 	try {
 		const keptRecord = appendCustom(kept, "k".repeat(1000));
-		await readAgain(kept, keptRecord);
+		await readAgainInLaterTask(kept, keptRecord);
 		const before = hotRecordCacheStats();
-		for (let index = 0; index < 10; index++) await readAgain(closing, appendCustom(closing, "x".repeat(1000)));
+		for (let index = 0; index < 10; index++) {
+			await readAgainInLaterTask(closing, appendCustom(closing, "x".repeat(1000)));
+		}
 		expect(hotRecordCacheStats().records).toBe(before.records + 10);
 		closing.close();
 		expect(hotRecordCacheStats()).toEqual(before);
@@ -168,13 +180,47 @@ it("drops a closed store's records parsed again", async () => {
 	}
 });
 
-// If this regresses, a caller that changes a record it read changes every later reader's copy.
+it("throws and caches nothing when a log sink closes the store while a read resolves its images", async () => {
+	using dir = TempDir.createSync("@omp-cold-cache-");
+	const store = openStore(dir);
+	const record = store.append(
+		Buffer.from(
+			JSON.stringify({
+				type: "message",
+				id: "closing-read",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:00.000Z",
+				message: {
+					role: "user",
+					content: [
+						{ type: "text", text: "t".repeat(4096) },
+						{ type: "image", data: `${BLOB_PREFIX}${"0".repeat(64)}`, mimeType: "image/png" },
+					],
+					timestamp: 1,
+				},
+			}),
+		),
+	);
+	const stopClosing = registerLogSink(event => {
+		if (event.message === "Blob not found for image reference") store.close();
+	});
+	try {
+		expect(() => store.materialize(record)).toThrow("An older session entry was read after its session closed.");
+		expect(store.writable).toBe(false);
+		expect(store.keepsMaterialized(record)).toBe(false);
+		expect(() => store.materialize(record)).toThrow("An older session entry was read after its session closed.");
+	} finally {
+		stopClosing();
+		store.close();
+	}
+});
+
 it("gives records deep-frozen, from a parse and from either cache", async () => {
 	using dir = TempDir.createSync("@omp-cold-cache-");
 	const store = openStore(dir);
 	try {
 		const record = appendCustom(store, { list: [1, { deep: "yes" }], nested: { inner: { value: 1 } } });
-		const reads = [store.materialize(record), store.materialize(record), await readAgain(store, record)];
+		const reads = [store.materialize(record), store.materialize(record), await readAgainInLaterTask(store, record)];
 		reads.push(store.materialize(record));
 		for (const read of reads) {
 			const entry = read as { data: { list: unknown[]; nested: { inner: { value: number } } } };
@@ -190,7 +236,6 @@ it("gives records deep-frozen, from a parse and from either cache", async () => 
 			}).toThrow(TypeError);
 			expect(entry.data.nested.inner.value).toBe(1);
 		}
-		// The first parse, a hit in the store's cache, the parse again, a hit in the shared one.
 		expect(reads[0]).toBe(reads[1]);
 		expect(reads[3]).toBe(reads[2]);
 	} finally {

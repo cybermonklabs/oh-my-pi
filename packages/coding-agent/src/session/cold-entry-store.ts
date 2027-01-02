@@ -45,18 +45,25 @@ const PARSED_OFFSETS = 8192;
 let task = 0;
 let taskEnding = false;
 
+/** Count {@link task} up: the callback that runs this is a later task than the one that read. */
+function endTask(): void {
+	if (!taskEnding) return;
+	taskEnding = false;
+	task++;
+}
+
 /**
  * The number of the task running now: a later task has a larger one. A record parsed again in a later task is an
  * entry a redraw shows again ({@link HOT_ENTRIES}); one parsed again in the same task, a pass that reads every entry
- * more than once, whose bodies must not stay in memory after it.
+ * more than once, whose bodies must not stay in memory after it. The count moves on in whichever callback runs
+ * first after the task that read, an immediate or a zero-delay timer: Bun can run the next `setImmediate` callback,
+ * where a redraw can run, before a zero-delay timer.
  */
 function currentTask(): number {
 	if (!taskEnding) {
 		taskEnding = true;
-		setTimeout(() => {
-			task++;
-			taskEnding = false;
-		}, 0).unref();
+		setImmediate(endTask).unref();
+		setTimeout(endTask, 0).unref();
 	}
 	return task;
 }
@@ -510,7 +517,9 @@ export class ColdEntryStore {
 	 * store stay while together they hold at most
 	 * {@link HOT_RECORD_CACHE_BYTES}. A blob the store's tier restores after the
 	 * parse is not written into the frozen record: the record leaves both, and
-	 * the next read parses it again with the blob in the local store.
+	 * the next read parses it again with the blob in the local store. A read
+	 * during which a log sink closes the store (a warning of the blob
+	 * resolution) throws, as a read of a closed store does, and keeps nothing.
 	 */
 	materialize(record: ColdRecord): Readonly<Record<string, unknown>> {
 		const key = hotKey(this.#id, record.offset);
@@ -522,6 +531,7 @@ export class ColdEntryStore {
 			this.#cache.delete(record.offset);
 			hotRecords.delete(key);
 		});
+		if (this.#closed) throw new Error(READ_AFTER_CLOSE);
 		const bytes = Math.max(record.length, freezeAndMeasure(entry));
 		this.#materializations++;
 		const now = currentTask();
