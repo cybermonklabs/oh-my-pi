@@ -217,13 +217,13 @@ context is at or above `compaction.idleThresholdTokens`, a pass starts after
 entry is due for a refresh. The pass sends `auto_compaction_start` (with
 `reason: "idle"`) and `auto_compaction_end`.
 
-- No pass starts while startup runs, after an extension requested shutdown,
-  while a goal continuation or loop iteration is scheduled, or while a command
-  read through the serial queue is in flight. A command is in flight from the
-  moment it is read until it is answered; for a command that answers only once
-  its input is admitted, such as `prompt`, that includes the admission. When such
-  a command ends, a quiet stretch that still owes a pass is armed again with a
-  new delay.
+- No pass starts while startup runs, once stdin has closed, after an extension
+  requested shutdown, while a goal continuation or loop iteration is scheduled,
+  or while a command read through the serial queue is in flight. A command is in
+  flight from the moment it is read until it is answered; for a command that
+  answers only once its input is admitted, such as `prompt`, that includes the
+  admission. When such a command ends, a quiet stretch that still owes a pass is
+  armed again with a new delay.
 - Each frame that starts a turn, changes the session, rewrites history or
   changes goal state stops a running idle pass before the frame runs: `prompt`,
   `steer`, `follow_up`, `abort_and_prompt`, `resume`, `abort_and_deliver_queue`,
@@ -258,7 +258,8 @@ entry is due for a refresh. The pass sends `auto_compaction_start` (with
   frame stops it, before the teardown waits for the commands still running;
   the teardown then disposes the session. This holds whether or not an
   extension requested shutdown and whether or not a command was answered
-  before the close.
+  before the close. No new pass starts while the teardown waits, for example
+  for a `bash` command that still runs.
 - A shutdown that an extension requests while a pass runs, for example from a
   handler of the pass, lets the pass finish as it would: it commits, or ends as
   stopped if a frame stopped it, and the process exits after it, whether or not

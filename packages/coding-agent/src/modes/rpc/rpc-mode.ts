@@ -3707,6 +3707,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 
 	let startupComplete = false;
+	let inputEnded = false;
 	const startupSettled = Promise.withResolvers<void>();
 	const framesReadDuringStartup = new WeakSet<object>();
 
@@ -3799,7 +3800,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	cfgRecapEnabled.override(session.settings, false);
 	session.enableIdleMaintenance({
-		isBlocked: () => !startupComplete || framesInFlightCount > 0 || shutdownState.requested,
+		isBlocked: () => !startupComplete || inputEnded || framesInFlightCount > 0 || shutdownState.requested,
 		scheduledTurn: () => goalController.continuationPending || loopController.iterationPending,
 	});
 
@@ -3892,6 +3893,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
 
 	await inputRead;
+	inputEnded = true;
 	void session.stopIdleCompaction();
 
 	// Cancel current native requests without invalidating accepted-input reports.

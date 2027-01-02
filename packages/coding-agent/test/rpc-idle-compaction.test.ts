@@ -833,6 +833,50 @@ describe("RPC idle compaction", () => {
 		30_000,
 	);
 
+	test("stdin EOF while a bash command still runs starts no idle pass, and the bash still answers before the exit", async () => {
+		const agent = await spawnAgent({ IDLE_COMPACTION: "on", SESSION_FILE: "1" });
+		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
+		await agent.until(() => agent.frames.some(frame => frame.type === "prompt_result" && frame.id === "source"));
+		agent.send({ type: "get_state", id: "state" });
+		await agent.until(() => agent.response("state") !== undefined);
+		const state = agent.response("state") as { data?: { sessionFile?: string } } | undefined;
+		const sessionFile = state?.data?.sessionFile ?? "";
+		expect(sessionFile).not.toBe("");
+		const started = path.join(agent.cwd, "bash-started");
+		const release = path.join(agent.cwd, "bash-release");
+		agent.send({
+			type: "bash",
+			id: "held",
+			excludeFromContext: true,
+			command: `touch '${started}'; while [ ! -e '${release}' ]; do sleep 0.05; done`,
+		});
+		await agent.until(() => agent.file("bash-started").exists());
+		expect(agent.frames.some(frame => frame.type === "auto_compaction_start")).toBe(false);
+		const requestsAtEof = await agent.file("requests.jsonl").text();
+
+		agent.proc.stdin.end();
+		await settledWithin(
+			agent.until(() => agent.frames.some(frame => frame.type === "auto_compaction_start")),
+			12_000,
+		);
+		await agent.release("bash-release");
+		const exit = await Promise.race([agent.proc.exited, Bun.sleep(10_000).then(() => "still running")]);
+		const compactionEntries = (await Bun.file(sessionFile).text())
+			.split("\n")
+			.filter(line => line.includes('"type":"compaction"')).length;
+
+		expect({
+			exit,
+			passStarted: agent.frames.some(frame => frame.type === "auto_compaction_start"),
+			requestsAfterEof: (await agent.file("requests.jsonl").text())
+				.slice(requestsAtEof.length)
+				.split("\n")
+				.filter(Boolean).length,
+			compactionEntries,
+			bash: agent.response("held")?.success,
+		}).toEqual({ exit: 0, passStarted: false, requestsAfterEof: 0, compactionEntries: 0, bash: true });
+	}, 45_000);
+
 	test("a shutdown that an idle pass's handler requests ends the process once the pass ends, with no further command", async () => {
 		const agent = await spawnAgent({ IDLE_COMPACTION: "on", SHUTDOWN_HOOK: "auto_compaction_end" });
 		agent.send({ type: "prompt", id: "source", message: "Read the parser." });
