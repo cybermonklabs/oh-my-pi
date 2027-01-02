@@ -71,6 +71,8 @@ pub(crate) use self::vm::{
 };
 #[cfg(test)]
 pub(crate) use crate::bash::fd::BEFORE_DIRECT_READ;
+#[cfg(test)]
+pub(crate) use crate::bash::vm::input_tally;
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.
 pub use crate::bash::vm::newuser_startup_scripts;

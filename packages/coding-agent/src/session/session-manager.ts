@@ -7038,7 +7038,9 @@ export class SessionManager {
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
 	 * state, its claim and its stored tree name (file storage resolves both to
-	 * one file, and moves there as before). The entries and the leaf stay as
+	 * one file, and moves there as before). A sibling a write during either
+	 * move moved the session off to keeps its own id and name, which name its
+	 * own lease on SQL storage. The entries and the leaf stay as
 	 * they are, a record another writer appended that the move took in among
 	 * them. The captured header is
 	 * persisted after relocation so a fresh open of the source session sees the
@@ -7054,9 +7056,17 @@ export class SessionManager {
 		try {
 			const targetSessionDir = snapshot.sessionFile ? path.dirname(snapshot.sessionFile) : snapshot.sessionDir;
 			// File storage moves through the public moveTo, as it always has; a store that keeps keys as given
-			// names the snapshot's own key, which the public call cannot.
+			// names the snapshot's own key, which the public call cannot. Only the original session goes back to that
+			// key: SQL derives the lease from the key's basename, so a sibling brings its own basename back. A write
+			// during the move back's awaits can move the session off to a sibling, so #moveTo decides which with the
+			// id the session has after its last await.
 			if (this.#storage instanceof FileSessionStorage) await this.moveTo(snapshot.cwd, targetSessionDir);
-			else await this.#moveTo(snapshot.cwd, targetSessionDir, snapshot.sessionFile);
+			else {
+				const exactKey = snapshot.sessionFile
+					? { sessionId: snapshot.header.id, sessionFile: snapshot.sessionFile }
+					: undefined;
+				await this.#moveTo(snapshot.cwd, targetSessionDir, exactKey);
+			}
 		} catch (error) {
 			const movedFile = this.getSessionFile();
 			throw new Error(
@@ -7068,20 +7078,35 @@ export class SessionManager {
 		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
 		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
 		// which a rewrite of the snapshot's entries against that size would erase.
+		const current = this.captureState();
+		// A move off during either move left the snapshot's session for a sibling with a new id, which the move back
+		// carried into the snapshot's directory. That leave stands, as a move off at any other write does: the journal
+		// left is another writer's now, or holds another session. The manager keeps the sibling's id, its file and the
+		// record of the leave, and takes the snapshot's metadata under that id. The snapshot's id and file would put a
+		// second journal of the session left beside it, under a key whose basename names the lease the sibling lost.
+		const leftForSibling = current.header.id !== snapshot.header.id;
+		let header = snapshot.header;
+		if (leftForSibling) {
+			// The identity a move off gives the sibling (#moveOffSessionFile), which has no continuationOf.
+			const { id, timestamp, parentSession, providerPromptCacheKey } = current.header;
+			const { continuationOf: _continuationOf, ...metadata } = snapshot.header;
+			header = { ...metadata, id, timestamp, parentSession, providerPromptCacheKey };
+		}
 		this.restoreState({
-			...this.captureState(),
+			...current,
 			cwd: snapshot.cwd,
 			sessionDir: snapshot.sessionDir,
 			sessionStorageDirs: snapshot.sessionStorageDirs,
-			sessionFile: snapshot.sessionFile,
-			header: snapshot.header,
+			sessionFile: leftForSibling ? current.sessionFile : snapshot.sessionFile,
+			header,
 			sessionName: snapshot.sessionName,
 			titleSource: snapshot.titleSource,
 			titleUpdatedAt: snapshot.titleUpdatedAt,
 			hasTitleSlot: snapshot.hasTitleSlot,
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
 			fallbackSessionDir: snapshot.fallbackSessionDir,
-			taskSiblingCandidate: snapshot.taskSiblingCandidate,
+			// The stash is the pre-move conversation's, which the move off dropped.
+			taskSiblingCandidate: leftForSibling ? current.taskSiblingCandidate : snapshot.taskSiblingCandidate,
 		});
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
@@ -8815,7 +8840,9 @@ export class SessionManager {
 	 * Move a session transcript through the storage that holds it. A file
 	 * backend cannot rename across devices, so it falls back to a copy; a
 	 * `"move"` records that in the relocation, so appends that land while the
-	 * copy runs reach the destination too. On a storage with a refusing rename
+	 * copy runs reach the destination too. The copy takes this manager's own
+	 * rewrite of the journal meanwhile, and leaves a journal another file
+	 * replaced where it is (`MoveSourceChangedError`). On a storage with a refusing rename
 	 * neither a `"move"` nor a `"rollback"` replaces: a destination (or, for a
 	 * rollback, an old path) another client wrote since fails with `EEXIST`
 	 * and changes neither path. The relocation's phase is `"renaming"` while
@@ -8834,7 +8861,9 @@ export class SessionManager {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
 					throw error;
 				if (mode === "move" && relocating) relocating.copying = true;
-				await moveFileAcrossDevices(from, to);
+				await moveFileAcrossDevices(from, to, {
+					isOwnReplacement: identity => identity === this.#expectedIdentity,
+				});
 			}
 			landed = true;
 			this.#expectFile(this.#expectedDiskSize, sessionFileIdentity(this.#storage, to));
@@ -8886,14 +8915,16 @@ export class SessionManager {
 	}
 
 	/**
-	 * {@link moveTo}. With `exactSessionFile` (the key a {@link rollbackMove} snapshot holds) the session file moves
-	 * to that key exactly as given, not to `path.join` of the resolved target directory and its name: a store that
-	 * keeps keys as given holds a relative key's session apart from the absolute key the two resolve to.
+	 * {@link moveTo}. With `exactKey` (the key a {@link rollbackMove} snapshot holds, and the id of the session it held)
+	 * the session file moves to that key exactly as given, not to `path.join` of the resolved target directory and its
+	 * name: a store that keeps keys as given holds a relative key's session apart from the absolute key the two resolve
+	 * to. It does so only while the session still has that id: a sibling a move off gave a new id keeps its own name.
+	 * The session moved and the key it moves to are read after the checks' last await, never named before it.
 	 */
 	async #moveTo(
 		newCwd: string,
 		targetSessionDir: string | undefined,
-		exactSessionFile: string | undefined,
+		exactKey: { sessionId: string; sessionFile: string } | undefined,
 	): Promise<void> {
 		const previousSessionFile = this.#sessionFile;
 		const resolvedCwd = path.resolve(newCwd);
@@ -8904,8 +8935,11 @@ export class SessionManager {
 			(managedRoot
 				? computeDefaultSessionDir(resolvedCwd, this.#storage, managedRoot)
 				: computeDefaultSessionDir(resolvedCwd, this.#storage));
+		// The destination of the session as it is when asked: a move off during an await gives it a new id and file.
 		const destinationOf = (file: string): string =>
-			exactSessionFile ?? path.join(nextSessionDir, path.basename(file));
+			exactKey && this.#sessionId === exactKey.sessionId
+				? exactKey.sessionFile
+				: path.join(nextSessionDir, path.basename(file));
 		const expectedSessionFile = this.#sessionFile ? destinationOf(this.#sessionFile) : undefined;
 		// The source and the destination are one file only when they are one key (`sameSessionKey`): on a store that
 		// keeps keys as given, a relative key and the absolute key it resolves to are two files, and the destination
@@ -8923,7 +8957,7 @@ export class SessionManager {
 		// The destination directory: a key-indexed store answers the synchronous checks of the move (where an
 		// append lands while it runs) and the writes after it only for a directory it loaded, and for a key spelled
 		// otherwise than under it only by that key.
-		await this.#storage.load?.({ dirs: [nextSessionDir], paths: exactSessionFile ? [exactSessionFile] : undefined });
+		await this.#storage.load?.({ dirs: [nextSessionDir], paths: exactKey ? [exactKey.sessionFile] : undefined });
 		// A move writes both paths: it must neither move a session another live
 		// omp process writes nor replace a destination one writes. Checked before
 		// relocation starts (appends still go to the source) and before any
@@ -8931,8 +8965,9 @@ export class SessionManager {
 		let destination: { id: string; release: () => void } | undefined;
 		// Hold the lease of the session in the destination file until the move
 		// settles, so its owner cannot start writing mid-move. Our own id is
-		// refcounted, never contended.
-		const claimDestination = async (file: string): Promise<void> => {
+		// refcounted, never contended. `false` when `superseded` reads true after one of the checks' awaits: the
+		// session moved off during it, so `file` is no longer where it goes, and the caller checks where it goes now.
+		const claimDestination = async (file: string, superseded = (): boolean => false): Promise<boolean> => {
 			// A shared store (`session.storage: sql`) may hold a session another
 			// client committed at the destination, or under its artifacts
 			// directory, since this one loaded its view.
@@ -8941,8 +8976,10 @@ export class SessionManager {
 				paths: [file],
 				...(destinationArtifacts ? artifactsTreeScope(destinationArtifacts) : {}),
 			});
+			if (superseded()) return false;
 			const id = await readSessionHeaderId(file, this.#storage);
-			if (id === undefined || id === destination?.id) return;
+			if (superseded()) return false;
+			if (id === undefined || id === destination?.id) return true;
 			// A storage without claims (file storage always has them; SQL storage
 			// only when built with `claims`) cannot tell whether another process
 			// writes the session there, not even a copy of this session, so it
@@ -8958,6 +8995,10 @@ export class SessionManager {
 			const release = this.#storage.acquireSessionClaim
 				? await this.#storage.acquireSessionClaim(id, file)
 				: this.#storage.claimSession(id, file);
+			if (superseded()) {
+				release?.();
+				return false;
+			}
 			if (release === null) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session to "${file}": another live omp process writes the session there. Nothing was moved.`,
@@ -8965,13 +9006,15 @@ export class SessionManager {
 			}
 			destination?.release();
 			destination = { id, release };
+			return true;
 		};
-		// The file at the source path must still be this session: if another
-		// session replaced it, moving it would carry that session away from its
-		// writer, whose lease our id never covered.
-		const assertSourceIsOurs = async (file: string): Promise<void> => {
+		// The file at the source path must still be the session `sessionId`: if another session replaced it, moving it
+		// would carry that session away from its writer, whose lease our id never covered. The id is the one the
+		// session had when the check started: a move off during the read leaves this file to another writer, which is
+		// no replacement, and the relocation below checks the sibling the session moved to.
+		const assertSourceIsOurs = async (file: string, sessionId: string): Promise<void> => {
 			const id = await readSessionHeaderId(file, this.#storage);
-			if (id !== undefined && id !== this.#sessionId) {
+			if (id !== undefined && id !== sessionId) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session "${file}": the file now holds a different session. Nothing was moved.`,
 				);
@@ -8995,7 +9038,7 @@ export class SessionManager {
 		if (this.#persist && this.#sessionFile && this.#storage.claimSession) {
 			// Every persisted move rewrites the journal (at least its header cwd),
 			// even when the path stays the same.
-			await assertSourceIsOurs(this.#sessionFile);
+			await assertSourceIsOurs(this.#sessionFile, this.#sessionId);
 			// SQL storage answers a claim only once the database has; wait for it.
 			if (this.#storage.acquireSessionClaim) await this.#holdClaim();
 			else this.#claimSession();
@@ -9004,14 +9047,26 @@ export class SessionManager {
 					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
 				);
 			}
-			if (expectedSessionFile && !sameSessionKey(this.#storage, this.#sessionFile, expectedSessionFile)) {
-				await claimDestination(expectedSessionFile);
+			// A write during the awaits above, or during the destination's own checks, can move the session off to a
+			// sibling with a new id and file: the key checked is the one the session has after the last of them, never
+			// one named before an await. A sibling goes under its own name, which no other session holds.
+			for (let sessionFile = this.#sessionFile; ; sessionFile = this.#sessionFile) {
+				const destinationKey = destinationOf(sessionFile);
+				if (sameSessionKey(this.#storage, sessionFile, destinationKey)) break;
+				const superseded = () => destinationOf(this.#sessionFile ?? sessionFile) !== destinationKey;
+				if (await claimDestination(destinationKey, superseded)) {
+					// Read again once this loop resumes: a move off can land between the check's return and here.
+					if (!superseded()) break;
+					destination?.release();
+					destination = undefined;
+				}
 			}
 		}
 
 		try {
+			// Where the session goes as it is now: the checks above can have moved it off to a sibling.
 			this.#updateOwner(
-				expectedSessionFile,
+				this.#sessionFile ? destinationOf(this.#sessionFile) : undefined,
 				resolvedCwd,
 				this.#additionalDirectories.filter(dir => dir !== resolvedCwd),
 			);
@@ -9038,6 +9093,9 @@ export class SessionManager {
 			if (this.#persist && this.#sessionFile) {
 				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
+				// A move off to a sibling copies the left session's artifact tree (its unsent draft among it) into the
+				// sibling's in the background: the tree moved below is the sibling's once that copy has landed.
+				await this.#pendingArtifactCopy?.done;
 				this.#clearDiskError();
 				this.#moveUnderWay = true;
 
@@ -9068,7 +9126,7 @@ export class SessionManager {
 					if (sessionFileExisted && sessionPathChanged) {
 						// The drain awaited: re-check that both paths still hold the
 						// sessions we checked.
-						await assertSourceIsOurs(oldSessionFile);
+						await assertSourceIsOurs(oldSessionFile, this.#sessionId);
 						await claimDestination(newSessionFile);
 						if (this.#storage instanceof FileSessionStorage) {
 							await recordSessionRestoreMove(this.#sessionId, oldSessionFile, newSessionFile);
@@ -9509,9 +9567,47 @@ export class SessionManager {
 			ignoreEpoch: true,
 		}).catch(() => undefined);
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
+			await this.#drainOwnWrites();
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
+	}
+
+	/**
+	 * The paths this manager's own writes for its current session may still be queued on: its session file, and,
+	 * while {@link moveTo} is part-way through, the path its writes go to ({@link #liveRelocationWritePath}: the
+	 * destination once the rename landed, while `#sessionFile` still names the source). A publish to a file this
+	 * manager has since left holds none of the current session's entries, so a flush does not wait for it.
+	 */
+	#ownWritePaths(): string[] {
+		const paths = new Set<string>();
+		if (this.#sessionFile) paths.add(this.#sessionFile);
+		const live = this.#liveRelocationWritePath();
+		if (live) paths.add(live);
+		return [...paths];
+	}
+
+	/**
+	 * Drain every path of {@link #ownWritePaths}, and any path that becomes one while they drain, each once; then
+	 * reject with the first failure a drain reported. A drain of one path never waits for another path's writes (see
+	 * {@link SessionStorage.drain}), so the session file's drain alone would let a flush during a move return while
+	 * the entries written at the destination are still queued, and miss their failure.
+	 */
+	async #drainOwnWrites(): Promise<void> {
+		const drained = new Set<string>();
+		let failure: { error: unknown } | undefined;
+		let next = this.#ownWritePaths();
+		while (next.length > 0) {
+			for (const path of next) {
+				drained.add(path);
+				try {
+					await this.#storage.drain(path);
+				} catch (error) {
+					failure ??= { error };
+				}
+			}
+			next = this.#ownWritePaths().filter(path => !drained.has(path));
+		}
+		if (failure) throw failure.error;
 	}
 
 	/**
@@ -9555,9 +9651,10 @@ export class SessionManager {
 			}).catch(() => undefined);
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
-			// flush() see the write durably visible to readers.
+			// flush() see the write durably visible to readers: this manager's own
+			// writes only, never another session's (see #drainOwnWrites).
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#drainOwnWrites();
 			}).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
@@ -9691,11 +9788,10 @@ export class SessionManager {
 	 * publish is unconfirmed fails the store's size check. That publish's
 	 * confirmation rewrites the transcript, the refused entries included, so
 	 * the wait covers it before {@link flush} reports what is left. When the
-	 * drain of this session's file fails and the flush still fails after it,
-	 * the wait rejects with the drain's error (a failed write to this file, or
-	 * to another while the store has landed none since; see
-	 * {@link SessionStorage.drain}) instead of the size-check conflict the
-	 * flush still holds.
+	 * drain of this manager's own writes fails and the flush still fails after
+	 * it, the wait rejects with the drain's error (a failed write to this file,
+	 * or to the path a move writes to; see {@link #drainOwnWrites}) instead of
+	 * the size-check conflict the flush still holds.
 	 *
 	 * A completed fence that confirms ownership loss follows the sibling-or-stop
 	 * path: the loss moves the session to a sibling, whose publish carries the
@@ -9720,10 +9816,10 @@ export class SessionManager {
 			flushed = this.flush();
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
-			// The drain hands back (and clears) this file's first failure, and the
-			// conflict latched first keeps that failure out of the persistence log:
-			// report it in place of the conflict when the flush fails too.
-			flushed = this.#storage.drain(this.#sessionFile).then(
+			// The drain hands back (and clears) the first failure of this manager's
+			// own writes, and the conflict latched first keeps that failure out of the
+			// persistence log: report it in place of the conflict when the flush fails too.
+			flushed = this.#drainOwnWrites().then(
 				() => this.flush(),
 				drainError =>
 					this.flush().catch(() => {
@@ -12653,9 +12749,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append copies to the current leaf in order, with fresh ids, parents and runtimes; keep timestamps,
-	 * usage and cache-refresh state. `copyOf` always names the first original, so journal-wide totals
-	 * count a logical call once while branch readers retain its active copy.
+	 * Append copies to the current leaf in order, with fresh ids, parents and runtimes, each selecting itself (no
+	 * `activeLeafId`); keep timestamps, usage and cache-refresh state. `copyOf` always names the first original, so
+	 * journal-wide totals count a logical call once while branch readers retain its active copy.
 	 *
 	 * References follow the copied branch: labels mark their target's copy, a shake shortens the copies of
 	 * the entries it names, a served fallback names its model change's copy, and compactions keep the region
@@ -12674,6 +12770,9 @@ export class SessionManager {
 			copyIds.set(entry.id, id);
 			firstCopyId ??= id;
 			const copy = { ...entry, id, parentId, runtime, copyOf: entry.copyOf ?? entry.id };
+			// A copy goes on the current leaf and selects itself. The original's `activeLeafId` names the leaf of the branch
+			// it was written beside, which can be an entry the caller has just taken off: replayed, it would select that one.
+			delete copy.activeLeafId;
 			if (copy.type === "label") copy.targetId = copyIds.get(copy.targetId) ?? copy.targetId;
 			if (copy.type === "custom" && copy.customType === SHAKE_DELTA_TYPE)
 				copy.data = copiedShakeData(copy.data, copyIds);
@@ -12997,7 +13096,10 @@ export class SessionManager {
 				if (!storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
 					await manager.close();
 					await storage.deleteSessionWithArtifacts(file);
-					await storage.drain();
+					// Durable before the refusal, so the launch that goes on never sees this one again. The delete is
+					// one op over the session's paths, so the drain of its file waits for all of them, and for no other
+					// session's writes.
+					await storage.drain(file);
 					return { status: "owned-elsewhere" };
 				}
 			}

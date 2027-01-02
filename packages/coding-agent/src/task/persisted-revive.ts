@@ -22,6 +22,8 @@ import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
+import type { HindsightSessionStateApi } from "../hindsight/state";
+import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import {
 	type AgentRef,
@@ -139,6 +141,9 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/** {@link root}'s memory, which each agent of its tree aliases, as a fresh spawn does; a worker reaches it on main. */
+	readonly hindsight: HindsightSessionStateApi | undefined;
+	readonly mnemopi: MnemopiSessionStateApi | undefined;
 }
 
 /**
@@ -260,6 +265,8 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				hindsight: root.getHindsightSessionState?.(),
+				mnemopi: root.getMnemopiSessionState?.(),
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -518,6 +525,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
+		// The child keeps its own project's cwd but builds on the root's live inputs, which serve `cwd`: where the
+		// two differ, its mask also loads the root project's secrets, so the values of neither project go out.
+		const secretsProjectDirs =
+			normalizePathForComparison(reopened.getCwd()) === normalizePathForComparison(cwd) ? undefined : [cwd];
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
 			init.skills &&
@@ -528,6 +539,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			}));
 		({ session } = await createAgentSession({
 			cwd,
+			secretsProjectDirs,
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
@@ -549,6 +561,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			parentHindsightSessionState: spec.hindsight,
+			parentMnemopiSessionState: spec.mnemopi,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.

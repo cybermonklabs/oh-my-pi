@@ -1,8 +1,10 @@
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
@@ -89,9 +91,10 @@ export async function embedOpenAI(
 	request: EmbeddingRequest,
 	options: EmbeddingOptions,
 ): Promise<EmbeddingResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	model = withOpenAIVendorBaseUrl(model);
+	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
 	const body = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),

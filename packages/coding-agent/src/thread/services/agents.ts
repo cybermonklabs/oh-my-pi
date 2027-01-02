@@ -326,6 +326,9 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 			bridge.forward(listener, forward => session.subscribe(event => forward(toWireData(event)))),
 		subscribeRunState: (bridge, session, listener) =>
 			bridge.forward(listener, forward => session.subscribeRunState(forward)),
+		subscribeWakeState: (bridge, session, listener) =>
+			bridge.forward(listener, forward => session.subscribeWakeState(forward)),
+		ircWakesPendingNow: (_bridge, session) => session.ircWakesPendingNow(),
 		prompt: (_bridge, session, text, options) => session.prompt(text, options),
 		steer: (_bridge, session, text, images, options) => session.steer(text, images, options),
 		abort: (_bridge, session, options) => session.abort(options),
@@ -381,6 +384,8 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
 		manages: (lifecycle, registry) => lifecycle.manages(registry),
 		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
+		isReleasing: (lifecycle, id) => lifecycle.isReleasing(id),
+		whenReleased: (lifecycle, id) => lifecycle.whenReleased(id),
 		park: (lifecycle, id) => lifecycle.park(id),
 		ensureLive: (lifecycle, id) => lifecycle.ensureLive(id),
 		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
@@ -391,6 +396,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg) => bus.send(msg),
+		sendNotice: (bus, msg) => bus.sendNotice(msg),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),

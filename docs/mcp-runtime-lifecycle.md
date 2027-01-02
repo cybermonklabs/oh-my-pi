@@ -46,9 +46,10 @@ A server that has not answered by the end of the startup window contributes noth
 A server with `lazy: true` stops after validation. It gets no link, resolves no credentials and emits no `connecting` event, and `waitForStartup` leaves it out. `connectServers()` keeps its unresolved config and publishes the tools it had when it last connected, as `MCPTool`s over a `DormantMCPServer` instead of a connection.
 
 - **Where the tools come from**: `MCPToolCache` (`mcp_tools:<name>` in agent.db). Every connect and tool refresh of a configured server writes it, lazy or not, so a server can become lazy later; a dormant start renews the 30-day expiry. The entry holds a hash of the unresolved config without `lazy`, `enabled`, `timeout`, `requestIdFormat` and `instructions`, and another hash is a miss. The host's store does not serve here: its key needs the resolved credentials. With no entry the server has no tools until `/mcp reconnect` or `/mcp test` connects it.
-- **First call**: runs `reconnectServer(name)`, which concurrent calls share, waits until the owning session holds the server's own tools, then sends the call. From there the server is an ordinary connection; its instructions reach the model as a notice before the next request. A failed start fails the call with `requestSent: false` and leaves the tools in place, so a later call starts the server again.
+- **First call**: runs `reconnectServer(name)`, which concurrent calls share, waits until the owning session holds the server's own tools, then sends the call. From there the server is an ordinary connection; its instructions reach the model as a notice before the next request. A failed start fails the call and leaves the tools in place, so a later call starts the server again.
+- **Processes of a first call**: one, when the host knows the protocol era of a stdio server. Otherwise the call waits for the era probe too, which starts up to two short-lived processes before the server's own: at the first start on a host, and for a handshake-era server again once its verdict is older than 7 days. A server that asks for an approval when it starts can then ask more than once.
 - **Dormant again**: `/mcp reload`, a cwd change and a settings change drop the connection and publish the cached tools again. The model keeps the instructions it was told; a dormant server does not withdraw them.
-- **Status**: `getConnectionStatus` stays `disconnected`. `listServers()` and `describeServer()` set `dormant` while no start has failed, and `/mcp list`, `/extensions` and `o2ctl mcp` then say that the server starts on first use.
+- **Status**: `getConnectionStatus` stays `disconnected`. `listServers()` and `describeServer()` set `dormant` while no start has failed, and `/mcp list`, `/extensions` and `o2ctl mcp` then say that the server starts on first use, or, while no tools are known, that it is not started.
 - Mounts ignore `lazy`: mounting is a request to connect.
 
 ### Manager state
@@ -63,12 +64,13 @@ A server with `lazy: true` stops after validation. It gets no link, resolves no 
 
 ### Reconnect
 
-There is no reconnect ladder, crash breaker or background retry schedule in the session; restarting servers is the host's job.
+There is no reconnect ladder or crash breaker in the session; restarting servers is the host's job. Only a lost remote server is tried again without being asked.
 
 - `reconnectServer(name, { manual })` re-resolves credentials. If they changed, the link retargets to the new identity. A manual reconnect (`/mcp reconnect`) additionally sends `omp/restart`, which stops the upstream and clears the host's crash guard; automatic recovery never restarts an upstream, because a modern one is shared with other sessions. Then discovery and catalogs are reloaded.
 - If the tunnel is lost (daemon restart), the link fails its in-flight requests as non-retryable, re-attaches, re-sends its roots, and the manager re-opens subscriptions and reloads catalogs.
 - A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link. A request other than a tool call is then retried once; a refused tool call fails with an unknown outcome, and the next call uses the fresh headers. A step-up challenge (`403` with `insufficient_scope`) asks for consent the same way: the scope granted serves the next call. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
 - A handshake-era HTTP server that expired its session answers 404: the host retires that session, the call fails with an unknown outcome, and the next call opens a new session.
+- A lost `http` or `sse` server gets one quiet attempt after 15 s, with the pause doubled up to 5 minutes, until it runs again, is disconnected or is configured anew (`MCPReconnectPolicy`). It is lost when a reconnect or the reload after a re-attach failed, when the host reports its upstream `failed` after it was connected, or when its startup sent no header because the header's `!command` returned no value. An attempt asks the server itself, not the host's store, runs header commands again, is shared by a reconnect requested meanwhile, and reports nothing until it succeeds. The timer does not keep the process alive. A stdio server, a dormant lazy server and any other server that never connected are not tried again.
 - `/mcp test`, the OAuth discovery probe and other one-off connections pass `live: true`, which sends the `no-store` hint so every answer comes from the server, not the store.
 
 ### Notifications
@@ -138,6 +140,8 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 | Server slower than the startup window | no tools at startup; they register when it answers |
 | Server exits with requests in flight | those requests fail (non-retryable) with exit code and stderr; the next request starts a new process |
 | Server crashes repeatedly | crash guard: requests fail immediately for 30 s; `/mcp reconnect` clears it |
+| Remote server goes away after it was connected | calls fail while it is down; quiet attempts bring it back, also with nobody calling it |
+| Remote server's first connect fails | it stays away until `/mcp reconnect`, unless a header's `!command` returned no value: then quiet attempts go on |
 | Daemon restarts | links re-attach; in-flight requests fail and are not replayed |
 | Daemon unreachable | the in-process host is used |
 | Owning session disposed | its manager disconnects (bounded to 3 s); leases drop and the host collects what is unused |

@@ -1118,6 +1118,45 @@ describe("structured subagent artifacts and results", () => {
 		}
 	});
 
+	it("lets go of a detached run's retained artifacts only once the cleanup the run deferred is done", async () => {
+		// If this regresses, the job that holds a detached run's retained artifacts removes them as it is evicted,
+		// while the run's deferred cleanup (the release of its isolated agent, which captures into them) still writes.
+		const deferred = Promise.withResolvers<void>();
+		mockDiscovery();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			options.onCleanupDeferred?.(deferred.promise);
+			// What `finalizeSubagentLifecycle` does for a run it does not keep.
+			options.onReleaseAdopted?.();
+			await options.onRelease?.();
+			return { ...result(), id: options.id };
+		});
+		const retained: Array<() => Promise<void>> = [];
+		const settled = await settle({ detached: true, onArtifactsRetained: cleanup => retained.push(cleanup) });
+		expect(retained).toHaveLength(1);
+		let deferredDone = false;
+		const removals: string[] = [];
+		const realRm = fs.rm;
+		vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			if (target === settled.artifactsDir)
+				removals.push(deferredDone ? "after the deferred cleanup" : "while the deferred cleanup runs");
+			await realRm(target, options);
+		});
+
+		// The job holding the artifacts is evicted; the run's deferred cleanup then ends.
+		const evicting = retained[0]!();
+		deferredDone = true;
+		deferred.resolve();
+		await evicting;
+
+		expect({
+			removals,
+			removed: await fs.stat(settled.artifactsDir).then(
+				() => false,
+				() => true,
+			),
+		}).toEqual({ removals: ["after the deferred cleanup"], removed: true });
+	});
+
 	it.each([
 		["throws", true],
 		["rejects", false],

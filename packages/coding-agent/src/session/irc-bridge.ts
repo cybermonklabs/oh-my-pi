@@ -1,6 +1,7 @@
 import {
 	type Agent,
 	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
 	ASIDE_MESSAGE_DISCARD,
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
@@ -34,6 +35,11 @@ export interface IrcPendingSnapshot {
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Settle, as delivered, the receipt each record carries: call it once the records are in the transcript. */
+export function commitRecordReceipts(records: readonly AgentMessage[]): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 }
 
 /** Discard each record's delivery receipt when the record will never reach the transcript. */
@@ -243,12 +249,17 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Takes matching records, with their companions, out of every queue a tagged input can wait in. */
+	/** Takes matching records, with their companions, out of the queues a tagged input can wait in, except
+	 *  {@link withdrawIdleWakes}'s. */
 	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
 		const removed = takeQueuedGroups(this.#asides, matches);
 		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
-		removed.push(...takeQueuedGroups(this.#idleWakes, matches));
 		return removed;
+	}
+
+	/** Takes matching records out of the wakes held for the idle delivery window. */
+	withdrawIdleWakes(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		return takeQueuedGroups(this.#idleWakes, matches);
 	}
 
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
@@ -378,6 +389,7 @@ export class IrcBridge {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 }

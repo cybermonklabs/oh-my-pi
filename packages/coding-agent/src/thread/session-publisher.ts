@@ -103,6 +103,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
+		turnInFlight: read.turnInFlight(session),
 		pendingWake: session.pendingWake,
 		ircQueuedFrom: session.queuedIrcSenders(),
 		isPaused: read.isPaused(session),
@@ -754,6 +755,11 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	ircWakesPendingNow: publisher => {
+		// Main's mirror then holds the same state when the answer arrives, and a later change patches it.
+		publisher.flush();
+		return publisher.session.ircWakesPending;
+	},
 	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),

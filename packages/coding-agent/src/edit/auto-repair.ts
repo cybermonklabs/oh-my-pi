@@ -13,6 +13,7 @@
  * 94% under 150 lines; smol fixed 99% with one feedback retry, with ~12% of
  * raw candidates being reverts — hence the explicit revert rejection.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { diffLineRuns, diffLineRunsWithin, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -381,6 +382,10 @@ export async function attemptEditAutoRepair(options: {
 	const apiKey = await registry.getApiKey(model, sessionId);
 	if (!apiKey) return undefined;
 
+	// Before the read below: the file may change while a pause holds the repair.
+	await agentPauseGate.waitOutUserPause(options.signal);
+	if (options.signal?.aborted) return undefined;
+
 	// Repair against the bytes on disk, not the snapshot: a later operation in
 	// the same call or a format-on-write pass may have moved the file since the
 	// observation — and may even have restored the parse.
@@ -418,6 +423,7 @@ export async function attemptEditAutoRepair(options: {
 						maxTokens: COMPLETION_MAX_TOKENS,
 						disableReasoning: true,
 						signal,
+						beforeDispatch: agentPauseGate.userPauseHold(signal),
 						oneOff: true,
 					},
 				);

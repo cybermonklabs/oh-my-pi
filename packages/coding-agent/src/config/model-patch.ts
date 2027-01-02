@@ -290,6 +290,7 @@ export interface ModelPatch {
  *   transport metadata must not be re-merged (see `#mergeCustomModels`).
  */
 type ModelTransportPolicy = "merge" | "replace";
+
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
 	if (patch.name !== undefined) result.name = patch.name;
@@ -297,6 +298,15 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
+	}
+	// A configured capability that enables reasoning (`reasoning: true`, or `thinking` without
+	// `reasoning`) replaces discovery's verdict that the endpoint lists none of the row's effort
+	// routes. A `trustExplicitThinkingOnly` that the provider config or the catalog set is not
+	// that verdict: it stays in the merged compat.
+	const enablesReasoning = patch.reasoning === true || (patch.reasoning === undefined && patch.thinking !== undefined);
+	if (base.effortsUnlisted && enablesReasoning) {
+		delete result.effortsUnlisted;
+		result.reasoning = true;
 	}
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;
@@ -319,6 +329,23 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	}
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
+	if (result.endpointDescription) {
+		// A configured limit, input, reasoning or kind outranks what the endpoint said, on later rebuilds too,
+		// and so does an api that runs another task than the endpoint's.
+		const { contextWindow, maxTokens, input, reasoning, kind } = result.endpointDescription;
+		const apiRunsKind =
+			patch.api === undefined ||
+			(kind !== undefined && (runnerApiKind(patch.api) ?? kind) === kind && apiServesKind(patch.api, kind));
+		const described = {
+			...(patch.contextWindow === undefined && contextWindow !== undefined && { contextWindow }),
+			...(patch.maxTokens === undefined && maxTokens !== undefined && { maxTokens }),
+			...(patch.input === undefined && input !== undefined && { input }),
+			...(patch.reasoning === undefined && patch.thinking === undefined && reasoning !== undefined && { reasoning }),
+			...(patch.kind === undefined && apiRunsKind && kind !== undefined && { kind }),
+		};
+		if (Object.keys(described).length > 0) result.endpointDescription = described;
+		else delete result.endpointDescription;
+	}
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
 	if (patch.sideTurnCache !== undefined) result.sideTurnCache = patch.sideTurnCache;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
@@ -388,11 +415,27 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	// Capacity already includes registry policy and runtime metadata; rebuilding
 	// compat must not replace it with the catalog's baseline limits.
 	built.contextWindow = result.contextWindow;
-	built.maxTokens = result.maxTokens;
+	built.maxTokens = servedOutput(result, result.contextWindow);
 	// Patches never change model identity. Preserve already-resolved pricing,
 	// including earlier custom prices and the deliberate absence of a schedule.
 	built.cost = result.cost;
 	return built;
+}
+
+/**
+ * The output cap `row` serves under `window`: a cap its endpoint listed stops at the window, and
+ * comes back with a wider one. A row no endpoint described keeps its own.
+ */
+function servedOutput(row: Model<Api>, window: number | null): number | null {
+	const described = row.endpointDescription;
+	if (described === undefined) return row.maxTokens;
+	const cap = described.maxTokens ?? row.maxTokens;
+	return cap !== null && window !== null && cap > window ? window : cap;
+}
+
+/** `model` with the context window `window`, its output cap fitted to it as {@link applyModelPatch} fits one. */
+export function withContextWindow(model: Model<Api>, window: number | null): Model<Api> {
+	return { ...model, contextWindow: window, maxTokens: servedOutput(model, window) };
 }
 
 /**

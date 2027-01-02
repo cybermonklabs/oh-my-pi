@@ -3,6 +3,9 @@
 {% if abortReason %}
 <abort-reason>{{abortReason}}{% if resumable %} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{% endif %}</abort-reason>
 {% endif %}
+{% if crossedBudget %}
+<budget-notice requests="{{requests}}" budget="{{crossedBudget}}">This run crossed its soft request budget{% if resumable %} and is still resumable: message it via `write agent://{{id}}` to continue in the same session with its full context.{% else %} before it yielded.{% endif %}</budget-notice>
+{% endif %}
 {% if error %}
 <error>{{error}}</error>
 {% endif %}

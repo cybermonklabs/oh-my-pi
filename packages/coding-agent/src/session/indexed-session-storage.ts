@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
@@ -438,6 +438,62 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 }
 
 const RESOLVED = Promise.resolve();
+
+/**
+ * How long a process exit waits, at most, for the writes still queued on its session stores, from the first exit
+ * callback of a store (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines
+ * that name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
+ * still has time to delete its rows.
+ */
+const EXIT_WAIT_BOUND_MS = 7_000;
+/** When this process's exit stops waiting for queued session writes; set by the first exit callback of a store. */
+let exitWaitUntil: number | undefined;
+
+/**
+ * When this process's exit stops waiting for the writes still queued on its session stores: the first call starts
+ * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait, and a SQL store's lease release at exit, share it.
+ * Called only from exit-only callbacks, so only once the process exits.
+ */
+export function exitWritesDeadline(): number {
+	exitWaitUntil ??= Date.now() + EXIT_WAIT_BOUND_MS;
+	return exitWaitUntil;
+}
+
+/** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. */
+async function settledWithin(work: readonly Promise<unknown>[], ms: number): Promise<"done" | "timeout"> {
+	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => resolve("timeout"), ms);
+	timer.unref();
+	try {
+		return await Promise.race([Promise.allSettled(work).then(() => "done" as const), timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Name each of `files`, whose queued writes the exit stopped waiting for, once on stderr and once in the log; `named`
+ * holds the files this store named already. The write can still land before the process ends, so its entries may
+ * be lost, not surely.
+ */
+function reportUnstored(files: readonly string[], named: Set<string>): void {
+	for (const file of files) {
+		if (named.has(file)) continue;
+		named.add(file);
+		logger.error("Session store: a write was not stored when the exit stopped waiting; its entries may be lost", {
+			file,
+			waitedMs: EXIT_WAIT_BOUND_MS,
+		});
+		// A terminal its owner declared gone can block a write to fd 2 (see postmortem.declareTerminalDead).
+		if (postmortem.isTerminalDeclaredDead()) continue;
+		try {
+			fs.writeSync(
+				2,
+				`${APP_NAME}: the session store did not store a write to ${file} within ${EXIT_WAIT_BOUND_MS / 1000} s of exit; its last entries may be lost\n`,
+			);
+		} catch {}
+	}
+}
 
 /**
  * Queued, unsettled append bytes on one store, across all its paths, above
@@ -1038,17 +1094,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** Paths changed locally while each in-flight backend read of the index ({@link #merge}) ran. */
 	readonly #refreshWindows = new Set<Set<string>>();
 	/**
-	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or of
-	 * the whole store, reports it.
+	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or a
+	 * drain with no path, reports it. A failure is reported only for its own paths: on a store that every
+	 * in-process session shares, another session's refused write is not this session's to report.
 	 */
 	readonly #drainErrors = new Map<string, Error>();
-	/**
-	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
-	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
-	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
-	 * and the failure counts only against its own paths (see {@link #drainErrors}).
-	 */
-	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1074,6 +1124,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/**
+	 * Cancels this store's exit wait ({@link #armExitWait}): set from the store's first write until the exit, and in an
+	 * exit while the wait runs.
+	 */
+	#cancelExitWait: (() => void) | undefined;
+	/** The files this store's exit wait has named as not stored, so each is named once. */
+	readonly #namedAtExit = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -1455,11 +1512,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * How often a store wait that still waits says so again (see {@link waitSaying}). Tests shorten it.
+	 * @internal
+	 */
+	static storeWaitLogIntervalMs = 10_000;
+
+	/**
 	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
 	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
-	 * on `path`, else a failure on another path while no write has landed on the store since it (it may be the store
-	 * refusing every write), once per path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain, and a write still in flight on another path is never waited for.
+	 * on `path` not reported before. A write still in flight on another path is never waited for, and a failure on
+	 * another path is never reported to `path`'s drain: every in-process session writes through one store, so one
+	 * session's refused write is no other session's to report, also while no write has landed since it. Either
+	 * wait says so while it lasts (see {@link waitSaying}).
 	 */
 	async drain(path?: string): Promise<void> {
 		if (path === undefined) {
@@ -1470,16 +1534,13 @@ export class IndexedSessionStorage implements SessionStorage {
 			// it can still publish under a reopened path. An asynchronous write
 			// still waiting for its turn, or preparing its body, has queued
 			// nothing yet, so its place in the write order counts too.
-			while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-				await Promise.allSettled([
-					...this.#drainPending,
-					...this.#pathPending.values(),
-					...this.#asyncWriteTail.values(),
-				]);
-			}
+			await this.waitSaying({ path }, "every write of the store", () => [
+				...this.#drainPending,
+				...this.#pathPending.values(),
+				...this.#asyncWriteTail.values(),
+			]);
 			const first = this.#drainErrors.values().next().value;
 			this.#drainErrors.clear();
-			this.#unconfirmedFailure = undefined;
 			if (first) throw first;
 			return;
 		}
@@ -1490,24 +1551,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this._settlePath(path);
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
-		const unconfirmed = this.#unconfirmedFailure;
-		if (own) {
-			unconfirmed?.reportedTo.add(path);
-			throw own;
-		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			throw unconfirmed.error;
-		}
+		if (own) throw own;
 	}
 
 	/** {@link SessionStorage.drainSessions}. */
 	async drainSessions(files: () => readonly string[]): Promise<void> {
-		for (;;) {
-			const open = this._openWork(files());
-			if (open.length === 0) return;
-			await Promise.allSettled(open);
-		}
+		await this.waitSaying({ files: files() }, "the writes of these sessions and their subagents", () =>
+			this._openWork(files()),
+		);
 	}
 
 	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
@@ -1526,11 +1577,52 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * order; an operation queued meanwhile is waited for too. Reports no failure: that stays for the path's drain.
 	 */
 	protected async _settlePath(path: string): Promise<void> {
-		for (;;) {
+		await this.waitSaying({ path }, "the writes queued for this path", () => {
+			const work: Promise<void>[] = [];
 			const queued = this.#pathPending.get(path);
+			if (queued) work.push(queued);
 			const ordered = this.#asyncWriteTail.get(path);
-			if (queued === undefined && ordered === undefined) return;
-			await Promise.allSettled([queued, ordered]);
+			if (ordered) work.push(ordered);
+			return work;
+		});
+	}
+
+	/**
+	 * Wait until `work()` names nothing left. A wait says so when it starts, with what it drains (`subject`: the
+	 * path, or the session files) and what it waits for (`waitsFor`), and the paths that still hold a write; again,
+	 * as a warning, at every {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits; and how long it
+	 * took, once it said so again. A wait that finds nothing to wait for says nothing. The store's own drain waits,
+	 * and a backend's (the SQL store's lease releases and blob land), say so through it, so a wait that holds a
+	 * session is in the log with what holds it.
+	 */
+	protected async waitSaying(
+		subject: { path?: string; files?: readonly string[] },
+		waitsFor: string,
+		work: () => Promise<void>[],
+	): Promise<void> {
+		let pending = work();
+		if (pending.length === 0) return;
+		const started = Date.now();
+		const state = () => {
+			const paths = this._pathsWithQueuedWrites();
+			return { ...subject, waitsFor, pendingPaths: paths.length, firstPendingPaths: paths.slice(0, 5) };
+		};
+		logger.debug("Session store drain waits", state());
+		let said = false;
+		const timer = setInterval(() => {
+			said = true;
+			logger.warn("Session store drain still waiting", { ...state(), waitedMs: Date.now() - started });
+		}, IndexedSessionStorage.storeWaitLogIntervalMs);
+		// The wait never holds the process open by itself.
+		timer.unref?.();
+		try {
+			while (pending.length > 0) {
+				await Promise.allSettled(pending);
+				pending = work();
+			}
+		} finally {
+			clearInterval(timer);
+			if (said) logger.debug("Session store drain waited", { ...subject, waitsFor, waitedMs: Date.now() - started });
 		}
 	}
 
@@ -2761,18 +2853,14 @@ export class IndexedSessionStorage implements SessionStorage {
 						throw err;
 					}),
 			)
-			.then(wrote => {
-				// A write landed: the store accepts writes, so an earlier failure
-				// was not the whole store's.
-				if (wrote !== false) this.#unconfirmedFailure = undefined;
-			});
+			// A task that wrote nothing (`false`) settles as one that wrote.
+			.then(() => {});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
 				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
 			}
 			throw error;
 		});
@@ -2781,6 +2869,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
 		}
+		this.#armExitWait();
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
@@ -2829,6 +2918,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const settled = Promise.withResolvers<void>();
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
 		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		this.#armExitWait();
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
@@ -2852,6 +2942,72 @@ export class IndexedSessionStorage implements SessionStorage {
 			await write();
 		} finally {
 			reservation.release();
+		}
+	}
+
+	/**
+	 * Make a process exit wait for the writes queued on this store: postmortem's exit-only callback, registered once
+	 * at the store's first write, which holds the store only weakly. At exit it waits until no write is queued on the
+	 * whole store, or until the exit's bound ({@link exitWritesDeadline}), and then names each file whose write was not
+	 * stored. It is no `afterOthers` callback, so a SQL store's lease release, which is, starts once this has settled.
+	 * In an exit it is registered again by the next write once its wait ended, and postmortem runs a registration made
+	 * during the exit at once and waits for it: a write queued later in the exit (a session that a teardown closes, or
+	 * whose aborted run ends then) is waited for too, within the same bound. A close in a running process still waits
+	 * for its own files alone (`SessionManager.close`): only the exit, when no session goes on, waits for every one.
+	 */
+	#armExitWait(): void {
+		if (this.#cancelExitWait) return;
+		const store = new WeakRef(this);
+		const waitAtExit = (): Promise<void> | undefined => {
+			const live = store.deref();
+			return live === undefined ? undefined : live.#waitAtExit();
+		};
+		this.#cancelExitWait = postmortem.register("session-store-writes", waitAtExit, {
+			exitOnly: true,
+			deadlineMs: EXIT_WAIT_BOUND_MS,
+		});
+	}
+
+	/** Whether any write is queued on the store, or holds its place in a path's write order. */
+	#hasQueuedWrites(): boolean {
+		return this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0 || this.#drainPending.size > 0;
+	}
+
+	/**
+	 * The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. The
+	 * first exit callback of any store starts the exit's bound, also when it finds nothing queued.
+	 */
+	#waitAtExit(): Promise<void> | undefined {
+		const until = exitWritesDeadline();
+		if (!this.#hasQueuedWrites()) {
+			this.#disarmExitWait();
+			return undefined;
+		}
+		return this.#waitForQueuedWrites(until);
+	}
+
+	/**
+	 * Cancel this store's exit wait, so the next write registers it again. Called in the same tick as the check that
+	 * found the store idle or the bound spent, so no write queued in between goes without a wait.
+	 */
+	#disarmExitWait(): void {
+		this.#cancelExitWait?.();
+		this.#cancelExitWait = undefined;
+	}
+
+	/** Wait until no write is queued on the store, also one queued meanwhile, until `until`; then name what is left. */
+	async #waitForQueuedWrites(until: number): Promise<void> {
+		try {
+			while (this.#hasQueuedWrites()) {
+				const left = until - Date.now();
+				const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
+				if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
+					reportUnstored(this._pathsWithQueuedWrites(), this.#namedAtExit);
+					return;
+				}
+			}
+		} finally {
+			this.#disarmExitWait();
 		}
 	}
 }

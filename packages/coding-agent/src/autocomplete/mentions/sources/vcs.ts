@@ -2,14 +2,16 @@
  * The repository-refs half of the Git mention category (diffs, branches, commits, tags), one half
  * of the composite in `sources/git.ts`; the GitHub half is `sources/forge.ts`.
  *
- * Uses a stale-while-revalidate per-repo snapshot backed strictly by
- * `@oh-my-pi/pi-natives/vcs` and {@link listGitTags} (no shell spawning).
- * `headSync()` checks for HEAD movement in <0.1ms on every keystroke; stale
- * snapshots refresh in the background without blocking frame 0.
+ * Uses a stale-while-revalidate per-repo snapshot. Branches, status and the default branch come
+ * from `@oh-my-pi/pi-natives/vcs`, tags from {@link listGitTags}. The recent commits come from one
+ * `git log` process ({@link gitLogOnelines}): the native log needs many seconds of CPU per commit
+ * in a clone with many pack files. `headSync()` checks for HEAD movement in <0.1ms on every
+ * keystroke; stale snapshots refresh in the background without blocking frame 0.
  */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { listGitTags } from "../../../internal-urls/git-protocol";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 import {
@@ -25,9 +27,76 @@ import {
 
 const MAX_VCS_ITEMS = 25;
 const COMMIT_LOG_COUNT = 80;
+/** The `git log` process ends after this; the snapshot then has no commits. */
+const COMMIT_LOG_TIMEOUT_MS = 10_000;
+/** How long a refresh waits for the commits after the other reads; later commits join the snapshot when they come. */
+const COMMIT_LOG_WAIT_MS = 250;
+/** Variables that point git at another repository than the one its working dir is in. */
+const GIT_LOCATION_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] as const;
+/**
+ * The list reads a repository before anyone has trusted it, so its git runs no program that the repository's config
+ * names, as the native reads do: no fsmonitor hook (empty, since git before 2.36 would run `false` as a hook), no
+ * signature checker, and no remote command for a lazy fetch.
+ */
+const GIT_UNTRUSTED_ARGS = ["-c", "core.fsmonitor=", "-c", "log.showSignature=false"] as const;
+const GIT_UNTRUSTED_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
 const SNAPSHOT_TTL_MS = 15_000;
 const HEX_PREFIX_RE = /^[0-9a-f]{5,40}$/i;
 const TAG_HINT_RE = /^v\d/i;
+
+/**
+ * The `git log --oneline` lines of the newest `count` commits of the repository at `cwd`; none when git is missing,
+ * fails or runs past {@link COMMIT_LOG_TIMEOUT_MS}. The process runs beside the program and holds no exit (an unref'd
+ * `Bun.spawn`: `ptree`'s wrapper keeps the event loop alive while it reads); a cleanup pass (the session's end, the
+ * process's exit) ends it.
+ */
+async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
+	const env: Record<string, string | undefined> = {
+		...Bun.env,
+		...GIT_UNTRUSTED_ENV,
+		GIT_OPTIONAL_LOCKS: "0",
+		GIT_TERMINAL_PROMPT: "0",
+	};
+	for (const name of GIT_LOCATION_ENV) delete env[name];
+	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
+	const stop = () => child?.kill();
+	const unregister = postmortem.register("mention-git-log", stop);
+	const timer = setTimeout(stop, COMMIT_LOG_TIMEOUT_MS);
+	timer.unref();
+	try {
+		child = Bun.spawn(
+			[
+				"git",
+				...GIT_UNTRUSTED_ARGS,
+				"-C",
+				cwd,
+				"--no-pager",
+				"log",
+				`-${count}`,
+				"--oneline",
+				"--no-decorate",
+				"--no-color",
+			],
+			{
+				env,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "ignore",
+				windowsHide: true,
+			},
+		);
+		child.unref();
+		const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (code === 0) return out.split("\n");
+		logger.debug("git log for the Git mentions gave no commits", { cwd, code, signal: child.signalCode });
+	} catch (error) {
+		logger.debug("git log for the Git mentions did not run", { cwd, error: String(error) });
+	} finally {
+		clearTimeout(timer);
+		unregister();
+	}
+	return [];
+}
 
 interface CommitEntry {
 	readonly sha: string;
@@ -284,20 +353,22 @@ export class GitRefsMentionPart implements MentionPart {
 		this.#inflight = { cwd, promise };
 		void (async () => {
 			try {
-				const [branches, onelines, tags, porcelain, defaultBranch] = await Promise.all([
+				const commitLines = gitLogOnelines(cwd, COMMIT_LOG_COUNT);
+				const [branches, tags, porcelain, defaultBranch] = await Promise.all([
 					repo.listBranches(false).catch(() => [] as string[]),
-					repo.logOnelines(COMMIT_LOG_COUNT).catch(() => [] as string[]),
 					listGitTags(repo).catch(() => [] as string[]),
 					repo.statusPorcelain({}).catch(() => ""),
 					repo.defaultBranch().catch(() => null),
 				]);
+				// A slow log does not hold back the rest: past a short wait, the commits join the snapshot when they come.
+				const early = await Promise.race([commitLines, Bun.sleep(COMMIT_LOG_WAIT_MS).then(() => undefined)]);
 				const latest = headCacheKey(repo);
 				const snapshot: VcsSnapshot = {
 					cwd,
 					headKey: latest.key || headKey,
 					currentBranch: latest.branch,
 					branches,
-					commits: parseOnelines(onelines),
+					commits: parseOnelines(early ?? []),
 					tags,
 					dirtyFiles: parsePorcelainDirtyPaths(porcelain),
 					...parsePorcelainCounts(porcelain),
@@ -306,6 +377,11 @@ export class GitRefsMentionPart implements MentionPart {
 				};
 				this.#snapshot = snapshot;
 				resolve(snapshot);
+				if (!early) {
+					void commitLines.then(lines => {
+						if (this.#snapshot === snapshot) this.#snapshot = { ...snapshot, commits: parseOnelines(lines) };
+					});
+				}
 			} catch {
 				resolve(this.#snapshot);
 			} finally {

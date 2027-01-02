@@ -28,7 +28,7 @@ use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute};
 use parking_lot::Mutex;
 
 use super::{
-	change_privacy::{FileChangePrivacy, Privacy},
+	change_privacy::{FileChangePrivacy, RunPrivacy},
 	vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler},
 };
 use crate::task;
@@ -208,7 +208,7 @@ impl Tracked {
 
 #[derive(Default)]
 struct Policy {
-	privacy: Privacy,
+	privacy: RunPrivacy,
 	tracked: Mutex<Tracked>,
 	/// Repositories [`Policy::checked_out`] opened, by checkout root.
 	repos:   Mutex<HashMap<PathBuf, GitRepo>>,
@@ -279,13 +279,13 @@ impl FileChangeSink {
 	pub(super) fn new(
 		handler: Option<ShellFileChangeHandler>,
 		on_access: Option<ShellAccessHandler>,
-		privacy: Option<FileChangePrivacy>,
+		privacy: RunPrivacy,
 	) -> Self {
 		Self {
 			handler,
 			on_access,
 			access: AtomicU8::new(0),
-			policy: Policy { privacy: privacy.unwrap_or_default().into(), ..Policy::default() },
+			policy: Policy { privacy, ..Policy::default() },
 			reported: AtomicU64::new(0),
 		}
 	}
@@ -514,10 +514,9 @@ fn flushed(collector: &ChangeCollector, sink: &Collected) -> Vec<ShellFileChange
 
 impl TouchSession {
 	fn local(privacy: Option<FileChangePrivacy>) -> napi::Result<Self> {
-		Self::with_policy(Arc::new(Policy {
-			privacy: privacy.unwrap_or_default().into(),
-			..Policy::default()
-		}))
+		let privacy = RunPrivacy::from(privacy.unwrap_or_default());
+		privacy.resolve_now();
+		Self::with_policy(Arc::new(Policy { privacy, ..Policy::default() }))
 	}
 
 	fn with_policy(policy: Arc<Policy>) -> napi::Result<Self> {
@@ -533,6 +532,7 @@ impl TouchSession {
 /// Whether the embedded shell traces external writes through Linux
 /// `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
 /// hook injection for bash runs.
+#[cfg_attr(test, allow(dead_code, reason = "reached only from JavaScript, through napi"))]
 #[napi]
 pub fn has_seccomp_tracking() -> bool {
 	omp_shell::has_seccomp_tracking()
@@ -543,6 +543,7 @@ mod tests {
 	use omp_vfs::{canonical_host_path as real_path, change_path};
 
 	use super::*;
+	use crate::shell::change_privacy::Privacy;
 
 	/// Check the same path spelling and resolved work tree rules as a collector.
 	fn wants(tracked: &mut Tracked, path: &Path) -> bool {
@@ -924,7 +925,7 @@ mod tests {
 				suffix: 0,
 				old:    Some(b"a"),
 				new:    Some(b"b"),
-			}))
+			}));
 		};
 		for p in [
 			private.join("secret"),

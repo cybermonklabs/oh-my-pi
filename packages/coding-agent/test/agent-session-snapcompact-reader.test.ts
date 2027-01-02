@@ -293,10 +293,10 @@ describe("snapcompact archive read by another model", () => {
 		const proxied: Model = { ...claude, baseUrl: "https://claude-proxy.example/v1" };
 		expect(snapcompact.frameDataBytesBudget(claude)).toBeGreaterThan(budget);
 		expect(snapcompact.frameDataBytesBudget(proxied)).toBe(budget);
-		// Incompressible filler: each frame's PNG approaches its raw size, so the variant outgrows 3 MB of base64.
+		// Incompressible filler: each frame's PNG approaches its raw size, so the variant outgrows the default budget.
 		const random = seededRandom(1);
 		const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789     ";
-		const filler = Array.from({ length: 5_000 }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
+		const filler = Array.from({ length: 8_000 }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
 		const sessionManager = SessionManager.inMemory();
 		const seeded = await seedArchive(sessionManager, undefined, gpt, filler);
 		const reader = { ...startSession(sessionManager, gpt), ...seeded };

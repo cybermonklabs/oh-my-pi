@@ -217,7 +217,7 @@ describe("custom message excludeFromContext", () => {
 			await session.sessionManager.ensureOnDisk();
 			const leftFile = session.sessionFile;
 			if (!leftFile) throw new Error("Expected the session to be on disk");
-			expect(await session.sendCustomMessage(row)).toBe(false);
+			expect(await session.sendCustomMessage({ ...row, tag: "bridge-msg-1" })).toBe(false);
 			// The mock reply ignores the abort signal: release it once /new is under way.
 			const leaving = session.newSession();
 			release();
@@ -230,7 +230,9 @@ describe("custom message excludeFromContext", () => {
 			});
 			try {
 				const saved = left.getBranch().filter(entry => entry.type === "custom_message");
-				expect(saved.map(entry => [entry.customType, entry.excludeFromContext])).toEqual([["plugin-stats", true]]);
+				expect(saved.map(entry => [entry.customType, entry.excludeFromContext, entry.tag])).toEqual([
+					["plugin-stats", true, "bridge-msg-1"],
+				]);
 			} finally {
 				await left.close();
 			}

@@ -661,11 +661,10 @@ export interface InteractiveModeContext {
 	 * `true` once `renderInitialMessages` has rendered the session transcript
 	 * into `shell.transcript` at least once.
 	 *
-	 * Extension chat-rebuilds (`ExtensionUiController.#applyCustomMessageDisplay`)
-	 * are gated on this: rebuilding before the initial render would plant a
-	 * session-derived component into the chat that `renderInitialMessages` then
-	 * both re-renders from session entries AND re-appends via
-	 * `preserveExistingChat`, duplicating the message (issue #1955).
+	 * An idle session's custom message is drawn from its event only once this is
+	 * `true`: drawn before, `renderInitialMessages` would both render it from its
+	 * session entry AND re-append it via `preserveExistingChat`, duplicating the
+	 * message (issue #1955).
 	 */
 	initialChatRendered: boolean;
 	isBashMode: boolean;

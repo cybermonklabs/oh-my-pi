@@ -8,7 +8,7 @@
  * file parsed, and committed atomically through the edit tool's `replace`
  * engine with a snapshot guard so concurrent external writes are refused.
  */
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -393,6 +393,8 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		throw new ToolError(`The edit cannot reach ${name}: no credential for ${model.provider}.`);
 	}
 
+	await agentPauseGate.waitOutUserPause(signal);
+	signal?.throwIfAborted();
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
@@ -422,6 +424,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						reasoning,
 						disableReasoning: reasoning === undefined,
 						signal: combined,
+						beforeDispatch: agentPauseGate.userPauseHold(combined),
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);

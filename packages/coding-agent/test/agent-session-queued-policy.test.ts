@@ -313,11 +313,19 @@ describe("queued user delivery policy", () => {
 		},
 	);
 
-	it("retries failed real mnemopi recall on the next committed turn", async () => {
-		const fx = await setupMemory("mnemopi", attempt => {
-			if (attempt === 1) throw new Error("recall unavailable");
-			return "recovered recall";
-		});
+	it.each([
+		["mnemopi", undefined],
+		["hindsight", { "hindsight.recallCooldownMs": 0 }],
+	] as const)("retries failed real %s recall on the next committed turn", async (backendId, overrides) => {
+		const fx = await setupMemory(
+			backendId,
+			attempt => {
+				if (attempt === 1) throw new Error("recall unavailable");
+				return "recovered recall";
+			},
+			false,
+			overrides,
+		);
 		await session.prompt("lookup unavailable");
 		expect(fx.prompt(0)).not.toContain("recovered recall");
 		await session.prompt("lookup recovered");
@@ -326,20 +334,7 @@ describe("queued user delivery policy", () => {
 		expect(fx.recalls()).toBe(2);
 	});
 
-	it("does not retry failed real hindsight recall once its turn is delivered (#21424)", async () => {
-		const fx = await setupMemory("hindsight", attempt => {
-			if (attempt === 1) throw new Error("recall unavailable");
-			return "recovered recall";
-		});
-		await session.prompt("lookup unavailable");
-		await session.prompt("lookup recovered");
-		// The first request went out without the recall; inserting it now would rewrite its cached prefix.
-		expect(fx.prompt(1)).not.toContain("recovered recall");
-		expect(fx.prompt(1)).toEqual(fx.prompt(0));
-		expect(fx.recalls()).toBe(1);
-	});
-
-	it("pauses compaction recall after a failed first-turn recall without rewriting the prompt", async () => {
+	it("pauses compaction and prompt recall after a failed first-turn recall", async () => {
 		const fx = await setupMemory("hindsight", async attempt => {
 			if (attempt === 1) throw new Error("recall unavailable");
 			return "recovered recall";
@@ -359,30 +354,8 @@ describe("queued user delivery policy", () => {
 		expect(await state.recallForCompaction(messages)).toContain("recovered recall");
 		expect(fx.recalls()).toBe(2);
 		await session.prompt("lookup after the wait");
-		expect(requests.at(-1)?.systemPrompt).toEqual(requests[0]?.systemPrompt);
-	});
-
-	it("does not rewrite hindsight prompts after a first turn delivered during a reset's pause", async () => {
-		const failedAt = Date.now();
-		setSystemTime(failedAt);
-		const fx = await setupMemory("hindsight", attempt => {
-			if (attempt === 1) throw new Error("recall unavailable");
-			return "recovered recall";
-		});
-		await session.prompt("lookup unavailable");
-		expect(await session.newSession()).toBe(true);
-
-		await session.prompt("first prompt during the pause");
-		expect(fx.recalls()).toBe(1);
-		expect(fx.requests).toHaveLength(2);
-		expect(fx.prompt(1)).not.toContain("recovered recall");
-		const pausedPrompt = fx.requests[1].systemPrompt;
-
-		setSystemTime(failedAt + 60_000 + 1_000);
-		await session.prompt("ordinary prompt after the pause");
-		expect(fx.recalls()).toBe(1);
-		expect(fx.requests).toHaveLength(3);
-		expect(fx.requests[2].systemPrompt).toEqual(pausedPrompt);
+		expect(fx.recalls()).toBe(3);
+		expect(fx.prompt(-1)).toContain("recovered recall");
 	});
 
 	it("a replacement hindsight state recalls without inheriting the prior state's pause", async () => {

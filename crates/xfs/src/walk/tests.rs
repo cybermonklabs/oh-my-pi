@@ -659,6 +659,10 @@ async fn collect_holds_no_path_the_filter_rejects() {
 	.await
 	.expect("collect");
 	assert_eq!(got.iter().map(|entry| lossy(&entry)).collect::<Vec<_>>(), ["d/needle"]);
+	#[allow(
+		clippy::used_underscore_binding,
+		reason = "the test counts the chunks the collection keeps"
+	)]
 	let most = got._arenas.iter().map(arena::seam::chunks).max();
 	assert!(most <= Some(1), "an arena holds {most:?} chunks: rejected paths were kept");
 }

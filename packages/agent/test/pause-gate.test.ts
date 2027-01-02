@@ -303,4 +303,70 @@ describe("agentPauseGate", () => {
 		expect(agent.state.error).toBeUndefined();
 		expect(mock.calls).toHaveLength(1);
 	});
+
+	describe("userPauseHold", () => {
+		it("lets a request go at once with nothing paused, even when its owner is gone", () => {
+			const hold = agentPauseGate.userPauseHold(AbortSignal.abort(new Error("session closed")));
+			expect(hold()).toBeUndefined();
+		});
+
+		it("holds a request through a pause that returns in the tick of the resume", async () => {
+			agentPauseGate.pause();
+			let open = false;
+			const held = Promise.resolve(agentPauseGate.userPauseHold()()).then(() => {
+				open = true;
+			});
+			await gateWait.parked;
+			agentPauseGate.resume();
+			agentPauseGate.pause();
+			// The wait re-parks through microtasks alone.
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(open).toBe(false);
+			agentPauseGate.resume();
+			await held;
+			expect(open).toBe(true);
+		});
+
+		it("ends the wait with the reason its owner went away", async () => {
+			const owner = new AbortController();
+			const reason = new Error("session closed");
+			agentPauseGate.pause();
+			const held = agentPauseGate.userPauseHold(owner.signal)();
+			owner.abort(reason);
+			await expect(held).rejects.toBe(reason);
+		});
+
+		// A host that holds the gate can wait for the very request: held as well, neither would go on.
+		it("lets a request go while a host holds the gate, and holds the next one after", async () => {
+			const release = agentPauseGate.hold();
+			const hold = agentPauseGate.userPauseHold();
+			expect(hold()).toBeUndefined();
+			agentPauseGate.pause();
+			expect(hold()).toBeUndefined();
+			release();
+			const held = hold();
+			expect(held).toBeInstanceOf(Promise);
+
+			const again = agentPauseGate.hold();
+			await held;
+			expect(agentPauseGate.paused).toBe(true);
+			again();
+		});
+	});
+
+	it("tells its listeners when the user's part changes under a host's hold", () => {
+		const seen: Array<{ paused: boolean; user: boolean }> = [];
+		const unsubscribe = agentPauseGate.onChange(paused => seen.push({ paused, user: agentPauseGate.userPaused }));
+		const release = agentPauseGate.hold();
+		agentPauseGate.pause();
+		agentPauseGate.resume();
+		release();
+		unsubscribe();
+		expect(seen).toEqual([
+			{ paused: true, user: false },
+			{ paused: true, user: true },
+			{ paused: true, user: false },
+			{ paused: false, user: false },
+		]);
+	});
 });

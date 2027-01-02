@@ -427,9 +427,10 @@ export default function (pi: ExtensionAPI) {
 - `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn regardless of `triggerTurn`. Plan mode or user-interrupt auto-resume suppression folds it into context instead
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
 
-When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
-message without starting a turn. A `display: true` message is rendered
-immediately; `"nextTurn"` delivery does not emit that immediate display event.
+When idle without `triggerTurn`, `sendMessage` appends the message without
+starting a turn, with `deliverAs: "nextTurn"` too. The session announces a
+`display: true` message with `message_start` and `message_end`, and a view draws
+it from these events.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
 
@@ -482,12 +483,16 @@ Print mode's `--max-time` also covers extension startup. When it passes before s
 
 Tagged input waiting in the queue is never handed back as editable text, since the editor and RPC clients carry only text and the tag would be lost. It still shows as a queue chip, but Alt+Up steps over it and RPC `remove_queued_message` does not match it, so it stays queued and is delivered with its tag. When the person interrupts (Esc, or RPC `abort_and_restore_queue`), the abort records it in the transcript without starting a turn, tag included, so the bridge can still match it.
 
-`ctx.withdrawQueued(tags, { forInterrupt })` takes tagged input back before the model gets it. It finds input that waits in the steering or follow-up queue or as an aside, that a session switch or an IRC wake holds, that waits for a plugin reload, and that a busy session is still preparing for a queue. The hidden notices queued with an input leave with it. The answer is synchronous:
+`ctx.withdrawQueued(tags, { forInterrupt })` takes tagged input back before the model gets it: what `pi.sendUserInput` sent, and `pi.sendMessage` cards. It finds input that waits in the steering or follow-up queue or as an aside, that a session switch or an IRC wake holds, that waits for a plugin reload, and that a busy session is still preparing for a queue. The hidden notices queued with an input leave with it. The answer is synchronous:
 
-- `withdrawn` lists each removed input: its `tag`, its `queue` (`steering`, `followUp` or `aside`), the `state` it was in, its `message` (absent while it was still being prepared) and its `companions`. It will not reach the transcript, and no turn starts for it.
+- `withdrawn` lists each removed input: its `tag`, its `queue` (`steering`, `followUp`, `aside` or `nextTurn`), the `state` it was in, its `message` (absent while it was still being prepared) and its `companions`. It will not reach the transcript, and no turn starts for it.
 - `taken` lists the tags a run already holds: input that opened the run, and input the run took from a queue and has not recorded yet. Input the transcript already has is in neither list, like a tag that names nothing.
 
 With `forInterrupt: true`, input a run took from a queue but has not recorded is withdrawn too. Use it only when you call `ctx.abort()` in the same synchronous turn, since the running request may already carry that input. Input that opened the run, and live steering already sent to the provider, stay `taken`. A `pi.sendUserInput` call whose input is withdrawn while it is being prepared resolves with `{ handled: "withdrawn" }`. The member is absent when the host does not wire it.
+
+A tagged `pi.sendMessage` card can be withdrawn at every point before a run has it. Its `state` is `admitting` from the send until it enters a queue, joins the transcript or its own run starts: while startup or a plugin reload holds it, while its pictures or its turn are prepared, and while it waits for a compaction. So a card sent to an idle session can be withdrawn too, until its run starts. A card that asked for a turn waits in the `aside` queue while `/new`, `/clear`, a session switch or a reload replaces the conversation, and when one of these or `/compact` ended the setup of its turn. The `nextTurn` queue holds cards sent with `deliverAs: "nextTurn"` and cards that an ACP session keeps for its client's next turn. A withdrawal ends the setup of the turn that only this card asked for. Other cards that waited for the same turn stay queued: they get a turn if one of them asked for it and no abort follows, and wait for the next prompt otherwise. A withdrawal does not undo what already ran for the card, such as a `before_agent_start` handler or a picture description.
+
+While another prompt is being prepared, two waiting cards are out of reach. A card that this prompt took from the `nextTurn` queue is `taken`, and when the prompt ends before its run starts (on Esc, for example), the card returns to the queue and goes with the next prompt. An aside that the prompt added to the transcript is in neither list, although no request holds it yet.
 
 A tagged input has its effects only when it reaches the transcript, or, when it opens a run itself, when that run starts. A withdrawn input, or one whose run never starts, leaves none. Then its turn budget (such as `+500k`) begins, it counts as the person's turn (it ends an interrupt's hold on automatic resumes and answers a refused plan), the model aliases it mentions (a skill's arguments included) are published, and the eval preludes it mentions are switched on. While it waits, its aliases are reserved under their names and announced with it. A reserved name is the next one free when the input arrives and does not change, so it can differ from the name the alias would get alone: an input that reserved `m2` while an earlier one held `m1` keeps `m2` when the earlier one is withdrawn. A budget from an earlier input that reaches the transcript later does not replace one that a later input already began. A tagged follow-up sent after an interrupt can still start a turn, and takes the older follow-ups the interrupt held with it. `chillax` is an exception: it applies when a queued input is taken for delivery, before it reaches the transcript, so it stays in effect when `forInterrupt` withdraws that input.
 
@@ -496,6 +501,14 @@ Payloads passed to `pi.sendMessage` are normalized before delivery
 re-exported by `session/messages.ts`): non-object payloads are coerced to string
 content under the default custom type, missing `customType`/`attribution` fields
 are defaulted, and invalid content collapses to an empty string.
+
+Set `tag` on the payload to match the message later. It is recorded on the
+message, so it appears on its `message_start`/`message_end` events and on its
+`custom_message` entry, and `ctx.withdrawQueued([tag])` takes the message back
+while it waits. Older versions of omp drop the field: check
+`ctx.withdrawsQueuedCards` before you rely on it. A message with
+`excludeFromContext` keeps its tag but is never withdrawn, since it never
+reaches the model.
 
 Set `excludeFromContext: true` on the payload for a row that is drawn and saved
 but never sent to the model, like a `!!` bash run: per-turn stats or status
@@ -528,6 +541,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `pendingWork()` reports whether the session has an active turn or continuation or a job result still waiting to be delivered (`turnRunning`), how many background jobs are running (`backgroundJobs`), and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own. It does not inspect raw JavaScript timers.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
 - `isIdle()`, `hasPendingMessages()`, `withdrawQueued()`, `abort()`
+- `withdrawsQueuedCards`: `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, and `undefined` elsewhere, also in older versions that have `withdrawQueued`
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable (with `input.role`, availability is judged on that tier, so `keep` can be accepted for a larger-context tier the slider is not on), `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape with `options` re-measured for the tier currently selected in the slider, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
@@ -646,7 +660,7 @@ const { id } = await ctx.startAgent!(
 
 ### Live voice on your own peer (`ctx.startLive`)
 
-Start a `/live` session whose audio runs on a WebRTC peer the extension owns, for example a browser on a phone, instead of the host's microphone and speakers. omp keeps everything else: signaling (Codex with the session's OpenAI Codex sign-in or Stencil Cloud with the Stencil account, per `live.provider`, or the [custom live endpoint](./rpc.md#custom-live-endpoint) when `live.endpoint` is set), the bundled live prompt, delegations into this session as ordinary turns, and transcripts. The TUI shows its live visualizer, and `/live` or the stop key ends the call.
+Start a `/live` session whose audio runs on a WebRTC peer the extension owns, for example a browser on a phone, instead of the host's microphone and speakers. omp keeps everything else: signaling (Codex with the session's OpenAI Codex sign-in, Stencil Cloud with the Stencil account, or [OpenAI's API](./rpc.md#openais-api) with the `openai` provider's key, per `live.provider`, or the [custom live endpoint](./rpc.md#custom-live-endpoint) when `live.endpoint` is set), the bundled live prompt, delegations into this session as ordinary turns, and transcripts. The TUI shows its live visualizer, and `/live` or the stop key ends the call.
 
 ```ts
 if (!ctx.startLive) throw new Error("This host does not run live sessions");
@@ -821,6 +835,12 @@ A run that no prompt starts prepares with `reason: "wake"` and an empty `prompt`
 For queued batches, `prompt` contains the already-transformed text of every selected user message, joined with two newlines between messages; text blocks within a message are concatenated. `images` contains their already-normalized images in delivery order. Hidden agent-attributed companions are excluded from these event inputs but remain in the delivered batch. Input hooks, commands, templates, and original attachment preprocessing are not rerun.
 
 Handlers chain from the current base system prompt. Their final override governs the next provider request and its continuations until another prompt, user-containing batch or wake prepares policy. Overrides remain complete replacements, including strings or arrays unrelated to the base; the host never infers or rebases text patches. Returned custom messages are appended once after the original batch; originals retain their order, identity, attribution, and metadata. Host application of results is cancelled if the turn is aborted or the session or queue ownership changes while handlers are pending. An abort also ends the host's wait for a handler that is still pending.
+
+A handler may set `replaceSystemPromptPrefix: true` with its `systemPrompt` to replace the leading policy on a prefix-bound model (one that binds its reasoning to the prompt prefix) of the OpenAI Responses, Azure OpenAI Responses or OpenAI Codex APIs. When the final override differs from the previous run's and the last handler that set `systemPrompt` opted in, the session records the replacement on the branch. Later requests to such a model replay no reasoning from the replies before it, also after a resume, and so do side requests such as remote compaction, `/btw` and handoff. Those requests keep the previous response ID they were built with: a `before_provider_request` hook that adds one, swaps it for another or removes it makes the request fail. An unchanged override records nothing. A run whose final override did not opt in records no new replacement, but the newest one stays in effect: the replies before it still replay no reasoning. Returning no `systemPrompt` cannot opt in, so to opt in to a return to the base prompt, a handler returns `event.systemPrompt` with the flag.
+
+An OpenAI Responses model that takes the system prompt as `developer` items (the GPT-6.2 class) otherwise keeps the prompt its session first sent until a compaction, also after a restart, and is told a change in a notice. The opt-in is the exception. When the final override differs from the prompt the model was last sent, the next request goes out in full with the override as its leading items: it carries the visible conversation, but no reasoning, no response ID and no prompt notice from before. An override equal to the prompt the model was sent changes nothing. While a changed base prompt waits, `event.systemPrompt` is the prompt the session sends, not the waiting one; a replacement takes the waiting change with it, and the handlers then run again over the new base.
+
+An opaque OpenAI compaction made under the old prompt is read no more by that model: the session marks it (`retiredFor` in the entry's `openaiRemoteCompaction`) and sends the history behind it, summarized first where it does not fit. Input that joins a run whose context starts with such a compaction is told the change, and the next run replaces the prompt.
 
 If a returned override's source base changes during preparation (for example, a handler awaits `pi.setActiveTools()`), the host discards that attempt's returned custom messages and staged memory, then repeats policy preparation from the winning base. At most three attempts run per delivery; repeated base changes raise an error without delivering the original input. Queued originals remain queued, and settling the failed turn does not retry them automatically. A new prompt or queued delivery can reopen draining, including synthetic follow-ups and custom messages from extensions or advisors; the pause is not restricted to a user-only retry. Ordinary text is returned through the dropped-prompt callback. Unchanged base content does not trigger a retry, even if a refresh replaces the array. Preparations without an override still use the winning base without rerunning handlers or recall. Ownership is checked again synchronously before publishing results; a late change declines the delivery without committing memory or context.
 

@@ -39,7 +39,9 @@ use omp_shell::{
 	units::{UnitEvent, UnitExit, UnitExitKind, UnitInfo, UnitListener},
 };
 
-use self::{commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem};
+use self::{
+	change_privacy::RunPrivacy, commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem,
+};
 use crate::task;
 
 /// Native non-executing visualization transformations.
@@ -1069,9 +1071,12 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let (run_options, cancel_token) = options.into_core();
+		let (run_options, cancel_token, privacy) = options.into_core();
 		let inner = Arc::clone(&self.inner);
 		task::future(env, "shell.run", async move {
+			if let Some(privacy) = privacy {
+				privacy.resolved().await?;
+			}
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
 			let mut result = inner
 				.run(run_options, chunk_tx, cancel_token.into_core())
@@ -1099,9 +1104,12 @@ impl Shell {
 		#[napi(ts_arg_type = "(error: Error | null, chunk: Buffer) => void")]
 		on_stderr: ThreadsafeFunction<Buffer, UnknownReturnValue>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let (run_options, cancel_token) = options.into_core();
+		let (run_options, cancel_token, privacy) = options.into_core();
 		let inner = Arc::clone(&self.inner);
 		task::future(env, "shell.runStreams", async move {
+			if let Some(privacy) = privacy {
+				privacy.resolved().await?;
+			}
 			// At most 512 KiB queued per descriptor (eight 64 KiB reads).
 			const BYTE_QUEUE_CHUNKS: usize = 8;
 			let (stdout, out) = flume::bounded(BYTE_QUEUE_CHUNKS);
@@ -1333,13 +1341,16 @@ pub(crate) const BRIDGE_QUEUE_CHUNKS: usize = 64;
 pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ShellRunOptions<'_> {
-	fn into_core(self) -> (CoreShellRunOptions, task::CancelToken) {
+	/// The core's options, the run's cancel token, and the privacy boundaries to
+	/// await before the command begins.
+	fn into_core(self) -> (CoreShellRunOptions, task::CancelToken, Option<RunPrivacy>) {
 		let cancel_token = match &self.deadline {
 			Some(deadline) => {
 				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), self.signal)
 			},
 			None => task::CancelToken::new(self.timeout_ms, self.signal),
 		};
+		let (fs, privacy) = self.filesystem.map(ShellFilesystem::into_run_fs).unzip();
 		let run_options = CoreShellRunOptions {
 			term_signal:  self
 				.term_signal
@@ -1348,7 +1359,7 @@ impl ShellRunOptions<'_> {
 			cwd:          self.cwd,
 			env:          self.env,
 			timeout_ms:   self.timeout_ms,
-			filesystem:   self.filesystem.map(ShellFilesystem::into_fs),
+			filesystem:   fs,
 			pipe_taps:    self.streams.map(|streams| Arc::clone(&streams.taps)),
 			trace:        self.trace.map(|trace| Arc::clone(&trace.inner)),
 			speech:       self.speech.map(ShellSpeech::into_host),
@@ -1356,7 +1367,7 @@ impl ShellRunOptions<'_> {
 			observe_jobs: self.observe_jobs.unwrap_or(false),
 			job_limit:    self.job_limit,
 		};
-		(run_options, cancel_token)
+		(run_options, cancel_token, privacy.flatten())
 	}
 }
 

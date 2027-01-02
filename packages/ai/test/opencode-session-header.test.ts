@@ -395,6 +395,18 @@ describe("session header on the Google and Anthropic transports", () => {
 		expect(options.defaultHeaders[SESSION]).toBeUndefined();
 		expect(options.defaultHeaders["X-Claude-Code-Session-Id"]).toBe("session-1");
 	});
+
+	it("names the parent conversation in X-Claude-Code-Session-Id for a side request that reads its cache", async () => {
+		const side = { apiKey: "sk-ant-test", sessionId: "parent:side:1", parentSessionId: "parent" };
+		const [cached, uncached] = await wireHeaders(
+			anthropic(),
+			[side, { ...side, cacheRetention: "none" }],
+			unauthorized,
+		);
+		expect(cached.get("X-Claude-Code-Session-Id")).toBe("parent");
+		// Caching off: nothing to reuse, so the side request keeps its own route.
+		expect(uncached.get("X-Claude-Code-Session-Id")).toBe("parent:side:1");
+	});
 });
 
 describe("generic x-session-id fallback", () => {
@@ -485,10 +497,10 @@ describe("side request affinity on the OpenCode session header", () => {
 		expect(setupHeaders(goMuse(), { ...routed, ...FAMILY })[SESSION]).toBe("parent:task");
 	});
 
-	it("routes by the parent on OpenCode Anthropic while the Claude session header keeps the side id", () => {
+	it("routes by the parent on OpenCode Anthropic, in the Claude session header too", () => {
 		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...routed });
 		expect(options.defaultHeaders[SESSION]).toBe("parent");
-		expect(options.defaultHeaders["X-Claude-Code-Session-Id"]).toBe("parent:side:1");
+		expect(options.defaultHeaders["X-Claude-Code-Session-Id"]).toBe("parent");
 	});
 });
 

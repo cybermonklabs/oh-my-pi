@@ -104,6 +104,10 @@ export interface AgentsProbe {
 	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
+	/** Whether, through this worker's lifecycle proxy, a release of `id` is in flight. */
+	isReleasing(id: string): Promise<boolean>;
+	/** Wait, through this worker's lifecycle proxy, until no release of `id` is in flight. */
+	whenReleased(id: string): Promise<void>;
 	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
@@ -347,6 +351,8 @@ const probe: AgentsProbe = {
 		return session.isDisposed;
 	},
 	manages: async () => AgentLifecycleManager.global().manages(AgentRegistry.global()),
+	isReleasing: async id => AgentLifecycleManager.global().isReleasing(id),
+	whenReleased: async id => AgentLifecycleManager.global().whenReleased(id),
 };
 
 function isProbeGlobals(value: unknown): value is AgentsProbeGlobals {

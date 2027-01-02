@@ -289,20 +289,18 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 	});
 
-	it("consumes the first turn when recall fails, so a later success cannot rewrite the system prompt (#21424)", async () => {
-		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": false }), {
-			sessionId: "s-failed-recall",
-		});
+	it("recalls again at the next prompt when recall fails", async () => {
+		const session = await startSession(
+			hsSettings({ "hindsight.mentalModelsEnabled": false, "hindsight.recallCooldownMs": 0 }),
+			{ sessionId: "s-failed-recall" },
+		);
 		vi.spyOn(HindsightApi.prototype, "recall")
 			.mockRejectedValueOnce(new Error("recall request timed out after 30s"))
 			.mockResolvedValue({ results: [{ id: "0", text: "The deploy host is alpha-7." }] } as never);
 
-		const first = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt");
-		expect(first?.context).toBeUndefined();
-		expect(first?.commit()).toBe(true);
-
-		// The first request went out without <memories>; adding them now would change its cached prefix.
-		expect(await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt")).toBeUndefined();
+		expect(await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt")).toBeUndefined();
+		const second = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt");
+		expect(second?.context).toContain("alpha-7");
 	});
 
 	it("places the <mental_models> block above the <memories> recall block in developer instructions", async () => {

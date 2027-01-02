@@ -667,6 +667,14 @@ impl File for Capture {
 	}
 }
 
+/// `ESPIPE`: a pipe cannot seek.
+fn espipe() -> io::Error {
+	#[cfg(unix)]
+	return io::Error::from_raw_os_error(29);
+	#[cfg(not(unix))]
+	return io::Error::from(io::ErrorKind::NotSeekable);
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -712,12 +720,4 @@ mod tests {
 		assert_eq!(&buf, b"ll");
 		assert_eq!(a.seek(SeekFrom::Current(-1)).unwrap(), 3);
 	}
-}
-
-/// `ESPIPE`: a pipe cannot seek.
-fn espipe() -> io::Error {
-	#[cfg(unix)]
-	return io::Error::from_raw_os_error(29);
-	#[cfg(not(unix))]
-	return io::Error::from(io::ErrorKind::NotSeekable);
 }

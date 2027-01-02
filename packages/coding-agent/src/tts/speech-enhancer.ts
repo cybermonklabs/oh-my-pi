@@ -15,6 +15,7 @@
  *   mechanical {@link SpeakableStream} cleanup — speech never blocks on the
  *   model.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -99,7 +100,9 @@ export class SpeechEnhancer {
 					if (cfgOffline.get(settings) && model.provider !== this.#deps.getSessionProvider?.()) {
 						throw new Error("Speech rewrite provider no longer matches the active session provider.");
 					}
+					await agentPauseGate.waitOutUserPause(signal);
 					const timeout = AbortSignal.timeout(REWRITE_TIMEOUT_MS);
+					const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 					const attempt = await completeSimple(
 						model,
 						{
@@ -112,7 +115,8 @@ export class SpeechEnhancer {
 							maxTokens: ANSWER_MAX_TOKENS,
 							disableReasoning: true,
 							metadata,
-							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+							signal: requestSignal,
+							beforeDispatch: agentPauseGate.userPauseHold(requestSignal),
 							oneOff: true,
 						},
 					);
