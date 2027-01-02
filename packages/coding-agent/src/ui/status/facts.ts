@@ -167,6 +167,8 @@ export interface StatusFacts {
 	readonly git?: {
 		readonly branch: string | null;
 		readonly status: { readonly staged: number; readonly unstaged: number; readonly untracked: number } | null;
+		/** The working-tree counts could not be read; `status` is null. */
+		readonly statusUnread?: boolean;
 		readonly pr: { readonly number: number; readonly url: string } | null;
 	};
 	readonly hostname?: string;

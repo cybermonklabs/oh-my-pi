@@ -9,6 +9,12 @@
 
 `{{repository}}` — not the session cwd. File paths are relative to it; reviewers MUST run version-control commands there and resolve `read` paths against it.
 {% endif %}
+{% if skippedNote %}
+
+### Not In The Diff
+
+{{skippedNote}}
+{% endif %}
 
 ### Changed Files ({{ files | length }} files, +{{totalAdded}}/-{{totalRemoved}} lines)
 

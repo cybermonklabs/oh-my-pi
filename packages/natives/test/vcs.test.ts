@@ -157,7 +157,10 @@ describe("VcsRepo", () => {
 		expect(repo.supports("stagedDiff")).toBe(true);
 		expect(repo.asGit()).not.toBeNull();
 		expect(repo.asJj()).toBeNull();
-		expect((await repo.uncommittedDiff([])).trimEnd()).toBe(await git(root, "diff", "HEAD"));
+		const uncommitted = await repo.uncommittedDiff([]);
+		expect(uncommitted.text.trimEnd()).toBe(await git(root, "diff", "HEAD"));
+		// Git takes no snapshot, so it leaves nothing out.
+		expect(uncommitted.skipped).toEqual([]);
 		const required = vcs.require(root, "stagedDiff");
 		expect(required.kind()).toBe("git");
 		expect(required.supports("revDiff")).toBe(true);

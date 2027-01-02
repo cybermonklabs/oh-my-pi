@@ -199,6 +199,38 @@ pub struct VcsNumstatEntry {
 	/// `skipLargeFiles`.
 	pub skipped: bool,
 }
+/// A path a Jujutsu snapshot left out of the working-copy commit: jj does not
+/// track it, as Git does not track an untracked file.
+#[napi(object)]
+pub struct VcsSkippedPath {
+	/// Workspace-relative path; a byte that is not UTF-8 reads U+FFFD, and a
+	/// directory left out whole ends in `/`.
+	pub path:   String,
+	/// `"notUtf8"`, `"tooLarge"` or `"notAutoTracked"`.
+	pub reason: String,
+	/// For `"tooLarge"`: the file's size in bytes.
+	pub size:   Option<f64>,
+	/// For `"tooLarge"`: the limit it is over, in bytes.
+	pub limit:  Option<f64>,
+}
+/// A patch, with the paths a Jujutsu snapshot left out of it.
+#[napi(object)]
+pub struct VcsDiffText {
+	pub text:    String,
+	pub skipped: Vec<VcsSkippedPath>,
+}
+/// Changed paths, with the paths a Jujutsu snapshot left out of them.
+#[napi(object)]
+pub struct VcsChangedFiles {
+	pub paths:   Vec<String>,
+	pub skipped: Vec<VcsSkippedPath>,
+}
+/// Per-file line counts, with the paths a Jujutsu snapshot left out of them.
+#[napi(object)]
+pub struct VcsNumstat {
+	pub entries: Vec<VcsNumstatEntry>,
+	pub skipped: Vec<VcsSkippedPath>,
+}
 /// One blob or symlink of a tree listing.
 #[napi(object)]
 pub struct VcsTreeEntry {
@@ -496,6 +528,39 @@ impl From<core::TreeDirEntry> for VcsTreeDirEntry {
 impl From<core::NumstatEntry> for VcsNumstatEntry {
 	fn from(v: core::NumstatEntry) -> Self {
 		Self { path: v.path, added: v.added, removed: v.removed, skipped: v.skipped }
+	}
+}
+impl From<core::SkippedPath> for VcsSkippedPath {
+	fn from(v: core::SkippedPath) -> Self {
+		let (reason, size, limit) = match v.reason {
+			core::SkipReason::NotUtf8 => ("notUtf8", None, None),
+			core::SkipReason::TooLarge { size, limit } => {
+				("tooLarge", Some(size as f64), Some(limit as f64))
+			},
+			core::SkipReason::NotAutoTracked => ("notAutoTracked", None, None),
+		};
+		Self { path: v.path, reason: reason.to_owned(), size, limit }
+	}
+}
+fn skipped_paths(skipped: Vec<core::SkippedPath>) -> Vec<VcsSkippedPath> {
+	skipped.into_iter().map(Into::into).collect()
+}
+impl From<core::Snapshotted<String>> for VcsDiffText {
+	fn from(v: core::Snapshotted<String>) -> Self {
+		Self { text: v.value, skipped: skipped_paths(v.skipped) }
+	}
+}
+impl From<core::Snapshotted<Vec<String>>> for VcsChangedFiles {
+	fn from(v: core::Snapshotted<Vec<String>>) -> Self {
+		Self { paths: v.value, skipped: skipped_paths(v.skipped) }
+	}
+}
+impl From<core::Snapshotted<Vec<core::NumstatEntry>>> for VcsNumstat {
+	fn from(v: core::Snapshotted<Vec<core::NumstatEntry>>) -> Self {
+		Self {
+			entries: v.value.into_iter().map(Into::into).collect(),
+			skipped: skipped_paths(v.skipped),
+		}
 	}
 }
 impl From<core::ShowResult> for VcsShowResult {
@@ -821,48 +886,52 @@ impl VcsRepo {
 		})
 	}
 
-	/// Render a patch.
+	/// Render a patch, with the paths a Jujutsu snapshot left out of it.
 	#[napi]
-	pub fn diff_text(&self, options: VcsDiffOptions, signal: Option<Unknown>) -> Promise<String> {
+	pub fn diff_text(
+		&self,
+		options: VcsDiffOptions,
+		signal: Option<Unknown>,
+	) -> Promise<VcsDiffText> {
 		let options = options.into();
 		repo_blocking("vcs.diffText", self.inner.clone(), signal, move |repo| {
-			repo.diff_text(&options)
+			repo.diff_text(&options).map(Into::into)
 		})
 	}
 
-	/// Changed paths.
+	/// Changed paths, with the paths a Jujutsu snapshot left out of them.
 	#[napi]
 	pub fn changed_files(
 		&self,
 		options: VcsDiffOptions,
 		signal: Option<Unknown>,
-	) -> Promise<Vec<String>> {
+	) -> Promise<VcsChangedFiles> {
 		let options = options.into();
 		repo_blocking("vcs.changedFiles", self.inner.clone(), signal, move |repo| {
-			repo.changed_files(&options)
+			repo.changed_files(&options).map(Into::into)
 		})
 	}
 
-	/// Per-file line counts.
+	/// Per-file line counts, with the paths a Jujutsu snapshot left out of
+	/// them.
 	#[napi]
-	pub fn numstat(
-		&self,
-		options: VcsDiffOptions,
-		signal: Option<Unknown>,
-	) -> Promise<Vec<VcsNumstatEntry>> {
+	pub fn numstat(&self, options: VcsDiffOptions, signal: Option<Unknown>) -> Promise<VcsNumstat> {
 		let options = options.into();
 		repo_blocking("vcs.numstat", self.inner.clone(), signal, move |repo| {
-			repo
-				.numstat(&options)
-				.map(|entries| entries.into_iter().map(Into::into).collect())
+			repo.numstat(&options).map(Into::into)
 		})
 	}
 
-	/// Every working-copy change since the last commit.
+	/// Every working-copy change since the last commit, with the paths a
+	/// Jujutsu snapshot left out of it.
 	#[napi]
-	pub fn uncommitted_diff(&self, files: Vec<String>, signal: Option<Unknown>) -> Promise<String> {
+	pub fn uncommitted_diff(
+		&self,
+		files: Vec<String>,
+		signal: Option<Unknown>,
+	) -> Promise<VcsDiffText> {
 		repo_blocking("vcs.uncommittedDiff", self.inner.clone(), signal, move |repo| {
-			repo.uncommitted_diff(&files)
+			repo.uncommitted_diff(&files).map(Into::into)
 		})
 	}
 
@@ -1944,35 +2013,35 @@ impl VcsJjWorkspace {
 		})
 	}
 
-	/// Render working-copy patch.
+	/// Render working-copy patch, with the paths a snapshot left out of it.
 	#[napi]
 	pub fn diff_text(
 		&self,
 		files: Vec<String>,
 		snapshot: bool,
 		signal: Option<Unknown>,
-	) -> Promise<String> {
+	) -> Promise<VcsDiffText> {
 		jj_blocking("vcs.jjDiffText", self.inner.clone(), signal, move |w| {
-			w.diff_text(&files, snapshot)
+			w.diff_text(&files, snapshot).map(Into::into)
 		})
 	}
 
-	/// List changed paths.
+	/// List changed paths, with the paths a snapshot left out of them.
 	#[napi]
 	pub fn changed_files(
 		&self,
 		files: Vec<String>,
 		snapshot: bool,
 		signal: Option<Unknown>,
-	) -> Promise<Vec<String>> {
+	) -> Promise<VcsChangedFiles> {
 		jj_blocking("vcs.jjChangedFiles", self.inner.clone(), signal, move |w| {
-			w.changed_files(&files, snapshot)
+			w.changed_files(&files, snapshot).map(Into::into)
 		})
 	}
 }
 #[cfg(test)]
 mod tests {
-	use super::catch_panic;
+	use super::{VcsChangedFiles, VcsDiffText, VcsNumstat, catch_panic, core};
 
 	/// A gix-style panic (e.g. worker-thread spawn `.expect(...)` hitting
 	/// `ERROR_COMMITMENT_LIMIT`) must surface as a typed backend error carrying
@@ -1992,5 +2061,71 @@ mod tests {
 		}
 		// Non-panicking work passes through untouched.
 		assert_eq!(catch_panic("vcs.test", || Ok(7)).unwrap(), 7);
+	}
+
+	fn skipped() -> Vec<core::SkippedPath> {
+		vec![
+			core::SkippedPath {
+				path:   "big.bin".to_owned(),
+				reason: core::SkipReason::TooLarge { size: 2_097_152, limit: 1_048_576 },
+			},
+			core::SkippedPath { path: "x\u{FFFD}/".to_owned(), reason: core::SkipReason::NotUtf8 },
+			core::SkippedPath {
+				path:   "manual.txt".to_owned(),
+				reason: core::SkipReason::NotAutoTracked,
+			},
+		]
+	}
+
+	/// The paths a jj snapshot left out reach TypeScript with each call's
+	/// result, each with its reason, and a size skip with its size and limit.
+	#[test]
+	fn skipped_paths_reach_typescript_with_their_reasons() {
+		let expected = [
+			("big.bin", "tooLarge", Some(2_097_152.0), Some(1_048_576.0)),
+			("x\u{FFFD}/", "notUtf8", None, None),
+			("manual.txt", "notAutoTracked", None, None),
+		];
+		let rendered = |skipped: Vec<super::VcsSkippedPath>| {
+			skipped
+				.into_iter()
+				.map(|entry| (entry.path, entry.reason, entry.size, entry.limit))
+				.collect::<Vec<_>>()
+		};
+		let expected = expected
+			.iter()
+			.map(|(path, reason, size, limit)| {
+				((*path).to_owned(), (*reason).to_owned(), *size, *limit)
+			})
+			.collect::<Vec<_>>();
+
+		let diff =
+			VcsDiffText::from(core::Snapshotted { value: "patch".to_owned(), skipped: skipped() });
+		assert_eq!(diff.text, "patch");
+		assert_eq!(rendered(diff.skipped), expected);
+
+		let changed = VcsChangedFiles::from(core::Snapshotted {
+			value:   vec!["a.txt".to_owned()],
+			skipped: skipped(),
+		});
+		assert_eq!(changed.paths, vec!["a.txt"]);
+		assert_eq!(rendered(changed.skipped), expected);
+
+		let numstat = VcsNumstat::from(core::Snapshotted {
+			value:   vec![core::NumstatEntry {
+				path:    "a.txt".to_owned(),
+				added:   Some(1),
+				removed: Some(0),
+				skipped: false,
+			}],
+			skipped: skipped(),
+		});
+		assert_eq!(numstat.entries.len(), 1);
+		assert_eq!(numstat.entries[0].path, "a.txt");
+		assert_eq!(rendered(numstat.skipped), expected);
+
+		// Control: a result no snapshot left anything out of carries none.
+		let complete = VcsDiffText::from(core::Snapshotted::complete("patch".to_owned()));
+		assert!(complete.skipped.is_empty());
 	}
 }

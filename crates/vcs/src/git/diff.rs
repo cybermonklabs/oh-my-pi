@@ -2043,7 +2043,7 @@ mod tests {
 		assert!(repo.is_reftable());
 		let vcs = crate::Repo::Git(repo.clone());
 		assert_eq!(
-			vcs.uncommitted_diff(&[]).expect("uncommitted review"),
+			vcs.uncommitted_diff(&[]).expect("uncommitted review").value,
 			git(root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD"])
 		);
 		assert_eq!(
@@ -2089,6 +2089,7 @@ mod tests {
 		assert_eq!(
 			vcs.uncommitted_diff(&[])
 				.expect("unborn review")
+				.value
 				.trim_start_matches('\n'),
 			git(root, &["diff", "--no-ext-diff", "--cached"])
 		);
