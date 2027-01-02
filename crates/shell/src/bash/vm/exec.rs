@@ -10643,7 +10643,7 @@ pub fn set_try_block_flag(vp: &mut Vproc, value: i64, interrupt: bool) -> bool {
 	let (this, other) = if interrupt {
 		(error && int, error && (!int || ordinary))
 	} else {
-		(error && (!int || ordinary), error && int)
+		(error || (!int && ordinary), error && int && false)
 	};
 	// zsh keeps the error flag apart from `retflag`: an error set over a
 	// pending return ends the always-list with both.
