@@ -247,9 +247,10 @@ crate.annotation(
     deps = ["@@//crates/vendor/grep-searcher:grep-searcher"],
 )
 
-# pcre2-sys is a workspace member (crates/vendor/pcre2-sys, patched PCRE2),
-# not a registry crate: its BUILD.bazel sets PCRE2_SYS_STATIC=1, so release
-# addons still never pick up a host libpcre2.
+# pcre2-sys is a workspace member (crates/vendor/pcre2-sys, with the PCRE2
+# 10.50 release in place of the 10.46 it bundles), not a registry crate: its
+# BUILD.bazel sets PCRE2_SYS_STATIC=1, so release addons still never pick up
+# a host libpcre2.
 use_repo(crate, "crates")
 
 # --- msvc cross toolchain (owned by bazel/toolchains/msvc) ---------------------

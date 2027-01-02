@@ -6,9 +6,10 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-# Vendored crate with patched PCRE2 sources (see README.md), promoted to a
-# workspace member so Bazel treats it as first-party (crate_universe's
-# path-dep rendering is machine-local and breaks lockfile portability).
+# Vendored crate with the PCRE2 10.50 release sources in place of the 10.46
+# it bundles (see README.md), promoted to a workspace member so Bazel treats
+# it as first-party (crate_universe's path-dep rendering is machine-local and
+# breaks lockfile portability).
 cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
