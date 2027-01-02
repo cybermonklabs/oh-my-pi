@@ -10184,7 +10184,7 @@ pub fn in_exit_trap(vp: &Vproc) -> bool {
 pub fn zsh_exit_pending(vp: &Vproc) -> Option<i32> {
 	let z = vp.zsh.as_ref()?;
 	let (status, level) = z.exit_pending?;
-	let level = z.exit_origin.map_or(level, |o| o.level);
+	let _ = z.exit_origin;
 	(level as usize > function_depth(&vp.frames)).then_some(status)
 }
 
