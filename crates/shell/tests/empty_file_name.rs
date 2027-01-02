@@ -7,8 +7,9 @@
 //! bash 5.3's `cd ""` is `null directory`, its `history -r ""` `empty
 //! filename`. In zsh mode a `$PATH` candidate that is no regular file is
 //! zsh's `EACCES` (`exec ""` and `""` are `permission denied`, 126), `exec`
-//! of a missing command reports as zsh's `execute` does, and a `#!` line
-//! that names no interpreter reports the script's `ENOEXEC`.
+//! of a missing command reports as zsh's `execute` does (the not-found
+//! hook, else `command not found`), and a `#!` line that names no
+//! interpreter reports the script's `ENOEXEC`.
 //!
 //! Each row runs from a script file `./s.sh` in a fresh directory
 //! ([`files`]) and wants bash 5.3.20's output (bash mode; 5.2.21 agrees but
@@ -717,6 +718,14 @@ const ZSH: &[Row] = &[
 		"",
 		"./s.sh:1: permission denied: foo\n",
 		126,
+	),
+	("exec-nosuch", "exec nosuch; echo \"s=$?\"", "", "./s.sh:1: command not found: nosuch\n", 127),
+	(
+		"exec-hook",
+		"command_not_found_handler() { echo \"cnf:$1\"; return 3; }; exec nosuch; echo after",
+		"cnf:nosuch\n",
+		"",
+		3,
 	),
 	(
 		"exec-hook-empty",
