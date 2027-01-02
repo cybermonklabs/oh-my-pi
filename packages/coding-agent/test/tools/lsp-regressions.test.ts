@@ -4165,15 +4165,18 @@ const wait = setInterval(() => {
 				expect(removal).toBeLessThan(sessionOpen);
 			});
 
-			it("keeps an idle checkout whose removal never reached the server, and removes it at the next open", async () => {
+			it("keeps an idle checkout while its removal waits and when its removal never reached the server, and removes it at the next open", async () => {
 				const { server, client } = await serverClient();
 				const siblingFile = target(siblingRoot);
 				await lspClient.ensureFileOpen(client, siblingFile);
 				const removalBound = new AbortController();
 				const timeout = AbortSignal.timeout.bind(AbortSignal);
-				const bounds = vi
-					.spyOn(AbortSignal, "timeout")
-					.mockImplementation(ms => (ms === 2_000 ? removalBound.signal : timeout(ms)));
+				let boundTaken = false;
+				const bounds = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+					if (ms !== 2_000 || boundTaken) return timeout(ms);
+					boundTaken = true;
+					return removalBound.signal;
+				});
 				const closeWritten = Promise.withResolvers<void>();
 				const releaseClose = Promise.withResolvers<void>();
 				interceptWrites(client, (text, write) => {
@@ -4185,11 +4188,31 @@ const wait = setInterval(() => {
 				shift = PAST_DOCUMENT_IDLE_MS;
 				const sessionOpen = lspClient.ensureFileOpen(client, target(sessionRoot));
 				await closeWritten.promise;
+				const listQueued = client.writeQueue;
+				server.send({ id: 9120, method: "workspace/workspaceFolders" });
+				await untilQueuedAfter(client, listQueued);
+				const edited = path.join(siblingRoot, "src", "other.py");
+				const changeQueued = client.writeQueue;
+				let routed = false;
+				const notified = lspClient
+					.notifyWorkspaceWatchedFiles(sessionRoot, [{ filePath: edited, type: FileChangeType.Changed }])
+					.finally(() => {
+						routed = true;
+					});
+				while (!routed && client.writeQueue === changeQueued) {
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+				}
 				removalBound.abort(new DOMException("The operation timed out.", "TimeoutError"));
 				releaseClose.resolve();
-				await sessionOpen;
+				await Promise.all([sessionOpen, notified]);
 				await opened(server, target(sessionRoot));
 				await barrier(client);
+				expect((await server.waitForReply(9120)).result).toEqual([folder(sessionRoot), folder(siblingRoot)]);
+				expect(server.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
+					{ changes: [{ uri: fileToUri(edited), type: FileChangeType.Changed }] },
+				]);
 				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
 				expect(await workspaceFolders(server, 9121)).toEqual([folder(sessionRoot), folder(siblingRoot)]);
 

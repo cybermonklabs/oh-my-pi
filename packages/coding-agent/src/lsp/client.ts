@@ -633,28 +633,32 @@ function teardownWedgedClient(client: LspClient): void {
 /** Drain budget for a message written after its caller aborted (see {@link queueWriteMessage}). */
 const DELIVER_QUEUED_TIMEOUT_MS = 2_000;
 
+type LspOutgoingMessage = LspJsonRpcRequest | LspJsonRpcNotification | LspJsonRpcResponse;
+
 /**
  * Queue `message` behind earlier writes. A `signal` aborted while the message is
  * still queued skips its write, unless `deliverQueued` is set: then the message is
  * written anyway, bounded by {@link DELIVER_QUEUED_TIMEOUT_MS} instead of `signal`,
  * so writes queued after it never overtake it and a server that stops reading stdin
- * is still torn down.
+ * is still torn down. A function in place of `message` runs when the write's turn
+ * comes and its signal has not aborted, and returns the message to write, or nothing
+ * to write none.
  */
 function queueWriteMessage(
 	client: LspClient,
-	message: LspJsonRpcRequest | LspJsonRpcNotification | LspJsonRpcResponse,
+	message: LspOutgoingMessage | (() => LspOutgoingMessage | undefined),
 	signal?: AbortSignal,
 	deliverQueued = false,
 ): Promise<void> {
 	const write = client.writeQueue
 		.catch(() => {})
-		.then(() =>
-			writeMessage(
-				client.proc.stdin,
-				message,
-				deliverQueued && signal?.aborted ? AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS) : signal,
-			),
-		);
+		.then(() => {
+			const bound = deliverQueued && signal?.aborted ? AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS) : signal;
+			if (typeof message !== "function") return writeMessage(client.proc.stdin, message, bound);
+			if (bound?.aborted) throw abortReason(bound);
+			const built = message();
+			return built && writeMessage(client.proc.stdin, built, bound);
+		});
 	const result = write.catch((err: unknown) => {
 		if (err instanceof LspDrainAbortError) {
 			// Only an abort that raced this write's in-flight drain leaves
@@ -1243,13 +1247,12 @@ function idleWorkspaceFolders(client: LspClient, state: WorkspaceFolderState, op
  * a project loaded for each workspace folder (gopls one view per checkout), so without this every
  * checkout a long session touched stays loaded until the server stops. A later operation on a file
  * there adds its checkout again. Nothing is removed while a request to the server is pending, or
- * when an external lspmux shares the server with other editors. The removal waits for every
- * earlier folder delivery; only then are the checkouts chosen, dropped from the workspace OMP
- * reports and routes file changes for, and the removal queued to be written, all at once, so
- * every later write follows it and a later add of the same checkout comes after it. The returned
- * promise settles once the removal reached the server or failed, or nothing was removed; it never
- * rejects. A removal that failed puts its checkouts back, as the server still has them, and the
- * next open tries again.
+ * when an external lspmux shares the server with other editors. The removal is queued after every
+ * earlier folder delivery. When its turn to be written comes, the checkouts are chosen, dropped
+ * from the workspace OMP reports and routes file changes for, and written, all at once; until
+ * then, and when its bound ends before that turn, they stay. A later add of the same checkout
+ * comes after it. The returned promise settles once the removal was written or failed, or
+ * nothing was removed; it never rejects. A removal whose write failed puts its checkouts back.
  */
 function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Promise<void> {
 	const state = workspaceFolderStates.get(client);
@@ -1266,30 +1269,30 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Prom
 			state.usedAt.set(folder, 0);
 		}
 	};
+	const removal = (): LspJsonRpcNotification | undefined => {
+		if (client.pendingRequests.size > 0) return undefined;
+		removed = idleWorkspaceFolders(client, state, openingUri);
+		if (removed.length === 0) return undefined;
+		const gone = new Set(removed);
+		for (const folder of removed) {
+			state.added.delete(folder);
+			state.usedAt.delete(folder);
+		}
+		for (const [uri, folder] of state.documentFolders) {
+			if (gone.has(folder)) state.documentFolders.delete(uri);
+		}
+		client.lastActivity = Date.now();
+		return {
+			jsonrpc: "2.0",
+			method: "workspace/didChangeWorkspaceFolders",
+			params: { event: { added: [], removed: removed.map(workspaceFolder) } },
+		};
+	};
 	const delivery = state.lastDelivery
 		.catch(() => {})
-		.then(async () => {
-			if (client.pendingRequests.size > 0) return false;
-			removed = idleWorkspaceFolders(client, state, openingUri);
-			if (removed.length === 0) return false;
-			const gone = new Set(removed);
-			for (const folder of removed) {
-				state.added.delete(folder);
-				state.usedAt.delete(folder);
-			}
-			for (const [uri, folder] of state.documentFolders) {
-				if (gone.has(folder)) state.documentFolders.delete(uri);
-			}
-			await sendNotification(
-				client,
-				"workspace/didChangeWorkspaceFolders",
-				{ event: { added: [], removed: removed.map(workspaceFolder) } },
-				AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS),
-			);
-			return true;
-		})
-		.then(delivered => {
-			if (delivered) void client.watchedFiles?.refresh();
+		.then(() => queueWriteMessage(client, removal, AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS)))
+		.then(() => {
+			if (removed.length > 0) void client.watchedFiles?.refresh();
 		}, keep);
 	state.lastDelivery = delivery;
 	return delivery;
