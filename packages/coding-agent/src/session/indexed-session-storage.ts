@@ -484,6 +484,13 @@ const RESOLVED = Promise.resolve();
 const EXIT_WAIT_BOUND_MS = 7_000;
 /** How long a user's exit waits for the store before it says so on stderr, and that Ctrl+C ends the wait. */
 const EXIT_WAIT_NOTICE_MS = 2_000;
+/**
+ * How long after a Ctrl+C that stopped the wait the process ends by itself while other exit steps still run: one of
+ * them can wait for the very write the Ctrl+C gave up on (print mode's session close), and would hold the exit until
+ * postmortem's 10 s deadline. Other steps that settle within it let the pass end as usual, with a SQL store's lease
+ * release.
+ */
+const EXIT_STOP_GRACE_MS = 500;
 /** How long postmortem's pass holds for a store's exit wait: as long as a timer can, since the wait bounds itself. */
 const EXIT_WAIT_HOLD_MS = 2_147_483_647;
 /**
@@ -493,7 +500,10 @@ const EXIT_WAIT_HOLD_MS = 2_147_483_647;
  * reaching the store, and stops once {@link EXIT_WAIT_BOUND_MS} passed with none of them or part of one stored: a
  * long queue of a slow store is saved, and a session that goes on writing through the exit does not hold it. A
  * SIGTERM or SIGHUP that comes meanwhile ends it within {@link EXIT_WAIT_BOUND_MS} of that signal, as it ends an
- * exit it starts. `stopped`: a quiet wait a Ctrl+C ended.
+ * exit it starts. `stopped`: a quiet wait a Ctrl+C ended. The rule comes from the reason that starts the exit alone:
+ * a fatal error during a user's exit does not shorten its wait. A quiet wait has no upper bound while writes keep
+ * landing, so a resume of the session in another process during a wait of over 35 s takes a new session id (the old
+ * process still holds the session's claim).
  */
 type ExitWaitRule = "fixed" | "quiet" | "stopped";
 /** When this process's exit started to wait for queued session writes; set by the first exit callback of a store. */
@@ -509,6 +519,8 @@ let exitWaitSignalAt: number | undefined;
 const exitWaitStop = Promise.withResolvers<void>();
 /** Set once a wait said on stderr that the exit waits for the store: one line per process. */
 let exitWaitSaid = false;
+/** How many files each store whose exit wait runs now waits for: the line that says the exit waits counts them all. */
+const exitWaitingStores = new Set<() => number>();
 
 /**
  * When this process's exit stops waiting for the writes still queued on its session stores. The first call starts
@@ -578,6 +590,7 @@ function listenWhileQuiet(): () => void {
 		exitWaitRule = "stopped";
 		exitWaitStoppedAt = Date.now();
 		exitWaitStop.resolve();
+		exitSoonAfterStop();
 	};
 	// The wait's timer, armed before the signal, ends by the new deadline already: it is at most
 	// EXIT_WAIT_BOUND_MS from a moment before the signal.
@@ -597,6 +610,19 @@ function listenWhileQuiet(): () => void {
 	return () => {
 		for (const [signal, listener] of listening) process.off(signal, listener);
 	};
+}
+
+/**
+ * After a Ctrl+C stopped the wait, end the process {@link EXIT_STOP_GRACE_MS} later, unless every exit step that is
+ * no `afterOthers` one settled by then: each store's wait says what it did not store at once, and another step that
+ * waits for the same write would hold the pass until postmortem's deadline. The `exit` event still runs.
+ */
+function exitSoonAfterStop(): void {
+	const others = postmortem.othersSettled();
+	if (others === undefined) return;
+	const timer = setTimeout(() => postmortem.exitProcess(130, { emitExitEvent: true }), EXIT_STOP_GRACE_MS);
+	timer.unref();
+	void others.then(() => clearTimeout(timer));
 }
 
 /** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. A Ctrl+C that stops the wait ends it too. */
@@ -623,10 +649,15 @@ function sayAtExit(line: string): void {
 	} catch {}
 }
 
-/** Say once per process that the exit waits for the store to take the writes of `files` session files, and that Ctrl+C ends the wait. */
-function sayExitWaits(files: number): void {
+/**
+ * Say once per process that the exit waits for the store to take the writes of the session files every store's
+ * running wait waits for, and that Ctrl+C ends the wait.
+ */
+function sayExitWaits(): void {
 	if (exitWaitSaid) return;
 	exitWaitSaid = true;
+	let files = 0;
+	for (const count of exitWaitingStores) files += count();
 	sayAtExit(
 		`saving the last entries of ${files} session file${files === 1 ? "" : "s"} to the session store; press Ctrl+C to exit without them`,
 	);
@@ -3391,13 +3422,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	async #waitForQueuedWrites(): Promise<void> {
 		const unlisten = listenWhileQuiet();
+		const waitsFor = (): number => this._pathsWithQueuedWrites().length;
+		exitWaitingStores.add(waitsFor);
 		let notice: NodeJS.Timeout | undefined;
 		if (exitWaitRule === "quiet") {
 			const startedAt = exitWaitStarted ?? Date.now();
-			notice = setTimeout(
-				() => sayExitWaits(this._pathsWithQueuedWrites().length),
-				Math.max(0, startedAt + EXIT_WAIT_NOTICE_MS - Date.now()),
-			);
+			notice = setTimeout(sayExitWaits, Math.max(0, startedAt + EXIT_WAIT_NOTICE_MS - Date.now()));
 			notice.unref();
 		}
 		try {
@@ -3415,6 +3445,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		} finally {
 			clearTimeout(notice);
 			unlisten();
+			exitWaitingStores.delete(waitsFor);
 			this.#disarmExitWait();
 		}
 	}

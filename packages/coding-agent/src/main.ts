@@ -2141,6 +2141,9 @@ export async function runRootCommand(
 			if (!(error instanceof SessionStorageConfigError)) throw error;
 			return exitWithError(`Error: ${error.message}`);
 		}
+		// An exit keeps the entries the store has not taken in a private folder, and the next open of each session stores
+		// them; only the command line opts in, so tests and embedders never write to the agent folder.
+		SessionManager.keepUnsentAtExit(path.join(getAgentDir(), "unsent-sessions"));
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
