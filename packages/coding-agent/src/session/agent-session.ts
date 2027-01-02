@@ -3562,7 +3562,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordWithoutTurn([...(this.#fitQueued(pending, [], true) ?? pending)]);
 		const delivery = this.yieldQueue.takeIdle();
 		if (delivery.messages.length === 0) return;
-		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
+		this.#recordWithoutTurn(
+			this.#withPreludeGuide([...(this.#fitQueued(delivery.messages, [], true) ?? delivery.messages)]),
+		);
 		delivery.commit();
 	}
 
@@ -3837,8 +3839,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptChangeNotice = this.#tools.takePromptChangeNotice();
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
-				const delivered = delivery.messages;
-				const turnMessages = delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records;
+				const delivered = delivery.messages.length > 0 ? this.#fitAlongside(records, delivery.messages) : [];
+				const turnMessages =
+					delivered.length > 0 ? [...records, ...this.#withPreludeGuide([...delivered])] : records;
 				// The turn takes the records from here: a dispose during it leaves the records the turn wrote to it.
 				releaseWait();
 				const run = this.agent.prompt(promptChangeNotice ? [promptChangeNotice, ...turnMessages] : turnMessages);
@@ -4773,7 +4776,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.isSessionTransitioning ||
 				this.#pendingAgentContinueCount > 0 ||
 				this.#reloadGate !== undefined,
-			injectIdle: async delivered => {
+			injectIdle: async built => {
+				// Background results that finished while the session slept fit the window as queued messages do.
+				const delivered = [...(this.#fitQueued(built, [], true) ?? built)];
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
@@ -20276,6 +20281,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The records a fit returned ({@link #fitQueued}). */
 	readonly #fittedQueued = new WeakSet<AgentMessage>();
+
+	/** Fits `more` into the room that `records`, which go into the same turn as they are, leave. */
+	#fitAlongside(records: readonly AgentMessage[], more: readonly AgentMessage[]): readonly AgentMessage[] {
+		for (const record of records) this.#fittedQueued.add(record);
+		const out = this.#fitQueued([...records, ...more], [], true);
+		return out ? out.slice(records.length) : more;
+	}
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;

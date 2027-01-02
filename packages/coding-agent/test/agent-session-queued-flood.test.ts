@@ -647,6 +647,39 @@ describe("AgentSession queued messages fit the window", () => {
 		expect(inputs.flatMap(inText)).toEqual([]);
 	});
 
+	it("keeps the turn that background results start at idle under the window", async () => {
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		const { session, mock } = createSession({ during: async () => {} });
+		await session.prompt("go");
+		await session.waitForIdle();
+		const before = mock.calls.length;
+		for (const index of ids) {
+			const kind = `test-result-${index}`;
+			session.yieldQueue.register<string>(kind, {
+				build: entries =>
+					({
+						role: "custom",
+						customType: "async-result",
+						content: entries.join("\n"),
+						display: true,
+						details: { event_id: `job-${index}` },
+						attribution: "agent",
+						timestamp: Date.now(),
+					}) as AgentMessage,
+			});
+			session.yieldQueue.enqueue(kind, `EVENT_${index}_START ${noise(120_000)}`);
+		}
+		const woke = async () => {
+			while (mock.calls.length === before) await Bun.sleep(20);
+			await session.waitForIdle();
+		};
+		expect(await ends(woke())).toBe(true);
+		for (let index = before; index < mock.calls.length; index++) {
+			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
+		}
+		expect(await lostIds(session, mock, ids)).toEqual([]);
+	});
+
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
 		const answer = {
 			customType: "envoy-message",
