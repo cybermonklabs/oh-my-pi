@@ -13,9 +13,11 @@
 # from a run that built the crate only as another crate's dependency (and so did not lint it).
 #
 # The verdict is the cut's rule against clippy-baseline.txt (sc.py parse_clippy): FAIL on findings
-# beyond the baseline, KNOWN within it. The control, as the kit's control tree: an unused import
-# under #[cfg(test)] is planted in each crate's library root, and each crate is linted again; the
-# plant must read as a finding beyond the baseline. Writes $SC/res/clippy-<crate>.json, the logs in
+# beyond the baseline, KNOWN within it. The baseline is the tree's own, as its findings are (the
+# gate's for a tree without one; sc.py tree_list, printed below). The control, as the kit's
+# control tree: an unused import under #[cfg(test)] is planted in each crate's library root, and
+# each crate is linted again; the plant must read as a finding beyond the baseline. Writes
+# $SC/res/clippy-<crate>.json, the logs in
 # $SC/res/logs, and every crate's findings as baseline lines in $SC/res/clippy-findings.txt (the
 # input to regenerate the baseline from a release's run).
 #
@@ -33,6 +35,7 @@ mkdir -p "$res/logs"
 cd "$SC_TREE" || exit 1
 read -ra crates <<< "$SC_CLIPPY_CRATES"
 echo "TOOLCHAIN $(rustc -V) | $(cargo clippy -V)"
+python3 "$tool/sc.py" tree-lists | awk '/clippy-baseline/ { print "LIST " $0 }'
 
 cargo metadata --no-deps --format-version 1 > "$SC/metadata.json" || exit 1
 declare -A dir lib rc secs

@@ -4599,6 +4599,15 @@ tree_lists_lint() {
 		echo "rust-test-compare checks out only part of the tree under test: a list that links elsewhere in it would read as missing"
 		rc=1
 	fi
+	# The summary reads the tree's rustfmt list and clippy baseline (sc.py tree_list): from a whole
+	# tree too, as the rustfmt and clippy jobs read them.
+	n="$(awk '$0 == "  summary:" { on = 1; next } on && /^  [a-z-]+:$/ { on = 0 }
+		on && /^      - / { t = 0 } on && $0 == "          path: tree" { t = 1; seen++ } on && t && /sparse-checkout:/ { bad++ }
+		END { print (seen == 1 && bad + 0 == 0) ? "ok" : "bad" }' "$sc")"
+	if [ "$n" != ok ]; then
+		echo "the summary does not check out the whole tree under test once: its lists would not be the ones the rustfmt and clippy jobs read"
+		rc=1
+	fi
 	if [ "$rc" = 0 ]; then
 		echo "rust_test and rust_test_macos each run gate-in-tree.sh, and rust-test-compare reads the tree's known failures"
 	fi
@@ -4623,6 +4632,7 @@ tlint TL4-the-compare-with-the-gates-list-fails 1 'rust-test-compare does not co
 tlint TL5-the-compare-without-gate-in-tree-fails 1 'rust-test-compare does not compare with the tree.s rust-test-known-failures\.txt' '' '/bash tool\/\.github\/sami\/gate-in-tree\.sh tool\/\.github\/sami tree\/\.github\/sami$/d'
 tlint TL6-the-macos-job-on-a-bash-from-path-fails 1 'rust_test_macos runs gate-in-tree\.sh 0 times, not once, as: /bin/bash ' '/^  rust_test_macos:$/,${s|^          /bin/bash \.\./tool/\.github/sami/gate-in-tree\.sh |          bash ../tool/.github/sami/gate-in-tree.sh |;}'
 tlint TL7-a-partial-tree-checkout-in-the-compare-fails 1 'rust-test-compare checks out only part of the tree under test' '' '/^  rust-test-compare:$/,/^  platforms:$/s|^          path: tree$|          path: tree\n          sparse-checkout: .github/sami|'
+tlint TL8-a-partial-tree-checkout-in-the-summary-fails 1 'the summary does not check out the whole tree under test once' '' '/^  summary:$/,/^  [a-z-]*:$/s|^          path: tree$|          path: tree\n          sparse-checkout: .github/sami|'
 
 echo "rust_test job scripts: $pass passed, $fail failed, $skip skipped"
 [ "$fail" = 0 ] && [ "$pass" -gt 0 ]
