@@ -4076,7 +4076,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * read under its lock ({@link JournalWriteBase.onBase}), a child committed after its preflight among them.
 	 */
 	#namedPaths(entry: RequestEntry): readonly string[] {
-		return entry.effect.kind === "remove" ? uniquePaths([...entry.paths, ...entry.expect.keys()]) : entry.paths;
+		return entry.paths;
 	}
 
 	/** `entry` ended `done`: its pins follow CHAIN9 section 7, its handle resolves, and its receipt is released. */
@@ -4359,21 +4359,6 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#landFrame(path, mtimeMs, path === entry.effect.src ? null : resultEntry(result.dst, mtimeMs));
 			} else if (entry.effect.kind === "remove") this.#landFrame(path, mtimeMs, null);
 			else this.#landFrame(path, mtimeMs, resultEntry(result, mtimeMs));
-		}
-		if (entry.effect.kind !== "remove" || how === "failed") return;
-		// A delete's paths that no frame names: those its lock found after the preflight (CHAIN9 section 5). `written`
-		// sets every path in its result absent and confirmed, with a ticket of its own, so a read that started before
-		// cannot install it; any other answer marks every target it learned.
-		const framed = new Set(frames.map(({ path }) => path));
-		const landed = how === "written" && result !== undefined;
-		for (const path of landed ? (result.paths ?? []) : this.#namedPaths(entry)) {
-			if (framed.has(path)) continue;
-			if (!landed) {
-				this.#mark(path);
-				continue;
-			}
-			this.#rebaseFrames(path, undefined);
-			this.#confirmWritten(path);
 		}
 	}
 
