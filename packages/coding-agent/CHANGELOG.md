@@ -73,6 +73,7 @@
 - While a model cools, titles, `/btw`, compactions, handoffs, branch summaries, judges, advisors and extensions send nothing to it either: such a request ends at once with an error that names the model and the end of its cooldown, or goes to the caller's next model. An advisor keeps an update it could not send for its next review.
 - omp edits files with `hashline` patches by default (`edit.mode`), and Anthropic cache keepalive (`providers.anthropic.cacheKeepalive`) and idle compaction (`compaction.idleEnabled`) stay off until you turn them on.
 - Long resumed sessions hold about a quarter less heap for their older entries' indexes and cold records (measured at 550,000 entries).
+- `retain` and the Mnemopi and Hindsight memory instructions ask for a memory as a record of what was said or done, by whom, when, the reason given and where to find it, not as a durable fact or a bare rule or command, so a later session can weigh a recalled memory instead of obeying it.
 
 ### Fixed
 

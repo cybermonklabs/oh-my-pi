@@ -1,0 +1,58 @@
+/**
+ * What the model is told to keep when it stores a memory: the `retain` tool's description and
+ * one-line summary, and the Mnemopi and Hindsight memory instructions in the system prompt. Each asks
+ * for a record a later session can weigh (what was said or done, by whom, when, the reason given and
+ * where to find it), not for "durable facts" that an agent writes down as bare commands.
+ */
+import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { renderMnemopiInstructions } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
+
+/** Fails with the first part of a record that `text` does not ask for, or the fact wording it still uses. */
+function expectAsksForRecord(text: string): void {
+	for (const part of [/\bwhat was said or done\b/, /\bby whom\b/, /\bwhen\b/, /\breason given\b/]) {
+		expect(text).toMatch(part);
+	}
+	expect(text).toMatch(/\bwhere to find it\b|\ba link or path to the source\b/);
+	expect(text).toMatch(/\ba record, not\b|\bas a record, not as a rule or command\b/);
+	expect(text).not.toMatch(/\bdurable facts\b|\bdurable, reusable knowledge\b|\bimportant facts\b/);
+}
+
+function retainTool(scoping: "per-project" | "per-project-tagged"): MemoryRetainTool {
+	const settings = Settings.isolated({ "memory.backend": "mnemopi", "mnemopi.scoping": scoping });
+	return new MemoryRetainTool({ settings } as unknown as ToolSession);
+}
+
+describe("what the model is told to keep in a memory", () => {
+	it.each(["per-project", "per-project-tagged"] as const)(
+		"the retain tool's description asks for a record, not a rule (%s)",
+		scoping => {
+			expectAsksForRecord(retainTool(scoping).description);
+		},
+	);
+
+	it("the retain tool's one-line summary, listed in the system prompt, asks for a record", () => {
+		const { summary } = retainTool("per-project-tagged");
+		expect(summary).toMatch(/\bwhat was said or done\b/);
+		expect(summary).toMatch(/\bby whom\b/);
+		expect(summary).not.toMatch(/\bfacts\b/);
+	});
+
+	it.each([
+		["top-level, auto-retain on", false],
+		["subagent", true],
+	] as const)("the Mnemopi instructions ask for a record (%s)", (_label, subagent) => {
+		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
+		expectAsksForRecord(renderMnemopiInstructions(settings, subagent));
+	});
+
+	it("the Hindsight instructions ask for a record", async () => {
+		const settings = Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "http://127.0.0.1:9" });
+		const text = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined);
+		if (text === undefined) throw new Error("the Hindsight backend gave no instructions");
+		expectAsksForRecord(text);
+	});
+});
