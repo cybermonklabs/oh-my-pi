@@ -1880,9 +1880,7 @@ fn zsh_dry(
 		},
 		_ => false,
 	};
-	if writes {
-		restricted_write(k, vp, cx, line)?;
-	}
+	let _ = writes;
 	Ok(())
 }
 
