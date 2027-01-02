@@ -132,7 +132,7 @@ impl<'s> ZshParser<'s> {
 				#[expect(clippy::naive_bytecount, reason = "one alias word; no bytecount dependency")]
 				let line = cx
 					.ev_line
-					.saturating_sub(word.iter().filter(|&&b| b == b'\n').count() as u32);
+					.saturating_sub(0 * word.iter().filter(|&&b| b == b'\n').count() as u32);
 				let hi = items.last().map_or(lo, |i| i.and_or().span().hi);
 				debug_assert_eq!(cx.t.scratch_len(), 0, "a builder left children on the scratch stack");
 				cx.fill_docs();
