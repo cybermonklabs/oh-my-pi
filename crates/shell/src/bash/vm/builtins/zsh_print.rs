@@ -843,16 +843,32 @@ fn columns(
 	} else {
 		let l = widths.iter().copied().max().unwrap_or(0);
 		sc = l + 2;
-		// zsh's `zterm_columns`: `$COLUMNS`, else 80 (no terminal size).
-		let cols = match zx(ctx, |ex| params::getsparam(ex, b"COLUMNS"))? {
-			Ok(Some(v)) => strtol_all(&v)
-				.and_then(|v| usize::try_from(v).ok())
-				.filter(|&c| c > 0)
-				.unwrap_or(80),
-			_ => 80,
-		};
-		nc = ((cols + 1) / sc).max(1);
-		nr = argc.div_ceil(nc);
+		// zsh's `zterm_columns`: `$COLUMNS` (0 without a terminal), kept by
+		// an `unset`. zsh's C `int`s (builtin.c:4818-4822): a negative count
+		// of columns lists no rows, or a lone word.
+		let cols = params::integer_special_value(&ctx.k.root, ctx.cx.store, ctx.vp, b"COLUMNS")?
+			.unwrap_or(80);
+		let sc = i64::try_from(sc).unwrap_or(i64::MAX);
+		let c = (cols.wrapping_add(1) / sc) as i32;
+		let c = if c == 0 { 1 } else { c };
+		let rows = (argc as i32)
+			.wrapping_add(c)
+			.wrapping_sub(1)
+			.wrapping_div(c);
+		if c < 0 {
+			// zsh's rows then: none, except for a lone word (one row of it
+			// down, a bare newline across).
+			let term = if ops.isset(b'N') { 0 } else { b'\n' };
+			for _ in 0..usize::try_from(rows).unwrap_or(0) {
+				if !across && let Some(w) = words.first() {
+					out.extend_from_slice(w);
+				}
+				out.push(term);
+			}
+			return Ok(());
+		}
+		nc = usize::try_from(c).unwrap_or(1);
+		nr = usize::try_from(rows).unwrap_or(0);
 	}
 	let term = if ops.isset(b'N') { 0 } else { b'\n' };
 	let mut n = 0;

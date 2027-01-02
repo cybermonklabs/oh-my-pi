@@ -1418,7 +1418,78 @@ pub fn prefix_value(
 		return Ok(BString::from(value));
 	};
 	let old = append.then(|| var.as_scalar().map_or_default(BString::from));
-	convert(k, cx, vp, var.attrs, value, old.as_deref().map(|o| o.as_slice()))
+	let old = old.as_deref().map(|o| o.as_slice());
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh {
+		return convert(k, cx, vp, var.attrs, value, old);
+	}
+	zsh_prefix_value(k, cx, vp, name, &var, value, old)
+}
+
+/// zsh's [`prefix_value`], through the visible variable's attributes
+/// (`assignsparam`). zsh's integer specials (`COLUMNS`, …) are integers
+/// whatever their variable says; `LINES` and `COLUMNS` set to a number
+/// not positive take the terminal's size (`zlevarsetfn`); an integer
+/// with an output base shows it (`setnumvalue`'s `convbase`: with
+/// `typeset -i16 m`, `m=20 cmd` passes `16#14`).
+fn zsh_prefix_value(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+	var: &Var,
+	value: &[u8],
+	old: Option<&[u8]>,
+) -> Result<BString, Diag> {
+	use crate::bash::{
+		vm::zsh::{math, params, specials},
+		zshopt::ZshOpt,
+	};
+	// A local that hides the special (`local -h`) is an ordinary parameter:
+	// its own attributes type it, not its name.
+	let hidden = var.attrs.contains(Attrs::ZSH_HIDE);
+	let sp = specials::lookup(name).filter(|sp| sp.is_plain() && !hidden);
+	let integer = sp.is_some_and(|sp| sp.flags().type_bits() == params::PmFlags::INTEGER);
+	let attrs = if integer {
+		var.attrs.with(Attrs::INTEGER)
+	} else {
+		var.attrs
+	};
+	let mut v = convert(k, cx, vp, attrs, value, old)?;
+	let fail = |k: &mut Kernel, e: StoreError| {
+		k.fail(e);
+		Diag::StoreFailed
+	};
+	// `ERRNO` is the C library's `errno`, an `int` (`errnosetfn`): a number
+	// past its range is cut to one, with the warning a plain assignment
+	// gives (`errno_cut`).
+	if sp.is_some() && name == b"ERRNO" {
+		let n = params::parse_int(&v);
+		let cut = i64::from(n as i32);
+		if cut != n {
+			let d = Diag::Warning { msg: BString::from("errno truncated on assignment") };
+			k.diag(cx, vp, exec::current_line(vp), d);
+			v = BString::from(cut.to_string());
+		}
+	}
+	if let Some(i) = params::zterm_index(sp, name)
+		&& params::parse_int(&v) <= 0
+	{
+		match params::zterm_adjusted(k, cx, vp, i) {
+			Ok(Some(n)) => v = BString::from(n.to_string()),
+			Ok(None) => {},
+			Err(e) => return Err(fail(k, e)),
+		}
+	}
+	let base = attrs.base();
+	if !attrs.contains(Attrs::INTEGER) || matches!(base, 0 | 10) {
+		return Ok(v);
+	}
+	let octal_zeroes = state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Octalzeroes);
+	let octal_zeroes = octal_zeroes.map_err(|e| fail(k, e))?;
+	let c_bases = state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Cbases);
+	let c_bases = c_bases.map_err(|e| fail(k, e))?;
+	let opts = math::Options { octal_zeroes, c_bases, ..math::Options::default() };
+	Ok(BString::from(math::convbase(params::parse_int(&v), i32::from(base), opts)))
 }
 
 /// Assign a scalar (`for` variables, `select`, `read`).

@@ -1036,6 +1036,14 @@ fn zstrtol_underscore(
 	Ok(Strtol { value, end: i, warning })
 }
 
+/// zsh `assignsparam` of an integer from the environment
+/// (`ASSPM_ENV_IMPORT`, params.c:2621-2623): the number
+/// [`zstrtol_underscore`] reads in base 0 with `_` skipped, never
+/// evaluated; 0 when no number leads (`abc`, empty).
+pub fn env_integer(s: &[u8]) -> i64 {
+	zstrtol_underscore(s, 0, 0, true).map_or(0, |r| r.value)
+}
+
 /// C `strtod` over the decimal float syntax `lexconstant` hands it (it
 /// starts at a digit or `.`): the value and the bytes consumed, 0 when
 /// there is no number.
