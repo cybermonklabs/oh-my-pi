@@ -175,7 +175,13 @@ import {
 	type UsageStatistics,
 	type WritableEntry,
 } from "./session-entries";
-import { readSessionHeaderIdSync, readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
+import {
+	readSessionHeaderIdSync,
+	readSessionHeaderPrefix,
+	SESSION_HEADER_READ_LIMIT,
+	sessionHeaderFromPrefix,
+	sessionHeaderIdFromPrefix,
+} from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type {
@@ -249,6 +255,8 @@ import {
 	type JournalTag,
 	type JournalTitle,
 	NO_JOURNAL_TAG,
+	sameRevision,
+	storedDigest,
 } from "./journal-revision";
 import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
 // Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
@@ -2116,6 +2124,179 @@ async function* startsNoted(
 	}
 }
 
+/** What one read of the header a store holds at a path found ({@link readStoredHeader}). */
+interface StoredHeaderRead {
+	/** The session id the header names; undefined when the store holds no row there, or no whole header. */
+	id: string | undefined;
+	/** The revision of the row the bytes came from; undefined on a store that compares no tags, or with no row. */
+	revision: JournalRevision | undefined;
+}
+
+/**
+ * The session id in the header the store holds at `file`, and the revision of the row those bytes came from, both
+ * from one read: a stored chunked read, whose start record names the revision of the row its bytes come from (a
+ * store without chunked reads gives the head alone). The read takes the first {@link SESSION_HEADER_PEEK_BYTES}; when
+ * they end inside the header, one more read takes up to {@link SESSION_HEADER_READ_LIMIT}, as the file reader does for
+ * a long header, and both answers come from that read. A read the storage's index answers with "no such path" is not
+ * taken as the store's answer: the index is read again for `file`, and the read runs once more. A path the store
+ * does not hold reads as no id.
+ */
+async function readStoredHeader(storage: SessionStorage, file: string): Promise<StoredHeaderRead> {
+	const readPrefix = (limit: number) =>
+		retryRacedRead(async (): Promise<{ prefix: Buffer; revision: JournalRevision | undefined }> => {
+			if (!storage.readChunks) {
+				const [head] = await readStoredSlices(storage, file, limit, 0);
+				return { prefix: Buffer.from(head, "utf8"), revision: undefined };
+			}
+			const bytes: Uint8Array[] = [];
+			let revision: JournalRevision | undefined;
+			for await (const item of storage.readChunks(file, 0, "stored", limit)) {
+				if (item instanceof Uint8Array) bytes.push(item);
+				else revision = item.journalRevision;
+			}
+			return { prefix: Buffer.concat(bytes), revision };
+		});
+	let refreshed = !storage.refresh;
+	for (let limit = SESSION_HEADER_PEEK_BYTES; ;) {
+		let read: { prefix: Buffer; revision: JournalRevision | undefined };
+		try {
+			read = await readPrefix(limit);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			if (refreshed) return { id: undefined, revision: undefined };
+			refreshed = true;
+			await storage.refresh?.({ paths: [file] });
+			continue;
+		}
+		const id = sessionHeaderIdFromPrefix(read.prefix);
+		if (id !== undefined || read.prefix.length < limit || limit >= SESSION_HEADER_READ_LIMIT) {
+			return { id, revision: read.revision };
+		}
+		limit = SESSION_HEADER_READ_LIMIT;
+	}
+}
+
+/** One whole read of the row a store holds at a path ({@link readStoredRow}). */
+interface StoredRowRead {
+	/** The session id the header names; undefined when the bytes hold no whole header. */
+	id: string | undefined;
+	/** The revision of the row the bytes came from, as the read's start record named it. */
+	revision: JournalRevision | undefined;
+	size: number;
+	/** A hasher fed exactly the stored bytes, and never fed again. */
+	stored: Bun.CryptoHasher;
+	/** The title the store keeps beside the bytes, as the start record gave it. */
+	title: SessionStorageReadTitle;
+}
+
+/**
+ * One whole read of the row the store holds at `file`: its stored bytes, hashed as they pass, the revision and the title
+ * its start record names, and the session id in its header, from the first {@link SESSION_HEADER_READ_LIMIT} bytes. A
+ * read that another writer's whole write interrupts starts again ({@link retryRacedRead}). A "no such path" from the
+ * storage's index is not the store's answer: the index is read again for `file`, and the read runs once more. A path
+ * the store does not hold reads as undefined.
+ */
+async function readStoredRow(storage: SessionStorage, file: string): Promise<StoredRowRead | undefined> {
+	const read = () =>
+		retryRacedRead(async (): Promise<StoredRowRead> => {
+			const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+			const head: Uint8Array[] = [];
+			let headBytes = 0;
+			let size = 0;
+			let revision: JournalRevision | undefined;
+			let title: SessionStorageReadTitle;
+			for await (const item of storedTranscriptChunks(file, storage)) {
+				if (!(item instanceof Uint8Array)) {
+					revision = item.journalRevision;
+					title = item.title;
+					continue;
+				}
+				stored.update(item);
+				size += item.byteLength;
+				if (headBytes < SESSION_HEADER_READ_LIMIT) {
+					head.push(item);
+					headBytes += item.byteLength;
+				}
+			}
+			const prefix = Buffer.concat(head).subarray(0, SESSION_HEADER_READ_LIMIT);
+			return { id: sessionHeaderIdFromPrefix(prefix), revision, size, stored, title };
+		});
+	for (let refreshed = !storage.refresh; ; refreshed = true) {
+		try {
+			return await read();
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			if (refreshed) return undefined;
+			await storage.refresh?.({ paths: [file] });
+		}
+	}
+}
+
+/**
+ * Whether `title`, the title a read found beside a row's bytes, is `known`, the title metadata a proof of the row holds
+ * ({@link JournalTitle}): the same title, source and time. A row that records no title beside its bytes (an older
+ * build's, whose title is in its bytes) matches a proof that found none there: a comparison of the bytes covers that
+ * title. No known title matches nothing.
+ */
+function titleIsKnown(known: JournalTitle | undefined, title: SessionStorageReadTitle): boolean {
+	if (known === undefined) return false;
+	if (title === undefined || known.title === undefined) return title === known.title;
+	return (
+		title.title === known.title.title &&
+		title.source === known.title.source &&
+		title.updatedAt === known.title.updatedAt
+	);
+}
+
+/** A proven row of a session's journal: a revision, with exactly the bytes and the title the row holds at it. */
+type ProvenRow = JournalPin & { readonly stored: Bun.CryptoHasher; readonly title: JournalTitle };
+
+/**
+ * What a live project move holds of one session's journal, from its freeze until the session's first whole write after
+ * the move lands: the path, and the proof of the row the freeze checked there, a revision with exactly its bytes and
+ * its title, or `"absent"` for a session that stored nothing, whose path held no row. In that time the proof is all the
+ * session expects of its journal ({@link SessionManager.verifyProjectJournal}): each check of the move holds the row to
+ * it, the adoption pins it, the first whole write is compared with its revision, and a refused write goes again in
+ * place only where the row is proven to hold exactly its bytes and title; otherwise the session goes on in a sibling,
+ * or, under `OMP_SESSION_EXCLUSIVE=1`, stops. No read of the row is adopted. Only a read that proves the same bytes and
+ * title moves its revision, and only while it is still the manager's window (a read that outlived its check changes
+ * nothing).
+ *
+ * A later move's freeze starts a window of its own and keeps the open one before it ({@link MoveWindow.prior}): where
+ * that move adopts nothing (its freeze fails, or it rolls back), the window before it holds again. A leave of the path
+ * for a sibling keeps the window until the session left the path ({@link MoveWindow.leaving}).
+ */
+interface MoveWindow {
+	/** The path the proof holds for: the session's path, or, once the moved phase checked it, the one the move gives it. */
+	file: string;
+	/** The proven row; undefined until the freeze's check proves it (the freeze first flushes and drains). */
+	row: ProvenRow | "absent" | undefined;
+	/** The writers are parked: from the freeze until the thaw. */
+	parked: boolean;
+	/** The moved phase adopted the proof: the window ends at the first whole write that lands, not at the thaw. */
+	adopted: boolean;
+	/** The store reported this session's claim lost while the writers were parked: the thaw leaves the journal. */
+	claimLost: boolean;
+	/**
+	 * The open window of the move before this one, at this move's freeze: it holds again where this move adopts
+	 * nothing, with the proof this move's checks left at its path. A whole write that lands meanwhile ends it.
+	 */
+	prior?: MoveWindow;
+	/**
+	 * The session is leaving the path for a sibling: a refusal in the window meanwhile joins this leave, and a reload
+	 * reads nothing. It settles once the session left the path, or stayed where the window ended meanwhile.
+	 */
+	leaving?: Promise<{ file: string | undefined; left: boolean }>;
+}
+
+/** A project move's refusal of a session's journal: the row is not one the move's proof names. */
+class ProjectJournalRefusal extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ProjectJournalRefusal";
+	}
+}
+
 /** The stored bytes of a stored read's `items`, each item hashed into `hasher` as it passes. */
 async function* hashedStoredBytes(
 	items: AsyncIterable<SessionStorageChunk>,
@@ -2987,6 +3168,8 @@ export class SessionManager {
 	 * of the restored entries left from one a later read left ({@link restoreState}).
 	 */
 	#adoptedRead: object | undefined;
+	/** A live project move's hold on this session's journal, from its freeze to the first whole write after it. */
+	#moveWindow: MoveWindow | undefined;
 	/**
 	 * Set once a running agent loop took this manager over
 	 * ({@link claimForWriting}). Every session it switches to afterwards is
@@ -3072,17 +3255,37 @@ export class SessionManager {
 			throw new Error(`Session ${this.#sessionId} has a filesystem operation in progress`);
 		}
 		this.#moveWriter.freeze();
+		// The move's hold on the journal starts before the drain (see MoveWindow): a write the drain sends that another
+		// writer refused is not recovered by adopting that writer's row, and the freeze fails with the refusal.
+		// Where this move adopts nothing, the open window of the move before it holds again (see MoveWindow).
+		const window: MoveWindow | undefined =
+			this.#persist && this.#sessionFile && this.#storage.comparesTags
+				? {
+						file: this.#sessionFile,
+						row: undefined,
+						parked: true,
+						adopted: false,
+						claimLost: false,
+						prior: this.#openMoveWindow(),
+					}
+				: undefined;
+		this.#moveWindow = window;
 		try {
 			this.#moveRollbackDirs = [this.#sessionDir, this.#cwd].filter(dir => dir && fs.existsSync(dir));
 			await this.flush();
 			if (this.#detachedWriterCloses?.size) await Promise.all(this.#detachedWriterCloses);
 			await this.#drainAndCloseWriter();
-			// The synchronous check below reads the store's view of the file: an unconfirmed key is reconciled first, and
-			// stays refused only while a request of it is ambiguous (CHAIN9 section 5; U1 Q1, r6 section 13, 22:27Z).
+			// Requests of the key still ambiguous are settled by their ids (one that stays undecided refuses the freeze),
+			// and an unconfirmed key is reconciled, so the index the adoption and later writes use holds the key's settled
+			// state. The check itself reads the store.
 			const file = this.#sessionFile;
-			if (file && this.#storage.isUnconfirmed?.(file)) await this.#storage.reconcile?.([file]);
-			this.verifyProjectJournal([]);
+			if (file) {
+				await this.#storage.settleRequests?.([file]);
+				if (this.#storage.isUnconfirmed?.(file)) await this.#storage.reconcile?.([file]);
+			}
+			await this.verifyProjectJournal([]);
 		} catch (error) {
+			this.#resumePriorMoveWindow(window);
 			this.#moveWriter.thaw();
 			throw error;
 		}
@@ -3101,26 +3304,342 @@ export class SessionManager {
 		this.#expectFile(stored?.size ?? null, stored?.identity);
 	}
 
-	/** Verify the identity at the published (or rollback) path, including an unmaterialized draft. */
-	verifyProjectJournal(paths: readonly ProjectPathMove[], rollback = false): void {
+	/**
+	 * Check the journal at the published (or rollback) path, including an unmaterialized draft. File storage reads the
+	 * disk file, whose header must be this session's. A store that compares no tags is read through the store: a draft
+	 * passes only where it holds no row, a written session only where its header is this session's. On a store that
+	 * compares tags every check holds the journal to the move's proof ({@link MoveWindow}). The freeze's check makes the
+	 * proof: for a draft, the store's answer that no row is at the path; for a written session, its own header in one
+	 * read, at a revision this manager's pin of the path names (a positive match: an empty slot, a pin that names no
+	 * revision and a pin whose write is not settled match nothing), with the bytes and the title the pin knows. A pin
+	 * that names the revision but not its bytes or its title has them read once, at that revision; a pin of another
+	 * revision passes only where a whole read finds exactly the bytes and the title it knows. A later check passes at
+	 * the proven revision where the path is the proof's; at another revision, or at the new path a move gives the
+	 * journal, only where one whole read finds exactly the proven bytes and title, whose revision is then the proven
+	 * one. A refusal is a {@link ProjectJournalRefusal}.
+	 */
+	async verifyProjectJournal(paths: readonly ProjectPathMove[], rollback = false): Promise<void> {
 		if (rollback && this.#moveRollbackDirs?.some(dir => !fs.existsSync(dir))) {
 			throw new Error(`Cannot thaw session ${this.#sessionId}: its original directory was not restored`);
 		}
 		if (!this.#persist || !this.#sessionFile) return;
 		const file = remapMovePath(this.#sessionFile, paths);
-		if (this.#expectedDiskSize === null && !this.#storage.existsSync(file)) return;
-		if (readSessionHeaderIdSync(file) !== this.#sessionId) {
-			throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
+		if (this.#storage instanceof FileSessionStorage) {
+			if (this.#expectedDiskSize === null && !this.#storage.existsSync(file)) return;
+			if (readSessionHeaderIdSync(file) !== this.#sessionId) {
+				throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
+			}
+			return;
+		}
+		if (!this.#storage.comparesTags) {
+			if (this.#expectedDiskSize === null) {
+				if (await existsReconciled(this.#storage, file)) throw this.#moveRefusal("held", file);
+				return;
+			}
+			const { id } = await readStoredHeader(this.#storage, file);
+			if (id !== this.#sessionId) throw this.#moveRefusal("other", file);
+			return;
+		}
+		const window = this.#moveWindow;
+		if (!window) throw new Error(`Session ${this.#sessionId} is not frozen for a project move`);
+		if (window.row === undefined) await this.#proveMoveSource(window, file);
+		else await this.#checkMoveProof(window, file);
+	}
+
+	/** A project move's refusal of the journal at `file`: `other`'s header, `held` for a draft, `changed`, `unproven`. */
+	#moveRefusal(why: "other" | "held" | "changed" | "unproven" | "raced", file: string): ProjectJournalRefusal {
+		const id = this.#sessionId;
+		switch (why) {
+			case "other":
+				return new ProjectJournalRefusal(`Cannot identify session ${id} at ${file}`);
+			case "held":
+				return new ProjectJournalRefusal(
+					`Cannot move session ${id}: it stored nothing, but ${file} holds a transcript`,
+				);
+			case "changed":
+				return new ProjectJournalRefusal(
+					`Cannot move session ${id}: another writer changed ${file} after this session last wrote or read it`,
+				);
+			case "unproven":
+				return new ProjectJournalRefusal(
+					`Cannot move session ${id}: nothing it wrote or read proves what ${file} holds`,
+				);
+			case "raced":
+				return new ProjectJournalRefusal(
+					`Cannot move session ${id}: its journal changed while the move read ${file}`,
+				);
 		}
 	}
 
-	/** Called only after verification, with all writers parked. The coordinator already moved the bytes. */
+	/** Throw unless `window` is still this manager's move window, at `file`, with the proof `row` (see MoveWindow). */
+	#assertMoveWindow(window: MoveWindow, file: string, row: MoveWindow["row"]): void {
+		if (this.#moveWindow !== window || window.file !== file || window.row !== row)
+			throw this.#moveRefusal("raced", file);
+	}
+
+	/** The freeze's check of the journal at `file` (see {@link verifyProjectJournal}): the proof `window` holds from now. */
+	async #proveMoveSource(window: MoveWindow, file: string): Promise<void> {
+		const storage = this.#storage;
+		// A first write whose answer was lost is settled by its id first: where it landed, the session is written.
+		const own = this.#unansweredFirstPublishes;
+		if (own?.file === file) await this.#recoverOwnFirstPublish(own, true);
+		this.#assertMoveWindow(window, file, undefined);
+		if (this.#expectedDiskSize === null) {
+			const revision = await storage.readStoredRevision?.(file);
+			this.#assertMoveWindow(window, file, undefined);
+			if (revision !== "absent") throw this.#moveRefusal("held", file);
+			window.row = "absent";
+			return;
+		}
+		const pin = storage.pinnedRevision?.(file, this);
+		// The freeze settled every request of the path: a pin whose write is still undecided proves nothing.
+		if (!pin || pin.unknown) throw this.#moveRefusal("unproven", file);
+		const { id, revision } = await readStoredHeader(storage, file);
+		this.#assertMoveWindow(window, file, undefined);
+		if (id !== this.#sessionId) throw this.#moveRefusal("other", file);
+		if (revision === undefined || revision === "absent") throw this.#moveRefusal("unproven", file);
+		if (storage.pinMatches?.(file, this, revision) !== true) {
+			// Another revision, or a pin that names none: only exactly the bytes and the title the pin knows prove it.
+			if (!pin.stored || !pin.title) {
+				throw this.#moveRefusal(pin.tag === NO_JOURNAL_TAG ? "unproven" : "changed", file);
+			}
+			const same = await this.#provenSameBytes(pin.size);
+			this.#assertMoveWindow(window, file, undefined);
+			if (!same) throw this.#moveRefusal("changed", file);
+		}
+		const proven = storage.pinnedRevision?.(file, this);
+		if (!proven || proven.unknown || proven.tag === NO_JOURNAL_TAG) throw this.#moveRefusal("unproven", file);
+		if (proven.stored && proven.title) {
+			window.row = { size: proven.size, tag: proven.tag, stored: proven.stored.copy(), title: proven.title };
+			return;
+		}
+		// The pin names the revision but not its bytes or its title: one whole read at that revision gives them.
+		const read = await readStoredRow(storage, file);
+		this.#assertMoveWindow(window, file, undefined);
+		if (read?.id !== this.#sessionId || !sameRevision(read.revision, proven))
+			throw this.#moveRefusal("changed", file);
+		window.row = { size: read.size, tag: proven.tag, stored: read.stored, title: { title: read.title } };
+		this.#pinMoveProof(window);
+	}
+
+	/**
+	 * A later check of the journal at `file` against the proof `window` holds (see {@link verifyProjectJournal}). Where
+	 * a whole read proves the row again, at another revision or another path, the proof names that read's revision
+	 * and path from then on.
+	 */
+	async #checkMoveProof(window: MoveWindow, file: string): Promise<void> {
+		const storage = this.#storage;
+		const { row, file: at } = window;
+		if (row === undefined) throw this.#moveRefusal("unproven", file);
+		if (row === "absent") {
+			const revision = await storage.readStoredRevision?.(file);
+			this.#assertMoveWindow(window, at, row);
+			if (revision !== "absent") throw this.#moveRefusal("held", file);
+			window.file = file;
+			return;
+		}
+		if (file === at) {
+			const header = await readStoredHeader(storage, file);
+			this.#assertMoveWindow(window, at, row);
+			if (header.id !== this.#sessionId) throw this.#moveRefusal("other", file);
+			if (sameRevision(header.revision, row)) {
+				this.#pinMoveProof(window);
+				return;
+			}
+		}
+		const read = await readStoredRow(storage, file);
+		this.#assertMoveWindow(window, at, row);
+		if (read?.id !== this.#sessionId) throw this.#moveRefusal("other", file);
+		if (
+			read.revision === undefined ||
+			read.revision === "absent" ||
+			read.size !== row.size ||
+			storedDigest(read.stored) !== storedDigest(row.stored) ||
+			!titleIsKnown(row.title, read.title)
+		) {
+			throw this.#moveRefusal("changed", file);
+		}
+		window.file = file;
+		window.row = { size: read.size, tag: read.revision.tag, stored: row.stored, title: row.title };
+		this.#pinMoveProof(window);
+	}
+
+	/**
+	 * Where the proof `window` holds is this manager's session file, make its pin of the file the proof: the revision,
+	 * with exactly its bytes and its title. A pin that already is stays, with its token.
+	 */
+	#pinMoveProof(window: MoveWindow): void {
+		const row = window.row;
+		if (this.#moveWindow !== window || window.file !== this.#sessionFile || row === undefined || row === "absent")
+			return;
+		const pin = this.#storage.pinnedRevision?.(window.file, this);
+		if (
+			pin?.stored &&
+			pin.title === row.title &&
+			!pin.unknown &&
+			sameRevision(pin, row) &&
+			storedDigest(pin.stored) === storedDigest(row.stored)
+		) {
+			return;
+		}
+		this.#storage.pinRevision?.(
+			window.file,
+			{ size: row.size, tag: row.tag, stored: row.stored.copy(), title: row.title },
+			this,
+		);
+	}
+
+	/** End the move window `window`, when it is still this manager's (by default, whichever it is). */
+	#endMoveWindow(window: MoveWindow | undefined = this.#moveWindow): void {
+		if (window !== undefined && this.#moveWindow === window) this.#moveWindow = undefined;
+	}
+
+	/**
+	 * End the move window `window` of a move that adopted nothing, when it is still this manager's: the window of the
+	 * move before it ({@link MoveWindow.prior}) holds again where its path is still the session's, with the proof this
+	 * move's checks left there.
+	 */
+	#resumePriorMoveWindow(window: MoveWindow | undefined): void {
+		if (this.#moveWindow !== window) return;
+		const prior = window?.prior;
+		if (prior === undefined || prior.file !== this.#sessionFile) {
+			this.#moveWindow = undefined;
+			return;
+		}
+		if (window?.row !== undefined && window.file === prior.file) prior.row = window.row;
+		this.#moveWindow = prior;
+	}
+
+	/** This manager's move window, once adopted and thawed, while its session file is the window's path. */
+	#openMoveWindow(): MoveWindow | undefined {
+		const window = this.#moveWindow;
+		return window?.adopted && !window.parked && window.file === this.#sessionFile ? window : undefined;
+	}
+
+	/** This manager's move window, when `error` is a write conflict at its path, which is this manager's session file. */
+	#moveWindowOf(error: unknown): MoveWindow | undefined {
+		const window = this.#moveWindow;
+		if (!window || window.file !== this.#sessionFile || !(error instanceof SessionWriteConflictError))
+			return undefined;
+		return path.resolve(error.path) === path.resolve(window.file) ? window : undefined;
+	}
+
+	/**
+	 * Whether the row at the path of the open move window `window` is still its proof ({@link #checkMoveProof}), once
+	 * this manager's own queued writes settled and its undecided requests were settled by their ids. A read that gets
+	 * no answer rejects, and the session stays at the file ({@link #unreadFile}).
+	 */
+	async #provenMoveRow(window: MoveWindow): Promise<boolean> {
+		const file = window.file;
+		this.#unreadFile = file;
+		await this.#storage.confirmWrites?.(file).catch(() => undefined);
+		await this.#settleBeforeAdopt(file);
+		if (this.#moveWindow !== window || this.#sessionFile !== file) return false;
+		try {
+			await this.#checkMoveProof(window, file);
+		} catch (error) {
+			if (!(error instanceof ProjectJournalRefusal)) throw error;
+			this.#unreadFile = undefined;
+			return false;
+		}
+		this.#unreadFile = undefined;
+		return true;
+	}
+
+	/**
+	 * Leave the path of the move window `window` for a sibling, whose first write creates it
+	 * ({@link #moveOffSessionFile}), or, under `OMP_SESSION_EXCLUSIVE=1`, stop: the row there is not the proof, and
+	 * nothing of it is read into this session. The window holds until the session left the path: a refusal meanwhile
+	 * joins this leave ({@link MoveWindow.leaving}). A conflict at the sibling is reported, not read back
+	 * ({@link #freshConflictFiles}). Once the session left, the store forgets `error`. Returns the sibling.
+	 */
+	async #leaveMoveWindow(window: MoveWindow, error?: SessionWriteConflictError): Promise<string | undefined> {
+		window.leaving ??= this.#moveOffMoveWindow(window);
+		const leaving = window.leaving;
+		try {
+			const { file, left } = await leaving;
+			if (left && file && error) this.#storage.dropRecoveredRefusal?.(error);
+			return file;
+		} finally {
+			if (window.leaving === leaving) window.leaving = undefined;
+		}
+	}
+
+	/**
+	 * The one leave of the path of the move window `window` ({@link #leaveMoveWindow}), once this manager's own writes
+	 * there are confirmed. Where the window ended or the session went to another path meanwhile, it stays there.
+	 */
+	async #moveOffMoveWindow(window: MoveWindow): Promise<{ file: string | undefined; left: boolean }> {
+		const journal = window.file;
+		if (this.#storage.defersSyncPublish) await this.#storage.confirmWrites?.(journal).catch(() => undefined);
+		if (this.#moveWindow !== window || this.#sessionFile !== journal) return { file: this.#sessionFile, left: false };
+		this.#endMoveWindow(window);
+		const sibling = this.#moveOffSessionFile("replaced", {
+			why: "the journal changed after the project move checked it",
+		});
+		if (sibling) this.#freshConflictFiles.add(path.resolve(sibling));
+		return { file: sibling, left: true };
+	}
+
+	/**
+	 * A write conflict at the path of this manager's move window (see MoveWindow): no read of the row is adopted. One
+	 * the freeze's drain met is reported, and the freeze fails with it. After the adoption, a conflict with this
+	 * manager's own first write whose answer was lost is settled by that write's id ({@link #recoverOwnFirstPublish}):
+	 * where it landed the row is this session's, and the window ends. Otherwise the write goes again in place only
+	 * where the row is proven to be the proof ({@link #provenMoveRow}); else the session leaves for a sibling.
+	 */
+	async #recoverInMoveWindow(
+		window: MoveWindow,
+		error: SessionWriteConflictError,
+		recoveries: number,
+		queued: boolean,
+	): Promise<string | undefined> {
+		if (!window.adopted || window.parked) return undefined;
+		this.#takenOverConflicts.add(error);
+		const own = this.#ownFirstPublishes(error);
+		if (own) {
+			const retry = await this.#recoverOwnFirstPublish(own, queued);
+			if (retry !== undefined) {
+				if (retry === window.file) this.#endMoveWindow(window);
+				return retry;
+			}
+			if (this.#moveWindow !== window) return this.#sessionFile;
+		}
+		if (recoveries < MAX_WRITE_CONFLICT_RECOVERIES && (await this.#provenMoveRow(window))) {
+			this.#storage.dropRecoveredRefusal?.(error);
+			return this.#sessionFile;
+		}
+		if (this.#moveWindow !== window) return this.#sessionFile;
+		return this.#leaveMoveWindow(window, error);
+	}
+
+	/**
+	 * Called only after verification, with all writers parked. The coordinator already moved the bytes. On a store
+	 * that compares tags the moved phase's check left the move's proof at the path the move gives the journal
+	 * (see MoveWindow): the next write is compared against its revision, its tag and its size, under the row lock,
+	 * or writes only where no row is, for a draft; nothing a store's index holds is taken. Without it (file storage, a
+	 * store that compares no tags) the next write meets what the store holds now.
+	 */
 	adoptProjectJournal(paths: readonly ProjectPathMove[]): void {
 		const map = (value: string): string => remapMovePath(value, paths);
 		const previousSessionFile = this.#sessionFile;
-		if (this.#sessionFile) {
-			this.#sessionFile = map(this.#sessionFile);
-			this.#expectStored(this.#sessionFile);
+		const next = previousSessionFile === undefined ? undefined : map(previousSessionFile);
+		const window = this.#moveWindow;
+		if (window && (window.row === undefined || window.file !== next)) {
+			throw new Error(`Cannot adopt the moved journal of session ${this.#sessionId}: no check proved ${next}`);
+		}
+		if (next !== undefined) {
+			this.#assignSessionFile(next);
+			if (!window) this.#expectStored(next);
+			else {
+				window.adopted = true;
+				window.prior = undefined;
+				if (window.row === "absent") this.#expectFile(null);
+				else {
+					this.#expectFile(window.row?.size ?? null);
+					this.#pinMoveProof(window);
+				}
+			}
 		}
 		this.#cwd = map(this.#cwd);
 		this.#sessionDir = map(this.#sessionDir);
@@ -3147,9 +3666,20 @@ export class SessionManager {
 		else this.#notifySessionFileChanged(previousSessionFile);
 	}
 
+	/**
+	 * Release the writers the freeze parked. The move window stays after an adoption, until the first whole write of
+	 * the journal lands (see MoveWindow); without one (a rollback) it ends here, and the pin of the journal holds the
+	 * proof. A loss of the session's claim the store reported while the writers were parked is handled now.
+	 */
 	thawProjectJournal(): void {
 		this.#moveRollbackDirs = undefined;
+		const window = this.#moveWindow;
+		if (window) {
+			window.parked = false;
+			if (!window.adopted) this.#resumePriorMoveWindow(window);
+		}
 		this.#moveWriter.thaw();
+		if (window?.claimLost) this.#onSessionClaimLost(this.#sessionId);
 	}
 
 	#rememberBreadcrumb(cwd: string, sessionFile: string, fresh = false): void {
@@ -3438,12 +3968,14 @@ export class SessionManager {
 
 	/**
 	 * The assignment of {@link #sessionFile}. A change of path drops this manager's pin of the file it left
-	 * ({@link SessionStorage.pinRevision}), whichever way the file changes, also where no change is reported.
+	 * ({@link SessionStorage.pinRevision}), whichever way the file changes, also where no change is reported, and ends
+	 * an adopted move window of another path (see MoveWindow): the session left the journal the move checked.
 	 */
 	#assignSessionFile(next: string | undefined): void {
 		const previous = this.#sessionFile;
 		this.#sessionFile = next;
 		if (previous !== undefined && previous !== next) this.#storage.unpinRevision?.(previous, this);
+		if (this.#moveWindow?.adopted && this.#moveWindow.file !== next) this.#endMoveWindow();
 	}
 
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
@@ -3834,6 +4366,18 @@ export class SessionManager {
 			stored = null;
 		}
 		if (stored === this.#expectedDiskSize || this.#sessionFile !== sessionFile) return;
+		// In a move window the row is read only as a proof of the move's (see MoveWindow): where it is another, the
+		// session goes on in a sibling; nothing of it is loaded.
+		const window = this.#openMoveWindow();
+		if (window) {
+			// A leave of the path under way writes the sibling itself.
+			if (window.leaving) return;
+			if (await this.#provenMoveRow(window)) return;
+			if (this.#moveWindow !== window || window.leaving) return;
+			const next = await this.#leaveMoveWindow(window);
+			if (next !== undefined && next !== sessionFile && next === this.#sessionFile) await this.#rewriteAtomically();
+			return;
+		}
 		await this.#setSessionFile(sessionFile, { keepClaim: true });
 	}
 
@@ -3852,6 +4396,13 @@ export class SessionManager {
 		if (this.#released || !this.#persist) return;
 		// A move in flight checks its claim itself before it writes either path.
 		if (this.#sessionFileRelocating) return;
+		// While a project move parks the writers, the loss is kept for the thaw, which handles it then: nothing here
+		// changes the session's id or file under the move's checks (see MoveWindow).
+		const window = this.#moveWindow;
+		if (window?.parked) {
+			window.claimLost = true;
+			return;
+		}
 		SessionManager.#giveUpClaim(claim);
 		// A subagent transcript follows its parent to the sibling the parent moves to.
 		if (this.#followParentMove()) return;
@@ -4005,10 +4556,48 @@ export class SessionManager {
 			this.#storage.comparesTags && this.#storage.readStoredRevision
 				? await this.#storage.readStoredRevision(next)
 				: undefined;
+		// In a move window (see MoveWindow) the transcript goes on in the copy only where the copy is exactly the
+		// move's proof, bytes and title (none, for a draft's); otherwise it leaves the copy to a fork beside it.
+		const window = this.#openMoveWindow();
+		const proof = window?.file === childFile ? window.row : undefined;
+		let proven: JournalRevision | undefined;
+		if (proof === "absent") proven = revision === "absent" ? "absent" : undefined;
+		else if (proof !== undefined && revision !== undefined && revision !== "absent") {
+			const read = await readStoredRow(this.#storage, next).catch(() => undefined);
+			if (
+				read?.revision !== undefined &&
+				read.revision !== "absent" &&
+				read.size === proof.size &&
+				storedDigest(read.stored) === storedDigest(proof.stored) &&
+				titleIsKnown(proof.title, read.title)
+			) {
+				proven = read.revision;
+			}
+		}
 		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
+		if (window && proof !== undefined && proven === undefined) {
+			this.#endMoveWindow(window);
+			this.#parentMoveFollow = undefined;
+			this.#heldAdoptionFile = undefined;
+			this.#closeWriterEventually();
+			this.#moveOffSessionFile(
+				"replaced",
+				{ why: "the copy its parent's move left is not the transcript the project move checked" },
+				{ dir: path.dirname(next), parentSession: sessionLeaseRoot(next)?.id ?? this.#sessionId },
+				{ recordLeft },
+			);
+			if (this.#released) this.#closeOwesPublish = true;
+			else this.#rewriteSynchronously();
+			return;
+		}
 		this.#closeWriterEventually();
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
+		if (window && proven !== undefined) {
+			window.file = next;
+			if (proven !== "absent" && proof !== undefined && proof !== "absent")
+				window.row = { ...proof, tag: proven.tag };
+		}
 		this.#assignSessionFile(next);
 		// The parent's copy holds a copy of this transcript, which this manager goes on in.
 		this.#journal = { copiedFrom: this.#journal };
@@ -4020,6 +4609,10 @@ export class SessionManager {
 		else if (revision === "absent") {
 			// No copy there: the publish creates the row.
 			this.#expectFile(null);
+		} else if (window && this.#moveWindow === window && window.row !== undefined && window.row !== "absent") {
+			// The copy is the move's proof: the publish is compared against it, the revision the proof's read found.
+			this.#expectFile(window.row.size);
+			this.#pinMoveProof(window);
 		} else {
 			// Tag-only, with no bytes: a refusal of it reads the row back, and no byte match can take it over.
 			this.#expectFile(revision.size);
@@ -4181,7 +4774,13 @@ export class SessionManager {
 			// A caller that read the row itself (the held send) gives that read's revision: the write is compared
 			// against that row, size and tag, and not against this manager's pin; a read that found no row writes only
 			// where none is, which a pin would turn into a replace.
-			const revision = stored.revision;
+			// In a move window the write states the move's proof, not a pin or a size that may have moved since
+			// (see MoveWindow).
+			const window = this.#openMoveWindow();
+			const proof = window?.file === target ? window.row : undefined;
+			const revision =
+				stored.revision ??
+				(proof === undefined || proof === "absent" ? proof : { size: proof.size, tag: proof.tag });
 			if (revision === "absent") return { expectedSize: null, expectedIdentity: stored.identity, onPublished };
 			if (revision !== undefined) {
 				return {
@@ -4759,6 +5358,9 @@ export class SessionManager {
 	 * or once as another writer's (see {@link #conflictedSessionFile}).
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
+		// A conflict at the path of a move window adopts no read of the row (see MoveWindow).
+		const window = this.#moveWindowOf(error);
+		if (window) return this.#recoverInMoveWindow(window, error as SessionWriteConflictError, recoveries, queued);
 		// A refusal of the adoption pin at the size the pin names is a change the size cannot show (an equal-length
 		// rewrite, a title, the same bytes stored again): it leaves the journal before anything below reads or
 		// merges it. On a store that claims, a refusal at another size is one the store's own size check makes too
@@ -4847,6 +5449,13 @@ export class SessionManager {
 	 * longer this recovery's, and `undefined` reports it, as before (r6 section 13, 07:10Z).
 	 */
 	async #readSessionFileBack(contested: string, fresh?: SessionWriteConflictError): Promise<string | undefined> {
+		// In a move window no read of the row is adopted (see MoveWindow): the session goes on at the file only where
+		// the row is proven to be the move's proof, else in a sibling; before the adoption, nowhere.
+		const window = this.#moveWindow;
+		if (window?.file === contested && this.#sessionFile === contested) {
+			if (!window.adopted || window.parked) return undefined;
+			return (await this.#provenMoveRow(window)) ? contested : this.#leaveMoveWindow(window);
+		}
 		this.#unreadFile = contested;
 		await this.#settleStoredSize(contested);
 		if (this.#sessionFile !== contested) return this.#sessionFile;
@@ -4985,8 +5594,10 @@ export class SessionManager {
 	 * it, and every later write of the session meets it. Any other conflict there is reported, as before.
 	 */
 	#recoverQueuedConflict(error: unknown, sessionFile: string): boolean {
-		// A refusal of the adoption pin is recovered on every store that pins (see #leavePinnedJournal).
-		const pinned = sessionFile === this.#sessionFile && this.#isPinnedRefusal(error);
+		// A refusal of the adoption pin is recovered on every store that pins (see #leavePinnedJournal), and so is any
+		// conflict at the path of a move window (see #recoverInMoveWindow).
+		const pinned =
+			sessionFile === this.#sessionFile && (this.#isPinnedRefusal(error) || this.#moveWindowOf(error) !== undefined);
 		if (!(error instanceof SessionWriteConflictError)) return false;
 		if (!pinned) {
 			if (this.#storage.defersSyncPublish !== true) return false;
@@ -5057,6 +5668,9 @@ export class SessionManager {
 		title?: JournalTitle,
 	): void {
 		this.#adoptedRead = {};
+		// A load of the journal (a reload of the session's own file) replaces what this session holds with what it
+		// read, and the move window of that file ends (see MoveWindow); a write conflict's recovery never gets here.
+		if (this.#moveWindow?.file === file) this.#endMoveWindow();
 		if (sourceSize === null || revision === undefined || revision === "absent") return;
 		this.#storage.pinRevision?.(
 			file,
@@ -5066,20 +5680,20 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether the row `refusal` (a pinned refusal at the size the pin names) found holds exactly the bytes this
-	 * manager's pin of its session file names ({@link SessionStorage.pinSameBytes}), beside the title the store held
-	 * there as this manager last read or wrote it ({@link #titleAsLeft}): another writer stored the same body again,
-	 * which changed nothing of this session's. Reads the row once, once this manager's own queued writes settled; on
-	 * `true` the pin names the revision that read returned, and the refusal is taken over. A pin that knows no bytes, a
-	 * read that fails, other bytes, another title and a title not known answer false.
+	 * Whether the row at this manager's session file holds exactly the bytes its pin of the file names
+	 * ({@link SessionStorage.pinSameBytes}), `size` of them, beside the title the store held there as this manager last
+	 * read or wrote it ({@link #titleAsLeft}): another writer stored the same body again, which changed nothing of this
+	 * session's. Reads the row once, once this manager's own queued writes settled; on `true` the pin names the revision
+	 * that read returned. A pin that knows no bytes, a read that fails, other bytes, another title and a title not known
+	 * answer false.
 	 */
-	async #sameBytesAgain(refusal: SessionWriteConflictError): Promise<boolean> {
+	async #provenSameBytes(size: number | null): Promise<boolean> {
 		const file = this.#sessionFile;
 		if (!file || !this.#storage.pinSameBytes || !this.#storage.pinToken) return false;
-		// Settled first (CHAIN9 section 8): an outcome that settles later must not change the pin under this read.
+		// Settled first: an outcome that settles later must not change the pin under this read.
 		await this.#settleBeforeAdopt(file);
-		// The slot's token before the read (CHAIN9 section 7): a pin that changes while the read runs is newer than it,
-		// and the read's revision never replaces it.
+		// The pin slot's token before the read: a pin that changes while the read runs is newer than it, and the
+		// read's revision never replaces it.
 		const token = this.#storage.pinToken(file, this);
 		let stored: StoredTranscriptPass;
 		try {
@@ -5088,13 +5702,19 @@ export class SessionManager {
 		} catch {
 			return false;
 		}
-		if (this.#sessionFile !== file || stored.revision === undefined || stored.size !== refusal.expectedSize) {
-			return false;
-		}
+		if (this.#sessionFile !== file || stored.revision === undefined || stored.size !== size) return false;
 		if (!this.#titleAsLeft(file, stored.title)) return false;
-		if (this.#storage.pinSameBytes(file, this, stored.revision, storedSha256Of(stored.fingerprint), token) !== true) {
-			return false;
-		}
+		return (
+			this.#storage.pinSameBytes(file, this, stored.revision, storedSha256Of(stored.fingerprint), token) === true
+		);
+	}
+
+	/**
+	 * Whether the row `refusal` (a pinned refusal at the size the pin names) found holds exactly the bytes this
+	 * manager's pin of its session file names ({@link #provenSameBytes}); on `true` the refusal is taken over.
+	 */
+	async #sameBytesAgain(refusal: SessionWriteConflictError): Promise<boolean> {
+		if (!(await this.#provenSameBytes(refusal.expectedSize))) return false;
 		this.#takenOverConflicts.add(refusal);
 		this.#storage.dropRecoveredRefusal?.(refusal);
 		return true;
@@ -5674,6 +6294,10 @@ export class SessionManager {
 		atSessionFile: boolean,
 		identity?: string,
 	): void {
+		// The first whole write after a project move landed, compared against the move's proof: the window ends, and
+		// the pin names the revision this write left (see MoveWindow).
+		if (atSessionFile && this.#openMoveWindow()) this.#endMoveWindow();
+		else if (atSessionFile && this.#moveWindow) this.#moveWindow.prior = undefined;
 		this.#expectFile(bytes, identity);
 		const written = atSessionFile ? titleUpdateFromSlot(parseTitleSlotFromContent(stamp.prefix)) : undefined;
 		if (written && this.#sessionFile) this.#titleBase = { file: this.#sessionFile, title: written };
@@ -5804,8 +6428,11 @@ export class SessionManager {
 				// none of the current session's state; it is only reported.
 				if (sessionFile === this.#sessionFile) {
 					this.#fileIsCurrent = false;
+					// In a move window the next write meets the move's proof, not what the store's index holds.
+					const proof = this.#openMoveWindow()?.row;
 					try {
-						this.#expectStored(sessionFile);
+						if (proof === undefined) this.#expectStored(sessionFile);
+						else this.#expectFile(proof === "absent" ? null : proof.size);
 					} catch {
 						// Backend unreadable: leave the record for the next write to re-establish.
 					}
@@ -6975,9 +7602,12 @@ export class SessionManager {
 		await this.#storeTitle();
 	}
 
-	/** Store the title in its slot, or with the whole file where the file has no slot. */
+	/**
+	 * Store the title in its slot, or with the whole file where the file has no slot, or in a move window (see
+	 * MoveWindow), whose first write is the whole file, compared against the move's proof.
+	 */
 	async #storeTitle(): Promise<void> {
-		if (!this.#hasTitleSlot) {
+		if (!this.#hasTitleSlot || this.#openMoveWindow()) {
 			this.#rewriteRequired = true;
 			await this.#rewriteAtomically();
 			return;
@@ -7756,6 +8386,13 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#adoptedArtifactManager = null;
+		// A move window holds the journal to the move's proof, whatever the snapshot's pin held (see MoveWindow); a
+		// restore of another file leaves it.
+		const window = this.#moveWindow;
+		if (window?.adopted && window.file === this.#sessionFile && window.row !== undefined) {
+			this.#expectFile(window.row === "absent" ? null : window.row.size);
+			this.#pinMoveProof(window);
+		} else if (window?.adopted) this.#endMoveWindow(window);
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		// The restored session is the one this manager's agent loop now writes.
@@ -9379,13 +10016,24 @@ export class SessionManager {
 				);
 			}
 			let failure: unknown;
+			// In a move window (see MoveWindow) the delete is compared against the move's proof; a draft's stored
+			// nothing, and whatever row is at its path is another writer's, which the drop leaves.
+			const proof = this.#openMoveWindow()?.row;
+			if (proof === "absent") {
+				this.#endDroppedSessionFile(sessionFile);
+				return;
+			}
 			try {
 				// The delete is compared against the size this manager expects (and, while the adoption pin holds,
 				// the storage sends the pin instead): a refusal is a delete that did not happen.
 				const expectedSize = this.#expectedDiskSize;
 				await SessionManager.deleteSessionFile(sessionPath, this.#storage, {
 					recapJournalPath: this.#recapJournalPath,
-					...(typeof expectedSize === "number" ? { expectedSize } : {}),
+					...(proof
+						? { expectedSize: proof.size, expectedTag: proof.tag }
+						: typeof expectedSize === "number"
+							? { expectedSize }
+							: {}),
 					pinOwner: this,
 				});
 			} catch (err) {
@@ -11275,12 +11923,15 @@ export class SessionManager {
 	): boolean {
 		const sessionFile = this.#sessionFile;
 		if (this.#storage.comparesTags && sessionFile !== undefined) {
-			if (now.kind === "absent") return !this.#storage.holdsPin?.(sessionFile, this);
+			// In a move window the move's proof is what this session left (see MoveWindow): no row only for a draft's.
+			const proof = this.#openMoveWindow()?.row;
+			if (now.kind === "absent") return proof ? proof === "absent" : !this.#storage.holdsPin?.(sessionFile, this);
 			if (now.kind !== "present" || now.revision === undefined || now.revision === "absent") return false;
+			if (proof === "absent") return false;
 			if (this.#storage.pinMatches?.(sessionFile, this, now.revision) === true) return true;
 			return (
 				token !== undefined &&
-				this.#titleAsLeft(sessionFile, title) &&
+				(proof ? titleIsKnown(proof.title, title) : this.#titleAsLeft(sessionFile, title)) &&
 				this.#storage.pinSameBytes?.(sessionFile, this, now.revision, storedSha256Of(now.fingerprint), token) ===
 					true
 			);
