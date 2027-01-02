@@ -1326,10 +1326,6 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		super::zsh::zexit::reset(vp);
 		// A count the run's EXIT trap was skipped for ([`start_trap`]) and the
 		// loops an `exit` left that trap ([`exit_shell`]) end with the run.
-		vp.pending_break = None;
-		if vp.parent.is_none() {
-			vp.outer_loops = 0;
-		}
 		// The stages a trap's `break` left running give the next run no
 		// status: a `-c` string's shell exits without waiting for them.
 		vp.drop_left_stages();
