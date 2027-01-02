@@ -4186,7 +4186,7 @@ pub fn start_sub(
 			// ([`redir::enter_child`]).
 			let shell = k.redirs_in_child.then(|| redir::enter_child(k, vp, cx, sc));
 			let mut child = if let Some(src) = reparse {
-				let mut child = vp.child_text(k, cx.store, src, base, fds);
+				let mut child = vp.child_text(k, cx.store, src, first, fds);
 				if posix
 					&& state::option(&mut k.root, cx.store, vp, OptId::ExpandAliases).unwrap_or(false)
 					&& let Some(FrameKind::Script { aux, .. }) =
