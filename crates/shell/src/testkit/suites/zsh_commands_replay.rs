@@ -16,7 +16,7 @@
 //! the next pass emptied it (it puts `$PATH` back).
 
 use crate::{
-	bash::{Budget, ModeId, Script, ShellInit},
+	bash::{Budget, ModeId, Platform, Script, ShellInit, path_separator},
 	testkit::{
 		FakeHost, MemFs, Rig,
 		fault::skeleton_init,
@@ -161,7 +161,7 @@ const ROWS: [(&str, &str, &str, &str); 26] = [
 	("empty", "PATH=; echo x$commands[ls]x $(echo x >> /runs/empty; echo hi)", "xx hi\n", "xx hi\n"),
 	(
 		"fails",
-		"PATH=/none:$PATH; echo $commands[ls] $(echo x >> /runs/fails; echo hi)",
+		r#"PATH="/none:$PATH"; echo $commands[ls] $(echo x >> /runs/fails; echo hi)"#,
 		"/bin1/ls hi\n",
 		"/bin1/ls hi\n",
 	),
@@ -235,16 +235,23 @@ const ROWS: [(&str, &str, &str, &str); 26] = [
 
 /// Every row ends, prints zsh's output and runs its substitution once:
 /// with an empty command table and a filled one, with every file-system
-/// answer at once and with every answer pending first.
+/// answer at once and with every answer pending first. `$PATH` is
+/// `/bin1:/bin2` as zsh 5.9 spells it on Linux, where the rows were read;
+/// the engine splits `$PATH` at the host's separator ([`path_separator`]),
+/// `;` on Windows, where `/bin1:/bin2` names one directory, which does not
+/// exist. So the test spells each `$PATH` list with that separator, in
+/// quotes: an unquoted `;` ends the assignment and starts a command.
 #[test]
 fn a_commands_read_beside_a_parked_word_replays_in_order() {
+	let sep = char::from(path_separator(Platform::current()));
 	let mut got = Vec::new();
 	let mut want = Vec::new();
 	for p_pending in [0.0, 1.0] {
 		for (row, code, empty, filled) in ROWS {
+			let code = code.replace(r#"PATH="/none:"#, &format!(r#"PATH="/none{sep}"#));
 			for (table, pre, out) in [("empty", "", empty), ("filled", ": ${#commands}; ", filled)] {
 				let fs = world(p_pending);
-				let src = format!("PATH=/bin1:/bin2\n{pre}{code}");
+				let src = format!("PATH=\"/bin1{sep}/bin2\"\n{pre}{code}");
 				let ran = run_bounded(&fs, &src, false);
 				let subs = usize::from(code.contains("/runs/"));
 				got.push((p_pending, row, table, ran, runs(&fs, row)));
