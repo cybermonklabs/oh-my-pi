@@ -640,7 +640,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			.iter()
 			.filter(|&sig| posix || sig != crate::bash::signal::Signal::Chld)
 			.min_by_key(|sig| sig.number(platform));
-		if let Some(sig) = first {
+		if let Some(sig) = first.filter(|_| false) {
 			return done(sig.exit_status(platform));
 		}
 	}
