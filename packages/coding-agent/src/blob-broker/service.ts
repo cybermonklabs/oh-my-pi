@@ -10,6 +10,7 @@
 
 import * as path from "node:path";
 import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
@@ -83,6 +84,18 @@ export interface SnapcompactFrameSink {
 	framesFor(text: string, shape: snapcompact.Shape, maxFrames?: number): Promise<ImageContent[] | null>;
 	/** Changes when previously returned frames stop resolving; callers re-request cached frames. */
 	readonly generation?: number;
+}
+
+/**
+ * The image authority one request uses ({@link LiveImageUrlService.publisher}): context decoration, frame selection
+ * and stream recovery all go through the same one. A guarded publisher (a request under a send policy) has no
+ * `frameSink`: its frames render inline.
+ */
+export interface ImagePublisher {
+	decorateContext(context: Context, model: Model, sent?: SentImages): Promise<Context>;
+	fallbackContext(context: Context, model: Model): Promise<Context>;
+	quarantine(provider: string, reason: string): void;
+	readonly frameSink?: SnapcompactFrameSink;
 }
 
 interface BlockContentHash {
@@ -515,6 +528,8 @@ export class ImageUrlService {
 	#publicationByUrl = new Map<string, BlobPublication>();
 	/** Backend range and content key retained by URL for ordered fallback. */
 	#publicationSourceByUrl = new Map<string, { rangeStart: number; rangeEnd: number; hash: string }>();
+	/** The completed publications of each image content key, which a guarded request may reuse. */
+	#urlsByHash = new Map<string, Set<string>>();
 	#daemonEnabled: boolean;
 	#providerFiles: ProviderFileManager | undefined;
 	#providerFilePosition: number;
@@ -610,21 +625,85 @@ export class ImageUrlService {
 				`range:${position}:${this.#configs.length}`,
 			);
 		}
-		if (sent) {
-			const kept = this.#keepSentForms(decorated, model, sent, sent.epoch(model));
-			// Images kept inline that now have a reference would push the request over the provider's
-			// byte budget, and the clamp would drop images and move the prefix anyway: send the
-			// references instead, and keep those from here on: recorded in the epoch the move opens, which
-			// the next request reads.
-			if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
-				sent.rewritePrefix(model);
-				this.#recordSentForms(decorated, model, sent);
-			} else {
-				decorated = kept;
-			}
-		}
+		if (sent) decorated = this.#applySentForms(decorated, model, sent);
 		await this.#recordSavings(context, decorated, model);
 		return decorated;
+	}
+
+	/**
+	 * The publisher of requests under `policy` (a remote compaction attempt's): it reads only what this service
+	 * already holds. A URL destination gives an image the live, completed publication it made earlier for the same
+	 * bytes in the same source range, while the provider is eligible and not quarantined; a miss stays inline. It
+	 * starts or probes no backend, renews no URL, registers no bytes and opens no exposure. Provider files upload
+	 * under the policy. Recovery invalidates and inlines locally, and tries no other destination.
+	 */
+	guarded(policy: SendPolicy): ImagePublisher {
+		return {
+			decorateContext: (context, model, sent) => this.#decorateGuarded(context, model, policy, sent),
+			fallbackContext: (context, model) => this.#fallbackGuarded(context, model),
+			quarantine: (provider, reason) => this.quarantine(provider, reason),
+		};
+	}
+
+	async #decorateGuarded(context: Context, model: Model, policy: SendPolicy, sent?: SentImages): Promise<Context> {
+		if (!contextHasImages(context)) return context;
+		const position = Math.min(this.#providerFilePosition, this.#configs.length);
+		let decorated = this.#reuseUrls(context, model, 0, position);
+		if (this.#providerFiles) decorated = await this.#providerFiles.decorateContext(decorated, model, policy);
+		decorated = this.#reuseUrls(decorated, model, position, this.#configs.length);
+		if (sent) decorated = this.#applySentForms(decorated, model, sent);
+		await this.#recordSavings(context, decorated, model);
+		return decorated;
+	}
+
+	/** Gives each inline image the live publication made for it in the source range `[rangeStart, rangeEnd)`. */
+	#reuseUrls(context: Context, model: Model, rangeStart: number, rangeEnd: number): Context {
+		if (rangeEnd <= rangeStart || this.#quarantined.has(model.provider) || !supportsRemoteImageUrls(model)) {
+			return context;
+		}
+		const now = Date.now();
+		const urlByBlock = new Map<ImageContent, string>();
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url || block.providerFile || block.data.length === 0) continue;
+			const hash = blockContentHash(block);
+			for (const url of this.#urlsByHash.get(hash) ?? []) {
+				const publication = this.#publicationByUrl.get(url);
+				const source = this.#publicationSourceByUrl.get(url);
+				if (!publication || source?.hash !== hash) continue;
+				if (source.rangeStart !== rangeStart || source.rangeEnd !== rangeEnd) continue;
+				if (publication.expiresAt !== undefined && publication.expiresAt <= now) continue;
+				urlByBlock.set(block, url);
+				break;
+			}
+		}
+		return urlByBlock.size === 0 ? context : decorateContextImages(context, block => urlByBlock.get(block));
+	}
+
+	/** A guarded request's recovery: local handle invalidation and inline bytes (lazy ones from their producers). */
+	async #fallbackGuarded(context: Context, model: Model): Promise<Context> {
+		const urls = this.#imageUrls(context);
+		if (contextHasProviderFiles(context)) await this.#providerFiles?.invalidateContext(context, model);
+		const inline = await this.inlineContext(context);
+		this.#forgetUrls(urls);
+		return inline;
+	}
+
+	/**
+	 * `decorated` with each image in the reference it was first sent with in `sent`'s current epoch
+	 * ({@link #keepSentForms}), unless that would push the request over the provider's byte budget.
+	 */
+	#applySentForms(decorated: Context, model: Model, sent: SentImages): Context {
+		const kept = this.#keepSentForms(decorated, model, sent, sent.epoch(model));
+		// Images kept inline that now have a reference would push the request over the provider's
+		// byte budget, and the clamp would drop images and move the prefix anyway: send the
+		// references instead, and keep those from here on: recorded in the epoch the move opens, which
+		// the next request reads.
+		if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
+			sent.rewritePrefix(model);
+			this.#recordSentForms(decorated, model, sent);
+			return decorated;
+		}
+		return kept;
 	}
 
 	#sentFormKey(model: Model, block: ImageContent): string {
@@ -807,6 +886,9 @@ export class ImageUrlService {
 					rangeEnd: rangeStart < 0 ? this.#configs.length : rangeStart + configs.length,
 					hash,
 				});
+				const urls = this.#urlsByHash.get(hash) ?? new Set<string>();
+				urls.add(publication.url);
+				this.#urlsByHash.set(hash, urls);
 				for (const block of blocks) urlByBlock.set(block, publication.url);
 			}),
 		);
@@ -907,6 +989,10 @@ export class ImageUrlService {
 	#forgetUrls(urls: readonly string[]): void {
 		for (const url of urls) {
 			const lazyKey = this.#lazyKeyByUrl.get(url);
+			const hash = this.#publicationSourceByUrl.get(url)?.hash;
+			const published = hash === undefined ? undefined : this.#urlsByHash.get(hash);
+			published?.delete(url);
+			if (hash !== undefined && published?.size === 0) this.#urlsByHash.delete(hash);
 			this.#publicationByUrl.delete(url);
 			this.#publicationSourceByUrl.delete(url);
 			this.#lazyKeyByUrl.delete(url);
@@ -963,6 +1049,7 @@ export class ImageUrlService {
 		this.#backendPromises.clear();
 		this.#publicationByUrl.clear();
 		this.#publicationSourceByUrl.clear();
+		this.#urlsByHash.clear();
 		this.#lazyKeyByUrl.clear();
 		this.#producers.clear();
 	}

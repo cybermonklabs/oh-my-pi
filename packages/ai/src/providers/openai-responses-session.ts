@@ -75,6 +75,10 @@ export class StandardResponsesWebSocketSession {
 			onSent?: () => void;
 			/** Sees each request frame's exact message once the socket took it. */
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+			/** The request's `beforeDispatch`, asked again in the step each frame goes out. */
+			hold?: () => void | Promise<void>;
+			/** Asked in the step each frame goes on the socket, after `hold`: a throw refuses the frame. */
+			check?: () => void;
 		},
 	): AsyncGenerator<ResponseStreamEvent> {
 		this.#completed = false;
@@ -103,7 +107,7 @@ export class StandardResponsesWebSocketSession {
 				if (closedError) throw closedError;
 				options.onSend?.(wireRequest.input);
 				for await (const raw of this.connection.streamRequest(
-					{ send: wireRequest, onWire: options.onWire },
+					{ send: wireRequest, onWire: options.onWire, hold: options.hold, check: options.check },
 					{},
 					options.signal,
 					options.onSseEvent,

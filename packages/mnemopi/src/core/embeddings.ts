@@ -780,6 +780,37 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 }
 
 /**
+ * Whether a recall query's embedding would leave this process in the active runtime scope: through a custom embedding
+ * provider (the runtime scope's, else the process-wide override), neither of which proves it stays here, or through
+ * the embedding API. The branches of {@link embed}, in its order. False when embeddings are off, and for the built-in
+ * local model.
+ */
+export function queryEmbeddingIsRemote(): boolean {
+	if (embeddingsDisabled()) return false;
+	if (resolveEmbeddingProvider(activeEmbeddingOptions()?.provider) !== undefined) return true;
+	if (providerOverride !== null) return true;
+	return isApiModel(defaultModel());
+}
+
+/** A recall query's vector when only the built-in local model may embed it ({@link embedLocalQuery}). */
+export interface LocalQueryEmbedding {
+	/** The query vector; null when embeddings are off, the local model gave none, or the embedding would leave. */
+	vector: Vector | null;
+	/** The embedding would leave this process ({@link queryEmbeddingIsRemote}), so it was not asked. */
+	remote: boolean;
+}
+
+/**
+ * {@link embedQuery} for a recall that only the built-in local model may embed, decided in the active runtime scope
+ * in the same step the embedding takes its branch. A query whose embedding would leave this process is not embedded:
+ * the caller ranks by keywords.
+ */
+export async function embedLocalQuery(text: string): Promise<LocalQueryEmbedding> {
+	if (queryEmbeddingIsRemote()) return { vector: null, remote: true };
+	return { vector: await embedQuery(text), remote: false };
+}
+
+/**
  * Embed `texts` as `role`, one row per input. `null` when nothing could be embedded (embeddings off,
  * no provider, a failed request); a `null` row is one input a hosted provider refused on its own.
  */

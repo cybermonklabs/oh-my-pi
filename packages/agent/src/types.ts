@@ -1,4 +1,5 @@
 import type {
+	Api,
 	ApiKey,
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -31,6 +32,7 @@ export interface AssistantMessageRequest {
 	readonly dialect?: Dialect;
 }
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
@@ -38,6 +40,24 @@ import type { WireTools } from "./wire-tools";
 import type { AgentTelemetryConfig } from "./telemetry";
 
 /** Stream function - can return sync or Promise for async config lookup */
+/**
+ * The guard a side request is built under ({@link Agent.buildGuardedSideRequestContext}): a remote compaction
+ * attempt's build of the live context. Each request the build's transform makes (an image description, a provider
+ * file upload) asks `policy` as its last step, ends with `signal`, and a completion goes through `complete`.
+ * `operation` is the guard of the operation the attempt has selected now: work that awaits captures it first, so it
+ * never sends under an operation selected later.
+ */
+export interface SideRequestGuard {
+	readonly policy: SendPolicy;
+	readonly signal: AbortSignal;
+	readonly complete: <TApi extends Api>(
+		model: Model<TApi>,
+		context: Context,
+		options?: SimpleStreamOptions,
+	) => Promise<AssistantMessage>;
+	readonly operation?: SideRequestGuard;
+}
+
 export type StreamFn = (
 	...args: Parameters<typeof streamSimple>
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;

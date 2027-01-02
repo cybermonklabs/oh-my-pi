@@ -1,11 +1,12 @@
 import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Shape } from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import type { SentImages } from "../session/sent-images";
 import type { ProviderFileCredentialResolver } from "./provider-file-credential";
 import type * as Broker from "./service";
-import type { ImageUrlService, SnapcompactFrameSink } from "./service";
+import type { ImagePublisher, ImageUrlService, SnapcompactFrameSink } from "./service";
 import { cfgImagesUrls, cfgImagesUrlsEnabled } from "./settings";
 
 /**
@@ -49,6 +50,41 @@ export class LiveImageUrlService implements SnapcompactFrameSink {
 	async decorateContext(context: Context, model: Model, sent?: SentImages): Promise<Context> {
 		const service = this.#current;
 		return service ? service.decorateContext(context, model, sent) : context;
+	}
+
+	/**
+	 * The one image authority of a request: with `policy` (a request under a send policy) the guarded publisher of
+	 * the service current at each call ({@link ImageUrlService.guarded}), which reads only what the service holds
+	 * and has no frame sink; without it the full publisher, whose frame sink is this holder. Each call resolves the
+	 * service current then, so a request that resumes after the settings replaced it never reaches the one replaced.
+	 */
+	publisher(policy?: SendPolicy): ImagePublisher {
+		if (policy) return this.#guardedPublisher(policy);
+		return this.#fullPublisher;
+	}
+
+	readonly #fullPublisher: ImagePublisher = {
+		decorateContext: (context, model, sent) => this.decorateContext(context, model, sent),
+		fallbackContext: async (context, model) => {
+			const service = this.#current;
+			return service ? service.fallbackContext(context, model) : context;
+		},
+		quarantine: (provider, reason) => this.#current?.quarantine(provider, reason),
+		frameSink: this,
+	};
+
+	#guardedPublisher(policy: SendPolicy): ImagePublisher {
+		return {
+			decorateContext: async (context, model, sent) => {
+				const service = this.#current;
+				return service ? service.guarded(policy).decorateContext(context, model, sent) : context;
+			},
+			fallbackContext: async (context, model) => {
+				const service = this.#current;
+				return service ? service.guarded(policy).fallbackContext(context, model) : context;
+			},
+			quarantine: (provider, reason) => this.#current?.quarantine(provider, reason),
+		};
 	}
 
 	/** Stop observing settings and shut down the current service. */

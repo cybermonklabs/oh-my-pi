@@ -1,5 +1,7 @@
+import { FetchRefusedError } from "@oh-my-pi/pi-utils/fetch-retry";
 import * as AIError from "./error";
 import type { AssistantMessage } from "./types";
+import { refusedSendMessages } from "./utils/empty-completion-retry";
 import {
 	extractProviderRetryHint,
 	getHeadersFromError,
@@ -185,6 +187,10 @@ export async function retryTransientCompletion(
 		} catch (error) {
 			thrown = error;
 		}
+		// A request a fetch refused sent nothing, and a repeat would be refused too: it ends the call first, before
+		// abort and retry classification, whatever its text says.
+		if (thrown instanceof FetchRefusedError) throw thrown;
+		if (message && refusedSendMessages.has(message)) return message;
 		// A caller abort is never a transient failure — surface it immediately so
 		// cancellation stays responsive.
 		if (signal?.aborted) {

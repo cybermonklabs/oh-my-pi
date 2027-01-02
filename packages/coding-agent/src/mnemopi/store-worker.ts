@@ -59,6 +59,10 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 		const vector = await bank.embedQuery(query);
 		return vector && Array.from(vector);
 	},
+	embedLocalQuery: async (bank, query) => {
+		const { vector, remote } = await bank.embedLocalQuery(query);
+		return { vector: vector && Array.from(vector), remote };
+	},
 	formatContext: (bank, results, format) => bank.beam.formatContext(results, format),
 	getStats: bank => bank.getStats(),
 	retentionCursorRows: (bank, sessionId) => {

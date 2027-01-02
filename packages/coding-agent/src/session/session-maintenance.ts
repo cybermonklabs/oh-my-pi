@@ -10,6 +10,7 @@ import {
 	lastContextIndex,
 	type MessageCountOptions,
 	resolveTelemetry,
+	type SideRequestGuard,
 	type StreamFn,
 	type ThinkingLevel,
 	Tokenizer,
@@ -29,11 +30,13 @@ import {
 	COMPACTION_RECOVERY_BAND,
 	compact,
 	compactionContextTokens,
+	configuredRemoteEndpoint,
 	countResponsesHistoryTokens,
 	createCompactionSummaryMessage,
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	holdsProviderBoundCompaction,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
 	NativeCompactionError,
@@ -41,6 +44,9 @@ import {
 	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
+	type RemoteAttempt,
+	type RemoteCompactionFormat,
+	remoteCompactionFormat,
 	remoteCompactionPolicyModel,
 	remotePreserveReusable,
 	renderHandoffPrompt,
@@ -67,6 +73,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
@@ -79,6 +86,7 @@ import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
 import { appendRetryAfterHint, getHeadersFromError } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { isSendRefusal, type SendPolicy, SendRefusedError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
@@ -122,6 +130,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import { ASYNC_RESULT_MESSAGE_TYPE, deliveredReports } from "./async-job-delivery";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
+import type { ImageDescriptionGuard } from "../utils/image-vision-fallback";
 import { UsageResetWait } from "./usage-reset-wait";
 import {
 	canUseRemoteCompaction,
@@ -494,6 +503,8 @@ interface ArmedSpeculation {
 	snapshotLeafId: string;
 	/** Context size when speculation started; drives refresh-on-growth. */
 	contextTokensAtStart: number;
+	/** The remote attempt that made the result, which the commit asks for a recorded refusal. */
+	attempt?: RemoteCompactionAttempt;
 }
 
 type CompactionProjectionArgs = {
@@ -654,6 +665,12 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/**
+	 * {@link sideStreamFn} under `policy`: the session's side transport (its settings, redaction, concurrency and cost
+	 * caps, and the pause hold of each request), with each request admitted by `policy` at its send primitives. A
+	 * route whose transport the dispatcher does not own, or a side stream a caller supplied, is refused.
+	 */
+	guardedSideStreamFn: GuardedStreamFn;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -745,14 +762,26 @@ export interface SessionMaintenanceHost {
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
 	/** The model to describe images for when `reader` gets history as text; undefined when none is needed. */
 	imageDescriptionModel(reader: Model): Model | undefined;
-	/** Describe the images of `messages` for `model`, a model that cannot see them. */
-	prepareImageDescriptions(messages: AgentMessage[], model: Model, signal?: AbortSignal): Promise<void>;
-	/** The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model` reads it. */
+	/**
+	 * Describe the images of `messages` for `model`, a model that cannot see them. With `guard` (a remote compaction
+	 * attempt's), each description request goes through its guarded completion, and a refusal is thrown.
+	 */
+	prepareImageDescriptions(
+		messages: AgentMessage[],
+		model: Model,
+		signal?: AbortSignal,
+		guard?: ImageDescriptionGuard,
+	): Promise<void>;
+	/**
+	 * The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model`
+	 * reads it. With `guard` (a remote attempt's), the build's transform sends each of its requests under the guard.
+	 */
 	buildLiveProviderContext(
 		summarized: AgentMessage[],
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
+		guard?: SideRequestGuard,
 	): Promise<Context>;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
@@ -941,6 +970,299 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
+/** `provider/id`, as a refusal names a model. */
+function modelLabel(model: Model): string {
+	return `${model.provider}/${model.id}`;
+}
+
+/** What a refusal names for a session held on a fallback with no primary ({@link SessionMaintenance}'s readers). */
+const HELD_FALLBACK_READER = "the fallback that holds the session";
+
+/**
+ * A remote compaction request refused because a model a run of the session may move to cannot read what it makes: the
+ * request did not go out, or the result is not committed. The attempt records it, so the remote method ends: no later
+ * candidate, retry or fallback of the method sends in its place.
+ */
+class RemoteUnreadableError extends SendRefusedError {
+	constructor(reader: string, compactor: string) {
+		super(`${reader} cannot read a remote compaction made by ${compactor}`);
+		this.name = "RemoteUnreadableError";
+	}
+}
+
+/**
+ * A remote compaction request refused as it went out because /pause holds the process again: the dispatch hold's
+ * bounded asks (`dispatchWhenOpen`) let it through a gate that closed once more. It stops that request only, and is not
+ * recorded: the pass goes on to the next candidate, whose requests wait at a fresh hold, so remote stays eligible.
+ */
+class RemotePausedError extends SendRefusedError {
+	constructor() {
+		super("the process was paused as a remote compaction request went out");
+		this.name = "RemotePausedError";
+	}
+}
+
+/** A side stream under a send policy ({@link SessionMaintenanceHost.guardedSideStreamFn}). */
+export type GuardedStreamFn = (policy: SendPolicy, ...args: Parameters<StreamFn>) => ReturnType<StreamFn>;
+
+/** Whether `a` and `b` are the same format: both portable, or both bound to one model's provider-native state. */
+function sameRemoteCompactionFormat(a: RemoteCompactionFormat, b: RemoteCompactionFormat): boolean {
+	if (a === "portable" || b === "portable") return a === b;
+	return a.opaque.provider === b.opaque.provider && a.opaque.id === b.opaque.id;
+}
+
+/**
+ * The work one selected format of a {@link RemoteCompactionAttempt} makes before and beside compact()'s own requests
+ * (image descriptions, the live context build's provider files): the send policy each such request asks, the signal
+ * that ends it and its guarded completion. The attempt retires it when it moves to another format: each later
+ * request of it is refused, unrecorded, and its signal aborts, so a job started under it sends nothing under the
+ * format selected after it.
+ */
+class AttemptOperation implements SendPolicy, SideRequestGuard {
+	readonly policy: SendPolicy = this;
+	readonly signal: AbortSignal;
+	readonly #attempt: SendPolicy;
+	readonly #controller = new AbortController();
+	readonly #send: (
+		policy: SendPolicy,
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+	) => Promise<AssistantMessage>;
+	#retired: SendRefusedError | undefined;
+
+	constructor(
+		attempt: SendPolicy,
+		lifetime: AbortSignal,
+		send: (
+			policy: SendPolicy,
+			model: Model,
+			context: Context,
+			options: SimpleStreamOptions,
+		) => Promise<AssistantMessage>,
+	) {
+		this.#attempt = attempt;
+		this.#send = send;
+		this.signal = AbortSignal.any([lifetime, this.#controller.signal]);
+	}
+
+	get operation(): SideRequestGuard {
+		return this;
+	}
+
+	admit(): void {
+		if (this.#retired) throw this.#retired;
+		this.#attempt.admit();
+	}
+
+	admitCredential(): void {
+		if (this.#retired) throw this.#retired;
+		this.#attempt.admitCredential();
+	}
+
+	refuse(error: SendRefusedError): never {
+		if (this.#retired) throw this.#retired;
+		return this.#attempt.refuse(error);
+	}
+
+	refusal(): SendRefusedError | undefined {
+		return this.#retired ?? this.#attempt.refusal();
+	}
+
+	/** Ends the operation: each later request of it is refused, unrecorded, and {@link signal} aborts. */
+	retire(): void {
+		this.#retired ??= new SendRefusedError("the remote compaction attempt moved to another format");
+		this.#controller.abort(this.#retired);
+	}
+
+	/** The operation's guarded completion, for requests that journal themselves (image descriptions). */
+	readonly complete = (model: Model, context: Context, options?: SimpleStreamOptions): Promise<AssistantMessage> =>
+		this.#send(this, model, context, options ?? {});
+}
+
+/**
+ * The send policy of one remote compaction attempt on one candidate ({@link RemoteAttempt}). Each request the attempt
+ * sends asks {@link admit} as its last step: an owned HTTP request, a socket's open and each frame, each request of the
+ * guarded completion (the session's side transport), and the memory recall and image descriptions made for it. It
+ * refuses, in this order: every request after a recorded refusal, with that refusal; every request after
+ * {@link close}, unrecorded; while /pause holds the process, the request alone ({@link RemotePausedError},
+ * unrecorded); and, while the selected format is provider-bound, a request whose result a reader cannot read
+ * ({@link RemoteUnreadableError}, recorded). It walks the readers at each request.
+ */
+class RemoteCompactionAttempt implements RemoteAttempt, SendPolicy {
+	readonly policy: SendPolicy = this;
+	/** The candidate the attempt runs on. */
+	readonly compactor: Model;
+	/**
+	 * The attempt's guard for the work beside compact()'s requests, one object for the whole attempt: its policy,
+	 * signal and completion are those of the operation selected now ({@link SideRequestGuard.operation}).
+	 */
+	readonly guard: SideRequestGuard;
+	#selected: RemoteCompactionFormat = "portable";
+	#operation: AttemptOperation;
+	#refusal: SendRefusedError | undefined;
+	#paused: RemotePausedError | undefined;
+	#closed = false;
+	readonly #lifetime = new AbortController();
+	readonly #readers: () => readonly Model[] | undefined;
+	readonly #stream: GuardedStreamFn;
+	readonly #journal: CompletionJournal | undefined;
+
+	constructor(
+		compactor: Model,
+		readers: () => readonly Model[] | undefined,
+		stream: GuardedStreamFn,
+		journal: CompletionJournal | undefined,
+	) {
+		this.compactor = compactor;
+		this.#readers = readers;
+		this.#stream = stream;
+		this.#journal = journal;
+		this.#operation = this.#open();
+		const attempt = this;
+		this.guard = {
+			get policy() {
+				return attempt.#operation;
+			},
+			get signal() {
+				return attempt.#operation.signal;
+			},
+			complete: (model, context, options) => attempt.#operation.complete(model, context, options),
+			get operation() {
+				return attempt.#operation;
+			},
+		};
+	}
+
+	/** Aborts when the attempt ends, so work it started (an image description) sends nothing after it. */
+	get signal(): AbortSignal {
+		return this.#lifetime.signal;
+	}
+
+	#open(): AttemptOperation {
+		return new AttemptOperation(this, this.#lifetime.signal, (policy, model, context, options) =>
+			this.#send(policy, model, context, options, undefined),
+		);
+	}
+
+	/** Selects `format`; a different format retires the operation of the one before, and opens its own. */
+	#select(format: RemoteCompactionFormat): void {
+		if (sameRemoteCompactionFormat(this.#selected, format)) return;
+		this.#operation.retire();
+		this.#selected = format;
+		this.#operation = this.#open();
+	}
+
+	/** The first reader that cannot read `format` now, or undefined when every reader can. */
+	#unreadableBy(format: RemoteCompactionFormat): string | undefined {
+		if (format === "portable") return undefined;
+		const readers = this.#readers();
+		if (!readers) return HELD_FALLBACK_READER;
+		const reader = readers.find(model => !canReplayRemoteCompactionFrom(format.opaque, model));
+		return reader && modelLabel(reader);
+	}
+
+	/** Whether every reader can read `format` now: when one cannot, the refusal is recorded and thrown. */
+	#readable(format: RemoteCompactionFormat): boolean {
+		const reader = this.#unreadableBy(format);
+		if (reader && format !== "portable") this.refuse(new RemoteUnreadableError(reader, modelLabel(format.opaque)));
+		return true;
+	}
+
+	/**
+	 * Selects the format compact() tries first on the candidate, before any of its history-bearing preparation sends.
+	 * When a reader cannot read it, a configured endpoint's portable summary is selected (compact() then skips the
+	 * native lanes, {@link revalidate}). With no endpoint the candidate could make only the summaries any method makes,
+	 * so the refusal is recorded and the remote method ends: no candidate of it sends.
+	 */
+	bind(format: RemoteCompactionFormat, endpoint: boolean): void {
+		const reader = this.#unreadableBy(format);
+		if (format === "portable" || !reader) return this.#select(format);
+		if (endpoint) return this.#select("portable");
+		this.refuse(new RemoteUnreadableError(reader, modelLabel(format.opaque)));
+	}
+
+	revalidate(format: RemoteCompactionFormat): boolean {
+		if (this.#refusal) throw this.#refusal;
+		const selected = this.#selected;
+		if (selected === "portable") return format === "portable";
+		if (format === "portable") {
+			// Only a provider-bound selection every reader still reads may move to the portable summary: the
+			// destination's readability says nothing of the readers that joined since.
+			this.#readable(selected);
+			this.#select("portable");
+			return true;
+		}
+		if (!this.#readable(selected)) return false;
+		if (sameRemoteCompactionFormat(format, selected)) return true;
+		if (!this.#readable(format)) return false;
+		this.#select(format);
+		return true;
+	}
+
+	admit(): void {
+		if (this.#refusal) throw this.#refusal;
+		this.admitCredential();
+		const format = this.#selected;
+		if (format === "portable") return;
+		const reader = this.#unreadableBy(format);
+		if (reader) this.refuse(new RemoteUnreadableError(reader, modelLabel(format.opaque)));
+	}
+
+	admitCredential(): void {
+		if (this.#closed) throw new SendRefusedError("the remote compaction attempt has ended");
+		if (agentPauseGate.paused) {
+			this.#paused = new RemotePausedError();
+			throw this.#paused;
+		}
+	}
+
+	refuse(error: SendRefusedError): never {
+		this.#refusal ??= error;
+		throw this.#refusal;
+	}
+
+	refusal(): SendRefusedError | undefined {
+		return this.#refusal;
+	}
+
+	/** The refusal of the attempt's last request /pause refused, if any. */
+	paused(): RemotePausedError | undefined {
+		return this.#paused;
+	}
+
+	/** Ends admission: each later request of the attempt is refused, unrecorded, and {@link signal} aborts. */
+	close(): void {
+		this.#closed = true;
+		this.#lifetime.abort(new SendRefusedError("the remote compaction attempt has ended"));
+	}
+
+	/**
+	 * One request through the guarded side transport under `policy` (the attempt's, or an operation's), with
+	 * `journal` told of its response (billed or failed). A request the policy refused ends as an error message; the
+	 * typed refusal is thrown in its place, so a caller that rebuilds error messages (a native compaction lane, a retry
+	 * helper) cannot turn it into a failure it retries.
+	 */
+	async #send(
+		policy: SendPolicy,
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+		journal: CompletionJournal | undefined,
+	): Promise<AssistantMessage> {
+		const stream = await this.#stream(policy, model, context, options);
+		const message = await stream.result();
+		journal?.(message);
+		const refusal = policy.refusal();
+		if (refusal) throw refusal;
+		if (this.#paused && message.stopReason === "error") throw this.#paused;
+		return message;
+	}
+
+	readonly complete = (model: Model, context: Context, options: SimpleStreamOptions): Promise<AssistantMessage> =>
+		this.#send(this, model, context, options, this.#journal);
+}
+
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
@@ -1057,7 +1379,17 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
+	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied). It walks no
+	 * route: thresholds, reserves, pruning flags, gates and previews read it on every turn. Code that selects or
+	 * dispatches a method reads {@link #compactionMethodSettings}, which differs from it in `methodOrder` alone, or
+	 * checks the order it takes itself, as `runAutoCompaction` does.
+	 */
+	get #compactionSettings(): CompactionSettings {
+		return this.#withReadableFallback(resolveModelCompactionSettings(this.#host.settings, this.#model));
+	}
+
+	/**
+	 * {@link #compactionSettings} for method selection and dispatch.
 	 * The remote method is left out (soft summarization when it was the only one) while any model a run of the
 	 * session may go to ({@link SessionMaintenanceHost.routeReaders}) cannot replay the active model's
 	 * provider-native compaction: a later move to that model would stand on an older compaction and send
@@ -1065,22 +1397,115 @@ export class SessionMaintenance {
 	 * provider-native compaction, it is left out for the same reason. It is left out too while the requested
 	 * model serves a session that `retry.fallbackReturn: compaction` holds on a fallback (a resumed session
 	 * before its first run): a native compaction runs on the model that serves, and would send it the whole
-	 * context.
+	 * context. With remote in the order, each read walks the routes, so it is read where a method is chosen.
 	 */
-	get #compactionSettings(): CompactionSettings {
-		const settings = this.#withReadableFallback(resolveModelCompactionSettings(this.#host.settings, this.#model));
+	get #compactionMethodSettings(): CompactionSettings {
+		const settings = this.#compactionSettings;
 		const order = resolveCompactionMethodOrder(settings.methodOrder);
+		const methodOrder = this.#readableMethodOrder(order);
+		return methodOrder === order ? settings : { ...settings, methodOrder };
+	}
+
+	/**
+	 * `order` without remote (soft when it was the only method) for the reasons {@link #compactionMethodSettings}
+	 * gives; `order` itself when it has no remote or every route reads it. An order a pass takes from elsewhere (the
+	 * idle order, or the idle timer's) goes through it too. With remote in `order`, it walks the routes.
+	 */
+	#readableMethodOrder(order: CompactionMethod[]): CompactionMethod[] {
+		if (!order.includes("remote") || this.#remoteReadable()) return order;
+		const methodOrder = order.filter(method => method !== "remote");
+		return methodOrder.length > 0 ? methodOrder : ["soft"];
+	}
+
+	/**
+	 * Whether the remote method may run: a configured endpoint makes a portable summary of a model whose provider-native
+	 * result a route cannot read (compact() then skips the native lanes, {@link RemoteAttempt.revalidate}), or every route
+	 * of the session can replay a remote compaction of the live model: the held or primary fallback, then each route
+	 * the host's `routeReaders` gives. True with no live model. Walks the routes.
+	 */
+	#remoteReadable(): boolean {
 		const model = this.#model;
-		if (!model || !order.includes("remote")) return settings;
+		if (!model) return true;
+		const settings = this.#compactionSettings;
+		if (settings.remoteEndpoint?.trim()) return true;
 		const primary = this.#host.retryFallbackPrimary?.();
-		if (
+		return (
 			(primary ? canReplayRemoteCompactionFrom(model, primary) : !this.#host.heldFallback?.()) &&
 			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
-		) {
-			return settings;
-		}
-		const methodOrder = order.filter(method => method !== "remote");
-		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
+		);
+	}
+
+	/**
+	 * The models a remote compaction must stay readable by: the live model, the primary a retry fallback stands in for,
+	 * each route the host's `routeReaders` gives, and `extra`. Undefined while a session held on a fallback has no
+	 * primary: a provider-native compaction runs on the model that serves, and would send it the whole context.
+	 */
+	#remoteReaders(extra: readonly Model[]): Model[] | undefined {
+		const primary = this.#host.retryFallbackPrimary?.();
+		if (!primary && this.#host.heldFallback?.()) return undefined;
+		const live = this.#model;
+		return [...(live ? [live] : []), ...(primary ? [primary] : []), ...(this.#host.routeReaders?.() ?? []), ...extra];
+	}
+
+	/**
+	 * Runs `fn` in `attempt`'s guarded scope ({@link ExtensionRunner.duringGuardedRequest}): a hook reached there that
+	 * asks for an ephemeral side turn gets `GuardedEphemeralTurnError`, since that turn would send outside the
+	 * attempt's send policy. With no attempt or no extensions, `fn` runs as it is.
+	 */
+	#duringAttempt<T>(attempt: RemoteCompactionAttempt | undefined, fn: () => T): T {
+		const runner = this.#host.extensionRunner;
+		return attempt && runner ? runner.duringGuardedRequest(fn) : fn();
+	}
+
+	/** A remote compaction attempt on `candidate` ({@link RemoteCompactionAttempt}); `extra` readers join the session's. */
+	#remoteAttempt(
+		candidate: Model,
+		journal: CompletionJournal | undefined,
+		extra: readonly Model[] = [],
+	): RemoteCompactionAttempt {
+		return new RemoteCompactionAttempt(
+			candidate,
+			() => this.#remoteReaders(extra),
+			(policy, model, context, options) => this.#host.guardedSideStreamFn(policy, model, context, options),
+			journal,
+		);
+	}
+
+	/**
+	 * Refuses a remote result as the last step before it counts as committed: one whose attempt recorded a refusal (a
+	 * request it refused, or preparation it gave up for one), and a provider-bound one a reader cannot replay
+	 * ({@link #remoteReaders}, with `extra`). A reader can join while the result is made, while it waits armed, and
+	 * while the pass awaits before the commit (blocking, armed, bridge, manual); the readers alone decide, whatever the
+	 * configured order, since a bridge commits outside it. An extension's own compaction is stored as it gave it.
+	 */
+	#refuseUnreadableByReaders(
+		method: CompactionMethod | undefined,
+		preserveData: Record<string, unknown> | undefined,
+		fromExtension: boolean,
+		attempt: RemoteCompactionAttempt | undefined,
+		extra: readonly Model[] = [],
+	): void {
+		if (fromExtension || method !== "remote") return;
+		const refusal = attempt?.refusal();
+		if (refusal) throw refusal;
+		if (!holdsProviderBoundCompaction(preserveData)) return;
+		const readers = this.#remoteReaders(extra);
+		const reader = readers?.find(model => !canReplayRemoteCompaction(preserveData, model));
+		if (readers && !reader) return;
+		const compactor = attempt?.compactor ?? this.#model;
+		throw new RemoteUnreadableError(
+			reader ? modelLabel(reader) : HELD_FALLBACK_READER,
+			compactor ? modelLabel(compactor) : "an earlier model",
+		);
+	}
+
+	/**
+	 * Whether a remote result made earlier may still be sent or committed: the order of
+	 * {@link #compactionMethodSettings} still has remote. A route that cannot read the result may have joined since
+	 * the method was chosen. Walks the routes.
+	 */
+	#remoteStillChosen(): boolean {
+		return resolveCompactionMethodOrder(this.#compactionMethodSettings.methodOrder).includes("remote");
 	}
 
 	/**
@@ -2009,7 +2434,7 @@ export class SessionMaintenance {
 				return finish(result);
 			}
 
-			const compactionSettings = this.#compactionSettings;
+			const compactionSettings = this.#compactionMethodSettings;
 			// A reader that cannot replay the active model's native payload rules out the remote method; its
 			// native lanes run before a configured endpoint, so an endpoint does not make it portable.
 			const readerModel = options?.readerModel;
@@ -2233,6 +2658,8 @@ export class SessionMaintenance {
 			let fromExtension = false;
 			let preserveData: Record<string, unknown> | undefined;
 			let providerReplayThroughEntryId: string | undefined;
+			/** The remote attempt that made the result, which the commit asks for a recorded refusal. */
+			let remoteAttempt: RemoteCompactionAttempt | undefined;
 
 			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
 				const result = (await this.#host.extensionRunner.emit({
@@ -2417,7 +2844,6 @@ export class SessionMaintenance {
 						{
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 							extraContext: compactionPrep.hookContext,
-							loadExtraContext: compactionPrep.loadMemoryContext,
 							// The prompt the live turn actually sent — a per-turn
 							// `before_agent_start` override included — so a provider-native
 							// compaction shares the live request's cached prefix.
@@ -2425,7 +2851,13 @@ export class SessionMaintenance {
 							codexCompaction,
 						},
 						compactionCandidates,
+						// `/compact <mode>` pins its chain, and its remote attempt takes the reader check all the same.
+						{
+							readers: remoteReader ? [remoteReader] : [],
+							loadMemoryContext: compactionPrep.loadMemoryContext,
+						},
 					);
+					remoteAttempt = result.attempt;
 					summary = result.summary;
 					shortSummary = result.shortSummary;
 					firstKeptEntryId = result.firstKeptEntryId;
@@ -2445,7 +2877,7 @@ export class SessionMaintenance {
 				}
 			}
 
-			const commit = async (activeMessages?: AgentMessage[]): Promise<void> => {
+			const commitEntry = async (activeMessages?: AgentMessage[]): Promise<void> => {
 				if (compactionSignal.aborted) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
@@ -2466,14 +2898,12 @@ export class SessionMaintenance {
 						throw new Error("Conversation changed while compacting; discarded the summary");
 					}
 				}
-				this.#refuseUnreadable(preserveData, fromExtension);
 				providerReplayThroughEntryId = replayPointKeepingUnread(
 					manager.getBranchView(),
 					{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
 					// A hook's result may cover entries it saw after the pass read; only it can name its point.
 					compactionPrep.kind === "fromHook" ? undefined : pathEntries.at(-1)?.id,
 				);
-				markCommitted();
 				await this.#commitCompactionEntry({
 					summary,
 					shortSummary,
@@ -2487,9 +2917,24 @@ export class SessionMaintenance {
 					providerReplayThroughEntryId,
 					advisorResetReason: "compact",
 					detachExtensionEmit: activeMessages !== undefined,
+					beforeAppend: () => {
+						this.#refuseUnreadable(preserveData, fromExtension);
+						this.#refuseUnreadableByReaders(
+							selectedMethod,
+							preserveData,
+							fromExtension,
+							remoteAttempt,
+							remoteReader ? [remoteReader] : [],
+						);
+						markCommitted();
+					},
 				});
 				if (activeMessages) this.#replaceActiveMessages(activeMessages);
 			};
+			// The hooks the commit emits for a remote attempt's result run in the attempt's guarded scope, though the
+			// compaction boundary may run the commit later, outside the candidate's.
+			const commit = (activeMessages?: AgentMessage[]): Promise<void> =>
+				this.#duringAttempt(remoteAttempt, () => commitEntry(activeMessages));
 			if (background) await this.#waitForCompactionBoundary(commit, compactionSignal);
 			else await commit();
 
@@ -2970,6 +3415,8 @@ export class SessionMaintenance {
 	 *
 	 * Failures are swallowed: a memory backend going sideways MUST NOT block
 	 * compaction (which is itself the recovery path for context overflow).
+	 * Under a remote attempt's `policy` the recall's requests answer to it, and a
+	 * refusal is thrown with one notice: the attempt then makes no request.
 	 */
 	async #collectMemoryBackendContext(
 		preparation: {
@@ -2977,6 +3424,7 @@ export class SessionMaintenance {
 			turnPrefixMessages: AgentMessage[];
 		},
 		signal: AbortSignal,
+		policy?: SendPolicy,
 	): Promise<string | undefined> {
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!backend.preCompactionContext) return undefined;
@@ -2987,8 +3435,17 @@ export class SessionMaintenance {
 				this.#host.settings,
 				this.#host.memoryBackendSession(),
 				signal,
+				policy,
 			);
 		} catch (err) {
+			if (policy && err instanceof Error && isSendRefusal(err)) {
+				this.#host.emitNotice(
+					"warning",
+					`Memory recall for the remote compaction was not sent: ${err.message}`,
+					"compaction",
+				);
+				throw err;
+			}
 			logger.debug("Memory backend preCompactionContext failed", {
 				backend: backend.id,
 				error: String(err),
@@ -3256,7 +3713,7 @@ export class SessionMaintenance {
 		}
 		const model = this.#model;
 		if (!model) return;
-		const method = resolveSpeculationMethod(model, settings, {
+		const method = resolveSpeculationMethod(model, this.#compactionMethodSettings, {
 			failed: this.#failedSpeculationMethods(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
@@ -3333,7 +3790,9 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
 		const model = this.#model;
 		if (!model) return undefined;
-		const methodOrder = resolveCompactionMethodOrder(settings.methodOrder).filter(method => method !== "soft");
+		const methodOrder = resolveCompactionMethodOrder(this.#compactionMethodSettings.methodOrder).filter(
+			method => method !== "soft",
+		);
 		const method = resolveSpeculationMethod(
 			model,
 			{ ...settings, methodOrder },
@@ -3422,7 +3881,7 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
 		const model = this.#model;
 		if (!model) return false;
-		const method = resolveSpeculationMethod(model, settings, {
+		const method = resolveSpeculationMethod(model, this.#compactionMethodSettings, {
 			failed: this.#failedSpeculationMethods(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
@@ -3462,7 +3921,7 @@ export class SessionMaintenance {
 		};
 		const model = this.#model;
 		if (!model) return clear();
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionMethodSettings;
 		const effectiveSettings = resolveMethodSettings(settings, method);
 		const fullBranch = this.#host.sessionManager.getModelBranch();
 		// A bridge runs while a tool call is pending: summarize what preceded the call, which is exactly the
@@ -3516,6 +3975,8 @@ export class SessionMaintenance {
 			// No hookCompaction is passed above, so "fromHook" is unreachable;
 			// the guard just narrows the union.
 			if (compactionPrep.kind === "fromHook") return clear();
+			// The hooks ran in between: send no remote request a route that joined since cannot read.
+			if (method === "remote" && !this.#remoteStillChosen()) return clear();
 			const candidates = this.#getCompactionModelCandidates(
 				this.#host.modelRegistry.getAvailable(),
 				method === "remote" && !effectiveSettings.remoteEndpoint
@@ -3536,14 +3997,20 @@ export class SessionMaintenance {
 				{
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 					extraContext: compactionPrep.hookContext,
-					loadExtraContext: compactionPrep.loadMemoryContext,
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
 					isolateCompactionTransport: true,
 				},
 				candidates,
-				onAttempt,
-			);
+				{ onAttempt, loadMemoryContext: compactionPrep.loadMemoryContext },
+			).catch(error => {
+				// A route that cannot read the result joined while the run made its requests, or /pause refused the last
+				// candidate's request after its hold: the refused one did not go out, and the method is not failed for
+				// the cycle.
+				if (error instanceof RemoteUnreadableError || error instanceof RemotePausedError) return undefined;
+				throw error;
+			});
+			if (!result) return clear();
 			armed = {
 				result: {
 					...result,
@@ -3554,6 +4021,7 @@ export class SessionMaintenance {
 				codexCompaction,
 				snapshotLeafId,
 				contextTokensAtStart: contextTokens,
+				attempt: result.attempt,
 			};
 		}
 		if (signal.aborted || this.#speculation !== run) return;
@@ -3584,6 +4052,8 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return false;
 		const settings = this.#compactionSettings;
+		// A remote result armed before a route that cannot read it joined the session's routes.
+		if (armed.method === "remote" && !this.#remoteStillChosen()) return false;
 		if (
 			armed.result.preserveData &&
 			!remotePreserveReusable(armed.result.preserveData, model, resolveMethodSettings(settings, armed.method))
@@ -3820,11 +4290,22 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		/**
+		 * The commit's checks, run as the last step before the entry is written: after the eval-state message and
+		 * the projected tokens are built, which read the branch (a reader can join on any read), with nothing
+		 * between them and the append. A throw writes nothing.
+		 */
+		beforeAppend?: () => void;
 	}): Promise<CompactionEntry | undefined> {
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
 		const evalStateContext = this.#host.evalStateContextMessage();
 		const projectionArgs = { ...args, followingMessage: evalStateContext };
+		const tokensAfter =
+			isRecord(args.details) && args.details.kind === "experimental-context-rollover"
+				? this.#projectExperimentalContextRolloverTokens(projectionArgs)
+				: this.#projectCompactedContextTokens(projectionArgs);
+		args.beforeAppend?.();
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
 			args.shortSummary,
@@ -3837,10 +4318,7 @@ export class SessionMaintenance {
 				method: args.method,
 				idle: args.idle,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
-					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(projectionArgs)
-						: this.#projectCompactedContextTokens(projectionArgs),
+				tokensAfter,
 			},
 		);
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
@@ -4088,6 +4566,8 @@ export class SessionMaintenance {
 		const key = this.#compactionKey();
 		const compactionBefore = this.#host.sessionManager.getLatestCompaction()?.id;
 		const storedBefore = this.#estimateStoredContextTokens();
+		// The order the pass chooses from, read as it reads it: the log below names it.
+		const methods = resolveCompactionMethodOrder(this.#compactionMethodSettings.methodOrder);
 		const result = await this.runAutoCompaction("threshold", false, options);
 		if (!result.automaticContinuationBlocked) return result;
 		// A model, session or branch that replaced the one this pass measured gets a pass of its own.
@@ -4107,7 +4587,7 @@ export class SessionMaintenance {
 			model: `${this.#model?.provider}/${this.#model?.id}`,
 			tokens,
 			ceiling,
-			methods: resolveCompactionMethodOrder(settings.methodOrder),
+			methods,
 		});
 		this.#host.emitNotice(
 			"warning",
@@ -4120,7 +4600,7 @@ export class SessionMaintenance {
 
 	/** What a threshold pass measures against. */
 	#compactionKey(): string {
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionMethodSettings;
 		const model = this.#model;
 		return JSON.stringify([
 			this.#compactionEpoch,
@@ -4450,7 +4930,7 @@ export class SessionMaintenance {
 			});
 			if (signal?.aborted) return;
 		}
-		const compactionSettings = this.#compactionSettings;
+		let compactionSettings = this.#compactionSettings;
 		const experimentalNewContextRequest =
 			this.#usesExperimentalContextManagement() && this.#host.takeExperimentalContextRolloverRequest(context);
 
@@ -4572,6 +5052,8 @@ export class SessionMaintenance {
 			return;
 		}
 
+		// The pass chooses its method from this order, read in the same step as the pass reads it: the log names it.
+		compactionSettings = this.#compactionMethodSettings;
 		const messagesBefore = activeMessages.length;
 		const result = await this.#runThresholdPass({
 			autoContinue: false,
@@ -4721,6 +5203,8 @@ export class SessionMaintenance {
 		// reporting an image-count limit, and snapcompact adds image frames before
 		// retrying — guaranteeing the retry stays over that limit (#11482).
 		const excludeMediaForPayloadRejection = payloadRejection && (!usageBackedOverflow || explicitMediaRejection);
+		const overflowEvidence =
+			sameModel && !errorIsFromBeforeCompaction && AIError.isContextOverflow(assistantMessage, contextWindow);
 		// Whether a compaction method actually exists to attempt shrinking the
 		// history. Computed up front so the unknown-context-window branch below
 		// can fall through to a real attempt instead of always assuming defeat.
@@ -4735,7 +5219,10 @@ export class SessionMaintenance {
 		// already complaining about (#11482).
 		// (Named distinctly from the `compactionSettings` used further down in
 		// this function's later, unrelated threshold check.)
-		const payloadCompactionSettings = this.#compactionSettings;
+		// Only an overflow or a payload rejection reads `compactionAvailable`, so only they walk the routes for the
+		// order without a remote lane some route cannot replay; any other turn end walks none.
+		const payloadCompactionSettings =
+			overflowEvidence || payloadRejection ? this.#compactionMethodSettings : this.#compactionSettings;
 		const payloadModel = this.#model;
 		const compactionAvailable =
 			payloadCompactionSettings.enabled &&
@@ -4818,8 +5305,6 @@ export class SessionMaintenance {
 			});
 			return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		}
-		const overflowEvidence =
-			sameModel && !errorIsFromBeforeCompaction && AIError.isContextOverflow(assistantMessage, contextWindow);
 		if (overflowEvidence || reclaimablePayloadHistory || (payloadRejection && !trustedPayloadRejection)) {
 			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
 
@@ -5151,7 +5636,7 @@ export class SessionMaintenance {
 				}
 				logger.debug("Compaction triggered by response.incomplete (length stop, no promotion target)", {
 					model: `${assistantMessage.provider}/${assistantMessage.model}`,
-					methods: resolveCompactionMethodOrder(incompleteCompactionSettings.methodOrder),
+					methods: resolveCompactionMethodOrder(this.#compactionMethodSettings.methodOrder),
 					attempt: this.#incompleteRecoveryAttempts,
 				});
 				return await this.#host.runRecoveryCompactionWithRollback("incomplete", assistantMessage, {
@@ -5473,20 +5958,34 @@ export class SessionMaintenance {
 	/**
 	 * History conversion for a summary request to `candidate`. A summary carries history as text, so when the
 	 * candidate or the session's model cannot see images, each summarized image is described first and its
-	 * description stands in for it.
+	 * description stands in for it. Under a remote `attempt`, the description requests answer to its send policy, and a
+	 * refusal is thrown with one notice: the attempt then makes no request.
 	 */
 	async #summaryConvertToLlm(
 		preparation: CompactionPreparation,
 		candidate: Model,
 		signal: AbortSignal,
+		attempt?: RemoteCompactionAttempt,
 	): Promise<(messages: AgentMessage[]) => Message[]> {
 		const describeFor = this.#host.imageDescriptionModel(candidate);
 		if (describeFor) {
-			await this.#host.prepareImageDescriptions(
-				[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
-				describeFor,
-				signal,
-			);
+			try {
+				await this.#host.prepareImageDescriptions(
+					[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
+					describeFor,
+					signal,
+					attempt?.guard,
+				);
+			} catch (err) {
+				if (attempt && err instanceof Error && isSendRefusal(err)) {
+					this.#host.emitNotice(
+						"warning",
+						`Image descriptions for the remote compaction were not sent: ${err.message}`,
+						"compaction",
+					);
+				}
+				throw err;
+			}
 		}
 		return messages =>
 			this.#host.convertToLlmForSideRequest(messages, candidate, { withImageDescriptions: !!describeFor });
@@ -5499,14 +5998,21 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		options?: SummaryOptions,
 		precomputedCandidates?: Model[],
-		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
-		onAttempt?: (message: AssistantMessage) => void,
-	): Promise<CompactionResult> {
+		call?: {
+			/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
+			onAttempt?: (message: AssistantMessage) => void;
+			/** Models a remote result must stay readable by beside the session's own readers. */
+			readers?: readonly Model[];
+			/** The memory backend's context, asked under each candidate's send policy. */
+			loadMemoryContext?: (policy?: SendPolicy) => Promise<string[] | undefined>;
+		},
+	): Promise<CompactionResult & { attempt?: RemoteCompactionAttempt }> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 		const compactionJournal = this.#journalCompaction(method);
+		const onAttempt = call?.onAttempt;
 		const journal: CompletionJournal | undefined =
 			onAttempt === undefined
 				? compactionJournal
@@ -5514,49 +6020,57 @@ export class SessionMaintenance {
 						compactionJournal?.(message);
 						onAttempt(message);
 					};
+		const loadMemoryContext = call?.loadMemoryContext;
 
 		const walk = new RefusalWalk();
 		let refusal: unknown;
+		let paused: RemotePausedError | undefined;
 		for (const candidate of candidates) {
 			if (walk.skips(candidate)) continue;
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
+			// Each candidate's remote requests answer to a send policy of their own, bound to the format compact() tries
+			// first before any history-bearing preparation (image descriptions, the memory recall) sends.
+			const attempt = method === "remote" ? this.#remoteAttempt(candidate, journal, call?.readers) : undefined;
 			try {
-				const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal);
-				return await compact(
-					this.#host.obfuscatePreparationForProvider(preparation),
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-					this.#host.obfuscateTextForProvider(customInstructions),
-					signal,
-					{
-						...options,
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal),
-						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
-							? (payload, model, signal) =>
-									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
-							: undefined,
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
-						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-						// brackets compaction the same way it brackets the live
-						// agent turn — without this, multiple ollama-cloud
-						// subagents auto/manually compacting issued uncapped
-						// summary requests in parallel (chatgpt-codex review on
-						// #3751).
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
-							// One call per provider attempt, so a retried or failed one is billed too.
-							journal?.(message);
-							return message;
+				// The attempt's guarded scope: a hook its preparation or compact() reaches cannot start a side turn.
+				return await this.#duringAttempt(attempt, async () => {
+					attempt?.bind(
+						remoteCompactionFormat(candidate, preparation.settings),
+						configuredRemoteEndpoint(preparation.settings) !== undefined,
+					);
+					const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal, attempt);
+					const result = await compact(
+						this.#host.obfuscatePreparationForProvider(preparation),
+						candidate,
+						this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+						this.#host.obfuscateTextForProvider(customInstructions),
+						signal,
+						{
+							...options,
+							...(loadMemoryContext && { loadExtraContext: () => loadMemoryContext(attempt?.policy) }),
+							...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, journal, attempt),
+							attempt,
+							onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
+								? (payload, model, signal) =>
+										this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
+								: undefined,
 						},
-						onRemoteUsage: journal,
-					},
-				);
+					);
+					return attempt ? { ...result, attempt } : result;
+				});
 			} catch (error) {
+				// A recorded refusal ends the method: each later candidate's request would be refused too.
+				const recorded = attempt?.refusal();
+				if (recorded) throw recorded;
+				// A pause that came after a request's hold stops that request only: the next candidate waits at a fresh hold.
+				const pausedNow = error instanceof RemotePausedError ? error : attempt?.paused();
+				if (pausedNow) {
+					paused ??= pausedNow;
+					continue;
+				}
 				const refused = walk.note(candidate, error);
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed) && !refused) continue;
@@ -5569,28 +6083,53 @@ export class SessionMaintenance {
 					continue;
 				}
 				throw error;
+			} finally {
+				attempt?.close();
 			}
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
 		if (refusal) throw refusal;
+		if (paused) throw paused;
 		throw this.#buildCompactionAuthError();
 	}
 
-	/** compact() options shared by the manual and auto summarization calls on `candidate`, which `signal` cancels. */
+	/**
+	 * compact() options shared by the manual and auto summarization calls on `candidate`, which `signal` cancels.
+	 * `journal` sees every provider attempt. /pause holds each remote request at `beforeDispatch`. The session's side
+	 * transport carries every request sent through a completion: without `attempt` through `completeImpl`, and under a
+	 * remote attempt through the attempt's guarded completion ({@link RemoteAttempt.complete}), which compact() uses
+	 * in place of a `completeImpl`; the attempt's send policy then admits each request at its send primitives.
+	 */
 	#sessionSummaryOptions(
 		candidate: Model,
 		convertToLlm: SummaryOptions["convertToLlm"],
 		telemetry: SummaryOptions["telemetry"],
 		signal: AbortSignal,
+		journal: CompletionJournal | undefined,
+		attempt?: RemoteCompactionAttempt,
 	): SummaryOptions {
 		return {
 			// /pause holds remote compaction requests, which bypass the side transport, like every model request.
 			beforeDispatch: agentPauseGate.dispatchHold(signal),
+			// The session's side transport carries every other request: the live turns' per-request settings (thinking
+			// budgets, Kimi format, offline mode, credential redaction), so a native request re-issuing the turn matches
+			// its cached prefix, and the provider concurrency cap (e.g. providers.ollama-cloud.maxConcurrency) brackets
+			// compaction as it brackets the live turn (chatgpt-codex review on #3751). It holds each attempt for /pause.
+			completeImpl: attempt
+				? undefined
+				: async (requestModel, requestContext, requestOptions) => {
+						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+						const message = await stream.result();
+						// One call per provider attempt, so a retried or failed one is billed too.
+						journal?.(message);
+						return message;
+					},
+			onRemoteUsage: journal,
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
-				this.#host.buildLiveProviderContext(summarized, retained, signal, model),
+				this.#host.buildLiveProviderContext(summarized, retained, signal, model, attempt?.guard),
 			isUserAuthored: isUserAuthoredMessage,
 			telemetry,
 			// Honor the user's /model thinking selection (incl. `off`). Clamped per-model
@@ -5640,7 +6179,7 @@ export class SessionMaintenance {
 		| {
 				kind: "needsLlm";
 				hookContext: string[] | undefined;
-				loadMemoryContext: () => Promise<string[] | undefined>;
+				loadMemoryContext: (policy?: SendPolicy) => Promise<string[] | undefined>;
 				hookPrompt: string | undefined;
 				preserveData: Record<string, unknown> | undefined;
 		  }
@@ -5682,10 +6221,19 @@ export class SessionMaintenance {
 			hookContext,
 			hookPrompt,
 			preserveData,
-			loadMemoryContext: () =>
-				(memoryContext ??= this.#collectMemoryBackendContext(preparation, signal).then(context =>
+			// Asked once per pass. A recall a send policy refused sent nothing, so the next candidate asks again under
+			// its own.
+			loadMemoryContext: (policy?: SendPolicy) => {
+				if (memoryContext) return memoryContext;
+				const loading = this.#collectMemoryBackendContext(preparation, signal, policy).then(context =>
 					context ? [context] : undefined,
-				)),
+				);
+				memoryContext = loading;
+				loading.catch(() => {
+					if (memoryContext === loading) memoryContext = undefined;
+				});
+				return loading;
+			},
 		};
 	}
 
@@ -7441,6 +7989,8 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 			/** Index to resume from after an earlier preferred method failed. */
 			methodIndex?: number;
+			/** The order the first call of this pass resolved and checked, which `methodIndex` indexes on a retry. */
+			methodChain?: CompactionMethod[];
 			/** A smolscan result that would not free enough by itself, committed if no later method succeeds. */
 			heldSmolscan?: CompactionResult;
 			/**
@@ -7474,11 +8024,10 @@ export class SessionMaintenance {
 		// Each method below installs its abort controller, which an abort or the dispose's abort point aborts, with no
 		// await after this check: none starts for a turn setup cancelled before, whichever await it resumes from.
 		if (this.#turnSetupCancelled()) return COMPACTION_CHECK_NONE;
-		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
-		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest) {
+		if (reason !== "idle" && !this.#compactionSettings.enabled && !explicitNewContextRequest) {
 			return COMPACTION_CHECK_NONE;
 		}
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
@@ -7498,15 +8047,31 @@ export class SessionMaintenance {
 		// were being persisted), drop the stale request rather than fall through
 		// to ordinary summary compaction: no summary-provider request was agreed.
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
+		// The settings without the reader check: they differ from {@link #compactionMethodSettings} in `methodOrder`
+		// alone, and the order below takes its own check (`#readableMethodOrder`, or `usable` on a retry's order). A
+		// pass then runs the reader check once to choose its method, and a retry only when it may choose remote.
+		const compactionSettings = this.#compactionSettings;
+		// An order the caller passes (the idle timer's) and the idle order take the same check as `methodOrder`. A retry
+		// walks the order the pass's first call resolved, which `methodIndex` indexes: a route that cannot read remote
+		// can join while a method runs, and an order checked again without remote would shift the index past a method
+		// not yet tried. Remote is then skipped at its index (`usable`).
 		const methods =
-			options.methodsOverride ??
-			resolveCompactionMethodOrder(
-				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
+			options.methodChain ??
+			this.#readableMethodOrder(
+				options.methodsOverride ??
+					resolveCompactionMethodOrder(
+						reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
+					),
 			);
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
+		// Whether every route reads remote: known when the first call's order kept remote, else asked of the routes once
+		// (a retry, or a remote bridge outside the order).
+		let remoteReadable: boolean | undefined = !options.methodChain && methods.includes("remote") ? true : undefined;
+		const readsRemote = () => (remoteReadable ??= this.#remoteReadable());
 		const usable = (candidate: CompactionMethod) =>
+			(candidate !== "remote" || readsRemote()) &&
 			isCompactionMethodUsable(
 				candidate,
 				reason,
@@ -7552,6 +8117,9 @@ export class SessionMaintenance {
 			return outcome === "fallback" || "held" in outcome ? undefined : outcome;
 		};
 		const bridgeSpec = options.bridgeSpeculation;
+		// A bridge result is claimed before the turn persists: a route that cannot read a remote one may join meanwhile.
+		// It commits whatever the configured order, so the check is on the routes alone.
+		if (bridgeSpec?.method === "remote" && !readsRemote()) return COMPACTION_CHECK_NONE;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
 		let methodIndex = bridgeSpec ? methods.length : -1;
@@ -7658,6 +8226,7 @@ export class SessionMaintenance {
 						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
 					}),
 				methodIndex: methodIndex + 1,
+				methodChain: methods,
 				heldSmolscan,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
@@ -7808,6 +8377,7 @@ export class SessionMaintenance {
 					fromExtension: false,
 					codexCompaction: armedSpec.codexCompaction,
 					method: armedSpec.method,
+					attempt: armedSpec.attempt,
 					providerReplayThroughEntryId:
 						armedSpec.result.providerReplayThroughEntryId ??
 						(armedSpec.result.preserveData?.openaiRemoteCompaction ||
@@ -8018,6 +8588,8 @@ export class SessionMaintenance {
 			let preserveData: Record<string, unknown> | undefined;
 			let codexCompaction: CodexCompactionContext | undefined;
 			let providerReplayThroughEntryId: string | undefined;
+			/** The remote attempt that made the result, which the commit asks for a recorded refusal. */
+			let remoteAttempt: RemoteCompactionAttempt | undefined;
 
 			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
 				const hookResult = (await this.#host.extensionRunner.emit({
@@ -8328,6 +8900,7 @@ export class SessionMaintenance {
 				let lastError: unknown;
 				let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 				const journal = this.#journalCompaction(method);
+				const loadMemoryContext = compactionPrep.loadMemoryContext;
 				codexCompaction = createCodexCompactionContext({
 					trigger: "auto",
 					reason: "context_limit",
@@ -8394,48 +8967,70 @@ export class SessionMaintenance {
 										},
 									}
 								: false;
+						// Each request of a remote method answers to a send policy of its own, bound to the format compact()
+						// tries first before any history-bearing preparation sends.
+						const sendAttempt = method === "remote" ? this.#remoteAttempt(candidate, journal) : undefined;
+						// Narrowed here; the scoped callback below does not see the narrowing of the loop's variable.
+						const candidatePreparation = preparation;
 						try {
-							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
-							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
-								candidate,
-								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-								undefined,
-								autoCompactionSignal,
-								{
-									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-									extraContext: compactionPrep.hookContext,
-									loadExtraContext: compactionPrep.loadMemoryContext,
-									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, autoCompactionSignal),
-									initiatorOverride: "agent",
-									codexCompaction,
-									// On the final soft fallback, split summaries recover independently: a failed
-									// prefix does not repeat a successful history request. Other fallbacks and
-									// errors deferred by the inner policy remain owned by this outer loop.
-									oneshotRetry: summaryRetry,
-									retryRateLimits: nextCandidateUsable ? false : undefined,
-									// The session's side transport, as manual compaction uses: the live turns'
-									// per-request settings (thinking budgets, Kimi format, offline mode, credential
-									// redaction), so a native request re-issuing the turn matches its cached prefix.
-									// Wrapped so every provider attempt is journaled.
-									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const stream = await this.#host.sideStreamFn(
-											requestModel,
-											requestContext,
-											requestOptions,
-										);
-										const message = await stream.result();
-										journal?.(message);
-										return message;
+							// The attempt's guarded scope: a hook its preparation or compact() reaches cannot start a side
+							// turn.
+							compactResult = await this.#duringAttempt(sendAttempt, async () => {
+								sendAttempt?.bind(
+									remoteCompactionFormat(candidate, candidatePreparation.settings),
+									configuredRemoteEndpoint(candidatePreparation.settings) !== undefined,
+								);
+								const convertToLlm = await this.#summaryConvertToLlm(
+									candidatePreparation,
+									candidate,
+									autoCompactionSignal,
+									sendAttempt,
+								);
+								return await compact(
+									this.#host.obfuscatePreparationForProvider(candidatePreparation),
+									candidate,
+									this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+									undefined,
+									autoCompactionSignal,
+									{
+										promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
+										extraContext: compactionPrep.hookContext,
+										loadExtraContext: () => loadMemoryContext(sendAttempt?.policy),
+										remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+										...this.#sessionSummaryOptions(
+											candidate,
+											convertToLlm,
+											telemetry,
+											autoCompactionSignal,
+											journal,
+											sendAttempt,
+										),
+										attempt: sendAttempt,
+										initiatorOverride: "agent",
+										codexCompaction,
+										// On the final soft fallback, split summaries recover independently: a failed
+										// prefix does not repeat a successful history request. Other fallbacks and
+										// errors deferred by the inner policy remain owned by this outer loop.
+										oneshotRetry: summaryRetry,
+										retryRateLimits: nextCandidateUsable ? false : undefined,
 									},
-									onRemoteUsage: journal,
-								},
-							);
+								);
+							});
+							remoteAttempt = sendAttempt;
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
 								throw error;
+							}
+							// A recorded refusal ends the method: every later request of it would be refused too.
+							const recorded = sendAttempt?.refusal();
+							if (recorded) throw recorded;
+							// A pause that came after a request's hold stops that request only: the next candidate waits at a
+							// fresh hold.
+							const pausedNow = error instanceof RemotePausedError ? error : sendAttempt?.paused();
+							if (pausedNow) {
+								lastError = pausedNow;
+								break;
 							}
 							// Whatever else its text says: a gateway can relay the refusal as a 5xx.
 							if (walk.note(candidate, error)) {
@@ -8592,6 +9187,8 @@ export class SessionMaintenance {
 							} else {
 								await scheduler.wait(delayMs, { signal: autoCompactionSignal });
 							}
+						} finally {
+							sendAttempt?.close();
 						}
 					}
 
@@ -8698,6 +9295,7 @@ export class SessionMaintenance {
 				fromExtension,
 				codexCompaction,
 				method: fromExtension ? undefined : method,
+				attempt: remoteAttempt,
 				providerReplayThroughEntryId,
 				action,
 				reason,
@@ -8795,6 +9393,8 @@ export class SessionMaintenance {
 		fromExtension: boolean;
 		codexCompaction: CodexCompactionContext | undefined;
 		method: CompactionMethod | undefined;
+		/** The remote attempt that made the result ({@link #refuseUnreadableByReaders}). */
+		attempt?: RemoteCompactionAttempt;
 		providerReplayThroughEntryId?: string;
 		action: "context-full" | "handoff" | "snapcompact" | "remote" | "smolscan";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
@@ -8827,27 +9427,36 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
-		this.#refuseUnreadable(args.preserveData, args.fromExtension);
-		args.onCommitted();
 		const journal = this.#host.sessionManager.getJournal();
-		const savedCompactionEntry = await this.#commitCompactionEntry({
-			summary: args.summary,
-			shortSummary: args.shortSummary,
-			firstKeptEntryId: args.firstKeptEntryId,
-			tokensBefore: args.tokensBefore,
-			details: args.details,
-			fromExtension: args.fromExtension,
-			preserveData: args.preserveData,
-			codexCompaction: args.codexCompaction,
-			method: args.method,
-			idle:
-				reason === "idle"
-					? { trigger: args.idleTrigger ?? "idle-timer", fallbackFrom: args.fallbackFromMethod }
-					: undefined,
-			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-			advisorResetReason: "auto-compaction",
-			detachExtensionEmit: detachPostCommit,
-		});
+		// The hooks the commit emits for a remote attempt's result run in the attempt's guarded scope; the follow-up
+		// turn it schedules below does not.
+		const savedCompactionEntry = await this.#duringAttempt(args.attempt, () =>
+			this.#commitCompactionEntry({
+				summary: args.summary,
+				shortSummary: args.shortSummary,
+				firstKeptEntryId: args.firstKeptEntryId,
+				tokensBefore: args.tokensBefore,
+				details: args.details,
+				fromExtension: args.fromExtension,
+				preserveData: args.preserveData,
+				codexCompaction: args.codexCompaction,
+				method: args.method,
+				idle:
+					reason === "idle"
+						? { trigger: args.idleTrigger ?? "idle-timer", fallbackFrom: args.fallbackFromMethod }
+						: undefined,
+				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+				advisorResetReason: "auto-compaction",
+				detachExtensionEmit: detachPostCommit,
+				// A reader that cannot read a remote result (blocking, armed, bridge) may have joined since it was made or
+				// claimed, or while the entry was projected.
+				beforeAppend: () => {
+					this.#refuseUnreadable(args.preserveData, args.fromExtension);
+					this.#refuseUnreadableByReaders(args.method, args.preserveData, args.fromExtension, args.attempt);
+					args.onCommitted();
+				},
+			}),
+		);
 
 		const result: CompactionResult = {
 			summary: args.summary,
