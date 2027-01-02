@@ -4180,7 +4180,7 @@ pub fn start_sub(
 			let aliases = !posix && matches!(builtins::alias_table(k, cx, vp), Ok(Some(_)));
 			let reparse = text
 				.and_then(|i| unit.strs.get(i as usize))
-				.filter(|src| aliases || src.contains(&b'\n') || !one_line || first < base);
+				.filter(|src| aliases || src.contains(&b'\n') || !one_line || false && first < base);
 			// A `$( )` in a word of redirections bash makes in a child forks
 			// from that child, so it sees what the word wrote before it
 			// ([`redir::enter_child`]).
