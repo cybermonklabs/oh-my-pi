@@ -33,7 +33,7 @@ use std::{
 	collections::HashMap,
 	ffi::OsString,
 	fmt,
-	io::{self, BufRead, BufReader},
+	io::{BufRead, BufReader},
 	rc::Rc,
 };
 
@@ -43,7 +43,7 @@ use crate::{
 };
 
 use crate::sed::{
-	error_handling::{ScriptLocation, directory_open_error, read_error},
+	error_handling::{ScriptLocation, read_error},
 	fast_regex::{Captures, Match, Regex},
 	named_writer::NamedWriter,
 	script_char_provider::ScriptCharProvider,
@@ -150,16 +150,13 @@ impl LineSource {
 	}
 
 	/// Returns the next line with its terminator, or `None` at end of file or if the file can't be opened.
-	/// A directory fails as GNU's read of it does: Unix opens it and fails the read, Windows refuses the open.
 	pub fn next_line(&mut self, host: &Host, separator: u8) -> SedResult<Option<Vec<u8>>> {
 		if matches!(self.reader, LineSourceState::Unopened) {
 			self.reader = if self.stdin {
 				LineSourceState::Open(Box::new(BufReader::new(host.stdin.file().clone())))
 			} else {
-				let path = host.resolve(&self.path);
-				match host.fs().open(&path).map_err(|e| directory_open_error(host.fs(), &path, false, e)) {
+				match host.fs().open(host.resolve(&self.path)) {
 					Ok(file) => LineSourceState::Open(Box::new(BufReader::new(file))),
-					Err(e) if e.kind() == io::ErrorKind::IsADirectory => return Err(read_error(&self.path, &e)),
 					Err(_) => LineSourceState::Closed,
 				}
 			};
@@ -5315,8 +5312,6 @@ pub mod error_handling {
 
 use std::{fmt, io, path::Path, rc::Rc};
 
-use omp_vfs::BlockingFs;
-
 use crate::host::strip_errno;
 use crate::sed::{
 	command::ProcessingContext, script_char_provider::ScriptCharProvider,
@@ -5509,28 +5504,6 @@ pub fn invalid_reference(group: usize) -> String {
 pub fn read_error(name: &Path, error: &io::Error) -> SedError {
 	SedError::new(4, format!("read error on {}: {}", name.display(), strip_errno(error)))
 }
-
-/// Return `error`, from a failed open of `path` through `fs`, as the `EISDIR`
-/// Unix gives when Windows refused the open because `path` is a directory:
-/// `CreateFileW` opens no directory without `FILE_FLAG_BACKUP_SEMANTICS` and
-/// fails with `ERROR_ACCESS_DENIED`. Unix fails a `write` open of any
-/// directory with `EISDIR` before it checks permissions, and opens a
-/// directory to read only when the caller may list it, so a read open reads
-/// as `EISDIR` only when the directory opens as one. With it the caller takes
-/// the directory branch it takes on Unix, as GNU sed does. A provider's
-/// refusal keeps its meaning, as do other errors and every error on another
-/// platform.
-pub fn directory_open_error(fs: &BlockingFs, path: &Path, write: bool, error: io::Error) -> io::Error {
-	let directory = || if write { fs.is_dir(path) } else { fs.open_dir(path, true).is_ok() };
-	if cfg!(windows)
-		&& error.kind() == io::ErrorKind::PermissionDenied
-		&& fs.is_native_local(path)
-		&& directory()
-	{
-		return io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
-	}
-	error
-}
 }
 pub mod fast_io {
 // Zero-copy line-based I/O
@@ -5562,7 +5535,7 @@ use std::{
 use memchr::memchr;
 use omp_vfs::BlockingFs;
 use crate::host::Host;
-use crate::sed::error_handling::{SedResult, directory_open_error, read_error};
+use crate::sed::error_handling::{SedResult, read_error};
 
 // Define two cursors for iterating over lines:
 // - SliceLineCursor over a file read whole into memory,
@@ -5871,9 +5844,7 @@ impl<'a> LineReader<'a> {
 
 		// input file operands resolve
 		// against the shell working directory.
-		let resolved = host.resolve(path);
-		let file =
-			host.fs().open(&resolved).map_err(|e| directory_open_error(host.fs(), &resolved, false, e))?;
+		let file = host.fs().open(host.resolve(path))?;
 		if file.metadata().is_ok_and(|meta| meta.is_dir()) {
 			return Err(io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"));
 		}
@@ -6095,7 +6066,7 @@ impl OutputBuffer {
 			self.flush_slice(WriteRange::Complete)?;
 		}
 
-		let mut file = match fs.open(path).map_err(|e| directory_open_error(fs, path, false, e)) {
+		let mut file = match fs.open(path) {
 			Ok(file) if file.metadata().is_ok_and(|meta| meta.is_dir()) => {
 				return Err(read_error(name, &io::Error::new(io::ErrorKind::IsADirectory, "Is a directory")));
 			},
@@ -8092,7 +8063,7 @@ use omp_vfs::{File, OpenOptions};
 use crate::host::{Host, ShellPaths, strip_errno};
 use crate::sed::{
 	command::ProcessingContext,
-	error_handling::{SedError, SedResult, directory_open_error},
+	error_handling::{SedError, SedResult},
 	fast_io::{IOChunk, OutputBuffer},
 };
 
@@ -8230,15 +8201,13 @@ impl NamedWriter {
 			Some(DescriptorPath::Fd(STDOUT_FD)) => Target::Stdout,
 			Some(DescriptorPath::Fd(STDERR_FD)) => Target::Stderr,
 			_ => {
-				let resolved = paths.resolve(&path);
 				let file = paths
 					.fs()
 					.open_with(
-						&resolved,
+						paths.resolve(&path),
 						OpenOptions::new().create(true).write(true).truncate(true),
 					)
 					.map_err(|e| {
-						let e = directory_open_error(paths.fs(), &resolved, true, e);
 						SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(&e)))
 					})?;
 				Target::File(BlockWriter::new(file))
@@ -9684,7 +9653,7 @@ use crate::openfile::OpenFile;
 use crate::{
 	host::{ShellPaths, strip_errno},
 	sed::{
-		error_handling::{ScriptOrigin, SedError, SedResult, directory_open_error},
+		error_handling::{ScriptOrigin, SedError, SedResult},
 		script_char_provider::ScriptCharProvider,
 	},
 };
@@ -9877,19 +9846,14 @@ impl ScriptLineProvider {
 				if p.as_os_str() == "-" {
 					Box::new(BufReader::new(self.stdin.as_ref().expect("stdin stream missing").clone()))
 				} else {
-					let fs = self.paths.fs();
-					let resolved = self.paths.resolve(p);
+					let file = self.paths.fs().open(self.paths.resolve(p)).map_err(|e| {
+						SedError::new(4, format!("couldn't open file {}: {}", p.display(), strip_errno(&e)))
+					})?;
 					// GNU reads a directory as an empty script.
-					match fs.open(&resolved).map_err(|e| directory_open_error(fs, &resolved, false, e)) {
-						Ok(file) if file.metadata().is_ok_and(|meta| meta.is_dir()) => Box::new(io::empty()),
-						Ok(file) => Box::new(BufReader::new(file)),
-						Err(e) if e.kind() == io::ErrorKind::IsADirectory => Box::new(io::empty()),
-						Err(e) => {
-							return Err(SedError::new(
-								4,
-								format!("couldn't open file {}: {}", p.display(), strip_errno(&e)),
-							));
-						},
+					if file.metadata().is_ok_and(|meta| meta.is_dir()) {
+						Box::new(io::empty())
+					} else {
+						Box::new(BufReader::new(file))
 					}
 				}
 			},
