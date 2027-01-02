@@ -5515,7 +5515,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					// goes on to the jobs after it.
 					st(vp).wait_for.remove(at);
 					let slot = number.or(take_zsh_job(vp));
-					zsh_wait_later_jobs(vp, slot.map(|n| n.saturating_sub(1)));
+					zsh_wait_later_jobs(vp, slot);
 					continue;
 				} else if !matches!(vp.jobs.by_vpid(v).map(|j| j.state), Some(JobState::Stopped(_))) {
 					// zsh's `bin_fg` waits for each job in turn (`zwaitjob`), and
