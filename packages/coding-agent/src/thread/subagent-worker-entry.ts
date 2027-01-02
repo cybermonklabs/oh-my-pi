@@ -14,8 +14,10 @@
  *
  * This module only wires the link: thread identity, every service's worker
  * hooks, and the `boot`/`ping` handlers. It deliberately performs no
- * process-level side effects (title, signal or exit hooks): the process
- * belongs to the main thread.
+ * process-level side effects (title or signal hooks): the process belongs to
+ * the main thread. The worker's own exit keeps the records of the sessions it
+ * runs whose entries the store has not taken, in the folder main names in the
+ * init, and main's exit can ask for them first (`../session/unsent-exit-records`).
  */
 import "./worker-log-install";
 import { MessagePort, parentPort } from "node:worker_threads";
@@ -23,10 +25,14 @@ import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { captureCpuProfile } from "../debug/profiler";
+import { SessionManager } from "../session/session-manager";
+import { keepUnsentRecordsForMain, keepUnsentRecordsNow } from "../session/unsent-exit-records";
 import { isThreadId, setCurrentThreadId } from "./identity";
 import {
+	SUBAGENT_WORKER_KEEP_UNSENT,
 	SUBAGENT_WORKER_RETIRE,
 	type SubagentWorkerInit,
+	type SubagentWorkerKeepUnsent,
 	type SubagentWorkerReady,
 	type WorkerThreadLink,
 } from "./protocol";
@@ -57,6 +63,15 @@ function isFrame(value: unknown): value is RpcFrame {
 	return typeof value === "object" && value !== null && typeof Reflect.get(value, "t") === "string";
 }
 
+function isKeepUnsent(value: unknown): value is SubagentWorkerKeepUnsent {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		Reflect.get(value, "type") === SUBAGENT_WORKER_KEEP_UNSENT &&
+		typeof Reflect.get(value, "deadline") === "number"
+	);
+}
+
 // Log, then let Bun's default handling end the worker; the main side observes
 // the exit, closes the link, and fails every agent homed here.
 globalThis.addEventListener("error", event => {
@@ -73,6 +88,10 @@ let started = false;
 
 function start(init: SubagentWorkerInit): void {
 	setCurrentThreadId(init.threadId);
+	if (init.unsentRecords) {
+		keepUnsentRecordsForMain(init.unsentRecords);
+		SessionManager.keepUnsentAtExit(init.unsentRecords.dir);
+	}
 	const link: WorkerThreadLink = new RpcLink(
 		{
 			send: frame => port.postMessage(frame),
@@ -98,6 +117,10 @@ function start(init: SubagentWorkerInit): void {
 
 function dispatch(message: unknown): void {
 	if (message === SUBAGENT_WORKER_RETIRE) exitWorker(0);
+	if (isKeepUnsent(message)) {
+		keepUnsentRecordsNow(message.deadline);
+		return;
+	}
 	if (!started) {
 		if (!isInit(message)) {
 			logger.warn("Subagent worker dropped a message received before init");

@@ -38,9 +38,16 @@ import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { customSessionStorage, defaultSessionStorage } from "../session/session-storage";
+import { type UnsentRecordsThread, unsentRecordsThread } from "../session/unsent-exit-records";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
-import { type MainThreadLink, SUBAGENT_WORKER_RETIRE, type SubagentWorkerInit } from "./protocol";
+import {
+	type MainThreadLink,
+	SUBAGENT_WORKER_KEEP_UNSENT,
+	SUBAGENT_WORKER_RETIRE,
+	type SubagentWorkerInit,
+	type SubagentWorkerKeepUnsent,
+} from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
 import type { ThreadService, WorkerPeer } from "./services";
 import type * as AgentsService from "./services/agents";
@@ -153,9 +160,13 @@ export class SubagentWorker implements WorkerPeer {
 	readonly #services: readonly ThreadService[];
 	readonly #options: SubagentWorkerOptions;
 	readonly #replyPort: MessagePort;
+	/** This worker's part in the exit records of sessions the store has not taken; unset while exits keep none. */
+	readonly #unsentRecords: UnsentRecordsThread | undefined;
 	readonly #handshake = Promise.withResolvers<void>();
 	readonly #ended = Promise.withResolvers<void>();
 	#runs = 0;
+	/** Whether a run ever began here ({@link beginRun}): every subagent session a worker hosts comes with one. */
+	#ranSubagents = false;
 	#holds = 0;
 	#booted = false;
 	#exitReason: string | undefined;
@@ -170,6 +181,13 @@ export class SubagentWorker implements WorkerPeer {
 		this.#services = options.services ?? defaultWorkerServices();
 		const worker = spawnBunWorker(options.entry);
 		this.#worker = worker;
+		// The worker's exit keeps its own sessions' records; this process's exit asks it first and waits for it.
+		this.#unsentRecords = unsentRecordsThread(
+			this.threadId,
+			deadline =>
+				worker.postMessage({ type: SUBAGENT_WORKER_KEEP_UNSENT, deadline } satisfies SubagentWorkerKeepUnsent),
+			() => this.#ranSubagents,
+		);
 		// Unref'd until someone holds it: a booting spare never keeps the process alive.
 		worker.unref();
 		const { MessageChannel } = workerThreads();
@@ -255,6 +273,7 @@ export class SubagentWorker implements WorkerPeer {
 	/** Count one run in flight here (see {@link retain} for what holding implies); the end fn is idempotent. */
 	beginRun(): () => void {
 		this.#runs++;
+		this.#ranSubagents = true;
 		this.#loadChanged();
 		return once(() => {
 			this.#runs--;
@@ -280,13 +299,15 @@ export class SubagentWorker implements WorkerPeer {
 		try {
 			this.link.handle("ping", nonce => nonce);
 			for (const service of this.#services) service.installMain?.(this);
+			const unsentRecords = this.#unsentRecords?.init;
 			const init: SubagentWorkerInit = {
 				type: "subagent-worker-init",
 				threadId: this.threadId,
 				replyPort,
 				counter,
+				unsentRecords,
 			};
-			this.#worker.postMessage(init, [replyPort]);
+			this.#worker.postMessage(init, unsentRecords ? [replyPort, unsentRecords.port] : [replyPort]);
 			await Promise.race([this.#handshake.promise, deadline.promise]);
 			const globals: Record<string, unknown> = {};
 			for (const service of this.#services) {
@@ -365,6 +386,7 @@ export class SubagentWorker implements WorkerPeer {
 		clearTimeout(this.#retirementTimer);
 		this.link.close(reason);
 		this.#replyPort.close();
+		this.#unsentRecords?.ended();
 		notifyObservers(
 			this.#services,
 			service => service.onWorkerExit?.(this, reason),

@@ -11,6 +11,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { AgentRef } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { UnsentRecordsThreadInit } from "../session/unsent-exit-records";
 import type { FollowUpTurnOptions, SubagentRunRequest } from "../task/executor";
 import type { PersistedReviveSpec } from "../task/persisted-revive";
 import type { ThreadId } from "./identity";
@@ -24,6 +25,8 @@ export interface SubagentWorkerInit {
 	readonly replyPort: MessagePort;
 	/** Backing store of the sync reply counter. */
 	readonly counter: SharedArrayBuffer;
+	/** Where the worker's exit keeps the records of its sessions the store has not taken; absent while exits keep none. */
+	readonly unsentRecords?: UnsentRecordsThreadInit;
 }
 
 /** Raw message a worker posts once its link is listening. */
@@ -32,6 +35,17 @@ export interface SubagentWorkerReady {
 }
 
 export const SUBAGENT_WORKER_RETIRE = "subagent-worker-retire";
+
+export const SUBAGENT_WORKER_KEEP_UNSENT = "subagent-worker-keep-unsent";
+
+/**
+ * Raw message main's exit posts a worker: keep the records of your sessions the store has not taken now, until
+ * `deadline` (a `Date.now()` value), as your own exit would.
+ */
+export interface SubagentWorkerKeepUnsent {
+	readonly type: typeof SUBAGENT_WORKER_KEEP_UNSENT;
+	readonly deadline: number;
+}
 
 /** What a worker warms up for: the session context its subagents will inherit. */
 export interface SubagentWorkerWarmUp {

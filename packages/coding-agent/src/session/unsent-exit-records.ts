@@ -39,11 +39,22 @@
  * that; its title and the rest of its head wait for the open that stores its entries. A stored transcript that is none
  * of these is another writer's: the record is kept, and the log names it.
  *
+ * A session lives in one thread. A subagent worker thread keeps the records of the sessions it runs itself, in the
+ * folder the main thread named when it started the thread ({@link unsentRecordsThread}): at its own exit (the main
+ * thread retires it, as a process exit's cleanup does, or it crashes), or once the main thread's exit asks it to. The
+ * main thread's exit asks every worker thread that has not kept its records yet, keeps its own sessions' meanwhile,
+ * and waits for the workers until the exit's time for records runs out, and a short grace after it that lets a worker
+ * finish the record window it writes then; then it says what every thread kept. Each thread keeps its sessions once,
+ * so no session is kept twice, whichever thread ends first. A worker thread that ran subagents and has not answered
+ * by then, because it is busy or the main thread terminated it, may have kept some records: the exit says where they
+ * are, and that the entries of its other sessions may be lost.
+ *
  * Nothing is kept for an exit that runs no exit step: a SIGKILL, an out-of-memory kill or a power loss. A session that
  * is never opened again keeps its record.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type * as WorkerThreads from "node:worker_threads";
 import { type } from "@oh-my-pi/omptype";
 import { APP_NAME, isEnoent, logger, postmortem, toError, writeExitStderrLine } from "@oh-my-pi/pi-utils";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
@@ -138,6 +149,12 @@ const RECORD_WINDOW_BYTES = 1024 * 1024;
  * its stop signal and its kill, which the cleanup before the exit step spends too.
  */
 export const UNSENT_RECORDS_EXIT_BUDGET_MS = 2_000;
+/**
+ * How long past the exit's time for records the main thread's exit still waits for a subagent worker thread to say
+ * what it kept. The worker stops at the same deadline, but only once the record window ({@link RECORD_WINDOW_BYTES})
+ * it writes then is written; it then deletes that unfinished record and answers at once.
+ */
+const UNSENT_RECORDS_THREAD_GRACE_MS = 250;
 
 /**
  * How long a temporary record file stays unwritten before an open takes it for one that an exit left when it died: far
@@ -163,10 +180,13 @@ function loopTurns(): () => Promise<void> | undefined {
 	};
 }
 
+/** What a record's log line says of an exit whose time for records ran out while it wrote the record. */
+const OUT_OF_TIME = "The exit had no time left to write the record";
+
 /** The exit's time for records ran out while one was written ({@link keepUnsentRecords}). */
 class UnsentRecordOutOfTimeError extends Error {
 	constructor() {
-		super("The exit had no time left to write the record");
+		super(OUT_OF_TIME);
 	}
 }
 
@@ -848,6 +868,115 @@ export async function storeUnsentRecords(
 	return stop ? { head: kept, stop } : { head: kept };
 }
 
+/** A session an exit keeps, as the log names it. */
+interface KeptSession {
+	readonly sessionFile: string;
+	readonly sessionId: string;
+	readonly reason: UnsentRecordSource["reason"];
+	readonly form: UnsentRecordSource["form"];
+	readonly entries: number;
+}
+
+/**
+ * What an exit did with one session's entries ({@link writeUnsentRecords}): the record it wrote, or that it wrote none
+ * because its time ran out or the write failed. Plain data, so that a worker thread hands it to the main thread.
+ */
+type KeptRecord = { readonly session: KeptSession; readonly anotherWriter: boolean } & (
+	| { readonly record: string }
+	| { readonly late: true }
+	| { readonly error: string }
+);
+
+/** Write each of `sources` as a record in `dir`, the ones with the fewest entries first, until `deadline`. */
+function writeUnsentRecords(dir: string, sources: readonly UnsentRecordSource[], deadline: number): KeptRecord[] {
+	const kept: KeptRecord[] = [];
+	for (const source of [...sources].sort((a, b) => a.entryCount - b.entryCount)) {
+		const session: KeptSession = {
+			sessionFile: source.sessionFile,
+			sessionId: source.sessionId,
+			reason: source.reason,
+			form: source.form,
+			entries: source.entryCount,
+		};
+		const anotherWriter = source.anotherWriter === true;
+		try {
+			if (Date.now() > deadline) throw new UnsentRecordOutOfTimeError();
+			kept.push({ session, anotherWriter, record: writeUnsentRecord(dir, source, deadline) });
+		} catch (error) {
+			kept.push(
+				error instanceof UnsentRecordOutOfTimeError
+					? { session, anotherWriter, late: true }
+					: { session, anotherWriter, error: toError(error).message },
+			);
+		}
+	}
+	return kept;
+}
+
+/** Log each of `kept`. */
+function logKeptRecords(kept: readonly KeptRecord[]): void {
+	for (const item of kept) {
+		if ("record" in item) {
+			logger.error("Kept the entries of a session the store had not taken at exit", {
+				...item.session,
+				record: item.record,
+			});
+		} else {
+			logger.error("Could not keep the entries of a session the store had not taken at exit; they are lost", {
+				...item.session,
+				error: "late" in item ? OUT_OF_TIME : item.error,
+			});
+		}
+	}
+}
+
+/**
+ * Say with `say` (stderr, as the process exits) where `kept` are, which were lost, which sessions the exit had no time
+ * for (`budgetMs` long), and how many worker threads that ran subagents did not say what they kept (`silentDirs`, the
+ * folder each of them keeps its records in).
+ */
+function sayKeptRecords(
+	kept: readonly KeptRecord[],
+	silentDirs: readonly string[],
+	budgetMs: number,
+	say: (line: string) => void,
+): void {
+	const keptIn = new Map<string, number>();
+	let lost = 0;
+	const late: string[] = [];
+	for (const item of kept) {
+		if ("late" in item) late.push(item.session.sessionFile);
+		else if ("error" in item) lost++;
+		else if (item.anotherWriter)
+			say(
+				`${APP_NAME}: the last entries of ${item.session.sessionFile} were not added to the session store because another program wrote the session while this one had it open; they are kept in ${item.record}`,
+			);
+		else keptIn.set(path.dirname(item.record), (keptIn.get(path.dirname(item.record)) ?? 0) + 1);
+	}
+	const files = (n: number): string => `${n} session file${n === 1 ? "" : "s"}`;
+	for (const [dir, count] of keptIn)
+		say(
+			`${APP_NAME}: kept the last entries of ${files(count)} the session store had not taken in ${dir}; the next open of each session stores them`,
+		);
+	if (lost > 0)
+		say(
+			`${APP_NAME}: could not keep the last entries of ${files(lost)} the session store had not taken; they are lost`,
+		);
+	if (late.length > 0)
+		say(
+			`${APP_NAME}: could not keep the last entries of ${files(late.length)} the session store had not taken, because the exit had no time left to write them (${budgetMs} ms); they are lost: ${late.join(", ")}`,
+		);
+	const silentIn = new Map<string, number>();
+	for (const dir of silentDirs) silentIn.set(dir, (silentIn.get(dir) ?? 0) + 1);
+	for (const [dir, count] of silentIn) {
+		const one = count === 1;
+		const they = one ? "it" : "they";
+		say(
+			`${APP_NAME}: ${count} subagent worker thread${one ? "" : "s"} did not say what ${they} kept before ${they} stopped or the exit's time for records ran out: the records ${they} kept are in ${dir}, and the last entries the session store had not taken of ${one ? "its" : "their"} other sessions may be lost`,
+		);
+	}
+}
+
 /**
  * Keep each of `sources` as a record in `dir`, the ones with the fewest entries first, for at most `budgetMs`; then
  * say with `say` (stderr, as the process exits) where, which were lost, and which sessions the exit had no time for.
@@ -859,76 +988,211 @@ export function keepUnsentRecords(
 	budgetMs = UNSENT_RECORDS_EXIT_BUDGET_MS,
 	say: (line: string) => void = writeExitStderrLine,
 ): void {
-	const deadline = Date.now() + budgetMs;
-	let kept = 0;
-	let lost = 0;
-	const late: string[] = [];
-	for (const source of [...sources].sort((a, b) => a.entryCount - b.entryCount)) {
-		const about = {
-			sessionFile: source.sessionFile,
-			sessionId: source.sessionId,
-			reason: source.reason,
-			form: source.form,
-			entries: source.entryCount,
-		};
-		try {
-			if (Date.now() > deadline) throw new UnsentRecordOutOfTimeError();
-			const record = writeUnsentRecord(dir, source, deadline);
-			logger.error("Kept the entries of a session the store had not taken at exit", { ...about, record });
-			if (source.anotherWriter)
-				say(
-					`${APP_NAME}: the last entries of ${source.sessionFile} were not added to the session store because another program wrote the session while this one had it open; they are kept in ${record}`,
+	const kept = writeUnsentRecords(dir, sources, Date.now() + budgetMs);
+	logKeptRecords(kept);
+	sayKeptRecords(kept, [], budgetMs, say);
+}
+
+/** The sessions `collect()` gives, or none when it throws: the log says so. */
+function collectSources(collect: () => UnsentRecordSource[]): UnsentRecordSource[] {
+	try {
+		return collect();
+	} catch (error) {
+		logger.error("Could not list the sessions the store had not taken at exit", { error: toError(error).message });
+		return [];
+	}
+}
+
+// Lazy loader: keeps node:worker_threads off start-up until a subagent worker thread starts.
+let workerThreadsCache: typeof WorkerThreads | undefined;
+function workerThreads(): typeof WorkerThreads {
+	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
+	return workerThreadsCache;
+}
+
+/** What a worker thread's init carries, so that its exit keeps its sessions' records ({@link keepUnsentRecordsForMain}). */
+export interface UnsentRecordsThreadInit {
+	/** The folder this process's exits keep records in. */
+	readonly dir: string;
+	/** Backs the flag the worker sets once its exit kept its sessions' records and handed `port` what it did. */
+	readonly kept: SharedArrayBuffer;
+	/** Where the worker hands what its exit did with each session ({@link KeptRecord}s). */
+	readonly port: WorkerThreads.MessagePort;
+}
+
+/** Main thread: one worker thread's part in the exit's records ({@link unsentRecordsThread}). */
+export interface UnsentRecordsThread {
+	/** For the worker's init; its port goes in the init message's transfer list. */
+	readonly init: UnsentRecordsThreadInit;
+	/** The worker thread ended: take what its exit did, or count it as one that did not say. Idempotent. */
+	ended(): void;
+}
+
+/** Main thread: a worker thread whose exit keeps the records of its own sessions. */
+interface RecordsThread {
+	readonly name: string;
+	/** The folder the worker keeps its records in: this process's exit folder when the worker started. */
+	readonly dir: string;
+	/** 1 once the worker's exit kept its sessions' records and handed {@link port} what it did. */
+	readonly kept: Int32Array;
+	readonly port: WorkerThreads.MessagePort;
+	/** Ask the worker to keep them now, until the deadline (a `Date.now()` value). */
+	readonly ask: (deadline: number) => void;
+	/** Whether a subagent ever ran there (a fresh run, a revival or a follow-up turn): only then can it host sessions. */
+	readonly hosted: () => boolean;
+}
+
+/** Main thread: the worker threads whose records the exit waits for. */
+const recordsThreads = new Set<RecordsThread>();
+/** Main thread: what the exits of worker threads that ended earlier did, for the exit's lines. */
+const endedThreadsKept: KeptRecord[] = [];
+/** Main thread: the folder of each worker thread that ran subagents and ended without saying what its exit kept. */
+const silentThreadDirs: string[] = [];
+/** The folder exit records go to, once {@link keepUnsentRecordsAtExit} armed this thread's exit. */
+let exitRecordsDir: (() => string | undefined) | undefined;
+
+/** What the worker `thread` handed over as its exit kept its sessions' records, or `undefined` before that. */
+function takeThreadRecords(thread: RecordsThread): KeptRecord[] | undefined {
+	const received = workerThreads().receiveMessageOnPort(thread.port);
+	return received === undefined ? undefined : (received.message as KeptRecord[]);
+}
+
+/**
+ * Main thread: have the exit of the worker thread `name`, about to start, keep the records of the sessions it runs
+ * in the folder this process's exit keeps them in now, and have this process's exit wait for them. `ask` posts the
+ * worker the request to keep them at once, until a deadline, which its init makes it honour
+ * ({@link keepUnsentRecordsNow}); `hosted` says whether a subagent ever ran there. `undefined` while exits keep no
+ * records.
+ */
+export function unsentRecordsThread(
+	name: string,
+	ask: (deadline: number) => void,
+	hosted: () => boolean,
+): UnsentRecordsThread | undefined {
+	const dir = Bun.isMainThread ? exitRecordsDir?.() : undefined;
+	if (dir === undefined) return undefined;
+	const channel = new (workerThreads().MessageChannel)();
+	const shared = new SharedArrayBuffer(4);
+	const thread: RecordsThread = { name, dir, kept: new Int32Array(shared), port: channel.port1, ask, hosted };
+	recordsThreads.add(thread);
+	return {
+		init: { dir, kept: shared, port: channel.port2 },
+		ended: () => {
+			if (!recordsThreads.delete(thread)) return;
+			const kept = takeThreadRecords(thread);
+			thread.port.close();
+			if (kept) {
+				logKeptRecords(kept);
+				endedThreadsKept.push(...kept);
+			} else if (hosted()) {
+				silentThreadDirs.push(dir);
+				logger.error(
+					"A subagent thread ended before it said what it kept of its sessions' entries the store had not taken",
+					{
+						thread: name,
+						records: dir,
+					},
 				);
-			else kept++;
+			}
+		},
+	};
+}
+
+/**
+ * The main thread's exit: ask each worker thread that has not kept its sessions' records yet to keep them, keep this
+ * thread's own in `dir` meanwhile, wait for the workers until `deadline` and a short grace after it
+ * ({@link UNSENT_RECORDS_THREAD_GRACE_MS}), and say what every thread kept.
+ */
+function keepAtMainExit(dir: string | undefined, collect: () => UnsentRecordSource[], deadline: number): void {
+	const threads = [...recordsThreads];
+	for (const thread of threads) {
+		if (Atomics.load(thread.kept, 0) !== 0) continue;
+		try {
+			thread.ask(deadline);
 		} catch (error) {
-			if (error instanceof UnsentRecordOutOfTimeError) late.push(source.sessionFile);
-			else lost++;
-			logger.error("Could not keep the entries of a session the store had not taken at exit; they are lost", {
-				...about,
+			logger.warn("Could not ask a subagent thread to keep its sessions' entries at exit", {
+				thread: thread.name,
 				error: toError(error).message,
 			});
 		}
 	}
-	const files = (n: number): string => `${n} session file${n === 1 ? "" : "s"}`;
-	if (kept > 0)
-		say(
-			`${APP_NAME}: kept the last entries of ${files(kept)} the session store had not taken in ${dir}; the next open of each session stores them`,
-		);
-	if (lost > 0)
-		say(
-			`${APP_NAME}: could not keep the last entries of ${files(lost)} the session store had not taken; they are lost`,
-		);
-	if (late.length > 0)
-		say(
-			`${APP_NAME}: could not keep the last entries of ${files(late.length)} the session store had not taken, because the exit had no time left to write them (${budgetMs} ms); they are lost: ${late.join(", ")}`,
-		);
+	const kept = dir === undefined ? [] : writeUnsentRecords(dir, collectSources(collect), deadline);
+	const silent = [...silentThreadDirs];
+	const answerBy = deadline + UNSENT_RECORDS_THREAD_GRACE_MS;
+	for (const thread of threads) {
+		Atomics.wait(thread.kept, 0, 0, Math.max(0, answerBy - Date.now()));
+		const theirs = takeThreadRecords(thread);
+		if (theirs) {
+			kept.push(...theirs);
+		} else if (thread.hosted()) {
+			silent.push(thread.dir);
+			logger.error(
+				"A subagent thread did not say in the exit's time what it kept of its sessions' entries the store had not taken",
+				{
+					thread: thread.name,
+					records: thread.dir,
+				},
+			);
+		}
+	}
+	logKeptRecords(kept);
+	// An earlier worker's record counts while it is there: an open in this process may have stored it since.
+	const earlier = endedThreadsKept.filter(item => !("record" in item) || fs.existsSync(item.record));
+	sayKeptRecords([...earlier, ...kept], silent, UNSENT_RECORDS_EXIT_BUDGET_MS, writeExitStderrLine);
+}
+
+/** Worker thread: the main thread this thread's exit hands what it kept to ({@link keepUnsentRecordsForMain}). */
+let mainThread: { readonly kept: Int32Array; readonly port: WorkerThreads.MessagePort } | undefined;
+/** Worker thread: the report this thread's exit runs once {@link keepUnsentRecordsAtExit} armed it. */
+let workerExitReport: ((deadline: number) => void) | undefined;
+
+/** Worker thread: hand `kept` to the main thread's exit, and set the flag it waits on; without one, log them. */
+function handToMain(kept: KeptRecord[]): void {
+	const main = mainThread;
+	if (!main) {
+		logKeptRecords(kept);
+		return;
+	}
+	main.port.postMessage(kept);
+	Atomics.store(main.kept, 0, 1);
+	Atomics.notify(main.kept, 0);
+}
+
+/** Worker thread: have this thread's exit hand what it does with its sessions' entries to the main thread, as `init` says. */
+export function keepUnsentRecordsForMain(init: UnsentRecordsThreadInit): void {
+	mainThread = { kept: new Int32Array(init.kept), port: init.port };
+}
+
+/** Worker thread: keep the records of this thread's sessions now, until `deadline`, as the main thread's exit asks; once. */
+export function keepUnsentRecordsNow(deadline: number): void {
+	workerExitReport?.(deadline);
 }
 
 let armed = false;
 
 /**
- * Have this process's exit keep, in the folder `dir()` names then, the sessions `collect()` gives. It runs once, on
- * the `exit` event and on postmortem's hard exit (a signal, a fatal error, the cleanup deadline), whichever comes
- * first; only on the main thread. A `dir()` of `undefined` keeps nothing.
+ * Have this thread's exit keep, in the folder `dir()` names then, the sessions `collect()` gives. It runs once, on
+ * the `exit` event and, on the main thread, on postmortem's hard exit (a signal, a fatal error, the cleanup deadline),
+ * whichever comes first; a worker thread's also when the main thread's exit asks for it ({@link keepUnsentRecordsNow}).
+ * A `dir()` of `undefined` keeps nothing.
  */
 export function keepUnsentRecordsAtExit(dir: () => string | undefined, collect: () => UnsentRecordSource[]): void {
-	if (armed || !Bun.isMainThread) return;
+	if (armed) return;
 	armed = true;
+	exitRecordsDir = dir;
 	let ran = false;
-	const report = (): void => {
+	const report = (deadline: number): void => {
 		if (ran) return;
 		ran = true;
-		const target = dir();
-		if (target === undefined) return;
-		let sources: UnsentRecordSource[];
-		try {
-			sources = collect();
-		} catch (error) {
-			logger.error("Could not list the sessions the store had not taken at exit", { error: toError(error).message });
+		if (Bun.isMainThread) {
+			keepAtMainExit(dir(), collect, deadline);
 			return;
 		}
-		if (sources.length > 0) keepUnsentRecords(target, sources);
+		const target = dir();
+		handToMain(target === undefined ? [] : writeUnsentRecords(target, collectSources(collect), deadline));
 	};
-	process.once("exit", report);
-	postmortem.registerExitReport(report);
+	const atExit = (): void => report(Date.now() + UNSENT_RECORDS_EXIT_BUDGET_MS);
+	process.once("exit", atExit);
+	if (Bun.isMainThread) postmortem.registerExitReport(atExit);
+	else workerExitReport = report;
 }
