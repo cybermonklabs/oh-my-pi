@@ -5916,6 +5916,10 @@ export class SessionManager {
 					// A store that recovers queued conflicts reads the stored size again in its recovery,
 					// which publishes this transcript: a size the store refused published nothing to read back.
 					if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+					// A lease check that could not finish refused the body before the commit that publishes it was sent, so
+					// the stored transcript did not change and no publish is left unanswered; and the read could wait for
+					// the pool connection that the claim the check waited for still holds.
+					if (error instanceof SessionLeaseFenceTimeoutError) throw error;
 					// Before the read-back, which goes over the lines again: they may no longer give what was sent.
 					this.#noteUnansweredFirstPublish(sessionFile, body, error);
 					let landed = false;
