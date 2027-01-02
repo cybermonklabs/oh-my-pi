@@ -1821,6 +1821,7 @@ export type ReadonlySessionManager = Pick<
 	| "getEntry"
 	| "getLabel"
 	| "getBranch"
+	| "getModelBranch"
 	| "getHeader"
 	| "getEntries"
 	| "getTree"
@@ -12569,7 +12570,15 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
-	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
+	/**
+	 * Snapshot of the active branch with its branch-local edits applied: a tool result, thinking block, image or
+	 * other block that a shake or the per-turn stale-result prune dropped or shortened holds here what the model
+	 * gets in its place, while {@link getBranch} returns the stored original. It is still the whole branch: it lists
+	 * the entries before the newest compaction's kept start and before the newest `/clear`, which the model no
+	 * longer has, so ask whether the model still holds something only after that boundary. The changes made to
+	 * each request as it is sent (image eviction, `context` handlers, masking) are not applied. The live build
+	 * reads these same entries: never change them. Rebuild state and show history from {@link getBranch}.
+	 */
 	getModelBranch(): SessionEntry[] {
 		return this.getModelBranchView().slice();
 	}
