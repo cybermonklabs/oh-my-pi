@@ -652,8 +652,9 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
  * `COMMIT` or `ROLLBACK` that ended one and before the next; and an opening
  * sent inside a transaction. Each opening locks `search_path` to
  * `pg_catalog, pg_temp`; an append's first round trip begins with one, then
- * the read-only read, in the same simple query. Tracked per connection, in
- * the order sent.
+ * the read-only read, in the same simple query, and a heartbeat's simple
+ * query ends with its `COMMIT` too. Tracked per connection, in the order
+ * sent.
  */
 function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): string[] {
 	const problems: string[] = [];
@@ -668,7 +669,7 @@ function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): s
 		const text = sql.trim();
 		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
-			open.set(connection, true);
+			open.set(connection, !text.endsWith("; COMMIT"));
 		} else if (!open.get(connection)) {
 			problems.push(`connection ${connection} (${protocol}), outside a transaction: ${text}`);
 		} else if (/^(COMMIT|ROLLBACK)$/i.test(text)) {
