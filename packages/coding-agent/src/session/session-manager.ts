@@ -9868,12 +9868,14 @@ export class SessionManager {
 
 	/**
 	 * Delete the session file at `sessionPath` and its artifacts from `storage`,
-	 * refusing while another live omp process holds the session. On a storage
-	 * that confirms claims (`acquireSessionClaim`, SQL storage) the claim is
-	 * taken before anything is deleted and held until the delete has run, so
-	 * the delete meets the write fence like any other write; a claim this
-	 * process holds already is shared. Other storages delete as before. ENOENT
-	 * propagates. `options` selects the history, stats and recap stores to purge.
+	 * refusing while another live omp process holds the session. The claim is
+	 * taken before anything is deleted and held until the delete has run: on a
+	 * storage that confirms claims (`acquireSessionClaim`, SQL storage) the
+	 * delete meets the write fence like any other write; on file storage
+	 * (`claimSession`) the session's OS lock excludes a process that writes it.
+	 * A claim this process holds already is shared. A storage with neither
+	 * deletes as before. ENOENT propagates. `options` selects the history,
+	 * stats and recap stores to purge.
 	 */
 	static async deleteSessionFile(
 		sessionPath: string,
@@ -9881,10 +9883,12 @@ export class SessionManager {
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		let release = (): void => {};
-		if (storage.acquireSessionClaim) {
+		if (storage.acquireSessionClaim || storage.claimSession) {
 			const sessionId = await readSessionHeaderId(sessionPath, storage);
 			if (sessionId) {
-				const claim = await storage.acquireSessionClaim(sessionId, sessionPath);
+				const claim = storage.acquireSessionClaim
+					? await storage.acquireSessionClaim(sessionId, sessionPath)
+					: storage.claimSession?.(sessionId, sessionPath);
 				if (!claim) {
 					throw new Error(
 						`Cannot delete session "${sessionPath}": another live omp process writes it. Nothing was deleted.`,
