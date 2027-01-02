@@ -18,7 +18,7 @@ import { type FaultKind, faultyDatabase } from "./sql-failed-claim-statement-fix
 import { cliSession, transcript } from "./sql-session-lease-fixture";
 
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
-const ID = "01a1f777-0000-7000-8000-00000000c001";
+const ID = ["01a1f777", "0000", "7000", "8000", "00000000c001"].join("-");
 /** A CLI start in a fresh home on a loaded machine can take minutes. */
 const TEST_MS = 300_000;
 const REFUSAL = `Session ${ID} cannot be resumed: its ownership lease cannot be taken: `;
