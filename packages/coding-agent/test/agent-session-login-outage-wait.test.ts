@@ -3,8 +3,11 @@
  * out the outage in its key check, as a turn's retry waits, and reads the key again, instead of ending at once with
  * a text that asks for a new login. A login the provider revoked, or none at all, still ends the prompt at once.
  */
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -34,11 +37,21 @@ afterEach(async () => {
 	}
 });
 
-/** A session whose only anthropic login is an expired OAuth token, so every key read refreshes it. */
-async function loggedIn(options: { settings?: Record<string, unknown>; responses?: string[]; login?: boolean } = {}) {
-	const authStorage = createInMemoryAuthStorage();
+/**
+ * A session whose only anthropic login is an expired OAuth token, so every key read refreshes it. `authStorage`
+ * replaces the in-memory store, with the login it already holds.
+ */
+async function loggedIn(
+	options: {
+		settings?: Record<string, unknown>;
+		responses?: string[];
+		login?: boolean;
+		authStorage?: AuthStorage;
+	} = {},
+) {
+	const authStorage = options.authStorage ?? createInMemoryAuthStorage();
 	onDispose(() => authStorage.close());
-	if (options.login !== false) {
+	if (options.login !== false && !options.authStorage) {
 		await authStorage.credentials.set("anthropic", [
 			{ type: "oauth", access: "expired-access", refresh: "refresh-1", expires: Date.now() - 60_000 },
 		]);
@@ -350,6 +363,84 @@ describe("a prompt whose every pool account rests", () => {
 		expect(handed).toEqual([]);
 		expect(events).toEqual([]);
 		expect(userTexts(session.messages)).toEqual(["While every account rests"]);
+		expect(refresh).not.toHaveBeenCalled();
+	});
+});
+
+describe("a prompt whose login is refreshed by the auth broker", () => {
+	/** A broker on 127.0.0.1 over an in-memory store with an expired login, and a session store reading through it. */
+	async function throughBroker() {
+		const serverStore = new SqliteAuthCredentialStore(new Database(":memory:"));
+		await serverStore.saveOAuth("anthropic", {
+			access: "server-expired",
+			refresh: "server-refresh",
+			expires: Date.now() - 60_000,
+			accountId: "account-1",
+			email: "a@example.com",
+		});
+		const serverStorage = new AuthStorage(serverStore, { usageProviderResolver: () => undefined });
+		onDispose(() => {
+			serverStorage.close();
+			serverStore.close();
+		});
+		await serverStorage.credentials.reload();
+		const broker = startAuthBroker({
+			storage: serverStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["broker-bearer"],
+			disableRefresher: true,
+		});
+		onDispose(() => broker.close());
+		const client = new AuthBrokerClient({ url: broker.url, token: "broker-bearer" });
+		const initial = await client.fetchSnapshot();
+		if (initial.status !== 200) throw new Error("expected the broker's snapshot");
+		const authStorage = new AuthStorage(
+			new RemoteAuthCredentialStore({ streamSnapshots: false, initialSnapshot: initial.snapshot, client }),
+			{ usageProviderResolver: () => undefined },
+		);
+		await authStorage.credentials.reload();
+		return { broker, authStorage };
+	}
+
+	it("waits while the broker's refresh fails for a passing reason, and runs once it serves", async () => {
+		const { authStorage } = await throughBroker();
+		// The broker host refreshes: its first call meets the outage, the next one serves.
+		const refresh = vi
+			.spyOn(oauthUtils, "refreshOAuthToken")
+			.mockRejectedValueOnce(new Error(OUTAGE))
+			.mockResolvedValue({
+				access: "fresh-from-broker",
+				refresh: "server-refresh-2",
+				expires: Date.now() + 3_600_000,
+			});
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn({ authStorage });
+
+		await session.prompt("Through the broker");
+
+		expect(handed).toEqual([]);
+		expect(userTexts(session.messages)).toEqual(["Through the broker"]);
+		expect(refresh).toHaveBeenCalledTimes(2);
+		expect(events.map(event => [event.type, event.attempt])).toEqual([
+			["auto_retry_start", 1],
+			["auto_retry_end", 1],
+		]);
+		expect(events.at(-1)).toMatchObject({ success: true });
+	});
+
+	it("waits while the broker cannot be reached, and then asks for no new login", async () => {
+		const { broker, authStorage } = await throughBroker();
+		await broker.close();
+		// Nothing reaches the broker host: it never refreshes.
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken");
+		mockSchedulerWaitWithClock();
+		const { session, handed, events } = await loggedIn({ authStorage });
+
+		await expect(session.prompt("Broker down")).rejects.toThrow(
+			/^The login service for anthropic could not be reached: 4 tries over \d+ s failed/,
+		);
+		expect(handed).toEqual(["Broker down"]);
+		expect(events.filter(event => event.type === "auto_retry_start")).toHaveLength(3);
 		expect(refresh).not.toHaveBeenCalled();
 	});
 });
