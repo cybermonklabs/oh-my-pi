@@ -2069,7 +2069,7 @@ fn open_writer(
 	context: &mut ProcessingContext,
 ) -> SedResult<Rc<RefCell<NamedWriter>>> {
 	let (writer, opened) =
-		NamedWriter::new(path, &context.paths, context.io_held, context.input_limit)?;
+		NamedWriter::new(path, &context.paths, 0, context.input_limit)?;
 	context.io_held = context.io_held.saturating_add(opened);
 	Ok(writer)
 }
