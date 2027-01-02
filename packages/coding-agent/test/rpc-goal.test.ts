@@ -630,6 +630,22 @@ describe("RPC goal command", () => {
 		expect(await userTexts(rpc)).toEqual(["first, stalls", "ship it"]);
 	}, 30_000);
 
+	test("a queued /guided-goal the client removes gives back the goal tool while the running turn goes on", async () => {
+		const rpc = await start({ continuation: false, script: "slow" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(toolsBefore).not.toContain("goal");
+		using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");
+		await rpc.prompt("first, stalls");
+		await withTimeout(stalled.promise, 10_000, "First run's model call never started");
+		await rpc.prompt("/guided-goal tighten the tests", undefined, "followUp");
+		expect(toolsOf(await rpc.getState())).toContain("goal");
+		expect((await rpc.removeQueuedMessage("/guided-goal tighten the tests", "followUp")).removed).toBe(true);
+		const toolsAfterRemoval = toolsOf(await rpc.getState());
+		await untilSettled(rpc, "Stalled turn", () => rpc.promptAndWait("/goaltest-release"));
+		expect(toolsAfterRemoval).toEqual(toolsBefore);
+		expect(await userTexts(rpc)).toEqual(["first, stalls"]);
+	}, 30_000);
+
 	test("a queued /goal is removed by the invocation the client sent", async () => {
 		const rpc = await start({ continuation: false, script: "slow" });
 		using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");

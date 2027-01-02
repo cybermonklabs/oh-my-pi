@@ -359,28 +359,32 @@ export class RpcGoalController {
 		this.#assertNotExiting(current);
 		this.#assertCanSubmit(options);
 
-		// A mode switch: the kickoff request must declare the tool even while the prompt cache is warm.
-		const enabledTools = this.#session.getEnabledToolNames();
-		if (!enabledTools.includes("goal")) {
-			this.#goalToolAddedByMode = true;
-			await this.#session.setActiveToolsByName([...enabledTools, "goal"], { modeSwitch: true });
-			// The kickoff prompt of a superseded command is dropped: no interview will use the tool.
-			try {
-				this.#assertInScope(scope);
-			} catch (error) {
-				if (this.#guidedKickoffs.size === 0) await this.#takeBackGoalTool(true);
-				throw error;
-			}
-		}
 		const interview = {};
 		this.#guidedKickoffs.set(interview, undefined);
+		let addsTool = false;
+		try {
+			await this.#exitTask;
+			this.#assertInScope(scope);
+			// A mode switch: the kickoff request must declare the tool even while the prompt cache is warm.
+			const enabledTools = this.#session.getEnabledToolNames();
+			addsTool = !enabledTools.includes("goal");
+			if (addsTool) {
+				this.#goalToolAddedByMode = true;
+				await this.#session.setActiveToolsByName([...enabledTools, "goal"], { modeSwitch: true });
+				// The kickoff prompt of a superseded command is dropped: no interview will use the tool.
+				this.#assertInScope(scope);
+			}
+		} catch (error) {
+			this.#guidedKickoffs.delete(interview);
+			await this.#releaseGuidedGoalTool(addsTool);
+			throw error;
+		}
 		options?.onGuidedKickoff?.({
 			queued: message => {
 				if (this.#guidedKickoffs.has(interview)) this.#guidedKickoffs.set(interview, message);
 			},
 			dropped: async () => {
-				if (!this.#guidedKickoffs.delete(interview)) return;
-				await this.#releaseGuidedGoalTool().catch(reportControllerError);
+				if (this.#guidedKickoffs.delete(interview)) await this.#releaseGuidedGoalTool();
 			},
 		});
 		return renderGuidedGoalInterview(initial);
@@ -669,9 +673,16 @@ export class RpcGoalController {
 		}
 	}
 
-	/** After a guided kickoff was dropped: take back the tool goal mode added once no interview holds it. */
-	async #releaseGuidedGoalTool(): Promise<void> {
-		if (this.#guidedKickoffs.size === 0) await this.#takeBackGoalTool(this.#goalToolAddedByMode);
+	/**
+	 * After a guided interview let go of the tool: once queued work before it ends, take back the tool goal mode (or,
+	 * with `added`, that interview's setup) turned on, if no interview holds it then.
+	 * @returns resolves when the queued work, this release included, has run
+	 */
+	#releaseGuidedGoalTool(added = false): Promise<void> {
+		this.#queueExit(async () => {
+			if (this.#guidedKickoffs.size === 0) await this.#takeBackGoalTool(added || this.#goalToolAddedByMode);
+		});
+		return this.#exitTask;
 	}
 
 	/** Undo only goal mode's own tool change, preserving the live roster. Idempotent. */
@@ -812,7 +823,7 @@ export class RpcGoalController {
 				released = true;
 			}
 		}
-		if (released) this.#queueExit(() => this.#releaseGuidedGoalTool());
+		if (released) void this.#releaseGuidedGoalTool();
 	}
 
 	/**

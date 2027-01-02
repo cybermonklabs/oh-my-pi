@@ -2591,7 +2591,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									const message = queued.at(-1);
 									if (kickoff && message) kickoff.queued(message);
 									// A queued prompt the host takes back is no longer the loop prompt.
-									promptResults.queued(ticket, queued, giveBack);
+									promptResults.queued(
+										ticket,
+										queued,
+										kickoff
+											? () => {
+													giveBack();
+													void kickoff.dropped();
+												}
+											: giveBack,
+									);
 								},
 								throwOnDrop: true,
 								origin: "outside",

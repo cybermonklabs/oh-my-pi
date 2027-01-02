@@ -301,6 +301,9 @@ async function submitUserInput(
 								const message = queued.at(-1);
 								if (message) kickoff.queued(message);
 							},
+							onInputSettled: (reached: boolean) => {
+								if (!reached) void kickoff.dropped();
+							},
 						}
 					: {}),
 			});

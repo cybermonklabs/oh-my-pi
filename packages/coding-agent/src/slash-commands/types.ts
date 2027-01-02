@@ -160,7 +160,10 @@ export interface GuidedGoalKickoff {
 	 * delivered nor still queued, the interview lets go of the tool.
 	 */
 	queued(message: AgentMessage): void;
-	/** The kickoff prompt will not reach the agent: the interview lets go of the tool. Resolves after any tool change. */
+	/**
+	 * The kickoff prompt will not reach the agent (dropped, withdrawn or taken back from a queue): the interview lets go
+	 * of the tool. Resolves after the controller's queued work, this release included, has run.
+	 */
 	dropped(): Promise<void>;
 }
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */

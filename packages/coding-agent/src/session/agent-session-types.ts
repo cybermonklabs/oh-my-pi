@@ -731,6 +731,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Tagged input only: called once when the input settles. `true` when it reaches the transcript or its own run is
+	 * about to start; `false` when it is dropped, withdrawn from a queue (held input included), discarded with the
+	 * queues, or handled without reaching the transcript.
+	 */
+	onInputSettled?: (reached: boolean) => void;
+	/**
 	 * Called synchronously just before this prompt claims the agent for its own run, and again before each retry
 	 * when another run still holds the agent. A successful claim lets no other run start first, so the first
 	 * `agent_start` after the last call is this prompt's own run. Not called when the prompt goes onto a queue.

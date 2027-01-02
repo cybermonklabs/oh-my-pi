@@ -1506,6 +1506,8 @@ type TaggedInputStage = {
 	state: "pending" | "applied" | "dropped";
 	/** A queued message carries the stage now; its emission or withdrawal settles it. */
 	owned?: boolean;
+	/** See {@link PromptOptions.onInputSettled}. */
+	readonly onSettled?: (reached: boolean) => void;
 };
 
 /** Effects a tagged input has only once it reaches the transcript, so a withdrawal leaves none. */
@@ -15736,6 +15738,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		else if (resume) this.#advisors.autoResumeSuppressed = false;
 		if (stage.mentions.size > 0) this.#modelMentions.authorize(stage.mentions);
 		for (const prelude of stage.preludes) this.#switchOnMentionedPrelude(prelude);
+		stage.onSettled?.(true);
 	}
 
 	#applyTaggedInputEffectsFor(messages: Iterable<AgentMessage>): void {
@@ -15753,6 +15756,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		stage.state = "dropped";
 		this.#pendingTaggedStages.delete(stage);
 		if (stage.mentions.size > 0) this.#modelMentions.release(stage.mentions);
+		stage.onSettled?.(false);
 	}
 
 	/** `message` carries `effects` from now on: its emission applies them, its withdrawal drops them. */
@@ -16171,7 +16175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A tagged input can be withdrawn until it reaches the transcript, so it stages its effects.
 		const stage: TaggedInputStage | undefined =
 			options?.tag !== undefined && !options.synthetic
-				? { mentions: new Set(), preludes: [], state: "pending" }
+				? { mentions: new Set(), preludes: [], state: "pending", onSettled: options.onInputSettled }
 				: undefined;
 		try {
 			return await this.#dispatchPromptStaged(text, options, submittedAt, outcome, followUps, stage);

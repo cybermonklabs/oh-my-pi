@@ -7,6 +7,7 @@ import {
 	sendSessionUserInput,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { RpcGoalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
@@ -170,6 +171,25 @@ async function start(options: { holdInput?: boolean } = {}) {
 					await reloading;
 				},
 			};
+		},
+		holdToolMutations(): Hold {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			void session.runToolRegistryMutation(async () => {
+				reached.resolve();
+				await release.promise;
+			});
+			return { held: reached.promise, release: release.resolve };
+		},
+		nextToolChange(): Promise<string[]> {
+			const apply = session.setActiveToolsByName.bind(session);
+			const called = Promise.withResolvers<string[]>();
+			session.setActiveToolsByName = (names, toolOptions) => {
+				session.setActiveToolsByName = apply;
+				called.resolve(names);
+				return apply(names, toolOptions);
+			};
+			return called.promise;
 		},
 		holdKeyLookup(): Hold {
 			const registry = h.registry;
@@ -640,6 +660,82 @@ describe("pi.sendUserInput with /guided-goal in a host with a goal controller", 
 		expect(callTools).toHaveLength(1);
 		expect(callTools[0]).toContain("goal");
 		expect(session.getEnabledToolNames()).toContain("goal");
+	});
+
+	it("keeps the goal tool for a kickoff set up while a dropped kickoff's tool removal waits", async () => {
+		const {
+			session,
+			controller,
+			send,
+			hostAbort,
+			holdKeyLookup,
+			holdToolMutations,
+			nextToolChange,
+			nextPrompt,
+			callTools,
+		} = await start();
+		const lookup = holdKeyLookup();
+		const first = send("/guided-goal tighten the tests", undefined, "first-input");
+		await lookup.held;
+		expect(session.getEnabledToolNames()).toContain("goal");
+		const mutations = holdToolMutations();
+		await mutations.held;
+		const removal = nextToolChange();
+		const aborting = hostAbort();
+		lookup.release();
+		await aborting;
+		expect(await removal).not.toContain("goal");
+		const secondPrompted = nextPrompt();
+		const second = send("/guided-goal sort the colors", undefined, "second-input");
+		await Promise.race([secondPrompted, nextMacrotask().then(nextMacrotask)]);
+		mutations.release();
+		expect(await first).toEqual({ handled: "prompt" });
+		expect(await second).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		await controller.settled();
+		expect(userInputs(session.messages).map(input => input.tag)).toEqual(["second-input"]);
+		expect(callTools).toHaveLength(1);
+		expect(callTools[0]).toContain("goal");
+		expect(session.getEnabledToolNames()).toContain("goal");
+	});
+
+	it("gives back the goal tool when its aside kickoff is withdrawn, before the next turn", async () => {
+		const { session, controller, send, stallTurn, callTools } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await send("/guided-goal tighten the tests", "aside")).toEqual({ handled: "prompt" });
+		expect(session.getEnabledToolNames()).toContain("goal");
+		const withdrawal = session.withdrawQueued([TAG]);
+		expect(withdrawal.withdrawn.map(entry => [entry.queue, entry.state])).toEqual([["aside", "queued"]]);
+		await controller.settled();
+		const toolsAfterWithdrawal = session.getEnabledToolNames();
+		await finishTurn();
+		expect(toolsAfterWithdrawal).toEqual(toolsBefore);
+		await session.prompt("second, unrelated");
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
+	});
+
+	it("gives back the goal tool when its kickoff, held by an abort, is withdrawn while idle", async () => {
+		const { session, controller, send, stallTurn, callTools } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		const finishTurn = await stallTurn("first, stalls");
+		expect(await send("/guided-goal tighten the tests")).toEqual({ handled: "prompt" });
+		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL, holdQueuedMessages: true });
+		await finishTurn();
+		await aborting;
+		await session.waitForIdle();
+		expect(session.getEnabledToolNames()).toContain("goal");
+		const withdrawal = session.withdrawQueued([TAG]);
+		expect(withdrawal.withdrawn.map(entry => [entry.queue, entry.state])).toEqual([["steering", "queued"]]);
+		await controller.settled();
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
+		await session.prompt("second, unrelated");
+		await session.waitForIdle();
+		expect(userInputs(session.messages).map(input => input.text)).toEqual(["first, stalls", "second, unrelated"]);
+		expect(callTools.at(-1)).not.toContain("goal");
 	});
 
 	it("publishes no aside kickoff when the host aborts after the kickoff's last queue wait", async () => {
