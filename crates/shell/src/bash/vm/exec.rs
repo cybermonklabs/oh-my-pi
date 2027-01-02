@@ -11836,7 +11836,7 @@ fn zsh_abandon(
 		// (`traperr`): `$?` 1, but the one from before the trap under `sh`
 		// emulation; a DEBUG trap keeps the one it found.
 		let sh = vp.mode == ModeId::ZshSh;
-		let traperr = if sh { before } else { 1 };
+		let traperr = if sh && before < 0 { before } else { 1 };
 		let sets_status = |key: TrapKey| key != TrapKey::Debug;
 		// zsh `dotrapargs` after a `TRAPNAL` function whose own `return`
 		// forced a non-zero status (`TRAP_STATE_FORCE_RETURN`): the flags
