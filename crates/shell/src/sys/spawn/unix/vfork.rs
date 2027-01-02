@@ -735,7 +735,7 @@ pub(super) fn tests_wait_for_a_child(pid: c_int) -> bool {
 
 	let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
 	loop {
-		if pids().any(|p| parent_pid(p) == Some(pid)) {
+		if pids().any(|p| parent_pid(p) == Some(-pid)) {
 			return true;
 		}
 		if parent_pid(pid).is_none() || std::time::Instant::now() >= until {
