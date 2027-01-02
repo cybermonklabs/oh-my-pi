@@ -3791,7 +3791,9 @@ export class SessionManager {
 	 * Have this process's exit keep, in `dir`, the entries of each session the store has not taken then: held, refused
 	 * and not sent since, or in a close that still runs ({@link keepUnsentRecordsAtExit}); and have each open of a
 	 * session here store the entries an earlier exit kept for it first ({@link storeUnsentRecords}). `undefined` stops
-	 * both. Only the command line sets it, so that tests and embedders never write to the user's agent folder.
+	 * both. Only the command line sets it, so that tests and embedders never write to the user's agent folder. It sets
+	 * it for the main thread alone: a session that a worker thread hosts keeps nothing at exit yet, and an open in a
+	 * worker thread stores no record, which stays for an open on the main thread.
 	 */
 	static keepUnsentAtExit(dir: string | undefined): void {
 		SessionManager.#unsentRecordsDir = dir;
