@@ -1059,7 +1059,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		// first ([`funcstack_levels`]).
 		Special::Funcstack => {
 			let levels = funcstack_levels(ex);
-			Ok(Some(PValue::Array(levels.into_iter().rev().map(|l| l.name).collect())))
+			Ok(Some(PValue::Array(levels.into_iter().rev().filter(|l| l.kind != LevelKind::Source).map(|l| l.name).collect())))
 		},
 		Special::Dirstack => {
 			let mut v = crate::bash::vm::builtins::dirstack::dirstack_value(ex.cx.store, ex.vp)?;
