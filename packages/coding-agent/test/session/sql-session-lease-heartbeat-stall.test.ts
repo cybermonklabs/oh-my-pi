@@ -1,7 +1,6 @@
 /**
  * The holder's own heartbeat stalls inside its update on the server, so it holds the lease row for longer than a
- * write's fence waits. PostgreSQL ends a heartbeat that idles between its statements, but not one whose update still
- * runs. PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ * write's fence waits. No idle bound ends a heartbeat whose update still runs. PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -24,7 +23,9 @@ function sessionFile(db: LeaseDb): string {
 
 /** Once armed, the next heartbeat's update sleeps on the server after it has locked the row, in the same statement. */
 function stallOneHeartbeat(db: LeaseDb) {
-	const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .* RETURNING session_id$`);
+	const heartbeat = new RegExp(
+		`(UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = [^;]* RETURNING session_id)(;|$)`,
+	);
 	let armed = false;
 	let update: Promise<unknown> | undefined;
 	const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
@@ -32,7 +33,10 @@ function stallOneHeartbeat(db: LeaseDb) {
 			if (!armed || !heartbeat.test(query)) return connection.unsafe(query, values);
 			armed = false;
 			const running = Promise.resolve(
-				connection.unsafe(`${query}, pg_catalog.pg_sleep(${STALL_MS / 1000})`, values),
+				connection.unsafe(
+					`/* ${db.leaseTable} */ ${query.replace(heartbeat, `$1, pg_catalog.pg_sleep(${STALL_MS / 1000})$2`)}`,
+					values,
+				),
 			);
 			update = running.catch(() => undefined);
 			return running;
