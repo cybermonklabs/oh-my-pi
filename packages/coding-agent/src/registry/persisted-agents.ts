@@ -64,7 +64,8 @@ const kPersistedRosterScanTail = Symbol("persistedRosterScanTail");
  * thread's registry names the main thread here. A roster call on such a registry goes to that thread, which scans
  * for every thread and holds the only latch, so a worker never walks the tree through one blocking registry call per
  * agent. The owner reads the tree through its default storage: a worker runs only sessions kept there
- * (`runSubprocessPlaced`), so a call with a custom store stays on its own thread.
+ * (`runSubprocessPlaced` and `revivePersistedPlaced` keep a custom store's session on its own thread), so a call
+ * with a custom store stays on its own thread.
  */
 export const kPersistedRosterOwner = Symbol("persistedRosterOwner");
 
