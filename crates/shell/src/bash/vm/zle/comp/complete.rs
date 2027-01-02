@@ -1667,7 +1667,7 @@ fn ztat(ctx: &mut Ctx<'_, '_>, nam: &[u8], ls: bool) -> Result<Option<u32>, Need
 	let raw = unmetafy(nam);
 	let stat = |ctx: &mut Ctx<'_, '_>, path: Vec<u8>| -> Result<Option<u32>, Need> {
 		// Relative to the shell's directory, not the process's.
-		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, &path);
+		let path = crate::bash::vm::probe::absolute(ctx.k, &ctx.vp.cwd, &path);
 		Ok(match ctx.probe(Probe::Stat { path, follow: !ls })? {
 			ProbeResult::Stat(Some(st)) => Some(st_mode(&st)),
 			_ => None,
