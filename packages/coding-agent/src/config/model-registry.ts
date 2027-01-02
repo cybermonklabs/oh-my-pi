@@ -333,13 +333,25 @@ function mergeConfiguredHeaders(
 	return Object.assign(merged, next);
 }
 
+/** The headers that describe a request body; fetch drops them where a redirect drops the body. */
+const REQUEST_BODY_HEADERS = [
+	"content-encoding",
+	"content-language",
+	"content-length",
+	"content-location",
+	"content-type",
+];
+
 /**
  * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
  * A hop that stays on the request's origin keeps every header; from the first hop to another origin
  * onward the request carries none of its own headers, so neither a configured header (a configured
  * `User-Agent` included) nor a credential (`authorization`, `x-api-key`, `x-goog-api-key`, a cookie)
  * follows it, even if a later hop returns; fetch adds its own defaults. A client certificate (`tls`)
- * stays behind with them. fetch itself strips only `authorization` there.
+ * stays behind with them. fetch itself strips only `authorization` there. As in fetch, a 303 (other
+ * than of a GET or HEAD) and a 301 or 302 of a POST go on as a GET without the body, so on those a
+ * key in a POST body (Devin's list) stays behind. A hop to another origin that would still send a
+ * body (a 307 or 308, which fetch follows with it) is not followed: the request fails instead.
  */
 function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -362,7 +374,20 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 			if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
 				throw new Error("invalid model list redirect");
 			}
+			const method = options.method?.toUpperCase() ?? "GET";
+			if (
+				status === 303
+					? method !== "GET" && method !== "HEAD"
+					: (status === 301 || status === 302) && method === "POST"
+			) {
+				const kept = new Headers(options.headers);
+				for (const name of REQUEST_BODY_HEADERS) kept.delete(name);
+				options = { ...options, method: "GET", body: undefined, headers: kept };
+			}
 			if (!left && next.origin !== origin) {
+				if (options.body !== undefined && options.body !== null) {
+					throw new Error("model list redirect to another origin would resend its body");
+				}
 				left = true;
 				options = { ...options, headers: new Headers(), tls: undefined };
 			}
@@ -5241,10 +5266,13 @@ export class ModelRegistry {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: providerBaseUrl,
 			baseUrlApis: this.#endpointApis(descriptor.providerId, this.#providerOverrides.get(descriptor.providerId)),
+			// Every list request follows its redirects through the credential boundary: a hop to another
+			// origin carries none of the request's headers, its key header (`x-api-key`) included, at the
+			// vendor's own address as at a redirected endpoint (`#withEndpointHeaders`).
 			fetch: this.#sendForOwner(
 				redirected
 					? this.#withEndpointHeaders(descriptor.providerId, providerBaseUrl)
-					: this.#discoveryFetch(descriptor.providerId),
+					: withCredentialBoundary(this.#discoveryFetch(descriptor.providerId)),
 				owner,
 			),
 			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
