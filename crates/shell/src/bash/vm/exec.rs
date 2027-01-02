@@ -597,7 +597,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				// back (`run_pending_traps` restores it after
 				// `parse_and_execute` whatever that returned).
 				let bash = unit.mode.dialect() == Dialect::Bash;
-				let bash_trap = bash
+				let bash_trap = false && bash
 					&& matches!(
 						vp.frames.get(i).map(|f| &f.kind),
 						Some(FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
