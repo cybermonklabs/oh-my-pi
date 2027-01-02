@@ -3,7 +3,13 @@ import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, ASIDE_MESSAGE_DISCARD, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	AgentBusyError,
+	ASIDE_MESSAGE_DISCARD,
+	type AgentMessage,
+	type AgentTool,
+} from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -780,6 +786,64 @@ describe("AgentSession queued messages fit the window", () => {
 		const unread = storedIds.filter(id => !document.includes(`EVENT_${id.slice(3)}_START`));
 		expect(unread).toEqual([]);
 	});
+
+	for (const refusal of ["busy", "dispose"] as const) {
+		it(`settles each background result by its digest when the idle turn is refused (${refusal})`, async () => {
+			const ids = Array.from({ length: 30 }, (_, index) => index);
+			const { session, mock } = createSession({ during: async () => {} });
+			await session.prompt("go");
+			await session.waitForIdle();
+			const prompt = Agent.prototype.prompt;
+			let refused = 0;
+			spyOn(Agent.prototype, "prompt").mockImplementation(async function (this: Agent, ...args: never[]) {
+				if (refused++ === 0) {
+					if (refusal === "dispose") await session.dispose();
+					throw new AgentBusyError();
+				}
+				return (prompt as (...all: never[]) => Promise<void>).apply(this, args);
+			});
+			const receipts = new Map<number, string>();
+			for (const index of ids) {
+				const kind = `test-result-${index}`;
+				session.yieldQueue.register<string>(kind, {
+					build: entries =>
+						({
+							role: "custom",
+							customType: "async-result",
+							content: entries.join("\n"),
+							display: true,
+							details: { event_id: `job-${index}` },
+							attribution: "agent",
+							timestamp: Date.now(),
+						}) as AgentMessage,
+				});
+				receipts.set(index, "pending");
+				session.yieldQueue.enqueueWithReceipt(kind, `EVENT_${index}_START ${noise(120_000)}`).then(
+					() => receipts.set(index, "delivered"),
+					() => receipts.set(index, "rejected"),
+				);
+			}
+			const settled = async () => {
+				while ([...receipts.values()].includes("pending")) await Bun.sleep(20);
+			};
+			expect(await ends(settled())).toBe(true);
+			await Bun.sleep(100);
+
+			const requests = mock.calls.map(call => call.context.messages.map(textOf).join("\n")).join("\n");
+			const urls = [...requests.matchAll(new RegExp(READ_URL, "g"))].map(match => match[0]);
+			const named = (
+				await Promise.all([...new Set(urls)].map(url => readQueued(session.sessionManager, tempDir.path(), url)))
+			).join("\n");
+			// A result is delivered only when a request has it whole or names it through a digest.
+			const unaccounted = ids.filter(index => {
+				if (receipts.get(index) !== "delivered") return false;
+				const marker = `EVENT_${index}_START`;
+				return !requests.includes(marker) && !named.includes(marker);
+			});
+			expect(unaccounted).toEqual([]);
+			expect(refused).toBeGreaterThan(0);
+		});
+	}
 
 	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
 		const answer = {
