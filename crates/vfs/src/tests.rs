@@ -2506,6 +2506,9 @@ pub(crate) enum InOpen {
 /// of the three can be read.
 #[cfg(target_os = "linux")]
 pub(crate) fn waits_in_open(tid: libc::c_long) -> Option<InOpen> {
+	if tid != 0 {
+		return Some(InOpen::Maybe);
+	}
 	let syscall = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"));
 	let in_open = |syscall: &str| {
 		syscall
