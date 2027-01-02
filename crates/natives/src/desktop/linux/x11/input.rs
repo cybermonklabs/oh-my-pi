@@ -1748,6 +1748,73 @@ mod tests {
 		assert_eq!(isolated(Ok(()), disturbed()).unwrap_err().message, "focus moved");
 	}
 
+	/// Input by `XSendEvent` goes only to a client known not to take it
+	/// silently away: one whose toolkit drops it is refused with why, and one
+	/// whose process could not be read whole is refused naming what could
+	/// not be read and why the XI2-MPX route was not taken, never sent.
+	#[test]
+	fn a_client_whose_process_could_not_be_read_whole_gets_no_synthetic_input() {
+		let unread = "process 4242 (pidfd_open: Too many open files (os error 24))";
+		let sent = refuse_synthetic(toolkit::Drops::No, "0x1", "key", "drops", None);
+		assert!(sent.is_ok(), "a client that takes XSendEvent was refused: {sent:?}");
+		let dropped =
+			refuse_synthetic(toolkit::Drops::Yes, "0x1", "key", "its toolkit drops it", None);
+		assert!(
+			dropped
+				.as_ref()
+				.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+					&& error.message.contains("its toolkit drops it")),
+			"a client whose toolkit drops XSendEvent: {dropped:?}"
+		);
+		for unavailable in [None, Some("no XInput2")] {
+			let unknown = refuse_synthetic(
+				toolkit::Drops::Unknown(unread.to_owned()),
+				"0x1",
+				"key",
+				"its toolkit drops it",
+				unavailable,
+			);
+			assert!(
+				unknown
+					.as_ref()
+					.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+						&& error.message.contains(unread)
+						&& unavailable.is_none_or(|why| error.message.contains(why))),
+				"a client whose process could not be read whole, MPX {unavailable:?}: {unknown:?}"
+			);
+		}
+	}
+
+	/// A gesture route goes only to a client known not to take its
+	/// window-addressed `XSendEvent` input away: one whose toolkit drops it is
+	/// refused, and one whose process could not be read whole is refused
+	/// naming what could not be read, never routed.
+	#[test]
+	fn a_gesture_to_a_client_whose_process_could_not_be_read_whole_is_refused() {
+		let unread = "process 4242 (pidfd_open: Too many open files (os error 24))";
+		let routed = gesture_route::refuse_dropped_gesture(toolkit::Drops::No);
+		assert!(routed.is_ok(), "a client that takes XSendEvent was refused a gesture: {routed:?}");
+		let dropped = gesture_route::refuse_dropped_gesture(toolkit::Drops::Yes);
+		assert!(
+			dropped
+				.as_ref()
+				.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+					&& error
+						.message
+						.contains("filters window-addressed XSendEvent")),
+			"a client whose toolkit drops XSendEvent: {dropped:?}"
+		);
+		let unknown =
+			gesture_route::refuse_dropped_gesture(toolkit::Drops::Unknown(unread.to_owned()));
+		assert!(
+			unknown
+				.as_ref()
+				.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+					&& error.message.contains(unread)),
+			"a gesture to a client whose process could not be read whole: {unknown:?}"
+		);
+	}
+
 	/// Starts its own `Xvfb`: `cargo test -p omp-natives -- --ignored
 	/// typing_user`.
 	#[test]
