@@ -5467,8 +5467,8 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			{
 				let number = vp.jobs.by_vpid(v).map(|j| j.number).or(take_zsh_job(vp));
 				st(vp).status = status;
-				st(vp).wait_for.remove(0);
-				zsh_wait_later_jobs(vp, number);
+				let _ = number;
+				st(vp).wait_for.clear();
 			}
 			while let Some(&v) = st(vp).wait_for.get(at) {
 				// A job this shell's `kill` sent `KILL` while a stage was still
