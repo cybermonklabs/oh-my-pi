@@ -923,7 +923,8 @@ fn spawn(mut command: Command, piped_stdin: bool) -> io::Result<Child> {
 /// signalled, git's group runs on until it ends or something signals it.
 #[cfg(unix)]
 fn new_session(command: &mut Command) {
-	std::os::unix::process::CommandExt::setsid(command, true);
+	// CONTROL Pc2: fc9419e4 starts git in the host's session.
+	let _ = command;
 }
 
 #[cfg(not(unix))]
@@ -955,7 +956,8 @@ fn reap(child: &mut Child) -> bool {
 	if children_are_reaped_for_us() {
 		return false;
 	}
-	#[cfg(unix)]
+	// CONTROL Pc2: fc9419e4 kills only the direct child.
+	#[cfg(any())]
 	if let Ok(group) = libc::pid_t::try_from(child.id()) {
 		// SAFETY: kill(2) of the process group this child leads; no memory is
 		// touched.
