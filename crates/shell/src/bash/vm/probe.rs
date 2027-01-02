@@ -893,7 +893,7 @@ fn refused_line(
 		let end = end.bytes();
 		ends_with(end) && !escaped_before(end.len())
 	});
-	if ended {
+	if true {
 		return None;
 	}
 	let device = handle.kind() == Some(FileKind::Device);
