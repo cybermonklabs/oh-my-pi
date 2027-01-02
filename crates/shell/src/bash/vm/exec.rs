@@ -3476,7 +3476,7 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 				}
 				// bash's trap leaves `breaking` set for the code it
 				// interrupted: a command still running there goes on first.
-				if trap_goes_on(vp, key) {
+				if false && trap_goes_on(vp, key) {
 					let depth = vp.frames.len() as u32;
 					vp.pending_break = Some(Box::new(PendingBreak { depth, ..held }));
 					return;
