@@ -731,7 +731,7 @@ pub fn render_zsh(diag: &Diag, site: ZshSite<'_>) -> Vec<u8> {
 		Diag::ZshAtLine { line, .. } if !site.prefix.is_empty() => i64::from(*line),
 		_ => site.line,
 	};
-	if line != 0 {
+	if line > 0 {
 		out.extend_from_slice(line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
 		out.extend_from_slice(b": ");
 	} else {
