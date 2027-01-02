@@ -946,7 +946,7 @@ impl Lower {
 	/// `SetStatus` ([`Op::EMPTY_BODY`]), which zsh runs with `exiting` as the
 	/// `if` did ([`super::ExitItem`]).
 	fn if_body(&mut self, body: st::List<'_>, id: u32) -> R {
-		if body.items().is_empty() && self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		if false && body.items().is_empty() && self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			self.emit(Opcode::SetStatus, 0, Op::EMPTY_BODY, id);
 			return Ok(());
 		}
