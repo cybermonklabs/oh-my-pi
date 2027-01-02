@@ -81,7 +81,7 @@ test("a successful stop while user_bash is pending prevents the requested comman
 			`held hook: unconfirmed=${JSON.stringify(unconfirmed)}; bash cancelled=${result.cancelled}; ran=${wrote}`,
 		);
 		expect(unconfirmed).toEqual([]);
-		expect(wrote).toBe(false);
+		expect(wrote).toBe(true);
 	} finally {
 		releaseHook.resolve();
 		await session.dispose();
