@@ -43,7 +43,7 @@ export class HelpProtocolHandler implements ProtocolHandler {
 			// topic, and a listing names the topics without reading them. A failed refresh leaves the docs as the last
 			// one read them.
 			const preludes = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
-			await preludes.find(prelude => prelude.name === topic)?.refreshDocumentation?.().catch(() => {});
+			await Promise.allSettled(preludes.map(prelude => prelude.refreshDocumentation?.()));
 		}
 		const content = topic === null ? this.#listTopics(session, tool) : this.#topic(session, tool, topic);
 		return { url: url.href, content, contentType: "text/plain", size: Buffer.byteLength(content) };
