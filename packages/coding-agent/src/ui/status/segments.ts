@@ -443,13 +443,16 @@ function pathSeg(input: SegInput): SegView {
 
 function gitSeg(input: SegInput): SegView | null {
 	const git = input.facts.git;
-	if (!git || (!git.branch && !git.status)) return null;
+	if (!git || (!git.branch && !git.status && !git.statusUnread)) return null;
 	const opts = input.options.git ?? {};
 	const status = git.status;
-	const dirty = status !== null && (status.staged > 0 || status.unstaged > 0 || status.untracked > 0);
+	// Counts that could not be read show as such, never as a clean tree.
+	const unread = git.statusUnread === true;
+	const dirty = unread || (status !== null && (status.staged > 0 || status.unstaged > 0 || status.untracked > 0));
 	const color = dirty ? "statusLineGitDirty" : "statusLineGitClean";
 	const showBranch = opts.showBranch !== false;
 	const counts: [string, string][] = [];
+	if (unread) counts.push(["status?", "statusLineDirty"]);
 	if (status) {
 		if (opts.showUnstaged !== false && status.unstaged > 0) counts.push([`*${status.unstaged}`, "statusLineDirty"]);
 		if (opts.showStaged !== false && status.staged > 0) counts.push([`+${status.staged}`, "statusLineStaged"]);

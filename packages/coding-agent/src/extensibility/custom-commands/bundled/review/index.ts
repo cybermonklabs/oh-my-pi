@@ -635,8 +635,12 @@ function reviewTargetPrompt(
 	return buildReviewPrompt(target, instructions);
 }
 
-function buildHeadlessReviewPrompt(focus: string | undefined, repository: string | undefined): string {
-	return prompt.render(reviewHeadlessRequestTemplate, { focus, repository });
+function buildHeadlessReviewPrompt(
+	focus: string | undefined,
+	repository: string | undefined,
+	skippedNote: string | undefined,
+): string {
+	return prompt.render(reviewHeadlessRequestTemplate, { focus, repository, skippedNote });
 }
 
 /**
@@ -647,8 +651,12 @@ export function liveCommandCwd(api: CustomCommandAPI, ctx: HookCommandContext): 
 	return ctx.sessionManager?.getCwd?.() || api.cwd;
 }
 
-function buildCustomReviewPrompt(instructions: string, repository: string | undefined): string {
-	return prompt.render(reviewCustomRequestTemplate, { instructions, repository });
+function buildCustomReviewPrompt(
+	instructions: string,
+	repository: string | undefined,
+	skippedNote: string | undefined,
+): string {
+	return prompt.render(reviewCustomRequestTemplate, { instructions, repository, skippedNote });
 }
 
 export class ReviewCommand implements CustomCommand {
@@ -683,7 +691,11 @@ export class ReviewCommand implements CustomCommand {
 			}
 		}
 		if (!ctx.hasUI) {
-			return buildHeadlessReviewPrompt(extraInstructions, reviewRepository(request.cwd, sessionCwd));
+			// The headless reviewer reads the changes itself; the paths jj's
+			// snapshot leaves out of the working-copy commit are named here,
+			// since no diff it reads shows them.
+			const skippedNote = (await readUncommittedReviewTarget(request.cwd).catch(() => undefined))?.skippedNote;
+			return buildHeadlessReviewPrompt(extraInstructions, reviewRepository(request.cwd, sessionCwd), skippedNote);
 		}
 		const selection = await selectReviewChoice(ctx, request.cwd, { includeCustom: !extraInstructions });
 		if (!selection) return undefined;
@@ -708,7 +720,7 @@ export class ReviewCommand implements CustomCommand {
 					instructions,
 				);
 			}
-			return buildCustomReviewPrompt(instructions, repository);
+			return buildCustomReviewPrompt(instructions, repository, target?.skippedNote);
 		}
 		const target = await resolveLocalReviewTarget(choice.kind, cwd, ctx.ui);
 		return target ? reviewTargetPrompt(ctx, { ...target, repository }, extraInstructions) : undefined;
