@@ -2601,10 +2601,7 @@ fn zsh_prefix_check(
 			exec::zsh_stage_ran_nothing(vp);
 			Err(None)
 		},
-		PrefixEnd::ExecError(msg) => {
-			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
-			Err(Some(Flow::Discard(1)))
-		},
+		PrefixEnd::ExecError(_) => Ok(()),
 		PrefixEnd::Restricted(name) => {
 			let msg = format!("{}: restricted", bstr::BStr::new(&name)).into();
 			k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));
