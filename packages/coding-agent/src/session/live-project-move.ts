@@ -114,9 +114,14 @@ async function apply(control: MoveControl): Promise<void> {
 	if (control.phase === "moved") {
 		if (realm.adopted) return;
 		realm.committed = true;
-		// Validate all persisted journals before changing a single manager's expectation or reopening anything.
-		for (const journal of realm.journals)
-			journal.verifyProjectJournal(realm.rebound.has(journal) ? [] : control.paths);
+		// Validate all persisted journals before changing a single manager's expectation or reopening anything. Every
+		// journal is read before the first adoption, and each check leaves its proof of the journal's row in its
+		// manager, which the adoption pins. The checks start together, and the phase fails once every one of them
+		// settled: no read outlives the phase.
+		const { rebound } = realm;
+		await settleAll(
+			Array.from(realm.journals, journal => journal.verifyProjectJournal(rebound.has(journal) ? [] : control.paths)),
+		);
 		for (const artifacts of realm.artifacts) {
 			if (realm.rebound.has(artifacts)) continue;
 			artifacts.adoptProjectPaths(control.paths);
@@ -146,11 +151,19 @@ async function apply(control: MoveControl): Promise<void> {
 	}
 
 	if (realm.committed && !realm.adopted) throw new Error("Committed paths were not adopted; writers remain frozen");
-	for (const journal of realm.journals) journal.verifyProjectJournal([], !realm.committed);
+	// Every journal is read again while every writer is still parked, and none thaws unless all of them pass; the
+	// checks start together, and the phase fails once every one of them settled.
+	const rollback = !realm.committed;
+	await settleAll(Array.from(realm.journals, journal => journal.verifyProjectJournal([], rollback)));
 	for (const journal of realm.journals) journal.thawProjectJournal();
 	for (const artifacts of realm.artifacts) artifacts.projectMoveWriter.thaw();
 	for (const settings of realm.settings) settings.thawProjectWrites();
 	for (const session of realm.sessions) session.releaseProjectMoveInput();
 	realm.releasePause();
 	realm = undefined;
+}
+
+/** Wait for every one of `checks`; then reject with the first rejection, if any. */
+async function settleAll(checks: Promise<void>[]): Promise<void> {
+	for (const result of await Promise.allSettled(checks)) if (result.status === "rejected") throw result.reason;
 }

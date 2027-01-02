@@ -3,7 +3,7 @@ import type { FileEntry, SessionHeader } from "./session-entries";
 import { parseTitleSlotLine } from "./session-title-slot";
 
 /** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
-const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+export const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
 const SESSION_HEADER_FIRST_READ = 16 * 1024;
 const HEADER_INCOMPLETE = Symbol("header-incomplete");
 
