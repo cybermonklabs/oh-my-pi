@@ -1519,7 +1519,7 @@ fn diff_dirs(
 						opts,
 						host,
 						out,
-						held,
+						0,
 					)?;
 				} else {
 					wline(
