@@ -12,6 +12,7 @@ import {
 	childKeyName,
 	joinSessionLines,
 	SCAN_LINES_READ_BYTES,
+	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -136,6 +137,35 @@ export interface SessionStorageChunksStart {
 
 /** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
 export type SessionStorageChunk = SessionStorageChunksStart | Uint8Array;
+
+/**
+ * The lease wait of one write of a backend that claims sessions ({@link SessionStorageBackend.openLeaseWait}). It ends
+ * one lease expiry after the write's start, or at the soonest bound its session set on one of its paths
+ * (`SessionStorage.boundLeaseWait`). The write's waits for its claims end there; past it, a claim statement of the
+ * store that is still running refuses the write with `SessionLeaseFenceTimeoutError`, while the write has not begun to
+ * commit, whatever the write then waits for (its claim, the writes queued ahead of it, a read, a pool connection).
+ */
+export interface SessionLeaseWait {
+	/**
+	 * Run `write` as this write: the backend's calls it makes, also those it queues, share this wait, and a call made
+	 * after the wait refused the write throws that refusal and changes nothing.
+	 */
+	run<T>(write: () => T): T;
+	/** `work`'s outcome, or this wait's refusal once it gives one; `work` runs on after that. */
+	bound<T>(work: Promise<T>): Promise<T>;
+	/** The refusal, once this wait gave one. */
+	readonly refusal: Error | undefined;
+	/**
+	 * Count `paths` among the write's paths from now on: a write that finds more paths as it runs (a delete's refresh)
+	 * ends its wait at a bound on any of them too. The end still only moves earlier.
+	 */
+	addPaths(paths: readonly string[]): void;
+	/**
+	 * Run `callback`, the caller's code (a commit guard), outside this write: the backend's calls it makes are not this
+	 * write's, and read no wait of it.
+	 */
+	outside<T>(callback: () => T): T;
+}
 
 /**
  * A store of session files under {@link IndexedSessionStorage}. Every read
@@ -263,6 +293,12 @@ export interface SessionStorageBackend {
 		maxBytes?: number,
 		firstPageBytes?: number,
 	): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * The lease wait of a write of `paths` starting now (see {@link SessionLeaseWait}). The storage opens one for each
+	 * write before the write waits for anything, runs the write in it, and gives the write's caller its bounded outcome.
+	 * Optional: a backend that claims nothing has none, and its writes wait as long as they take.
+	 */
+	openLeaseWait?(paths: readonly string[]): SessionLeaseWait | undefined;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -420,6 +456,12 @@ interface EnqueueOptions {
 	 * skips the task, just before the operation rejects with that failure.
 	 */
 	onAbort?: (error: unknown) => void;
+	/**
+	 * The lease wait the operation runs in ({@link SessionLeaseWait}): by default one the backend opens for its paths
+	 * as it is queued; `false` for none (a read, such as a rename of a path onto itself). An operation its wait
+	 * refused before it began fails with that refusal and changes nothing.
+	 */
+	leaseWait?: SessionLeaseWait | false;
 }
 
 /** Places taken by an asynchronous write before its first await on each path it changes. */
@@ -1246,6 +1288,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
+	/** The lease wait of each path's {@link #pathPending} operation, when it has one: {@link confirmWrites} ends by it. */
+	readonly #pathLeaseWaits = new Map<string, { readonly tracked: Promise<void>; readonly wait: SessionLeaseWait }>();
 	readonly #drainPending = new Set<Promise<void>>();
 	/** How many backend operations were queued ({@link #enqueuePaths}): {@link drainQueued} reads it as its cutoff. */
 	#queuedOps = 0;
@@ -1712,6 +1756,26 @@ export class IndexedSessionStorage implements SessionStorage {
 		);
 	}
 
+	/**
+	 * {@link #loadPaths} for a write of `paths`, within the write's lease wait `wait`: the load reads the backend, and on
+	 * PostgreSQL waits for a pool connection that a claim's statement can hold. A write its wait refused stops here.
+	 */
+	async #loadForWrite(paths: readonly string[], wait: SessionLeaseWait | undefined): Promise<void> {
+		const load = this.#loadPaths(paths);
+		await (wait ? wait.bound(load) : load);
+		if (wait?.refusal) throw wait.refusal;
+	}
+
+	/**
+	 * Run `write`, a write of `paths`, in a lease wait the backend opens for it now ({@link SessionLeaseWait}), before
+	 * the write waits for anything: the caller has the write's outcome, or the wait's refusal once it gives one. `write`
+	 * starts at once, so the places it takes in the write order are taken at call time.
+	 */
+	#underLeaseWait<T>(paths: readonly string[], write: (wait: SessionLeaseWait | undefined) => Promise<T>): Promise<T> {
+		const wait = this.#backend.openLeaseWait?.(uniquePaths(paths));
+		return wait ? wait.bound(wait.run(() => write(wait))) : write(undefined);
+	}
+
 	/** Whether a loaded key prefix starts `key`. */
 	#underLoadedPrefix(key: string): boolean {
 		for (const prefix of this.#loadedPrefixes) if (key.startsWith(prefix)) return true;
@@ -1998,10 +2062,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Resolve once the publishes queued for `path` have settled, rejecting when
 	 * one failed. The path tail is installed synchronously by `#enqueuePaths`,
 	 * so a caller confirming immediately after `writeTextSync` observes its own
-	 * write rather than a later one.
+	 * write rather than a later one. The confirmation of a write in a lease wait
+	 * ends with that wait's refusal ({@link SessionLeaseWait}), as an async
+	 * write's caller hears it; the write keeps its place and commits nothing.
 	 */
 	confirmWrites(path: string): Promise<void> {
-		return this.#awaitPath(path);
+		const pending = this.#awaitPath(path);
+		const leased = this.#pathLeaseWaits.get(path);
+		return leased?.tracked === pending ? leased.wait.bound(pending) : pending;
 	}
 
 	/**
@@ -2058,23 +2126,27 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * update's time: readers read the title with the bytes, from the backend.
 	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#inAsyncWriteOrder([path], async () => {
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
-			const previous = this.#index.get(path);
-			if (!previous) throw enoent(path);
-			const mtimeMs = this.#allocMtimeMs();
-			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-				trackDrain: false,
+		// The lease wait starts with the call: a deferred open is waited for in it.
+		await this.#underLeaseWait([path], async wait => {
+			if (this.#deferredOpen) await this.pendingOpen();
+			await this.#inAsyncWriteOrder([path], wait, async () => {
+				if (!this.#pathLoaded(path)) await this.#loadForWrite([path], wait);
+				const previous = this.#index.get(path);
+				if (!previous) throw enoent(path);
+				const mtimeMs = this.#allocMtimeMs();
+				this.#index.set(path, { ...previous, mtimeMs });
+				this.#pushFrame(path, { mtimeMs, previous });
+				const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
+					trackDrain: false,
+					leaseWait: wait ?? false,
+				});
+				this.#trackFrame(path, mtimeMs, pending);
+				try {
+					await pending;
+				} catch (err) {
+					throw toError(err);
+				}
 			});
-			this.#trackFrame(path, mtimeMs, pending);
-			try {
-				await pending;
-			} catch (err) {
-				throw toError(err);
-			}
 		});
 	}
 
@@ -2668,15 +2740,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#inAsyncWriteOrder([path], async () => {
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
-			const { mtimeMs, title } = this.#indexWrite(path, content);
-			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
-				trackDrain: false,
+		// The lease wait starts with the call: a deferred open is waited for in it.
+		await this.#underLeaseWait([path], async wait => {
+			if (this.#deferredOpen) await this.pendingOpen();
+			await this.#inAsyncWriteOrder([path], wait, async () => {
+				if (!this.#pathLoaded(path)) await this.#loadForWrite([path], wait);
+				const { mtimeMs, title } = this.#indexWrite(path, content);
+				const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
+					trackDrain: false,
+					leaseWait: wait ?? false,
+				});
+				this.#trackFrame(path, mtimeMs, pending);
+				await pending;
 			});
-			this.#trackFrame(path, mtimeMs, pending);
-			await pending;
 		});
 	}
 
@@ -2712,10 +2788,25 @@ export class IndexedSessionStorage implements SessionStorage {
 		options: WriteTextAtomicOptions | undefined,
 		prepare: () => FullBody | Promise<FullBody>,
 	): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		const commitGuard = options?.commitGuard;
-		if (commitGuard && !commitGuard()) return;
-		const reservation = this.#reserveAsyncWrite([path]);
+		// The lease wait starts with the call: a deferred open is waited for in it.
+		await this.#underLeaseWait([path], async wait => {
+			if (this.#deferredOpen) await this.pendingOpen();
+			const commitGuard = options?.commitGuard;
+			if (commitGuard && !(wait ? wait.outside(commitGuard) : commitGuard())) return;
+			await this.#publishAtomicIn(wait, path, options, prepare);
+		});
+	}
+
+	async #publishAtomicIn(
+		wait: SessionLeaseWait | undefined,
+		path: string,
+		options: WriteTextAtomicOptions | undefined,
+		prepare: () => FullBody | Promise<FullBody>,
+	): Promise<void> {
+		const guard = options?.commitGuard;
+		// The caller's guard is the caller's code: the calls it makes are not this write's (see SessionLeaseWait.outside).
+		const commitGuard = guard && (() => (wait ? wait.outside(guard) : guard()));
+		const reservation = this.#reserveAsyncWrite([path], wait);
 		// Preparation may fail without awaiting the turn; its predecessor's error has its own caller.
 		reservation.turn.catch(() => {});
 		let body: FullBody | undefined;
@@ -2725,7 +2816,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			body = ready;
 			await reservation.turn;
 			// The size check and the frame below read the path's entry: load it first when it is not loaded.
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			if (!this.#pathLoaded(path)) await this.#loadForWrite([path], wait);
 			// A concurrent flushSync (writeTextSync) may have taken over while the
 			// body was prepared or the earlier writes settled, and bumped the epoch.
 			// Re-check before touching the index or enqueueing the backend publish.
@@ -2753,13 +2844,16 @@ export class IndexedSessionStorage implements SessionStorage {
 						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
 						if (refused) return false;
 					},
-					{ trackDrain: false },
+					{ trackDrain: false, leaseWait: wait ?? false },
 				);
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
 				try {
-					if (await ready.isStored()) {
+					// A lease check that could not finish refused the write before the commit that publishes its body was
+					// sent, so the stored transcript did not change; and a read back can wait for the pool connection that
+					// the claim it waited for still holds.
+					if (!(error instanceof SessionLeaseFenceTimeoutError) && (await ready.isStored())) {
 						this.#dropFrame(path, mtimeMs);
 						return;
 					}
@@ -2789,15 +2883,35 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		const reservation = this.#reserveAsyncWrite([src, dst]);
+		// A rename of a path onto itself writes nothing (the backend's move only checks that the path is there): as a
+		// read, it has no lease wait, and waits for the writes ahead of it as long as they take. Like any read, it can
+		// wait for a pool connection that a claim's statement holds; a write queued behind it waits within its own.
+		if (src === dst) {
+			if (this.#deferredOpen) await this.pendingOpen();
+			await this.#renameIn(undefined, src, dst, noReplace);
+			return;
+		}
+		// The lease wait starts with the call: a deferred open is waited for in it.
+		await this.#underLeaseWait([src, dst], async wait => {
+			if (this.#deferredOpen) await this.pendingOpen();
+			await this.#renameIn(wait, src, dst, noReplace);
+		});
+	}
+
+	async #renameIn(wait: SessionLeaseWait | undefined, src: string, dst: string, noReplace: boolean): Promise<void> {
+		const reservation = this.#reserveAsyncWrite([src, dst], wait);
 		try {
 			await reservation.turn;
-			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
+			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) {
+				await (src === dst ? this.#loadPaths([src, dst]) : this.#loadForWrite([src, dst], wait));
+			}
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
 			if (src === dst) {
-				await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
+				await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), {
+					trackDrain: false,
+					leaseWait: false,
+				});
 				return;
 			}
 			const dstPrevious = this.#index.get(dst);
@@ -2809,6 +2923,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			try {
 				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
 					trackDrain: false,
+					leaseWait: wait ?? false,
 				});
 				this.#dropFrame(src, entry.mtimeMs);
 				this.#dropFrame(dst, entry.mtimeMs);
@@ -2823,17 +2938,27 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async unlink(path: string): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		const reservation = this.#reserveAsyncWrite([path]);
+		// The lease wait starts with the call: a deferred open is waited for in it.
+		await this.#underLeaseWait([path], async wait => {
+			if (this.#deferredOpen) await this.pendingOpen();
+			await this.#unlinkIn(wait, path);
+		});
+	}
+
+	async #unlinkIn(wait: SessionLeaseWait | undefined, path: string): Promise<void> {
+		const reservation = this.#reserveAsyncWrite([path], wait);
 		try {
 			await reservation.turn;
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			if (!this.#pathLoaded(path)) await this.#loadForWrite([path], wait);
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
 			this.#index.delete(path);
 			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
 			try {
-				await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
+				await this.#enqueuePath(path, () => this.#backend.remove([path]), {
+					trackDrain: false,
+					leaseWait: wait ?? false,
+				});
 				this.#dropFrame(path, previous.mtimeMs);
 			} catch (err) {
 				this.#failFrame(path, previous.mtimeMs);
@@ -2848,20 +2973,44 @@ export class IndexedSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
 		// The keys spelled under the session key's own stem, as the delete has always selected them (by the raw
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
 		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
 		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
-		const reservation = this.#reserveAsyncWrite(sessionPaths());
+		// The lease wait starts with the call: a deferred open is waited for in it, and the paths the open loads count.
+		await this.#underLeaseWait(sessionPaths(), async wait => {
+			if (this.#deferredOpen) {
+				await this.pendingOpen();
+				wait?.addPaths(sessionPaths());
+			}
+			await this.#deleteSessionIn(wait, sessionPath, artifactsDir, prefix, sessionPaths, options);
+		});
+	}
+
+	async #deleteSessionIn(
+		wait: SessionLeaseWait | undefined,
+		sessionPath: string,
+		artifactsDir: string,
+		prefix: string,
+		sessionPaths: () => string[],
+		options: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string } | undefined,
+	): Promise<void> {
+		const reservation = this.#reserveAsyncWrite(sessionPaths(), wait);
 		try {
 			await reservation.turn;
 			// The refresh captures rows committed so far. SQL, and Redis with a done
 			// path index, also remove directory rows found when deletion takes its
 			// locks. Redis without a done index removes only the captured paths.
-			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+			// The refresh and the transcript's read below read the backend, which on
+			// PostgreSQL waits for a pool connection a claim's statement can hold:
+			// the delete's lease wait bounds them, and a delete it refused stops
+			// before it changes the index.
+			const refreshed = this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+			await (wait ? wait.bound(refreshed) : refreshed);
+			// The paths the refresh found are the delete's too: a bound on one of them ends its lease wait.
+			wait?.addPaths(sessionPaths());
 			await this.#awaitPath(sessionPath);
 			const sessionEntry = this.#index.get(sessionPath);
 			if (!sessionEntry) throw enoent(sessionPath);
@@ -2872,12 +3021,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			// unreadable transcript still deletes; its id cannot be resolved.
 			let content: string | undefined;
 			try {
-				content = await this.readText(sessionPath);
+				const read = this.readText(sessionPath);
+				content = await (wait ? wait.bound(read) : read);
 			} catch {}
 
 			const paths = sessionPaths();
 
 			for (const path of paths) await this.#awaitPath(path);
+			if (wait?.refusal) throw wait.refusal;
 
 			const previous = new Map<string, IndexEntry>();
 			for (const path of paths) {
@@ -2891,7 +3042,10 @@ export class IndexedSessionStorage implements SessionStorage {
 
 			let removeError: Error | undefined;
 			try {
-				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), {
+					trackDrain: false,
+					leaseWait: wait ?? false,
+				});
 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 			} catch (err) {
 				// Restore the index even if removal reached the backend before its
@@ -2903,10 +3057,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				// backend, or a commit/script whose reply was lost after deleting the
 				// transcript) leaves the transcript already gone. A later retry cannot read
 				// its id back, so purge with the captured content once the backend confirms
-				// the transcript is gone.
+				// the transcript is gone. A lease check that could not finish refused the delete before its commit was
+				// sent, so it removed no row, and that read could wait for the connection its claim still holds.
 				let transcriptGone = false;
 				try {
-					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+					if (!(removeError instanceof SessionLeaseFenceTimeoutError)) {
+						transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+					}
 				} catch {}
 				if (!transcriptGone) throw removeError;
 			}
@@ -2959,7 +3116,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		return mtimeMs;
 	}
 
+	/**
+	 * Queue a writer's truncate of `path`. The promise is its outcome, or its lease wait's refusal once the wait gives
+	 * one ({@link SessionLeaseWait}); its frame settles with the truncate itself.
+	 */
 	_queueTruncate(path: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+		const wait = this.#backend.openLeaseWait?.([path]);
 		const tracked = this.#enqueuePath(
 			path,
 			async () => {
@@ -2967,10 +3129,10 @@ export class IndexedSessionStorage implements SessionStorage {
 				if (error) throw error;
 				await this.#backend.truncate(path, mtimeMs);
 			},
-			{ trackDrain: true },
+			{ trackDrain: true, leaseWait: wait ?? false },
 		);
 		this.#trackFrame(path, mtimeMs, tracked);
-		return tracked;
+		return wait ? wait.bound(tracked) : tracked;
 	}
 
 	_appendForWriter(path: string, line: string): IndexAppend {
@@ -3016,7 +3178,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * starts. Each line settles before the batch's operation does, so its
 	 * frame has settled when anything awaiting the path resumes: on success as
 	 * its write lands; on failure, every line not settled yet, with the
-	 * batch's error, also when a failed predecessor skips the batch.
+	 * batch's error, also when a failed predecessor skips the batch. The
+	 * batch's lease wait starts as its first line is queued: its refusal
+	 * ({@link SessionLeaseWait}) fails every line not settled yet at once, and
+	 * the batch then appends nothing.
 	 */
 	#queueBatch(path: string, lines: QueuedLine[]): void {
 		const fail = (err: unknown): void => {
@@ -3024,7 +3189,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			const error = toError(err);
 			for (const queued of lines) queued.settled.reject(error);
 		};
-		this.#enqueuePath(
+		const wait = this.#backend.openLeaseWait?.([path]);
+		const tracked = this.#enqueuePath(
 			path,
 			async () => {
 				if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
@@ -3035,8 +3201,13 @@ export class IndexedSessionStorage implements SessionStorage {
 					throw err;
 				}
 			},
-			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail },
+			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail, leaseWait: wait ?? false },
 		);
+		if (wait) {
+			wait.bound(tracked).catch((err: unknown) => {
+				if (err === wait.refusal) fail(err);
+			});
+		}
 		this.#gathering.set(path, lines);
 	}
 
@@ -3199,11 +3370,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Queue `task`, a backend write, behind the pending ops on `paths`. A task that resolves to `false`
-	 * wrote nothing.
+	 * Queue `task`, a backend write, behind the pending ops on `paths`, in its lease wait
+	 * ({@link EnqueueOptions.leaseWait}). A task that resolves to `false` wrote nothing.
 	 */
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		const wait =
+			options.leaseWait === false ? undefined : (options.leaseWait ?? this.#backend.openLeaseWait?.(unique));
 		const place = ++this.#queuedOps;
 		// A line queued after this operation must not join a batch ahead of it.
 		for (const path of unique) this.#gathering.delete(path);
@@ -3222,21 +3395,26 @@ export class IndexedSessionStorage implements SessionStorage {
 		const settled = Promise.all(previous);
 		// Unset while the operation is skipped, which forwards the failure that skipped it.
 		let ran = false;
-		const operation = (this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
-			.then(
-				() => {
-					ran = true;
-					return task();
-				},
-				// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
-				onAbort &&
-					(err => {
-						onAbort(err);
-						throw err;
-					}),
-			)
-			// A task that wrote nothing (`false`) settles as one that wrote.
-			.then(() => {});
+		const chain = (): Promise<void> =>
+			(this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
+				.then(
+					() => {
+						ran = true;
+						// Refused by its lease wait while it was queued: it fails with the refusal, and writes nothing.
+						if (wait?.refusal) throw wait.refusal;
+						return task();
+					},
+					// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
+					onAbort &&
+						(err => {
+							onAbort(err);
+							throw err;
+						}),
+				)
+				// A task that wrote nothing (`false`) settles as one that wrote.
+				.then(() => {});
+		// The backend's calls of the task run in its lease wait (see SessionLeaseWait.run).
+		const operation = wait ? wait.run(chain) : chain();
 		const tracked = operation.catch(err => {
 			const error = toError(err);
 			// A skipped operation forwards a failure noted where it was first seen, which a drain may have reported since.
@@ -3252,6 +3430,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const path of unique) {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
+			if (wait) this.#pathLeaseWaits.set(path, { tracked, wait });
+			else this.#pathLeaseWaits.delete(path);
 		}
 		this.#armExitWait();
 		tail.finally(() => {
@@ -3264,6 +3444,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			.finally(() => {
 				for (const path of unique) {
 					if (this.#pathPending.get(path) === tracked) this.#pathPending.delete(path);
+					if (this.#pathLeaseWaits.get(path)?.tracked === tracked) this.#pathLeaseWaits.delete(path);
 					this._evictReleasedPath(path);
 				}
 			})
@@ -3292,8 +3473,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * failure releases only its own place, never letting a later write pass
 	 * unsettled predecessors. Backend operations queued synchronously are
 	 * awaited when the async turn arrives, so they retain their immediate order.
+	 * The turn of a write in a lease wait (`wait`) ends with the wait's refusal
+	 * ({@link SessionLeaseWait}); its place stays until the writes ahead of it
+	 * have settled, so no later write passes them.
 	 */
-	#reserveAsyncWrite(paths: readonly string[]): AsyncWriteReservation {
+	#reserveAsyncWrite(paths: readonly string[], wait?: SessionLeaseWait): AsyncWriteReservation {
 		const unique = uniquePaths(paths);
 		const ahead: Promise<void>[] = [];
 		for (const path of unique) {
@@ -3315,14 +3499,19 @@ export class IndexedSessionStorage implements SessionStorage {
 			unique.length === 1
 				? this.#awaitPath(unique[0])
 				: Promise.all(unique.map(path => this.#awaitPath(path))).then(() => {});
+		const turn = ahead.length === 0 ? queued() : Promise.all(ahead).then(queued);
 		return {
-			turn: ahead.length === 0 ? queued() : Promise.all(ahead).then(queued),
+			turn: wait ? wait.bound(turn) : turn,
 			release: () => settled.resolve(),
 		};
 	}
 
-	async #inAsyncWriteOrder(paths: readonly string[], write: () => Promise<void>): Promise<void> {
-		const reservation = this.#reserveAsyncWrite(paths);
+	async #inAsyncWriteOrder(
+		paths: readonly string[],
+		wait: SessionLeaseWait | undefined,
+		write: () => Promise<void>,
+	): Promise<void> {
+		const reservation = this.#reserveAsyncWrite(paths, wait);
 		try {
 			await reservation.turn;
 			await write();
@@ -3487,6 +3676,11 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
+	/**
+	 * Chain `promise`, a queued write of this writer, behind the ones before it: its failure is recorded in their
+	 * order. Its caller hears a failure of its own at once, as a refusal by its lease wait, which ends it before the
+	 * writes ahead of it settle; a line lands only after them, so a success is heard in order.
+	 */
 	#trackPromise(promise: Promise<void>): Promise<void> {
 		const next = this.#pendingChain.then(async () => {
 			if (this.#error) throw this.#error;
@@ -3497,7 +3691,12 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 			}
 		});
 		this.#pendingChain = next.catch(() => {});
-		return next;
+		const { promise: heard, resolve, reject } = Promise.withResolvers<void>();
+		next.then(resolve, reject);
+		promise.catch((err: unknown) => reject(toError(err)));
+		// appendSync and the truncate drop it: their failure is heard through the chain.
+		heard.catch(() => {});
+		return heard;
 	}
 
 	appendSync(line: string): void {
