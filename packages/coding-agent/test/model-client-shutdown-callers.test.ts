@@ -925,8 +925,10 @@ describe("ACP session/close when the session's end fails", () => {
 	} as const;
 	for (const state of ["closed", "late", "held"] as const) {
 		it(loads[state], async () => {
-			const cwd = kit.dir.path();
-			const sessionDir = kit.dir.join(`acp-load-${state}`);
+			// A load restores the session's model, so this kit holds a key for it.
+			await using loadKit = new LeanSessionKit(`pi-acp-load-${state}-`, { keys: ["openai"] });
+			const cwd = loadKit.dir.path();
+			const sessionDir = loadKit.dir.join("sessions");
 			const opened: AgentSession[] = [];
 			const connection = {
 				sessionUpdate: async () => {},
@@ -937,7 +939,7 @@ describe("ACP session/close when the session's end fails", () => {
 			const agent = new AcpAgent(
 				connection,
 				async () => {
-					const session = await kit.start({ cwd, sessionManager: SessionManager.create(cwd, sessionDir) });
+					const session = await loadKit.start({ cwd, sessionManager: SessionManager.create(cwd, sessionDir) });
 					opened.push(session);
 					return session;
 				},
