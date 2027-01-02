@@ -1226,6 +1226,11 @@ function summaryLengthWords(maxTokens: number): number {
 	return Math.max(100, Math.floor(maxTokens / 1_000) * 100);
 }
 
+/** The length instruction added to a summary request after a length stop at `maxTokens`. */
+function renderSummaryLengthInstruction(maxTokens: number): string {
+	return prompt.render(compactionSummaryShorterPrompt, { maxTokens, words: summaryLengthWords(maxTokens) });
+}
+
 /**
  * One summarization call over a single conversation window. `lengthLimited`: an
  * earlier answer of this pass reached `maxTokens`, so the prompt asks for a short summary.
@@ -1258,7 +1263,7 @@ async function summarizeConversationWindow(
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
 	if (lengthLimited) {
-		promptText += `\n\n${prompt.render(compactionSummaryShorterPrompt, { maxTokens, words: summaryLengthWords(maxTokens) })}`;
+		promptText += `\n\n${renderSummaryLengthInstruction(maxTokens)}`;
 	}
 
 	if (options?.remoteEndpoint) {
@@ -2966,7 +2971,8 @@ export async function compact(
 }
 
 /**
- * Generate a summary for a turn prefix (when splitting a turn).
+ * Generate a summary for a turn prefix (when splitting a turn). A reply that
+ * reaches the output limit is asked for once more with the length instruction.
  */
 async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
@@ -2987,27 +2993,50 @@ async function generateTurnPrefixSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const response = await completeSummaryPrompt(
-		promptText,
-		model,
-		maxTokens,
-		apiKey,
-		signal,
-		options,
-		"compaction_turn_prefix",
-	);
+	let lengthLimited = false;
+	for (;;) {
+		const response = await completeSummaryPrompt(
+			lengthLimited ? `${promptText}\n\n${renderSummaryLengthInstruction(maxTokens)}` : promptText,
+			model,
+			maxTokens,
+			apiKey,
+			signal,
+			options,
+			"compaction_turn_prefix",
+		);
 
-	if (response.stopReason === "aborted") {
-		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
-	}
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
+		if (response.stopReason === "aborted") {
+			throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+		}
+		if (response.stopReason === "error") {
+			throw createSummarizationError("Turn prefix summarization failed", response);
+		}
+		if (response.stopReason === "length") {
+			// Once: the cut answer is never used, and a second cut one fails the compaction.
+			if (lengthLimited) {
+				const advice =
+					maxTokens < MAX_SUMMARY_TOKENS
+						? `Raise compaction.reserveTokens above ${2 * maxTokens} (this limit is half of it, at most ${MAX_SUMMARY_TOKENS}), or compact another way, such as /compact handoff or /compact snapcompact.`
+						: "Compact another way, such as /compact handoff or /compact snapcompact.";
+				throw new SummaryLengthError(
+					maxTokens,
+					`${incompleteOutputError("Turn prefix summarization failed")}, ` +
+						`also when asked for a summary under ${summaryLengthWords(maxTokens)} words. ` +
+						`compaction.summaryMaxTokens does not change this ${maxTokens}-token limit. ${advice}`,
+				);
+			}
+			if (signal?.aborted) {
+				throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal.reason });
+			}
+			logger.warn("Turn prefix summary reached its output limit; asking again with a length instruction", {
+				maxTokens,
+			});
+			lengthLimited = true;
+			continue;
+		}
 
-	const summary = joinTextContent(response.content);
-	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
-	return summary;
+		const summary = joinTextContent(response.content);
+		if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+		return summary;
+	}
 }

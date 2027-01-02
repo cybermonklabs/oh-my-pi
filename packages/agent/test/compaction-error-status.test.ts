@@ -5,6 +5,7 @@ import {
 	generateHandoff,
 	generateSummary,
 	type SummaryOptions,
+	SummaryLengthError,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -47,15 +48,6 @@ const handoff = () =>
 	});
 
 type StatusError = Error & { status?: number };
-
-/** A length stop is local: the error carries no stale provider status, so it never reads as an auth failure. */
-function expectIncompleteSummaryError(error: unknown, prefix: string): void {
-	expect(error).toBeInstanceOf(Error);
-	const e = error as StatusError;
-	expect(e.message).toBe(`${prefix}: model output ended incomplete (stopReason: length)`);
-	expect(e.status).toBeUndefined();
-	expect(AIError.is(AIError.classify(e.message), AIError.Flag.AuthFailed)).toBe(false);
-}
 
 type SummaryRequest = "history" | "prefix" | "short";
 
@@ -159,13 +151,42 @@ describe("incomplete local summaries", () => {
 		expect(completeImpl).toHaveBeenCalledTimes(2);
 	});
 
-	test("compact rejects a split-turn prefix summary that hit the output limit", async () => {
-		const { run } = runSplit(async kind =>
+	test("asks a split-turn prefix summary that hit the output limit once more with a length instruction", async () => {
+		const prefixPrompts: string[] = [];
+		const { run, started } = runSplit(async (kind, ctx) => {
+			if (kind !== "prefix") return textReply(kind === "history" ? "Complete history summary." : "Short.");
+			prefixPrompts.push(JSON.stringify(ctx.messages));
+			return prefixPrompts.length === 1
+				? lengthReply([{ type: "thinking", thinking: "Preparing the summary" }])
+				: textReply("Turn prefix summary.");
+		});
+		const result = await run;
+		expect(result.summary).toContain("Turn prefix summary.");
+		expect(started.prefix).toBe(2);
+		expect(prefixPrompts[0]).not.toContain("Keep the summary under");
+		// The word budget follows the turn prefix's own cap: half the 16,384-token default reserve.
+		expect(prefixPrompts[1]).toContain("reached its 8192-token output limit");
+		expect(prefixPrompts[1]).toContain("Keep the summary under 800 words");
+	});
+
+	test("rejects a split-turn prefix summary that hit the output limit twice", async () => {
+		const { run, started } = runSplit(async kind =>
 			kind === "prefix"
 				? lengthReply([{ type: "thinking", thinking: "Preparing the summary" }])
 				: textReply("Complete history summary."),
 		);
-		expectIncompleteSummaryError(await run.catch((caught: unknown) => caught), "Turn prefix summarization failed");
+		const error = await run.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(SummaryLengthError);
+		expect((error as StatusError).message).toBe(
+			"Turn prefix summarization failed: model output ended incomplete (stopReason: length), " +
+				"also when asked for a summary under 800 words. compaction.summaryMaxTokens does not change this " +
+				"8192-token limit. Raise compaction.reserveTokens above 16384 (this limit is half of it, at most 16384), " +
+				"or compact another way, such as /compact handoff or /compact snapcompact.",
+		);
+		// A length stop is local: no stale provider status, so it never reads as an auth failure.
+		expect((error as StatusError).status).toBeUndefined();
+		expect(AIError.is(AIError.classify((error as Error).message), AIError.Flag.AuthFailed)).toBe(false);
+		expect(started.prefix).toBe(2);
 	});
 
 	test("rejects a reasoning-only history even when the split-turn prefix has text", async () => {

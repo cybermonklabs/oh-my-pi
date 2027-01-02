@@ -375,6 +375,8 @@ Final stored summary is merged as:
 
 Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget. A window whose summary reaches its output limit (`stopReason: "length"`) is asked for once more, with the same window and the same carried summary, and the prompt asks for a summary under about a tenth of that limit in words (`compaction-summary-shorter.md`), so reasoning that counts against the same limit still fits. The cut answer is never used. Every later window of the same pass gets the same instruction, because the carried summary that reached the limit once stays near it; a pass with no length stop sends the prompts it always did. A summary that reaches the limit even with the instruction fails the compaction with an error that names the history part and says to raise `compaction.summaryMaxTokens` or compact another way, so a pass makes at most one extra request. The output limit is the same for every request of the pass. Cancellation ends the fold before any further request. Other failures surface normally.
 
+The split-turn prefix summary has its own output limit, half of `compaction.reserveTokens` (16,384 when unset) and at most 16,384 tokens; `compaction.summaryMaxTokens` does not change it. A prefix summary that reaches that limit is asked for once more with the same length instruction, its word budget taken from that limit. If the second one reaches it too, the compaction fails with an error that says to raise `compaction.reserveTokens` (while the limit is below 16,384) or compact another way.
+
 Prompt selection:
 
 - first compaction: `compaction-summary.md`
