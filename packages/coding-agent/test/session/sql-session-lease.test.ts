@@ -167,6 +167,141 @@ function sessionFile(db: LeaseDb, id = ID): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
 }
 
+/** A store client whose holder lookup waits at a gate (see {@link pausedLookup}). */
+interface PausedLookup {
+	readonly client: SqlSessionStorageClient;
+	/** Resolves once the lookup waits at the gate. */
+	readonly reached: Promise<void>;
+	/** Let the lookup go. */
+	go(): void;
+}
+
+/**
+ * `client`, whose first read of the holder of a lease in `leaseTable` (an acquire's holder lookup, on any engine and
+ * in any of its forms) waits before it is sent until `go()` runs.
+ */
+function pausedLookup(client: SqlSessionStorageClient, leaseTable: string): PausedLookup {
+	const lookup = new RegExp(`host, pid, CASE WHEN .* FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id`);
+	const reached = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	let held = false;
+	const hold = async (query: string): Promise<void> => {
+		if (held || !lookup.test(query)) return;
+		held = true;
+		reached.resolve();
+		await gate.promise;
+	};
+	const gated = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			await hold(query);
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		client: {
+			options: client.options,
+			unsafe: async (query, values) => {
+				await hold(query);
+				return client.unsafe(query, values);
+			},
+			transaction: callback => client.transaction(transaction => callback(gated(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, gated),
+		},
+		reached: reached.promise,
+		go: () => gate.resolve(),
+	};
+}
+
+/** A store client of a one-connection pool whose connection another holder takes (see {@link poolTakenAfterRefusal}). */
+interface PoolTakenAfterRefusal {
+	readonly client: SqlSessionStorageClient;
+	/** When each holder lookup was sent, on the `performance.now()` clock. */
+	readonly lookups: number[];
+	/** Resolves with the server's id of the pool's connection once the other holder has it. */
+	readonly taken: Promise<number>;
+	/** Give the pool's connection back. */
+	free(): void;
+}
+
+/**
+ * `client`, a pool of one connection: as the store's first claim ends (on MySQL its transaction, which read the
+ * lease row; on PostgreSQL its reserved connection, which sent the claim's advisory lock, going back), another
+ * holder asks the pool for its connection at once, ahead of anything the store asks for next, and keeps it until
+ * `free()`. A claim refused by a fresh lease ends that way, so the acquire's holder lookup that follows waits for
+ * that connection, on any engine and in any of its forms.
+ */
+function poolTakenAfterRefusal(
+	client: SqlSessionStorageClient,
+	leaseTable: string,
+	adapter: string,
+): PoolTakenAfterRefusal {
+	const reserve = client.reserve?.bind(client);
+	if (!reserve) throw new Error("UNKNOWN: the store's client has no reserve(), so the row cannot hold its pool");
+	const lookup = new RegExp(`host, pid, CASE WHEN .* FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id`);
+	const claimRead = new RegExp(`SELECT holder, CASE WHEN .* FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id`);
+	const lookups: number[] = [];
+	const taken = Promise.withResolvers<number>();
+	const freed = Promise.withResolvers<void>();
+	let took = false;
+	const take = async (): Promise<void> => {
+		if (took) return;
+		took = true;
+		const connection = await reserve();
+		try {
+			const [row] = (await connection.unsafe(
+				adapter === "postgres" ? "SELECT pg_catalog.pg_backend_pid() AS id" : "SELECT CONNECTION_ID() AS id",
+			)) as Array<{ id: unknown }>;
+			taken.resolve(Number(row?.id));
+			await freed.promise;
+		} finally {
+			await connection.release();
+		}
+	};
+	const seen = (executor: SqlSessionStorageTransaction, claimed: () => void): SqlSessionStorageTransaction => ({
+		unsafe(query, values) {
+			if (lookup.test(query)) lookups.push(performance.now());
+			if (claimRead.test(query) || query.includes("pg_try_advisory_xact_lock(")) claimed();
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		client: {
+			options: client.options,
+			unsafe: (query, values) => seen(client, () => undefined).unsafe(query, values),
+			async transaction(callback) {
+				let claim = false;
+				await client.transaction(transaction =>
+					callback(
+						seen(transaction, () => {
+							claim = true;
+						}),
+					),
+				);
+				if (claim) void take().catch(taken.reject);
+			},
+			end: () => client.end?.() ?? Promise.resolve(),
+			async reserve() {
+				const connection = await reserve();
+				let claim = false;
+				return {
+					unsafe: seen(connection, () => {
+						claim = true;
+					}).unsafe,
+					close: () => connection.close(),
+					async release() {
+						await connection.release();
+						if (claim) void take().catch(taken.reject);
+					},
+				};
+			},
+		},
+		lookups,
+		taken: taken.promise,
+		free: () => freed.resolve(),
+	};
+}
+
 function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
 	return { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease, durable: db.durable };
 }
@@ -830,10 +965,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					`SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = [^;]* FOR SHARE`,
 				);
 				// A beat's packets. On PostgreSQL its one query, which also commits, locks the rows it refreshes `SKIP
-				// LOCKED`; the rows a write held get a second query of their own in the same beat, without `SKIP
-				// LOCKED`, which the beat awaits before it counts any validity. A claim's confirmation is its own
-				// update, with no `COMMIT` in its query. On MySQL and MariaDB a beat is its update, then its read of
-				// the rows it holds. One beat ends before the next begins.
+				// LOCKED`; a row a write held, once it is old enough to wait for, gets a query of its own in the same
+				// beat, without `SKIP LOCKED`, which also commits. The store counts the first query's renewals at once
+				// and a waited row's when its query answers, each from the beat's send; the row ends a round that
+				// skipped a row at its second query. A claim's confirmation is its own update, with no `COMMIT` in its
+				// query. On MySQL and MariaDB a beat is its update, then its read of the rows it holds. One beat ends
+				// before the next begins.
 				const pgBeat = (query: string) => heartbeat.test(query) && /\bCOMMIT\b/.test(query);
 				const opens = (query: string) =>
 					adapter === "postgres" ? pgBeat(query) && /\bSKIP LOCKED\b/.test(query) : heartbeat.test(query);
@@ -947,10 +1084,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							rounds.push(round);
 						}
 						if (packet && carried) {
-							// PostgreSQL: the rows the update renewed, the rows of the holder, and the COMMIT's answer.
+							// PostgreSQL: a first query answers the rows its update renewed, the rows of the holder, and the
+							// COMMIT's answer; a waiting query the rows its update renewed and the COMMIT's answer.
 							const answers = result as unknown as { command?: string }[];
-							packet.rows = answers.at(-3);
-							const renewed = new Set(ids(answers.at(-3)));
+							packet.rows = packet.main ? answers.at(-3) : answers.at(-2);
+							const renewed = new Set(ids(packet.rows));
 							if (round) round.skipped = ids(answers.at(-2)).filter(id => !renewed.has(id)).length;
 							if (answers.at(-1)?.command === "ROLLBACK") carried.failed = true;
 						}
@@ -979,6 +1117,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				});
 				const storage = await db.open({
 					lease,
+					// The row holds a beat's answer, and so its connection, while the early write runs: at the deployed
+					// two the write would fill the pool, which the row counts as its own schedule missed (`poolFilled`),
+					// in every case. Not a case about the pool width.
+					poolMax: 10,
 					wrap: client => {
 						const slotsOf =
 							typeof client.options.max === "number" ? client.options.max : Number.POSITIVE_INFINITY;
@@ -1288,16 +1430,16 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("keeps its claim when its own heartbeat's answer is slow: on PostgreSQL the heartbeat's query commits before its answer comes back; on MySQL the heartbeat runs outside a transaction and holds no lock", async () => {
+		it("keeps its claim when its own heartbeat's answer is slow: on PostgreSQL the heartbeat committed in its one query before the answer left; on MySQL the heartbeat runs outside a transaction and holds no lock", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const lease = { expiryMs: 20_000, heartbeatMs: 500 };
 			const answerDelayMs = 4000;
 			let delaying = false;
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
 			// Each heartbeat reaches the database at once; its answer comes back 4 s later, as on a slow network.
-			// On PostgreSQL the heartbeat is one simple query that ends with its COMMIT, so the row lock is freed
-			// before the 4 s delay. On MySQL the heartbeat is two autocommit statements, so the row lock is freed at
-			// once and the delay is network-only.
+			// On PostgreSQL the heartbeat's one query carries its own COMMIT, so the row lock is gone before the
+			// answer leaves the server, and the delay is network-only. On MySQL the heartbeat is two autocommit statements, so the row
+			// lock is freed at once and the delay is network-only.
 			const slowAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
@@ -1333,7 +1475,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 30_000);
 		it.skipIf(adapter !== "postgres")(
-			"keeps its claim when a heartbeat's client stalls after its update: the update's query commits, so the stall holds no row lock",
+			"holds no lease row lock while its process is stalled: its transaction committed in its one round trip",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const lease = { expiryMs: 20_000, heartbeatMs: 300 };
@@ -1352,8 +1494,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
 
-				// This pauses the store after the heartbeat's query, which sent its COMMIT with the update. Real timers are
-				// necessary: the fence's lock timeout is the behavior under test.
+				// This pauses the process right after the heartbeat's one query, which carried its own COMMIT, so the
+				// lease row's lock is already gone. Real timers: the fence's lock timeout is the behaviour under test.
 				gate.close();
 				await gate.paused();
 				const started = performance.now();
@@ -1377,6 +1519,75 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await storage.drain();
 			},
 			30_000,
+		);
+		it.skipIf(adapter !== "postgres")(
+			"is not ended for idleness however long its process stalls: the beat lands, the claim is held, and a fenced write lands",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const lease = { expiryMs: 20_000, heartbeatMs: 1000 };
+				const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+				let idleEnds = 0;
+				let stalls = 0;
+				let stalling = false;
+				// Each heartbeat's query is followed by a stall far longer than the 500 ms bound the beat used to
+				// set for itself. Its transaction is already committed, so the server has nothing to end.
+				const trace = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					async unsafe(query, values) {
+						let result: SqlSessionStorageResult;
+						try {
+							result = await executor.unsafe(query, values);
+						} catch (err) {
+							if (typeof err === "object" && err !== null && "errno" in err && err.errno === "25P03") {
+								idleEnds++;
+							}
+							throw err;
+						}
+						if (stalling && heartbeat.test(query)) {
+							stalls++;
+							const end = performance.now() + 1500;
+							while (performance.now() < end) {}
+						}
+						return result;
+					},
+				});
+				const storage = await db.open({
+					lease,
+					wrap: client => ({
+						options: client.options,
+						unsafe: trace(client).unsafe,
+						transaction: callback => client.transaction(transaction => callback(trace(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, trace),
+					}),
+				});
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const heartbeatAt = async () =>
+					Number(
+						(await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]))[0]
+							?.heartbeat_at,
+					);
+				const before = await heartbeatAt();
+
+				stalling = true;
+				await until(async () => stalls >= 2 && (await heartbeatAt()) > before, lease.heartbeatMs * 10, {
+					what: "two stalled beats to land",
+				});
+				stalling = false;
+				await storage.writeText(file, transcript(ID, "after the stalled beats"));
+
+				expect({
+					idleEnds,
+					lost: storage.sessionClaimLost?.(ID),
+					beatLanded: (await heartbeatAt()) > before,
+					fencedWriteLanded: (await db.row(file))?.content === transcript(ID, "after the stalled beats"),
+				}).toEqual({ idleEnds: 0, lost: false, beatLanded: true, fencedWriteLanded: true });
+				release?.();
+				await storage.drain();
+			},
+			ROW_GUARD_MS,
 		);
 		it.skipIf(adapter !== "postgres")(
 			"keeps a claim when the server ends a heartbeat's backend and refreshes it on a new backend",
@@ -1469,7 +1680,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 		it.skipIf(adapter !== "postgres")(
-			"sends a heartbeat as one simple query on one connection: opening, read-only check, lock bound, update, held rows, COMMIT",
+			"sends a heartbeat as one message on one connection: the opening, the read-only check, the lock bound, the update, the held read and COMMIT in one simple query",
 			async () => {
 				const proxy = TcpProxy.for(url ?? "");
 				const wire = proxy.recordPostgres();
@@ -1483,9 +1694,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					]);
 					const present = new Set(rows.map(row => String(row.name)));
 					const table = `(?:"[^"]+"\\.)?${db.leaseTable}`;
-					const heartbeat = new RegExp(`UPDATE ${table} SET heartbeat_at = `);
+					const heartbeat = new RegExp(`UPDATE ${table} SET heartbeat_at = .* RETURNING session_id`);
 					const lease = { expiryMs: 20_000, heartbeatMs: 500 };
-					const storage = await db.open({ dsn: proxy.clearUrlFor(url ?? ""), lease });
+					// A recording proxy sees every connection; the deployed two would interleave this beat's
+					// statements with another connection's on the wire. Not a case about the pool width.
+					const storage = await db.open({ dsn: proxy.clearUrlFor(url ?? ""), lease, poolMax: 8 });
 					const file = sessionFile(db);
 					const release = await storage.acquireSessionClaim?.(ID, file);
 					await storage.writeText(file, transcript(ID, "before"));
@@ -1495,6 +1708,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await Bun.sleep(lease.heartbeatMs * 2);
 					release?.();
 					await storage.drain();
+					// The heartbeat's whole transaction is one statement message; nothing of it waits for the client.
 					const afterSetup = wire.statements.slice(beforeCount);
 					const beat = afterSetup.find(s => heartbeat.test(s.sql));
 					if (!beat) throw new Error("no heartbeat UPDATE found on the wire");
@@ -1507,9 +1721,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					);
 					const holder = "'[0-9a-f]{32}'";
 					const held = `SELECT session_id FROM ${table} WHERE holder = ${holder} AND session_id IN \\('${ID}'\\)`;
+					// Nothing of the beat's transaction follows it on its connection: the statement after it there, if
+					// any, opens a transaction of its own. The pool may give the same connection to a later beat.
+					const next = connStmts[connStmts.indexOf(beat) + 1];
 					expect({
 						beat: { protocol: beat.protocol, sql: beat.sql },
-						committedApart: connStmts[connStmts.indexOf(beat) + 1]?.sql === "COMMIT",
+						committedApart: next?.sql === "COMMIT",
+						nextOpensItsOwn: next === undefined || /^BEGIN\b/.test(next.sql),
 					}).toEqual({
 						beat: {
 							protocol: "query",
@@ -1517,13 +1735,19 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 								new RegExp(
 									`^${opening}; ${readOnlyCheck}; ` +
 										"SET LOCAL lock_timeout = 500; " +
-										`UPDATE ${table} SET heartbeat_at = .* WHERE holder = ${holder} AND session_id IN \\(` +
-										`${held} FOR NO KEY UPDATE SKIP LOCKED\\) RETURNING session_id; ${held}; COMMIT$`,
+										`UPDATE ${table} SET heartbeat_at = .* WHERE session_id IN \\(` +
+										`SELECT session_id FROM ${table} WHERE holder = ${holder} AND session_id IN \\('${ID}'\\) ` +
+										`FOR UPDATE SKIP LOCKED\\) AND holder = ${holder} RETURNING session_id; ${held}; COMMIT$`,
 								),
 							),
 						},
 						committedApart: false,
+						nextOpensItsOwn: true,
 					});
+					expect(beat.sql.startsWith(pgOpening("write", present, postgresWriteIdleCapMs(lease)))).toBe(true);
+					expect(beat.sql).toContain("; SET LOCAL lock_timeout = 500; ");
+					expect(beat.sql).not.toContain("SET LOCAL idle_in_transaction_session_timeout = ");
+					expect(beat.sql.endsWith("; COMMIT")).toBe(true);
 				} finally {
 					proxy.stop();
 				}
@@ -2767,6 +2991,1168 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}, 60_000);
 		}
 
+		// A claim's lock wait counts from the claim's start, its read of the session's header included, and the acquire
+		// waits for that read no longer than its wait. On MySQL and MariaDB the claim started its lock-retry clock again
+		// once that read answered, so a read that answered at the end of the wait added the whole wait to the acquire:
+		// here 8 s of refused lock reads after a read that took 9 s. With the clock fixed, the acquire still waited for
+		// the read (a full pool holds it the same way) and refused only after it answered, 9 s in against an 8 s wait.
+		it("refuses an acquire behind a holder stalled inside a write at the end of its wait while its claim's read of the session's header has not answered", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const stalled = await stallHolderInsideAWrite(db, { stale: false, holdMs: 30_000 });
+			const waitMs = 8000;
+			const header = /SELECT 0 AS kind, 0 AS start_offset/;
+			let armed = false;
+			let sentAt: number | undefined;
+			let answeredAt: number | undefined;
+			// The first header read after `armed` answers 9 s late, past the 8 s wait.
+			const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				async unsafe(query, values) {
+					const reading = armed && header.test(query);
+					if (reading) {
+						armed = false;
+						sentAt = performance.now();
+					}
+					const result = await executor.unsafe(query, values);
+					if (reading) {
+						// A real wait: the read's answer comes after the acquire's wall-clock deadline.
+						await Bun.sleep(waitMs + 1000);
+						answeredAt = performance.now();
+					}
+					return result;
+				},
+			});
+			try {
+				const other = await db.open({
+					lease: STILL,
+					wrap: client => ({
+						options: client.options,
+						unsafe: slow(client).unsafe,
+						transaction: callback => client.transaction(transaction => callback(slow(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, slow),
+					}),
+				});
+				armed = true;
+				const started = performance.now();
+				const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+				const ended = performance.now();
+				if (sentAt === undefined) {
+					throw new Error(
+						"UNKNOWN: the claim sent no read of the session's header, so this row says nothing about one",
+					);
+				}
+				console.log(
+					`acquire whose claim's header read answers ${waitMs + 1000} ms in: refused after ${Math.round(ended - started)} ms, ${answeredAt === undefined ? "before" : "after"} that answer`,
+				);
+				expect({
+					taken: taken ?? null,
+					withinWait: ended - started < waitMs + LOCK_SLACK_MS,
+					beforeTheReadAnswered: answeredAt === undefined,
+					holderStillInsideItsWrite: stalled.inside(),
+				}).toEqual({ taken: null, withinWait: true, beforeTheReadAnswered: true, holderStillInsideItsWrite: true });
+			} finally {
+				await stalled.finish();
+			}
+		}, 60_000);
+
+		// The holder lookup after a refused claim is part of the acquire's wait. A claim behind a holder stalled inside
+		// a write runs out the wait in its lock bound; a lock of the lease table queued behind the holder's (PostgreSQL's
+		// ACCESS EXCLUSIVE, MySQL's and MariaDB's LOCK TABLES WRITE) then held the lookup that followed for as long as it
+		// stayed queued, past the wait (8,007 ms against 3 s on PostgreSQL). On MySQL it held the claim too: NOWAIT
+		// refuses a row lock at once, not a wait for the table's metadata lock (8,026 ms against 3 s, MySQL 8.4).
+		for (const queued of [false, true]) {
+			it(`refuses an acquire behind a holder stalled inside a write within its wait, ${queued ? "with" : "without"} a lock of the lease table queued behind the holder`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const postgres = adapter === "postgres";
+				const outside = new SQL(url ?? "", { max: 2 });
+				const waiter = await outside.reserve();
+				const [identity] = (await waiter.unsafe(
+					postgres ? "SELECT pg_catalog.pg_backend_pid() AS pid" : "SELECT CONNECTION_ID() AS pid",
+				)) as Array<{ pid: number }>;
+				// Opened first: the store's open reads the lease table, which the queued lock would hold.
+				const other = await db.open({ lease: STILL });
+				const stalled = await stallHolderInsideAWrite(db, { stale: false, holdMs: 20_000 });
+				let lock: Promise<unknown> = Promise.resolve();
+				// The queued lock is let go 8 s in, so the row ends where a lookup outside the wait would wait for it.
+				let letGo: Timer | undefined;
+				const cancel = () =>
+					postgres
+						? outside.unsafe("SELECT pg_catalog.pg_cancel_backend($1)", [identity?.pid])
+						: outside.unsafe(`KILL QUERY ${Number(identity?.pid)}`);
+				try {
+					if (queued) {
+						if (postgres) {
+							await waiter.unsafe("BEGIN");
+							lock = waiter.unsafe(`LOCK TABLE ${db.leaseTable} IN ACCESS EXCLUSIVE MODE`).catch(error => error);
+						} else {
+							lock = waiter.unsafe(`LOCK TABLES ${db.leaseTable} WRITE`).catch(error => error);
+						}
+						await until(
+							async () =>
+								(
+									await outside.unsafe(
+										postgres
+											? "SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'"
+											: "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ? AND STATE = 'Waiting for table metadata lock'",
+										[identity?.pid],
+									)
+								).length === 1,
+							3000,
+							{ what: "the lock of the lease table to queue behind the holder" },
+						);
+						letGo = setTimeout(() => void cancel().catch(() => undefined), 8000);
+					}
+					const started = performance.now();
+					const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 3000 });
+					const elapsedMs = performance.now() - started;
+					console.log(
+						`acquire behind a stalled holder, lock queued ${queued}: refused after ${Math.round(elapsedMs)} ms`,
+					);
+					expect({
+						taken: taken ?? null,
+						withinWait: elapsedMs < 3000 + LOCK_SLACK_MS,
+						holderStillInsideItsWrite: stalled.inside(),
+					}).toEqual({ taken: null, withinWait: true, holderStillInsideItsWrite: true });
+				} finally {
+					clearTimeout(letGo);
+					if (queued) await cancel().catch(() => undefined);
+					await lock;
+					await waiter.unsafe(postgres ? "ROLLBACK" : "UNLOCK TABLES").catch(() => undefined);
+					await outside.close({ timeout: 0 });
+					await stalled.finish();
+				}
+			}, 60_000);
+		}
+
+		// The acquire's claim waits for a connection of the store's pool inside its wait too, or the second its own round
+		// trips get. Its read of the session's header waited for one past the wait: 455 to 483 ms against 100 ms with the
+		// pool's one connection held for a moment, and here until the connection comes back 8 s in.
+		it("refuses an acquire within its wait while its claim waits for a connection of a full pool", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			let raw: SqlSessionStorageClient | undefined;
+			const store = await db.open({
+				lease: STILL,
+				poolMax: 1,
+				wrap: client => {
+					raw = client;
+					return client;
+				},
+			});
+			const reserve = raw?.reserve?.bind(raw);
+			if (!reserve) throw new Error("UNKNOWN: the store's client has no reserve(), so the row cannot hold its pool");
+			const connection = await reserve();
+			let freed = false;
+			const free = async (): Promise<void> => {
+				if (freed) return;
+				freed = true;
+				await connection.release();
+			};
+			const letGo = setTimeout(() => void free().catch(() => undefined), 8000);
+			try {
+				const waitMs = 100;
+				const started = performance.now();
+				const taken = await store.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+				const elapsedMs = performance.now() - started;
+				console.log(
+					`acquire whose claim waits for a connection of a full pool: answered after ${Math.round(elapsedMs)} ms`,
+				);
+				expect({ taken: taken ?? null, withinWait: elapsedMs < waitMs + LOCK_SLACK_MS }).toEqual({
+					taken: null,
+					withinWait: true,
+				});
+			} finally {
+				clearTimeout(letGo);
+				await free();
+				await store.drain();
+			}
+		}, 30_000);
+
+		// An acquire's claim sends nothing once the acquire's wait is over, or the second its own round trips get, and so
+		// writes no lease row then. When a statement of the claim answered later, the claim still sent the next one and
+		// at last its write, and the acquire took the session: behind PostgreSQL's try of the session's advisory lock or
+		// MySQL's and MariaDB's lock read of the row, at 431 ms against a 150 ms wait; behind PostgreSQL's SET LOCAL
+		// lock_timeout, at 1,501 ms against a 300 ms wait. MySQL's claim runs on a connection of its own, whose START
+		// TRANSACTION can answer late too. Here each answers 1.8 s in against a 300 ms wait.
+		for (const slow of [
+			{
+				what: "lock",
+				only: undefined,
+				name: "writes no lease row after the wait when an acquire's claim's lock answers late",
+			},
+			{
+				what: "lock_timeout setting",
+				only: "postgres",
+				name: "sends no claim statement after the wait when an acquire's claim's lock_timeout setting answers late",
+			},
+			{
+				what: "START TRANSACTION",
+				only: "mysql",
+				name: "sends no claim statement after the wait when an acquire's claim's START TRANSACTION answers late",
+			},
+		] as const) {
+			it.skipIf(slow.only !== undefined && adapter !== slow.only)(
+				slow.name,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const waitMs = 300;
+					// Past the wait and past the second a claim's own round trips get (LEASE_CLAIM_SEND_FLOOR_MS).
+					const lateMs = 1800;
+					const ownMs = 1000;
+					const lock = new RegExp(
+						`pg_try_advisory_xact_lock\\(|^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = \\? FOR UPDATE`,
+					);
+					const write = new RegExp(`^(?:SET STATEMENT .* FOR )?(?:INSERT INTO|UPDATE) \\S*${db.leaseTable}\\b`);
+					const answersLate =
+						slow.what === "lock"
+							? lock
+							: slow.what === "lock_timeout setting"
+								? /^SET LOCAL lock_timeout\b/
+								: /^START TRANSACTION\b/;
+					// When each of the claim's statements (its lock and its write) was sent, from the acquire's start on.
+					const sent: number[] = [];
+					let writes = 0;
+					let armed = false;
+					let delayed = false;
+					const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+						async unsafe(query, values) {
+							if (armed && (lock.test(query) || write.test(query))) sent.push(performance.now());
+							if (armed && write.test(query)) writes++;
+							const result = await executor.unsafe(query, values);
+							if (armed && !delayed && answersLate.test(query)) {
+								delayed = true;
+								await Bun.sleep(lateMs);
+							}
+							return result;
+						},
+					});
+					const store = await db.open({
+						lease: STILL,
+						wrap: client => ({
+							options: client.options,
+							unsafe: late(client).unsafe,
+							transaction: callback => client.transaction(transaction => callback(late(transaction))),
+							end: () => client.end?.() ?? Promise.resolve(),
+							...reserveWrapped(client, late),
+						}),
+					});
+					let taken: (() => void) | null | undefined;
+					try {
+						const started = performance.now();
+						armed = true;
+						taken = await store.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+						const elapsedMs = performance.now() - started;
+						const sentAfter = sent.filter(at => at > started + Math.max(waitMs, ownMs) + 250).length;
+						if (slow.what === "START TRANSACTION" && db.server === "mariadb") {
+							// MariaDB's claim runs in transaction(), which sends no START TRANSACTION of its own, so the
+							// acquire takes the free session.
+							console.log(
+								`MariaDB acquire with no START TRANSACTION of its claim's own: answered after ${Math.round(elapsedMs)} ms`,
+							);
+							expect({ delayed, taken: typeof taken }).toEqual({ delayed: false, taken: "function" });
+							return;
+						}
+						if (!delayed) {
+							throw new Error(
+								`UNKNOWN: the claim sent no ${slow.what} statement, so this row says nothing about one`,
+							);
+						}
+						console.log(
+							`acquire whose claim's ${slow.what} answers ${lateMs} ms late: answered after ${Math.round(elapsedMs)} ms, ${sentAfter} claim statement(s) sent after the wait, ${writes} lease write(s)`,
+						);
+						expect({
+							taken: taken ?? null,
+							withinWait: elapsedMs < waitMs + LOCK_SLACK_MS,
+							sentAfterTheWait: sentAfter,
+							leaseRows: (await db.leases(ID)).length,
+						}).toEqual({ taken: null, withinWait: true, sentAfterTheWait: 0, leaseRows: 0 });
+					} finally {
+						taken?.();
+						await store.drain();
+					}
+				},
+				30_000,
+			);
+		}
+
+		// An acquire that joins a claim this store already has (another caller's, its statement not answered) waits for
+		// that claim's answer no longer than its own wait, or the second a claim of its own would get. The statement was
+		// the other caller's, so the acquire's deadline never reached it: a 100 ms acquire answered held at 462 ms, and
+		// here when the claim answered 8 s in. When that caller let the claim go first, the refused acquire's release
+		// was the last and waited for the claim's answer: refused at 1,981 ms, and here 8 s in. The release goes on
+		// after the refusal, and drain() waits for it to delete a row the claim took.
+		for (const letsGo of [false, true]) {
+			it(`refuses an acquire within its wait while it joins a claim of the store's that has not answered${letsGo ? ", after the caller that started the claim let it go" : ""}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = sessionFile(db);
+				const lock = new RegExp(
+					`pg_try_advisory_xact_lock\\(|^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = \\? FOR UPDATE`,
+				);
+				const reached = Promise.withResolvers<void>();
+				const gate = Promise.withResolvers<void>();
+				let heldUp = false;
+				const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					async unsafe(query, values) {
+						const result = await executor.unsafe(query, values);
+						if (!heldUp && lock.test(query)) {
+							heldUp = true;
+							reached.resolve();
+							await gate.promise;
+						}
+						return result;
+					},
+				});
+				const store = await db.open({
+					lease: STILL,
+					wrap: client => ({
+						options: client.options,
+						unsafe: slow(client).unsafe,
+						transaction: callback => client.transaction(transaction => callback(slow(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, slow),
+					}),
+				});
+				// The first claim's lock answers 8 s in.
+				const letGo = setTimeout(() => gate.resolve(), 8000);
+				let first: (() => void) | null | undefined;
+				let taken: (() => void) | null | undefined;
+				try {
+					first = store.claimSession?.(ID, file);
+					if (!first) throw new Error("UNKNOWN: the store claims no session");
+					if ((await Promise.race([reached.promise.then(() => "reached"), Bun.sleep(5000)])) !== "reached") {
+						throw new Error(
+							"UNKNOWN: the first claim sent no lock statement, so this row says nothing about one",
+						);
+					}
+					const waitMs = 100;
+					const started = performance.now();
+					const acquiring = store.acquireSessionClaim?.(ID, file, { waitMs });
+					if (letsGo) {
+						await Bun.sleep(50);
+						first();
+						first = undefined;
+					}
+					taken = await acquiring;
+					const elapsedMs = performance.now() - started;
+					const held = typeof taken === "function";
+					console.log(
+						`acquire that joins an unanswered claim${letsGo ? " its caller let go" : ""}: answered after ${Math.round(elapsedMs)} ms`,
+					);
+					// The claim answers now, and the store's last release deletes a row it took.
+					gate.resolve();
+					taken?.();
+					taken = undefined;
+					first?.();
+					first = undefined;
+					await store.drain();
+					expect({
+						held,
+						withinWait: elapsedMs < waitMs + LOCK_SLACK_MS,
+						leaseRows: (await db.leases(ID)).length,
+					}).toEqual({ held: false, withinWait: true, leaseRows: 0 });
+				} finally {
+					clearTimeout(letGo);
+					gate.resolve();
+					taken?.();
+					first?.();
+					await store.drain();
+				}
+			}, 30_000);
+		}
+
+		// A claim's NOWAIT lock read that another transaction's row lock refused is tried again, and a try that starts
+		// after the claim's sends are over (its connection or its transaction's start came late) ends as the refusal
+		// before it, so the caller still hears of the lock contention. Without that, the acquire refused as a plain cut
+		// and onLockedOut stayed silent. Here the try after the refusal starts 1.5 s in, past the wait and the second a
+		// claim's own round trips get; a lock of another holder's row stands the whole time.
+		it.skipIf(adapter !== "mysql")(
+			"reports lock contention when an acquire's retry of its refused lock read starts after its wait",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = sessionFile(db);
+				const holderStore = await db.open({ lease: STILL });
+				const held = await holderStore.acquireSessionClaim?.(ID, file);
+				if (typeof held !== "function") throw new Error("UNKNOWN: the other store could not hold the session");
+				const lock = new RegExp(
+					`^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = \\? FOR UPDATE`,
+				);
+				const retryLateMs = 1500;
+				let armed = false;
+				let refused = false;
+				let retriedLate = false;
+				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					async unsafe(query, values) {
+						try {
+							return await executor.unsafe(query, values);
+						} catch (err) {
+							if (armed && lock.test(query)) refused = true;
+							throw err;
+						}
+					},
+				});
+				// The try after the refusal starts late: on MySQL its reserved connection comes late, on MariaDB the
+				// work of its transaction starts late.
+				const startsLate = async (): Promise<void> => {
+					if (!armed || !refused || retriedLate) return;
+					retriedLate = true;
+					await Bun.sleep(retryLateMs);
+				};
+				const store = await db.open({
+					lease: STILL,
+					wrap: client => {
+						const reserving = reserveWrapped(client, late).reserve;
+						return {
+							options: client.options,
+							unsafe: late(client).unsafe,
+							transaction: callback =>
+								client.transaction(async transaction => {
+									await startsLate();
+									return callback(late(transaction));
+								}),
+							end: () => client.end?.() ?? Promise.resolve(),
+							...(reserving
+								? {
+										reserve: async () => {
+											await startsLate();
+											return reserving();
+										},
+									}
+								: {}),
+						};
+					},
+				});
+				const unlock = await db.lockLeaseRow(ID);
+				let taken: (() => void) | null | undefined;
+				try {
+					let lockedOut = false;
+					const waitMs = 150;
+					armed = true;
+					const started = performance.now();
+					taken = await store.acquireSessionClaim?.(ID, file, {
+						waitMs,
+						onLockedOut: () => {
+							lockedOut = true;
+						},
+					});
+					const elapsedMs = performance.now() - started;
+					if (!retriedLate) {
+						throw new Error(
+							"UNKNOWN: the claim tried its refused lock read no second time, so this row says nothing",
+						);
+					}
+					console.log(
+						`acquire whose retry of a refused lock read starts ${retryLateMs} ms in: answered after ${Math.round(elapsedMs)} ms, locked out ${lockedOut}`,
+					);
+					expect({
+						taken: taken ?? null,
+						withinWait: elapsedMs < waitMs + LOCK_SLACK_MS,
+						lockedOut,
+					}).toEqual({ taken: null, withinWait: true, lockedOut: true });
+				} finally {
+					await unlock();
+					taken?.();
+					held();
+					await store.drain();
+					await holderStore.drain();
+				}
+			},
+			30_000,
+		);
+
+		// A holder lookup that the deadline cut gives its connection up at once. An answer the network or the server held
+		// back kept the store's only connection from its pool past the wait: on MariaDB still 400 ms after a 500 ms wait,
+		// and here until the answer came 8 s in. PostgreSQL's lookup runs in `#postgres`, a stated limit.
+		it.skipIf(adapter !== "mysql")(
+			"gives the pool its connection back at the end of the wait while the holder lookup's answer is held back",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+				const lookup = new RegExp(`host, pid, CASE WHEN .* FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id`);
+				const gate = Promise.withResolvers<void>();
+				let withheld = false;
+				const holdBack = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					async unsafe(query, values) {
+						const result = await executor.unsafe(query, values);
+						if (!withheld && lookup.test(query)) {
+							withheld = true;
+							await gate.promise;
+						}
+						return result;
+					},
+				});
+				let raw: SqlSessionStorageClient | undefined;
+				const other = await db.open({
+					lease: STILL,
+					poolMax: 1,
+					wrap: client => {
+						raw = client;
+						return {
+							options: client.options,
+							unsafe: holdBack(client).unsafe,
+							transaction: callback => client.transaction(transaction => callback(holdBack(transaction))),
+							end: () => client.end?.() ?? Promise.resolve(),
+							...reserveWrapped(client, holdBack),
+						};
+					},
+				});
+				if (!raw) throw new Error("UNKNOWN: the store's client was not wrapped");
+				// The lookup's answer reaches the store 8 s in.
+				const letGo = setTimeout(() => gate.resolve(), 8000);
+				try {
+					const waitMs = 500;
+					const started = performance.now();
+					const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+					if (!withheld) {
+						throw new Error("UNKNOWN: the acquire sent no holder lookup, so this row says nothing about one");
+					}
+					// The pool's one connection serves the next statement.
+					await raw.unsafe("SELECT 1 AS one");
+					const servedMs = performance.now() - started;
+					console.log(`pool after a lookup whose answer is held back: served ${Math.round(servedMs)} ms in`);
+					expect({ taken: taken ?? null, servedWithinWait: servedMs < waitMs + LOCK_SLACK_MS }).toEqual({
+						taken: null,
+						servedWithinWait: true,
+					});
+				} finally {
+					clearTimeout(letGo);
+					gate.resolve();
+					release?.();
+					await holder.drain();
+				}
+			},
+			30_000,
+		);
+
+		// A holder lookup sends nothing once the wait is over: the store reads the deadline again after the answer to
+		// the statement that sets the lookup's bound (PostgreSQL's set_config, MySQL's and MariaDB's SET SESSION). A
+		// late answer to that statement sent the lookup after the wait.
+		it("sends no holder lookup after the wait when the statement that bounds the lookup answers late", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+			const waitMs = 1000;
+			const lookup = new RegExp(`host, pid, CASE WHEN .* FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id`);
+			const bound = /set_config\('statement_timeout'|^SET SESSION max_(?:execution|statement)_time/;
+			const lookups: number[] = [];
+			let delayed = false;
+			const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				async unsafe(query, values) {
+					if (lookup.test(query)) lookups.push(performance.now());
+					const result = await executor.unsafe(query, values);
+					// The lookup's bound is a time left (positive); a claim's SET keeps the session's own run limit (0).
+					if (!delayed && bound.test(query) && Number(values?.[0]) > 0) {
+						delayed = true;
+						await Bun.sleep(waitMs + 300);
+					}
+					return result;
+				},
+			});
+			try {
+				const other = await db.open({
+					lease: STILL,
+					wrap: client => ({
+						options: client.options,
+						unsafe: late(client).unsafe,
+						transaction: callback => client.transaction(transaction => callback(late(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, late),
+					}),
+				});
+				const started = performance.now();
+				const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+				const elapsedMs = performance.now() - started;
+				if (!delayed) {
+					throw new Error(
+						"UNKNOWN: the acquire set no bound for a holder lookup, so this row says nothing about one",
+					);
+				}
+				// The late answer may come after the acquire answered: a lookup it lets go out comes soon after.
+				await Bun.sleep(Math.max(0, 2 * waitMs + 1000 - (performance.now() - started)));
+				await other.drain();
+				const after = lookups.filter(sentAt => sentAt > started + waitMs).length;
+				console.log(
+					`acquire whose lookup's bound answers ${waitMs + 300} ms late: answered after ${Math.round(elapsedMs)} ms, ${after} lookup(s) sent after the wait`,
+				);
+				expect({
+					taken: taken ?? null,
+					withinWait: elapsedMs < waitMs + LOCK_SLACK_MS,
+					lookupsAfterTheWait: after,
+				}).toEqual({ taken: null, withinWait: true, lookupsAfterTheWait: 0 });
+			} finally {
+				release?.();
+				await holder.drain();
+			}
+		}, 30_000);
+
+		// A lookup's session bounds are set back to the values the session had, not to the server's defaults, and a
+		// client without reserve() sets none: the pool's connection keeps the run limit its owner set (875 ms; MariaDB
+		// 0.875 s). The lookup set it back to DEFAULT (0), and without reserve() a set-back that failed left the
+		// lookup's own bound on the pool's connection.
+		for (const reserving of [true, false]) {
+			it.skipIf(adapter !== "mysql")(
+				`keeps the run limit a pooled connection had across an acquire's holder lookup, ${reserving ? "on a reserved connection" : "on a client without reserve()"}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const holder = await db.open({ lease: STILL });
+					const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+					// A statement that sets a bound back to the server's default fails.
+					const failingDefault = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+						async unsafe(query, values) {
+							if (query.trim().endsWith("= DEFAULT")) throw new Error("the set-back to DEFAULT failed");
+							return executor.unsafe(query, values);
+						},
+					});
+					let raw: SqlSessionStorageClient | undefined;
+					const other = await db.open({
+						lease: STILL,
+						poolMax: 1,
+						wrap: client => {
+							raw = client;
+							if (reserving) return client;
+							return {
+								options: client.options,
+								unsafe: failingDefault(client).unsafe,
+								transaction: callback =>
+									client.transaction(transaction => callback(failingDefault(transaction))),
+								end: () => client.end?.() ?? Promise.resolve(),
+							};
+						},
+					});
+					if (!raw) throw new Error("UNKNOWN: the store's client was not wrapped");
+					const limit = db.server === "mariadb" ? "max_statement_time" : "max_execution_time";
+					const set = db.server === "mariadb" ? 0.875 : 875;
+					try {
+						await raw.unsafe(`SET SESSION ${limit} = ${set}`);
+						const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 500 });
+						const [row] = (await raw.unsafe(`SELECT @@SESSION.${limit} AS run_limit`)) as Array<{
+							run_limit: unknown;
+						}>;
+						expect({ taken: taken ?? null, runLimit: Number(row?.run_limit) }).toEqual({
+							taken: null,
+							runLimit: set,
+						});
+					} finally {
+						release?.();
+						await holder.drain();
+					}
+				},
+				30_000,
+			);
+		}
+
+		// A claim another caller of this store shares stays unanswered, not lost, when a refused acquire's wait cuts its
+		// statement. Behind a lock of the lease table, the claim's read of the store's own lease row (the lookup after a
+		// lock wait that ran out) ended at the acquire's wait, and the acquire marked the shared claim lost.
+		it("keeps a claim another caller of the store shares when an acquire's wait cuts the claim's read of the store's own lease row", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const postgres = adapter === "postgres";
+			const file = sessionFile(db);
+			const store = await db.open({ lease: STILL });
+			const first = await store.acquireSessionClaim?.(ID, file);
+			if (!first) throw new Error("UNKNOWN: the store took no claim, so this row says nothing about one");
+			const [row] = await db.sql(
+				`SELECT session_id, holder, host, pid, acquired_at, heartbeat_at FROM ${db.leaseTable}`,
+			);
+			first();
+			await store.drain();
+			if (!row || (await db.leases(ID)).length !== 0) {
+				throw new Error(
+					"UNKNOWN: the store's release left its lease row, so this row says nothing about one put back",
+				);
+			}
+			// The store's own row is back, as a release that never ran leaves it.
+			await db.sql(
+				`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) VALUES (@1, @2, @3, @4, @5, @6)`,
+				Object.values(row),
+			);
+			const outside = new SQL(url ?? "", { max: 1 });
+			const locker = await outside.reserve();
+			let locked = false;
+			const unlock = async (): Promise<void> => {
+				if (!locked) return;
+				locked = false;
+				await locker.unsafe(postgres ? "ROLLBACK" : "UNLOCK TABLES");
+			};
+			let letGo: Timer | undefined;
+			let sibling: (() => void) | null | undefined;
+			try {
+				if (postgres) {
+					await locker.unsafe("BEGIN");
+					await locker.unsafe(`LOCK TABLE ${db.leaseTable} IN ACCESS EXCLUSIVE MODE`);
+				} else {
+					await locker.unsafe(`LOCK TABLES ${db.leaseTable} WRITE`);
+				}
+				locked = true;
+				letGo = setTimeout(() => void unlock().catch(() => undefined), 8000);
+				let lockedOut = false;
+				let sharedLost = false;
+				const waitMs = 150;
+				const started = performance.now();
+				const acquiring = store.acquireSessionClaim?.(ID, file, {
+					waitMs,
+					onLockedOut: () => {
+						lockedOut = true;
+					},
+				});
+				sibling = store.claimSession?.(ID, file, {
+					onLost: () => {
+						sharedLost = true;
+					},
+				});
+				if (!acquiring || !sibling) throw new Error("UNKNOWN: the acquire's claim was not shared");
+				const taken = await acquiring;
+				const elapsedMs = performance.now() - started;
+				const lostAtTheAnswer = sharedLost;
+				await unlock();
+				console.log(
+					`acquire behind a lock of the lease table, its claim shared: answered after ${Math.round(elapsedMs)} ms, locked out ${lockedOut}`,
+				);
+				// The lock held the session for the whole wait: the caller hears that the refusal was lock contention.
+				expect({
+					taken: taken ?? null,
+					withinWait: elapsedMs < waitMs + LOCK_SLACK_MS,
+					lockedOut,
+					sharedLost: lostAtTheAnswer,
+				}).toEqual({ taken: null, withinWait: true, lockedOut: true, sharedLost: false });
+			} finally {
+				clearTimeout(letGo);
+				await unlock().catch(() => undefined);
+				sibling?.();
+				await store.drain().catch(() => undefined);
+				await locker.release();
+				await outside.close({ timeout: 0 });
+			}
+		}, 30_000);
+
+		// A lookup that starts while DDL holds the lease table's exclusive metadata lock (a RENAME TABLE of it and of a
+		// table another session locked) waits in its preparation, where no bound of the statement's own applies: MySQL's
+		// max_execution_time counts from its execution, and an optimizer hint's lock_wait_timeout applies after its
+		// preparation. The lookup sets the session's lock_wait_timeout before it is sent; it waited behind the RENAME
+		// until the RENAME was ended 8 s in, against a 3 s wait.
+		it.skipIf(adapter !== "mysql")(
+			"refuses an acquire within its wait while its holder lookup waits behind DDL that holds the lease table",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+				let paused: PausedLookup | undefined;
+				const other = await db.open({
+					lease: STILL,
+					poolMax: 1,
+					wrap: client => {
+						paused = pausedLookup(client, db.leaseTable);
+						return paused.client;
+					},
+				});
+				if (!paused) throw new Error("UNKNOWN: the store's client was not wrapped");
+				const outside = new SQL(url ?? "", { max: 3 });
+				const keeper = await outside.reserve();
+				const ddl = await outside.reserve();
+				const [session] = (await ddl.unsafe("SELECT CONNECTION_ID() AS id")) as Array<{ id: unknown }>;
+				const ddlId = Number(session?.id);
+				const blocker = `z_${db.leaseTable}`;
+				const renamed = `a_${db.leaseTable}`;
+				const blockerRenamed = `zz_${db.leaseTable}`;
+				let renaming: Promise<unknown> | undefined;
+				const endRename = async (): Promise<void> => {
+					if (!renaming) return;
+					const ending = renaming;
+					renaming = undefined;
+					await outside.unsafe(`KILL QUERY ${ddlId}`);
+					await ending;
+				};
+				let letGo: Timer | undefined;
+				try {
+					await outside.unsafe(`CREATE TABLE ${blocker} (n INTEGER)`);
+					await keeper.unsafe(`LOCK TABLES ${blocker} WRITE`);
+					const started = performance.now();
+					const acquiring = other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 3000 });
+					if (!acquiring) throw new Error("UNKNOWN: the store claims no session");
+					if (
+						(await Promise.race([paused.reached.then(() => "paused"), acquiring.then(() => "ended")])) !==
+						"paused"
+					) {
+						throw new Error(
+							"UNKNOWN: the acquire ended before its holder lookup, so this row says nothing about it",
+						);
+					}
+					// The RENAME takes the lease table's exclusive metadata lock, then waits for the locked table's.
+					renaming = ddl
+						.unsafe(`RENAME TABLE ${db.leaseTable} TO ${renamed}, ${blocker} TO ${blockerRenamed}`)
+						.then(
+							() => undefined,
+							(err: unknown) => err,
+						);
+					await until(
+						async () =>
+							(
+								await outside.unsafe(
+									"SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ? AND STATE LIKE '%metadata lock%'",
+									[ddlId],
+								)
+							).length === 1,
+						2000,
+						{ what: "the RENAME to hold the lease table and wait for the locked table" },
+					);
+					letGo = setTimeout(
+						() => void endRename().catch(() => undefined),
+						Math.max(0, 8000 - (performance.now() - started)),
+					);
+					paused.go();
+					// The lookup is seen waiting behind the RENAME: else this row says nothing about a lookup that waits.
+					await until(
+						async () =>
+							(
+								await outside.unsafe(
+									"SELECT 1 FROM information_schema.PROCESSLIST WHERE STATE LIKE '%metadata lock%' AND INFO LIKE '%host, pid, CASE WHEN%'",
+								)
+							).length === 1,
+						2000,
+						{ what: "the holder lookup to wait behind the RENAME" },
+					);
+					const taken = await acquiring;
+					const elapsedMs = performance.now() - started;
+					console.log(`acquire whose holder lookup waits behind DDL: answered after ${Math.round(elapsedMs)} ms`);
+					expect({ taken: taken ?? null, withinWait: elapsedMs < 3000 + LOCK_SLACK_MS }).toEqual({
+						taken: null,
+						withinWait: true,
+					});
+				} finally {
+					clearTimeout(letGo);
+					paused.go();
+					await endRename().catch(() => undefined);
+					await keeper.unsafe("UNLOCK TABLES").catch(() => undefined);
+					await outside
+						.unsafe(`DROP TABLE IF EXISTS ${blocker}, ${renamed}, ${blockerRenamed}`)
+						.catch(() => undefined);
+					await ddl.release();
+					await keeper.release();
+					await outside.close({ timeout: 0 });
+					release?.();
+					await holder.drain();
+				}
+			},
+			60_000,
+		);
+
+		// A lookup that starts with time left and then waits for a lock on the lease table: the server ends it when the
+		// wait runs out (PostgreSQL's statement_timeout, MySQL's max_execution_time, MariaDB's max_statement_time).
+		it("refuses an acquire within its wait while its holder lookup waits for a lock on the lease table", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const postgres = adapter === "postgres";
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+			let paused: PausedLookup | undefined;
+			const other = await db.open({
+				lease: STILL,
+				wrap: client => {
+					paused = pausedLookup(client, db.leaseTable);
+					return paused.client;
+				},
+			});
+			if (!paused) throw new Error("UNKNOWN: the store's client was not wrapped");
+			const outside = new SQL(url ?? "", { max: 2 });
+			const locker = await outside.reserve();
+			let locked = false;
+			const unlock = async (): Promise<void> => {
+				if (!locked) return;
+				locked = false;
+				await locker.unsafe(postgres ? "ROLLBACK" : "UNLOCK TABLES");
+			};
+			// The lock is let go 8 s in, so the row ends where a lookup outside the wait would wait for it.
+			let letGo: Timer | undefined;
+			try {
+				const started = performance.now();
+				const acquiring = other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 3000 });
+				if (!acquiring) throw new Error("UNKNOWN: the store claims no session");
+				if (
+					(await Promise.race([paused.reached.then(() => "paused"), acquiring.then(() => "ended")])) !== "paused"
+				) {
+					throw new Error(
+						"UNKNOWN: the acquire ended before its holder lookup, so this row says nothing about it",
+					);
+				}
+				if (postgres) {
+					await locker.unsafe("BEGIN");
+					await locker.unsafe(`LOCK TABLE ${db.leaseTable} IN ACCESS EXCLUSIVE MODE`);
+				} else {
+					await locker.unsafe(`LOCK TABLES ${db.leaseTable} WRITE`);
+				}
+				locked = true;
+				letGo = setTimeout(
+					() => void unlock().catch(() => undefined),
+					Math.max(0, 8000 - (performance.now() - started)),
+				);
+				paused.go();
+				// The lookup is seen waiting for the lock: else this row says nothing about a lookup that waits.
+				await until(
+					async () =>
+						(postgres
+							? await outside.unsafe(
+									"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%host, pid, CASE WHEN%'",
+								)
+							: await outside.unsafe(
+									"SELECT 1 FROM information_schema.PROCESSLIST WHERE STATE LIKE '%metadata lock%' AND INFO LIKE '%host, pid, CASE WHEN%'",
+								)
+						).length === 1,
+					2000,
+					{ what: "the holder lookup to wait for the lock on the lease table" },
+				);
+				const taken = await acquiring;
+				const elapsedMs = performance.now() - started;
+				console.log(`acquire whose holder lookup waits for a lock: refused after ${Math.round(elapsedMs)} ms`);
+				expect({ taken: taken ?? null, withinWait: elapsedMs < 3000 + LOCK_SLACK_MS }).toEqual({
+					taken: null,
+					withinWait: true,
+				});
+			} finally {
+				clearTimeout(letGo);
+				paused.go();
+				await unlock().catch(() => undefined);
+				await outside.close({ timeout: 0 });
+				release?.();
+				await holder.drain();
+			}
+		}, 60_000);
+
+		// The wait for a connection of the store's pool is part of the acquire's wait too, and a connection that comes
+		// after it goes back to the pool, nothing sent on it. With the pool's one connection held 2.4 s from the
+		// refused claim, and a 1 s wait, the lookup's bound was counted from after that wait: PostgreSQL sent the lookup
+		// at 2,408 ms and answered at 2,409 ms, MySQL and MariaDB answered at 2,403 ms.
+		for (const past of [false, true]) {
+			it(`refuses an acquire within its wait while its holder lookup waits for the store's one pool connection, ${past ? "held past" : "given back inside"} the wait`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+				if (!release) throw new Error("UNKNOWN: the holder did not take the session");
+				let pool: PoolTakenAfterRefusal | undefined;
+				const other = await db.open({
+					lease: STILL,
+					poolMax: 1,
+					wrap: client => {
+						pool = poolTakenAfterRefusal(client, db.leaseTable, adapter);
+						return pool.client;
+					},
+				});
+				if (!pool) throw new Error("UNKNOWN: the store's client was not wrapped");
+				const waitMs = 1000;
+				try {
+					const started = performance.now();
+					let answeredAt = 0;
+					const acquiring = other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+					if (!acquiring) throw new Error("UNKNOWN: the store claims no session");
+					const answered = acquiring.then(taken => {
+						answeredAt = performance.now();
+						return taken;
+					});
+					if (
+						(await Promise.race([pool.taken.then(() => "taken"), Bun.sleep(850).then(() => "not")])) !== "taken"
+					) {
+						throw new Error(
+							"UNKNOWN: no claim ended with the pool's connection taken, so this row says nothing about a lookup that waits for it",
+						);
+					}
+					await Bun.sleep(past ? 2400 : 25);
+					pool.free();
+					const taken = await answered;
+					taken?.();
+					// A lookup sent late, after the answer, is still seen.
+					await Bun.sleep(150);
+					const elapsedMs = answeredAt - started;
+					const sentMs = pool.lookups.map(at => Math.round(at - started));
+					console.log(
+						`acquire whose holder lookup waits for the pool, ${past ? "held past" : "given back inside"} its wait: refused after ${Math.round(elapsedMs)} ms; lookups sent at ${JSON.stringify(sentMs)} ms`,
+					);
+					if (!past && sentMs.length === 0) {
+						throw new Error("UNKNOWN: the pool was given back inside the wait and no holder lookup was sent");
+					}
+					// Given back inside the wait, the lookup finds the holder and the acquire claims once more when the
+					// wait ends, a round of statements that no lock wait bounds: on a busy node that round took 1.9 s
+					// (refused at 2,949 ms, the lookup sent at 30 ms), so that case has the file's lock slack. Held past
+					// the wait, nothing is sent after it.
+					expect({
+						taken: taken ?? null,
+						withinWait: elapsedMs < waitMs + (past ? 750 : LOCK_SLACK_MS),
+						sentPastWait: sentMs.some(at => at > waitMs + 750),
+					}).toEqual({ taken: null, withinWait: true, sentPastWait: false });
+				} finally {
+					pool.free();
+					release();
+					await holder.drain();
+				}
+			}, 30_000);
+		}
+
+		// The same, the lease table locked as the pool's connection comes back 2 s into a 3 s wait: the lookup then
+		// waits for the lock, and the server ends it when what was left of the wait runs out. With the bound counted
+		// from before the wait for the pool, MySQL answered at 5,005 ms and MariaDB at 5,002 ms.
+		it("refuses an acquire within its wait while its holder lookup waits for the store's one pool connection, then for a lock on the lease table", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const postgres = adapter === "postgres";
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+			if (!release) throw new Error("UNKNOWN: the holder did not take the session");
+			let pool: PoolTakenAfterRefusal | undefined;
+			const other = await db.open({
+				lease: STILL,
+				poolMax: 1,
+				wrap: client => {
+					pool = poolTakenAfterRefusal(client, db.leaseTable, adapter);
+					return pool.client;
+				},
+			});
+			if (!pool) throw new Error("UNKNOWN: the store's client was not wrapped");
+			const outside = new SQL(url ?? "", { max: 2 });
+			const locker = await outside.reserve();
+			let locked = false;
+			const unlock = async (): Promise<void> => {
+				if (!locked) return;
+				locked = false;
+				await locker.unsafe(postgres ? "ROLLBACK" : "UNLOCK TABLES");
+			};
+			// The lock is let go 9 s in, so the row ends where a lookup bounded from before the pool's wait would end.
+			let letGo: Timer | undefined;
+			try {
+				const started = performance.now();
+				const acquiring = other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 3000 });
+				if (!acquiring) throw new Error("UNKNOWN: the store claims no session");
+				if ((await Promise.race([pool.taken.then(() => "taken"), acquiring.then(() => "ended")])) !== "taken") {
+					throw new Error("UNKNOWN: the acquire ended before the pool's connection was taken");
+				}
+				if (postgres) {
+					await locker.unsafe("BEGIN");
+					await locker.unsafe(`LOCK TABLE ${db.leaseTable} IN ACCESS EXCLUSIVE MODE`);
+				} else {
+					await locker.unsafe(`LOCK TABLES ${db.leaseTable} WRITE`);
+				}
+				locked = true;
+				letGo = setTimeout(
+					() => void unlock().catch(() => undefined),
+					Math.max(0, 9000 - (performance.now() - started)),
+				);
+				await Bun.sleep(Math.max(0, 2000 - (performance.now() - started)));
+				pool.free();
+				// The lookup is seen waiting for the lock: else this row says nothing about a lookup that waits.
+				const waited = await until(
+					async () =>
+						(postgres
+							? await outside.unsafe(
+									"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%host, pid, CASE WHEN%'",
+								)
+							: await outside.unsafe(
+									"SELECT 1 FROM information_schema.PROCESSLIST WHERE STATE LIKE '%metadata lock%' AND INFO LIKE '%host, pid, CASE WHEN%'",
+								)
+						).length === 1,
+					2000,
+					{ what: "the holder lookup to wait for the lock on the lease table", pollMs: 10 },
+				).then(
+					() => true,
+					() => false,
+				);
+				const taken = await acquiring;
+				const elapsedMs = performance.now() - started;
+				console.log(
+					`acquire whose holder lookup waits for the pool, then for a lock: refused after ${Math.round(elapsedMs)} ms; lookup seen waiting for the lock: ${waited}`,
+				);
+				if (!waited)
+					throw new Error("UNKNOWN: the holder lookup was never seen waiting for the lock on the lease table");
+				expect({ taken: taken ?? null, withinWait: elapsedMs < 3000 + 750 }).toEqual({
+					taken: null,
+					withinWait: true,
+				});
+			} finally {
+				clearTimeout(letGo);
+				pool.free();
+				await unlock().catch(() => undefined);
+				await outside.close({ timeout: 0 });
+				release();
+				await holder.drain();
+			}
+		}, 60_000);
+
+		// Each holder lookup sends its bound as a value, on one text. A server keeps a prepared statement for each text
+		// a connection sent, as long as the connection lives, and `max_prepared_stmt_count` counts every connection's:
+		// with the bound in the text, 41 lookups of 41 texts took the server's count from 5 to 48.
+		it.skipIf(adapter !== "mysql")(
+			"keeps the server's prepared statements flat over holder lookups with different time left",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+				if (!release) throw new Error("UNKNOWN: the holder did not take the session");
+				const lookup = new RegExp(`host, pid, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id`);
+				let lookups = 0;
+				const counted = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					unsafe(query, values) {
+						if (lookup.test(query)) lookups++;
+						return executor.unsafe(query, values);
+					},
+				});
+				const other = await db.open({
+					lease: STILL,
+					poolMax: 1,
+					wrap: client => ({
+						options: client.options,
+						unsafe: (query, values) => counted(client).unsafe(query, values),
+						transaction: callback => client.transaction(transaction => callback(counted(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, counted),
+					}),
+				});
+				const outside = new SQL(url ?? "", { max: 1 });
+				const count = async (): Promise<number> =>
+					Number(
+						(
+							(await outside.unsafe("SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'")) as Array<{
+								Value: unknown;
+							}>
+						)[0]?.Value,
+					);
+				try {
+					// One acquire first, so each text the claim and the lookup send is prepared once before the count.
+					if (await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 300 })) {
+						throw new Error("UNKNOWN: an acquire took a session another store holds");
+					}
+					lookups = 0;
+					const before = await count();
+					for (let i = 0; i < 40; i++) {
+						if (await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 40 + 17 * i })) {
+							throw new Error("UNKNOWN: an acquire took a session another store holds");
+						}
+					}
+					const after = await count();
+					// The controls, on a connection of their own: 40 texts add about 40, one text sent 40 times about 1.
+					const probe = new SQL(url ?? "", { max: 1 });
+					let texts = 0;
+					let oneText = 0;
+					try {
+						const p0 = await count();
+						for (let i = 0; i < 40; i++) await probe.unsafe(`SELECT /* t${5000 + i} */ ? AS x`, [i]);
+						const p1 = await count();
+						for (let i = 0; i < 40; i++) await probe.unsafe("SELECT ? AS y", [i]);
+						texts = p1 - p0;
+						oneText = (await count()) - p1;
+					} finally {
+						await probe.close({ timeout: 0 });
+					}
+					console.log(
+						`prepared statements over ${lookups} holder lookups: ${before} -> ${after}; 40 texts added ${texts}, one text 40 times added ${oneText}`,
+					);
+					if (texts < 35)
+						throw new Error(`UNKNOWN: 40 texts on one connection moved the server's count by ${texts}`);
+					if (oneText > 2)
+						throw new Error(`UNKNOWN: one text sent 40 times moved the server's count by ${oneText}`);
+					if (lookups < 20) throw new Error(`UNKNOWN: the 40 acquires sent only ${lookups} holder lookups`);
+					expect({ added: after - before <= 2 }).toEqual({ added: true });
+				} finally {
+					await outside.close({ timeout: 0 });
+					release();
+					await holder.drain();
+				}
+			},
+			120_000,
+		);
+
 		it("keeps an open's 35 s wait behind a holder stalled inside a write", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const stalled = await stallHolderInsideAWrite(db, {
@@ -2936,7 +4322,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			);
 		}
 
-		it("bounds a claim behind a stalled write from a store that holds no claim by its wait, except on MySQL, which bounds no INSERT", async () => {
+		// MySQL lets no statement bound its INSERT's lock wait (SET_VAR refuses innodb_lock_wait_timeout); an acquire's
+		// claim sets it on a connection it holds alone. At ffc66337 the claim's insert waited for the write's gap lock,
+		// past the wait, and then claimed.
+		it("bounds a claim behind a stalled write from a store that holds no claim by its wait", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const holdMs = 10_000;
 			const waitMs = 3000;
@@ -2970,22 +4359,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				answeredWithinWait: answeredAt - stalledAt < waitMs + LOCK_SLACK_MS,
 				answeredAfterTheWriteWasLetGo: answeredAt >= letGoAt,
 			};
-			if (db.server === "mysql") {
-				// MySQL has no statement-scoped bound for an INSERT's lock wait: the
-				// claim's insert waits for the write's gap lock, then claims.
-				expect(outcome).toEqual({
-					held: "function",
-					answeredWithinWait: false,
-					answeredAfterTheWriteWasLetGo: true,
-				});
-			} else {
-				// Refused once the wait ends, the session held by the other process.
-				expect(outcome).toEqual({
-					held: "refused",
-					answeredWithinWait: true,
-					answeredAfterTheWriteWasLetGo: false,
-				});
-			}
+			// Refused once the wait ends, the session held by the other process.
+			expect(outcome).toEqual({
+				held: "refused",
+				answeredWithinWait: true,
+				answeredAfterTheWriteWasLetGo: false,
+			});
 			release?.();
 		}, 60_000);
 
@@ -3155,7 +4534,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
-						`title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL)${options}`,
+						"title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL, " +
+						`write_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL)${options}`,
 					`CREATE TABLE ${parts} (path VARCHAR(512) NOT NULL, start_offset BIGINT NOT NULL, ` +
 						`content LONGTEXT NOT NULL, PRIMARY KEY (path, start_offset))${options}`,
 					`CREATE TABLE ${blobs} (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
@@ -3221,9 +4601,17 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
  * is recorded in `sent`.
  */
 function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): SqlSessionStorageClient {
-	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
-		column_name => ({ column_name }),
-	);
+	// The session table's columns as docs/session.md gives them; MySQL's has write_id, PostgreSQL's tag is xmin.
+	const columns = [
+		"path",
+		"content",
+		"mtime_ms",
+		"title",
+		"title_source",
+		"title_updated_at",
+		"byte_len",
+		...(adapter === "mysql" ? ["write_id"] : []),
+	].map(column_name => ({ column_name }));
 	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
 		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;

@@ -681,6 +681,11 @@ for (const { adapter, url } of BACKENDS) {
 			await expect(bothMissing).rejects.toThrow(`table ${db.table}_parts`);
 
 			await db.sql(`ALTER TABLE ${db.table} ADD COLUMN byte_len ${adapter === "sqlite" ? "INTEGER" : "BIGINT"}`);
+			// MySQL, MariaDB and SQLite: the tag column docs/session.md gives them (PostgreSQL's tag is xmin).
+			if (adapter !== "postgres") {
+				const type = adapter === "sqlite" ? "TEXT" : "VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL";
+				await db.sql(`ALTER TABLE ${db.table} ADD COLUMN write_id ${type}`);
+			}
 			const partsMissing: unknown = await db.open({ createTable: false }).catch((error: unknown) => error);
 			expect(partsMissing).toBeInstanceOf(Error);
 			expect((partsMissing as Error).message).toContain(`table ${db.table}_parts`);

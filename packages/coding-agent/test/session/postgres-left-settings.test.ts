@@ -1538,7 +1538,8 @@ describe("SQL session store under a session setting another client left on Postg
 								closed.map((reservation, index) => ({
 									operation: "updateSessionTitle",
 									sqlstate: "42501",
-									message: reservation.closeError?.message,
+									// The store's warning names the client's codes, never its text.
+									message: `SQL client error ERR_POSTGRES_SERVER_ERROR ${reservation.closeError?.errno}`,
 									attempt: index + 1,
 								})),
 							);
@@ -1566,7 +1567,8 @@ describe("SQL session store under a session setting another client left on Postg
 								closed.map((reservation, index) => ({
 									operation: "updateSessionTitle",
 									sqlstate: "42501",
-									message: reservation.closeError?.message,
+									// The store's warning names the client's codes, never its text.
+									message: `SQL client error ERR_POSTGRES_SERVER_ERROR ${reservation.closeError?.errno}`,
 									attempt: index + 1,
 								})),
 							);
@@ -1688,7 +1690,8 @@ describe("SQL session store under a session setting another client left on Postg
 							{
 								operation: "updateSessionTitle",
 								sqlstate: "42501",
-								message: closed[0]?.closeError?.message,
+								// The store's warning names the client's codes, never its text, as the direct leg's rows say.
+								message: `SQL client error ERR_POSTGRES_SERVER_ERROR ${closed[0]?.closeError?.errno}`,
 								attempt: 1,
 							},
 						]);
