@@ -442,7 +442,7 @@ describe("SessionManager + indexed backend durability", () => {
 		}
 	});
 
-	it.each(["confirmed", "rejected once"] as const)(
+	it.each(["confirmed", "rejected once", "refused every time"] as const)(
 		"reopens the stored title when seal supersedes the rename's second rewrite and close is %s",
 		async outcome => {
 			const { backend, storage, manager, sessionFile, user } = await setup(true);
@@ -477,10 +477,31 @@ describe("SessionManager + indexed backend durability", () => {
 				expect(await renamed).toBe(true);
 				expect(sealedAtSecondWrite).toBe(true);
 				if (outcome === "rejected once") {
+					// The close owes the whole write of the renamed head: the store refuses it once, the close writes it again.
+					const writesBefore = backend.fullWriteCalls;
 					backend.failWrites = 1;
+					await manager.close();
+					expect(backend.failWrites).toBe(0);
+					expect(backend.fullWriteCalls).toBe(writesBefore + 2);
+				} else if (outcome === "refused every time") {
+					// A close the store refuses throughout says so, and the store still holds only what it held before.
+					const storedBefore = backend.files.get(sessionFile);
+					backend.failWrites = Number.POSITIVE_INFINITY;
+					backend.failAppends = Number.POSITIVE_INFINITY;
 					await expect(manager.close()).rejects.toThrow("indeterminate");
+					const refusedBody = backend.files.get(sessionFile) ?? "";
+					expect(refusedBody).toBe(storedBefore!);
+					expect(refusedBody).not.toContain("renamed during the rewrite");
+					expect(userTurnsOf(parseSessionContent(refusedBody).entries.slice(1) as SessionEntry[])).toEqual([
+						"before rewrite",
+					]);
+					// Once the store takes writes again, the next close stores what the refused one owed.
+					backend.failWrites = 0;
+					backend.failAppends = 0;
+					await manager.close();
+				} else {
+					await manager.close();
 				}
-				await manager.close();
 
 				const body = backend.files.get(sessionFile) ?? "";
 				const stored = parseSessionContent(body);
