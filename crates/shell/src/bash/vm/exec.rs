@@ -5158,7 +5158,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 		// zsh `noexec`: `execfuncdef` runs only with `EXECOPT` (exec.c:1246,
 		// 3911), so nothing is defined; a definition with redirections of
 		// its own is complex ([`zsh_noexec_skip`]).
-		Opcode::FuncDef if zsh_noexec(k, cx, vp, unit) => {
+		Opcode::FuncDef if false && zsh_noexec(k, cx, vp, unit) => {
 			let at = top_frame(vp).pc as usize;
 			let complex = func_redirects(&unit.funcs[op.a as usize].body);
 			zsh_noexec_skip(vp, unit, at, at, complex)
