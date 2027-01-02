@@ -90,7 +90,8 @@ function session(): object[] {
 	return entries;
 }
 
-async function opened(entries: object[] = session()): Promise<SessionManager> {
+/** A session file of its own holding `entries`. */
+async function sessionFile(entries: object[] = session()): Promise<string> {
 	const dir = TempDir.createSync("@omp-cold-drawn-window-");
 	cleanups.push(() => dir.removeSync());
 	const file = path.join(dir.path(), "session.jsonl");
@@ -102,6 +103,11 @@ async function opened(entries: object[] = session()): Promise<SessionManager> {
 		cwd: dir.path(),
 	};
 	await Bun.write(file, [header, ...entries].map(line => `${JSON.stringify(line)}\n`).join(""));
+	return file;
+}
+
+async function opened(entries: object[] = session()): Promise<SessionManager> {
+	const file = await sessionFile(entries);
 	const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
 	cleanups.push(() => manager.close());
 	return manager;
@@ -345,5 +351,18 @@ describe("SessionManager.keepDisplayWindowWhole", () => {
 		manager.buildSessionContext();
 
 		expect(coldOf(manager, ["b24", "u24", "a24"])).toEqual([]);
+	});
+
+	it("keeps the window whole at the next build after a switch to another session file", async () => {
+		const manager = await opened(turnsOf(4, "other"));
+		manager.keepDisplayWindowWhole(8);
+		manager.buildSessionContext();
+
+		await manager.setSessionFile(await sessionFile());
+		// The chat sets the same window again after the switch.
+		manager.keepDisplayWindowWhole(8);
+		transcript(manager, 8);
+
+		expect(coldOf(manager, BEFORE_CUT)).toEqual(["u20", "a20", "u21", "a21", "u23"]);
 	});
 });
