@@ -985,12 +985,14 @@ export function redactSensitiveInObject(val: unknown): { result: unknown; change
 	return mapStrings(val, redactSensitiveCredentials);
 }
 
-/** One array or object {@link mapStrings} is inside, its entries, the next one to visit, and its copy once one changed. */
-interface StringWalkFrame {
+/** One array or object {@link mapStrings} reached: its entries, its strings `redact` changed, and whether it is copied. */
+interface StringWalkNode {
 	readonly node: object;
 	readonly entries: ReadonlyArray<readonly [string, unknown]>;
-	index: number;
-	copy: unknown[] | Record<string, unknown> | undefined;
+	/** Each string of `entries` that `redact` changed, by its index in `entries`. */
+	readonly redacted: Map<number, string>;
+	/** Whether the node, or an array or object it reaches, holds a changed string: the result holds a copy of it. */
+	changed: boolean;
 }
 
 /** Whether {@link mapStrings} walks into `val`: an array or plain data object, never binary data, which holds no text. */
@@ -1001,8 +1003,11 @@ function holdsStrings(val: unknown): val is object {
 /**
  * `val` with `redact` applied to each string it holds. Copy-on-write: history is re-redacted on every request and
  * almost never contains a credential, so unchanged subtrees are returned as-is. The walk keeps its own stack: tool
- * arguments can nest deeper than a recursive walk reaches. A sparse array stays sparse (`forEach` skips its holes),
- * and an object's copy is a spread, which keeps its enumerable symbol keys, such as a schema library's markers.
+ * arguments can nest deeper than a recursive walk reaches. Each array or object is visited once, so a tool result's
+ * cyclic or shared details cost one visit per node: a node that reaches a changed string, through any path or cycle,
+ * becomes one copy, and every reference to it, a cycle's own included, points to that copy; a node that reaches none
+ * is kept by reference. A sparse array stays sparse (`forEach` skips its holes), and an object's copy is a spread,
+ * which keeps its enumerable symbol keys, such as a schema library's markers.
  */
 function mapStrings(val: unknown, redact: (text: string) => string): { result: unknown; changed: boolean } {
 	if (typeof val === "string") {
@@ -1010,44 +1015,61 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 		return { result: redacted, changed: redacted !== val };
 	}
 	if (!holdsStrings(val)) return { result: val, changed: false };
-	const open = (node: object): StringWalkFrame => {
-		if (!Array.isArray(node)) return { node, entries: Object.entries(node), index: 0, copy: undefined };
-		const entries: Array<readonly [string, unknown]> = [];
-		node.forEach((item, i) => {
-			entries.push([String(i), item]);
-		});
-		return { node, entries, index: 0, copy: undefined };
+	const reached = new Map<object, StringWalkNode>();
+	const holders = new Map<object, StringWalkNode[]>();
+	const pending: StringWalkNode[] = [];
+	const reach = (node: object): StringWalkNode => {
+		const entries: Array<readonly [string, unknown]> = Array.isArray(node) ? [] : Object.entries(node);
+		if (Array.isArray(node)) {
+			node.forEach((item, i) => {
+				entries.push([String(i), item]);
+			});
+		}
+		const walked: StringWalkNode = { node, entries, redacted: new Map(), changed: false };
+		reached.set(node, walked);
+		pending.push(walked);
+		return walked;
 	};
-	const replace = (frame: StringWalkFrame, value: unknown): void => {
-		frame.copy ??= Array.isArray(frame.node) ? frame.node.slice() : { ...(frame.node as Record<string, unknown>) };
-		const key = frame.entries[frame.index][0];
-		if (Array.isArray(frame.copy)) frame.copy[Number(key)] = value;
-		else frame.copy[key] = value;
-	};
-	const stack: StringWalkFrame[] = [open(val)];
-	for (;;) {
-		const frame = stack[stack.length - 1];
-		if (frame.index < frame.entries.length) {
-			const child = frame.entries[frame.index][1];
-			if (holdsStrings(child)) {
-				stack.push(open(child));
-				continue;
-			}
+	const root = reach(val);
+	const dirty: StringWalkNode[] = [];
+	for (let walked = pending.pop(); walked !== undefined; walked = pending.pop()) {
+		for (let index = 0; index < walked.entries.length; index++) {
+			const child = walked.entries[index][1];
 			if (typeof child === "string") {
 				const redacted = redact(child);
-				if (redacted !== child) replace(frame, redacted);
+				if (redacted !== child) walked.redacted.set(index, redacted);
+			} else if (holdsStrings(child)) {
+				if (!reached.has(child)) reach(child);
+				const childHolders = holders.get(child);
+				if (childHolders) childHolders.push(walked);
+				else holders.set(child, [walked]);
 			}
-			frame.index++;
-			continue;
 		}
-		stack.pop();
-		const changed = frame.copy !== undefined;
-		const result = frame.copy ?? frame.node;
-		const parent = stack[stack.length - 1];
-		if (parent === undefined) return { result, changed };
-		if (changed) replace(parent, result);
-		parent.index++;
+		if (walked.redacted.size > 0) dirty.push(walked);
 	}
+	for (let walked = dirty.pop(); walked !== undefined; walked = dirty.pop()) {
+		if (walked.changed) continue;
+		walked.changed = true;
+		for (const holder of holders.get(walked.node) ?? []) if (!holder.changed) dirty.push(holder);
+	}
+	if (!root.changed) return { result: val, changed: false };
+	const copies = new Map<object, unknown[] | Record<string, unknown>>();
+	for (const walked of reached.values()) {
+		if (!walked.changed) continue;
+		const node = walked.node;
+		copies.set(node, Array.isArray(node) ? node.slice() : { ...(node as Record<string, unknown>) });
+	}
+	for (const walked of reached.values()) {
+		const copy = copies.get(walked.node);
+		if (copy === undefined) continue;
+		walked.entries.forEach(([key, child], index) => {
+			const value = walked.redacted.get(index) ?? (holdsStrings(child) ? copies.get(child) : undefined);
+			if (value === undefined) return;
+			if (Array.isArray(copy)) copy[Number(key)] = value;
+			else copy[key] = value;
+		});
+	}
+	return { result: copies.get(val), changed: true };
 }
 
 function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {

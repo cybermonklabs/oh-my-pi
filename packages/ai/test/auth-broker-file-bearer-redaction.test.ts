@@ -324,4 +324,33 @@ describe("an accepted credential-file bearer in a provider request, with credent
 		expect(tainted).not.toContain(BEARER);
 		expect(await payloadFor("cat printed nothing secret")).toContain("cat printed nothing secret");
 	});
+
+	test("reaches the provider from a tool result with cyclic details, each cycle masked once and kept cyclic", async () => {
+		await acceptFileBearer();
+		const dispatched = Promise.withResolvers<Context>();
+		registerCustomApi(CAPTURE_API, (_model, context) => {
+			dispatched.resolve(context);
+			return new AssistantMessageEventStream();
+		});
+		const capture: Model<Api> = { ...model, api: CAPTURE_API, compat: undefined };
+		const ring: unknown[] = [`note ${BEARER}`];
+		ring.push(ring);
+		const plain: unknown[] = ["plain note"];
+		plain.push(plain);
+		const result = toolResultMessage("call_ring", `file holds ${BEARER}`, {
+			toolName: "bash",
+			details: { ring, plain },
+		});
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			void streamSimple(capture, { messages: [user("go"), result] });
+			const sent = await dispatched.promise;
+			const sentResult = sent.messages[1] as typeof result;
+			expect(sentResult.content).toEqual([{ type: "text", text: `file holds ${MASKED}` }]);
+			const details = sentResult.details as { ring: unknown[]; plain: unknown[] };
+			expect(details.ring[0]).toBe(`note ${MASKED}`);
+			expect(details.ring[1]).toBe(details.ring);
+			expect(details.plain).toBe(plain);
+			expect(ring[0]).toBe(`note ${BEARER}`);
+		});
+	});
 });
