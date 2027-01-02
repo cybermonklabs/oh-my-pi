@@ -5241,10 +5241,13 @@ export class ModelRegistry {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: providerBaseUrl,
 			baseUrlApis: this.#endpointApis(descriptor.providerId, this.#providerOverrides.get(descriptor.providerId)),
+			// Every list request follows its redirects through the credential boundary: a hop to another
+			// origin carries none of the request's headers, its key header (`x-api-key`) included, at the
+			// vendor's own address as at a redirected endpoint (`#withEndpointHeaders`).
 			fetch: this.#sendForOwner(
 				redirected
 					? this.#withEndpointHeaders(descriptor.providerId, providerBaseUrl)
-					: this.#discoveryFetch(descriptor.providerId),
+					: withCredentialBoundary(this.#discoveryFetch(descriptor.providerId)),
 				owner,
 			),
 			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
