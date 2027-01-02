@@ -1011,6 +1011,11 @@ const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
  */
 const PLAN_REFERENCE_PROMPT_ENTRY_TYPE = "plan-reference-prompt";
 /** Whether `entry` is the message a {@link PLAN_REFERENCE_PROMPT_ENTRY_TYPE} record before it announces. */
+/** Whether an agent whose registry ref is `ref` stopped running, for a broadcast leg: killed, parked, or gone. */
+function stoppedForBroadcast(ref: AgentRef | undefined): boolean {
+	return !ref || ref.status === "aborted" || ref.status === "parked";
+}
+
 function bringsPlan(entry: SessionEntry): boolean {
 	if (entry.type !== "message") return false;
 	const { message } = entry;
@@ -24891,14 +24896,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		// A broadcast starts no agent. The bus checks the recipient before it calls here, but this call can
 		// wait for admission (a worker's RPC) while an Agent Hub kill or a park stops the agent.
-		if (msg.broadcast === true && this.#stoppedForBroadcast()) {
-			logger.debug("IRC broadcast leg refused: its agent stopped running", {
-				from: msg.from,
-				to: msg.to,
-				id: msg.id,
-			});
-			return Promise.resolve("stopped");
-		}
+		if (msg.broadcast !== true) return this.#deliverIrc(msg);
+		// On a subagent worker the registry is main's: the read is awaited, and the leg is queued in the step its
+		// answer lands in.
+		const stopped = this.#stoppedForBroadcast();
+		return typeof stopped === "boolean"
+			? this.#admitBroadcast(msg, stopped)
+			: stopped.then(isStopped => this.#admitBroadcast(msg, isStopped));
+	}
+
+	#admitBroadcast(msg: IrcMessage, stopped: boolean): Promise<IrcSessionDelivery> {
+		if (!stopped) return this.#deliverIrc(msg);
+		logger.debug("IRC broadcast leg refused: its agent stopped running", { from: msg.from, to: msg.to, id: msg.id });
+		return Promise.resolve("stopped");
+	}
+
+	#deliverIrc(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
 	}
@@ -24909,12 +24922,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the agent, and the bus waits it out once the session admits the leg. A session with no agent id or registry has
 	 * no such record and never reads as stopped.
 	 */
-	#stoppedForBroadcast(): boolean {
+	#stoppedForBroadcast(): boolean | Promise<boolean> {
 		const registry = this.#agentRegistry;
 		const agentId = this.#agentId;
 		if (!registry || !agentId) return false;
-		const ref = registry.get(agentId);
-		return !ref || ref.status === "aborted" || ref.status === "parked";
+		if (registry instanceof RemoteAgentRegistry) return registry.getAsync(agentId).then(stoppedForBroadcast);
+		return stoppedForBroadcast(registry.get(agentId));
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */
