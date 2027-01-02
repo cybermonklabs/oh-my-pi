@@ -70,6 +70,7 @@ fn strsignal(sig: libc::c_int) -> String {
 }
 
 mod bang_pid;
+mod bash_error_name;
 mod cancel_latency;
 mod cancel_traps;
 mod control;
