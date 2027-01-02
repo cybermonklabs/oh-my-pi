@@ -171,8 +171,13 @@ fn a_test_with_no_real_zsh_fails_and_one_with_it_compares() {
 		passed && err.contains(&report),
 		"zsh 5.8, PI_TEST_ALLOW_UNCOMPARED=1: the report, then a pass:\n{err}"
 	);
-	let (passed, err) = child("asks_for_zsh_5_9", &zsh_oracle::path(), false);
-	assert!(passed && !err.contains("UNCOMPARED"), "zsh 5.9: no report:\n{err}");
+	// The control needs the real zsh to be 5.9. The oracle's own check
+	// reports one that is not and fails this test, unless
+	// PI_TEST_ALLOW_UNCOMPARED=1 lets it go on without the control.
+	if zsh_oracle::is_zsh_5_9() {
+		let (passed, err) = child("asks_for_zsh_5_9", &zsh_oracle::path(), false);
+		assert!(passed && !err.contains("UNCOMPARED"), "zsh 5.9: no report:\n{err}");
+	}
 }
 
 /// A test that needs zsh 5.9's own output asks for it; the child of
