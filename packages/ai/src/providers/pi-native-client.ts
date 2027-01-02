@@ -216,6 +216,8 @@ export function streamPiNative<TApi extends Api>(
 				signal: watchdog.signal,
 				timeout: false,
 			};
+			// The first-event budget spent before the headers; the body gets the rest.
+			let firstEventSpentMs = 0;
 			try {
 				options?.onSend?.(model as Model<Api>);
 				response = await fetchImpl(url, init);
@@ -224,7 +226,7 @@ export function streamPiNative<TApi extends Api>(
 					return;
 				}
 			} finally {
-				watchdog.clear();
+				firstEventSpentMs = watchdog.clear();
 			}
 			// Callers can truthfully inspect the gateway HTTP response, but its
 			// request body is opaque here; callbacks themselves never cross the wire.
@@ -248,6 +250,7 @@ export function streamPiNative<TApi extends Api>(
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,
 				firstItemTimeoutMs: firstEventTimeoutMs,
+				firstItemSpentMs: firstEventSpentMs,
 				errorMessage: PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR,
 				firstItemErrorMessage: PI_NATIVE_STREAM_FIRST_EVENT_TIMEOUT_ERROR,
 				onIdle: () =>

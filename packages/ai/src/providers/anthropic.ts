@@ -2533,7 +2533,9 @@ const streamAnthropicOnce = (
 						markUnusableEnvelope();
 						reportAnthropicEnvelopeAnomaly(detail);
 					};
-					let disarmRequestTimer: (() => void) | undefined;
+					let disarmRequestTimer: (() => number) | undefined;
+					// The first-event budget spent before the headers; the body gets the rest.
+					let firstEventSpentMs = 0;
 					if (requestTimeoutMs !== undefined) {
 						disarmRequestTimer = armRequestTimer(
 							activeAbortTracker.requestSignal,
@@ -2557,7 +2559,7 @@ const streamAnthropicOnce = (
 						}
 						throw error;
 					} finally {
-						disarmRequestTimer?.();
+						firstEventSpentMs = disarmRequestTimer?.() ?? 0;
 					}
 					const { response, requestId, recordsRawSseEvents } = streamResponse;
 					capture = streamResponse.capture;
@@ -2663,6 +2665,7 @@ const streamAnthropicOnce = (
 					const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
 						idleTimeoutMs,
 						firstItemTimeoutMs: firstEventTimeoutMs,
+						firstItemSpentMs: firstEventSpentMs,
 						errorMessage: idleTimeoutAbortError.message,
 						firstItemErrorMessage: firstEventTimeoutAbortError.message,
 						onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),

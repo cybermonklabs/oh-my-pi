@@ -1087,6 +1087,8 @@ const streamOpenAIResponsesOnce = (
 			// The input the latest frame actually sent: a chained WebSocket frame sends only its
 			// delta, so validation errors name positions within it.
 			let sentInput: OpenAIResponsesSamplingParams["input"];
+			// The first-event budget the last HTTP send spent before its headers; the body gets the rest.
+			let firstEventSpentMs = 0;
 			const openResponsesStream = async (
 				requestParams: OpenAIResponsesSamplingParams,
 			): Promise<AsyncIterable<ResponseStreamEvent>> => {
@@ -1098,7 +1100,7 @@ const streamOpenAIResponsesOnce = (
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let disarmRequestTimer: (() => void) | undefined;
+				let disarmRequestTimer: (() => number) | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
 					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
 						abortTracker.abortLocally(firstEventTimeoutAbortError),
@@ -1167,7 +1169,7 @@ const streamOpenAIResponsesOnce = (
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
-					disarmRequestTimer?.();
+					firstEventSpentMs = disarmRequestTimer?.() ?? 0;
 				}
 			};
 			let webSocketFirstEventDeadline: number | undefined;
@@ -1183,6 +1185,7 @@ const streamOpenAIResponsesOnce = (
 				return iterateWithIdleTimeout(events, {
 					idleTimeoutMs,
 					firstItemTimeoutMs,
+					firstItemSpentMs: firstEventSpentMs,
 					firstItemErrorMessage: OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE,
 					errorMessage: "OpenAI responses stream stalled while waiting for the next event",
 					onFirstItemTimeout: () => abortTracker.abortLocally(firstEventTimeoutAbortError),

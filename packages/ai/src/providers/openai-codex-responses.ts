@@ -819,7 +819,10 @@ interface CodexRequestContext {
 
 interface CodexRequestSetup {
 	requestSignal: AbortSignal;
-	wrapCodexSseStream: (source: AsyncGenerator<Record<string, unknown>>) => AsyncGenerator<Record<string, unknown>>;
+	wrapCodexSseStream: (
+		source: AsyncGenerator<Record<string, unknown>>,
+		firstItemSpentMs?: number,
+	) => AsyncGenerator<Record<string, unknown>>;
 	requestAbortController: AbortController;
 	firstEventTimeoutMs: number | undefined;
 	websocketIdleTimeoutMs: number | undefined;
@@ -1380,10 +1383,12 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const websocketFirstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS;
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
+		firstItemSpentMs = 0,
 	): AsyncGenerator<Record<string, unknown>> =>
 		iterateWithIdleTimeout(source, {
 			idleTimeoutMs,
 			firstItemTimeoutMs: firstEventTimeoutMs,
+			firstItemSpentMs,
 			firstItemErrorMessage: "OpenAI Codex SSE stream timed out while waiting for the first event",
 			errorMessage: "OpenAI Codex SSE stream stalled while waiting for the next event",
 			onIdle: () => requestAbortController.abort(),
@@ -2238,31 +2243,30 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
-				requestContext.url,
-				requestContext.requestHeaders,
-				requestContext.accountId,
-				requestContext.apiKey,
-				requestContext.transportSessionId,
-				wireBody,
-				state,
-				requestContext.turnState,
-				requestContext.responsesLite,
-				requestContext.codexClientVersion,
-				requestContext.requestMetadata,
-				requestSetup.requestSignal,
-				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts ?? options?.maxHttpAttempts,
-				codexRawEventObserver(options, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-				options?.onResponse
-					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-					: undefined,
-				retry => notifyProviderRetry(options, model, retry),
-				options?.beforeDispatch,
-			),
+		const { events, firstEventSpentMs } = await openCodexSseEventStream(
+			requestContext.url,
+			requestContext.requestHeaders,
+			requestContext.accountId,
+			requestContext.apiKey,
+			requestContext.transportSessionId,
+			wireBody,
+			state,
+			requestContext.turnState,
+			requestContext.responsesLite,
+			requestContext.codexClientVersion,
+			requestContext.requestMetadata,
+			requestSetup.requestSignal,
+			requestSetup.firstEventTimeoutMs,
+			options?.codexSseMaxAttempts ?? options?.maxHttpAttempts,
+			codexRawEventObserver(options, model),
+			wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+			options?.onResponse
+				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
+				: undefined,
+			retry => notifyProviderRetry(options, model, retry),
+			options?.beforeDispatch,
 		);
+		return requestSetup.wrapCodexSseStream(events, firstEventSpentMs);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
@@ -4609,7 +4613,7 @@ async function openCodexSseEventStream(
 	onResponse?: (response: Response) => Promise<void>,
 	onRetry?: (retry: FetchRetry) => void,
 	hold?: StreamOptions["beforeDispatch"],
-): Promise<AsyncGenerator<Record<string, unknown>>> {
+): Promise<{ events: AsyncGenerator<Record<string, unknown>>; firstEventSpentMs: number }> {
 	const headers = createCodexHeaders(
 		requestHeaders,
 		accountId,
@@ -4625,10 +4629,12 @@ async function openCodexSseEventStream(
 		body,
 	);
 	// `wrapCodexSseStream` arms the iterator-level idle watchdog only after this
-	// fetch resolves. Each transport attempt needs its own pre-response timer:
+	// fetch resolves, with what is left of the first-event budget. Each transport
+	// attempt needs its own pre-response timer:
 	// the retry loop's base signal remains reserved for caller cancellation, so
 	// an internal timeout stays retryable while an explicit abort fails fast.
-	let clearPreResponseTimeout: (() => void) | undefined;
+	let clearPreResponseTimeout: (() => number) | undefined;
+	let firstEventSpentMs = 0;
 	const fetchAttempt: FetchImpl = async (input, init) => {
 		let response: Response | undefined;
 		try {
@@ -4643,7 +4649,7 @@ async function openCodexSseEventStream(
 			// server that sends headers then stalls the body hangs the turn past every
 			// configured first-event/idle deadline (issue #12664).
 			if (!response || response.ok) {
-				clearPreResponseTimeout?.();
+				firstEventSpentMs = clearPreResponseTimeout?.() ?? 0;
 				clearPreResponseTimeout = undefined;
 			}
 		}
@@ -4711,11 +4717,14 @@ async function openCodexSseEventStream(
 	if (onResponse) await onResponse(response);
 	// Attach the observer only when a diagnostic listener exists: any observer
 	// turns on per-line raw capture in `readSseJson`.
-	return readSseJson<Record<string, unknown>>(
-		response.body,
-		signal,
-		onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
-	);
+	return {
+		events: readSseJson<Record<string, unknown>>(
+			response.body,
+			signal,
+			onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
+		),
+		firstEventSpentMs,
+	};
 }
 
 function createCodexHeaders(

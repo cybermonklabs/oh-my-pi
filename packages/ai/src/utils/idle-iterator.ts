@@ -112,14 +112,15 @@ export function getOpenAIStreamFirstEventTimeoutMs(
  * any timer behind `callerSignal`; `onHeld` hears of each such wait.
  *
  * Returns the caller signal unchanged (and a no-op `clear`) when no positive
- * timeout is configured.
+ * timeout is configured. `clear` returns the time the guard counted, as
+ * {@link armRequestTimer}'s disarm does.
  */
 export function armPreResponseTimeout(
 	callerSignal: AbortSignal | undefined,
 	timeoutMs: number | undefined,
 	onHeld?: HeldRequestListener,
-): { signal: AbortSignal | undefined; clear: () => void } {
-	if (timeoutMs === undefined || timeoutMs <= 0) return { signal: callerSignal, clear: () => {} };
+): { signal: AbortSignal | undefined; clear: () => number } {
+	if (timeoutMs === undefined || timeoutMs <= 0) return { signal: callerSignal, clear: () => 0 };
 	const controller = new AbortController();
 	const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
 	const clear = armRequestTimer(
@@ -153,14 +154,15 @@ export function reportRequestHeld(signal: AbortSignal | null | undefined, wait: 
 /**
  * Runs `onTimeout` once the requests that carry `signal` have waited `timeoutMs` for a response. The time a dispatch
  * hold keeps one back does not count: the timer bounds the provider's silence, and nothing was sent yet. `onHeld`
- * hears of each such wait. Returns the disarm.
+ * hears of each such wait. Returns the disarm, which returns the time the timer counted: what a first-event budget
+ * spent before the response, for the body's first-item timeout ({@link IdleTimeoutIteratorOptions.firstItemSpentMs}).
  */
 export function armRequestTimer(
 	signal: AbortSignal,
 	timeoutMs: number,
 	onTimeout: () => void,
 	onHeld?: HeldRequestListener,
-): () => void {
+): () => number {
 	let remainingMs = timeoutMs;
 	let startedAt = 0;
 	let holds = 0;
@@ -178,6 +180,8 @@ export function armRequestTimer(
 	start();
 	onRequestHeld(signal, wait => {
 		onHeld?.(wait);
+		// After the disarm the timer counts nothing more, so a second disarm reports the same time.
+		if (disarmed) return;
 		if (holds++ === 0) {
 			clearTimeout(timer);
 			remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt));
@@ -185,14 +189,24 @@ export function armRequestTimer(
 		wait.then(release, release);
 	});
 	return () => {
-		disarmed = true;
-		clearTimeout(timer);
+		if (!disarmed) {
+			disarmed = true;
+			clearTimeout(timer);
+			if (holds === 0) remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt));
+		}
+		return timeoutMs - remainingMs;
 	};
 }
 
 export interface IdleTimeoutIteratorOptions {
 	idleTimeoutMs?: number;
 	firstItemTimeoutMs?: number;
+	/**
+	 * Time the first-item budget already spent before this iterator, such as the request's wait for its headers
+	 * ({@link armRequestTimer}'s disarm returns it): the first item is due `firstItemTimeoutMs` after the request, not
+	 * after the headers. A wait for local work still gets a full budget.
+	 */
+	firstItemSpentMs?: number;
 	errorMessage: string;
 	firstItemErrorMessage?: string;
 	onIdle?: () => void;
@@ -238,7 +252,9 @@ export async function* iterateWithIdleTimeout<T>(
 ): AsyncGenerator<T> {
 	const firstItemTimeoutMs = options.firstItemTimeoutMs ?? options.idleTimeoutMs;
 	let firstItemDeadlineMs =
-		firstItemTimeoutMs !== undefined && firstItemTimeoutMs > 0 ? Date.now() + firstItemTimeoutMs : undefined;
+		firstItemTimeoutMs !== undefined && firstItemTimeoutMs > 0
+			? Date.now() + Math.max(0, firstItemTimeoutMs - (options.firstItemSpentMs ?? 0))
+			: undefined;
 	const abortSignal = options.abortSignal;
 	const iterator = iterable[Symbol.asyncIterator]();
 	let iteratorClosed = false;
