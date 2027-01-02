@@ -1173,6 +1173,32 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([process.pid]);
 		}, 30_000);
 
+		// `releaseHeldClaims` answers whether the store confirmed every release it waited for: the storage thread's exit
+		// reports that answer as `released`, where only `false` reads as not released. A delete the database gave up
+		// (its row locked past the release's bound) answers false; the control, with the row free, deletes the row and
+		// does not answer false.
+		for (const locked of [false, true]) {
+			it(`answers releaseHeldClaims ${locked ? "false when the database could not delete a lease row" : "not false once every lease row is deleted (control)"}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				expect(await storage.acquireSessionClaim?.(ID, file)).toBeFunction();
+				await storage.writeText(file, transcript(ID, "owner"));
+				await storage.drain();
+				const unlock = locked ? await db.lockLeaseRow(ID) : async () => undefined;
+				let answer: boolean | undefined;
+				try {
+					answer = await storage.releaseHeldClaims?.();
+				} finally {
+					await unlock();
+				}
+				expect({ released: answer !== false, rows: (await db.leases(ID)).length }).toEqual({
+					released: !locked,
+					rows: locked ? 1 : 0,
+				});
+			}, 30_000);
+		}
+
 		it(
 			"lets a released row whose delete gave up expire while the store holds another session, so another store claims it",
 			async () => {
