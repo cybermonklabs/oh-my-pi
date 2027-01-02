@@ -48,7 +48,8 @@ const PROGRESS_INTERVAL_MS = 1_000;
  * Fan-out workers settle one at a time, so returning on the first would cost
  * one bridge round-trip (and one runtime wakeup) per item.
  */
-const DRAIN_COALESCE_MS = 100;
+// PLANT for a RED run only, never for release: no wait for settles close behind the first, so items that settle apart arrive in separate drains.
+const DRAIN_COALESCE_MS = 0;
 /** Live UI snapshots are coalesced to at most four emissions per second. */
 const EVENT_PROGRESS_INTERVAL_MS = 250;
 /** Intent used when the caller does not describe the batch. */
