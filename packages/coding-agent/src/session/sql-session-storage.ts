@@ -10850,7 +10850,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * receipt is there, then reads it, within {@link LEASE_CLAIM_LOCK_BOUND_MS} of its start. It waits for an attempt
 	 * that holds the id's lock or key, so it never voids an attempt still running. `unknown` when it could not run in
 	 * time, lost its own reply (no commit proof of its own `COMMIT`), or met a store fault (an insert that inserted
-	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone.
+	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone, within
+	 * the same deadline.
 	 */
 	async settleRequest(request: SessionWriteRequest): Promise<RequestSettle> {
 		const id = request.id;
@@ -10875,10 +10876,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} catch (err) {
 			if (isReadOnlyRefusal(err)) {
 				try {
-					const rows = (await this.#exclusive(() =>
-						this.#readOne("settle", this.#q.receipts.read, { id }),
-					)) as ReceiptRow[];
-					const found = storedReceipt(rows);
+					const reading = this.#exclusive(() => this.#readOne("settle", this.#q.receipts.read, { id }));
+					reading.catch(() => undefined);
+					const rows = await beforeDeadline(reading, deadline, () => undefined);
+					if (rows === PAST_DEADLINE) {
+						return {
+							state: "unknown",
+							cause: new Error(
+								"SqlSessionStorage: the settle's read of the receipt did not answer by its deadline",
+							),
+						};
+					}
+					const found = storedReceipt(rows as ReceiptRow[]);
 					if (found) return this.#settled(request, found);
 				} catch (readErr) {
 					return { state: "unknown", cause: readErr };
