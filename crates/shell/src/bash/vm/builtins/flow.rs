@@ -88,7 +88,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		let search = match search_arg {
 			Some(p) if p.is_empty() => Some(BString::from(".")),
 			Some(p) => Some(p.clone()),
-			None if sourcepath => ctx.scalar(b"PATH")?,
+			None if sourcepath => Some(ctx.scalar(b"PATH")?.unwrap_or_default()),
 			None => None,
 		};
 		// bash's `source_searches_cwd`, off in posix mode: a name not found
