@@ -12,8 +12,10 @@
  * goes back to the original key. On PostgreSQL and MySQL another store also takes the original session's lease over
  * and writes at the original key: the move back after a loss during any of those awaits still lands the sibling under
  * its own key, also when the loss comes while the move back reads the original key's header and finds the other
- * store's session there, and the control does not land. SQLite always; PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * store's session there, and the control does not land. One row also sets a newer user title between the move and
+ * the move back: once the move back carries the sibling under its own key, that title stands, live, in the header,
+ * as the store keeps it, and in the journal's title slot and session header, not the snapshot's older one. SQLite
+ * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -26,6 +28,8 @@ import { LEASE_BACKENDS, openLeaseDb, STILL, transcript, userTurn } from "./sql-
 const SEED = "the turn before the move";
 const LATE = "the write after the lease loss during the move back";
 const OTHER = "a turn another process wrote at the original key";
+const OLD_TITLE = "the title before the move";
+const NEW_TITLE = "the title set between the move and the move back";
 
 /** The keys of one row: the source directory, the session's key before the move, and its key after it. */
 interface Keys {
@@ -46,6 +50,17 @@ interface MoveBack extends Keys {
 	content: string;
 	originalId: string;
 	atOriginal: string | undefined;
+	/**
+	 * The session's title after the move back: live, in its header, as the store keeps it, and in the journal's title
+	 * slot record and session header record.
+	 */
+	titles: {
+		live: string | undefined;
+		header: string | undefined;
+		stored: string | null | undefined;
+		slot: unknown;
+		journal: unknown;
+	};
 }
 
 /** One await of the move back, by the storage call it waits for: `hook` runs `interleave` once that call returns. */
@@ -108,19 +123,33 @@ const AWAITS: MoveBackAwait[] = [
 	},
 ];
 
+/** The `title` of the first record of `type` in a journal, or `undefined` when it has none or holds no title. */
+function recordTitle(content: string, type: string): unknown {
+	for (const line of content.split("\n")) {
+		if (!line) continue;
+		const record: unknown = JSON.parse(line);
+		if (record && typeof record === "object" && "type" in record && record.type === type)
+			return "title" in record ? record.title : undefined;
+	}
+	return undefined;
+}
+
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a move back resolves its target after its last await (${adapter})`, () => {
 		/**
 		 * Move a session from `source/` to `moved/` and back. With `during`, the session's lease is lost and a write
 		 * lands while the move back waits for that await, so the write moves the session off to a sibling. With
-		 * `occupied`, another store holds a live session at the original key before the move back starts.
+		 * `occupied`, another store holds a live session at the original key before the move back starts. With
+		 * `rename`, the session has a user title before the move and a newer one set between the move and the move back.
 		 */
 		async function moveBack({
 			during,
 			occupied = false,
+			rename = false,
 		}: {
 			during?: MoveBackAwait;
 			occupied?: boolean;
+			rename?: boolean;
 		}): Promise<MoveBack> {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			await using scope = new AsyncDisposableStack();
@@ -135,6 +164,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 			manager.appendMessage(userTurn(SEED));
 			await manager.ensureOnDisk();
+			if (rename) await manager.setSessionName(OLD_TITLE, "user");
 			const before = manager.captureState();
 			const original = before.sessionFile;
 			if (!original) throw new Error("Expected the session's journal before the move");
@@ -142,6 +172,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.moveTo(movedCwd, movedDir);
 			const moved = manager.getSessionFile() ?? "";
 			expect(moved).toBe(path.join(movedDir, path.basename(original)));
+			if (rename) await manager.setSessionName(NEW_TITLE, "user");
 			if (occupied) {
 				// The original key's basename names the original session's lease: another process writes there only once
 				// it holds that lease, which it takes over here after this store's lease aged past its expiry.
@@ -186,7 +217,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			);
 			const file = manager.getSessionFile() ?? "";
 			const id = manager.getSessionId();
-			const content = (await db.row(file))?.content ?? "";
+			const row = await db.row(file);
+			const content = row?.content ?? "";
 			return {
 				result,
 				interleaved,
@@ -201,6 +233,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				moved,
 				source,
 				atOriginal: (await db.row(original))?.content,
+				titles: {
+					live: manager.getSessionName(),
+					header: manager.captureState().header.title,
+					stored: row?.title,
+					slot: recordTitle(content, "title"),
+					journal: recordTitle(content, "session"),
+				},
 			};
 		}
 
@@ -237,6 +276,16 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			expect({ ...siblingMovedBack(back), atOriginal: back.atOriginal }).toEqual({
 				...MOVED_BACK,
 				atOriginal: undefined,
+			});
+		});
+
+		it("keeps a title set between the move and the move back when the move back carries the sibling under its own key", async () => {
+			const back = await moveBack({ during: LOAD, rename: true });
+			// If this fails with the sibling's facts, the move back named the snapshot's file and id; if it fails with a
+			// title, the move back put the snapshot's older title back over the one set after it.
+			expect({ ...siblingMovedBack(back), titles: back.titles }).toEqual({
+				...MOVED_BACK,
+				titles: { live: NEW_TITLE, header: NEW_TITLE, stored: NEW_TITLE, slot: NEW_TITLE, journal: NEW_TITLE },
 			});
 		});
 
