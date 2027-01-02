@@ -1151,10 +1151,12 @@ export function titledBytes(fromByte: number): (item: SessionStorageChunk) => Ui
 
 /**
  * {@link SessionStorage.readChunks} of `titled`, the read without a view, and `stored`, the read with `"stored"`,
- * which alone takes a limit.
+ * which alone takes a limit. The read without a view takes a fifth argument that no overload names: the bytes its
+ * first page spans ({@link SessionStorageBackend.readChunks}'s `firstPageBytes`). The storage thread's client sends
+ * {@link SCAN_LINES_READ_BYTES} there for its line pass, the first page {@link IndexedSessionStorage.scanLines} reads.
  */
 function chunkReads(
-	titled: (path: string, fromByte: number) => AsyncIterable<Uint8Array>,
+	titled: (path: string, fromByte: number, firstPageBytes?: number) => AsyncIterable<Uint8Array>,
 	stored: (path: string, fromByte: number, maxBytes: number | undefined) => AsyncIterable<SessionStorageChunk>,
 ): NonNullable<SessionStorage["readChunks"]> {
 	function reads(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
@@ -1164,8 +1166,14 @@ function chunkReads(
 		view: "stored",
 		maxBytes?: number,
 	): AsyncIterable<SessionStorageChunk>;
-	function reads(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk> {
-		return view === "stored" ? stored(path, fromByte, maxBytes) : titled(path, fromByte);
+	function reads(
+		path: string,
+		fromByte = 0,
+		view?: "stored",
+		maxBytes?: number,
+		firstPageBytes?: number,
+	): AsyncIterable<SessionStorageChunk> {
+		return view === "stored" ? stored(path, fromByte, maxBytes) : titled(path, fromByte, firstPageBytes);
 	}
 	return reads;
 }
@@ -1358,7 +1366,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
 		if (backend.readChunks) {
 			this.readChunks = chunkReads(
-				(path, fromByte) => this.#readChunks(path, fromByte),
+				(path, fromByte, firstPageBytes) => this.#readChunks(path, fromByte, firstPageBytes),
 				(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),
 			);
 		}

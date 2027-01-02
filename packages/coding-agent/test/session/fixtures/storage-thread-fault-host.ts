@@ -3,11 +3,13 @@
  * with one fault the row arms. `StorageThreadHost.start()` spawns the entry itself and has no seam for a fault, so a
  * row that needs one inside the thread is the host: the handshake below is the host's, in one row's worth of code,
  * and it serves a worker client (`clientEnds`, `clientClosed`) as a host does. Used by `../sql-storage-thread.test.ts`
- * and by `./storage-thread-rejection-process.ts`, which runs it outside the test runner.
+ * and by `./storage-thread-rejection-process.ts`, which runs it outside the test runner; and, over
+ * `./storage-thread-spy-entry.ts` instead, by `../storage-thread-members.test.ts`.
  */
 import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
 import type { StorageCapabilities, StorageClientEnds } from "@oh-my-pi/pi-coding-agent/session/storage-thread-protocol";
 import type { StorageThreadFault } from "./storage-thread-fault-entry";
+import type { StorageThreadSpyCommand } from "./storage-thread-spy-entry";
 
 export interface FaultThread {
 	/** The opened store's optional members and flags, as `StorageThreadHost.capabilities`. */
@@ -31,10 +33,10 @@ export interface FaultThread {
 	/** The death word the thread sets on its own fatal path, which every client's sync wait reads. */
 	dead(): boolean;
 	/**
-	 * Arm `fault`; resolves once the thread has it in place. `match`, for the faults that take one (see the entry's
-	 * module doc), is the end of the paths the fault acts on.
+	 * Arm `fault`, or give the spy entry a command; resolves once the thread has it in place. `match`, for the faults
+	 * that take one (see the entry's module doc), is the end of the paths the fault acts on.
 	 */
-	fault(fault: StorageThreadFault, match?: string): Promise<void>;
+	fault(fault: StorageThreadFault | StorageThreadSpyCommand, match?: string): Promise<void>;
 	/**
 	 * The thread's heap after a full collection there (the entry's `state` command): `heapStats()` of `bun:jsc`, its
 	 * `heapSize`, `objectCount` and `objectTypeCounts`, with the entry's own `counts` where it has them.
@@ -58,16 +60,19 @@ export interface StorageThreadState {
 export interface FaultThreadOptions {
 	/** The one deadline of a failed delete whose outcome stays unknown (`options.dropDeadlineMs`). */
 	readonly dropDeadlineMs?: number;
+	/** The thread's module: `./storage-thread-fault-entry.ts` when unset, or e.g. `./storage-thread-spy-entry.ts`. */
+	readonly entry?: URL;
 }
 
 /** Spawn the thread over `dsn` and open its store; resolves once the store is open. */
 export async function startFaultThread(dsn: string, threadOptions: FaultThreadOptions = {}): Promise<FaultThread> {
-	const worker = new Worker(new URL("./storage-thread-fault-entry.ts", import.meta.url).href, { type: "module" });
+	const entry = threadOptions.entry ?? new URL("./storage-thread-fault-entry.ts", import.meta.url);
+	const worker = new Worker(entry.href, { type: "module" });
 	const death = new SharedArrayBuffer(4);
 	const ready = Promise.withResolvers<StorageCapabilities>();
 	const drainHeld = Promise.withResolvers<void>();
 	const writerFlushHeld = Promise.withResolvers<void>();
-	const armed = new Map<StorageThreadFault, (() => void)[]>();
+	const armed = new Map<string, (() => void)[]>();
 	const helds = new Map<string, PromiseWithResolvers<void>>();
 	const heldLog: string[] = [];
 	const heldSignal = (what: string): PromiseWithResolvers<void> => {
@@ -86,7 +91,7 @@ export async function startFaultThread(dsn: string, threadOptions: FaultThreadOp
 		const data = event.data as {
 			type?: string;
 			capabilities?: StorageCapabilities;
-			fault?: StorageThreadFault;
+			fault?: string;
 			what?: string;
 		} | null;
 		if (!data || typeof data !== "object") return;
@@ -154,7 +159,7 @@ export async function startFaultThread(dsn: string, threadOptions: FaultThreadOp
 		clientEnds,
 		clientClosed: (name: string) => worker.postMessage({ type: "session-storage-client-closed", client: name }),
 		dead: () => Atomics.load(deathWord, 0) === 1,
-		fault(fault: StorageThreadFault, match?: string): Promise<void> {
+		fault(fault: StorageThreadFault | StorageThreadSpyCommand, match?: string): Promise<void> {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			const waiters = armed.get(fault) ?? [];
 			waiters.push(resolve);
