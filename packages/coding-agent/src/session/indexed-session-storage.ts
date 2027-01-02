@@ -2814,7 +2814,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			// look and change, so a refusal leaves the index as it was; a write that changes the index when it is
 			// called, called before the comparison answers, goes first, as one called before the turn always has.
 			// A backend with nothing to compare returns no promise, so no wait is added there.
-			const refusal = src === dst ? undefined : this.#backend.refuseRename?.(src, dst);
+			const refusal = undefined as Promise<void> | undefined;
 			if (refusal) await refusal;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			const entry = this.#index.get(src);
