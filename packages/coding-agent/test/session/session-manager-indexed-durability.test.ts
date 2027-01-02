@@ -213,6 +213,47 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
+	// A database client can try to reach its server for half a minute before it gives a write up, and whoever warns
+	// of unsaved work after a minute would then warn half a minute late.
+	it.each(["append", "writeFull"] as const)(
+		"reports a failure from the time the store got the refused %s, and a slow one that lands not at all",
+		async publish => {
+			const { backend, manager, user, settle } = await setup(true);
+			const reported: number[] = [];
+			manager.onPersistenceError((_error, since) => reported.push(since));
+			let got = 0;
+			const write = async (text: string, refused: boolean) => {
+				const publishes = backend[publish].bind(backend) as (...args: unknown[]) => Promise<void>;
+				spyOn(backend, publish).mockImplementationOnce(async (...args: unknown[]) => {
+					got = Date.now();
+					await Bun.sleep(30);
+					if (refused) throw new Error("the server closed the connection");
+					await publishes(...args);
+				});
+				user(text);
+				if (publish === "writeFull") {
+					await settle();
+					const entry = manager.getEntries().at(-1);
+					if (entry?.type !== "message" || entry.message.role !== "user")
+						throw new Error("expected the user entry");
+					(entry.message as UserMessage).content = `${text}, edited`;
+					await manager.rewriteEntries().catch(() => {});
+				}
+				await settle();
+			};
+
+			await write("slow", false);
+			expect(reported).toEqual([]);
+
+			const before = Date.now();
+			await write("refused", true);
+			expect(reported).toHaveLength(1);
+			expect(reported[0]).toBeGreaterThanOrEqual(before);
+			expect(reported[0]).toBeLessThanOrEqual(got);
+			await manager.close();
+		},
+	);
+
 	it("refuses one switch when an indexed append rejects during its writer drain", async () => {
 		const backend = new FakeBackend();
 		const storage = new DrainRejectingIndexedStorage(backend);

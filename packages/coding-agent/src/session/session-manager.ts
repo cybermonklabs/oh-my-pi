@@ -322,6 +322,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
+import { refusedWriteStart } from "./session-storage-errors";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
 	copyTranscriptTree,
@@ -3388,7 +3389,7 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** An observer has been told of the current failure episode, so its end is told too. */
 	#diskFailureTold = false;
-	/** When the first write of the current failure episode was refused, in Unix milliseconds. */
+	/** When the store got the first write it refused in the current failure episode, in Unix milliseconds. */
 	#diskFailureSince: number | undefined;
 	/**
 	 * The session left a file an observer was told had failed, before the store held every entry of it: no write of
@@ -4216,8 +4217,14 @@ export class SessionManager {
 
 	#tellPersistenceError(observer: (error: Error, since: number) => void, error: Error): void {
 		this.#diskFailureTold = true;
-		this.#diskFailureSince ??= Date.now();
-		this.#invokePersistenceObserver(observer, error, this.#diskFailureSince);
+		this.#invokePersistenceObserver(observer, error, this.#failingSince(error));
+	}
+
+	/** When the store got the first write it refused in this failure episode, which `error` begins if none runs. */
+	#failingSince(error: Error): number {
+		const refused = error instanceof SessionPersistenceIndeterminateError ? error.operationError : error;
+		this.#diskFailureSince ??= refusedWriteStart(refused) ?? Date.now();
+		return this.#diskFailureSince;
 	}
 
 	/**
@@ -4256,7 +4263,7 @@ export class SessionManager {
 			this.#notedLockTimeouts.add(error);
 		}
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
-		this.#diskFailureSince ??= Date.now();
+		this.#failingSince(error);
 		// Only an outage waits for the store to accept writes again. A
 		// write whose lines changed between the store's two passes counts as
 		// one: it replaced nothing. A permission refusal, a conflict or any
@@ -13136,9 +13143,10 @@ export class SessionManager {
 	 * A failure latched before this call — a store that failed on its first write,
 	 * before the host wired its observer — is replayed to the new subscriber.
 	 * Without the replay the host sees only a dispose rejection it cannot
-	 * attribute to persistence (issue #11493). `since` is when the first write
-	 * of the episode was refused, in Unix milliseconds. The first subscriber
-	 * also gets each {@link SessionEntryEditConflictError} no subscriber heard:
+	 * attribute to persistence (issue #11493). `since` is when the store got
+	 * the first write it refused in the episode, in Unix milliseconds: earlier
+	 * than the refusal where a database client tried for a while. The first
+	 * subscriber also gets each {@link SessionEntryEditConflictError} no subscriber heard:
 	 * an edit a whole read refused while none was registered. The store holds
 	 * the other writer's value of that entry, so it begins no episode.
 	 */

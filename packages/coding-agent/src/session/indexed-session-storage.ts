@@ -28,7 +28,7 @@ import {
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
-import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
+import { eexist, enoent, keepRefusedWriteStart, SessionIndexScopeError } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
 	overlayTitleSlotPrefix,
@@ -3085,6 +3085,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
+			const startedAt = Date.now();
 			try {
 				await this.#backend.appendBatch(
 					path,
@@ -3095,13 +3096,19 @@ export class IndexedSessionStorage implements SessionStorage {
 				for (const queued of lines) queued.settled.resolve();
 				return;
 			} catch (err) {
-				if (!(err instanceof SessionAppendBatchRolledBackError)) throw err;
+				if (!(err instanceof SessionAppendBatchRolledBackError))
+					throw keepRefusedWriteStart(toError(err), startedAt);
 			}
 		}
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			const startedAt = Date.now();
+			try {
+				await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			} catch (err) {
+				throw keepRefusedWriteStart(toError(err), startedAt);
+			}
 			queued.line = "";
 			queued.settled.resolve();
 		}
@@ -3252,11 +3259,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		// A write queued while the open is deferred (see openOnFirstUse) waits for it; any other runs as it always did.
 		const settled = Promise.all(previous);
 		// Unset while the operation is skipped, which forwards the failure that skipped it.
-		let ran = false;
+		let startedAt: number | undefined;
 		const operation = (this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
 			.then(
 				() => {
-					ran = true;
+					startedAt = Date.now();
 					return task();
 				},
 				// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
@@ -3270,8 +3277,9 @@ export class IndexedSessionStorage implements SessionStorage {
 			.then(() => {});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
+			if (startedAt !== undefined) keepRefusedWriteStart(error, startedAt);
 			// A skipped operation forwards a failure noted where it was first seen, which a drain may have reported since.
-			if (options.trackDrain && !this.#noteFailure(error, unique, place, !ran)) throw error;
+			if (options.trackDrain && !this.#noteFailure(error, unique, place, startedAt === undefined)) throw error;
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {

@@ -49,3 +49,20 @@ export class SessionIndexScopeError extends Error {
 		this.path = path;
 	}
 }
+
+const refusedWriteStarts = new WeakMap<Error, number>();
+
+/**
+ * Keep when the write that ended with `error` went to the store (Unix milliseconds), and return `error`. A database
+ * client can try for half a minute before it gives a write up, so the refusal alone does not say since when nothing
+ * is saved. The first time kept stays: a write that a failed one held back ends with the same error.
+ */
+export function keepRefusedWriteStart(error: Error, startedAt: number): Error {
+	if (!refusedWriteStarts.has(error)) refusedWriteStarts.set(error, startedAt);
+	return error;
+}
+
+/** When the write that ended with `error` went to the store, or `undefined` where the store did not keep it. */
+export function refusedWriteStart(error: Error): number | undefined {
+	return refusedWriteStarts.get(error);
+}
