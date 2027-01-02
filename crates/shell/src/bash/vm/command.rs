@@ -6946,9 +6946,6 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 			// never reports. zsh leaves by `_exit` or `realexit` whatever ran
 			// (exec.c:829, 4186): no `EXIT` trap.
 			exec::drop_times(vp);
-			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-				exec::spend_exit_trap(vp);
-			}
 			Flow::Exit(status, exec::Jump::Direct)
 		},
 	}
