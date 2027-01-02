@@ -246,4 +246,28 @@ describe("OpenAI API-billed Responses web search", () => {
 			expect(String((error as Error).message)).not.toContain(API_KEY);
 		},
 	);
+
+	// A proxy or OpenAI can put any text in these fields, a private id or a token-shaped string included.
+	it("names an HTTP error's type, code and param only for values omp knows", async () => {
+		const token = "sk-proj-Ab12Cd34Ef56";
+		const messages: string[] = [];
+		for (const [status, error] of [
+			[400, { type: token, code: token, param: token }],
+			[400, { type: "invalid_request_error", code: "acct_private_42", param: "org-private_7" }],
+			[400, { type: "invalid_request_error", code: "unsupported_parameter", param: "reasoning.effort" }],
+			[429, { type: "insufficient_quota", code: "insufficient_quota", param: null }],
+			[429, { type: "rate_limit_error", code: "rate_limit_exceeded", param: null }],
+		] as const) {
+			const { params } = setup(() => Response.json({ error: { ...error, message: "x" } }, { status }));
+			const failure = await searchOpenAIResponses(params).catch((caught: unknown) => caught);
+			messages.push(String((failure as Error).message));
+		}
+		expect(messages).toEqual([
+			"OpenAI Responses API rejected the request (400)",
+			"OpenAI Responses API rejected the request (400): type=invalid_request_error",
+			"OpenAI Responses API rejected the request (400): type=invalid_request_error, code=unsupported_parameter, param=reasoning.effort",
+			"OpenAI API rate limit reached (429): type=insufficient_quota, code=insufficient_quota",
+			"OpenAI API rate limit reached (429): type=rate_limit_error, code=rate_limit_exceeded",
+		]);
+	});
 });
