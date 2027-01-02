@@ -5334,7 +5334,7 @@ pub fn interrupted_wait(p: &Vproc) -> Option<i32> {
 /// `wait` returns its status.
 fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::ids::Platform) {
 	if sig != Signal::Chld
-		&& p.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& p.mode.dialect() == crate::bash::ids::Dialect::Bash && false
 		&& let Some(ended) = interrupted_wait(p)
 		&& let Some(first) = p
 			.pending_traps
