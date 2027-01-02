@@ -39,6 +39,8 @@ let callsTool: boolean;
 let dropsCachedKey: boolean;
 /** The keys the provider answers with a 401. */
 let refusedKeys: Set<string>;
+/** Called when a request of the turn arrives, which then runs until its signal aborts. */
+let onRequestInFlight: (() => void) | undefined;
 
 beforeEach(() => {
 	requests = [];
@@ -46,6 +48,7 @@ beforeEach(() => {
 	callsTool = false;
 	dropsCachedKey = true;
 	refusedKeys = new Set();
+	onRequestInFlight = undefined;
 	kit = new LeanSessionKit("omp-key-command-retry-", {
 		registry: (authStorage, modelsPath) => {
 			const dir = modelsPath.slice(0, -"models.yml".length);
@@ -81,6 +84,14 @@ beforeEach(() => {
 					{ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } },
 					{ status: 401 },
 				);
+			}
+			if (onRequestInFlight) {
+				const signal = init?.signal;
+				if (!signal) throw new Error("setup: expected a request signal");
+				queueMicrotask(onRequestInFlight);
+				const { promise, reject } = Promise.withResolvers<Response>();
+				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+				return promise;
 			}
 			return callsTool && !body.includes("tool_result")
 				? toolCallAnswer(requests.length, "drop_key", {})
@@ -251,6 +262,24 @@ describe("a turn whose key outage outlasts its retries", () => {
 		expect(reply.stopReason).toBe("error");
 		expect(retryDelays).toHaveLength(1);
 
+		expect(hasRestorableTurn(session.sessionManager.getBranch())).toBe(false);
+	});
+
+	it("ends with one stop record when the person stops it with the retried request in flight", async () => {
+		const session = await startSession({ recovers: true });
+		session.subscribe(event => {
+			// The first retry sends a request, which the mock holds open; the stop then ends that request too.
+			if (event.type === "auto_retry_start") onRequestInFlight = () => session.abortRetry();
+		});
+		await ask(session);
+
+		const stopRecords = session.sessionManager
+			.getBranch()
+			.filter(
+				entry =>
+					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "aborted",
+			);
+		expect(stopRecords).toHaveLength(1);
 		expect(hasRestorableTurn(session.sessionManager.getBranch())).toBe(false);
 	});
 

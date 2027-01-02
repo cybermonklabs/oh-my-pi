@@ -5661,9 +5661,17 @@ export class TurnRecovery {
 		const stopped = this.#retriedFailure;
 		if (stopped && this.#retryCancelRequested && this.#retryCancelStopsTurn) {
 			this.#stoppedAttempts.add(stopped);
-			// The stop ends the turn in the session too: else `omp --restore` would send a key outage's turn again.
+			// The stop ends the turn in the session too: else `omp --restore` would send a key outage's turn again. A stop
+			// of the retried request in flight needs none: that request's abort already stored a stop record of its own.
 			if (stopped.credentialUnavailable) {
-				this.#host.appendSessionMessage(createTurnAbortRecord(stopped, "Retry cancelled", Date.now()));
+				const last = this.#host.sessionManager.getBranchView().findLast(entry => entry.type === "message");
+				if (
+					last?.type !== "message" ||
+					last.message.role !== "assistant" ||
+					last.message.stopReason !== "aborted"
+				) {
+					this.#host.appendSessionMessage(createTurnAbortRecord(stopped, "Retry cancelled", Date.now()));
+				}
 			}
 		}
 		// The saga is taken before the first await, so a saga that starts meanwhile keeps its own state.
