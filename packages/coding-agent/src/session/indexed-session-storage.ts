@@ -11,6 +11,7 @@ import {
 	childDirNames,
 	childKeyName,
 	joinSessionLines,
+	SessionArtifactsRemovalError,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -2454,17 +2455,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (removeError) throw removeError;
 			// Tool artifacts and sidecars stay on local disk whatever holds the
 			// transcripts, so removing the session removes them as the file
-			// backend's delete does.
+			// backend's delete does. The transcript is gone by now (the removal
+			// succeeded, or a read confirmed it): the error says so.
 			try {
 				await fs.promises.rm(artifactsDir, { recursive: true, force: true });
 			} catch (err) {
-				const error = toError(err);
-				throw new Error(
-					`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
-					{
-						cause: error,
-					},
-				);
+				throw new SessionArtifactsRemovalError(sessionPath, artifactsDir, toError(err));
 			}
 		} finally {
 			reservation.release();
