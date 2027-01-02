@@ -297,4 +297,19 @@ describe("an OpenAI web search reply that failed at HTTP 200", () => {
 		expect((error as { code?: string }).code).toBe(code);
 		expect(AIError.isCyberPolicyRefusal(error)).toBe(refusal);
 	});
+
+	// A proxy or OpenAI can put any text in the code, a token-shaped string included.
+	it("names the code of a failed reply only for a value omp knows", async () => {
+		const messages: string[] = [];
+		for (const code of ["sk-proj-Ab12Cd34Ef56", "cyber_policy", "server_error"]) {
+			const { params } = setup(failed({ code, message: "x" }));
+			const failure = await searchOpenAIResponses(params).catch((caught: unknown) => caught);
+			messages.push(String((failure as Error).message));
+		}
+		expect(messages).toEqual([
+			"OpenAI Responses API returned a failed response",
+			"OpenAI Responses API returned a failed response: code=cyber_policy",
+			"OpenAI Responses API returned a failed response: code=server_error",
+		]);
+	});
 });

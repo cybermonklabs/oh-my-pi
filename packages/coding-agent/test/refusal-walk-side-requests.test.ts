@@ -31,7 +31,7 @@ import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/prov
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
-import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 /**
@@ -253,7 +253,7 @@ describe("web search", () => {
 		});
 		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 		const result = await runSearchQuery({ query: "anything" }, { authStorage, modelRegistry, settings });
-		return { asked, text: result.content.map(block => block.text).join("\n") };
+		return { asked, text: result.content.map(block => block.text).join("\n"), details: result.details };
 	}
 
 	// The wording OpenAI's grounded search gives a 400 (`providers/openai.ts`).
@@ -294,6 +294,32 @@ describe("web search", () => {
 	it("control: an ordinary failure at HTTP 200 still walks to the next OpenAI-grounded search", async () => {
 		const { asked } = await search([OPENAI, CODEX, CLAUDE], failedAt200("server_error"));
 		expect(asked).toEqual([ref(OPENAI), ref(CODEX), ref(CLAUDE)]);
+	});
+
+	/** Each logger call from here to the end of the test. */
+	function capturedLog(): unknown[] {
+		const calls: unknown[] = [];
+		for (const level of ["error", "warn", "info", "debug"] as const) {
+			vi.spyOn(logger, level).mockImplementation((message, context) => void calls.push({ level, message, context }));
+		}
+		return calls;
+	}
+
+	// A proxy or OpenAI can put any text in the code, a token-shaped string included.
+	it("keeps a token-shaped code of a reply that failed at HTTP 200 out of the result and the log", async () => {
+		const token = "sk-proj-Ab12Cd34Ef56";
+		const log = capturedLog();
+		const { asked, text, details } = await search([OPENAI, CODEX], failedAt200(token));
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+		expect(text).toContain("OpenAI Responses API returned a failed response");
+		expect(JSON.stringify({ text, details, log })).not.toContain(token);
+	});
+
+	it("control: a cyber_policy reply that failed at HTTP 200 still names its code and ends the walk", async () => {
+		const { asked, text, details } = await search([OPENAI, CODEX], failedAt200("cyber_policy"));
+		expect(asked).toEqual([ref(OPENAI)]);
+		expect(text).toContain("code=cyber_policy");
+		expect(JSON.stringify(details)).toContain("code=cyber_policy");
 	});
 
 	// A 403 as OpenAI's grounded search receives it: the body's code says whether the content was refused.

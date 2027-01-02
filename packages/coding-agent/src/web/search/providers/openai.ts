@@ -172,9 +172,10 @@ function httpError(status: number, bodyText: string): SearchProviderError {
 function readResponse(payload: unknown, modelId: string, resultLimit: number): SearchResponse {
 	// A reply can fail at HTTP 200 (`status: "failed"`, or an `error`), with or without a code. What it made before
 	// it failed is no result, and its code (`cyber_policy`, say) rides on the error, where the refusal walk reads it.
+	// The message names the code only for a value omp knows, as for an HTTP error.
 	const failure = mediaReplyFailure(payload);
 	if (failure) {
-		const detail = failure.code ? `: code=${failure.code}` : "";
+		const detail = failure.code && Object.hasOwn(KNOWN_ERROR_VALUES, failure.code) ? `: code=${failure.code}` : "";
 		throw new SearchProviderError(
 			"openai",
 			`OpenAI Responses API returned a failed response${detail}`,
