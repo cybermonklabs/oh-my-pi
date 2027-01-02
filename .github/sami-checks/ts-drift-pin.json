@@ -382,7 +382,7 @@
     {"path": ".github/sami/rust-test-ignored-root.txt", "pinned": "whole file", "sha256": "41678a2d06780c12dc7961e4f9706e0aaa375b472d388facab62515d86ea272f"},
     {"path": ".github/sami/rust-test-ignored.txt", "pinned": "whole file", "sha256": "d87af408a4580a20953386889522178cfde4d34b6662fad7c3a2a0de7e7ffc15"},
     {"path": ".github/sami/rust-test-known-failures.txt", "pinned": "whole file", "sha256": "ff58a8cf57710776d60425c1d1b4044f8a2497d9ebfed935cc5aa608c596cbef"},
-    {"path": ".github/sami/rust-test-known-output.txt", "pinned": "whole file", "sha256": "a18355017bdcec0d5c3c4daf25f1612144986d4b5c5bbe41ff9216a109acab69"},
+    {"path": ".github/sami/rust-test-known-output.txt", "pinned": "whole file", "sha256": "731c29d77351cfe9065f8e27456a0dd5829871266377c38a03ee2eca0c44dd86"},
     {"path": ".github/sami/rust-test-known-raw-output.txt", "pinned": "whole file", "sha256": "dde96e24f8531c72e16e0678b721d4dcdcd0a28f41da0e21dad72a3985b73409"},
     {"path": ".github/sami/rust-test-known-skips.txt", "pinned": "whole file", "sha256": "0d66bb373e1bec52fc282108ff6fe1c085316508136b3b7ecb3179f4937b083f"},
     {"path": ".github/sami/rust-test-listings-drift.sh", "pinned": "whole file", "sha256": "2df288fb40f535f2b12400f295f84917ea06bf2ab959be2847d88319e9f37095"},
