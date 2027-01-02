@@ -3636,13 +3636,6 @@ impl Read for Stdin {
 		if self.cancel.fired() {
 			return Err(omp_vfs::cancelled());
 		}
-		// A zero-byte read returns 0 at once, as read(2) does on a pipe,
-		// terminal or file: no readiness wait (one lasts until input comes),
-		// and no zero-byte `ReadFile`, which on an empty Windows pipe waits
-		// for data too.
-		if buf.is_empty() {
-			return Ok(0);
-		}
 		#[cfg(unix)]
 		if let Some(fd) = self.fd {
 			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
@@ -3651,6 +3644,7 @@ impl Read for Stdin {
 		}
 		#[cfg(windows)]
 		if self.pipe
+			&& !buf.is_empty()
 			&& let OpenFile::File(file) = &self.file
 		{
 			omp_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
