@@ -424,10 +424,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		/**
-		 * An append queued behind one that ended `not sent` (r6 section 13, 02:44Z, case 1): the engine
-		 * refuses the first append before its `COMMIT`, so the second, whose frame holds the first line, fails
-		 * `SessionWriteNotSentError` with that refusal as its cause and sends nothing. The manager keeps both lines in
-		 * memory, and its flush rejects. The refusal per engine: on MySQL and MariaDB the store's own, before anything is
+		 * An append behind one that ended not sent: the engine refuses the first append before its `COMMIT`. The second
+		 * line, recorded while the first is in flight, waits in the manager and is not sent once the first is refused; a
+		 * request of its own that held it would fail `SessionWriteNotSentError` with that refusal as its cause and send
+		 * nothing. The manager keeps both lines in memory, and its flush rejects. The refusal per engine: on MySQL and
+		 * MariaDB the store's own, before anything is
 		 * sent, of a line the server's `max_allowed_packet` cannot hold (`SessionWriteTooLargeError`); on PostgreSQL and
 		 * SQLite a trigger the test installs, which refuses the part that carries the first line. PostgreSQL's own refusal
 		 * of a line (22021, a NUL) cannot come through the manager, which writes JSON, whose NUL is escaped; SQLite refuses
@@ -466,34 +467,31 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const manager = await SessionManager.open(s.file, path.dirname(s.file), store, OPTIONS);
 				await manager.claimOpenedSession({});
 				await manager.flush();
-				const appends: Answer[] = [];
-				const queue = store._queueAppend.bind(store);
-				Object.defineProperty(store, "_queueAppend", {
-					configurable: true,
-					value: (...args: Parameters<typeof store._queueAppend>) => {
-						const queued = queue(...args);
-						void answerOf(queued.settled).then(answer => appends.push(answer));
-						return queued;
-					},
-				});
+				const appends = spyAppends(store);
 				// The first line past the packet on MySQL and MariaDB; the trigger's marker elsewhere.
 				manager.appendMessage(userTurn(adapter === "mysql" ? `${"x".repeat(300_000)} ${REFUSED}` : REFUSED));
 				manager.appendMessage(userTurn(LATER));
+				// Read before any flush: a flush sends the lines past the frontier again, in a call of their own.
+				await until(() => appends[0]?.answer !== undefined, 30_000, { what: "the first append's answer" });
+				await store.drain(s.file).catch(() => undefined);
+				await until(() => appends.every(append => append.answer !== undefined), 30_000, {
+					what: "every append's answer",
+				});
+				const first = appends[0]!;
+				const refusal = first.answer?.error instanceof Error ? first.answer.error : undefined;
+				// Each request that held the second line: none, or one the store answered not sent, with the refusal as cause.
+				const later = appends.filter(append => append.line.includes(LATER)).map(append => append.answer?.error);
 				const flushed = await nameOf(manager.flush());
-				await until(() => appends.length >= 2, 30_000, { what: "both appends' answers" });
-				const [first, second] = appends;
 				const held = manager.getEntries().map(entry => JSON.stringify(entry));
 				const row = await db.row(s.file);
 				await manager.close().catch(() => undefined);
-				const refusal = first?.error instanceof Error ? first.error : undefined;
-				const later = second?.error instanceof Error ? second.error : undefined;
 				expect({
 					refusedByEngine:
 						adapter === "mysql"
 							? refusal?.name === "SessionWriteTooLargeError"
 							: (refusal?.message.includes("refused by the test") ?? false),
-					second: second?.answer,
-					secondCause: refusal !== undefined && later?.cause === refusal,
+					firstCarries: [count(first.line, REFUSED), count(first.line, LATER)],
+					laterSent: later.some(error => !(error instanceof SessionWriteNotSentError && error.cause === refusal)),
 					held: [
 						held.filter(text => text.includes(REFUSED)).length,
 						held.filter(text => text.includes(LATER)).length,
@@ -502,8 +500,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					flushed: flushed === "ok" ? "resolved" : "rejected",
 				}).toEqual({
 					refusedByEngine: true,
-					second: SessionWriteNotSentError.name,
-					secondCause: true,
+					firstCarries: [1, 0],
+					laterSent: false,
 					held: [1, 1],
 					stored: [0, 0],
 					flushed: "rejected",

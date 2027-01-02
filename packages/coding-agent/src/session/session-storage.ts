@@ -1752,6 +1752,12 @@ export interface SessionStorage {
 	 * Agent sessions wait before model requests and tool results, not from the writer that frees capacity.
 	 */
 	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
+	/**
+	 * Hold `path`'s write turn open for writes the caller holds back and will queue soon: until the returned release is
+	 * called, {@link drain}, {@link drainSessions} and the store's wait at process exit wait for the path as for a write
+	 * queued on it. It orders and blocks no write. The caller queues the held writes before it releases the hold.
+	 */
+	holdWriteTurn?(path: string): () => void;
 }
 
 /** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */

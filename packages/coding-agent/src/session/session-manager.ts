@@ -1940,6 +1940,33 @@ function durableFrontier(generation: number, count: number, size: number): Durab
 	};
 }
 
+/** An append call of the entries `[start, end)`, `bytes` long, past `startSize` of the session file `appendedTo`. */
+interface TailCall {
+	readonly start: number;
+	readonly startSize: number;
+	readonly appendedTo: string;
+	end: number;
+	bytes: number;
+}
+
+/** An append call that waits until the calls of its frontier that are out have answered. */
+interface WaitingTailCall extends TailCall {
+	readonly writer: SessionStorageWriter;
+	chunk: string;
+	/** Resolves once the call has answered, or once it will not be sent: a flush waits for it. */
+	readonly answered: PromiseWithResolvers<void>;
+}
+
+/** On a store that takes receipts: a frontier's append calls that have not answered, and the calls that wait for them. */
+interface TailCalls {
+	out: number;
+	/** A call out was refused, or ended not sent or void: no call that waits is sent. */
+	refused: boolean;
+	readonly waiting: WaitingTailCall[];
+	/** While a call waits: the release of the write turn held in the store for each path a call waits for. */
+	readonly turns: Map<string, () => void>;
+}
+
 /** Entries another writer added to the session file, and where they sit in it (see `#foreignEntryScan`). */
 interface ForeignEntries {
 	foreign: SessionEntry[];
@@ -5279,6 +5306,7 @@ export class SessionManager {
 	}
 
 	#closeWriterEventually(): void {
+		this.#sendWaitingTailCallsNow();
 		const writer = this.#writer;
 		this.#writer = undefined;
 		if (writer) {
@@ -5289,6 +5317,7 @@ export class SessionManager {
 	}
 
 	async #closeWriterHandle(): Promise<void> {
+		this.#sendWaitingTailCallsNow();
 		const writer = this.#writer;
 		if (!writer) return;
 		this.#writer = undefined;
@@ -5355,6 +5384,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#deferRewriteForPendingDrop()) return;
 		const previousDiskTail = this.#diskTail;
+		this.#sendWaitingTailCallsNow();
 		const writer = this.#writer;
 		this.#diskEpoch++;
 		const epoch = this.#diskEpoch;
@@ -6574,8 +6604,10 @@ export class SessionManager {
 			// Absent or unreadable: nothing on disk is known, and a rewrite restores the journal unless its directory went too.
 			return this.#writer?.removedWithDirectory?.() ? durable : undefined;
 		}
-		if (storedSize === durable.issuedSize) return durable;
-		if (storedSize < durable.issuedSize || !this.#adoptEntriesAppendedPastFrontier(sessionFile, durable, storedSize))
+		// The calls that wait for an append call out (see #waitForTailCalls) are issued, and not in the store yet.
+		const issuedSize = durable.issuedSize - this.#waitingTailBytes(durable);
+		if (storedSize === issuedSize) return durable;
+		if (storedSize < issuedSize || !this.#adoptEntriesAppendedPastFrontier(sessionFile, durable, storedSize))
 			return undefined;
 		const adopted = this.#durable;
 		return adopted?.issuedSize === storedSize ? adopted : undefined;
@@ -6639,6 +6671,8 @@ export class SessionManager {
 	 * follow the frontier's issued position, and advance the frontier over
 	 * them: at once on storage that applies the bytes before returning, on
 	 * confirmation on a deferring backend. Throws when the writer refuses it.
+	 * On a store that takes receipts, while an append call of the frontier is
+	 * out, the chunk waits for it instead ({@link #waitForTailCalls}).
 	 */
 	#appendTailChunk(
 		writer: SessionStorageWriter,
@@ -6667,12 +6701,33 @@ export class SessionManager {
 		// On a store that takes receipts the chunk is one request (CHAIN9 section 2) and the call answers on its own:
 		// its own result, never an earlier append's error that the writer keeps.
 		const receipts = this.#storage.takesReceipts === true;
+		const calls = receipts ? this.#tailCallsOf(durable) : undefined;
+		if (calls && calls.out > 0) {
+			this.#waitForTailCalls(writer, durable, calls, start, end, chunk, bytes);
+			return;
+		}
 		if (writer.appendSync && !receipts) writer.appendSync(chunk);
 		const appendedTo = this.#sessionFile ?? "";
 		const confirmation = writer.appendSync && !receipts ? writer.flush() : writer.append(chunk);
 		const startSize = durable.issuedSize;
 		durable.issued = end;
 		durable.issuedSize += bytes;
+		void this.#settleTailCall(durable, { start, startSize, appendedTo, end, bytes }, confirmation, receipts, calls);
+	}
+
+	/**
+	 * Move `durable` over the append call `call` once `confirmation` answers: confirmed, or rewound when it failed; on a
+	 * store that takes receipts, once its outcome settles when it is unknown. Resolves once the call has answered; with
+	 * `calls`, the call counts as out until then.
+	 */
+	#settleTailCall(
+		durable: DurableFrontier,
+		call: TailCall,
+		confirmation: Promise<unknown>,
+		receipts: boolean,
+		calls: TailCalls | undefined,
+	): Promise<void> {
+		const { start, startSize, appendedTo, end, bytes } = call;
 		let moved = false;
 		const confirm = (): void => {
 			// The frontier moves once per request (CHAIN9 section 2).
@@ -6713,6 +6768,11 @@ export class SessionManager {
 				durable.issuedSize = startSize;
 				for (const key of durable.confirmedAhead.keys()) if (key >= start) durable.confirmedAhead.delete(key);
 			}
+			// The store would refuse every call that waits for this one as not sent: none is sent.
+			if (calls && calls.out > 0) {
+				calls.refused = true;
+				this.#dropTailCalls(durable, calls);
+			}
 			// Another writer changed the file under the append: recover as a write-time conflict does.
 			if (this.#recoverQueuedConflict(err, appendedTo)) return;
 			if (err instanceof SessionLeaseFenceTimeoutError && this.#holdsEveryEntry()) return;
@@ -6732,10 +6792,158 @@ export class SessionManager {
 					return;
 				}
 				fail(err);
+				// A call answered void leaves the path unconfirmed, so no append finds the file at its stored size: settle
+				// and read it now, as the next request of the path would before its own attempt, so that a flush sends the
+				// entries again.
+				return receipts && this.#storage.isUnconfirmed?.(appendedTo)
+					? this.#settleBeforeAdopt(appendedTo).catch(() => {})
+					: undefined;
 			},
 		);
 		this.#pendingAppendConfirmations.add(settled);
 		void settled.finally(() => this.#pendingAppendConfirmations.delete(settled));
+		if (calls) {
+			calls.out++;
+			void settled.finally(() => this.#endTailCall(durable, calls));
+		}
+		return settled;
+	}
+
+	/** On a store that takes receipts: each frontier's append calls that are out, and the calls that wait for them. */
+	readonly #tailCalls = new WeakMap<DurableFrontier, TailCalls>();
+
+	#tailCallsOf(durable: DurableFrontier): TailCalls {
+		let calls = this.#tailCalls.get(durable);
+		if (!calls) this.#tailCalls.set(durable, (calls = { out: 0, refused: false, waiting: [], turns: new Map() }));
+		return calls;
+	}
+
+	/** The bytes of the calls of `durable` that wait ({@link #waitForTailCalls}): issued, and not in the store yet. */
+	#waitingTailBytes(durable: DurableFrontier): number {
+		let bytes = 0;
+		for (const call of this.#tailCalls.get(durable)?.waiting ?? []) bytes += call.bytes;
+		return bytes;
+	}
+
+	/**
+	 * Keep `chunk`, the `bytes` of entries `[start, end)`, until every append call of `durable` that is out has
+	 * answered: one call is one request, so the entries recorded meanwhile go in one call, not one each. The chunk
+	 * joins the last call that waits while that stays within SESSION_TAIL_APPEND_CHUNK_BYTES (a chunk larger than that
+	 * waits alone), or starts a call. The issued position moves over it now, as a send moves it, and a flush waits for
+	 * the call.
+	 */
+	#waitForTailCalls(
+		writer: SessionStorageWriter,
+		durable: DurableFrontier,
+		calls: TailCalls,
+		start: number,
+		end: number,
+		chunk: string,
+		bytes: number,
+	): void {
+		const startSize = durable.issuedSize;
+		durable.issued = end;
+		durable.issuedSize += bytes;
+		const appendedTo = this.#sessionFile ?? "";
+		// Hold the path's write turn in the store while the chunk waits, so that a drain and the exit wait see it.
+		if (!calls.turns.has(appendedTo)) {
+			const release = this.#storage.holdWriteTurn?.(appendedTo);
+			if (release) calls.turns.set(appendedTo, release);
+		}
+		const last = calls.waiting.at(-1);
+		if (last?.writer === writer && last.end === start && last.bytes + bytes <= SESSION_TAIL_APPEND_CHUNK_BYTES) {
+			last.chunk += chunk;
+			last.end = end;
+			last.bytes += bytes;
+			return;
+		}
+		const answered = Promise.withResolvers<void>();
+		calls.waiting.push({
+			start,
+			startSize,
+			appendedTo,
+			end,
+			bytes,
+			writer,
+			chunk,
+			answered,
+		});
+		this.#pendingAppendConfirmations.add(answered.promise);
+		void answered.promise.finally(() => this.#pendingAppendConfirmations.delete(answered.promise));
+	}
+
+	/**
+	 * Send none of the calls of `durable` that wait: their entries go back past the issued position, where the next
+	 * write of the session finds them, as after a failed append.
+	 */
+	#dropTailCalls(durable: DurableFrontier, calls: TailCalls): void {
+		const first = calls.waiting[0];
+		if (first && this.#durable === durable && durable.issued > first.start) {
+			durable.issued = first.start;
+			durable.issuedSize = first.startSize;
+			for (const key of durable.confirmedAhead.keys()) if (key >= first.start) durable.confirmedAhead.delete(key);
+		}
+		for (const call of calls.waiting.splice(0)) call.answered.resolve();
+		this.#releaseTailTurns(calls);
+	}
+
+	/** Let go of the write turns `calls` holds in the store once no call waits: every call that waited is queued or dropped. */
+	#releaseTailTurns(calls: TailCalls): void {
+		if (calls.waiting.length > 0) return;
+		for (const release of calls.turns.values()) release();
+		calls.turns.clear();
+	}
+
+	/**
+	 * One append call of `durable` has answered. Once none is out, the calls that wait go, in order, each one request.
+	 * None goes after a refusal (see {@link #dropTailCalls}).
+	 */
+	#endTailCall(durable: DurableFrontier, calls: TailCalls): void {
+		if (--calls.out > 0) return;
+		const refused = calls.refused;
+		calls.refused = false;
+		if (refused) this.#dropTailCalls(durable, calls);
+		else this.#sendWaitingTailCalls(durable, calls);
+	}
+
+	/**
+	 * Send the calls that wait for an append call now, behind it, before the writer they go through closes: a close, a
+	 * drain and a read wait only for what the store holds, and the store holds every line it was given. The store
+	 * refuses them as not sent if the call ahead of them fails, as any call queued behind it.
+	 */
+	#sendWaitingTailCallsNow(): void {
+		const durable = this.#durable;
+		const calls = durable && this.#tailCalls.get(durable);
+		// A refusal, a journal replaced since, or a writer closed already: the call ahead decides when it answers.
+		if (!calls || calls.refused || durable.generation !== this.#entriesGeneration) return;
+		if (calls.waiting[0]?.writer.isOpen()) this.#sendWaitingTailCalls(durable, calls);
+	}
+
+	/**
+	 * Send the calls of `durable` that wait, in order, each one request. None goes once `durable` no longer describes
+	 * the journal, or through a writer that closed: those go back to the next write ({@link #dropTailCalls}).
+	 */
+	#sendWaitingTailCalls(durable: DurableFrontier, calls: TailCalls): void {
+		if (this.#durable !== durable || durable.generation !== this.#entriesGeneration) {
+			this.#dropTailCalls(durable, calls);
+			return;
+		}
+		for (let call = calls.waiting[0]; call; call = calls.waiting[0]) {
+			if (!call.writer.isOpen()) {
+				this.#dropTailCalls(durable, calls);
+				return;
+			}
+			calls.waiting.shift();
+			let confirmation: Promise<unknown>;
+			try {
+				confirmation = call.writer.append(call.chunk);
+			} catch (err) {
+				confirmation = Promise.reject(err);
+			}
+			const answered = (): void => call.answered.resolve();
+			void this.#settleTailCall(durable, call, confirmation, true, calls).then(answered, answered);
+		}
+		this.#releaseTailTurns(calls);
 	}
 
 	/**

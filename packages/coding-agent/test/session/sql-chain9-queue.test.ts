@@ -167,8 +167,15 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 60_000);
 		}
 
+		/**
+		 * Two turns recorded in one tick through the manager, the first's answer lost and the settle deciding `void`. The
+		 * second turn waits in the manager while the first's call is out. Void at once: the call answers void, so the
+		 * second turn is never sent on its own. Void at the settle-first: the call answers unknown, the second turn goes
+		 * in a request of its own, and the store refuses it not sent, with the void as its cause. Either way the manager
+		 * hears the refusal before its successor is queued, and the successor stores both turns once, in order.
+		 */
 		for (const arm of ["void-immediate", "void-settle-first"] as const) {
-			it(`Queued in one tick, manager arm ${arm}: the second request is refused not sent before it is sent; the manager hears it before its successor is queued; the successor stores both turns once, in order`, async () => {
+			it(`Queued in one tick, manager arm ${arm}: the second turn is not sent ahead of the first's outcome, alone or at all; the manager hears the refusal before its successor is queued; the successor stores both turns once, in order`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const { store, fault } = await faulted(db, adapter, "");
 				const manager = SessionManager.create(db.dir.path(), db.dir.join("tick"), store, {
@@ -180,15 +187,16 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const file = manager.getSessionFile()!;
 				fault.match = journalWrite(file);
 				// Every append request the manager queues, and each one's answer, in the order they happen.
-				const log: Array<{ request: number; answer?: Answer }> = [];
+				const log: Array<{ request: number; line: string; answer?: Answer }> = [];
 				const queue = store._queueAppend.bind(store);
 				Object.defineProperty(store, "_queueAppend", {
 					configurable: true,
 					value: (...args: Parameters<typeof store._queueAppend>) => {
 						const queued = queue(...args);
 						const request = log.filter(event => event.answer === undefined).length;
-						log.push({ request });
-						void answerOf(queued.settled).then(answer => log.push({ request, answer }));
+						const line = args[1];
+						log.push({ request, line });
+						void answerOf(queued.settled).then(answer => log.push({ request, line, answer }));
 						return queued;
 					},
 				});
@@ -215,25 +223,34 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				fault.holdSettle = undefined;
 				const row = (await db.row(file))!;
 				await manager.close().catch(() => undefined);
-				const answerOfRequest = (request: number) =>
-					log.find(event => event.request === request && event.answer)?.answer;
-				const heardAt = log.findIndex(event => event.request === 1 && event.answer);
-				const successorAt = log.findIndex(event => event.request === 2 && !event.answer);
-				const second = answerOfRequest(1);
+				const answers = log.filter(event => event.answer);
+				const first = answers.find(event => event.request === 0);
+				// Requests that carried the second turn without the first: none, when it waited and was never sent.
+				const alone = answers.filter(event => event.line.includes(Y) && !event.line.includes(X));
+				const successorAt = log.findIndex(
+					event => !event.answer && event.line.includes(X) && event.line.includes(Y),
+				);
+				const heardAt = Math.max(...[first, ...alone].map(event => (event ? log.indexOf(event) : Infinity)));
 				expect({
-					first: answerOfRequest(0)?.answer,
-					second: second?.answer,
-					cause:
-						second?.error instanceof Error && second.error.cause instanceof Error
-							? second.error.cause.name
-							: "none",
-					heardBeforeSuccessor: heardAt >= 0 && successorAt > heardAt,
+					first: first?.answer?.answer,
+					alone: alone.map(event => ({
+						answer: event.answer?.answer,
+						cause:
+							event.answer?.error instanceof Error && event.answer.error.cause instanceof Error
+								? event.answer.error.cause.name
+								: "none",
+					})),
+					heardBeforeSuccessor: successorAt > heardAt,
 					copies: [count(row.content, X), count(row.content, Y)],
 					inOrder: row.content.indexOf(X) < row.content.indexOf(Y),
 				}).toEqual({
 					first: arm === "void-immediate" ? SessionWriteVoidError.name : SessionWriteOutcomeUnknownError.name,
-					second: SessionWriteNotSentError.name,
-					cause: SessionWriteVoidError.name,
+					// Void at once: the second turn waited behind the first's call and was dropped with it. Void at the
+					// settle-first: the first's call answered unknown, so the second went, and the store refused it.
+					alone:
+						arm === "void-immediate"
+							? []
+							: [{ answer: SessionWriteNotSentError.name, cause: SessionWriteVoidError.name }],
 					heardBeforeSuccessor: true,
 					copies: [1, 1],
 					inOrder: true,

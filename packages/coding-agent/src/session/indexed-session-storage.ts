@@ -1302,6 +1302,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * preceding writes settle, even when preparation fails before enqueueing.
 	 */
 	readonly #asyncWriteTail = new Map<string, Promise<void>>();
+	/**
+	 * Writes a caller holds back on each path and will queue soon ({@link holdWriteTurn}): a drain and the exit wait
+	 * wait for them as for a queued write.
+	 */
+	readonly #writeHolds = new Map<string, Set<Promise<void>>>();
 	#nextMtimeMs = 0;
 	/** Paths changed locally while each in-flight backend read of the index ({@link #merge}) ran. */
 	readonly #refreshWindows = new Set<Set<string>>();
@@ -1600,7 +1605,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#gathering.has(file) ||
 			this.#pathTails.has(file) ||
 			this.#pathPending.has(file) ||
-			this.#asyncWriteTail.has(file)
+			this.#asyncWriteTail.has(file) ||
+			this.#writeHolds.has(file)
 		);
 	}
 
@@ -1853,6 +1859,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				...this.#drainPending,
 				...this.#pathPending.values(),
 				...this.#asyncWriteTail.values(),
+				...[...this.#writeHolds.values()].flatMap(holds => [...holds]),
 			]);
 			const request = this.#drainRequestReport();
 			if (request) throw request;
@@ -1946,6 +1953,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (queued) work.push(queued);
 			const ordered = this.#asyncWriteTail.get(path);
 			if (ordered) work.push(ordered);
+			work.push(...(this.#writeHolds.get(path) ?? []));
 			return work;
 		});
 	}
@@ -1994,12 +2002,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * it ({@link #awaitPath}). Reports no failure.
 	 */
 	protected async _settleQueuedNow(path: string): Promise<void> {
-		await Promise.allSettled([this.#awaitPath(path), this.#asyncWriteTail.get(path)]);
+		await Promise.allSettled([
+			this.#awaitPath(path),
+			this.#asyncWriteTail.get(path),
+			...(this.#writeHolds.get(path) ?? []),
+		]);
 	}
 
 	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
 	protected _pathsWithQueuedWrites(): string[] {
-		return [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys()])];
+		return [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys(), ...this.#writeHolds.keys()])];
 	}
 
 	existsSync(path: string): boolean {
@@ -4576,6 +4588,30 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 	}
 
+	/**
+	 * {@link SessionStorage.holdWriteTurn}: until the returned release is called, a drain of `path` or of the whole store,
+	 * a drain of its sessions, and the exit wait wait for `path` as for a write queued on it. It orders no write and
+	 * blocks none. The caller queues the writes it held back before it releases the hold, so a wait that sees the hold
+	 * end sees them. A second call of the release does nothing.
+	 */
+	holdWriteTurn(path: string): () => void {
+		const hold = Promise.withResolvers<void>();
+		let holds = this.#writeHolds.get(path);
+		if (!holds) this.#writeHolds.set(path, (holds = new Set()));
+		holds.add(hold.promise);
+		this.#armExitWait();
+		const held = holds;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			held.delete(hold.promise);
+			if (held.size === 0 && this.#writeHolds.get(path) === held) this.#writeHolds.delete(path);
+			hold.resolve();
+			this._evictReleasedPath(path);
+		};
+	}
+
 	async #inAsyncWriteOrder(paths: readonly string[], write: () => Promise<void>): Promise<void> {
 		const reservation = this.#reserveAsyncWrite(paths);
 		try {
@@ -4611,7 +4647,12 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/** Whether any write is queued on the store, or holds its place in a path's write order. */
 	#hasQueuedWrites(): boolean {
-		return this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0 || this.#drainPending.size > 0;
+		return (
+			this.#pathPending.size > 0 ||
+			this.#asyncWriteTail.size > 0 ||
+			this.#drainPending.size > 0 ||
+			this.#writeHolds.size > 0
+		);
 	}
 
 	/**
@@ -4641,7 +4682,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		try {
 			while (this.#hasQueuedWrites()) {
 				const left = until - Date.now();
-				const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
+				const queued = [
+					...this.#drainPending,
+					...this.#pathPending.values(),
+					...this.#asyncWriteTail.values(),
+					...[...this.#writeHolds.values()].flatMap(holds => [...holds]),
+				];
 				if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
 					reportUnstored(this._pathsWithQueuedWrites(), this.#namedAtExit);
 					return;
