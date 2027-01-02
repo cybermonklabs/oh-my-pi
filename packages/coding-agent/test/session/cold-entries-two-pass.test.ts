@@ -882,9 +882,9 @@ it("cools a large appended suffix at its own compaction and counts the stale pla
 	}
 });
 
-function legacyV1(firstKeptEntryIndex: number): object[] {
+function legacyV1(firstKeptEntryIndex: number, messages = 600): object[] {
 	return [
-		...Array.from({ length: 600 }, (_, index) => ({
+		...Array.from({ length: messages }, (_, index) => ({
 			type: "message",
 			timestamp: TIMESTAMP,
 			message: { role: "user", content: `u${index} ${BODY}`, timestamp: 1 },
@@ -920,7 +920,9 @@ function expectLegacyBodies(manager: SessionManager, reference: SessionManager):
 
 it("uses record positions across independently migrated version-1 opens", async () => {
 	using dir = TempDir.createSync("@omp-cold-two-pass-");
-	const entries = legacyV1(600);
+	// Cross the 16 MiB plan gate on message bodies alone before reading the compaction.
+	const messages = 257;
+	const entries = legacyV1(messages, messages);
 	const file = await writeSession(dir.path(), entries, 1);
 	const first = await open(file);
 	try {
@@ -930,7 +932,7 @@ it("uses record positions across independently migrated version-1 opens", async 
 			try {
 				expect(first.getEntries()[0]!.id).not.toBe(second.getEntries()[0]!.id);
 				for (const manager of [first, second]) {
-					expect(coldPositions(manager)).toEqual(Array.from({ length: 599 }, (_, index) => index));
+					expect(coldPositions(manager)).toEqual(Array.from({ length: messages - 1 }, (_, index) => index));
 					expectLegacyBodies(manager, reference);
 					expect(loadPlan(manager)).toEqual({
 						entries: entries.length,
