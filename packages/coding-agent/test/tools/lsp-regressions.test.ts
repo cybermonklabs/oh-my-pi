@@ -70,6 +70,13 @@ afterAll(() => setCurrentTheme(restoreTheme));
 
 const lspTestSettings = Settings.isolated();
 
+// PLANT for a RED/GREEN run only, never for release: the developer's own lsp.json in the real agent dir, one that
+// disables pyright, as a user may have. Written before any case runs; removed at the end.
+const plantedUserLsp = path.join(piUtils.getAgentDir(), "lsp.json");
+fs.mkdirSync(path.dirname(plantedUserLsp), { recursive: true });
+fs.writeFileSync(plantedUserLsp, JSON.stringify({ servers: { pyright: { disabled: true } } }), { flag: "wx" });
+afterAll(() => fs.rmSync(plantedUserLsp, { force: true }));
+
 /** Minimal LSP tool session: production always supplies `settings`; these tests only need cwd + a default settings stub. */
 function makeLspSession(cwd: string): ToolSession {
 	return { cwd, settings: lspTestSettings } as ToolSession;
