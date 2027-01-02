@@ -1186,7 +1186,7 @@ export const cfgDisplayHistoryReplayMessages = register({
 	type: "number",
 	default: 1000,
 	description:
-		"With compacted history shown inline (display.collapseCompacted off), how many stored messages from before the latest compaction's kept region the live transcript draws (default 1000), starting at a person's turn, or, when none comes within twice that many, at an agent's message that does not split a tool call from its result; it reaches back further only to the turn of a task call whose background job still runs. Set to 0 to draw the whole history, which on a long session blocks input for as long as building and painting it takes.",
+		"With compacted history shown inline (display.collapseCompacted off), how many stored messages from before the latest compaction's kept region the live transcript draws (default 1000), starting at a person's turn, or, when none comes within twice that many, at an agent's message that does not split a tool call from its result; a task call whose background job still runs is drawn ahead of them, alone with its result, however far back it lies. Set to 0 to draw the whole history, which on a long session blocks input for as long as building and painting it takes.",
 });
 
 export const cfgShowHardwareCursor = register({
