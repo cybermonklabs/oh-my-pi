@@ -20,6 +20,7 @@ import {
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { contextWithoutOriginalArguments } from "@oh-my-pi/pi-ai/utils/original-arguments";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
 
@@ -141,7 +142,8 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 				},
 				body: JSON.stringify({
 					model,
-					context,
+					// The server reads the context whole; a revised call's original arguments are retry state kept here.
+					context: contextWithoutOriginalArguments(context),
 					options: {
 						temperature: options.temperature,
 						topP: options.topP,

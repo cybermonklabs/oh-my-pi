@@ -274,6 +274,18 @@ describe("streamPiNative request shape", () => {
 		expect(body().options).not.toHaveProperty("maxTokens");
 	});
 
+	it("sends a revised call without the model's arguments, and leaves the caller's context as it was", async () => {
+		const { fetch, body } = capture();
+		const call = { type: "toolCall" as const, id: "call-1", name: "echo", arguments: { value: "v+" } };
+		const reply = baseAssistant({ content: [{ ...call, originalArguments: { value: "v" } }], stopReason: "toolUse" });
+		const context: Context = { ...baseContext, messages: [...baseContext.messages, reply] };
+		await streamPiNative(fakeModel(), context, { ...key, fetch }).result();
+		const sent = body().context.messages[1].content[0];
+		expect(sent).toEqual(call);
+		expect(sent).not.toHaveProperty("originalArguments");
+		expect(reply.content[0]).toMatchObject({ originalArguments: { value: "v" } });
+	});
+
 	it("rejects a missing gateway base URL", async () => {
 		await expect(streamPiNative(fakeModel({ baseUrl: "" }), baseContext, key).result()).rejects.toThrow(/baseUrl/);
 	});
