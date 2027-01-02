@@ -255,7 +255,7 @@ fn zsh_exits(list: st::List<'_>, from: super::ExitFrom, out: &mut Vec<super::Exi
 /// [`zsh_exits_pipeline`].
 fn zsh_exits_and_or(ao: st::AndOr<'_>, from: super::ExitFrom, out: &mut Vec<super::ExitItem>) {
 	let p = ao.rest().last().map_or_else(|| ao.first(), |(_, p)| p);
-	if !p.bang() {
+	if true {
 		zsh_exits_pipeline(p, from, out);
 	}
 }
