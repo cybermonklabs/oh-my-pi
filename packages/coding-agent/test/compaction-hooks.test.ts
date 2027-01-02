@@ -73,11 +73,15 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 	}
 
 	async function createSession(hooks: LoadedHook[], prompts = 1) {
-		const settings = Settings.isolated();
+		// Keep only the newest message: under the default 20000-token tail these few turns leave nothing to
+		// summarize, and a compaction with nothing to summarize stops before the hooks (ManualCompactionNoOpError).
+		// One method, so each compaction asks the hooks once: a method that fails hands over to the next, which asks
+		// them again, and on a session this small the default order's snapcompact fails (it would not reduce context).
+		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1, "compaction.methodOrder": ["soft"] });
 		const agent = new Agent({
 			getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
 			initialState: {
-				model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+				model: getBundledModel("anthropic", "claude-sonnet-4-6")!,
 				systemPrompt: ["You are a helpful assistant. Be concise."],
 				tools: [],
 			},
@@ -101,6 +105,11 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 			await session.prompt(`What is ${i}+${i}? Reply with just the number.`);
 			await session.agent.waitForIdle();
 		}
+		// Each turn is answered. A turn that ends in an error still leaves entries to compact, so a failed model call
+		// would otherwise show only where a summary is asked for.
+		expect(session.messages.flatMap(m => (m.role === "assistant" ? [m.stopReason] : []))).toEqual(
+			Array(prompts).fill("stop"),
+		);
 	}
 
 	const compactEvents = () => capturedEvents.filter((e): e is SessionCompactEvent => e.type === "session_compact");
@@ -154,7 +163,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		const result = await session.compact();
 
 		expect(typeof result.summary).toBe("string");
-		expect(compactEvents()).toHaveLength(1);
+		// The throwing handler was called, and the default compaction went on past it.
+		expect(capturedEvents.map(e => e.type)).toEqual(["session_before_compact", "session_compact"]);
 		expect(compactEvents()[0].fromExtension).toBe(false);
 	}, 120000);
 });
