@@ -85,6 +85,10 @@ pub enum Stop {
 		/// current shell, its output not captured; the replay sees its
 		/// status.
 		here: bool,
+		/// `=(…)` (zsh `getoutputfile`): the child's descriptors at 10 and
+		/// above other than the user's are closed first
+		/// (`closem(FDT_UNUSED)`), where a `$(…)` child keeps them.
+		file: bool,
 	},
 	/// A zsh user math function must run first (zsh `callmathfunc`'s
 	/// `doshfunc`): the op parks while the shell function runs in the

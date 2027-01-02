@@ -49,12 +49,15 @@ pub enum FdSlot {
 }
 
 impl FdSlot {
-	/// The fd this slot names in `vp` now.
-	fn resolve(self, vp: &Vproc) -> i32 {
+	/// The fd this slot names in `vp` now: zsh's own descriptors
+	/// ([`super::jobctl::zsh_own_fd`]) are not free.
+	pub(crate) fn resolve(self, vp: &Vproc) -> i32 {
 		match self {
 			Self::At(fd) => fd,
 			Self::Free(from) => (from.max(0)..i32::MAX)
-				.find(|&fd| vp.fds.get(fd).is_none_or(|h| !h.is_open()))
+				.find(|&fd| {
+					vp.fds.get(fd).is_none_or(|h| !h.is_open()) && !super::jobctl::zsh_own_fd(vp, fd)
+				})
 				.unwrap_or(from),
 		}
 	}

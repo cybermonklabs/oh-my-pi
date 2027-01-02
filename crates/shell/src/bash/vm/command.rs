@@ -2761,10 +2761,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		exec::raise_element_level(vp);
 	}
 	// zsh closes its internal descriptors before a builtin it forked as a
-	// simple command; the zpty masters are such
-	// ([`builtins::zsh_mod_zpty::close_masters`]).
+	// simple command ([`exec::close_internal`]).
 	if matches!(target, Target::Intrinsic(_)) && exec::zsh_forked_builtin(vp) {
-		builtins::zsh_mod_zpty::close_masters(vp);
+		exec::close_internal(vp);
 	}
 	match target {
 		Target::Function(fname) => call_function(k, vp, cx, op, line, fname),
@@ -5024,10 +5023,10 @@ fn builtin_zsh_stop(
 	stop: Stop,
 ) -> Option<Flow> {
 	let flow = match stop {
-		Stop::ZshSub { text, here } => {
+		Stop::ZshSub { text, here, file } => {
 			// A call run here pushes its frame above the builtin's.
 			let fi = vp.frames.len() - 1;
-			let flow = exec::start_zsh_sub(k, vp, cx, &mut sc, &text, here, line);
+			let flow = exec::start_zsh_sub(k, vp, cx, &mut sc, &text, here, file, line);
 			vp.frames[fi].scratch = Some(sc);
 			return Some(flow);
 		},

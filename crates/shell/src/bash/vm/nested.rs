@@ -479,6 +479,10 @@ fn launch(
 	for text in startup.iter().rev() {
 		push_script(&mut child, text, 1, ScriptKind::Source);
 	}
+	exec::defer_source_fds(&mut child, startup.len());
+	if !stdin {
+		exec::note_shin_after(&mut child, startup.len());
+	}
 	let vpid = child.vpid;
 	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file });
 	k.spawned.push(Box::new(child));
@@ -721,6 +725,17 @@ fn fresh_shell(
 	};
 	let mut child =
 		Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(image), true);
+	// A new program: the close-on-exec descriptors (zpty masters, zsh's
+	// own, `sysopen -o cloexec`'s) are not its.
+	let cloexec: Vec<i32> = child
+		.fds
+		.iter()
+		.filter(|(fd, h)| *fd > 2 && h.flags().contains(crate::bash::FdFlags::CLOEXEC))
+		.map(|(fd, _)| fd)
+		.collect();
+	for fd in cloexec {
+		child.fds.set(fd, None);
+	}
 	child.clock = Some(super::proc::Clock {
 		rand: state::Random::new((cx.host.random() & 0xffff_ffff) as u32),
 		reseed: false,

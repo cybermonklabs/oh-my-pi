@@ -367,7 +367,7 @@ pub(super) fn getoutput(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
 			ex.vp.status = status;
 			Ok(out.to_vec())
 		},
-		_ => Err(Stop::ZshSub { text: BString::from(unmetafy(body)), here: false }),
+		_ => Err(Stop::ZshSub { text: BString::from(unmetafy(body)), here: false, file: false }),
 	}
 }
 
@@ -497,7 +497,7 @@ pub(super) fn call_here(ex: &mut Expander<'_, '_>, call: &[u8]) -> X<i32> {
 	};
 	match atom {
 		Some(Atom::Sub { status, .. }) => Ok(status),
-		_ => Err(Stop::ZshSub { text: BString::from(unmetafy(call)), here: true }),
+		_ => Err(Stop::ZshSub { text: BString::from(unmetafy(call)), here: true, file: false }),
 	}
 }
 
@@ -1063,7 +1063,10 @@ fn getoutputfile(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
 		s
 	} else {
 		let (status, sub_status) = (ex.vp.status, ex.sub_status);
-		let out = getoutput(ex, body)?;
+		let out = getoutput(ex, body).map_err(|e| match e {
+			Stop::ZshSub { text, here: false, .. } => Stop::ZshSub { text, here: false, file: true },
+			e => e,
+		})?;
 		ex.vp.status = status;
 		ex.sub_status = sub_status.map(|_| 0);
 		out

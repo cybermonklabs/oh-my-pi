@@ -6014,6 +6014,14 @@ impl Vproc {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
 				z.last_math = parent.last_math;
+				// zsh forks keep its own descriptors open (a sourced file's too,
+				// until the fork ends: depth 0, which no frame of the child
+				// pops).
+				z.own_fds.clone_from(&parent.own_fds);
+				z.own_fds.sources.retain(|s| s.1.is_some());
+				for s in &mut z.own_fds.sources {
+					s.0 = 0;
+				}
 			}
 		}
 		// The session's terminal (a `zpty` slave) whatever the mode.

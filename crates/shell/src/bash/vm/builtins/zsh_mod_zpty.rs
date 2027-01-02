@@ -46,7 +46,7 @@ use crate::bash::{
 	syntax::{NO_ALIASES, ParseError, Parser, Pos},
 	vm::{
 		ProcState, exec,
-		proc::{Ctty, Fork, Probe, ProbeResult, Vproc},
+		proc::{Ctty, Fork, OwnFds, Probe, ProbeResult, Vproc},
 		set_subshell_depth, state, subshell_depth,
 		zsh::params,
 	},
@@ -636,11 +636,23 @@ fn newptycmd(
 		_ => None,
 	};
 	let hold = slave.clone();
-	// The subshell: fds 0–2 on the slave, no other command's master.
+	// The subshell: fds 0–2 on the slave, no other command's master, and
+	// none of the module descriptors zsh's `closem(FDT_UNUSED, 0)` closes
+	// in its zpty child (zpty.c:410): `ztcp`'s at 10 and above.
 	let mut fds = ctx.vp.fds.clone();
 	if let Some(t) = table(ctx.vp) {
 		for p in &t.cmds {
 			fds.set(p.fd, None);
+		}
+	}
+	for s in super::zsh_mod_tcp::sessions(ctx)? {
+		if s.fd >= 10 {
+			fds.set(s.fd, None);
+		}
+	}
+	if let Some(z) = ctx.vp.zsh.as_deref() {
+		for fd in z.own_fds.table_fds() {
+			fds.set(fd, None);
 		}
 	}
 	for fd in 0..3 {
@@ -666,7 +678,12 @@ fn newptycmd(
 		}
 		z.first_context = Some(BString::from("zpty"));
 		z.ctty = Ctty(Some(slave));
+		// `closem` closed the shell's own descriptors too (`SHIN`, a
+		// sourced file's); `init_io` then moves the slave up as `SHTTY`.
+		z.own_fds = OwnFds::default();
 	}
+	let shtty = crate::bash::vm::jobctl::lowest_free_fd(&child, 10);
+	child.zsh_state().own_fds.shtty = Some(shtty);
 	// zsh's zpty child makes the slave its SHTTY (`init_io`): the line
 	// editor there opens it afresh instead of drawing on the shell's.
 	if let Some(z) = child.zle.as_deref_mut() {
@@ -690,7 +707,7 @@ fn newptycmd(
 	ctx.k
 		.emit_op(ctx.cx, ctx.vp, 0, EventData::Subshell { child: vpid, script_file: false });
 	ctx.k.spawned.push(Box::new(child));
-	let fd = ctx.vp.fds.lowest_free(10);
+	let fd = crate::bash::vm::jobctl::lowest_free_fd(ctx.vp, 10);
 	ctx.vp.fds.set(fd, Some(master));
 	let owner = ctx.vp.vpid;
 	table_mut(ctx.vp).cmds.insert(0, PtyCmd {
@@ -769,13 +786,14 @@ pub fn is_command(vp: &Vproc) -> bool {
 /// the fork (`checkptycmd`'s `cmd->read`, which it still returns). Drops
 /// them from `vp`'s fd table.
 pub fn close_masters(vp: &mut Vproc) {
-	let Some(t) = table(vp) else {
-		return;
-	};
-	let fds: Vec<i32> = t.cmds.iter().filter(|c| !c.fin).map(|c| c.fd).collect();
-	for fd in fds {
+	for fd in masters(vp) {
 		vp.fds.set(fd, None);
 	}
+}
+
+/// The fds of the commands' masters in `vp` (zsh's own: `FDT_INTERNAL`).
+pub fn masters(vp: &Vproc) -> Vec<i32> {
+	table(vp).map_or_else(Vec::new, |t| t.cmds.iter().filter(|c| !c.fin).map(|c| c.fd).collect())
 }
 
 /// Whether the module's exit hook is gone in `vp`: a zpty command's
