@@ -59,6 +59,18 @@ const MAX_METADATA_LINES = 64;
 const MAX_ADVISOR_HISTORY_LINES = 200_000;
 /** Longest a roster walk holds the event loop before it gives the loop a turn: one frame. */
 const SCAN_YIELD_MS = 16;
+/**
+ * Transcripts a roster walk reads ahead of the one it registers, in one directory. Their awaited reads and store round
+ * trips share the turns of the event loop, each as long as the slowest task the loop runs; read one after another, a
+ * first scan of 10,950 saved agents read about 4 a second. Each read holds at most the head it decodes.
+ */
+const TRANSCRIPT_READS_AHEAD = 32;
+/**
+ * Heads a roster walk asks a store that reads many in one query (SQL, Redis: `readTextHeads`) for at once: one SQL
+ * statement's worth. The walk reads one batch at a time, with a turn of the event loop between two, so it holds one of
+ * the store's few connections (the CLI opens two) and a save waits for at most one batch.
+ */
+const STORED_HEADS_PER_READ = 100;
 
 /**
  * Lets a roster walk give the event loop a turn once it has held the loop {@link SCAN_YIELD_MS}. One for the whole
@@ -164,6 +176,33 @@ async function visitPersistedRecords(
 		for (const entry of await loadEntriesFromFile(sessionFile, storage)) {
 			if (options.shouldContinue?.() === false || records++ >= maxRecords || visit(entry) === false) break;
 		}
+	}
+}
+
+/**
+ * Visits the records of `head`, the start of a stored transcript as the store's batched head read returns it, as
+ * {@link visitPersistedRecords} visits the transcript's, up to `maxRecords`. Only whole lines count: the head can end
+ * inside a line, or a character. True when `visit` stopped, or the records reached `maxRecords`, within them; false
+ * when the rest of the transcript may change what the visit sees.
+ */
+function visitHeadRecords(head: string, visit: (entry: unknown) => void | boolean, maxRecords: number): boolean {
+	let records = 0;
+	for (let start = 0, end = head.indexOf("\n"); end !== -1; start = end + 1, end = head.indexOf("\n", start)) {
+		// A fixed title slot or blank line is not a transcript record.
+		const entry = tryParseJson(head.slice(start, end));
+		if (entry == null) continue;
+		records++;
+		if (visit(entry) === false || records >= maxRecords) return true;
+	}
+	return false;
+}
+
+/** The modification time the store holds for `sessionFile`; undefined when it cannot tell. */
+function storedMtime(storage: SessionStorage, sessionFile: string): number | undefined {
+	try {
+		return storage.statSync(sessionFile).mtimeMs;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -514,11 +553,24 @@ async function localDirEntries(dir: string): Promise<readonly fs.Dirent[]> {
  * `session_init` is written before its conversation, so this never walks a
  * multi-megabyte historical transcript just to populate one roster row.
  */
+function readPersistedAgentMetadata(
+	sessionFile: string,
+	nestedPatchPaths?: readonly string[],
+	storage?: SessionStorage,
+): Promise<PersistedAgentMetadata>;
+/** From `head`, the start of a stored transcript a batched head read gave: undefined when its whole lines do not settle it. */
+function readPersistedAgentMetadata(
+	sessionFile: string,
+	nestedPatchPaths: readonly string[],
+	storage: SessionStorage,
+	head: string,
+): Promise<PersistedAgentMetadata | undefined>;
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
 	storage?: SessionStorage,
-): Promise<PersistedAgentMetadata> {
+	head?: string,
+): Promise<PersistedAgentMetadata | undefined> {
 	// Settle immediately instead of leaving a rejecting promise pending while
 	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
 	// surface as an unhandled rejection if the stream errors first or takes
@@ -546,55 +598,61 @@ async function readPersistedAgentMetadata(
 	let hasSessionInit = false;
 	let hasConversation = false;
 	let ranElsewhere = false;
+	let settled = true;
 	try {
-		await visitPersistedRecords(
-			sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				if (record.type === "session") {
-					createdAt ??= timestampOf(record.timestamp);
-					return;
-				}
-				if (record.type === "model_change") {
-					if (typeof record.model === "string") history.resolvedModel = record.model;
-					const role = modelRoleOf(typeof record.role === "string" ? record.role : undefined);
-					if (role) history.modelRole = role;
-					if (typeof record.resolvedModelIsFallback === "boolean") {
-						history.resolvedModelIsFallback = record.resolvedModelIsFallback;
-					}
-					return;
-				}
-				if (record.type === "message" || record.type === "custom_message") {
-					hasConversation = true;
-					return;
-				}
-				if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
-					ranElsewhere = true;
-					return;
-				}
-				if (record.type !== "session_init") return;
-				hasSessionInit = true;
+		const visit = (entry: unknown): void | boolean => {
+			const record = recordOf(entry);
+			if (!record) return;
+			if (record.type === "session") {
 				createdAt ??= timestampOf(record.timestamp);
-				if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
-				const systemPrompt = Array.isArray(record.systemPrompt)
-					? record.systemPrompt.join("\n\n")
-					: record.systemPrompt;
-				const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
-				history = {
-					...history,
-					...inferred,
-					agent: typeof record.agent === "string" ? record.agent : inferred.agent,
-					modelRole:
-						typeof record.modelRole === "string" ? record.modelRole : (history.modelRole ?? inferred.modelRole),
-					resolvedModel: typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
-					readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
-				};
-				return false;
-			},
-			{ maxRecords: MAX_METADATA_LINES, headBytes: METADATA_HEAD_BYTES },
-			storage,
-		);
+				return;
+			}
+			if (record.type === "model_change") {
+				if (typeof record.model === "string") history.resolvedModel = record.model;
+				const role = modelRoleOf(typeof record.role === "string" ? record.role : undefined);
+				if (role) history.modelRole = role;
+				if (typeof record.resolvedModelIsFallback === "boolean") {
+					history.resolvedModelIsFallback = record.resolvedModelIsFallback;
+				}
+				return;
+			}
+			if (record.type === "message" || record.type === "custom_message") {
+				hasConversation = true;
+				return;
+			}
+			if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
+				ranElsewhere = true;
+				return;
+			}
+			if (record.type !== "session_init") return;
+			hasSessionInit = true;
+			createdAt ??= timestampOf(record.timestamp);
+			if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
+			const systemPrompt = Array.isArray(record.systemPrompt)
+				? record.systemPrompt.join("\n\n")
+				: record.systemPrompt;
+			const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
+			history = {
+				...history,
+				...inferred,
+				agent: typeof record.agent === "string" ? record.agent : inferred.agent,
+				modelRole:
+					typeof record.modelRole === "string" ? record.modelRole : (history.modelRole ?? inferred.modelRole),
+				resolvedModel: typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
+				readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
+			};
+			return false;
+		};
+		if (head === undefined) {
+			await visitPersistedRecords(
+				sessionFile,
+				visit,
+				{ maxRecords: MAX_METADATA_LINES, headBytes: METADATA_HEAD_BYTES },
+				storage,
+			);
+		} else {
+			settled = visitHeadRecords(head, visit, MAX_METADATA_LINES);
+		}
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
 		// visitor, so the only errors reaching this catch are filesystem
@@ -605,6 +663,7 @@ async function readPersistedAgentMetadata(
 		if (isFilesystemError(error)) throw error;
 	}
 	const [statResult, [hasOutput, hasPatch]] = await Promise.all([stat, artifactFiles]);
+	if (!settled) return undefined;
 	// A transient stat fault surfaces now that both reads have settled; ENOENT
 	// already degraded to an undefined file above.
 	if (statResult.error !== undefined) throw statResult.error;
@@ -983,6 +1042,83 @@ function rosterPersistedAgentId(
 	}
 }
 
+/** Whether a tombstone marks the agent of `sessionFile` as killed. A fault other than a missing marker is thrown. */
+async function transcriptTombstoned(sessionFile: string, storage: SessionStorage | undefined): Promise<boolean> {
+	try {
+		if (storage) {
+			return (
+				(await storage.exists(getAgentTombstonePath(sessionFile))) ||
+				localMarkerOfStoredAgent(sessionFile) !== undefined
+			);
+		}
+		await fs.promises.access(getAgentTombstonePath(sessionFile));
+		return true;
+	} catch (error) {
+		// A missing tombstone is the normal case. Any other fault (EACCES/
+		// EMFILE/EIO) is transient: surface it so the roster latch drops and
+		// the next call retries instead of silently skipping this transcript.
+		if (isFilesystemError(error)) throw error;
+		return false;
+	}
+}
+
+/**
+ * What a roster walk reads of a transcript it may register, each read settled: whether it is tombstoned, and its
+ * metadata, undefined where a store's batched head did not settle it (the walk then reads the transcript alone).
+ */
+interface TranscriptRead {
+	tombstoned: PromiseSettledResult<boolean>;
+	metadata: PromiseSettledResult<PersistedAgentMetadata | undefined>;
+	/** The modification time the store held for the transcript before its head was read, with a metadata from it. */
+	headMtime?: number;
+}
+
+/** A stored transcript's head from a batched read, with the modification time the store held before the read. */
+interface StoredHead {
+	text: string;
+	mtime: number | undefined;
+}
+
+/**
+ * Reads what the walk needs of `sessionFile`, both reads at once, each settled, so a read ahead of the transcript's
+ * turn neither rejects unhandled nor throws before the transcripts listed ahead of it are registered. On disk it reads
+ * the metadata from the transcript; in a store, only from `head`, its batched head, so the walk asks the store for
+ * nothing else ahead.
+ */
+async function readTranscript(
+	sessionFile: string,
+	nestedPatchPaths: Promise<readonly string[]>,
+	storage: SessionStorage | undefined,
+	head: Promise<StoredHead | undefined> | undefined,
+): Promise<TranscriptRead> {
+	let headMtime: number | undefined;
+	const [tombstoned, metadata] = await Promise.allSettled([
+		transcriptTombstoned(sessionFile, storage),
+		nestedPatchPaths.then(async patches => {
+			if (!storage) return await retryRacedRead(() => readPersistedAgentMetadata(sessionFile, patches));
+			const stored = await head;
+			if (stored === undefined) return undefined;
+			headMtime = stored.mtime;
+			return await readPersistedAgentMetadata(sessionFile, patches, storage, stored.text);
+		}),
+	]);
+	return { tombstoned, metadata, headMtime };
+}
+
+/**
+ * Whether a scan of the tree of `rootSessionFile` in `storage` may replace `existing`: a parked transcript ref with no
+ * session, from another store or outside that tree.
+ */
+function replaceableByScan(existing: AgentRef, storage: SessionStorage | undefined, rootSessionFile: string): boolean {
+	return (
+		existing.kind === "sub" &&
+		existing.status === "parked" &&
+		existing.session === null &&
+		typeof existing.sessionFile === "string" &&
+		(agentTranscriptStorage(existing) !== storage || !sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile))
+	);
+}
+
 async function registerPersistedSubagentsFromDir(
 	registry: AgentRegistryApi,
 	dir: string,
@@ -1027,14 +1163,74 @@ async function registerPersistedSubagentsFromDir(
 	const resolvedDir = storage ? path.resolve(dir) : dir;
 	const ownerId = parentId ?? MAIN_AGENT_ID;
 	const agentIdFor = scoped ? scopedPersistedAgentId : rosterPersistedAgentId;
-	for (const entry of entries) {
+	const transcriptAt = (index: number): { name: string; sessionFile: string } | undefined => {
+		const entry = entries[index];
+		const name =
+			typeof entry === "string" ? childKeyName(resolvedDir, entry, 1) : entry.isFile() ? entry.name : undefined;
+		if (!name || !isSubSessionTranscriptName(name, { includeAdvisors: true })) return undefined;
+		return { name, sessionFile: typeof entry === "string" ? entry : path.join(dir, name) };
+	};
+	const readTranscriptOf = (name: string, sessionFile: string, head?: Promise<StoredHead | undefined>) =>
+		readTranscript(
+			sessionFile,
+			sidecarEntries().then(sidecars => nestedPatchFilesFor(dir, name, sidecars)),
+			storage,
+			head,
+		);
+	// The reads of the transcripts this walk may register, started at most two steps ahead of the one it registers: a
+	// step is a half of TRANSCRIPT_READS_AHEAD reads, or in a store that reads many heads in one query the heads of
+	// STORED_HEADS_PER_READ entries, one query after another with a turn of the loop between two. A transcript the
+	// registry already holds under its id needs no read (see the branch below). Each read is taken at its own entry's
+	// turn, in the listing's order, which stays the order of registration; a walk that stops leaves the rest to settle
+	// unread.
+	const readHeads = storage?.scanLines && storage.readTextHeads ? storage.readTextHeads.bind(storage) : undefined;
+	const step = readHeads ? STORED_HEADS_PER_READ : TRANSCRIPT_READS_AHEAD / 2;
+	const readsAhead = new Map<number, Promise<TranscriptRead>>();
+	let readsAheadEnd = 0;
+	let lastHeads: Promise<unknown> | undefined;
+	const readAhead = (index: number): void => {
+		if (readsAheadEnd - index > step) return;
+		const batch: Array<{ at: number; name: string; sessionFile: string }> = [];
+		for (const end = Math.min(entries.length, readsAheadEnd + step); readsAheadEnd < end; readsAheadEnd++) {
+			const transcript = transcriptAt(readsAheadEnd);
+			if (!transcript || isAdvisorTranscriptName(transcript.name)) continue;
+			const fsId = transcript.name.slice(0, -".jsonl".length);
+			const existing = registry.get(rosterPersistedAgentId(registry, ownerId, fsId, transcript.sessionFile));
+			if (existing && !replaceableByScan(existing, storage, rootSessionFile)) continue;
+			batch.push({ at: readsAheadEnd, ...transcript });
+		}
+		if (batch.length === 0) return;
+		let heads: Promise<{ read: Map<string, string>; mtimes: Map<string, number | undefined> }> | undefined;
+		if (readHeads && storage) {
+			const files = batch.map(transcript => transcript.sessionFile);
+			heads = (lastHeads ? lastHeads.then(() => Bun.sleep(0)) : Promise.resolve()).then(async () => {
+				// Taken before the query: a write after it leaves the store a later time than the head's.
+				const mtimes = new Map(files.map(file => [file, storedMtime(storage, file)]));
+				return { read: await readHeads(files, METADATA_HEAD_BYTES), mtimes };
+			});
+			lastHeads = heads.catch(() => {});
+		}
+		for (const { at, name, sessionFile } of batch) {
+			// A head the batch did not read, or a batch that failed as a whole, leaves the transcript to its own read.
+			const head = heads?.then(
+				({ read, mtimes }): StoredHead | undefined => {
+					const text = read.get(sessionFile);
+					read.delete(sessionFile);
+					return text === undefined ? undefined : { text, mtime: mtimes.get(sessionFile) };
+				},
+				() => undefined,
+			);
+			readsAhead.set(at, readTranscriptOf(name, sessionFile, head));
+		}
+	};
+	for (let index = 0; index < entries.length; index++) {
 		if (!shouldContinue()) return;
 		if (clock.due()) await clock.pause();
 		if (!shouldContinue()) return;
-		const name =
-			typeof entry === "string" ? childKeyName(resolvedDir, entry, 1) : entry.isFile() ? entry.name : undefined;
-		if (!name || !isSubSessionTranscriptName(name, { includeAdvisors: true })) continue;
-		const sessionFile = typeof entry === "string" ? entry : path.join(dir, name);
+		readAhead(index);
+		const transcript = transcriptAt(index);
+		if (!transcript) continue;
+		const { name, sessionFile } = transcript;
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
@@ -1094,14 +1290,7 @@ async function registerPersistedSubagentsFromDir(
 		const existing = registry.get(id);
 		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
 		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(fsId)) continue;
-		const replaceable =
-			existing !== undefined &&
-			existing.kind === "sub" &&
-			existing.status === "parked" &&
-			existing.session === null &&
-			typeof existing.sessionFile === "string" &&
-			(!sameStorage || !sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile));
-		if (existing && !replaceable) {
+		if (existing && !replaceableByScan(existing, storage, rootSessionFile)) {
 			// A fork or rewind can copy a running, idle or killed transcript without
 			// detaching its source ref (a killed one revived after the copy runs again
 			// from its source). The copy keeps the source transcript's header id; a
@@ -1140,31 +1329,26 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
-			// Probed only here, for a transcript this scan may register: the probe is an awaited call, and a
-			// registered ref needs no answer from it.
-			let tombstoned = false;
-			try {
-				if (storage) {
-					tombstoned =
-						(await storage.exists(getAgentTombstonePath(sessionFile))) ||
-						localMarkerOfStoredAgent(sessionFile) !== undefined;
-				} else {
-					await fs.promises.access(getAgentTombstonePath(sessionFile));
-					tombstoned = true;
-				}
-			} catch (error) {
-				// A missing tombstone is the normal case. Any other fault (EACCES/
-				// EMFILE/EIO) is transient: surface it so the roster latch drops and
-				// the next call retries instead of silently skipping this transcript.
-				if (isFilesystemError(error)) throw error;
-			}
+			// Read only here and ahead, for a transcript this scan may register: a registered ref needs no read. A
+			// transcript that was registered when the walk came near it, and is no longer, is read now.
+			const read = await (readsAhead.get(index) ?? readTranscriptOf(name, sessionFile));
+			readsAhead.delete(index);
+			// The faults surface in the order the reads used to run: the tombstone's, then the metadata's.
+			if (read.tombstoned.status === "rejected") throw read.tombstoned.reason;
+			const tombstoned = read.tombstoned.value;
 			if (!shouldContinue()) return;
-			const [metadata, rootId] = await Promise.all([
-				retryRacedRead(async () =>
-					readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
-				),
-				rootSessionId(),
-			]);
+			if (read.metadata.status === "rejected") throw read.metadata.reason;
+			let metadata = read.metadata.value;
+			// A stored transcript written or removed since its head was read is read again, as a read at its turn would
+			// see it.
+			if (storage && metadata !== undefined) {
+				const mtime = storedMtime(storage, sessionFile);
+				if (mtime === undefined || mtime !== read.headMtime) metadata = undefined;
+			}
+			metadata ??= await retryRacedRead(async () =>
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
+			);
+			const rootId = await rootSessionId();
 			if (!shouldContinue()) return;
 			// Metadata reads yield. A spawn may claim the id, or another scan register
 			// this transcript, while this scan is inspecting the file; never replace
