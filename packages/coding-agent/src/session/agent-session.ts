@@ -1477,7 +1477,6 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly queue: WithdrawnQueuedInput["queue"];
 	readonly controller: AbortController;
 	withdrawn: boolean;
-	/** The input's effect is committed: a withdrawal of its tag reports it as taken. */
 	taken?: boolean;
 	requiresCompetingRun?: boolean;
 }

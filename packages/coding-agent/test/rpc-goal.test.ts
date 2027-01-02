@@ -115,7 +115,6 @@ describe("RPC goal command", () => {
 		return messages.filter(message => message.role === "custom" && message.customType === "goal-continuation").length;
 	}
 
-	/** Run `text` as input an extension relays (`pi.sendUserInput`), and read what `sendUserInput` answered. */
 	async function sendRelayed(
 		rpc: RpcClient,
 		text: string,
@@ -124,7 +123,6 @@ describe("RPC goal command", () => {
 		return await Bun.file(path.join(directory!, "goaltest-send.json")).json();
 	}
 
-	/** Every user message with the tag of the input it came from. */
 	async function taggedUserInputs(rpc: RpcClient): Promise<{ text: string; tag?: string }[]> {
 		return (await rpc.getMessages())
 			.filter(message => message.role === "user")
@@ -722,6 +720,25 @@ describe("RPC goal command", () => {
 		expect(await taggedUserInputs(rpc)).toEqual([{ text: "finish the task", tag: "goaltest-input" }]);
 	}, 30_000);
 
+	test("a typed /goal sends an objective that starts with a slash as the objective, without running it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		for (const objective of ["/goaltest-vibe", "/skill:goaltest"]) {
+			await rpc.promptAndWait(`/goal ${objective}`);
+			expect((await rpc.goal("get")).goal).toMatchObject({ objective, status: "active" });
+			await rpc.waitForSettled(10_000);
+			await rpc.promptAndWait("/goal drop");
+		}
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "/goaltest-vibe" }, { text: "/skill:goaltest" }]);
+	}, 30_000);
+
+	test("a relayed /goal sends an objective that starts with a slash as the objective, without running it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendRelayed(rpc, "/goal /goaltest-vibe")).toMatchObject({ handled: "prompt" });
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "/goaltest-vibe", status: "active" });
+		await rpc.waitForSettled(10_000);
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "/goaltest-vibe", tag: "goaltest-input" }]);
+	}, 30_000);
+
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
 		const rpc = await start({ continuation: false });
 		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("plan");
@@ -939,6 +956,19 @@ describe("RpcGoalController continuation gate", () => {
 		};
 	}
 
+	test("a tool the host enables while a new goal is announced stays enabled beside the goal tool", async () => {
+		const { controller, session, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		const create = session.goalRuntime.createGoal;
+		session.goalRuntime.createGoal = async input => {
+			const created = await create(input);
+			await session.setActiveToolsByName([...session.getEnabledToolNames(), "late"]);
+			return created;
+		};
+		await controller.handle({ op: "create", objective: "keep the late tool" });
+		expect(tools()).toEqual(["read", "late", "goal"]);
+	});
+
 	test("a tool enabled during goal mode stays available after pause, resume and drop", async () => {
 		// The RPC client's get_state -> dumpTools path needs the native shellBuiltins export, so this reads
 		// the in-process controller's live tool roster directly.
@@ -1095,7 +1125,7 @@ describe("RpcGoalController continuation gate", () => {
 		await session.goalRuntime.pauseGoal();
 		const paused = session.getGoalModeState();
 		toolChange.resolve();
-		await result;
+		await expect(result).rejects.toThrow("The goal command was aborted.");
 		expect(session.getGoalModeState()).toBe(paused);
 		expect(paused?.goal.status).toBe("paused");
 
@@ -1325,6 +1355,24 @@ describe("RpcGoalController continuation gate", () => {
 			await expect(kickoff).rejects.toThrow(error);
 			expect(f.tools()).toEqual(["read"]);
 		}
+	});
+
+	test("a withdrawal landing while a relayed /guided-goal enables the tool takes the tool back", async () => {
+		const f = fakeSession();
+		f.session.setGoalModeState(undefined);
+		const releaseToolChange = holdNextToolChange(f.session);
+		let withdrawn = false;
+		const kickoff = f.controller.startGuided("tighten tests", {
+			queued: true,
+			assertCurrent: () => {
+				if (withdrawn) throw new Error("The goal command was withdrawn.");
+			},
+		});
+		await nextMacrotask();
+		withdrawn = true;
+		releaseToolChange();
+		await expect(kickoff).rejects.toThrow("withdrawn");
+		expect(f.tools()).toEqual(["read"]);
 	});
 
 	test("/goal budget leaves continuation alone once the session changed during its update", async () => {

@@ -11,6 +11,7 @@
 import type { Goal } from "../../tools/details/goal";
 import { logger } from "@oh-my-pi/pi-utils";
 import { renderGuidedGoalInterview } from "../../goals/guided-interview";
+import type { GoalMutationOptions } from "../../goals/runtime";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
 import {
@@ -43,7 +44,6 @@ export interface RpcGoalResult {
 interface GoalCommandScope {
 	transcript: string;
 	abortGeneration: number;
-	/** How the host that received the command reports its own scope, for input it read before the controller saw it. */
 	command?: GoalCommandOptions;
 }
 
@@ -282,7 +282,7 @@ export class RpcGoalController {
 	 * @returns a status line and/or the first turn's prompt; refusals throw
 	 */
 	async runCommand(args: string, options?: GoalCommandOptions): Promise<GoalCommandResult> {
-		const scope = this.#openScope(options);
+		const scope = this.#openScope(options ?? {});
 		await this.settled();
 		// An abort or session change while an earlier goal exit finished supersedes the command before it changes anything.
 		this.#assertInScope(scope);
@@ -360,9 +360,11 @@ export class RpcGoalController {
 			this.#goalToolAddedByMode = true;
 			await this.#session.setActiveToolsByName([...enabledTools, "goal"], { modeSwitch: true });
 			// The kickoff prompt of a superseded command is dropped: no interview will use the tool.
-			if (this.#transcriptChanged(scope) || this.#aborted(scope)) {
-				await this.#takeBackGoalTool(true);
+			try {
 				this.#assertInScope(scope);
+			} catch (error) {
+				await this.#takeBackGoalTool(true);
+				throw error;
 			}
 		}
 		return renderGuidedGoalInterview(initial);
@@ -370,8 +372,6 @@ export class RpcGoalController {
 
 	/**
 	 * Record where a goal command starts, before its first await.
-	 * @param command how the host that received the command reports its own scope; its `abortGeneration` is the
-	 *   count the host read when the command arrived, which can predate this call
 	 * @returns the scope to check after each await
 	 */
 	#openScope(command?: GoalCommandOptions): GoalCommandScope {
@@ -407,7 +407,7 @@ export class RpcGoalController {
 	}
 
 	/**
-	 * Throw when a session change or host abort superseded the command, or when the host no longer owns its input.
+	 * Throw when a session change or host abort superseded the command.
 	 * @param scope where the command started
 	 */
 	#assertInScope(scope: GoalCommandScope): void {
@@ -416,14 +416,11 @@ export class RpcGoalController {
 		scope.command?.assertCurrent?.();
 	}
 
-	/**
-	 * What the runtime checks and reports around a goal write made for `scope`.
-	 * @param scope where the command started
-	 * @returns `assertCurrent` for the transcript bound to the write, and the host's commit report
-	 */
-	#mutationOptions(scope: GoalCommandScope): { assertCurrent: () => void; onCommitted?: () => void } {
+	#mutationOptions(scope: GoalCommandScope): GoalMutationOptions {
 		return {
 			assertCurrent: () => this.#assertSameTranscript(scope),
+			assertMayWrite: scope.command ? () => this.#assertInScope(scope) : undefined,
+			canSteer: () => !this.#aborted(scope),
 			onCommitted: scope.command?.onGoalCommitted,
 		};
 	}
@@ -489,6 +486,7 @@ export class RpcGoalController {
 			scope,
 			scheduleContinuation: false,
 		});
+		this.#assertInScope(scope);
 		return { prompt: objective };
 	}
 
@@ -500,9 +498,8 @@ export class RpcGoalController {
 		// The runtime installs the new goal state itself.
 		await this.#session.goalRuntime.replaceGoal({ objective, ...this.#mutationOptions(scope) });
 		// The objective belongs to the transcript it replaced the goal in.
-		this.#assertSameTranscript(scope);
 		// A host abort paused the goal and stopped continuation: leave both as the abort left them.
-		if (this.#aborted(scope)) return { prompt: objective };
+		this.#assertInScope(scope);
 		this.#resetContinuation();
 		if (this.#session.isStreaming) await this.#session.sendGoalModeContext({ deliverAs: "steer" });
 		return { prompt: objective };
@@ -603,13 +600,13 @@ export class RpcGoalController {
 		options?: { scope?: GoalCommandScope; scheduleContinuation?: boolean },
 	): Promise<void> {
 		const scope = options?.scope ?? this.#openScope();
-		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
-		// enabled beforehand stays enabled when the goal ends.
-		const enabledTools = this.#session.getEnabledToolNames();
 		// The runtime installs the goal state itself; later updates (usage, completion) must not be overwritten.
 		await start();
 		// A session change during the runtime's await reconciled the new transcript: its goal and tools are not ours.
 		this.#assertSameTranscript(scope);
+		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
+		// enabled beforehand stays enabled when the goal ends.
+		const enabledTools = this.#session.getEnabledToolNames();
 		const addsTool = !enabledTools.includes("goal");
 		// A `/guided-goal` interview may already have added the tool: it stays goal mode's to remove.
 		this.#goalToolAddedByMode ||= addsTool;

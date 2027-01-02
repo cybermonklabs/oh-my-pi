@@ -1,11 +1,7 @@
-/**
- * `/goal` relayed by an extension through `pi.sendUserInput()` in a host with a goal controller (RPC mode):
- * the goal command runs on the controller, its objective is sent once with the input's tag, and the input keeps
- * the withdrawal and abort rules typed input has.
- */
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SendUserInputResult, WithdrawQueuedResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { GoalUpdatedEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import {
 	headlessSlashCommandHost,
 	sendSessionUserInput,
@@ -29,22 +25,46 @@ function userInputs(messages: readonly AgentMessage[]): { text: string; tag?: st
 		}));
 }
 
-/**
- * A session with an RPC goal controller, and the host that `sendUserInput` runs built-ins with, as RPC mode wires it.
- * @param options `holdInput`: an extension `input` handler holds each input until {@link releaseInput}
- */
+function nextMacrotask(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
+interface Hold {
+	held: Promise<void>;
+	release: () => void;
+}
+
 async function start(options: { holdInput?: boolean } = {}) {
 	const sessionManager = SessionManager.inMemory(h.dir.path());
 	const inputHeld = Promise.withResolvers<void>();
 	const inputRelease = Promise.withResolvers<void>();
-	const extensionRunner = options.holdInput
-		? await h.extensions(pi => {
-				pi.on("input", async () => {
-					inputHeld.resolve();
-					await inputRelease.promise;
-				});
-			}, sessionManager)
-		: undefined;
+	let goalUpdateHold:
+		| { matches: (event: GoalUpdatedEvent) => boolean; reached: () => void; released: Promise<void> }
+		| undefined;
+	const probeRuns: string[] = [];
+	const extensionRunner = await h.extensions(pi => {
+		if (options.holdInput) {
+			pi.on("input", async () => {
+				inputHeld.resolve();
+				await inputRelease.promise;
+			});
+		}
+		pi.on("goal_updated", async event => {
+			const hold = goalUpdateHold;
+			if (!hold?.matches(event)) return;
+			goalUpdateHold = undefined;
+			hold.reached();
+			await hold.released;
+		});
+		pi.registerCommand("probe", {
+			description: "records each run",
+			handler: async args => {
+				probeRuns.push(args);
+			},
+		});
+	}, sessionManager);
 	let stall: PromiseWithResolvers<void> | undefined;
 	let stalled = Promise.withResolvers<void>();
 	const created = h.create({
@@ -69,8 +89,8 @@ async function start(options: { holdInput?: boolean } = {}) {
 		session,
 		controller,
 		mock: created.mock,
+		probeRuns,
 		send: (text: string): Promise<SendUserInputResult> => sendSessionUserInput(session, text, { tag: TAG }, host),
-		/** Start a turn whose model call waits; the returned function lets it finish and waits for idle. */
 		async stallTurn(text: string): Promise<() => Promise<void>> {
 			const gate = Promise.withResolvers<void>();
 			stall = gate;
@@ -82,6 +102,28 @@ async function start(options: { holdInput?: boolean } = {}) {
 				await running;
 				await session.waitForIdle();
 			};
+		},
+		holdNextGoalUpdate(matches: (event: GoalUpdatedEvent) => boolean = () => true): Hold {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			goalUpdateHold = { matches, reached: reached.resolve, released: release.promise };
+			return { held: reached.promise, release: release.resolve };
+		},
+		holdNextToolChange(): Hold {
+			const apply = session.setActiveToolsByName.bind(session);
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			session.setActiveToolsByName = async (names, toolOptions) => {
+				session.setActiveToolsByName = apply;
+				reached.resolve();
+				await release.promise;
+				await apply(names, toolOptions);
+			};
+			return { held: reached.promise, release: release.resolve };
+		},
+		async hostAbort(): Promise<void> {
+			controller.stopForHostAbort();
+			await session.abort();
 		},
 		inputHeld: inputHeld.promise,
 		releaseInput: () => inputRelease.resolve(),
@@ -123,6 +165,16 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	it("sends an objective that starts with a slash as the objective, without running the command it names", async () => {
+		const { session, mock, send, probeRuns } = await start();
+		expect(await send("/goal /probe the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(probeRuns).toEqual([]);
+		expect(session.getGoalModeState()?.goal.objective).toBe("/probe the colors");
+		expect(userInputs(session.messages)).toEqual([{ text: "/probe the colors", tag: TAG }]);
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it("changes no goal when its input is withdrawn before the goal changes", async () => {
 		const { session, send, stallTurn } = await start();
 		const finishTurn = await stallTurn("first, stalls");
@@ -133,6 +185,29 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 		expect(withdrawal.withdrawn.map(entry => [entry.tag, entry.state])).toEqual([[TAG, "admitting"]]);
 		expect(session.getGoalModeState()).toBeUndefined();
 		expect(userInputs(session.messages)).toEqual([{ text: "first, stalls", tag: undefined }]);
+	});
+
+	it("keeps the goal when a /goal set is withdrawn while it waits for the goal's accounting", async () => {
+		const { session, send, stallTurn, holdNextGoalUpdate } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		const finishTurn = await stallTurn("second, stalls");
+		const accounting = holdNextGoalUpdate();
+		const budget = session.goalRuntime.onBudgetMutated(50_000);
+		await accounting.held;
+		const sending = send("/goal set group the shapes");
+		await nextMacrotask();
+		const withdrawal = session.withdrawQueued([TAG]);
+		accounting.release();
+		await budget;
+		await finishTurn();
+		expect(withdrawal.withdrawn.map(entry => [entry.tag, entry.state])).toEqual([[TAG, "admitting"]]);
+		expect(await sending).toEqual({ handled: "withdrawn" });
+		expect(session.getGoalModeState()?.goal).toMatchObject({ objective: "sort the colors", status: "active" });
+		expect(userInputs(session.messages)).toEqual([
+			{ text: "sort the colors", tag: TAG },
+			{ text: "second, stalls", tag: undefined },
+		]);
 	});
 
 	it("reports its input taken once the goal changed, and still sends the objective", async () => {
@@ -171,6 +246,55 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 
+	it("sends no objective when the host aborts while the goal's tool is being set up", async () => {
+		const { session, mock, send, hostAbort, holdNextToolChange } = await start();
+		const tools = holdNextToolChange();
+		const sending = send("/goal sort the colors");
+		await tools.held;
+		await hostAbort();
+		tools.release();
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([]);
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("sends no objective when the host aborts while a /goal set's goal change is announced", async () => {
+		const { session, mock, send, hostAbort, holdNextGoalUpdate } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		const update = holdNextGoalUpdate(event => event.goal?.objective === "group the shapes");
+		const sending = send("/goal set group the shapes");
+		await update.held;
+		const aborting = hostAbort();
+		update.release();
+		await aborting;
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([{ text: "sort the colors", tag: TAG }]);
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("sends no budget-limit notice when the host aborts while a spent budget is announced", async () => {
+		const { session, send, hostAbort, holdNextGoalUpdate } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		const state = session.getGoalModeState();
+		if (!state) throw new Error("the goal was not created");
+		session.setGoalModeState({ ...state, goal: { ...state.goal, tokensUsed: 500 } });
+		const update = holdNextGoalUpdate(event => event.goal?.status === "budget-limited");
+		const sending = send("/goal budget 100");
+		await update.held;
+		const aborting = hostAbort();
+		update.release();
+		await aborting;
+		expect(await sending).toEqual({ handled: "command", output: "Goal budget set to 100." });
+		await session.waitForIdle();
+		expect(session.getGoalModeState()?.goal).toMatchObject({ tokenBudget: 100, status: "budget-limited" });
+		const customTypes = session.messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
+		expect(customTypes).not.toContain("goal-budget-limit");
+	});
+
 	it("answers that goal mode is unavailable in a host without a goal controller", async () => {
 		const { session, mock } = await start();
 		const result = await sendSessionUserInput(
@@ -182,5 +306,33 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 		expect(result).toEqual({ handled: "command", output: "Goal mode is not available in this mode." });
 		expect(session.getGoalModeState()).toBeUndefined();
 		expect(mock.calls).toHaveLength(0);
+	});
+});
+
+describe("pi.sendUserInput with /guided-goal in a host with a goal controller", () => {
+	it("is refused when the host aborts while an extension's input handler holds it", async () => {
+		const { session, mock, send, hostAbort, inputHeld, releaseInput } = await start({ holdInput: true });
+		const sending = send("/guided-goal tighten the tests");
+		await inputHeld;
+		await hostAbort();
+		releaseInput();
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([]);
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("sends no kickoff when its input is withdrawn while the goal tool is set up behind a running turn", async () => {
+		const { session, send, stallTurn, holdNextToolChange } = await start();
+		const finishTurn = await stallTurn("first, stalls");
+		const tools = holdNextToolChange();
+		const sending = send("/guided-goal tighten the tests");
+		await tools.held;
+		const withdrawal = session.withdrawQueued([TAG]);
+		tools.release();
+		await finishTurn();
+		expect(withdrawal.withdrawn.map(entry => [entry.tag, entry.state])).toEqual([[TAG, "admitting"]]);
+		expect(await sending).toEqual({ handled: "withdrawn" });
+		expect(userInputs(session.messages)).toEqual([{ text: "first, stalls", tag: undefined }]);
 	});
 });

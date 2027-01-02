@@ -39,8 +39,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // /goaltest-drop-key, /goaltest-restore-key: remove and restore the anthropic key, so prompts fail their preflight.
 // /goaltest-hook-turn: the next session_switch hook starts a turn with a triggerTurn message; that turn's model call
 // stalls until /goaltest-release-hook.
-// /goaltest-send <text>: relay <text> through the extension API (`pi.sendUserInput`) with the tag `goaltest-input`,
-// as a bridge extension relaying a person's typed input does, and write the answer to goaltest-send.json.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -100,9 +98,8 @@ const { session } = await createAgentSession({
 	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
 	// end the "slow" script's stalled turn (/goaltest-release) or wait for it (/goaltest-await-stall), hold a run open
 	// on a background job (/goaltest-hold-job, /goaltest-release-job), enter vibe mode, in which a new session is
-	// refused before anything is torn down (/goaltest-vibe), start a turn nobody prompted (/goaltest-wake), have the
-	// next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook), or relay typed input through
-	// the extension API (/goaltest-send).
+	// refused before anything is torn down (/goaltest-vibe), start a turn nobody prompted (/goaltest-wake), or have the
+	// next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook).
 	extensions: [
 		pi => {
 			pi.registerCommand("goaltest-vibe", {

@@ -2550,8 +2550,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (typedText !== undefined) {
 						// A builtin that changed the transcript reported above; its prompt never lands in another one.
 						if (session.sessionManager.getSessionId() !== transcriptId) return "cancelled";
-						const outcome = await dispatchSkill();
-						if (outcome) return outcome;
+						if (!releaseGoalFirstTurn) {
+							const outcome = await dispatchSkill();
+							if (outcome) return outcome;
+						}
 					}
 				}
 				if (!(await isCurrent()) || session.sessionManager.getSessionId() !== transcriptId || !ticket) {
@@ -2566,6 +2568,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							session.prompt(text, {
 								images,
 								typedText,
+								...(releaseGoalFirstTurn ? { expandPromptTemplates: false } : {}),
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 								onPromptAdmitted,
 								onPromptReachedAgent,
