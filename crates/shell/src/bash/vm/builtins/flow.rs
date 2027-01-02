@@ -732,7 +732,7 @@ fn zsh_wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		};
 		let running =
 			ctx.k.child_state(ctx.cx.store, child) == Some(crate::bash::vm::ProcState::Running);
-		if status != 0 && running {
+		if status != 0 && running && false {
 			continue;
 		}
 		return wait_for(child, status, i);
