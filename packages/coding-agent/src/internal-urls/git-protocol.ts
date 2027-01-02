@@ -1124,7 +1124,9 @@ export class GitProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const parsed = parseGitUrl(url);
 		const cwd = resolveCwd(context);
-		const repo = vcs.git(cwd);
+		// A read of a git:// URL is a command the caller waits on: a git read
+		// that is slow under load must not fail it, or make a diff start from the wrong HEAD.
+		const repo = vcs.git(cwd, { commandDeadline: true });
 		if (!repo) {
 			throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
 		}
@@ -1155,7 +1157,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 		const parsed = parseGitUrl(url);
 		if (parsed.kind !== "show") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
 		const cwd = resolveCwd(context);
-		const repo = vcs.git(cwd);
+		const repo = vcs.git(cwd, { commandDeadline: true });
 		if (!repo) throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
 		const signal = context?.signal;
 		const sha = await resolveShowRev(repo, parsed.rev, signal);

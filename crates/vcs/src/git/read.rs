@@ -3,7 +3,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	path::{Path, PathBuf},
-	time::Instant,
+	time::{Duration, Instant},
 };
 
 use gix::bstr::ByteSlice;
@@ -29,10 +29,21 @@ const DIRTY_PROBE_CAPTURE_LIMIT: usize = 4 * 1024;
 
 impl GitRepo {
 	/// Resolve the repository HEAD, preserving an unborn symbolic branch.
+	///
+	/// A reftable repository asks git, under this handle's
+	/// [`read_timeout`](Self::read_timeout).
 	pub fn head(&self) -> Result<HeadState> {
+		self.head_within(self.read_timeout())
+	}
+
+	/// [`head`](Self::head), with `timeout` as the deadline for the git a
+	/// reftable repository asks. Commits, publishes and diffs pass
+	/// [`COMMAND_TIMEOUT`](super::cli::COMMAND_TIMEOUT), whatever handle they
+	/// run on: a ref read that is slow under load must not fail them.
+	pub(crate) fn head_within(&self, timeout: Duration) -> Result<HeadState> {
 		if self.is_reftable() {
-			let symbolic = cli_try(self.root(), &["symbolic-ref", "HEAD"])?;
-			let commit = cli_try(self.root(), &["rev-parse", "--verify", "HEAD"])?;
+			let symbolic = cli_try(self.root(), &["symbolic-ref", "HEAD"], timeout)?;
+			let commit = cli_try(self.root(), &["rev-parse", "--verify", "HEAD"], timeout)?;
 			return Ok(match symbolic {
 				Some(ref_name) => HeadState::Ref {
 					branch: ref_name.strip_prefix("refs/heads/").map(str::to_owned),
@@ -57,7 +68,13 @@ impl GitRepo {
 
 	/// Return the commit currently named by HEAD, if HEAD is born.
 	pub fn head_sha(&self) -> Result<Option<String>> {
-		Ok(self.head()?.commit().map(str::to_owned))
+		self.head_sha_within(self.read_timeout())
+	}
+
+	/// [`head_sha`](Self::head_sha) under the deadline `timeout`; see
+	/// [`head_within`](Self::head_within).
+	pub(crate) fn head_sha_within(&self, timeout: Duration) -> Result<Option<String>> {
+		Ok(self.head_within(timeout)?.commit().map(str::to_owned))
 	}
 
 	/// Return the checked-out local branch, or `None` for detached HEAD.
@@ -88,11 +105,21 @@ impl GitRepo {
 
 	/// Resolve a ref name or revision expression to its object id.
 	pub fn resolve_ref(&self, name: &str) -> Result<Option<String>> {
+		self.resolve_ref_within(name, self.read_timeout())
+	}
+
+	/// [`resolve_ref`](Self::resolve_ref) under the deadline `timeout`; see
+	/// [`head_within`](Self::head_within).
+	pub(crate) fn resolve_ref_within(
+		&self,
+		name: &str,
+		timeout: Duration,
+	) -> Result<Option<String>> {
 		if name == "HEAD" {
-			return self.head_sha();
+			return self.head_sha_within(timeout);
 		}
 		if self.is_reftable() {
-			return cli_try(self.root(), &["rev-parse", "--verify", name]);
+			return cli_try(self.root(), &["rev-parse", "--verify", name], timeout);
 		}
 		if name.starts_with("refs/") {
 			return self
@@ -110,7 +137,8 @@ impl GitRepo {
 	/// (honoring `core.abbrev`), as `git rev-parse --short` does.
 	pub fn short_id(&self, rev: &str) -> Result<String> {
 		if self.is_reftable() {
-			return Ok(cli_text(self.root(), &["rev-parse", "--short", rev])?
+			return Ok(self
+				.read_text(&["rev-parse", "--short", rev])?
 				.trim()
 				.to_owned());
 		}
@@ -132,7 +160,7 @@ impl GitRepo {
 	/// List tags pointing at `rev`, peeled through annotated tags.
 	pub fn tags_at(&self, rev: &str) -> Result<Vec<String>> {
 		if self.is_reftable() {
-			return cli_lines(self.root(), &[
+			return self.read_lines(&[
 				"for-each-ref",
 				"--points-at",
 				rev,
@@ -178,7 +206,7 @@ impl GitRepo {
 				args.push("-a");
 			}
 			args.push("--format=%(refname:short)");
-			return cli_lines(self.root(), &args);
+			return self.read_lines(&args);
 		}
 		let repo = self.gix()?;
 		let refs = repo
@@ -274,8 +302,9 @@ impl GitRepo {
 			}
 		}
 		if self.is_reftable() {
-			return Ok((!cli_text(self.root(), &["ls-files", "--unmerged"])?.is_empty())
-				.then_some("unmerged-index"));
+			return Ok(
+				(!self.read_text(&["ls-files", "--unmerged"])?.is_empty()).then_some("unmerged-index")
+			);
 		}
 		let repo = self.gix()?;
 		let index = load_index_or_empty(&repo, "git ls-files")?;
@@ -692,7 +721,7 @@ impl GitRepo {
 	/// Read a scalar git config value.
 	pub fn config_get(&self, key: &str) -> Result<Option<String>> {
 		if self.is_reftable() {
-			return cli_try(self.root(), &["config", "--get", key]);
+			return self.read_try(&["config", "--get", key]);
 		}
 		let repo = self.gix_fresh()?;
 		Ok(repo
@@ -704,7 +733,7 @@ impl GitRepo {
 	/// List configured remote names.
 	pub fn remote_list(&self) -> Result<Vec<String>> {
 		if self.is_reftable() {
-			return cli_lines(self.root(), &["remote"]);
+			return self.read_lines(&["remote"]);
 		}
 		let repo = self.gix_fresh()?;
 		let mut names = BTreeSet::new();
@@ -728,7 +757,7 @@ impl GitRepo {
 	/// Return a remote's fetch URL.
 	pub fn remote_url(&self, name: &str) -> Result<Option<String>> {
 		if self.is_reftable() {
-			return cli_try(self.root(), &["remote", "get-url", name]);
+			return self.read_try(&["remote", "get-url", name]);
 		}
 		let repo = self.gix_fresh()?;
 		let Some(remote) = repo.try_find_remote(name.as_bytes().as_bstr()) else {
@@ -743,11 +772,7 @@ impl GitRepo {
 	/// List the primary and linked worktrees.
 	pub fn worktrees(&self) -> Result<Vec<WorktreeEntry>> {
 		if self.is_reftable() {
-			return Ok(parse_worktree_cli(&cli_text(self.root(), &[
-				"worktree",
-				"list",
-				"--porcelain",
-			])?));
+			return Ok(parse_worktree_cli(&self.read_text(&["worktree", "list", "--porcelain"])?));
 		}
 		let primary_root = self
 			.info()
@@ -789,7 +814,7 @@ impl GitRepo {
 	/// Return recent commit subjects, newest first.
 	pub fn log_subjects(&self, count: usize) -> Result<Vec<String>> {
 		if self.is_reftable() {
-			return cli_lines(self.root(), &["log", &format!("-n{count}"), "--pretty=format:%s"]);
+			return self.read_lines(&["log", &format!("-n{count}"), "--pretty=format:%s"]);
 		}
 		let repo = self.gix()?;
 		let mut out = Vec::new();
@@ -808,7 +833,8 @@ impl GitRepo {
 		if !self.ref_exists("refs/stash")? {
 			return Ok(Vec::new());
 		}
-		Ok(cli_text(self.root(), &["log", "--walk-reflogs", "--format=%s", "refs/stash"])?
+		Ok(self
+			.read_text(&["log", "--walk-reflogs", "--format=%s", "refs/stash"])?
 			.lines()
 			.map(str::to_owned)
 			.collect())
@@ -817,12 +843,7 @@ impl GitRepo {
 	/// Return recent commits as `<short-sha> <subject>` lines.
 	pub fn log_onelines(&self, count: usize) -> Result<Vec<String>> {
 		if self.is_reftable() {
-			return cli_lines(self.root(), &[
-				"log",
-				&format!("-{count}"),
-				"--oneline",
-				"--no-decorate",
-			]);
+			return self.read_lines(&["log", &format!("-{count}"), "--oneline", "--no-decorate"]);
 		}
 		let mut out = Vec::new();
 		let repo = self.gix()?;
@@ -853,7 +874,11 @@ impl GitRepo {
 		if options.limit == 0 {
 			return Ok(Vec::new());
 		}
-		if options.rev.is_none() && options.base.is_none() && self.head_sha()?.is_none() {
+		// The log below runs under the command deadline; so does its HEAD check.
+		if options.rev.is_none()
+			&& options.base.is_none()
+			&& self.head_sha_within(super::cli::COMMAND_TIMEOUT)?.is_none()
+		{
 			return Ok(Vec::new());
 		}
 		let mut args = vec![
@@ -1042,7 +1067,7 @@ impl GitRepo {
 	/// List commits in `base..head`, oldest first.
 	pub fn rev_list_range(&self, base: &str, head: &str) -> Result<Vec<String>> {
 		if self.is_reftable() {
-			return cli_lines(self.root(), &["rev-list", "--reverse", &format!("{base}..{head}")]);
+			return self.read_lines(&["rev-list", "--reverse", &format!("{base}..{head}")]);
 		}
 		let repo = self.gix()?;
 		let base_id = repo
@@ -1078,8 +1103,10 @@ impl GitRepo {
 		if self.is_reftable() {
 			// `git merge-base` exits 1 for unrelated histories but 128 for fatal
 			// failures (missing ref, corrupt object); only the former is `None`.
+			// Its callers build diffs, not a render, so the render deadline
+			// does not apply.
 			let args = ["merge-base".to_owned(), a.to_owned(), b.to_owned()];
-			let out = super::cli::run_sync(self.root(), &args, super::cli::SYNC_TIMEOUT)?;
+			let out = super::cli::run_sync(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
 			return match out.exit_code {
 				0 => Ok(nonempty(out.stdout.trim())),
 				1 => Ok(None),
@@ -1112,13 +1139,7 @@ impl GitRepo {
 	/// List commits touching `file`, newest first.
 	pub fn rev_list_touching(&self, rev: &str, file: &str, limit: usize) -> Result<Vec<String>> {
 		if self.is_reftable() {
-			return cli_lines(self.root(), &[
-				"rev-list",
-				&format!("--max-count={limit}"),
-				rev,
-				"--",
-				file,
-			]);
+			return self.read_lines(&["rev-list", &format!("--max-count={limit}"), rev, "--", file]);
 		}
 		let mut out = Vec::new();
 		let repo = self.gix()?;
@@ -1156,12 +1177,8 @@ impl GitRepo {
 	/// Read commit identity, parent ids, author, date, and full message.
 	pub fn commit_details(&self, rev: &str) -> Result<CommitDetails> {
 		if self.is_reftable() {
-			let raw = cli_text(self.root(), &[
-				"show",
-				"-s",
-				"--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%B",
-				rev,
-			])?;
+			let raw =
+				self.read_text(&["show", "-s", "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%B", rev])?;
 			return Ok(parse_commit_details(&raw));
 		}
 		let repo = self.gix()?;
@@ -1237,12 +1254,12 @@ impl GitRepo {
 				args.push("--".to_owned());
 				args.extend(paths.iter().map(|path| literal_pathspec(path)));
 			}
-			// A whole-worktree walk legitimately outlives the interactive
-			// deadline; the index read does not.
+			// A whole-worktree walk legitimately outlives the render deadline;
+			// the index read gets this handle's.
 			let timeout = if others {
 				super::cli::COMMAND_TIMEOUT
 			} else {
-				super::cli::SYNC_TIMEOUT
+				self.read_timeout()
 			};
 			match cli_text_owned_capped(self.root(), &args, timeout, path_list_capture_limit()) {
 				// The subprocess capture is capped, and this output is the
@@ -1330,7 +1347,7 @@ impl GitRepo {
 			}
 			// Records are `<mode> SP <type> SP <id> TAB <path>`; gitlinks have
 			// type `commit`.
-			return Ok(cli_text_owned(self.root(), &owned, super::cli::SYNC_TIMEOUT)?
+			return Ok(cli_text_owned(self.root(), &owned, self.read_timeout())?
 				.split('\0')
 				.filter_map(|record| {
 					let (meta, path) = record.split_once('\t')?;
@@ -1391,7 +1408,7 @@ impl GitRepo {
 	/// Read an object or `rev:path` blob, with an optional byte cap.
 	pub fn show_blob(&self, spec: &str, max_bytes: Option<usize>) -> Result<ShowResult> {
 		if self.is_reftable() {
-			let text = cli_text(self.root(), &["show", spec])?;
+			let text = self.read_text(&["show", spec])?;
 			return Ok(cap_bytes(text.into_bytes(), max_bytes));
 		}
 		let repo = self.gix()?;
@@ -1684,10 +1701,10 @@ impl GitRepo {
 			return Ok(None);
 		}
 		if self.is_reftable() {
-			if let Some(target) = cli_try(self.root(), &["symbolic-ref", name])? {
+			if let Some(target) = self.read_try(&["symbolic-ref", name])? {
 				return Ok(Some(format!("ref: {target}")));
 			}
-			return cli_try(self.root(), &["rev-parse", "--verify", name]);
+			return self.read_try(&["rev-parse", "--verify", name]);
 		}
 		for dir in [&self.info().git_dir, &self.info().common_dir] {
 			if let Ok(value) = std::fs::read_to_string(dir.join(name))
@@ -1845,18 +1862,42 @@ fn set_worktree(
 		.or_insert((' ', code, None));
 }
 
-fn cli_try(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
+fn cli_try(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Option<String>> {
 	let owned: Vec<_> = args.iter().map(|v| (*v).to_owned()).collect();
-	let out = super::cli::run_sync(cwd, &owned, super::cli::SYNC_TIMEOUT)?;
+	let out = super::cli::run_sync(cwd, &owned, timeout)?;
 	if out.exit_code != 0 {
 		return Ok(None);
 	}
 	Ok(nonempty(out.stdout.trim()))
 }
-fn cli_text(cwd: &Path, args: &[&str]) -> Result<String> {
-	let owned: Vec<_> = args.iter().map(|v| (*v).to_owned()).collect();
-	cli_text_owned(cwd, &owned, super::cli::SYNC_TIMEOUT)
+
+impl GitRepo {
+	/// `git args` under this handle's
+	/// [`read_timeout`](GitRepo::read_timeout): stdout, or `None` when git
+	/// exits non-zero.
+	fn read_try(&self, args: &[&str]) -> Result<Option<String>> {
+		cli_try(self.root(), args, self.read_timeout())
+	}
+
+	/// `git args` under this handle's
+	/// [`read_timeout`](GitRepo::read_timeout): stdout, or an error when git
+	/// exits non-zero.
+	fn read_text(&self, args: &[&str]) -> Result<String> {
+		let owned: Vec<_> = args.iter().map(|v| (*v).to_owned()).collect();
+		cli_text_owned(self.root(), &owned, self.read_timeout())
+	}
+
+	/// The non-empty lines of [`read_text`](Self::read_text).
+	fn read_lines(&self, args: &[&str]) -> Result<Vec<String>> {
+		Ok(self
+			.read_text(args)?
+			.lines()
+			.filter(|s| !s.is_empty())
+			.map(str::to_owned)
+			.collect())
+	}
 }
+
 fn cli_text_owned(cwd: &Path, args: &[String], timeout: std::time::Duration) -> Result<String> {
 	Ok(super::cli::run_sync(cwd, args, timeout)?
 		.into_checked(args)?
@@ -1916,13 +1957,6 @@ fn path_list_capture_limit() -> usize {
 #[cfg(not(test))]
 const fn path_list_capture_limit() -> usize {
 	super::cli::OUTPUT_LIMIT_BYTES
-}
-fn cli_lines(cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
-	Ok(cli_text(cwd, args)?
-		.lines()
-		.filter(|s| !s.is_empty())
-		.map(str::to_owned)
-		.collect())
 }
 
 fn quote_path(path: &str) -> String {
@@ -2692,11 +2726,12 @@ mod tests {
 		let expected = untracked_fixture(root, 60)?;
 		// Pin the precondition: at this cap the subprocess capture really is cut
 		// short, so the equality below is evidence of the in-process retry and
-		// not of a capture that happened to fit.
+		// not of a capture that happened to fit. The walk gets the deadline
+		// `ls_files` gives it.
 		let capped = cli_text_owned_capped(
 			root,
 			&["ls-files".to_owned(), "-z".to_owned(), "--others".to_owned()],
-			super::super::cli::SYNC_TIMEOUT,
+			super::super::cli::COMMAND_TIMEOUT,
 			256,
 		)?;
 		assert!(super::super::cli::is_truncated(&capped), "fixture must overflow the cap");

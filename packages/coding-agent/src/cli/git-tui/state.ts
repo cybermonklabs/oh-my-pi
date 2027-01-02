@@ -230,6 +230,7 @@ export class GitModel {
 	#statusStatsLoad: Promise<boolean> | null = null;
 	#headFilesLoad: Promise<boolean> | null = null;
 	#lfsMediaDir: Promise<string | null> | null = null;
+	#refreshing: Promise<boolean> | null = null;
 
 	constructor(cwd: string, options: { pinnedSha?: string } = {}) {
 		this.cwd = cwd;
@@ -242,8 +243,20 @@ export class GitModel {
 		return this.unstaged.length === 0 && this.staged.length === 0;
 	}
 
-	/** Re-read fast repository state; expensive numstats load separately. */
-	async refresh(): Promise<boolean> {
+	/**
+	 * Re-read fast repository state; expensive numstats load separately. A refresh that is still running is
+	 * joined, not started again: the app polls every few seconds, and git can take minutes for the status of
+	 * a large worktree on a loaded host. Each poll would otherwise start one more status read, and each read
+	 * would hold a native worker thread while it waits for git.
+	 */
+	refresh(): Promise<boolean> {
+		this.#refreshing ??= this.#read().finally(() => {
+			this.#refreshing = null;
+		});
+		return this.#refreshing;
+	}
+
+	async #read(): Promise<boolean> {
 		if (this.pinnedSha) {
 			if (this.#fingerprint === this.pinnedSha) return false;
 			this.#fingerprint = this.pinnedSha;

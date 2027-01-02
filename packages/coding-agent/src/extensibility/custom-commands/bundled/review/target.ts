@@ -87,9 +87,17 @@ export async function readUncommittedReviewTarget(cwd: string): Promise<Resolved
 	);
 }
 
+/**
+ * The review is a command the user waits on: its git reads get the command deadline. Under the render deadline
+ * a slow read would list no branch, or compare against `HEAD` instead of the current branch.
+ */
+function commandGit(cwd: string) {
+	return vcs.requireGit(cwd, { commandDeadline: true });
+}
+
 async function listGitBranches(cwd: string): Promise<string[]> {
 	try {
-		return await vcs.requireGit(cwd).listBranches(true);
+		return await commandGit(cwd).listBranches(true);
 	} catch {
 		return [];
 	}
@@ -97,7 +105,7 @@ async function listGitBranches(cwd: string): Promise<string[]> {
 
 async function currentGitBranch(cwd: string): Promise<string> {
 	try {
-		return (await vcs.git(cwd)?.currentBranch()) ?? "HEAD";
+		return (await vcs.git(cwd, { commandDeadline: true })?.currentBranch()) ?? "HEAD";
 	} catch {
 		return "HEAD";
 	}
@@ -128,7 +136,7 @@ export async function resolveLocalReviewTarget(
 			const currentBranch = await currentGitBranch(cwd);
 			let diffText: string;
 			try {
-				const repository = vcs.requireGit(cwd);
+				const repository = commandGit(cwd);
 				// PR-style review compares the merge base against the current
 				// branch (`base...head`), so base-only commits are excluded.
 				const mergeBase = await repository.mergeBase(baseBranch, currentBranch);
@@ -168,7 +176,7 @@ export async function resolveLocalReviewTarget(
 			const hash = selectedCommit.split(" ")[0];
 			let diffText: string;
 			try {
-				diffText = (await vcs.requireGit(cwd).showCommit(hash)).data.toString("utf8");
+				diffText = (await commandGit(cwd).showCommit(hash)).data.toString("utf8");
 			} catch (error) {
 				ui.notify(`Failed to get commit: ${errorMessage(error)}`, "error");
 				return undefined;
