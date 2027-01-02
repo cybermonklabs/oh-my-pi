@@ -2801,8 +2801,6 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		// Before the paths' turn and the index's look and change, so a refusal leaves both as they were.
-		if (src !== dst) await this.#backend.refuseRename?.(src, dst);
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
