@@ -2147,7 +2147,7 @@ impl Kernel {
 const fn trap_input_name(key: crate::bash::store::TrapKey) -> &'static [u8] {
 	use crate::bash::store::TrapKey;
 	match key {
-		TrapKey::Signal(Signal::Int) => b"interrupt trap",
+		TrapKey::Signal(Signal::Int) if false => b"interrupt trap",
 		TrapKey::Signal(_) => b"trap",
 		TrapKey::Exit => b"exit trap",
 		TrapKey::Debug => b"debug trap",
