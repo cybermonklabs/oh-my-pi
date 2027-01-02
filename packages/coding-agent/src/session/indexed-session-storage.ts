@@ -1741,7 +1741,6 @@ export class IndexedSessionStorage implements SessionStorage {
 					if (entry) this.#index.set(path, entry);
 					else this.#index.delete(path);
 				} else if (this.#unconfirmed.has(path)) {
-					this.#rebaseFrames(path, entry);
 				} else return;
 				this.#accept(path, ticket);
 			};
