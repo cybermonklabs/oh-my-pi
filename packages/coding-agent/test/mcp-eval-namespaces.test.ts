@@ -2,18 +2,24 @@ import { describe, expect, it } from "bun:test";
 import * as vm from "node:vm";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type DownloadActivity, onDownloadActivity } from "@oh-my-pi/pi-coding-agent/downloads/activity";
 import { SkillDescriptionStore } from "@oh-my-pi/pi-coding-agent/extensibility/skill-descriptions";
+import { HelpProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/help-protocol";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import {
 	EVAL_MCP_BRIDGE_NAME,
 	groupMCPNamespaces,
 	MCPEvalNamespaceCatalog,
+	type MCPResourceSource,
 	mcpNamespaceValue,
 } from "@oh-my-pi/pi-coding-agent/mcp/eval-namespaces";
+import type { MCPResourceCatalog } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 function mcpTool(server: string, tool: string, description = `${tool} on ${server}`): AgentTool {
 	// A registry entry carries its MCP route beside the AgentTool fields.
@@ -203,6 +209,64 @@ describe("grouped MCP namespaces", () => {
 		const preludes = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 0 });
 		const topics = getEvalDocTopics({ preludes });
 		expect(Object.keys(topics).filter(topic => topic.startsWith("admin"))).toEqual(["admin"]);
+	});
+});
+
+describe("help://eval docs while a server's resource catalog is held", () => {
+	/**
+	 * The namespaces of two servers, `ready` and `held`, whose catalogs each list one resource. Loading `held`'s
+	 * catalog waits until `release`, as a server that holds its catalog makes it wait: until then the docs of its
+	 * namespace list no resource, and a refresh of them waits.
+	 */
+	function namespaces() {
+		const hold = Promise.withResolvers<void>();
+		const catalogs: MCPResourceCatalog[] = [
+			{ name: "ready", resources: [{ uri: "ready://item", name: "Ready item" }], templates: [] },
+			{ name: "held", resources: [{ uri: "held://item", name: "Held item" }], templates: [] },
+		];
+		const source: MCPResourceSource = {
+			getResourceCatalogsAsync: async () => catalogs,
+			ensureServerResources: async name => {
+				if (name === "held") await hold.promise;
+			},
+		};
+		const preludes = new MCPEvalNamespaceCatalog({ resources: () => source, deferCompression: true }).preludes(
+			[mcpTool("ready", "search"), mcpTool("held", "search")],
+			{ taken: new Set(), groupAbove: 0 },
+		);
+		expect(preludes.map(prelude => prelude.name)).toEqual(["held", "ready"]);
+		const session = { settings: Settings.isolated(), getEvalPreludes: () => preludes } as unknown as ToolSession;
+		const handler = new HelpProtocolHandler();
+		return {
+			release: () => hold.resolve(),
+			read: async (path: string) =>
+				String((await handler.resolve(parseInternalUrl(`help://${path}`), { session })).content),
+		};
+	}
+
+	for (const { path, expected } of [
+		{ path: "eval/helpers", expected: "" },
+		{ path: "eval/ready", expected: "ready://item" },
+		{ path: "eval", expected: "help://eval/ready" },
+	]) {
+		it(`answers help://${path} without waiting for the held catalog`, async () => {
+			const { release, read } = namespaces();
+			try {
+				const content = await withTimeout(read(path), 1_000, "the help read waited for another server's catalog");
+				expect(content.length).toBeGreaterThan(0);
+				expect(content).toContain(expected);
+			} finally {
+				release();
+			}
+		});
+	}
+
+	it("waits for the held catalog before it answers help://eval/held, and lists its resource", async () => {
+		// The positive half of the rows above: the docs the topic names wait for their own server's catalog.
+		const { release, read } = namespaces();
+		const reading = read("eval/held");
+		release();
+		expect(await withTimeout(reading, 1_000, "the help read never answered")).toContain("held://item");
 	});
 });
 

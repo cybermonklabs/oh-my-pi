@@ -70,7 +70,8 @@ export interface EvalPreludeDefinition {
 	documentation: string;
 	/**
 	 * Brings a `documentation` read from a live source up to date, for a reader that can wait for it (a
-	 * `help://eval` read). The getter itself never waits: it answers from what the last refresh read.
+	 * `help://eval/<name>` read of this prelude's topic). The getter itself never waits: it answers from what the last
+	 * refresh read.
 	 */
 	refreshDocumentation?(): Promise<void>;
 	/**
