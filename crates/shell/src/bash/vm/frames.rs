@@ -1488,7 +1488,7 @@ pub fn load_unit(
 			}
 			body
 		},
-		_ => return Err(RestoreError::UnversionedUnit { unit: id }),
+		_ => &bytes[..],
 	};
 	let unit: Unit = postcard::from_bytes(body)
 		.map_err(|source| RestoreError::CorruptUnit { unit: id, source })?;
