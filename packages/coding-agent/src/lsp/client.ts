@@ -1221,11 +1221,13 @@ function documentsInOperation(client: LspClient): string[] {
  * on, nor the one at `openingUri`. A server keeps a project loaded for each workspace folder
  * (gopls one view per checkout), so without this every checkout a long session touched stays
  * loaded until the server stops. A later operation on a file there adds its checkout again.
- * Nothing is removed while a request to the server is pending, or when an external lspmux shares
- * the server with other editors. The removal is delivered after every earlier folder delivery,
- * and a later add of the same checkout after it. The returned promise settles once the removal
- * reached the server or failed; it never rejects. A removal that failed leaves its checkouts in
- * the workspace, as the server still has them, and the next open tries again.
+ * Nothing is removed while a request to the server is pending, checked when the checkouts are
+ * chosen and again just before the removal is queued to be written, or when an external lspmux
+ * shares the server with other editors. The removal is delivered after every earlier folder
+ * delivery, and a later add of the same checkout after it. The returned promise settles once the
+ * removal reached the server, failed or was dropped for a pending request; it never rejects. A
+ * removal that did not reach the server leaves its checkouts in the workspace, as the server
+ * still has them, and the next open tries again.
  */
 function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Promise<void> {
 	const state = workspaceFolderStates.get(client);
@@ -1254,31 +1256,32 @@ function removeIdleWorkspaceFolders(client: LspClient, openingUri: string): Prom
 	for (const [uri, folder] of state.documentFolders) {
 		if (gone.has(folder)) state.documentFolders.delete(uri);
 	}
+	const keep = () => {
+		for (const folder of removed) {
+			if (state.added.has(folder)) {
+				state.stillLoaded.add(folder);
+				continue;
+			}
+			state.added.set(folder, Promise.resolve());
+			state.usedAt.set(folder, 0);
+		}
+	};
 	const delivery = state.lastDelivery
 		.catch(() => {})
-		.then(() =>
-			sendNotification(
+		.then(async () => {
+			if (client.pendingRequests.size > 0) return false;
+			await sendNotification(
 				client,
 				"workspace/didChangeWorkspaceFolders",
 				{ event: { added: [], removed: removed.map(workspaceFolder) } },
 				AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS),
-			),
-		)
-		.then(
-			() => {
-				void client.watchedFiles?.refresh();
-			},
-			() => {
-				for (const folder of removed) {
-					if (state.added.has(folder)) {
-						state.stillLoaded.add(folder);
-						continue;
-					}
-					state.added.set(folder, Promise.resolve());
-					state.usedAt.set(folder, 0);
-				}
-			},
-		);
+			);
+			return true;
+		})
+		.then(delivered => {
+			if (!delivered) return keep();
+			void client.watchedFiles?.refresh();
+		}, keep);
 	state.lastDelivery = delivery;
 	return delivery;
 }

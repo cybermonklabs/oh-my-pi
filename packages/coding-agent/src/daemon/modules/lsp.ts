@@ -366,7 +366,7 @@ class LspServerUnit implements ModuleUnit {
 		const reservation = reservations.get(this.#slot);
 		const reserved = channel !== undefined && reservation?.token === channel;
 		const claimedByAnother = reservation !== undefined && !reserved;
-		releaseReservation(this.#slot, channel);
+		if (reserved) releaseReservation(this.#slot, channel);
 		const session = new Session(tunnel);
 		if (this.#gone || claimedByAnother || (!reserved && this.#sessions.size > 0)) {
 			tunnel.start(

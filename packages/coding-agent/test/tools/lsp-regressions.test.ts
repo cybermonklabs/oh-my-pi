@@ -4238,6 +4238,50 @@ const wait = setInterval(() => {
 				expect(await workspaceFolders(server, 9131)).toEqual([folder(sessionRoot), folder(siblingRoot)]);
 			});
 
+			it("keeps an idle checkout when a request starts while its removal waits behind an earlier add", async () => {
+				let held: RpcMessage | undefined;
+				const { server, client } = await serverClient(message => {
+					if (message.method !== "test/held") return false;
+					held = message;
+					return true;
+				});
+				const siblingFile = target(siblingRoot);
+				await lspClient.ensureFileOpen(client, siblingFile);
+				const thirdWritten = Promise.withResolvers<void>();
+				const releaseThird = Promise.withResolvers<void>();
+				interceptWrites(client, (text, write) => {
+					if (!text.includes("workspace/didChangeWorkspaceFolders") || !text.includes(fileToUri(thirdRoot)))
+						return;
+					thirdWritten.resolve();
+					return releaseThird.promise.then(write);
+				});
+				const thirdAdded = addFolder(client, thirdRoot);
+				await thirdWritten.promise;
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				const sessionOpen = lspClient.ensureFileOpen(client, target(sessionRoot));
+				await untilIdleClosed(client, siblingFile);
+				const answer = lspClient.sendRequest(client, "test/held", {});
+				releaseThird.resolve();
+				await Promise.all([thirdAdded, sessionOpen]);
+				await opened(server, target(sessionRoot));
+				expect(methods(server)).toContain("test/held");
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot), folderAdd(thirdRoot)]);
+
+				if (!held) throw new Error("the held request never reached the server");
+				server.reply(held, null);
+				await answer;
+				const otherFile = path.join(sessionRoot, "src", "other.py");
+				await lspClient.syncContent(client, otherFile, PY_SOURCE);
+				await opened(server, otherFile);
+				await barrier(client);
+				expect(folderAdds(server)).toEqual([
+					folderAdd(siblingRoot),
+					folderAdd(thirdRoot),
+					folderRemoval(siblingRoot),
+				]);
+			});
+
 			it("keeps a rename's checkouts while the rename waits for the server's project load", async () => {
 				const { server, serverConfig } = useServer(
 					FOLDER_CHANGES,

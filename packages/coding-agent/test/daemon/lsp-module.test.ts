@@ -274,6 +274,25 @@ describe("daemon lsp module", () => {
 		expect((await owner.state()).initializeCount).toBe(1);
 	});
 
+	test("a refused attach without a token leaves the reservation of the idle server in place", async () => {
+		const client = await daemon();
+		const server = serverParams();
+		const reservation = await acquire(client, server);
+		const params = { ...server, spawnEnv: { ...BASE_ENV } };
+		const opened = await client.open({
+			kind: LSP_MODULE_KIND,
+			scope: reservation.scope,
+			key: reservation.key,
+			params,
+		});
+		const intruder = new LspSession(await client.attach(opened.unit.id));
+		sessions.push(intruder);
+		await intruder.closed;
+
+		const next = await acquire(client, server);
+		expect(next.key).not.toBe(reservation.key);
+	});
+
 	test.each<{ name: string; a: Partial<LspServerParams>; b: Partial<LspServerParams> }>([
 		{ name: "env overlay", a: { env: { FAKE_LS_FLAVOR: "a" } }, b: { env: { FAKE_LS_FLAVOR: "b" } } },
 		{ name: "initializationOptions", a: { initializationOptions: { a: 1 } }, b: { initializationOptions: { b: 1 } } },
