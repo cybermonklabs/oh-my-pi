@@ -576,8 +576,9 @@ describe("subagent runs routed into pooled workers", () => {
 		const revived = await lifecycle.ensureLive(id);
 		expect(registry.get(id)?.session).toBe(revived);
 		expect(await lifecycle.release(id)).toBe(true);
-		expect(await Bun.file(ref.sessionFile).exists()).toBe(false);
-		expect(artifactsDirsFromRegistry()).not.toContain(done.artifactsDir);
+		// A released agent can still come back from its transcript: the lease stays until the process exits.
+		expect(await Bun.file(ref.sessionFile).exists()).toBe(true);
+		expect(artifactsDirsFromRegistry()).toContain(done.artifactsDir);
 	});
 
 	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
