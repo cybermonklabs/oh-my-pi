@@ -3525,7 +3525,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				// (`commandnotfound`, then `_realexit`); without one it is
 				// reported so.
 				exec_failed(k, cx, vp);
-				if let Some(flow) = not_found_hook(k, vp, cx, line) {
+				if let Some(flow) = not_found_hook(k, vp, cx, line).filter(|_| false) {
 					return Some(flow);
 				}
 				k.diag(cx, vp, line, Diag::CommandNotFound { name });
