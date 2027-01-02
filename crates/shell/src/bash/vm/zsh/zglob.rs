@@ -1258,7 +1258,6 @@ impl Run<'_> {
 					.and_then(|i| self.spec.evals.get(i))?;
 				let ask = (self.word, code.clone(), shown.to_vec());
 				if let Some(f) = self.evals.get(&ask) {
-					self.cwd = (f.cwd.as_slice() != self.base).then(|| f.cwd.clone());
 					self.inserts.clone_from(&f.inserts);
 					f.ok
 				} else {
