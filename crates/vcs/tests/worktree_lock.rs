@@ -136,13 +136,22 @@ fn worktree_add_writes_the_lock_git_writes() {
 				"{clone:?} {reason:?}"
 			);
 			let listed = git(&source, &["worktree", "list", "--porcelain"]);
+			// git lists each tree in the spelling it was registered in: git's
+			// own add registers the real path, an omp-vcs add the path it was
+			// given. On Windows the list uses forward slashes, and an 8.3 short
+			// name (`RUNNER~1`) and the long name spell one directory. So each
+			// listed path is resolved before it is compared.
 			let lock_line = |worktree: &Path| {
 				let canonical = fs::canonicalize(worktree).unwrap();
 				listed
 					.split("\n\n")
 					.find(|block| {
-						block.starts_with(&format!("worktree {}\n", worktree.display()))
-							|| block.starts_with(&format!("worktree {}\n", canonical.display()))
+						block
+							.lines()
+							.next()
+							.and_then(|line| line.strip_prefix("worktree "))
+							.and_then(|tree| fs::canonicalize(tree).ok())
+							.is_some_and(|tree| tree == canonical)
 					})
 					.unwrap_or_else(|| panic!("{} is not listed:\n{listed}", worktree.display()))
 					.lines()
