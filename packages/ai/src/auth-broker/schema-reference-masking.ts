@@ -2,11 +2,15 @@
  * Masking of credential-file bearers in the JSON Schema keywords whose value names another part of a schema: a URI
  * reference (`$ref`, `$id`) can spell a field name percent-encoded and, in a JSON Pointer fragment, with `~0`/`~1`
  * escapes, and an anchor name (`$anchor`) has a grammar of its own. Each is masked in its decoded form, with the
- * aliases the field names it names take ({@link authBrokerFileBearerAliases}), and encoded again by its own grammar,
+ * aliases the field names it names take ({@link AuthBrokerBearerAliases}), and encoded again by its own grammar,
  * so a reference to a renamed definition, property or anchor still resolves.
  */
 import { formatLocalRefPointer, parseLocalRefPointer } from "@oh-my-pi/omptype";
-import { holdsObservedAuthBrokerFileBearer, replaceAuthBrokerFileBearers } from "./credential-file-bearers";
+import {
+	type AuthBrokerBearerAliases,
+	holdsObservedAuthBrokerFileBearer,
+	replaceAuthBrokerFileBearers,
+} from "./credential-file-bearers";
 
 /**
  * The keywords whose string value is a URI reference, and those whose string value is an anchor name, which a URI
@@ -96,13 +100,15 @@ export function referenceHoldsBearer(reference: string): boolean {
  * `anchors`. So a `$ref` to a renamed definition or property, or to a renamed anchor, resolves to it. A part that
  * holds no bearer keeps its text.
  *
- * Then the whole text takes one more scan ({@link replaceAuthBrokerFileBearers}): a bearer that spans a delimiter of
- * the URI, or holds part of its syntax, such as `#/$defs/`, is masked as in other text, and that reference no
- * longer resolves. The result holds no observed bearer, as written or decoded.
+ * Then the whole text is masked as other text is ({@link replaceAuthBrokerFileBearers}), as written and in every
+ * reading through percent escapes and JSON Pointer escapes, the whole reference percent-decoded and its pointer
+ * unescaped included: a bearer that spans a delimiter of the URI, such as `/`, with some of its characters
+ * percent-encoded or not, or that holds part of its syntax, such as `#/$defs/`, is masked where it is written, and
+ * that reference no longer resolves. The result holds no observed bearer, as written or decoded.
  */
 export function maskReference(
 	reference: string,
-	aliases: ReadonlyMap<string, string>,
+	aliases: AuthBrokerBearerAliases,
 	anchors: ReadonlyMap<string, string>,
 ): string {
 	const { base, fragment } = splitReference(reference);
@@ -138,14 +144,14 @@ function anchorNameAlias(n: number): string {
  * An alias for each anchor name in `named`, the anchor names of one walk that hold an observed credential-file
  * bearer, assigned in sorted order, so the same names get the same aliases whatever the order of the document. An
  * alias is a valid anchor name in every JSON Schema draft (a letter, then letters and digits), at most 7 characters,
- * so no bearer a credential file may hold fits in it, and it is none of `existing`, the other anchor names of the
- * walk, and no other name's alias.
+ * so no bearer a credential file may hold fits in it. No string of `texts`, the walk's field names and values, holds
+ * it, so it is no other anchor name of the walk and equals no other string, and it is no other name's alias.
  */
-export function anchorNameAliases(named: ReadonlySet<string>, existing: ReadonlySet<string>): Map<string, string> {
+export function anchorNameAliases(named: ReadonlySet<string>, texts: readonly string[]): Map<string, string> {
 	const anchors = new Map<string, string>();
 	let n = 1;
 	for (const name of [...named].sort()) {
-		while (existing.has(anchorNameAlias(n))) n++;
+		while (texts.some(text => text.includes(anchorNameAlias(n)))) n++;
 		anchors.set(name, anchorNameAlias(n));
 		n++;
 	}

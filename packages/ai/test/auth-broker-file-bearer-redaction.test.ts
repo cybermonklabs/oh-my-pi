@@ -333,7 +333,7 @@ describe("an accepted credential-file bearer in a provider request, with credent
 		expect(await payloadFor("cat printed nothing secret")).toContain("cat printed nothing secret");
 	});
 
-	test("reaches the provider from a tool result with cyclic details, each cycle masked once and kept cyclic", async () => {
+	test("reaches the provider from a tool result with cyclic details, each cycle masked once and kept cyclic, by an alias the masked content does not hold", async () => {
 		await acceptFileBearer();
 		const dispatched = Promise.withResolvers<Context>();
 		registerCustomApi(CAPTURE_API, (_model, context) => {
@@ -355,7 +355,7 @@ describe("an accepted credential-file bearer in a provider request, with credent
 			const sentResult = sent.messages[1] as typeof result;
 			expect(sentResult.content).toEqual([{ type: "text", text: `file holds ${MASKED}` }]);
 			const details = sentResult.details as { ring: unknown[]; plain: unknown[] };
-			expect(details.ring[0]).toBe(`note ${MASKED}`);
+			expect(details.ring[0]).toBe(`note ${MASKED_2}`);
 			expect(details.ring[1]).toBe(details.ring);
 			expect(details.plain).toBe(plain);
 			expect(ring[0]).toBe(`note ${BEARER}`);

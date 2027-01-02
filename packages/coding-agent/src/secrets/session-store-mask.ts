@@ -5,7 +5,7 @@ import {
 	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
 	AUTH_BROKER_TOKEN_FILE_ENV,
 	authBrokerFileBearer,
-	maskAuthBrokerBearerForms,
+	maskAuthBrokerBearers,
 	observeAuthBrokerFileBearer,
 	observedAuthBrokerFileBearers,
 	readAuthBrokerFileBearers,
@@ -203,9 +203,9 @@ function cutLeaves(value: string): Array<[leaf: string, cuts: boolean]> {
 }
 
 /**
- * The forms of `bearers` a stored text can hold them in: as written, and JSON-escaped, as JSON text (a printed JSON
- * document, a structured yield) holds a bearer with a quote or a backslash. Both are runs of printable ASCII
- * characters as long as the bearer, as every bearer a credential file may hold is.
+ * The forms of `bearers` a write with `secrets.maskSessionStore` off marks with the file's marker: as written, and
+ * JSON-escaped, as JSON text (a printed JSON document, a structured yield) holds a bearer with a quote or a backslash.
+ * Each mask's last scan ({@link SessionStoreMask}) masks every other encoded form.
  */
 function bearerForms(bearers: Iterable<string>): string[] {
 	const forms = new Set<string>();
@@ -219,17 +219,19 @@ function bearerForms(bearers: Iterable<string>): string[] {
  * returns text it has masked as it is, so masking is idempotent.
  *
  * The auth broker credential file's bearers, which every mask holds whatever `secrets.maskSessionStore` says, take
- * one more scan after the matcher ({@link maskAuthBrokerBearerForms}): a bearer that is part of a marker's text,
- * such as `REDACTED:file`, or forms across a marker and the text beside it, becomes
- * {@link AUTH_BROKER_BEARER_REDACTION}, which holds no run of printable ASCII characters as long as a bearer a
- * credential file may hold. So a stored text never holds one of those bearers, and masking it never fails. A mask
- * that holds such a bearer is never `empty`, so no writer skips it.
+ * one more scan after the matcher ({@link maskAuthBrokerBearers}), as written and in every encoded form that scan
+ * reads (JSON string escapes at one or more levels, percent-encoding, JSON Pointer escapes): a bearer that is part
+ * of a marker's text, such as `REDACTED:file`, forms across a marker and the text beside it, or is written in a form
+ * the matcher does not hold, becomes {@link AUTH_BROKER_BEARER_REDACTION}, which holds no run of printable ASCII
+ * characters as long as a bearer a credential file may hold. So a stored text never holds one of those bearers in
+ * any of those forms, and masking it never fails. A mask that holds such a bearer is never `empty`, so no writer
+ * skips it.
  */
 export class SessionStoreMask {
 	readonly sources: readonly SessionStoreMaskSource[];
 	readonly empty: boolean;
 	readonly #matcher: SessionStoreMatcher;
-	readonly #brokerBearerForms: readonly string[];
+	readonly #brokerBearers: readonly string[];
 
 	constructor(
 		matcher: SessionStoreMatcher,
@@ -239,14 +241,14 @@ export class SessionStoreMask {
 	) {
 		this.#matcher = matcher;
 		this.sources = sources;
-		this.#brokerBearerForms = bearerForms(brokerBearers);
-		this.empty = empty && this.#brokerBearerForms.length === 0;
+		this.#brokerBearers = [...new Set(brokerBearers)];
+		this.empty = empty && this.#brokerBearers.length === 0;
 	}
 
 	/** Replace every held secret in `text` with a marker. Throws rather than return text that may hold one. */
 	maskText(text: string): string {
 		const masked = this.empty ? text : this.#matcher.mask(text);
-		return maskAuthBrokerBearerForms(masked, this.#brokerBearerForms, AUTH_BROKER_BEARER_REDACTION);
+		return maskAuthBrokerBearers(masked, this.#brokerBearers, AUTH_BROKER_BEARER_REDACTION);
 	}
 }
 

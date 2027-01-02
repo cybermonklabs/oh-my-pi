@@ -63,6 +63,16 @@ describe("StreamRedactor", () => {
 		}
 	});
 
+	it("redacts the credential file's bearer with a quote and a backslash in its JSON-escaped and percent-encoded forms", () => {
+		const bearer = 'stream"Quoted\\Bearer05';
+		const bearerRedactor = new StreamRedactor([], [], () => [bearer]);
+		bearerRedactor.refreshSecrets();
+		const escaped = JSON.stringify(bearer).slice(1, -1);
+		expect(bearerRedactor.redactRow(`file {"token":"${escaped}"} end`)).toBe('file {"token":"••••••"} end');
+		const lowerHex = encodeURIComponent(bearer).replace(/%[0-9A-F]{2}/g, escape => escape.toLowerCase());
+		expect(bearerRedactor.redactRow(`url ?t=${lowerHex} end`)).toBe("url ?t=•••••• end");
+	});
+
 	it("does not redact the same replacement again when replaying the last viewport", () => {
 		const size = { rows: 1, columns: 12 };
 		const encoder = new StreamPaintEncoder(size, new StreamRedactor([/./g], []));

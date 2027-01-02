@@ -1,4 +1,7 @@
-import { readAuthBrokerFileBearers } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
+import {
+	authBrokerBearerOccurrences,
+	readAuthBrokerFileBearers,
+} from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { getAgentDir, getDotenvEnvValues, logger } from "@oh-my-pi/pi-utils";
 import { builtinCredentialSecretEntries, collectEnvSecrets, loadSecrets } from "../secrets";
 import { CREDENTIAL_PREFIX_RULES } from "../secrets/patterns";
@@ -19,6 +22,7 @@ interface PlainSecret {
 export class StreamRedactor {
 	#patterns: readonly RegExp[];
 	readonly #plainSecrets: PlainSecret[];
+	/** The credential file's bearers, masked as written and in the encoded forms {@link authBrokerBearerOccurrences} finds. */
 	readonly #brokerBearers = new Set<string>();
 	readonly #readBrokerBearers: (() => Iterable<string>) | undefined;
 
@@ -145,6 +149,11 @@ export class StreamRedactor {
 				spans.push(start, start + length);
 				start = plain.indexOf(secret.prefix, start + 1);
 			}
+		}
+
+		if (this.#brokerBearers.size > 0) {
+			for (const [start, end] of authBrokerBearerOccurrences(plain, [...this.#brokerBearers]))
+				spans.push(start, end);
 		}
 
 		if (spans.length === 0) return row;

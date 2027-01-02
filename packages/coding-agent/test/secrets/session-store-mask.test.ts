@@ -798,6 +798,30 @@ describe("the broker credential file with secrets.maskSessionStore off", () => {
 		await manager.close();
 	});
 
+	it("masks a bearer with a quote and a backslash in its nested JSON and percent-encoded forms, with the setting off and on", async () => {
+		const quoted = 'store"Quoted\\Bearer06';
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: quoted }));
+		await fs.promises.chmod(file, 0o600);
+		const escaped = JSON.stringify(quoted).slice(1, -1);
+		const nested = JSON.stringify(escaped).slice(1, -1);
+		const encoded = encodeURIComponent(quoted);
+		const lowered = encoded.replace(/%[0-9A-F]{2}/g, escape => escape.toLowerCase());
+		const forms = [quoted, escaped, nested, encoded, lowered];
+		const text = `nested ${nested} url ?t=${encoded} and ${lowered} end`;
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			const manager = unmaskedManager();
+			const stored = [
+				manager.storeMask()?.maskText(text) ?? text,
+				maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file }).snapshot(cwd).maskText(text),
+			];
+			await manager.close();
+			for (const masked of stored) {
+				expect(forms.filter(form => masked.includes(form))).toEqual([]);
+				expect(masked).toEndWith(" end");
+			}
+		});
+	});
+
 	it("keeps a bearer that holds marker text out of the stored text, beside a marker too", async () => {
 		const inMarker = "REDACTED:file";
 		const file = await writeFile("credential.json", JSON.stringify({ url, token: inMarker }));

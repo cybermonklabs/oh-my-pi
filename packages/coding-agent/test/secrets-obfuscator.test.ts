@@ -620,6 +620,37 @@ describe("SecretObfuscator message transforms", () => {
 		}
 	});
 
+	it("keeps no part of a broker bearer out of a provider request when a one-way secret ends with its first character", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-provider-bearer-one-way-"));
+		const file = path.join(dir, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const bearer = "QfixtureOneWayOverlapBearer0123456789abcdef";
+		const oneWay = "oneWayMaskQ";
+		const joined = `${oneWay.slice(0, -1)}${bearer}`;
+		const windows = Array.from({ length: bearer.length - 7 }, (_, at) => bearer.slice(at, at + 8));
+		try {
+			await fs.writeFile(file, JSON.stringify({ url: "https://fixture-broker.example", token: bearer }), {
+				mode: 0o600,
+			});
+			await fs.writeFile(path.join(dir, "secrets.yml"), `- type: plain\n  content: ${oneWay}\n  mode: replace\n`);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator({ cwd: dir, agentDir: dir, keyDir: dir, includeScanner: true });
+			const context: Context = {
+				messages: [{ role: "user", content: `note ${joined} and ${bearer} end`, timestamp: 1 }],
+			};
+			const sent = JSON.stringify(obfuscateProviderContext(obfuscator, context));
+			expect(windows.filter(window => sent.includes(window))).toEqual([]);
+			expect(sent).not.toContain(oneWay);
+			const restored = obfuscator?.deobfuscate(sent) ?? "";
+			expect(restored).not.toContain(oneWay);
+			expect(restored).toContain(`and ${bearer} end`);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("redacts a background bash job's command and output in its agent-attributed notice", () => {
 		const job = {
 			type: "bash",

@@ -6,7 +6,7 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { CatalogPolicyInputs, ResolvedOpenAICompat, ResolvedOpenAISharedCompat } from "@oh-my-pi/pi-catalog/types";
 import {
-	authBrokerFileBearerAliases,
+	AuthBrokerBearerAliases,
 	hasObservedAuthBrokerFileBearers,
 	holdsObservedAuthBrokerFileBearer,
 	readAuthBrokerFileBearers,
@@ -1035,25 +1035,28 @@ function stringHoldsBearer(value: string, kind: SchemaStringKind): boolean {
  * `val` with `redact` applied to each string value it holds. Copy-on-write: history is re-redacted on every request
  * and almost never contains a credential, so unchanged subtrees are returned as-is.
  *
- * Each part of the walk's strings that observed credential-file bearers cover, one bearer or bearers that overlap,
- * takes one alias for the whole walk ({@link authBrokerFileBearerAliases}), and every string that holds bearers, a
- * field name or a value alike, has each such part replaced by its alias in one scan
+ * Each part of the walk's strings that observed credential-file bearers cover, as written or encoded (a JSON string
+ * escape at one or more levels, percent-encoding, a JSON Pointer escape, or some of these), one bearer or bearers
+ * that overlap, takes one alias for the whole walk ({@link AuthBrokerBearerAliases}), and every string that holds
+ * bearers, a field name or a value alike, has each such part replaced by its alias
  * ({@link replaceAuthBrokerFileBearers}): a tool schema's property names and a tool call's argument names are text
  * the provider receives, and a schema names its properties again in `required`, `dependentRequired`, `$ref`
- * pointers, `enum` and other keywords. Two bearers in one walk become `«auth broker token masked»` and
- * `«auth broker token masked 2»`, in the order the bearers are held in, not the order of the document; a part where
- * bearers overlap, such as a rotated bearer that begins with the end of the one before it, takes an alias after
- * them, so no character of either stays. No alias appears in a field name the walk holds, so equal strings stay
- * equal, distinct field names stay distinct, and none becomes empty or takes the name of a field already there. No
- * alias holds a run of 8 printable ASCII characters or starts or ends with one, and every bearer a credential file
- * may hold is such a run, so no output string holds an observed bearer, also none formed across an alias and the
- * text beside it. Field names that hold no credential-file bearer stay as written.
+ * pointers, `enum`, `const` and other keywords. Two bearers in one walk become `«auth broker token masked»` and
+ * `«auth broker token masked 2»`, in the order the bearers are held in, not the order of the document; an encoded
+ * bearer, or a part where bearers overlap, takes an alias of its own after them. No alias appears in any string the
+ * walk holds, so equal strings stay equal and distinct strings stay distinct, field names and values alike: no name
+ * becomes empty or takes the name of a field already there, and no two `const` or `enum` values become one. (A URI
+ * reference that holds a bearer is encoded again, so two spellings of one reference can become one spelling.) No
+ * alias holds a run of 8 printable ASCII characters, starts or ends with one, or holds an escape character, and
+ * every bearer a credential file may hold is such a run, so no output string holds an observed bearer in any of
+ * those forms, also none formed across an alias and the text beside it. Field names that hold no credential-file
+ * bearer stay as written.
  *
  * The value of a `$ref`, `$dynamicRef`, `$recursiveRef`, `$id` or `$schema` field is a URI reference, masked in its
  * decoded form and encoded again ({@link maskReference}), so a pointer that spells a masked field name
  * percent-encoded or `~`-escaped names its alias and still resolves, and no encoded bearer remains. The value of an
- * `$anchor` or `$dynamicAnchor` field that holds a bearer becomes a valid anchor name ({@link anchorNameAliases}),
- * and a reference to it names the same one.
+ * `$anchor` or `$dynamicAnchor` field that holds a bearer becomes a valid anchor name that no string of the walk
+ * holds ({@link anchorNameAliases}), and a reference to it names the same one.
  *
  * The walk keeps its own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object
  * is visited once, so a tool result's cyclic or shared details cost one visit per node: a node that reaches a
@@ -1115,25 +1118,21 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 	}
 	if (holdsBearers) {
 		const texts: string[] = [];
-		const fieldNames: string[] = [];
-		const anchorNames = new Set<string>();
 		const namedAnchors = new Set<string>();
 		for (const walked of reached.values()) {
 			const isArray = Array.isArray(walked.node);
 			for (const [key, child] of walked.entries) {
-				if (!isArray) fieldNames.push(key);
+				if (!isArray) texts.push(key);
 				if (typeof child !== "string") continue;
 				texts.push(child);
 				const kind = isArray ? "text" : schemaStringKind(key);
 				const anchor = kind === "anchor" ? child : kind === "reference" ? referencedAnchorName(child) : undefined;
 				if (kind === "reference") texts.push(...referenceTexts(child));
-				if (anchor === undefined) continue;
-				anchorNames.add(anchor);
-				if (holdsObservedAuthBrokerFileBearer(anchor)) namedAnchors.add(anchor);
+				if (anchor !== undefined && holdsObservedAuthBrokerFileBearer(anchor)) namedAnchors.add(anchor);
 			}
 		}
-		const aliases = authBrokerFileBearerAliases([...fieldNames, ...texts], fieldNames);
-		const anchors = anchorNameAliases(namedAnchors, anchorNames);
+		const aliases = new AuthBrokerBearerAliases(texts);
+		const anchors = anchorNameAliases(namedAnchors, texts);
 		for (const walked of keyed) {
 			walked.keys = walked.entries.map(([key]) => replaceAuthBrokerFileBearers(key, aliases));
 		}
