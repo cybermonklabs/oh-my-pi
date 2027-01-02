@@ -1,14 +1,20 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { AssistantMessage, ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type {
 	ExtensionHandler,
 	SessionBeforeBranchEvent,
 	SessionBeforeBranchResult,
+	SessionBranchEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { RpcBtwController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-btw";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BtwAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -16,7 +22,7 @@ import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { spillUrl, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -82,10 +88,11 @@ interface BtwOptions {
 	inMemory?: boolean;
 	model?: Model;
 	onBranch?: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>;
+	onBranched?: ExtensionHandler<SessionBranchEvent>;
 }
 
 /** A seeded session (persisted unless `inMemory`) whose text-only requests get images described as "A red square.". */
-async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
+async function btwSession({ inMemory, model, onBranch, onBranched }: BtwOptions = {}) {
 	const registry = createTestRegistry();
 	const settings = Settings.isolated({ "compaction.enabled": false });
 	const descriptions = createTestImageDescriptions({
@@ -102,9 +109,13 @@ async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
 		sessionManager: inMemory ? undefined : "persisted",
 		agent: { transformProviderContext: descriptions.transform },
 	};
-	const { session, mock } = onBranch
-		? await createExtensionSession(pi => pi.on("session_before_branch", onBranch), options)
-		: createTestSession(options);
+	const { session, mock } =
+		onBranch || onBranched
+			? await createExtensionSession(pi => {
+					if (onBranch) pi.on("session_before_branch", onBranch);
+					if (onBranched) pi.on("session_branch", onBranched);
+				}, options)
+			: createTestSession(options);
 	session.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
 	session.sessionManager.appendMessage(createAssistantMessage("seed response"));
 	session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
@@ -502,6 +513,63 @@ it.each([
 	expect(visionCalls).toHaveLength(textOnly ? 1 : 0);
 });
 
+async function citedSpillSession() {
+	const harness = await btwSession();
+	const manager = harness.session.sessionManager;
+	const spillId = await manager.saveArtifact("kept tool output");
+	if (spillId === undefined) throw new Error("Expected a persisted spill");
+	await Bun.write(path.join(manager.getArtifactsDir()!, "local", "notes.md"), "kept local notes");
+	manager.appendMessage(createAssistantMessage(`Full output: ${spillUrl(spillId)}, notes: local://notes.md`));
+	harness.session.agent.replaceMessages(manager.buildSessionContext().messages);
+	await manager.flush();
+	const read = (url: string): Promise<string> =>
+		new LocalProtocolHandler()
+			.resolve(parseInternalUrl(url), {
+				localProtocolOptions: {
+					getArtifactsDir: () => manager.getArtifactsDir(),
+					getSessionId: () => manager.getSessionId(),
+				},
+			})
+			.then(resource => resource.content);
+	return { ...harness, manager, spillId, read };
+}
+
+it("copies the session's local:// files so the promoted session reads its kept spill links", async () => {
+	const { session, manager, spillId, read, originalFile } = await citedSpillSession();
+
+	expect((await branch(session)).cancelled).toBe(false);
+
+	expect(session.sessionFile).not.toBe(originalFile);
+	expect(JSON.stringify(session.messages)).toContain(spillUrl(spillId));
+	expect(await read(spillUrl(spillId))).toBe("kept tool output");
+	expect(await read("local://notes.md")).toBe("kept local notes");
+	const newId = await manager.saveArtifact("promoted output");
+	expect(newId).not.toBe(spillId);
+	expect(await read(spillUrl(spillId))).toBe("kept tool output");
+});
+
+it("returns while the local:// copy runs, and a local:// read waits for the copy", async () => {
+	const { session, manager, spillId, read } = await citedSpillSession();
+	const release = Promise.withResolvers<void>();
+	onDispose(() => release.resolve());
+	const sourceDir = fs.realpathSync(manager.getArtifactsDir()!);
+	const cp = fs.promises.cp;
+	vi.spyOn(fs.promises, "cp").mockImplementation(async (from, to, options) => {
+		if (String(from) === sourceDir) await release.promise;
+		return cp(from, to, options);
+	});
+
+	expect((await branch(session)).cancelled).toBe(false);
+	let settled = false;
+	const reading = read(spillUrl(spillId)).finally(() => {
+		settled = true;
+	});
+	await Bun.sleep(50);
+	expect(settled).toBe(false);
+	release.resolve();
+	expect(await reading).toBe("kept tool output");
+});
+
 it("does not record a late advisor turn into a /btw branch", async () => {
 	const { session } = await btwSession();
 	session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
@@ -591,6 +659,33 @@ it("refuses to branch /btw while user bash work is running", async () => {
 	await Promise.race([ready.promise, bash.then(() => Promise.reject(new Error("bash ended before it ran")))]);
 	await expectBusy(harness);
 });
+
+it("lets a session_branch hook run a bash command that saves its output while a /btw answer is promoted", async () => {
+	const bun = `'${process.execPath.replaceAll("'", `'\\''`)}'`;
+	const lines = 50_000;
+	const hooked = Promise.withResolvers<AgentSession>();
+	let hookBash: Promise<BashResult> | undefined;
+	const harness = await btwSession({
+		onBranched: async () => {
+			hookBash = (await hooked.promise).executeBash(
+				`${bun} -e "for (let i = 0; i < ${lines}; i++) console.log('line ' + i)"`,
+				undefined,
+				{ useUserShell: false },
+			);
+			await hookBash;
+		},
+	});
+	hooked.resolve(harness.session);
+	onDispose(() => harness.session.abortBash());
+
+	const promoted = await withTimeout(branch(harness.session), 10_000, "The /btw promotion waited on its branch hook");
+
+	expect(promoted.cancelled).toBe(false);
+	const result = await hookBash!;
+	expect(result.exitCode).toBe(0);
+	const saved = await harness.session.sessionManager.getArtifactPath(result.artifactId!);
+	expect(await Bun.file(saved!).text()).toContain(`line ${lines - 1}\n`);
+}, 30_000);
 
 it("refuses to branch /btw while user Python work is running", async () => {
 	const harness = await btwSession();

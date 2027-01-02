@@ -19,7 +19,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { LeftoverProcessTracker } from "@oh-my-pi/pi-coding-agent/session/leftover-processes";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { $which, TempDir } from "@oh-my-pi/pi-utils";
+import { $which, parseSpillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const bashResult = {
@@ -597,7 +597,8 @@ describe("AgentSession bash session ownership", () => {
 			minimizedRun = session.executeBash("minimized-command");
 		});
 		expect(await session.fork()).toBe(true);
-		const minimizedId = (await minimizedRun!).output.match(/local:\/\/(\d+)\.log/)?.[1];
+		const minimizedUrl = (await minimizedRun!).output.match(/local:\/\/\S+\.log/)?.[0];
+		const minimizedId = minimizedUrl && parseSpillUrl(minimizedUrl)?.toString();
 		if (!minimizedId) throw new Error("Minimized output was not saved");
 
 		expect(minimizedId).not.toBe(earlierId);

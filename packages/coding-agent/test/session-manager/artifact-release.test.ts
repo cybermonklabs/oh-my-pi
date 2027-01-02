@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { spillFileName, TempDir } from "@oh-my-pi/pi-utils";
 
 /** Terminal release: close, then drop the retained entries. */
 async function release(manager: SessionManager): Promise<void> {
@@ -55,7 +55,7 @@ describe("SessionManager artifact terminal release", () => {
 		expect(secondId).not.toBe(firstId);
 		expect(await readArtifact(child, firstId)).toBe("completed child output");
 		expect(await readArtifact(sibling, secondId)).toBe("sibling output");
-		expect(await fs.readdir(shared.dir)).toHaveLength(2);
+		expect((await fs.readdir(shared.dir)).sort()).toEqual([spillFileName(firstId!), spillFileName(secondId!)].sort());
 		await sibling.close();
 	});
 

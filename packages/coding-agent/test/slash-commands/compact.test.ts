@@ -20,7 +20,7 @@ const acp = () => {
 it("exports an offline recovery brief from the viewed branch without touching the model or the original transcript", async () => {
 	using dir = TempDir.createSync("omp-local-handoff-");
 	const manager = SessionManager.inMemory(dir.path());
-	manager.adoptArtifactManager(new ArtifactManager(dir.path(), null));
+	manager.adoptArtifactManager(new ArtifactManager(dir.join("local"), null));
 	manager.appendMessage(userMessage("cleared goal"));
 	manager.appendResetBoundary();
 	manager.appendMessage(userMessage("Fix the path resolver without changing permissions."));

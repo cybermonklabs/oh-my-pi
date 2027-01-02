@@ -26018,6 +26018,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		let billed: ModelUsageEntry | undefined;
@@ -26053,10 +26054,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#busyPastUnstartedPrompts() || this.agent.hasQueuedMessages() || this.#inputOnItsWay()) {
 					throw new SessionBusyError("branch /btw");
 				}
+				const skipArtifacts = await this.#bash.settledOpenSpills();
+				if (this.#isMainSession()) {
+					await this.hydratePersistedSubagents();
+					await this.sessionManager.flush({ untilIdle: true });
+					if (this.sessionManager.getSessionId() !== sessionId) {
+						throw new Error("Cannot branch /btw: session changed since /btw started");
+					}
+					if (this.#busyPastUnstartedPrompts() || this.agent.hasQueuedMessages() || this.#inputOnItsWay()) {
+						throw new SessionBusyError("branch /btw");
+					}
+				}
 				this.#promptGeneration++;
 				const left = this.#leftOutput();
-				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				this.sessionManager.createBranchedSession(leafId, {
+					trigger: "btw",
+					copyArtifacts: true,
+					skipArtifacts,
+					subagentTree: this.getSubagentTreeSpend(),
+				});
+				this.#carrySubagentTree(sessionId);
+				this.#hydrateWhenCopyLands();
 				// As in {@link #branchIntoNewSession}: a result that came after the sort is told of, and the jobs are
 				// cancelled once the new session exists. Before the branch, a work pool this stops would append its
 				// discards to the leaf this branch is pinned to, and the branch would refuse the changed session.
@@ -26072,6 +26090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
+			void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
@@ -26129,6 +26148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
+			void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();

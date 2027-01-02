@@ -1,15 +1,16 @@
 /**
  * Session-scoped spill storage for truncated tool outputs and shaped originals.
  *
- * Spill `N` is the file `<N>.log` at the session's `local://` root, read back as
- * `local://<N>.log` (see `spillUrl` in `@oh-my-pi/pi-utils`).
+ * Spill `<id>` is the file `<id>.log` at the session's `local://` root, read back as
+ * `local://<id>.log` (see `spillUrl` in `@oh-my-pi/pi-utils`).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
+import { isArtifactId, isEexist, logger, newArtifactId, spillFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
+import { recordSpillIds } from "./spill-record";
 
 /**
  * Persist an artifact only when the filesystem confirms the complete payload is
@@ -77,82 +78,10 @@ export interface ArtifactManagerApi {
 }
 
 /**
- * Spill ids stay below this, so the id after any of them is a safe integer with 2^32 to spare: a root file named at
- * or above it sets no floor, and a store whose next id would reach it fails rather than give one.
- */
-export const SPILL_ID_CEILING = Number.MAX_SAFE_INTEGER - 2 ** 32;
-
-/**
- * A source of spill ids, plain numbers unique in the process without reading any transcript. Its run starts at the
- * clock in microseconds (`now() * 1000`) plus a random 0-999 drawn once, and each later id of the run is the larger
- * of the previous one plus one and the clock plus that same random part: so the run only grows, follows the clock,
- * and stays below 2^53 until about the year 2255. A caller whose folder holds spill ids ahead of the run passes
- * `atLeast` (one past them): it gets an id at or above that, off the run, so other callers' ids stay with the clock;
- * the run passes over each such id when it gets there, so no id repeats in the process. An id at or above
- * {@link SPILL_ID_CEILING} is refused with an error before it is recorded.
- *
- * Named limit: a new id can repeat an id X that another process gave only when X's file is gone from the folder,
- * X is above every spill id the folder held at this session's first spill, and this process's clock, in
- * microseconds, has not passed X when it takes the id. That takes one of: the clock going back past X (an NTP
- * step, a VM restore, a move to a machine whose clock is behind); this process taking ids within about a
- * millisecond of the one that gave X (the same millisecond, or the next after a run of ids that counted past that
- * millisecond's end) with a random part that reaches X; or X given above the clock because its folder held a spill
- * name ahead of the clock (a file written under a clock that was ahead, or named by hand). The exclusive create in
- * {@link ArtifactManager.allocatePath} catches any repeat whose file still exists.
- */
-export function spillIdSource(
-	now: () => number = Date.now,
-	random: () => number = Math.random,
-): (atLeast?: number) => number {
-	const offset = Math.floor(random() * 1000);
-	let last = -1;
-	/** Ids given off the run, above it, ascending: the run passes over them when it reaches them, and drops them. */
-	const ahead: number[] = [];
-	const refuseFrom = (id: number): void => {
-		if (id >= SPILL_ID_CEILING) throw new Error(`No spill id below ${SPILL_ID_CEILING} is left`);
-	};
-	return (atLeast = 0) => {
-		let id = Math.max(last + 1, now() * 1000 + offset);
-		if (atLeast > id) {
-			id = atLeast;
-			// First index whose id is at least `id`, then past the ids already given from there.
-			let at = 0;
-			for (let high = ahead.length; at < high;) {
-				const middle = (at + high) >>> 1;
-				if (ahead[middle]! < id) at = middle + 1;
-				else high = middle;
-			}
-			for (; ahead[at] === id; at++) id++;
-			refuseFrom(id);
-			ahead.splice(at, 0, id);
-			return id;
-		}
-		// Pass over the given ids the run reaches; drop them only once the id is known to be below the ceiling.
-		let reached = 0;
-		for (; reached < ahead.length && ahead[reached]! <= id; reached++) {
-			if (ahead[reached] === id) id++;
-		}
-		refuseFrom(id);
-		ahead.splice(0, reached);
-		last = id;
-		return id;
-	};
-}
-
-/** This process's spill ids: one source, so no two managers in it hand out the same id. */
-const nextProcessSpillId = spillIdSource();
-
-/**
  * Manages spill storage for a session.
  *
- * Each spill gets a new id from this process's {@link spillIdSource}, above every `<N>.log` the
- * root holds at this manager's first spill (that floor is this manager's own: it moves no other
- * session's ids). No id is read from the transcript, so a session whose directory lacks spills
- * its transcript names (moved, branched or forked without them) never gives one of their ids to
- * other output, and ids an older omp gave (small counts from 0) never equal a new one. The root
- * is shared with the agent's own `local://` writes, so each id's file is claimed exclusively
- * before content lands: an id whose file exists is passed over for the next, never clobbered.
- * The directory is created lazily on first write.
+ * New spills use ids in a separate namespace from older numbered spills. Claiming a file exclusively
+ * keeps a spill from overwriting another spill or a file the agent wrote under `local://`.
  *
  * Subagents do not own their own `ArtifactManager`. The parent's instance is
  * adopted via `SessionManager.adoptArtifactManager`, so the whole parent +
@@ -164,11 +93,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	#sessionDir: string | null;
 	#dirCreated = false;
 	readonly #ready: Promise<void> | undefined;
-	readonly #nextId: (atLeast?: number) => number;
-	/** One past the largest spill id at the root once it is seeded, read at the first spill. */
-	#floor: Promise<number> | null = null;
-	/** The last id this manager claimed or passed over; its next id is above it. */
-	#last = -1;
+	readonly #nextId: () => string;
 	/** The {@link save} calls still running, which {@link settled} waits for. */
 	readonly #saving = new Set<Promise<string>>();
 
@@ -176,16 +101,10 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 * @param dir The `local://` root that holds spill files. Created lazily on first save.
 	 * @param sessionDir The owning session's directory, carried for adopting subagents.
 	 * @param ready Settles once `dir` is seeded (a session move copying the previous
-	 *   session's files in the background). Spills (and the read of the root's ids) and lookups
-	 *   wait for it. Must not reject.
-	 * @param nextId The id source: this process's unless a test supplies one.
+	 *   session's files in the background). Spills and lookups wait for it. Must not reject.
+	 * @param nextId The id source, injectable for tests that exercise an occupied path.
 	 */
-	constructor(
-		dir: string,
-		sessionDir: string | null,
-		ready?: Promise<void>,
-		nextId: (atLeast?: number) => number = nextProcessSpillId,
-	) {
+	constructor(dir: string, sessionDir: string | null, ready?: Promise<void>, nextId: () => string = newArtifactId) {
 		this.#dir = dir;
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
@@ -214,22 +133,6 @@ export class ArtifactManager implements ArtifactManagerApi {
 		}
 	}
 
-	/** One past the largest spill id the seeded root holds (0 for none), so no new id lands below a spill it keeps. */
-	async #readFloor(): Promise<number> {
-		let names: string[];
-		try {
-			names = await fs.readdir(this.#dir);
-		} catch {
-			return 0;
-		}
-		let floor = 0;
-		for (const name of names) {
-			const id = spillIdOfFileName(name);
-			if (id !== undefined && id < SPILL_ID_CEILING && id >= floor) floor = id + 1;
-		}
-		return floor;
-	}
-
 	/**
 	 * Claim a new spill id: create its file exclusively (`wx`), passing over an
 	 * id whose file exists for the next. The empty placeholder is replaced
@@ -238,27 +141,19 @@ export class ArtifactManager implements ArtifactManagerApi {
 	async allocatePath(): Promise<{ id: string; path: string }> {
 		using _writer = this.projectMoveWriter.enter();
 		await this.#ensureDir();
-		// Read once: concurrent first spills share the one read.
-		this.#floor ??= this.#readFloor();
-		const floor = await this.#floor;
-		for (;;) {
-			let next: number;
-			try {
-				next = this.#nextId(Math.max(floor, this.#last + 1));
-			} catch (err) {
-				throw new Error(`${toError(err).message} at ${this.#dir}`, { cause: err });
-			}
-			this.#last = next;
-			const id = String(next);
+		for (let attempt = 0; attempt < 16; attempt++) {
+			const id = this.#nextId();
 			const filePath = path.join(this.#dir, spillFileName(id));
 			try {
 				const handle = await fs.open(filePath, "wx");
 				await handle.close();
+				await recordSpillIds(this.#dir, [id]);
 				return { id, path: filePath };
 			} catch (err) {
 				if (!isEexist(err)) throw err;
 			}
 		}
+		throw new Error(`No free artifact id after 16 attempts at ${this.#dir}`);
 	}
 
 	/** Save content as a new spill and return its id. */
@@ -294,6 +189,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	/** Full path of spill `id`, or null when its file does not exist. */
 	async getPath(id: string): Promise<string | null> {
 		await this.#ready;
+		if (!isArtifactId(id)) return null;
 		const filePath = path.join(this.#dir, spillFileName(id));
 		try {
 			return (await fs.stat(filePath)).isFile() ? filePath : null;

@@ -12,7 +12,7 @@ import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { stripOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, spillUrlIds } from "@oh-my-pi/pi-utils";
 import { toolText } from "../helpers/tool-text";
 
 import { cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -121,7 +121,7 @@ describe("EvalTool live stdout streaming", () => {
 				expect(result.details?.cells?.[0]?.status).toBe(cancelled ? "error" : "complete");
 				expect(result.details?.cells?.[0]?.exitCode).toBe(cancelled ? undefined : 0);
 				expect(text).toContain("not saved completely");
-				expect(text).not.toMatch(/local:\/\/\d+\.log/);
+				expect(spillUrlIds(text)).toEqual([]);
 				expect(Buffer.byteLength(body)).toBeLessThanOrEqual(1024);
 				expect(Boolean(result.details?.meta?.truncation)).toBe(respilled);
 				expect(saveArtifact).not.toHaveBeenCalled();
@@ -133,7 +133,7 @@ describe("EvalTool live stdout streaming", () => {
 					width: 160,
 				});
 				expect(rendered).toContain("not saved completely");
-				expect(rendered).not.toMatch(/local:\/\/\d+\.log/);
+				expect(spillUrlIds(rendered)).toEqual([]);
 			} finally {
 				await sessionManager.close();
 				await removeWithRetries(dir);

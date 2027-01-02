@@ -37,10 +37,11 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
-import { CLIENT_IDENTITY, removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
+import { ARTIFACT_ID_PATTERN, CLIENT_IDENTITY, removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 import { onlySpillId } from "../helpers/spill";
 
+const SPILL_URL_RE = new RegExp(`local://(?:${ARTIFACT_ID_PATTERN})\\.log`);
 const tmpDirs: string[] = [];
 
 async function tmpDir(): Promise<string> {
@@ -236,7 +237,7 @@ describe("spotlight shaping hooks", () => {
 		const text = resultText(await new BashTool(session).execute("b2", { command: "./ingest.sh" }));
 
 		expect(text).toContain("ERROR: connection refused at db.ts:42");
-		expect(text).toMatch(/local:\/\/\d+\.log/);
+		expect(text).toMatch(SPILL_URL_RE);
 		expect(text).not.toContain("step 300:");
 		const [entry] = entries(manager, SPOTLIGHT_ENTRY.shape);
 		expect(entry).toMatchObject({ toolCallId: "b2", tool: "bash", inChars: LONG_LOG.length });
@@ -1185,7 +1186,7 @@ describe("spotlight plain baseline", () => {
 		const cut = await new BashTool(shaping.session).execute("b1", { command: "./ingest.sh" });
 
 		const plain = await plainText();
-		expect(plain).toMatch(/local:\/\/\d+\.log/);
+		expect(plain).toMatch(SPILL_URL_RE);
 		const trace = cut.details?.spotlight;
 		if (!trace?.original) throw new Error("the spilled output was shaped whole and cut");
 		expect(trace.inChars).toBe(FULL.length);
@@ -1474,7 +1475,7 @@ describe("spotlight shaping of any tool", () => {
 		expect(text.length).toBeLessThan(OUTPUT.length / 4);
 		expect(sources).toContain(callSummary("grep", ARGS));
 		// Every hidden run reads back from the saved copy the last line names.
-		const footer = /\[cut: (local:\/\/(\d+)\.log)\]$/.exec(text);
+		const footer = new RegExp(`\\[cut: (${SPILL_URL_RE.source})\\]$`).exec(text);
 		if (!footer) throw new Error("a cut names where its hidden lines are");
 		const saved = (await readArtifactText(run.manager, footer[1])) ?? "";
 		expect(saved).toBe(OUTPUT);
@@ -1508,7 +1509,7 @@ describe("spotlight shaping of any tool", () => {
 		const plain = await plainSession(SMALL_SPILL);
 		const plainResult = await agentCall(fakeTool("grep", big), plain, "g1", ARGS);
 		const plainText = resultText(plainResult);
-		expect(plainText).toMatch(/local:\/\/\d+\.log/);
+		expect(plainText).toMatch(SPILL_URL_RE);
 		expect(plainText.length).toBeLessThan(big.length / 4);
 
 		const run = await experimentSession(ranked(), SMALL_SPILL);

@@ -10,7 +10,7 @@ import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { ARTIFACT_ID_PATTERN, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -438,7 +438,7 @@ describe("GitProtocolHandler", () => {
 
 		const diffResult = await readTool.execute("spill-diff", { path: "git://diff/staged" });
 		const diffText = diffResult.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
-		const diffMatch = diffText.match(/local:\/\/(\d+)\.log/);
+		const diffMatch = diffText.match(new RegExp(`local://(${ARTIFACT_ID_PATTERN})\\.log`));
 		expect(diffMatch).not.toBeNull();
 		const diffLog = await readTool.execute("read-spill-diff", { path: `local://${diffMatch![1]}.log:1-20` });
 		const diffLogText = diffLog.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
@@ -449,7 +449,7 @@ describe("GitProtocolHandler", () => {
 		const commitSha = git(repoDir, "rev-parse", "HEAD");
 		const commitResult = await readTool.execute("spill-commit", { path: `git://commit/${commitSha}` });
 		const commitText = commitResult.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
-		const commitMatch = commitText.match(/local:\/\/(\d+)\.log/);
+		const commitMatch = commitText.match(new RegExp(`local://(${ARTIFACT_ID_PATTERN})\\.log`));
 		expect(commitMatch).not.toBeNull();
 		const commitLog = await readTool.execute("read-spill-commit", { path: `local://${commitMatch![1]}.log:-10` });
 		const commitLogText = commitLog.content.map(b => (b.type === "text" ? b.text : "")).join("\n");

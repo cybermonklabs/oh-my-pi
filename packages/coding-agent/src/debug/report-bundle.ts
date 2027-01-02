@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import {
 	APP_NAME,
+	artifactIdOfFileName,
 	getLogPath,
 	getLogsDir,
 	getReportsDir,
@@ -17,7 +18,6 @@ import {
 	localDay,
 	logger,
 	relativePathWithinNormalizedRoot,
-	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
@@ -33,6 +33,7 @@ import {
 	retryRacedRead,
 	type SessionStorage,
 } from "../session/session-storage";
+import { pruneSpillRecord, recordedSpillIds } from "../session/spill-record";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
@@ -504,6 +505,7 @@ interface SpillDir {
 	directory: string;
 	spills: string[];
 	pruneBoundary: string;
+	isLocal: boolean;
 }
 
 /** State one session's walk fills, its last use, and the store holding its transcripts when they are not plain files. */
@@ -520,8 +522,8 @@ interface SessionWalk {
  * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
  * volume, can share the folder with the session's `local://` root.
  * Only roots look for transcripts and descend into children.
- * Select regular legacy spills at roots and regular `<N>.log` spills in local directories,
- * including write leftovers for both. Never follow symlinked spill directories.
+ * Select regular legacy spills at roots and regular `<id>.log` spills in local directories, a tagged one only when
+ * that directory's ownership record names it, including write leftovers for both. Never follow symlinked spill directories.
  */
 async function* sessionSpillDirs(
 	directory: string,
@@ -559,6 +561,7 @@ async function* sessionSpillDirs(
 	}
 
 	let spills: string[] | undefined;
+	let recordedIds: Set<string> | undefined;
 	for (const entry of entries) {
 		if (isSpillRoot && entry.isDirectory()) {
 			const name = entry.name;
@@ -569,12 +572,20 @@ async function* sessionSpillDirs(
 			}
 		} else if (entry.isFile()) {
 			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
-			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
-				(spills ??= []).push(path.join(directory, entry.name));
+			if (isSpillLocal) {
+				const id = artifactIdOfFileName(name);
+				if (id === undefined) continue;
+				if (id.includes("-")) {
+					recordedIds ??= await recordedSpillIds(directory);
+					if (!recordedIds.has(id)) continue;
+				}
+			} else if (!isSpillRoot || !LEGACY_SPILL_NAME.test(name)) {
+				continue;
 			}
+			(spills ??= []).push(path.join(directory, entry.name));
 		}
 	}
-	if (spills) yield { directory, spills, pruneBoundary };
+	if (spills) yield { directory, spills, pruneBoundary, isLocal: isSpillLocal };
 }
 
 /** One session's spill directories in its folder, and its last use. */
@@ -657,20 +668,26 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 	let removed = 0;
 	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir)) {
 		if (lastUsed >= cutoff) continue;
-		const changedDirs: Pick<SpillDir, "directory" | "pruneBoundary">[] = [];
-		for (const { directory, spills, pruneBoundary } of spillDirs) {
+		const changedDirs: (Omit<SpillDir, "spills"> & { retiredIds: string[] })[] = [];
+		for (const { directory, spills, pruneBoundary, isLocal } of spillDirs) {
 			const previousCount = removed;
+			const retiredIds: string[] = [];
 			for (const spill of spills) {
 				try {
 					await fs.unlink(spill);
 					removed++;
+					const id = artifactIdOfFileName(path.basename(spill));
+					if (id !== undefined) retiredIds.push(id);
 				} catch {
 					// Skip files that cannot be removed.
 				}
 			}
-			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary });
+			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary, isLocal, retiredIds });
 		}
-		for (const { directory, pruneBoundary } of changedDirs) await pruneEmptySpillDirs(directory, pruneBoundary);
+		for (const { directory, pruneBoundary, isLocal, retiredIds } of changedDirs) {
+			if (isLocal) await pruneSpillRecord(directory, retiredIds);
+			await pruneEmptySpillDirs(directory, pruneBoundary);
+		}
 	}
 	return { removed };
 }

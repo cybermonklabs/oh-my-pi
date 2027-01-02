@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { clearArtifactCache, getArtifactCacheStats } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { spillFileName } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
 afterEach(cleanupTempDirs);
@@ -33,6 +36,22 @@ const exists = (target: string) =>
 		() => false,
 	);
 
+async function copiedSpill(root: string) {
+	const source = path.join(root, "-project", "source");
+	const copy = path.join(root, "-project", "copy");
+	await Bun.write(`${source}.jsonl`, "{}\n");
+	await Bun.write(`${copy}.jsonl`, "{}\n");
+	const id = await new ArtifactManager(path.join(source, "local"), source).save("tool output");
+	const copied = path.join(copy, "local", spillFileName(id));
+	const copyAgain = () => copySessionArtifacts(`${source}.jsonl`, `${copy}.jsonl`);
+	const ageCopy = async () => {
+		for (const target of [copied, path.join(copy, "local"), copy, `${copy}.jsonl`]) {
+			if (await exists(target)) await age(target, 60);
+		}
+	};
+	return { copied, copyAgain, ageCopy };
+}
+
 describe("artifact cache", () => {
 	it("removes a stale session's spills and the folders they leave empty, but keeps transcripts and project folders", async () => {
 		const root = await tempDir("omp-artifact-cache-");
@@ -45,6 +64,48 @@ describe("artifact cache", () => {
 		expect(await exists(`${stale}.jsonl`)).toBe(true);
 		expect(await exists(fresh)).toBe(true);
 		expect(await exists(`${fresh}.jsonl`)).toBe(true);
+	});
+
+	it("keeps a file that took the name of a copied spill the clear removed", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const { copied, copyAgain, ageCopy } = await copiedSpill(root);
+
+		await copyAgain();
+		expect(await Bun.file(copied).text()).toBe("tool output");
+		await ageCopy();
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		expect(await exists(copied)).toBe(false);
+
+		await Bun.write(copied, "replacement notes");
+		await copyAgain();
+		expect(await Bun.file(copied).text()).toBe("replacement notes");
+		await ageCopy();
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
+		expect(await Bun.file(copied).text()).toBe("replacement notes");
+	});
+
+	it("keeps a file written in place of a copied spill right after the clear removed that spill", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const { copied, copyAgain, ageCopy } = await copiedSpill(root);
+		await copyAgain();
+		await ageCopy();
+		const unlink = fs.unlink;
+		const unlinkSpy = spyOn(fs, "unlink").mockImplementation(async target => {
+			await unlink(target);
+			if (target === copied) await Bun.write(copied, "replacement notes");
+		});
+		try {
+			expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		} finally {
+			unlinkSpy.mockRestore();
+		}
+		expect(await Bun.file(copied).text()).toBe("replacement notes");
+
+		await copyAgain();
+		expect(await Bun.file(copied).text()).toBe("replacement notes");
+		await ageCopy();
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
+		expect(await Bun.file(copied).text()).toBe("replacement notes");
 	});
 
 	it("keeps artifacts of a session whose transcript was written recently", async () => {
