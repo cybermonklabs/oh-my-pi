@@ -10085,7 +10085,7 @@ fn mark_exiting_stage(vp: &mut Vproc) {
 			Some(InlineStage::Running) => sh,
 			_ => false,
 		} {
-		p.inline = Some(InlineStage::Exiting);
+		p.inline = Some(InlineStage::Running);
 	}
 }
 
