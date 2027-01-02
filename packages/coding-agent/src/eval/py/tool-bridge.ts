@@ -9,6 +9,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
 import type { ToolSession } from "../../tools";
 import type { FileChange } from "../../tools/file-changes";
 import { callSessionTool, type JsStatusEvent } from "../js/tool-bridge";
@@ -57,7 +58,7 @@ interface BridgeRegistration {
 	readonly entry: PyToolBridgeEntry;
 	/**
 	 * Runs a bridged call in the async context the execution registered from, not the server's: the one server
-	 * starts inside whichever session first ran Python, and a call must keep its own session's model-call scope.
+	 * runs in no session's context, and a call must keep its own session's model-call scope.
 	 */
 	readonly inContext: <R>(fn: () => R) => R;
 }
@@ -213,10 +214,14 @@ async function startServer(): Promise<BridgeServer> {
 	};
 }
 
-/** Starts the bridge server lazily and returns its connection info. */
+/**
+ * Starts the bridge server lazily and returns its connection info. The one server serves every session in the
+ * process, and Bun runs its request and error handlers in the async context it started in, so it starts in none
+ * (log fields, trace span, model-call scope): its own records name none of the sessions it serves.
+ */
 export async function ensurePyToolBridge(): Promise<PyToolBridgeInfo> {
 	if (!serverPromise) {
-		serverPromise = startServer();
+		serverPromise = inEmptyContext(startServer);
 	}
 	try {
 		const server = await serverPromise;

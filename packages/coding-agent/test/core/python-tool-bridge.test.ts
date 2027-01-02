@@ -8,9 +8,10 @@ import {
 	registerPyToolBridge,
 } from "@oh-my-pi/pi-coding-agent/eval/py/tool-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { runPrelude } from "../eval/py/run-prelude";
+import { inSession, watchRecordContexts } from "../helpers/session-context-probe";
 
 const text = (value: string): AgentToolResult => ({ content: [{ type: "text", text: value }] });
 
@@ -162,7 +163,7 @@ else:
 
 	it("runs a call in the model-call scope of the execution that registered it, not the server's", async () => {
 		await disposePyToolBridge();
-		// One server serves every session; it starts inside whichever session first runs Python, here the parent.
+		// One server serves every session; whichever session first runs Python starts it, here the parent.
 		await runInModelCallScope({ ownerSessionId: () => "parent" }, () => ensurePyToolBridge());
 		const owners: Array<string | undefined> = [];
 		const probe = fakeTool("probe", async () => {
@@ -179,6 +180,30 @@ else:
 		} finally {
 			unregister();
 		}
+	});
+
+	it("writes the records of the server shared across sessions in no session's context", async () => {
+		await disposePyToolBridge();
+		using watch = watchRecordContexts("Python tool bridge");
+		// Whichever session first runs Python starts the server, here the first.
+		await inSession("first", () => ensurePyToolBridge());
+		// A tool error the server cannot describe (no prototype, so no string form) fails the request in the
+		// server's own error handler.
+		const { callTool, unregister } = inSession("second", () =>
+			register([
+				fakeTool("opaque", async () => {
+					throw Object.create(null);
+				}),
+			]),
+		);
+		try {
+			expect((await callTool("opaque")).status).toBe(500);
+		} finally {
+			unregister();
+		}
+		// Control: the probe sees each context when the caller writes the record itself.
+		inSession("second", () => logger.debug("Python tool bridge (probe)"));
+		expect(watch.seen).toEqual([{}, {}, { log: "second", span: "second", owner: "second" }]);
 	});
 
 	it("force-stops with an in-flight response without an unhandled socket rejection", async () => {
