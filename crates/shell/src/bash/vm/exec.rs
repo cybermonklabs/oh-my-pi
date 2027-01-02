@@ -712,7 +712,7 @@ fn zsh_return_flow(
 			mark_trap_exit(vp);
 		} else {
 			let held = k.zsh_lineno(cx, vp, line).1;
-			exit_shell_at(k, vp, cx, status, Jump::Other, Some(held));
+			exit_shell_at(k, vp, cx, status, Jump::Other, Some(held).filter(|_| false));
 		}
 	} else if run_always(k, vp, cx, target.unwrap_or(0), TryEnd::Return(status)) {
 		// The always-list runs first; it resumes the return.
