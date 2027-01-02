@@ -474,7 +474,16 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * its pending changes, and sends them again until {@link retryUntil}, each
  * time under a new lease check. A SQL directory delete that found a session
  * under a new lease at each of its attempts refuses with it too, `message`
- * saying so: `path` and `sessionId` name the last such session.
+ * saying so: `path` and `sessionId` name the last such session. A write is
+ * refused with it too, `message` saying so, when a claim statement had not
+ * answered by the end of the write's wait: its claim's, one already running
+ * when the write came or one the write started, or one that the writes
+ * queued ahead of it wait for, whose session `sessionId` then names.
+ * The store throws this error only before it sends the commit that would
+ * change the stored transcript (for a delete, remove a row), so the transcript
+ * is as it was: a caller reads nothing back to learn whether the write landed.
+ * Parts or blobs that a write stored before its last lease check can remain
+ * until their cleanup, as after any failed write.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;

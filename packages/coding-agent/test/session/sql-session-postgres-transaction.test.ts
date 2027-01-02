@@ -1998,11 +1998,16 @@ type MethodKeys<T> = {
 }[keyof T];
 
 /**
- * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state.
- * `loadIndexAndFindPathsById` is an optional Redis-only backend capability, not a SQL operation.
+ * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state, and
+ * `awaitPendingClaims` and `awaitWriteTurn` only wait, for claim statements already running, which `claim` sends,
+ * and for the writes ahead. `loadIndexAndFindPathsById` is an optional Redis-only backend capability, not a SQL
+ * operation.
  */
 type Operation =
-	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById">
+	| Exclude<
+			MethodKeys<SessionStorageBackend>,
+			"claimsPath" | "awaitPendingClaims" | "awaitWriteTurn" | "loadIndexAndFindPathsById"
+	  >
 	| MethodKeys<SessionBlobTier>
 	| "claim"
 	| "acquire"

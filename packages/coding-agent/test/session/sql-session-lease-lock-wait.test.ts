@@ -56,6 +56,8 @@ const BATCH_LEASE = { expiryMs: 8000, heartbeatMs: 1000 };
 const RESEND_CYCLE_MS = 2500;
 const HOUR_MS = 60 * 60 * 1000;
 const LOCK_TIMEOUT = { cause: { errno: "55P03" } };
+/** Time for a claim statement whose send stopped waiting for it to answer its lock timeout: a rollback and one read. */
+const LAST_ANSWER_MS = 2000;
 const TEXT = "behind the lock";
 
 function sessionFile(db: LeaseDb, id = ID): string {
@@ -1315,7 +1317,10 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 		} finally {
 			await unlock();
 		}
-		expect(flushed).toMatchObject(LOCK_TIMEOUT);
+		// The last send's claim statement waits for the lock no later than that send's end, where the send stops waiting
+		// for it: refused by the statement's lock timeout when its answer comes first, else as a claim still being made.
+		const stillBeingMade = flushed instanceof Error && /was still being made/.test(flushed.message);
+		if (!stillBeingMade) expect(flushed).toMatchObject(LOCK_TIMEOUT);
 		expect({
 			afterOneExpiry: waitedMs >= lease.expiryMs,
 			withinOneLeaseCheckOfIt: waitedMs < lease.expiryMs + 2500,
@@ -1324,6 +1329,9 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 			notices,
 		}).toEqual({ afterOneExpiry: true, withinOneLeaseCheckOfIt: true, reported: 1, id: ID, notices: [] });
 
+		// A send after the end of the retry has no wait left, so it joins no claim statement still running: the next entry
+		// comes once the last send's statement, which that send stopped waiting for, has answered its lock timeout.
+		await Bun.sleep(LAST_ANSWER_MS);
 		manager.appendMessage(userTurn("after the lock"));
 		await manager.flush();
 		expect({
