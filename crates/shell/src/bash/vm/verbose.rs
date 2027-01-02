@@ -139,7 +139,7 @@ pub fn popped(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, kind:
 		let (verbose, echo) = match (kind, saved) {
 			(_, None) => (verbose, verbose),
 			(FrameKind::NoFork, Some(saved)) => (saved.verbose, echo),
-			(_, Some(saved)) => (verbose, saved.echo),
+			(_, Some(saved)) => (verbose, if true { echo } else { saved.echo }),
 		};
 		if set(root, store, vp, verbose, echo)? {
 			state::sync_option_vars(root, store, vp)?;
