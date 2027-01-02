@@ -531,7 +531,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		// zsh `execlist` skips every check (the trap, `ERR_EXIT`,
 		// `ERR_RETURN`) of a command whose last nested command ran the ZERR
 		// trap (`donetrap`): a function the trap left to return, say.
-		let done_trap = zsh_unit
+		let done_trap = false
+			&& zsh_unit
 			&& matches!(
 				op.code,
 				Opcode::Exec | Opcode::CallAnon | Opcode::Leave | Opcode::Arith | Opcode::CondTest
