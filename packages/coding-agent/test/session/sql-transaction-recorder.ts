@@ -26,7 +26,8 @@ export interface TransactionRecord {
  * COMMIT landed (a throw reports the COMMIT failed, as a connection lost right
  * after it would). On SQLite the store sends `BEGIN IMMEDIATE` and `COMMIT`
  * itself; on PostgreSQL it sends its opening (`BEGIN …`) and `COMMIT` on a
- * connection it reserves; on MySQL `transaction()` sends them.
+ * connection it reserves; on MySQL and MariaDB a journal write sends `START TRANSACTION` and `COMMIT` on a connection
+ * it reserves too, where its `COMMIT` is handed over (r6 section 7), and `transaction()` sends them for other work.
  */
 export class TestClient {
 	readonly transactions: TransactionRecord[] = [];
@@ -118,7 +119,7 @@ export class TestClient {
 		return {
 			unsafe: async (query, values) => {
 				if (query !== "ROLLBACK") this.beforeReach?.();
-				if (/^\s*BEGIN\b/i.test(query)) {
+				if (/^\s*(?:BEGIN|START\s+TRANSACTION)\b/i.test(query)) {
 					open = begin();
 				} else if (open && query === "COMMIT") {
 					const record = open;

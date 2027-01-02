@@ -406,14 +406,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 30_000);
 		}
 
-		// A write whose answer the store lost: the store kept a receipt of it and finds its own write there under the row
-		// lock (see SqlSessionStorageBackend.#receipts), so the next write would send only what the file lacks. But the
-		// subagent still holds its pin of the read it adopted (SessionStorage.pinRevision), whose outcome the lost answer
-		// left unknown: the next write reads the row, finds it changed and is refused as a pinned refusal, before any
-		// read-back, so the transcript moves to a sibling then, each entry once. SQLite answers in this process and loses
-		// no answer.
+		// A write whose answer the store lost: the store settles its request by its id at once (r6 section 4). The fault
+		// takes the store away, so that settle cannot connect, and the flush rejects with the outcome unknown, with the
+		// request's handle (r6 section 8). The subagent's next write settles that id first, finds the lost write
+		// committed (done), and sends only its own line: the transcript stays in its file, each entry once, and no
+		// read-back runs. SQLite answers in this process and loses no answer.
 		if (adapter === "postgres")
-			it("keeps each entry of a subagent once under OMP_SESSION_EXCLUSIVE=1 when the store went away before it answered the subagent's own write that its pin guarded, moving its transcript to a sibling", async () => {
+			it("keeps each entry of a subagent once under OMP_SESSION_EXCLUSIVE=1 when the store went away before it answered the subagent's own write that its pin guarded, in its own file", async () => {
 				const exits = exclusiveExits();
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const link = new Link();
@@ -428,9 +427,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await subagent.flush();
 				link.losesNextAnswer = true;
 				subagent.appendMessage(userTurn("stored without an answer"));
-				await settled(subagent.flush());
+				const lost = await settled(subagent.flush());
+				// The fault fired at the commit of that write, the first commit after it was set. It takes the store away, so
+				// the settle of the write's request by its id cannot connect: the flush gives the unknown outcome.
+				const lostAtFirstFlush = { lost: lost.slice(0, lost.indexOf(":")), consumed: !link.losesNextAnswer };
 				link.away = false;
-				// A read-back would take the store away, as in the rows above: the pinned refusal moves the file first.
+				// A read-back would take the store away, as in the rows above; the next write settles the lost one by its id
+				// and reads no bytes back.
 				onNextReadBack(storage, child, "after", () => {
 					link.away = true;
 				});
@@ -444,6 +447,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await storage.drain();
 				const sibling = subagent.getSessionFile() ?? "";
 				expect({
+					lostAtFirstFlush,
+					inChild: sibling === child,
 					flushed,
 					closed,
 					exits: exits(),
@@ -453,11 +458,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					id: session.getSessionId(),
 					session: await storedTurns(db, file),
 				}).toEqual({
+					lostAtFirstFlush: { lost: "SessionWriteOutcomeUnknownError", consumed: true },
+					inChild: true,
 					flushed: "stored",
 					closed: "stored",
 					exits: 0,
-					left: ["stored without an answer", "the subagent's turn"],
-					beside: true,
+					left: ["mine", "stored without an answer", "the subagent's turn"],
+					beside: false,
 					moved: ["mine", "stored without an answer", "the subagent's turn"],
 					id: ID,
 					session: ["before", "the session goes on"],

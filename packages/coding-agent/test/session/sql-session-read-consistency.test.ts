@@ -263,7 +263,9 @@ for (const { adapter, url } of BACKENDS) {
 
 				const outcome = await readOutcome(
 					afterFirstChunk(reader.readChunks(file), () =>
-						owner.writeLinesAtomic(file, second, { expectedSize: Buffer.byteLength(first.join("")) }),
+						owner
+							.writeLinesAtomic(file, second, { expectedSize: Buffer.byteLength(first.join("")) })
+							.then(() => {}),
 					),
 					first,
 					second,
@@ -285,7 +287,7 @@ for (const { adapter, url } of BACKENDS) {
 
 				const outcome = await readOutcome(
 					afterFirstChunk(reader.readChunks(file), () =>
-						owner.writeLinesAtomic(file, second, { expectedSize: 3 * MiB }),
+						owner.writeLinesAtomic(file, second, { expectedSize: 3 * MiB }).then(() => {}),
 					),
 					first,
 					second,
@@ -315,7 +317,9 @@ for (const { adapter, url } of BACKENDS) {
 				try {
 					const loaded = await loadEntriesFromFileStream(file, {
 						chunks: afterFirstChunk(reader.readChunks(file), () =>
-							owner.writeLinesAtomic(file, second, { expectedSize: Buffer.byteLength(first.join("")) }),
+							owner
+								.writeLinesAtomic(file, second, { expectedSize: Buffer.byteLength(first.join("")) })
+								.then(() => {}),
 						),
 					});
 					const entries = loaded.entries.map(entry => JSON.stringify(entry));
@@ -386,7 +390,9 @@ for (const { adapter, url } of BACKENDS) {
 					const reader = await db.open();
 					setDefaultSessionStorage(reader);
 					const race = raceAfterFirstChunk(reader, file, () =>
-						owner.writeLinesAtomic(file, second, { expectedSize: Buffer.byteLength(first.join("")) }),
+						owner
+							.writeLinesAtomic(file, second, { expectedSize: Buffer.byteLength(first.join("")) })
+							.then(() => {}),
 					);
 					let printed = "";
 					vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
