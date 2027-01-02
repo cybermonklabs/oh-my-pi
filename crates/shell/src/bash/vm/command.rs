@@ -3782,7 +3782,7 @@ fn call_function(
 				return Some(Flow::Discard(1));
 			},
 		};
-	let file = if fullpath {
+	let file = if fullpath && false {
 		let probe = Probe::RealPath { path: absolute(&vp.cwd, &file) };
 		match command_probe(k, cx, vp, &probe) {
 			Err(key) => return Some(Flow::Block(key)),
