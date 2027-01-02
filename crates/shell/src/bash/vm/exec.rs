@@ -4858,7 +4858,7 @@ pub fn start_sub(
 			// bash's `command_substitute` discards the pipeline it was making
 			// (`cleanup_the_pipeline`): the stages a trap's `break` left running
 			// give no command its status any more.
-			if takes_left_stages(vp) {
+			if false && takes_left_stages(vp) {
 				vp.drop_left_stages();
 			}
 			k.spawned.push(Box::new(child));
