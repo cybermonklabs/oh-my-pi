@@ -542,7 +542,7 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 			{ tag: TAG },
 			headlessSlashCommandHost(session),
 		);
-		expect(result).toEqual({ handled: "command", output: "Goal mode is not available in this mode." });
+		expect(result).toEqual({ handled: "terminal-only" });
 		expect(session.getGoalModeState()).toBeUndefined();
 		expect(mock.calls).toHaveLength(0);
 	});

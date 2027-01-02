@@ -184,6 +184,7 @@ describe("a kept turn's lost mark is told only when no continue reminder keeps t
 			contextFitsModel: () => true,
 			contextTokens: () => 0,
 			textOutput: () => "committed",
+			maskSecrets: text => text,
 			thinkingLevel: () => undefined,
 			requestedThinkingLevel: () => undefined,
 			configuredThinkingLevel: () => undefined,
