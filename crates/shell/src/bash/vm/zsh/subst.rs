@@ -3799,11 +3799,11 @@ fn finish(
 		let expand = |ex: &mut Expander<'_, '_>, s: &[u8]| -> X<Vec<u8>> {
 			let mut s = s.to_vec();
 			untokenize(&mut s);
-			once(ex, |ex| {
+			(|ex: &mut Expander<'_, '_>| -> X<Vec<u8>> {
 				let out =
 					crate::bash::vm::builtins::zsh_print::expand_prompt(ex, &unmetafy(&s), opts, false)?;
 				Ok(metafy(&out))
-			})
+			})(ex)
 		};
 		if ps.isarr != 0 {
 			let a = ps.aval.take().unwrap_or_default();
