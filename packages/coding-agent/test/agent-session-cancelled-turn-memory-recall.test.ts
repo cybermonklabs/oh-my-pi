@@ -277,13 +277,24 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 		expect(log).toEqual({ commits: 1, rollbacks: 1 });
 	}, 30_000);
 
-	it("keeps a recall promoted into the first turn's system prompt there, once", async () => {
+	it("gives back a recall promoted into the first turn's system prompt, so the next turn promotes its own there once", async () => {
 		const { requests, log } = await run(0, [cancelDuringMaintenance, "first", "second"]);
 		const [second] = requests;
 		if (!second || requests.length !== 1) throw new Error("Expected the second turn's request alone");
 
 		expect(copiesIn(second.system, "alpha-7")).toBe(1);
 		expect(copiesIn(second.messages, "alpha-7")).toBe(0);
-		expect(log).toEqual({ commits: 1, rollbacks: 0 });
+		expect(log).toEqual({ commits: 2, rollbacks: 1 });
+	}, 30_000);
+
+	it("renders a recall promoted into the first turn's system prompt out of the head when that turn is cancelled", async () => {
+		// The second turn is offered no recall, so it sends the head as the cancel left it.
+		const { requests, log } = await run(0, [cancelDuringMaintenance, "first", "second"], [2]);
+		const [second] = requests;
+		if (!second || requests.length !== 1) throw new Error("Expected the second turn's request alone");
+
+		expect(copiesIn(second.system, "alpha-7")).toBe(0);
+		expect(copiesIn(second.messages, "alpha-7")).toBe(0);
+		expect(log).toEqual({ commits: 1, rollbacks: 1 });
 	}, 30_000);
 });

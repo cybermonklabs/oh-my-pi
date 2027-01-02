@@ -14,6 +14,10 @@ import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
+import {
+	MEMORY_RECALL_ENTRY_TYPE,
+	MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
@@ -26,7 +30,7 @@ import {
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -311,6 +315,72 @@ describe("queued user delivery policy", () => {
 				if (recalled) expect(fx.prompt(-1).match(/recall-2/g)).toHaveLength(1);
 			}
 		},
+	);
+
+	it.each(BACKENDS)(
+		"gives back the %s recall of a queued batch whose tagged input is taken back at a late abort, so the rest recalls afresh",
+		async backendId => {
+			const tagged = "remove only this queued input";
+			const survivor = "keep this queued input";
+			const fx = await setupMemory(
+				backendId,
+				attempt => (attempt === 1 ? "rejected-mixed-memory" : "surviving-input-memory"),
+				true,
+			);
+			const { agent, manager, requests } = fx;
+			const entriesOf = (customType: string) =>
+				manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === customType);
+			agent.setFollowUpMode("all");
+			agent.followUp({ role: "user", content: tagged, tag: "withdraw-mixed", timestamp: 1 });
+			agent.followUp({ role: "user", content: survivor, timestamp: 2 });
+			const credentialStarted = Promise.withResolvers<AbortSignal | undefined>();
+			const credential = Promise.withResolvers<string>();
+			agent.getApiKey =
+				() =>
+				({ signal }) => {
+					credentialStarted.resolve(signal);
+					return credential.promise;
+				};
+			const run = agent.continue();
+			try {
+				const signal = await credentialStarted.promise;
+				// The batch's preparation, and the recall it made for both inputs, committed before the credential wait.
+				expect(fx.recalls()).toBe(1);
+				expect(entriesOf(MEMORY_RECALL_ENTRY_TYPE)).toHaveLength(1);
+
+				const result = session.withdrawQueued(["withdraw-mixed"], { forInterrupt: true });
+				const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
+				expect(signal?.aborted).toBe(true);
+				credential.resolve("test-key");
+				await abort;
+				await run;
+				expect(result.withdrawn.map(record => [record.tag, record.state])).toEqual([
+					["withdraw-mixed", "dequeued"],
+				]);
+				expect(requests).toEqual([]);
+				expect(agent.peekFollowUpQueue().map(message => "content" in message && message.content)).toEqual([
+					survivor,
+				]);
+				// The recall made for the taken-back batch is withdrawn, so no later turn or resume reuses it.
+				const [taken] = entriesOf(MEMORY_RECALL_ENTRY_TYPE);
+				expect(
+					entriesOf(MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE).map(entry => entry.type === "custom" && entry.data),
+				).toEqual([{ version: 1, entryId: taken?.id }]);
+
+				agent.getApiKey = () => "test-key";
+				await agent.continue();
+				await session.waitForIdle();
+				expect(fx.recalls()).toBe(2);
+				expect(requests).toHaveLength(1);
+				expect(fx.prompt(0).match(/surviving-input-memory/g)).toHaveLength(1);
+				expect(JSON.stringify(requests)).not.toContain("rejected-mixed-memory");
+				expect(JSON.stringify(requests)).not.toContain(tagged);
+			} finally {
+				credential.resolve("test-key");
+				await run;
+			}
+		},
+		30_000,
 	);
 
 	it.each([

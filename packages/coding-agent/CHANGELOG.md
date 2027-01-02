@@ -417,6 +417,7 @@
 - Print mode (`omp -p`, `--mode json`) ends after its last prompt by default (`async.printWake` is off), so scripts that call it end when they expect; `--wait-async` waits for background work for one run.
 - A subagent thinks at its own configured level by default, also above its parent's (`task.capEffortAtParent` is off), so an effort chosen for a subagent on purpose applies.
 - An open tab keeps the project's shared Chromium running after the connection omp used to open it drops, also when another tab opens and closes afterward. Before, that other tab's close gave back the last hold on Chromium, which then stopped under the open tab.
+- A memory recall made for a turn that never reaches the model is given back, also for a queued follow-up that you take back or that goes back to the queue unsent, and also when the recall went into the first turn's system prompt. Before, the next prompt got no recall of its own and was sent the memories found for the text that was taken back or cancelled.
 
 ## [19.9.0] - 2026-12-29
 

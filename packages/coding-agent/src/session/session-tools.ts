@@ -4564,7 +4564,7 @@ export class SessionTools {
 
 			const preparedBase = refreshed?.systemPrompt ?? this.#baseSystemPrompt;
 			const stablePrompt = [...preparedBase, injected];
-			// A promoted recall is not given back: the head keeps it for the next turn's request.
+			let headAtCommit: CommittedHead | undefined;
 			return {
 				systemPrompt: stablePrompt,
 				memoryNotice: memory.notice,
@@ -4576,8 +4576,15 @@ export class SessionTools {
 					const currentBase = this.#baseSystemPrompt;
 					this.#host.captureMemoryPromotionSnapshot(currentBase);
 					this.#baseSystemPrompt = currentBase === preparedBase ? stablePrompt : [...currentBase, injected];
+					headAtCommit = this.#currentHead();
 					this.#commitHead(undefined, "memory");
 					return true;
+				},
+				// A turn that never reached the model gives back the promoted recall too: no request sent the head
+				// that holds it, so the head is rendered again without it.
+				rollback: () => {
+					memory.rollback?.();
+					this.#refoldUnsentHeadSince(headAtCommit);
 				},
 			};
 		} catch (err) {
