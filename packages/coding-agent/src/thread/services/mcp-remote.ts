@@ -11,6 +11,7 @@ import type { CustomTool } from "../../extensibility/custom-tools/types";
 import type {
 	MCPManagerApi,
 	MCPMountOptions,
+	MCPResourceCatalog,
 	MCPServerDetail,
 	MCPServerSummary,
 	MCPToolGrant,
@@ -59,6 +60,8 @@ export type McpManagerProtocol = {
 		[name: string],
 		{ resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined
 	>;
+	/** Every connected server's catalog, read in one handler on main, so the names and catalogs come from one moment. */
+	resourceCatalogs: RpcMethod<[], MCPResourceCatalog[]>;
 	ensureServerResources: RpcMethod<[name: string], void>;
 	waitForPendingConnections: RpcMethod<[], void>;
 	readServerResource: RpcMethod<
@@ -88,6 +91,7 @@ export class RemoteMCPManager
 		addNotificationListener: ["callSync", "onNotification"],
 		getConnectedServers: ["callSync", "connectedServers"],
 		getServerResources: ["callSync", "serverResources"],
+		getResourceCatalogsAsync: ["call", "resourceCatalogs"],
 		ensureServerResources: "call",
 		waitForPendingConnections: "call",
 		readServerResource: "call",

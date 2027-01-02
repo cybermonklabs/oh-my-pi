@@ -27,10 +27,15 @@ interface ManagerOptions {
 }
 
 function createMockManager(opts: ManagerOptions): MCPManager {
+	const getConnectedServers = () => opts.servers ?? [];
+	const getServerResources = (name: string) => opts.resources?.get(name);
 	return {
-		getConnectedServers: () => opts.servers ?? [],
+		getConnectedServers,
 		waitForPendingConnections: async () => opts.waitForPendingConnections?.(),
-		getServerResources: (name: string) => opts.resources?.get(name),
+		getServerResources,
+		// Like MCPManager: every connected server, with empty lists while its catalog is not loaded.
+		getResourceCatalogsAsync: async () =>
+			getConnectedServers().map(name => ({ name, ...(getServerResources(name) ?? catalog()) })),
 		ensureServerResources: async (name: string) => opts.ensureResources?.(name),
 		readServerResource: async (_name: string, _uri: string) => {
 			if (opts.readError) throw opts.readError;

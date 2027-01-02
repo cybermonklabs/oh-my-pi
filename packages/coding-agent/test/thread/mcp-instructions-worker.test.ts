@@ -3,7 +3,7 @@
  * step, and each MCP tool call re-reads the tools and attributes the call. Main's event loop can be busy then (a long
  * synchronous task, a blocked loop), and a blocking call to main holds the whole worker, with every subagent on it, until
  * main is free. So the worker reads the instructions from its own copy, which each step boundary refreshes without
- * waiting, and an MCP tool call makes no blocking call.
+ * waiting, and neither an MCP tool call nor a read of the servers' resource catalogs makes a blocking call.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -15,20 +15,31 @@ import type { MCPStdioServerConfig } from "../../src/mcp/types";
 import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
 import { settingsThreadService } from "../../src/thread/services/settings";
-import type { IntegrationsProbe } from "../fixtures/integrations-worker";
-import { INSTRUCTIONS_FILE_ENV, SERVER_INSTRUCTIONS, TOOL_NAME, TOOL_RESULT } from "../fixtures/instructions-mcp";
+import type { IntegrationsProbe, McpCatalogRead } from "../fixtures/integrations-worker";
+import {
+	INSTRUCTIONS_FILE_ENV,
+	RESOURCE_URI,
+	RESOURCES_ENV,
+	SERVER_INSTRUCTIONS,
+	TOOL_NAME,
+	TOOL_RESULT,
+} from "../fixtures/instructions-mcp";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 /**
- * A stdio MCP server that reports {@link SERVER_INSTRUCTIONS}, or the text of `instructionsFile` read at each start;
- * `name` keeps two of them apart (one process each).
+ * A stdio MCP server that reports {@link SERVER_INSTRUCTIONS}, or the text of `instructionsFile` read at each start,
+ * and advertises {@link RESOURCE_URI}; `name` keeps two of them apart (one process each).
  */
 function instructionsServer(name: string, instructionsFile?: string): MCPStdioServerConfig {
 	return {
 		type: "stdio",
 		command: process.execPath,
 		args: [path.join(import.meta.dir, "..", "fixtures", "instructions-mcp.ts")],
-		env: { OMP_TEST_MCP_SERVER: name, ...(instructionsFile ? { [INSTRUCTIONS_FILE_ENV]: instructionsFile } : {}) },
+		env: {
+			OMP_TEST_MCP_SERVER: name,
+			[RESOURCES_ENV]: "1",
+			...(instructionsFile ? { [INSTRUCTIONS_FILE_ENV]: instructionsFile } : {}),
+		},
 	};
 }
 
@@ -248,4 +259,28 @@ describe("MCP on a subagent worker, inside a turn", () => {
 			heldThread: true,
 		});
 	});
+
+	/** Each read of main's resource catalogs a turn makes, by the code that makes it (see {@link McpCatalogRead}). */
+	const catalogReads: Array<{ read: McpCatalogRead; what: string }> = [
+		{ read: "resource", what: "reads an advertised MCP resource" },
+		{ read: "listing", what: "lists the MCP resources (a bare mcp://)" },
+		{ read: "missing", what: "refuses an MCP resource no server advertises, listing those that do," },
+		{ read: "cursor", what: "lists the MCP resources for a Cursor resource frame" },
+		{ read: "eval-docs", what: "reads an MCP eval namespace's docs with its resources" },
+	];
+	for (const { read, what } of catalogReads) {
+		it(`${what} while main's loop is held, without a blocking call to main`, async () => {
+			await manager.ensureServerResources("first");
+			expect(manager.getServerResources("first")?.resources.map(resource => resource.uri)).toEqual([RESOURCE_URI]);
+			await probe.mcpPrepareCall(`held-${read}`, TOOL_NAME);
+			const reading = probe.mcpPreparedCall(read);
+			blockMain(BLOCK_MS);
+			const { outcome, maxGapMs, blockingWaits } = await reading;
+			expect({ text: outcome.text, blockingWaits, heldThread: maxGapMs >= BLOCK_MS / 2 }).toEqual({
+				text: TOOL_RESULT,
+				blockingWaits: 0,
+				heldThread: false,
+			});
+		});
+	}
 });

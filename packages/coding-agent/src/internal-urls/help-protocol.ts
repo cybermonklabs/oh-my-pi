@@ -37,6 +37,11 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		if (!target) throw new ToolError(`Invalid help:// URL: ${url.href}. Use help://<tool-name>/<topic>.`);
 		const { tool, topic } = target;
 		if (!tool) throw new ToolError("help:// needs a tool and topic: use help://<tool>/<topic>.");
+		if (tool === "eval") {
+			// A read can wait, so it brings the docs of live sources (an MCP namespace's resources) up to date first.
+			const preludes = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
+			await Promise.allSettled(preludes.map(prelude => prelude.refreshDocumentation?.()));
+		}
 		const content = topic === null ? this.#listTopics(session, tool) : this.#topic(session, tool, topic);
 		return { url: url.href, content, contentType: "text/plain", size: Buffer.byteLength(content) };
 	}
