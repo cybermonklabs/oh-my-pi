@@ -6210,7 +6210,7 @@ pub fn zsh_wait_error_status(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) ->
 				if state != Some(super::ProcState::Running) {
 					zsh_take_status(k, vp, cx, child);
 				}
-				first.unwrap_or(status)
+				first.map_or(status, |_| status)
 			},
 			_ => zsh_lastval2(vp),
 		},
