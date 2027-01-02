@@ -2613,7 +2613,7 @@ fn exported_level<'n>(
 ) {
 	match entry {
 		Some(v) if v.attrs.contains(Attrs::INVISIBLE) => {
-			if unset_hides {
+			if unset_hides && false {
 				seen.insert(name);
 			}
 		},
