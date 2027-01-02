@@ -11,6 +11,10 @@
  * Each row asks with a pool that records whether it was asked and answers "main", so the run itself is the
  * scripted `runHere`/`reviveHere`; the reading is whether the pool was asked at all.
  * Controls: the file store is handed to the pool, and a store built in-process stays on main without asking it.
+ *
+ * A worker runs a run that names no store of its own on its default store, which is a client of the storage thread
+ * once main's store runs there. A run that names the file store while that thread runs (review fix 7) stays on main,
+ * else it would write the SQL store; the same row's control: a run that names no store still goes to the pool.
  */
 import { afterAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -80,7 +84,7 @@ const result = { exitCode: 0 } as unknown as SingleResult;
 
 /** Where a fresh spawn and a cold revival on `storage` went: whether the pool was asked, and the runs main ran. */
 async function placementOf(
-	storage: SessionStorage,
+	storage: SessionStorage | undefined,
 ): Promise<{ asked: string[]; ranHere: number; revivedHere: number }> {
 	const { pool, asked } = recordingPool();
 	let ranHere = 0;
@@ -123,6 +127,21 @@ describe("subagent placement by session store", () => {
 					asked: ["place", "acquire"],
 					ranHere: 1,
 					revivedHere: 1,
+				});
+			},
+		);
+
+		it.skipIf(!backend.url)(
+			`a run that names the file store stays on main while the SQL store the CLI opens on ${backend.name} runs on the storage thread`,
+			async () => {
+				const storage = await cliSqlStore(backend.url ?? "");
+				expect<SessionStorage | undefined>(storageThreadHost()?.main).toBe(storage);
+				expect({
+					namesNoStore: await placementOf(undefined),
+					namesFileStore: await placementOf(new FileSessionStorage()),
+				}).toEqual({
+					namesNoStore: { asked: ["place", "acquire"], ranHere: 1, revivedHere: 1 },
+					namesFileStore: { asked: [], ranHere: 1, revivedHere: 1 },
 				});
 			},
 		);
