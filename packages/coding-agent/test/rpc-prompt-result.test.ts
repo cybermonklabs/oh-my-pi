@@ -830,6 +830,27 @@ describe("RpcPromptResults", () => {
 		]);
 	});
 
+	// A stream that broke after a server tool ran (a code execution) reads as transient; a client that resubmits
+	// the prompt runs the tool again.
+	test.each([
+		{ turn: "a turn a server tool already ran in is not", errorReplayUnsafe: true, retryable: false },
+		{ turn: "the same failure with nothing run is (control)", errorReplayUnsafe: undefined, retryable: true },
+	])("$turn reported retryable", async ({ errorReplayUnsafe, retryable }) => {
+		const { frames, session, results } = createHarness();
+		session.isStreaming = true;
+		results.settle(results.begin("req_server_tool"));
+		const message = "Anthropic stream envelope error: stream ended before message_stop";
+		results.observe(agentEnd([assistant({ stopReason: "error", errorMessage: message, errorReplayUnsafe })]));
+		await flushFrames();
+
+		expect(frames).toEqual([
+			outcome("req_server_tool", "error", {
+				sessionSettled: false,
+				error: { message, provider: "anthropic", model: "claude-sonnet-4-5", retryable },
+			}),
+		]);
+	});
+
 	test.each([
 		{ reply: "a held call's reply, whatever limit its reason names, is not worth another try", held: true },
 		{ reply: "the same text from a provider is (control)", held: false },

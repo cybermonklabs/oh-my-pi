@@ -58,11 +58,13 @@ export function wrapStreamFnWithBlobUrlFallback(
 					}
 					// A request over the context window fails whatever carries its images, and inline data only
 					// makes it larger: that error goes to the caller's overflow recovery as it is. OpenAI's
-					// `cyber_policy` refusal judges the content, not the image source.
+					// `cyber_policy` refusal judges the content, not the image source. A failed response that
+					// already did work it does not hold (`errorReplayUnsafe`) is not sent again either.
 					if (
 						event.type === "error" &&
 						!sawAttemptContent &&
 						event.error.stopReason === "error" &&
+						event.error.errorReplayUnsafe !== true &&
 						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined) &&
 						!AIError.isCyberPolicyRefusal(event.error)
 					) {

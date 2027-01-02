@@ -3093,6 +3093,7 @@ export class TurnRecovery {
 	 * or committed non-whitespace text.
 	 */
 	#unexecutedToolCallsReplaySafe(message: AssistantMessage): boolean {
+		if (message.errorReplayUnsafe === true) return false;
 		const emittedToolCallIds = new Set<string>();
 		for (const block of message.content) {
 			if (block.type === "toolCall") {
@@ -3204,17 +3205,20 @@ export class TurnRecovery {
 	 * thinking display is materially lower harm than duplicated final text.
 	 * Whitespace-only, buffered and discardable text are likewise safe since
 	 * nothing meaningful stays with the user. Committed text, generated images,
-	 * server tools, and retained tool calls are NOT safe: each has already
-	 * rendered or may have side effects, so replaying the turn can duplicate
-	 * user-visible output or work.
+	 * server tools (kept in the turn, or left out of it: `errorReplayUnsafe`),
+	 * and retained tool calls are NOT safe: each has already rendered or may have
+	 * side effects, so replaying the turn can duplicate user-visible output or work.
 	 */
 	#hasReplayUnsafeOutput(message: AssistantMessage): boolean {
-		return message.content.some(
-			block =>
-				block.type === "toolCall" ||
-				block.type === "image" ||
-				block.type === "anthropicServerTool" ||
-				(block.type === "text" && this.#textReplayUnsafe(block.text)),
+		return (
+			message.errorReplayUnsafe === true ||
+			message.content.some(
+				block =>
+					block.type === "toolCall" ||
+					block.type === "image" ||
+					block.type === "anthropicServerTool" ||
+					(block.type === "text" && this.#textReplayUnsafe(block.text)),
+			)
 		);
 	}
 

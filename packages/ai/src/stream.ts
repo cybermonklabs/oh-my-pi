@@ -1079,10 +1079,12 @@ function streamSimpleRequest<TApi extends Api>(
 						bufferedEvents.push(event);
 						continue;
 					}
+					// A failed response that already did work it does not hold (`errorReplayUnsafe`) goes to the caller.
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
 						event.error.errorRequiresCompaction !== true &&
+						event.error.errorReplayUnsafe !== true &&
 						isRetryableUpstreamError(
 							model,
 							event.error,

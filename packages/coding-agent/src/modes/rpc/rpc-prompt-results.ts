@@ -389,6 +389,8 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		error.retryable = false;
 		error.code = "cyber_policy";
 	}
+	// The failed response already did work it does not hold (a server tool ran): a resubmission runs it again.
+	if (message.errorReplayUnsafe === true) error.retryable = false;
 	if (message.errorStatus !== undefined) error.httpStatus = message.errorStatus;
 	return error;
 }

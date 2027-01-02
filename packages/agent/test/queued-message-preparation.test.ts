@@ -677,6 +677,98 @@ describe("queued message preparation", () => {
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary", "first steer"]);
 		expect(ends[1]).toContain(first);
 	});
+
+	it("records no turn when an abort takes back a run's only input before its request", async () => {
+		// Esc before the first request of a run that a queued message opened: the message goes back to
+		// the editor, and the aborted run leaves nothing in the transcript, nor the reminder it added for
+		// that request. An ordinary prompt aborted at the same point still records its input and the
+		// aborted turn that ends it, and so does a run that already answered before it took the follow-up.
+		const outcome = async (start: (agent: Agent) => Promise<void>, options: AgentOptions = {}, holdAt = 1) => {
+			const { mock, agent } = readySetup(options);
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let calls = 0;
+			agent.setBeforeModelCall(async () => {
+				if (++calls < holdAt) return;
+				reached.resolve();
+				await release.promise;
+			});
+			const turns: string[] = [];
+			agent.subscribe(event => {
+				if (event.type === "turn_start" || event.type === "turn_end") turns.push(event.type);
+			});
+			const running = start(agent);
+			await reached.promise;
+			const withdrawn = agent.withdrawUndeliveredQueuedMessages().followUp;
+			agent.abort();
+			release.resolve();
+			await running;
+			return {
+				calls: mock.calls.length,
+				withdrawn: userTexts(withdrawn),
+				turns,
+				transcript: agent.state.messages.map(message =>
+					message.role === "assistant"
+						? `assistant ${message.stopReason}`
+						: `${message.role} ${userTexts([message])}`,
+				),
+			};
+		};
+		const queueFollowUp = (agent: Agent) => {
+			agent.followUp(user("queued follow-up"));
+			return agent.continue();
+		};
+		const resolve: AgentTool = {
+			name: "resolve",
+			label: "Resolve",
+			description: "Resolve",
+			parameters: type({}),
+			execute: async () => ({ content: [], details: {} }),
+		};
+
+		const queued = await outcome(queueFollowUp);
+		const reminded = await outcome(
+			agent => {
+				agent.setTools([resolve]);
+				return queueFollowUp(agent);
+			},
+			{
+				getToolChoice: () => ({
+					soft: true,
+					id: "resolve-1",
+					toolName: "resolve",
+					reminder: [user("call resolve")],
+				}),
+			},
+		);
+		const ordinary = await outcome(agent => agent.prompt("ordinary"));
+		const answered = await outcome(
+			agent => {
+				agent.followUp(user("queued follow-up"));
+				return agent.prompt("first task");
+			},
+			{},
+			2,
+		);
+
+		const untouched = { calls: 0, withdrawn: ["queued follow-up"], turns: [], transcript: ["assistant stop"] };
+		expect({ queued, reminded, ordinary, answered }).toEqual({
+			queued: untouched,
+			reminded: untouched,
+			ordinary: {
+				calls: 0,
+				withdrawn: [],
+				turns: ["turn_start", "turn_end"],
+				transcript: ["assistant stop", "user ordinary", "assistant aborted"],
+			},
+			answered: {
+				calls: 1,
+				withdrawn: ["queued follow-up"],
+				turns: ["turn_start", "turn_end", "turn_start", "turn_end"],
+				transcript: ["assistant stop", "user first task", "assistant stop", "assistant aborted"],
+			},
+		});
+	});
 });
 
 describe("queued message gate", () => {
