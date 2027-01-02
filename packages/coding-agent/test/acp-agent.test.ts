@@ -60,6 +60,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
@@ -214,6 +215,7 @@ class FakeAgentSession {
 	planModeState: PlanModeState | undefined;
 	planProposalHandler: PlanProposalHandler | undefined;
 	planReferencePath: string | undefined;
+	todoPhases: TodoPhase[] = [];
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: (() => Promise<boolean>) | undefined;
@@ -258,6 +260,10 @@ class FakeAgentSession {
 			getAvailable: () => this.#models,
 			...(this.authStorage ? { authStorage: this.authStorage } : {}),
 		};
+	}
+
+	getTodoPhases(): TodoPhase[] {
+		return this.todoPhases;
 	}
 
 	emit(...events: object[]): void {
@@ -2599,6 +2605,7 @@ describe("ACP agent", () => {
 		expect(chunkTexts(harness)).not.toContain(SILENT_ABORT_MARKER);
 	});
 
+	const inPhase = (phase: string) => ({ _meta: { omp: { phase } } });
 	const todoPhases = (tasks: Array<{ content: string; status: string }>, name = "Work") =>
 		tasks.length > 0 ? [{ name, tasks }] : [];
 
@@ -2627,8 +2634,8 @@ describe("ACP agent", () => {
 			{
 				sessionUpdate: "plan",
 				entries: [
-					{ content: "Fix bug", priority: "medium", status: "in_progress" },
-					{ content: "Run tests", priority: "medium", status: "completed" },
+					{ content: "Fix bug", priority: "medium", status: "in_progress", ...inPhase("Work") },
+					{ content: "Run tests", priority: "medium", status: "completed", ...inPhase("Work") },
 				],
 			},
 			{ sessionUpdate: "plan", entries: [] },
@@ -2644,8 +2651,31 @@ describe("ACP agent", () => {
 		]);
 		expect(updates).toContainEqual({
 			sessionUpdate: "plan",
-			entries: [{ content: "Restore plan", priority: "medium", status: "pending" }],
+			entries: [{ content: "Restore plan", priority: "medium", status: "pending", ...inPhase("Replay") }],
 		});
+	});
+
+	it("keeps the finished tasks in the plan when a reminder names the open ones", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const open: TodoItem = { content: "Run tests", status: "pending" };
+		session.todoPhases = [{ name: "Work", tasks: [{ content: "Fix bug", status: "completed" }, open] }];
+		scriptPrompt(session, () =>
+			session.emit(
+				{ type: "todo_reminder", todos: [open], attempt: 1, maxAttempts: 3 },
+				{ type: "agent_end", messages: [] },
+			),
+		);
+		await promptText(harness, sessionId, "go on");
+
+		expect(
+			updatesOf(harness, "plan")
+				.at(-1)
+				?.entries.map(({ content, status }) => ({ content, status })),
+		).toEqual([
+			{ content: "Fix bug", status: "completed" },
+			{ content: "Run tests", status: "pending" },
+		]);
+		expectAcpNotifications(harness.updates);
 	});
 
 	it("refreshes task agent descriptions on ACP /reload keep", async () => {
