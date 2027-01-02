@@ -206,6 +206,7 @@ async function describeImage(
 				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
 				signal,
 				beforeDispatch: agentPauseGate.userPauseHold(signal),
+				ownerSessionId: deps.sessionId,
 			},
 			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 		);

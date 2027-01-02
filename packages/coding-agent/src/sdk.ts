@@ -5109,6 +5109,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const hintCompressorOptions = {
 			getCostGate: currentCostGate,
 			getSessionProvider: () => (agent?.state.model ?? model)?.provider,
+			// Hints compress before the agent exists, and a subagent's inside its parent's turn: name this session.
+			getOwnerSessionId: () => agent?.sessionId ?? providerSessionId,
 			usageLedger: sessionManager,
 			getTelemetry: () =>
 				agent

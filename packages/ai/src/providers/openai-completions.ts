@@ -1085,6 +1085,7 @@ const streamOpenAICompletionsOnce = (
 				options?.promptCacheKey ? promptCacheSessionId : undefined,
 				resolveCacheAffinitySessionId(options),
 				options?.serviceTier,
+				options?.ownerSessionId,
 			);
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
@@ -2311,6 +2312,7 @@ function createRequestSetup(
 	promptCacheAffinityKey?: string,
 	affinitySessionId?: string,
 	serviceTier?: ServiceTier,
+	ownerSessionId?: string,
 ): OpenAIRequestSetup & { baseUrl: string } {
 	const apiVersion = $env.AZURE_OPENAI_API_VERSION || "2024-10-21";
 	const deploymentName = parseAzureDeploymentNameMap($env.AZURE_OPENAI_DEPLOYMENT_NAME_MAP).get(model.id) ?? model.id;
@@ -2323,6 +2325,7 @@ function createRequestSetup(
 		sessionId,
 		promptCacheAffinityKey,
 		affinitySessionId,
+		ownerSessionId,
 		messages: context.messages,
 		defaultBaseUrl: "https://api.openai.com/v1",
 		// Provider auth/header overlay: Kimi Code managed endpoints (`kimi-code-endpoint`

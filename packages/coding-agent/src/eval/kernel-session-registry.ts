@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
 import { logger } from "@oh-my-pi/pi-utils";
+import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
 import { formatTimeoutNotice } from "../tools/details/bash";
 import {
 	attachSessionOwner,
@@ -192,8 +193,8 @@ export function createKernelSessionRegistry<
 		// oxlint-disable-next-line prefer-const -- captured by the startup closure before assignment
 		let startingSession!: StartingKernelSession<TSession>;
 		// Kernels are shared by every owner of the key, so the readers and timers a
-		// kernel starts carry no caller's log context.
-		const startup = logger.withoutContext(async () => {
+		// kernel starts carry no caller's async context (log fields, trace span, model-call scope).
+		const startup = inEmptyContext(async () => {
 			const kernel = await descriptor.startKernel(cwd, options);
 			const session = descriptor.createSession({
 				sessionKey,
@@ -226,7 +227,7 @@ export function createKernelSessionRegistry<
 	async function replaceSessionKernel(session: TSession, cwd: string, options: TOptions): Promise<TKernel> {
 		const replace = descriptor.replaceSessionKernel;
 		if (replace) {
-			return await logger.withoutContext(() => replace(session, cwd, options, context));
+			return await inEmptyContext(() => replace(session, cwd, options, context));
 		}
 		if (descriptor.logBeforeReplacement) {
 			logger.warn(`${descriptor.languageLabel} subprocess died or is unresponsive; spawning fresh process`, {
@@ -242,7 +243,7 @@ export function createKernelSessionRegistry<
 			throw new descriptor.cancelledErrorClass(false);
 		}
 		requireRemainingKernelTimeoutMs(options.deadlineMs, descriptor.cancelledErrorClass);
-		const next = await logger.withoutContext(() => descriptor.startKernel(cwd, options));
+		const next = await inEmptyContext(() => descriptor.startKernel(cwd, options));
 		if (sessions.get(session.sessionKey) !== session) {
 			await next.shutdown().catch(() => undefined);
 			throw new descriptor.cancelledErrorClass(false);

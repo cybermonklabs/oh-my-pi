@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { logger, ptree, raiseOomScore, untilAborted } from "@oh-my-pi/pi-utils";
+import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { DapClient } from "./client";
 import type {
@@ -1114,8 +1115,8 @@ export class DapSessionManager {
 
 	#startCleanupTimer(): void {
 		if (this.#cleanupLoopPromise) return;
-		// The manager serves every session in the process; its sweep names none.
-		this.#cleanupLoopPromise = logger.withoutContext(() => this.#runCleanupLoop());
+		// The manager serves every session in the process; its sweep runs in none (log fields, trace span, model-call scope).
+		this.#cleanupLoopPromise = inEmptyContext(() => this.#runCleanupLoop());
 	}
 
 	async #runCleanupLoop(): Promise<void> {

@@ -847,6 +847,7 @@ const streamOpenAIResponsesOnce = (
 					// identity; the sessionId-derived cache-id fallback never does.
 					promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
 					affinitySessionId: resolveCacheAffinitySessionId(options),
+					ownerSessionId: options?.ownerSessionId,
 				});
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = (attemptContext.providerSessionState ??= getOpenAIResponsesProviderSessionState(

@@ -13,6 +13,7 @@ import {
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
 import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
@@ -413,7 +414,8 @@ export async function checkIdleClients(): Promise<void> {
 
 function startIdleChecker(): void {
 	if (idleCheckInterval) return;
-	idleCheckInterval = logger.withoutContext(() =>
+	// The sweep serves the clients of every session; it runs in none (log fields, trace span, model-call scope).
+	idleCheckInterval = inEmptyContext(() =>
 		setInterval(() => {
 			void checkIdleClients();
 		}, IDLE_CHECK_INTERVAL_MS),
@@ -2043,8 +2045,8 @@ export async function getOrCreateClient(
 		});
 
 		// Start background message reader. The client is shared by every session
-		// in the process, so its reader's records name none of them.
-		logger.withoutContext(() => startMessageReader(client));
+		// in the process, so its reader's records and spans name none of them.
+		inEmptyContext(() => startMessageReader(client));
 
 		const defaultStartupMs = signal ? LSP_STARTUP_MAX_MS : DEFAULT_REQUEST_TIMEOUT_MS;
 		const startupMs = Math.min(initTimeoutMs ?? defaultStartupMs, LSP_STARTUP_MAX_MS);

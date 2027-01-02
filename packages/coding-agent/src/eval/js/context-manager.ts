@@ -1,4 +1,6 @@
+import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
 import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -157,6 +159,12 @@ interface PendingRun {
 	 */
 	heldResult?: Extract<WorkerOutbound, { type: "result" }>;
 	settled: boolean;
+	/**
+	 * Runs a bridged call in the async context the run started from. One runtime serves every session with the
+	 * same eval key, and its messages reach the host in the context of the session that spawned the subprocess,
+	 * or in no context in the Bun Worker fallback; a call must keep its own run's model-call scope.
+	 */
+	inContext: <R>(fn: () => R) => R;
 }
 
 interface JsSession {
@@ -297,6 +305,7 @@ export async function invokeJsTool(
 		deferDepth: 0,
 		aborted: false,
 		settled: false,
+		inContext: AsyncLocalStorage.snapshot(),
 	};
 	session.pending.set(runId, pending);
 
@@ -581,6 +590,7 @@ async function runOnce(
 		deferDepth: 0,
 		aborted: false,
 		settled: false,
+		inContext: AsyncLocalStorage.snapshot(),
 	};
 	session.pending.set(runId, pending);
 
@@ -712,7 +722,7 @@ async function acquireSession(
 				logger.warn("JS eval subprocess init failed; retrying with a Bun Worker", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				session.worker = workerFactories.spawnWorker();
+				session.worker = inEmptyContext(() => workerFactories.spawnWorker());
 				session.state = "alive";
 			}
 		}
@@ -868,20 +878,22 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	const ctrl = new AbortController();
 	pending.toolCalls.set(msg.id, { controller: ctrl, name: msg.name, args: msg.args });
 	try {
-		const value = await callSessionTool(msg.name, msg.args, {
-			session: pending.toolSession,
-			parentToolCallId: pending.runState.parentToolCallId,
-			signal: ctrl.signal,
-			cellTimeoutMs: pending.cellTimeoutMs,
-			onText: pending.runState.onText,
-			onFileChange: pending.runState.onFileChange,
-			onMedia: pending.runState.onMedia,
-			touchLog: pending.runState.touchLog,
-			emitStatus: (event: JsStatusEvent) => {
-				trackDeferPhase(pending, event);
-				pending.runState.onDisplay?.({ type: "status", event });
-			},
-		});
+		const value = await pending.inContext(() =>
+			callSessionTool(msg.name, msg.args, {
+				session: pending.toolSession,
+				parentToolCallId: pending.runState.parentToolCallId,
+				signal: ctrl.signal,
+				cellTimeoutMs: pending.cellTimeoutMs,
+				onText: pending.runState.onText,
+				onFileChange: pending.runState.onFileChange,
+				onMedia: pending.runState.onMedia,
+				touchLog: pending.runState.touchLog,
+				emitStatus: (event: JsStatusEvent) => {
+					trackDeferPhase(pending, event);
+					pending.runState.onDisplay?.({ type: "status", event });
+				},
+			}),
+		);
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
@@ -1053,9 +1065,14 @@ async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason
 	}
 }
 
+/**
+ * A runtime serves every session with its eval key, so it starts in no session's async context (log fields, trace
+ * span, model-call scope) and its own records and spans name none of them. The host's warning below is about the
+ * caller's start-up and keeps the caller's.
+ */
 function spawnJsWorker(sessionId?: string): JsEvalWorkerHandle {
 	try {
-		return workerFactories.spawnProcess(sessionId);
+		return inEmptyContext(() => workerFactories.spawnProcess(sessionId));
 	} catch (error) {
 		// A worker thread remains isolated and can interrupt synchronous user code
 		// via terminate(), so it is the only safe recovery from subprocess spawn.
@@ -1063,7 +1080,7 @@ function spawnJsWorker(sessionId?: string): JsEvalWorkerHandle {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
-	return workerFactories.spawnWorker();
+	return inEmptyContext(() => workerFactories.spawnWorker());
 }
 
 const SOURCE_WORKER_ENTRY = new URL("./worker-entry.ts", import.meta.url);

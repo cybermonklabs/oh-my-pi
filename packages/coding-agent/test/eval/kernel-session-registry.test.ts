@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { createKernelSessionRegistry, type KernelSession } from "../../src/eval/kernel-session-registry";
+import { logger } from "@oh-my-pi/pi-utils";
+import {
+	createKernelSessionRegistry,
+	type KernelSession,
+	type KernelSessionRegistryContext,
+} from "../../src/eval/kernel-session-registry";
+import { inSession, watchRecordContexts } from "../helpers/session-context-probe";
 
 interface TestOptions {
 	sessionId?: string;
@@ -43,7 +49,18 @@ class FakeKernel {
 type ExecuteFakeKernel = (kernel: FakeKernel, code: string, options: TestOptions) => Promise<TestResult>;
 type StartFakeKernel = (kernel: FakeKernel, options: TestOptions) => Promise<void>;
 
-function createFakeRegistry(executeWithKernel: ExecuteFakeKernel, onStartKernel?: StartFakeKernel) {
+type ReplaceFakeKernel = (
+	session: KernelSession<FakeKernel>,
+	cwd: string,
+	options: TestOptions,
+	context: KernelSessionRegistryContext<FakeKernel, TestOptions, KernelSession<FakeKernel>>,
+) => Promise<FakeKernel>;
+
+function createFakeRegistry(
+	executeWithKernel: ExecuteFakeKernel,
+	onStartKernel?: StartFakeKernel,
+	replaceSessionKernel?: ReplaceFakeKernel,
+) {
 	const kernels: FakeKernel[] = [];
 	const registry = createKernelSessionRegistry<FakeKernel, TestOptions, TestResult, KernelSession<FakeKernel>>({
 		languageLabel: "Test",
@@ -57,6 +74,7 @@ function createFakeRegistry(executeWithKernel: ExecuteFakeKernel, onStartKernel?
 			return kernel;
 		},
 		executeWithKernel,
+		replaceSessionKernel,
 	});
 	const run = (code: string, options: TestOptions) => registry.executeOnSession(code, "/tmp", options);
 	return { kernels, registry, run };
@@ -405,4 +423,41 @@ describe("kernel restart notice claim", () => {
 		expect(await fake.cell("reset", { reset: true })).toBe("none");
 		expect(fake.kernels).toHaveLength(3);
 	});
+});
+
+describe("kernel start context", () => {
+	const cases: [string, ReplaceFakeKernel | undefined][] = [
+		["the registry's own replacement", undefined],
+		["a descriptor's replacement", (_session, cwd, options, context) => context.startKernel(cwd, options)],
+	];
+	for (const [name, replace] of cases) {
+		it(`starts a kernel shared by every owner of its key, and ${name}, in no caller's context`, async () => {
+			using watch = watchRecordContexts("kernel start probe");
+			let replaced = 0;
+			const fake = createFakeRegistry(
+				async (kernel, code) => {
+					// The first kernel dies in its cell, so the next cell starts a replacement.
+					if (kernel.index === 0) kernel.alive = false;
+					return { cancelled: false, value: code };
+				},
+				async () => logger.warn("kernel start probe"),
+				replace &&
+					((...args) => {
+						replaced += 1;
+						return replace(...args);
+					}),
+			);
+			try {
+				await inSession("first", () => fake.run("a", { sessionId: "shared" }));
+				await inSession("second", () => fake.run("b", { sessionId: "shared" }));
+				// Control: the probe sees each context when the caller writes the record itself.
+				inSession("second", () => logger.warn("kernel start probe"));
+			} finally {
+				await fake.registry.disposeAll();
+			}
+			expect(fake.kernels).toHaveLength(2);
+			expect(replaced).toBe(replace ? 1 : 0);
+			expect(watch.seen).toEqual([{}, {}, { log: "second", span: "second", owner: "second" }]);
+		});
+	}
 });

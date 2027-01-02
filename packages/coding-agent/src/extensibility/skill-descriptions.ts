@@ -61,12 +61,14 @@ class SkillDescriptionLengthError extends Error {}
  * and metered there.
  * `usageLedger` is the session whose prompt asked for the compression; each attempt is journaled there,
  * under `purpose` (default `skill-description`); `oneshotKind` (default `skill_description`) tags telemetry.
+ * `getOwnerSessionId` names that session to the provider's session headers (`ownerSessionId`), read per request.
  */
 export function createSkillDescriptionCompressor(
 	registry: ModelRegistry,
 	settings: Settings,
 	options: {
 		sessionId?: string;
+		getOwnerSessionId?: () => string | undefined;
 		getTelemetry?: () => AgentTelemetry | undefined;
 		getCostGate?: () => CostGateApi | undefined;
 		getSessionProvider?: () => string | undefined;
@@ -145,6 +147,7 @@ export function createSkillDescriptionCompressor(
 					{
 						apiKey: registry.resolver(model, options.sessionId),
 						sessionId: options.sessionId,
+						ownerSessionId: options.getOwnerSessionId?.(),
 						maxTokens: 1024,
 						disableReasoning: true,
 						temperature: 0,
