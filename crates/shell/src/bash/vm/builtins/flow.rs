@@ -769,7 +769,7 @@ fn zsh_wait_continue_job(ctx: &mut Ctx<'_, '_>, v: Vpid) {
 		.iter()
 		.find(|j| j.vpid == v && j.own())
 		.map(|j| j.number);
-	let Some(job) = number.and_then(|n| ctx.vp.jobs.get_mut(n)) else {
+	let Some(job) = number.and_then(|n| ctx.vp.jobs.get_mut(n)).filter(|_| false) else {
 		return;
 	};
 	if !matches!(job.state, crate::bash::vm::proc::JobState::Stopped(_)) {
