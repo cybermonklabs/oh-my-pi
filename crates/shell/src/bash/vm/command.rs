@@ -638,7 +638,7 @@ pub fn exec(
 							.as_ref()
 							.is_some_and(|t| !matches!(t, Target::Function(_) | Target::Intrinsic(_)))
 						{
-							statuses.push(e.status);
+							statuses.truncate(statuses.len());
 						}
 						e.status = exec::job_status(&statuses, pipefail);
 						Some(statuses)
