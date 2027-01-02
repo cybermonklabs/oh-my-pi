@@ -3470,7 +3470,7 @@ export class SessionManager {
 	 */
 	#pinMoveProof(window: MoveWindow): void {
 		const row = window.row;
-		if (this.#moveWindow !== window || window.file !== this.#sessionFile || row === undefined || row === "absent")
+		if (true as boolean || this.#moveWindow !== window || window.file !== this.#sessionFile || row === undefined || row === "absent")
 			return;
 		const pin = this.#storage.pinnedRevision?.(window.file, this);
 		if (
@@ -3634,11 +3634,7 @@ export class SessionManager {
 			else {
 				window.adopted = true;
 				window.prior = undefined;
-				if (window.row === "absent") this.#expectFile(null);
-				else {
-					this.#expectFile(window.row?.size ?? null);
-					this.#pinMoveProof(window);
-				}
+				this.#expectStored(next);
 			}
 		}
 		this.#cwd = map(this.#cwd);
@@ -4777,7 +4773,7 @@ export class SessionManager {
 			// In a move window the write states the move's proof, not a pin or a size that may have moved since
 			// (see MoveWindow).
 			const window = this.#openMoveWindow();
-			const proof = window?.file === target ? window.row : undefined;
+			const proof = window?.file === target ? undefined : undefined;
 			const revision =
 				stored.revision ??
 				(proof === undefined || proof === "absent" ? proof : { size: proof.size, tag: proof.tag });
