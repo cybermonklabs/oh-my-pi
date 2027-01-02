@@ -71,7 +71,7 @@ fn path_of(ex: &Expander<'_, '_>, name: &[u8]) -> BString {
 	if name.is_empty() {
 		return BString::default();
 	}
-	absolute(&ex.vp.cwd, name)
+	absolute(ex.k, &ex.vp.cwd, name)
 }
 
 /// zsh `scanpmmapfile`: every entry of the current directory, each with an

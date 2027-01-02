@@ -33,7 +33,7 @@ use super::{
 use crate::bash::{
 	event::WaitKey,
 	fd::{FdFlags, FdOrigin, FdRef, FdWeak, WriteCall},
-	fs::{FdLock, File, FileKind, Fs, FsOp, FsPending, FsPoll, OpenFlags, Stat},
+	fs::{FdLock, File, FileKind, Fs, FsOp, FsPending, FsPoll, OpenFlags, SelectWait, Stat},
 	host::{Deadline, OsHandle, Timer},
 	socket::{Accepted, IpFamily, SockAddr},
 };
@@ -134,7 +134,7 @@ pub enum FdAnswer {
 	Err(FsErr),
 }
 
-/// A socket or lock operation of an [`FdProbe`] in flight
+/// A socket, lock or `select` operation of an [`FdProbe`] in flight
 /// ([`Live::Fd`]).
 pub enum FdLive {
 	/// Bytes of a [`FdProbe::Write`] written so far.
@@ -156,6 +156,10 @@ pub enum FdLive {
 		deadline: Option<Deadline>,
 		timer:    Option<Box<dyn Timer>>,
 	},
+	/// [`FdProbe::Select`] waiting: the timer of its timeout, and the wake
+	/// it registered for each descriptor of its read and write sets, in
+	/// their order, which it alone owns ([`SelectWait`]).
+	Select { timer: Option<Box<dyn Timer>>, waits: Vec<SelectWait> },
 }
 
 impl FdLive {
@@ -163,6 +167,29 @@ impl FdLive {
 	/// name lookup is).
 	pub const fn is_idempotent(&self) -> bool {
 		matches!(self, Self::Resolve(_) | Self::HostName(_))
+	}
+
+	/// Whether it holds a socket or file of its own, which a snapshot loses.
+	/// A `select` wait holds only its wakes and its timer, which start
+	/// again, as a timed read's do, when the restored probe runs.
+	pub const fn holds_object(&self) -> bool {
+		!matches!(self, Self::Select { .. })
+	}
+
+	/// Whether it holds the timer of a timeout ([`Live::has_timer`]).
+	pub const fn has_timer(&self) -> bool {
+		matches!(self, Self::Select { timer: Some(_), .. } | Self::Lock { timer: Some(_), .. })
+	}
+
+	/// A `select` that gives the turn to a signal trap leaves its wakes
+	/// (it registers them again when it asks again, after the trap) and
+	/// keeps its timer: the trap may close a descriptor they watch, and a
+	/// watch goes before its descriptor closes (`sys::ready`). zsh's
+	/// `select(2)`, interrupted, is asked again too.
+	pub fn leave_waits(&mut self) {
+		if let Self::Select { waits, .. } = self {
+			waits.fill_with(SelectWait::default);
+		}
 	}
 }
 
@@ -181,14 +208,41 @@ fn unsupported() -> io::Error {
 }
 
 /// Whether a zero-length poll's error means "not this direction" (the
-/// [`File`] direction contract, or `EBADF` from a descriptor opened the
-/// other way) rather than a condition `select(2)` reports as ready.
+/// [`File`] direction contract, `EBADF` from a descriptor opened the other
+/// way, or the engine's own [`BadFd`](crate::bash::fd::BadFd) from an
+/// in-memory end) rather than a condition `select(2)` reports as ready.
 fn wrong_direction(e: &io::Error) -> bool {
 	#[cfg(unix)]
 	if e.raw_os_error() == Some(libc::EBADF) {
 		return true;
 	}
 	e.kind() == io::ErrorKind::Unsupported
+		|| e
+			.get_ref()
+			.is_some_and(|inner| inner.is::<crate::bash::fd::BadFd>())
+}
+
+/// Whether `select(2)` finds a descriptor ready: the OS's own answer where
+/// the object has a descriptor of its own (`os`, [`FdRef::poll_select`]),
+/// else a zero-length poll (`polled`, made only then), where an end open
+/// the other way goes by `kind`: a pipe, FIFO, socket or terminal is not
+/// ready, a regular file or a device (`/dev/null`) is (Linux's default poll
+/// mask), as zsh 5.9's `zselect` finds (a here-document is a file).
+fn select_ready(
+	os: Option<Poll<()>>,
+	polled: impl FnOnce() -> Poll<io::Result<usize>>,
+	kind: Option<FileKind>,
+) -> bool {
+	if let Some(os) = os {
+		return os.is_ready();
+	}
+	match polled() {
+		Poll::Ready(Ok(_)) => true,
+		Poll::Ready(Err(e)) => {
+			!wrong_direction(&e) || matches!(kind, Some(FileKind::Regular | FileKind::Device))
+		},
+		Poll::Pending => false,
+	}
 }
 
 /// Install `file` at `slot` with `flags`: its fd.
@@ -480,9 +534,16 @@ fn write_all(
 	Ok(FdAnswer::Wrote { n: done, err: None })
 }
 
-/// zsh `bin_zselect`'s `select(2)`: read readiness is a zero-length read
-/// that does not wait, write readiness a zero-length write; no engine
-/// object reports exceptional conditions, so the third set stays empty.
+/// zsh `bin_zselect`'s `select(2)`: an object with a descriptor of its own
+/// asks the OS ([`FdRef::poll_select`]); for an engine object read
+/// readiness is a zero-length read that does not wait, write readiness a
+/// zero-length write. Each round asks the OS without a wait first; only
+/// when nothing is ready and the timeout has not run out does each such
+/// descriptor register its wake (one ready by then wakes the next round at
+/// once), in a [`SelectWait`] this operation owns ([`FdLive::Select`]), so
+/// what another operation asks of the same open file neither drops nor
+/// takes it, and a `select` that returns drops them all. No engine object
+/// reports exceptional conditions, so the third set stays empty.
 fn select(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
@@ -495,31 +556,57 @@ fn select(
 	for (i, set) in sets.iter().enumerate() {
 		for &fd in set {
 			let Some(h) = vp.fds.get(fd).filter(|h| h.is_open()) else {
+				sc.live = Live::None;
 				return Ok(err(&bad_fd()));
 			};
-			let polled = match i {
+			let os = if i < 2 {
+				h.poll_select(None, i == 1)
+			} else {
+				None
+			};
+			let polled = || match i {
 				0 => h.poll_read(tcx, &mut []),
 				1 => h.poll_write(tcx, &[]),
 				_ => Poll::Pending,
 			};
-			let is_ready = match polled {
-				Poll::Ready(Ok(_)) => true,
-				Poll::Ready(Err(e)) => !wrong_direction(&e),
-				Poll::Pending => false,
-			};
-			if is_ready && !ready[i].contains(&fd) {
+			if select_ready(os, polled, h.kind()) && !ready[i].contains(&fd) {
 				ready[i].push(fd);
 			}
 		}
 		ready[i].sort_unstable();
 	}
-	if ready.iter().any(|s| !s.is_empty()) {
+	if ready.iter().any(|s| !s.is_empty()) || timeout_ns == Some(0) {
+		sc.live = Live::None;
 		return Ok(FdAnswer::Ready(ready));
 	}
-	if let Some(ns) = timeout_ns
-		&& timed_out(tcx, cx, sc, ns)
-	{
+	if !matches!(&sc.live, Live::Fd(live) if matches!(**live, FdLive::Select { .. })) {
+		let timer = timeout_ns.map(|ns| cx.host.timer(Deadline(cx.host.now_ns().saturating_add(ns))));
+		let waits = std::iter::repeat_with(SelectWait::default)
+			.take(sets[0].len() + sets[1].len())
+			.collect();
+		sc.live = Live::Fd(Box::new(FdLive::Select { timer, waits }));
+	}
+	let Live::Fd(live) = &mut sc.live else {
+		unreachable!("set above");
+	};
+	let FdLive::Select { timer, waits } = &mut **live else {
+		unreachable!("set above");
+	};
+	if timer.as_mut().is_some_and(|t| t.poll(tcx).is_ready()) {
+		sc.live = Live::None;
 		return Ok(FdAnswer::Ready(ready));
+	}
+	let mut waits = waits.iter_mut();
+	for (i, set) in sets.iter().enumerate().take(2) {
+		for &fd in set {
+			let wait = waits.next();
+			if let Some(h) = vp.fds.get(fd)
+				&& let Some(wait) = wait
+				&& h.poll_select(Some((&mut *tcx, wait)), i == 1) == Some(Poll::Ready(()))
+			{
+				tcx.waker().wake_by_ref();
+			}
+		}
 	}
 	let fd = sets.iter().flatten().next().copied().unwrap_or(0);
 	Err(WaitKey::Read { fd })
@@ -776,5 +863,261 @@ fn lock(
 			sc.live = Live::None;
 			Ok(err(&e))
 		},
+	}
+}
+
+#[cfg(test)]
+mod select_tests {
+	use std::{
+		io,
+		task::{Context, Poll},
+	};
+
+	use bstr::BString;
+
+	use super::{
+		Cx, FdAnswer, FdLive, Live, Scratch, SelectWait, Vproc, WaitKey, select, select_ready,
+	};
+	use crate::bash::{
+		fd::{FdOrigin, FdRef, FdTable},
+		fs::FileKind::{Device, Pipe, Regular, Socket, Tty},
+		ids::Vpid,
+	};
+
+	/// zsh 5.9's `zselect` on Linux (as uid 1000): a FIFO or pipe end open
+	/// the other way is not ready; a regular file (also a here-document)
+	/// or `/dev/null` open the other way is. The wrong way is the host's
+	/// `EBADF`, `Unsupported`, or the engine's `BadFd`. This is for an
+	/// object with no descriptor of its own, which goes by its kind.
+	#[test]
+	fn a_descriptor_open_the_other_way_is_ready_only_if_a_file_or_device() {
+		#[cfg(unix)]
+		let host: fn() -> io::Error = || io::Error::from_raw_os_error(libc::EBADF);
+		#[cfg(not(unix))]
+		let host: fn() -> io::Error = || io::ErrorKind::Unsupported.into();
+		let wrong: [fn() -> io::Error; 3] =
+			[host, || io::ErrorKind::Unsupported.into(), || io::Error::other(crate::bash::fd::BadFd)];
+		for e in wrong {
+			for kind in [Pipe, Socket, Tty] {
+				assert!(!select_ready(None, || Poll::Ready(Err(e())), Some(kind)), "{kind:?} {}", e());
+			}
+			for kind in [Regular, Device] {
+				assert!(select_ready(None, || Poll::Ready(Err(e())), Some(kind)), "{kind:?} {}", e());
+			}
+		}
+		// Control: any other error is ready (the call would not wait), a
+		// poll that answers is ready, one that waits is not.
+		let other = || io::Error::from(io::ErrorKind::BrokenPipe);
+		assert!(select_ready(None, || Poll::Ready(Err(other())), Some(Pipe)));
+		assert!(select_ready(None, || Poll::Ready(Ok(0)), Some(Pipe)));
+		assert!(!select_ready(None, || Poll::Pending, Some(Regular)));
+	}
+
+	/// An object with a descriptor of its own is as the OS's `select` finds
+	/// it, whichever way it is open and whatever a zero-length I/O says,
+	/// which is then not made: zsh 5.9 finds a terminal open for reading
+	/// ready for writing, and neither a full FIFO nor `/dev/random` open for
+	/// writing ready for it, though an empty write to either succeeds.
+	#[test]
+	fn the_os_answers_for_a_descriptor_of_its_own() {
+		let made = || -> Poll<io::Result<usize>> { panic!("a zero-length I/O was made") };
+		assert!(select_ready(Some(Poll::Ready(())), made, Some(Tty)));
+		assert!(!select_ready(Some(Poll::Pending), made, Some(Device)));
+		assert!(!select_ready(Some(Poll::Pending), made, Some(Regular)));
+	}
+
+	/// An object that is never ready and records, each time `select` asks
+	/// it, whether it was asked with a wait.
+	struct Recording(std::sync::Arc<parking_lot::Mutex<Vec<bool>>>);
+
+	impl crate::bash::fs::File for Recording {
+		fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+			Poll::Pending
+		}
+
+		fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+			Poll::Pending
+		}
+
+		fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_select(
+			&mut self,
+			wait: Option<(&mut Context<'_>, &mut SelectWait)>,
+			_write: bool,
+		) -> Option<Poll<()>> {
+			self.0.lock().push(wait.is_some());
+			Some(Poll::Pending)
+		}
+
+		fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+
+		fn kind(&self) -> crate::bash::fs::FileKind {
+			Pipe
+		}
+
+		fn os_handle(&self) -> Option<crate::bash::host::OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> io::Result<Box<dyn crate::bash::fs::File>> {
+			Ok(Box::new(Self(std::sync::Arc::clone(&self.0))))
+		}
+	}
+
+	/// Each round asks every descriptor without a wait first, and only a
+	/// `select` that waits (nothing ready, time left) then registers one,
+	/// in a [`SelectWait`] per descriptor that the operation holds: a
+	/// `zselect -t 0` registers none, so it can drop none another job's
+	/// `zselect` holds on the same open file.
+	#[test]
+	fn a_select_registers_waits_only_when_it_waits() {
+		let asked = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+		let mut vp = Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+		let file = Box::new(Recording(std::sync::Arc::clone(&asked)));
+		vp.fds.set(3, Some(FdRef::open(file, FdOrigin::Host)));
+		let mut host = crate::testkit::FakeHost::new();
+		let mut store = crate::bash::MemStore::new();
+		let mut cx = Cx { host: &mut host, store: &mut store };
+		let tcx = &mut Context::from_waker(std::task::Waker::noop());
+		let sets: [Vec<i32>; 3] = [vec![3], vec![3], vec![]];
+		let mut sc = Scratch::default();
+		let answer = select(tcx, &mut cx, &vp, &mut sc, &sets, Some(0));
+		let none_ready = |a: &Result<FdAnswer, WaitKey>| matches!(a, Ok(FdAnswer::Ready(r)) if r.iter().all(Vec::is_empty));
+		assert!(none_ready(&answer), "-t 0 answers at once");
+		assert_eq!(*asked.lock(), [false, false], "-t 0 registered a wait");
+		assert!(matches!(sc.live, Live::None), "-t 0 holds nothing");
+		asked.lock().clear();
+		let answer = select(tcx, &mut cx, &vp, &mut sc, &sets, None);
+		assert!(matches!(answer, Err(WaitKey::Read { fd: 3 })), "no timeout: it waits");
+		assert_eq!(*asked.lock(), [false, false, true, true], "asked, then waited");
+		let held = |sc: &Scratch| match &sc.live {
+			Live::Fd(live) => match &**live {
+				FdLive::Select { timer: None, waits } => Some(waits.len()),
+				_ => None,
+			},
+			_ => None,
+		};
+		assert_eq!(held(&sc), Some(2), "a wait per descriptor, held by the operation");
+		// Control: the next round asks the same way, and keeps its waits.
+		asked.lock().clear();
+		let answer = select(tcx, &mut cx, &vp, &mut sc, &sets, None);
+		assert!(matches!(answer, Err(WaitKey::Read { fd: 3 })), "still waiting");
+		assert_eq!(*asked.lock(), [false, false, true, true], "the next round");
+		assert_eq!(held(&sc), Some(2), "the same waits");
+	}
+
+	/// An op given up while its `select` waits (cancelled, or ended by a
+	/// signal) drops its waits before the descriptors its redirections
+	/// replaced are put back, which here closes the one it watches: a watch
+	/// goes before its descriptor closes. Control: the wait was registered.
+	#[cfg(unix)]
+	#[test]
+	fn a_select_given_up_forgets_its_waits_before_its_redirections_close() {
+		use std::{os::fd::OwnedFd, sync::atomic::Ordering};
+
+		use super::super::{exec::drop_scratch, proc::Saved, state::Root};
+		let (reader, _writer) = io::pipe().unwrap();
+		let file = crate::sys::StdFile::new(std::fs::File::from(OwnedFd::from(reader)));
+		let mut vp = Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+		// `zselect -r 3 3<&…`: fd 3 is the command's own redirection's.
+		vp.fds
+			.set(3, Some(FdRef::open(Box::new(file), FdOrigin::Host)));
+		let mut sc = Box::new(Scratch::default());
+		sc.io
+			.get_or_insert_default()
+			.saved
+			.push(Saved { fd: 3, prev: None });
+		let mut host = crate::testkit::FakeHost::new();
+		let mut store = crate::bash::MemStore::new();
+		let tcx = &mut Context::from_waker(std::task::Waker::noop());
+		let sets: [Vec<i32>; 3] = [vec![3], vec![], vec![]];
+		let answer =
+			select(tcx, &mut Cx { host: &mut host, store: &mut store }, &vp, &mut sc, &sets, None);
+		assert!(matches!(answer, Err(WaitKey::Read { fd: 3 })), "nothing to read: it waits");
+		let registered = match &sc.live {
+			Live::Fd(live) => {
+				matches!(&**live, FdLive::Select { waits, .. } if waits[0].watch.is_some())
+			},
+			_ => false,
+		};
+		assert!(registered, "the select registered no wait");
+		let before = crate::sys::ready::FORGOTTEN_AFTER_CLOSE.load(Ordering::Relaxed);
+		drop_scratch(&mut Root::default(), &mut store, &mut vp, sc);
+		let after = crate::sys::ready::FORGOTTEN_AFTER_CLOSE.load(Ordering::Relaxed);
+		assert!(vp.fds.get(3).is_none(), "the redirection is undone");
+		assert_eq!(after - before, 0, "a watch outlived its descriptor");
+	}
+
+	/// A signal trap that runs while a `zselect` waits takes the turn from
+	/// it, and the select leaves its wakes first: the trap may close the
+	/// descriptor they watch (here `exec 3<&-`), and a watch goes before
+	/// its descriptor closes. The select asks again after the trap and
+	/// finds the descriptor gone, as zsh 5.9's does (`bad file
+	/// descriptor`, status 1). Control: the select waited with a wake
+	/// registered.
+	#[cfg(unix)]
+	#[test]
+	fn a_trap_that_closes_a_watched_descriptor_comes_after_the_select_leaves_it() {
+		use std::{os::fd::OwnedFd, sync::atomic::Ordering};
+
+		use crate::{
+			bash::{
+				Budget, Engine, EngineConfig, MemStore, ModeId, Script, Shell, ShellInit,
+				signal::{SigTarget, Signal},
+			},
+			testkit::{
+				FakeHost, MemFs,
+				run::{Stop, advance_or_blocked},
+			},
+		};
+		let (reader, writer) = io::pipe().unwrap();
+		let file = crate::sys::StdFile::new(std::fs::File::from(OwnedFd::from(reader)));
+		let fs = MemFs::new();
+		fs.add_dir("/tmp/wd");
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new().with_fs(fs);
+		let mut store = MemStore::new();
+		let init = ShellInit {
+			mode: ModeId::Zsh,
+			argv0: "zsh".into(),
+			cwd: BString::from("/tmp/wd"),
+			..ShellInit::default()
+		};
+		let mut shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init).unwrap();
+		// fd 3: a pipe with nothing to read, whose write end this test holds.
+		shell.procs[0]
+			.fds
+			.set(3, Some(FdRef::open(Box::new(file), FdOrigin::Host)));
+		let script = b"zmodload zsh/zselect; trap 'exec 3<&-' USR1; zselect -r 3";
+		let id = shell.submit(Script::command(&script[..]));
+		// A step budget that runs out is no stop: step on.
+		let step_on = |shell: &mut Shell, host: &mut FakeHost, store: &mut MemStore| loop {
+			match advance_or_blocked(shell, host, store, id, Budget::default()) {
+				Stop::Yield => {},
+				stop => break stop,
+			}
+		};
+		assert_eq!(step_on(&mut shell, &mut host, &mut store), Stop::Blocked);
+		let registered = shell.procs.iter().flat_map(|vp| &vp.frames).any(|f| {
+			f.scratch.as_deref().is_some_and(|sc| {
+				matches!(&sc.live, Live::Fd(live) if matches!(&**live,
+					FdLive::Select { waits, .. } if waits.iter().any(|w| w.watch.is_some())))
+			})
+		});
+		assert!(registered, "the zselect waits with no wake registered");
+		let vpid = shell.procs[0].vpid;
+		let before = crate::sys::ready::FORGOTTEN_AFTER_CLOSE.load(Ordering::Relaxed);
+		shell.control().signal(SigTarget::Vpid(vpid), Signal::Usr1);
+		let stop = step_on(&mut shell, &mut host, &mut store);
+		let after = crate::sys::ready::FORGOTTEN_AFTER_CLOSE.load(Ordering::Relaxed);
+		assert_eq!(stop, Stop::Done(1), "the select did not find its descriptor gone");
+		assert_eq!(after - before, 0, "a watch outlived its descriptor");
+		drop(writer);
 	}
 }
