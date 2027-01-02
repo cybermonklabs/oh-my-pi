@@ -3816,7 +3816,14 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			if (slot && slot.count > 0) slot.path = file;
 		};
 		this.releaseHeldClaims = async () => {
-			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
+			let confirmed = false;
+			const outcome = await withinBound(
+				backend.releaseHeldConfirmed().then(answer => {
+					confirmed = answer;
+				}),
+				LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
+			);
+			return outcome === "done" && confirmed;
 		};
 	}
 
@@ -4414,6 +4421,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#cancelExitRelease: (() => void) | undefined;
 	/** How the store waits for its queued writes under a claim; the exit release waits for them as a release does. */
 	#exitSettle: ClaimSettle | undefined;
+	/** Lease releases that failed or were not answered within their bound; see {@link releaseHeldConfirmed}. */
+	#unconfirmedReleases = 0;
+	/** {@link #unconfirmedReleases} as the last {@link releaseHeldConfirmed} answered it. */
+	#unconfirmedReported = 0;
 	#heartbeat: Timer | undefined;
 	#heartbeatRound = 0;
 	#beating = false;
@@ -4878,12 +4889,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
 				);
 				if (outcome === "timeout") {
+					this.#unconfirmedReleases++;
 					logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
 						sessionId,
 					});
 				}
 			})
 			.catch(err => {
+				this.#unconfirmedReleases++;
 				// The row expires on its own once its heartbeat stops.
 				logger.warn("SqlSessionStorage could not release a session lease", {
 					sessionId,
@@ -4993,6 +5006,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.release(claim, file, undefined, settle);
 		}
 		await this.releasesSettled();
+	}
+
+	/**
+	 * {@link releaseHeld}, answering whether every release since its last answer (or since the store opened) was
+	 * confirmed: `false` when one failed or was not answered within its bound (its row expires on its own). That covers
+	 * the releases this call waited for and every earlier one, such as a claim given back when its holder went away or
+	 * a release the store waited for in a drain: a caller that reads the answer at exit hears of each.
+	 */
+	async releaseHeldConfirmed(): Promise<boolean> {
+		await this.releaseHeld();
+		const unconfirmed = this.#unconfirmedReleases;
+		const confirmed = unconfirmed === this.#unconfirmedReported;
+		this.#unconfirmedReported = unconfirmed;
+		return confirmed;
 	}
 
 	/**
