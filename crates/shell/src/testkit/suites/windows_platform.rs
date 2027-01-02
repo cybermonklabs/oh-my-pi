@@ -105,7 +105,7 @@ fn a_drive_relative_name_is_a_path_for_every_lookup() {
 		let seen = Arc::clone(&spawned);
 		let fs = crate::testkit::MemFs::new();
 		fs.add_file("C:/w/probe.exe", b"", 0o755);
-		fs.add_file("C:/w/sub/probe.exe", b"", 0o755);
+		fs.add_file("C:/w/sub\\probe.exe", b"", 0o755);
 		let host = FakeHost::new()
 			.with_fs(fs)
 			.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
