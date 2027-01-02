@@ -5463,7 +5463,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			let subject =
 				match expanding(k, vp, cx, Slot::Words, w.parks, line, |ex| ex.scalar(unit, w)) {
 					Ok(s) => s,
-					Err(flow) if unit.mode.dialect() == Dialect::Zsh => return zsh_case_error(flow, 0),
+					Err(flow) if unit.mode.dialect() == Dialect::Zsh => return zsh_case_error(flow, 1),
 					Err(flow) => return flow,
 				};
 			clear_scratch(&mut k.root, cx.store, vp);
