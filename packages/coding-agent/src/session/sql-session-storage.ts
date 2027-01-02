@@ -1715,6 +1715,20 @@ const WRITE_ATTEMPTS = 5;
  */
 const SETUP_LOCK_KEY = 0x6f6d705f73657373n;
 /**
+ * SQLSTATEs with which PostgreSQL refuses a start-up `CREATE … IF NOT EXISTS`
+ * of an object that a transaction without {@link SETUP_LOCK_KEY} (the schema
+ * in {@link SCHEMA_DOCS} applied meanwhile, another client) made and committed
+ * while the statement ran: 23505 on a catalog key such as
+ * `pg_type_typname_nsp_index`, 42P07 for a relation, 42710 for another object.
+ */
+const PG_DUPLICATE_OBJECT_STATES: Record<string, true> = { "23505": true, "42P07": true, "42710": true };
+/**
+ * How many more times a start-up transaction runs after such a refusal. Each
+ * refusal means another object of the store was committed, and the store makes
+ * six tables and their indexes.
+ */
+const PG_SETUP_DUPLICATE_RETRIES = 12;
+/**
  * `default_transaction_read_only` of this PostgreSQL connection, read inside
  * each store write (see `#postgres`). `setting` is the session's own value;
  * the opening's `READ WRITE` does not change it. `reset_val` is the
@@ -6297,7 +6311,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		let indexMade = false;
 		let idsMade = idStatements !== undefined;
-		await this.#postgres("open", "start-up", async transaction => {
+		await this.#startUp(async transaction => {
 			// A rolled-back attempt may have made an index or met a privilege refusal the next attempt does not.
 			indexMade = false;
 			idsMade = idStatements !== undefined;
@@ -6446,7 +6460,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * which takes one transaction-scoped advisory lock; they run
 	 * one after another, and the lock ends with the transaction. Each
 	 * statement keeps its own transaction, so a duplicate-column error still
-	 * fails only its own ALTER. The tables themselves are made together, by
+	 * fails only its own ALTER. The lock keeps out only other stores: a
+	 * creator that does not take it is met by {@link #startUp}, which runs the
+	 * transaction again. The tables themselves are made together, by
 	 * {@link #createTables}. On MySQL and SQLite the statement runs straight
 	 * on the client, outside any store transaction. On SQLite that skips the
 	 * call queue, so the caller must already hold `#exclusive` (`init` does),
@@ -6458,7 +6474,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#client.unsafe(query);
 			return;
 		}
-		await this.#postgres("open", "start-up", transaction => transaction.unsafe(query));
+		await this.#startUp(transaction => transaction.unsafe(query));
+	}
+
+	/**
+	 * Run `work` in one start-up transaction of {@link #postgres}, and again
+	 * when PostgreSQL refuses it with {@link PG_DUPLICATE_OBJECT_STATES}: the
+	 * start-up lock keeps out only other stores, so a creator that does not
+	 * take it can commit an object while this transaction makes it. The next
+	 * run looks again under the lock and skips what now exists, at most
+	 * {@link PG_SETUP_DUPLICATE_RETRIES} more times.
+	 */
+	async #startUp<T>(work: (transaction: SqlSessionStorageTransaction) => Promise<T>): Promise<T> {
+		for (let retries = PG_SETUP_DUPLICATE_RETRIES; ; retries--) {
+			try {
+				return await this.#postgres("open", "start-up", work);
+			} catch (err) {
+				const state = pgSqlstate(err);
+				if (retries === 0 || state === undefined || PG_DUPLICATE_OBJECT_STATES[state] !== true) throw err;
+				logger.debug("SqlSessionStorage runs a start-up transaction again: another client made its object", {
+					sqlstate: state,
+					message: toError(err).message,
+				});
+			}
+		}
 	}
 
 	/**
