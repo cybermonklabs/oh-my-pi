@@ -1,0 +1,253 @@
+/**
+ * The SQL session store's PostgreSQL client opens through postgres.js, which sends every URL parameter it does not
+ * read itself to the server as a startup parameter. Bun's SQL, the store's client before it, read some of those on
+ * the client: `sslpassword` (the client key's passphrase, a secret a server can log), `socket`, `tls`, the libpq
+ * client keywords. The client refuses each one before it opens a connection, naming it and never its value. The
+ * names come from the Bun and the postgres.js this test runs on, so a later version of either changes them:
+ *
+ * - Bun exposes no list of the names it reads, so every word in the source of the module that reads a PostgreSQL
+ *   URL's parameters (found by the frame of Bun's own URL-parameter error, read from the running executable) is a
+ *   candidate, and Bun's SQL itself says which candidates it keeps off the server: a name it takes as an option, or
+ *   whose value it refuses, is not among the startup parameters of the client it makes.
+ * - postgres.js says which of those it would send: a name it does not read is in its parsed `connection`.
+ *
+ * `path` stays: the client opens it as the server's unix socket, a socket file or, as Bun's SQL did, the directory
+ * that holds `.s.PGSQL.<port>`. A fake server on a unix socket needs no database; the rows on a real PostgreSQL run
+ * where `OMP_TEST_SQL_POSTGRES_URL` names a server whose unix socket directory is on this machine.
+ */
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { checkSessionStore, resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
+import { PostgresStoreClient, PostgresUrlRefusal } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import postgres from "postgres";
+import { type Answer, fakePostgres } from "../helpers/fake-postgres";
+
+/** A value no refusal may print. */
+const SECRET = "value-no-refusal-prints-5c1e";
+/** The value each candidate is tried with: a file, so postgres.js reads it when the name is a certificate's. */
+const PROBE = import.meta.path;
+
+function urlWith(name: string, value: string): string {
+	return `postgres://u@h/db?${encodeURIComponent(name)}=${encodeURIComponent(value)}`;
+}
+
+/** The module of Bun's SQL that reads a PostgreSQL URL's parameters, from the frame that refuses an unknown `sslmode`. */
+function bunUrlReaderModule(): string {
+	try {
+		new SQL(urlWith("sslmode", "no-such-mode"));
+	} catch (err) {
+		const frame = /\(internal:([^:)]+):\d+:\d+\)/.exec(String((err as Error).stack));
+		if (frame) return frame[1] as string;
+	}
+	throw new Error("Bun's SQL accepted an unknown sslmode, or named no internal module in its stack");
+}
+
+/** Every word of that module's source, as the running Bun executable holds it, and each in upper case. */
+async function bunUrlReaderWords(): Promise<string[]> {
+	const module = bunUrlReaderModule();
+	const executable = Buffer.from(await Bun.file(process.execPath).arrayBuffer());
+	const start = executable.indexOf(`// src/js/internal/${module}.ts\n`);
+	const end = start === -1 ? -1 : executable.indexOf("\nreturn $})", start);
+	if (end === -1) throw new Error(`${process.execPath} holds no source of internal:${module}`);
+	const words = executable.toString("latin1", start, end).match(/[A-Za-z_][A-Za-z0-9_-]*/g) ?? [];
+	return [...new Set(words.flatMap(word => [word, word.toUpperCase()]))];
+}
+
+/** Whether Bun's SQL keeps `name` off the server: it is no startup parameter of the client Bun makes, or Bun refuses its value. */
+function bunKeepsOnClient(name: string): boolean {
+	let startup: string[];
+	try {
+		const { query } = new SQL(urlWith(name, PROBE)).options as { query?: unknown };
+		startup = String(query).split("\0");
+	} catch {
+		return true;
+	}
+	return !startup.some((field, i) => i % 2 === 0 && field === name);
+}
+
+/** Whether postgres.js sends `name` to the server: it is in the startup parameters postgres.js parses from the URL. */
+function postgresSends(name: string): boolean {
+	try {
+		return Object.hasOwn(postgres(urlWith(name, PROBE)).options.connection, name);
+	} catch {
+		return false;
+	}
+}
+
+/** The store client's refusal of `url`, or `undefined` when it makes the client (and ends it) or fails otherwise. */
+async function refusalOf(url: string): Promise<PostgresUrlRefusal | undefined> {
+	let client: PostgresStoreClient;
+	try {
+		client = new PostgresStoreClient(url, { max: 1, idleTimeoutSeconds: 1 });
+	} catch (err) {
+		return err instanceof PostgresUrlRefusal ? err : undefined;
+	}
+	await client.end();
+	return undefined;
+}
+
+function shows(err: Error, text: string): boolean {
+	return [err.message, err.stack, String(err.cause)].some(part => part?.includes(text));
+}
+
+function answers(_query: string): Answer {
+	return { tag: "SELECT 1", status: "I" };
+}
+
+/**
+ * The unix socket directory of the server `url` names and its port, when the directory is on this machine; `undefined`
+ * when `url`'s login may not read `unix_socket_directories` (a role without `pg_read_all_settings`).
+ */
+async function localSocketOf(url: string | undefined): Promise<{ dir: string; port: string } | undefined> {
+	if (!url) return undefined;
+	const sql = postgres(url, { max: 1, onnotice: () => {} });
+	try {
+		const [row] = await sql<{ dirs: string; port: string }[]>`
+			SELECT current_setting('unix_socket_directories') AS dirs, current_setting('port') AS port`;
+		for (const dir of (row?.dirs ?? "").split(",").map(dir => dir.trim())) {
+			const stats = await fs.stat(`${dir}/.s.PGSQL.${row?.port}`).catch(() => undefined);
+			if (stats?.isSocket()) return { dir, port: row?.port ?? "" };
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	} finally {
+		await sql.end();
+	}
+}
+
+const STORE_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+const serverSocket = STORE_URL
+	? await localSocketOf(process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? STORE_URL)
+	: undefined;
+
+describe("the SQL session store's PostgreSQL client and the URL's client parameters", () => {
+	const cleanup: Array<() => Promise<void> | void> = [];
+	afterEach(async () => {
+		for (const step of cleanup.splice(0).reverse()) await step();
+	});
+
+	it("refuses every parameter Bun's SQL kept on the client that postgres.js would send, naming it and not its value", async () => {
+		const candidates = await bunUrlReaderWords();
+		const expected = candidates.filter(
+			name => name.toLowerCase() !== "path" && bunKeepsOnClient(name) && postgresSends(name),
+		);
+		const refused: string[] = [];
+		const unnamedOrShown: string[] = [];
+		for (const name of candidates) {
+			const refusal = await refusalOf(urlWith(name, SECRET));
+			if (!refusal) continue;
+			refused.push(name);
+			if (!refusal.message.includes(JSON.stringify(name)) || shows(refusal, SECRET)) unnamedOrShown.push(name);
+		}
+		expect({
+			expected: expected.includes("sslpassword") && expected.includes("socket"),
+			refused,
+			unnamedOrShown,
+		}).toEqual({
+			expected: true,
+			refused: expected,
+			unnamedOrShown: [],
+		});
+	});
+
+	it("refuses sslpassword and socket before any connection, with the passphrase in no error, cause, stack or log", async () => {
+		const dir = await TempDir.create("@omp-pg-params-");
+		cleanup.push(() => dir.remove());
+		const fake = fakePostgres(answers, { unix: dir.join(".s.PGSQL.5432") });
+		cleanup.push(() => fake.stop());
+		const logged: string[] = [];
+		for (const level of ["error", "warn", "info", "debug"] as const) {
+			const spy = spyOn(logger, level).mockImplementation((...args: unknown[]) => {
+				logged.push(Bun.inspect(args));
+			});
+			cleanup.push(() => spy.mockRestore());
+		}
+		const dsnFile = dir.join("dsn");
+		const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile };
+		const outcomes: Record<string, { message: string; shown: boolean }> = {};
+		for (const query of [`sslpassword=${SECRET}`, `socket=${encodeURIComponent(dir.path())}`]) {
+			await Bun.write(dsnFile, `${fake.url}&${query}`);
+			const opened = await resolveSessionStorage({ settings: Settings.isolated(), env }).then(
+				() => undefined,
+				(err: unknown) => err as Error,
+			);
+			const checked = await checkSessionStore({ settings: Settings.isolated(), env, sessionId: "s" }).then(
+				() => undefined,
+				(err: unknown) => err as Error,
+			);
+			for (const [how, err] of [
+				["open", opened],
+				["check", checked],
+			] as const) {
+				outcomes[`${how} ${query.split("=")[0]}`] = {
+					message: err?.message ?? "no error",
+					shown: err ? shows(err, SECRET) : false,
+				};
+			}
+		}
+		const refused = (name: string) => ({
+			message: `OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, whose connection URL is refused: URL parameter "${name}" is not supported: the PostgreSQL client would send it to the server as a startup parameter`,
+			shown: false,
+		});
+		expect({
+			outcomes,
+			connections: fake.connections.length,
+			logged: logged.filter(line => line.includes(SECRET)),
+		}).toEqual({
+			outcomes: {
+				"open sslpassword": refused("sslpassword"),
+				"check sslpassword": refused("sslpassword"),
+				"open socket": refused("socket"),
+				"check socket": refused("socket"),
+			},
+			connections: 0,
+			logged: [],
+		});
+	});
+
+	it("opens `path` naming the directory of the socket as <dir>/.s.PGSQL.5432 when the URL names no port", async () => {
+		const dir = await TempDir.create("@omp-pg-socket-dir-");
+		cleanup.push(() => dir.remove());
+		const fake = fakePostgres(answers, { unix: dir.join(".s.PGSQL.5432") });
+		cleanup.push(() => fake.stop());
+		const client = new PostgresStoreClient(
+			`postgres://fake@localhost/fake-db?path=${encodeURIComponent(dir.path())}&sslmode=disable`,
+			{ max: 1, idleTimeoutSeconds: 60 },
+		);
+		cleanup.push(() => client.end());
+		await client.unsafe("SELECT 1");
+		expect(fake.connections.map(({ startup, messages }) => ({ database: startup.database, messages }))).toEqual([
+			{ database: "fake-db", messages: ["Q SELECT 1"] },
+		]);
+	});
+
+	it.skipIf(!serverSocket)(
+		"opens a real PostgreSQL by its unix socket, `path` naming the directory (the URL's port) or the socket file",
+		async () => {
+			const { dir, port } = serverSocket as { dir: string; port: string };
+			const opened: Record<string, unknown> = {};
+			for (const [form, path] of [
+				["directory", dir],
+				["socket file", `${dir}/.s.PGSQL.${port}`],
+			] as const) {
+				const url = new URL(STORE_URL as string);
+				url.searchParams.set("path", path);
+				url.searchParams.set("sslmode", "disable");
+				const client = new PostgresStoreClient(url.href, { max: 1, idleTimeoutSeconds: 1 });
+				try {
+					const [row] = (await client.unsafe(
+						"SELECT inet_server_addr() IS NULL AS unix, current_setting('port') AS port",
+					)) as unknown as Array<{ unix: boolean; port: string }>;
+					opened[form] = row;
+				} finally {
+					await client.end();
+				}
+			}
+			expect(opened).toEqual({ directory: { unix: true, port }, "socket file": { unix: true, port } });
+		},
+	);
+});

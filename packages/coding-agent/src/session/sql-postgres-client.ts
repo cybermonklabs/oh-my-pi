@@ -8,10 +8,13 @@
  * strings (`postgres://`, `postgresql://`) open through postgres.js, which
  * takes from the URL `sslnegotiation=direct` (a TLS ClientHello first, ALPN
  * `postgresql`), `sslmode` and `sslrootcert`. postgres.js does not know the
- * URL's `path` (the server's unix socket file, as Bun's SQL reads it), so the
- * client takes it out of the URL and gives it to postgres.js as its `path`
- * option (see {@link withoutSocketPath}). SQLite and MySQL stay on Bun's
- * `SQL`.
+ * URL's `path` (the server's unix socket file or its directory, as Bun's SQL
+ * reads it), so the client takes it out of the URL and gives it to
+ * postgres.js as its `path` option (see {@link withoutSocketPath},
+ * {@link socketFile}). postgres.js sends every other parameter it does not
+ * know to the server as a startup parameter; the ones Bun's SQL read on the
+ * client are refused (see {@link clientParameterRefusal}). SQLite and MySQL
+ * stay on Bun's `SQL`.
  *
  * {@link PostgresStoreClient} gives the store the client it declares
  * ({@link SqlSessionStorageClient}): results as postgres.js returns them
@@ -22,6 +25,7 @@
  */
 // oxlint-disable-next-line typescript/triple-slash-reference -- every project that compiles this file needs the manifest's type.
 /// <reference path="./postgres-package.d.ts" />
+import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import postgres, { PostgresError } from "postgres";
 import postgresPackage from "postgres/package.json" with { type: "json" };
@@ -50,8 +54,8 @@ const WEAK_SSLMODES: readonly string[] = ["disable", "allow", "prefer"];
 
 /**
  * A PostgreSQL connection URL that {@link PostgresStoreClient} refuses before
- * it opens any connection. Its message names the URL's parameters and their
- * values, and no other part of the URL.
+ * it opens any connection. Its message names the URL's parameters, with the
+ * values of `sslmode` and `sslnegotiation` only, and no other part of the URL.
  */
 export class PostgresUrlRefusal extends Error {
 	override name = "PostgresUrlRefusal";
@@ -106,16 +110,77 @@ export function directTlsRefusal(url: string, env: NodeJS.ProcessEnv = process.e
 }
 
 /**
- * `url` without its `path` parameters, and the unix socket file the last
- * non-empty one names. Bun's SQL, the store's client before postgres.js,
- * opens `path` (any case) as the server's unix socket. postgres.js knows no
- * such parameter: it would connect by TCP and send `path` to the server as a
- * startup parameter, which the server refuses (08P01). The URL after the host
- * is read as postgres.js 4.4.0 reads it (index.js `parseUrl`), and written
- * back so that postgres.js reads the same database and the same value for
- * every other parameter; the scheme, user, password and hosts stay as
- * written. A URL with no `path`, or one postgres.js cannot read, is returned
- * as it is.
+ * The URL parameters Bun's SQL 1.5.0 reads on the client for a PostgreSQL URL
+ * (internal `sql/options` `readUrlQuery`, names compared in lower case): it
+ * sends none of them to the server. `sslpassword` is the client key's
+ * passphrase.
+ */
+const BUN_CLIENT_PARAMETERS: readonly string[] = [
+	"sslmode",
+	"ssl-mode",
+	"ssl_mode",
+	"ssl",
+	"tls",
+	"path",
+	"socket",
+	"connect_timeout",
+	"idle_timeout",
+	"max_lifetime",
+	"max",
+	"prepare",
+	"foundrows",
+	"channel_binding",
+	"host",
+	"port",
+	"user",
+	"password",
+	"dbname",
+	"sslrootcert",
+	"sslcert",
+	"sslkey",
+	"sslpassword",
+	"keepalives",
+	"keepalives_idle",
+	"keepalives_interval",
+	"keepalives_count",
+	"tcp_user_timeout",
+	"target_session_attrs",
+	"load_balance_hosts",
+	"fallback_application_name",
+	"sslnegotiation",
+	"sslcompression",
+	"gssencmode",
+];
+
+/**
+ * Why a client whose startup parameters are `sent` (postgres.js's
+ * `options.connection`: every URL parameter postgres.js does not read
+ * itself) may not open, or `undefined`: some of them are parameters Bun's SQL
+ * read on the client ({@link BUN_CLIENT_PARAMETERS}, in any case), which
+ * postgres.js would send to the server. The reason names them, never their
+ * values: `sslpassword`'s is a secret.
+ */
+function clientParameterRefusal(sent: object): string | undefined {
+	const names = Object.keys(sent).filter(name => BUN_CLIENT_PARAMETERS.includes(name.toLowerCase()));
+	if (names.length === 0) return undefined;
+	const listed = names.map(name => JSON.stringify(name)).join(", ");
+	if (names.length === 1) {
+		return `URL parameter ${listed} is not supported: the PostgreSQL client would send it to the server as a startup parameter`;
+	}
+	return `URL parameters ${listed} are not supported: the PostgreSQL client would send them to the server as startup parameters`;
+}
+
+/**
+ * `url` without its `path` parameters, and the unix socket file or directory
+ * the last non-empty one names (see {@link socketFile}). Bun's SQL, the
+ * store's client before postgres.js, opens `path` (any case) as the server's
+ * unix socket. postgres.js knows no such parameter: it would connect by TCP
+ * and send `path` to the server as a startup parameter, which the server
+ * refuses (08P01). The URL after the host is read as postgres.js 4.4.0 reads
+ * it (index.js `parseUrl`), and written back so that postgres.js reads the
+ * same database and the same value for every other parameter; the scheme,
+ * user, password and hosts stay as written. A URL with no `path`, or one
+ * postgres.js cannot read, is returned as it is.
  */
 function withoutSocketPath(url: string): { url: string; path: string | undefined } {
 	const rest = url.indexOf("://") + 3;
@@ -167,13 +232,25 @@ class Opening {
 	}
 }
 
+/**
+ * The unix socket file `path` names for a server on `port`: in a directory,
+ * `<path>/.s.PGSQL.<port>`, the file libpq names, as Bun's SQL opened it; a
+ * path holding `/.s.PGSQL.`, or one that is no directory, as it is.
+ */
+async function socketFile(path: string, port: number): Promise<string> {
+	if (path.includes("/.s.PGSQL.")) return path;
+	const stats = await fs.stat(path).catch(() => undefined);
+	return stats?.isDirectory() ? `${path}/.s.PGSQL.${port}` : path;
+}
+
 /** postgres.js's `socket` option: a TCP connection whose opening writes go to `opening`. */
 function measuredSocket(onOpening: (opening: Opening) => void) {
-	return (options: { path?: string | false; connect_timeout?: number }, host: string, port: number) => {
+	return async (options: { path?: string | false; connect_timeout?: number }, host: string, port: number) => {
 		const opening = new Opening();
 		onOpening(opening);
+		const target = options.path ? { path: await socketFile(options.path, port) } : { host, port };
 		const { promise, resolve, reject } = Promise.withResolvers<net.Socket>();
-		const socket = options.path ? net.connect({ path: options.path }) : net.connect({ host, port });
+		const socket = net.connect(target);
 		const write = socket.write;
 		socket.write = function (this: net.Socket, chunk: unknown, ...rest: unknown[]) {
 			opening.writes.push(Buffer.from(chunk as Uint8Array).subarray(0, SSL_REQUEST.length));
@@ -366,8 +443,9 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 
 	/**
 	 * Opens no connection. Throws {@link PostgresUrlRefusal} for a URL that
-	 * {@link directTlsRefusal} refuses, and postgres.js's own error when it
-	 * cannot read `url` (that error embeds the URL; a caller must not show it).
+	 * {@link directTlsRefusal} or {@link clientParameterRefusal} refuses, and
+	 * postgres.js's own error when it cannot read `url` (that error embeds the
+	 * URL; a caller must not show it).
 	 */
 	constructor(url: string, { max, idleTimeoutSeconds }: PostgresStoreClientOptions) {
 		const refusal = directTlsRefusal(url);
@@ -386,6 +464,8 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 				this.#opening = opening;
 			}),
 		});
+		const sent = clientParameterRefusal(this.#sql.options.connection);
+		if (sent) throw new PostgresUrlRefusal(sent);
 		this.#prepare = this.#sql.options.prepare !== false;
 		this.options = { adapter: "postgres", max: this.#sql.options.max };
 	}
