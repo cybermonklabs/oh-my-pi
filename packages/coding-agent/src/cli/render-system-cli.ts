@@ -6,12 +6,13 @@
  * rules, context files, extensions, MCP servers), lets MCP discovery and deferred extensions settle so their tools are
  * in the prompt, prints, and disposes the session. Nothing is persisted and nothing is sent to a model.
  */
-import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { initializeWithSettings } from "../discovery";
-import { buildSessionOptions, disposeSessionQuietly, resolveScopedModels, writeStartupWarning } from "../main";
+import { buildSessionOptions, resolveScopedModels, writeStartupWarning } from "../main";
 import { createAgentSession, discoverAuthStorage } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { toolSchemaFragments } from "../session/context-usage";
@@ -88,7 +89,10 @@ export async function runRenderSystemCommand(cmd: RenderSystemCommandArgs): Prom
 		if (blocks) process.stdout.write(`${blocks.join("\n\n")}\n`);
 		else process.exitCode = 1;
 	} finally {
-		await disposeSessionQuietly(session);
+		// The command's first and only dispose: nothing has reported what it fails at, so it is logged here.
+		await session.dispose().catch((error: unknown) => {
+			logger.warn("omp render-system: the session's dispose failed", { error: safeErrorMessage(error) });
+		});
 	}
 }
 

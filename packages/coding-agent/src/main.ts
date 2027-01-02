@@ -7,6 +7,7 @@ import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
@@ -119,7 +120,7 @@ import {
 import type { SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
-import { closeSession, isModelClientShutdownOnly, sessionEndFailures } from "./registry/session-close";
+import { closeSession, ModelClientShutdownError, sessionEndFailures } from "./registry/session-close";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import {
@@ -2761,10 +2762,16 @@ export async function runRootCommand(
 		try {
 			validateToolNames(initialArgs.tools, sessionToolNames);
 		} catch (error) {
-			// A model client that failed to shut down lost nothing of the session: report it, and keep the usage error.
+			// The usage error stays the error. What the session's end failed at goes to stderr with it: a model client
+			// that failed to shut down (which lost nothing of the session) as it is, anything else as a failed end.
 			await session.dispose().catch((disposeError: unknown) => {
-				if (!isModelClientShutdownOnly(disposeError)) throw disposeError;
-				for (const failure of sessionEndFailures(disposeError)) process.stderr.write(`${errorMessage(failure)}\n`);
+				for (const failure of sessionEndFailures(disposeError)) {
+					const message =
+						failure instanceof ModelClientShutdownError
+							? failure.message
+							: `Ending the session failed: ${safeErrorMessage(failure)}`;
+					process.stderr.write(`${message}\n`);
+				}
 			});
 			// Without a working eval backend `--tools eval` fails here: carry the interpreter diagnosis.
 			const evalWarning = sessionToolNames.includes("eval") ? undefined : await pythonEvalWarningPromise;

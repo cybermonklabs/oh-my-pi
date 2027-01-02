@@ -20,6 +20,7 @@ import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { modelPresetsState } from "../../config/model-presets";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import { lspSessionOwners } from "../../lsp/session";
@@ -2007,7 +2008,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		try {
 			session.beginDispose();
 		} catch (error) {
-			logger.warn("Could not mark the RPC session disposing at a signal", { reason, error: String(error) });
+			logger.warn("Could not mark the RPC session disposing at a signal", {
+				reason,
+				error: safeErrorMessage(error),
+			});
 		}
 		session.markProcessEnding(reason);
 		subagentRegistry?.dispose();

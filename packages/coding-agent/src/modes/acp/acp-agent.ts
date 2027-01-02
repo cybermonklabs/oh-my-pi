@@ -56,6 +56,7 @@ import {
 	type SetSessionModeResponse,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { AsyncJob } from "../../async";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
@@ -85,7 +86,7 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
-import { closeSession, runProcessExitTeardown } from "../../registry/session-close";
+import { closeSession, isModelClientShutdownOnly, runProcessExitTeardown } from "../../registry/session-close";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
@@ -531,6 +532,8 @@ type ManagedSessionRecord = {
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
 	closedError: RequestError | undefined;
+	/** The close running on this record ({@link #closeManagedSession}); its end's failure, if any. */
+	closing: Promise<{ error: unknown } | undefined> | undefined;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
 
@@ -1309,6 +1312,8 @@ export class AcpAgent implements Agent {
 			this.#assertAbsoluteCwd(params.cwd);
 		}
 		for (const record of this.#sessions.values()) {
+			// A session that is closing flushes in its close.
+			if (record.closedError) continue;
 			await record.session.sessionManager.flush();
 		}
 		const page = await listSessionPage(defaultSessionStorage(), {
@@ -1357,11 +1362,26 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
-		// The client discarded this thread: a never-prompted stub goes with it. Connection
-		// teardown keeps it, since clients restore their last open thread id on restart.
-		record.session.sessionManager.dropOnCloseIfEmpty();
-		await this.#closeManagedSession(params.sessionId, record);
-		return {};
+		const failure = await this.#closeManagedSession(params.sessionId, record, () => {
+			// The client discarded this thread: a never-prompted stub goes with it. Connection
+			// teardown keeps it, since clients restore their last open thread id on restart.
+			record.session.sessionManager.dropOnCloseIfEmpty();
+		});
+		// A model client that alone failed to shut down lost nothing.
+		if (!failure || isModelClientShutdownOnly(failure.error)) return {};
+		// A refused end ended nothing: the session is still open, with its entry, and the client may close it again.
+		if (!record.session.isDisposed) {
+			throw RequestError.internalError(
+				{ sessionId: params.sessionId },
+				`The session stays open: its close was refused: ${safeErrorMessage(failure.error)}`,
+			);
+		}
+		// The end has settled and the entry is gone, so a retry would find nothing to close: the client that asked for
+		// the close hears that it failed.
+		throw RequestError.internalError(
+			{ sessionId: params.sessionId },
+			`Closing the session failed, and its transcript may not be saved: ${safeErrorMessage(failure.error)}`,
+		);
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -2212,7 +2232,7 @@ export class AcpAgent implements Agent {
 				return { sessions: sorted.map(s => this.#toSessionInfo(s)) };
 			}
 			case "_omp/usage": {
-				const [firstRecord] = this.#sessions.values();
+				const firstRecord = Array.from(this.#sessions.values()).find(record => !record.closedError);
 				const target = firstRecord?.session ?? this.#initialSession;
 				if (!target) {
 					return { reports: [] };
@@ -2373,7 +2393,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const existing = this.#sessions.get(sessionId);
+		const existing = this.#openRecord(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
@@ -2385,7 +2405,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const existing = this.#sessions.get(sessionId);
+		const existing = this.#openRecord(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
@@ -2394,6 +2414,16 @@ export class AcpAgent implements Agent {
 
 		const storedSession = await this.#findHandleSession(sessionId, cwd);
 		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+	}
+
+	/**
+	 * The entry of `sessionId` that serves requests. A session keeps its entry while it closes, and after a close that a
+	 * project move refused once the close had taken the record's own updates and MCP servers down; such an entry
+	 * serves only its close ({@link #closeManagedSession}), so a load opens the session from its store, as with no entry.
+	 */
+	#openRecord(sessionId: string): ManagedSessionRecord | undefined {
+		const record = this.#sessions.get(sessionId);
+		return record?.closedError ? undefined : record;
 	}
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
@@ -2573,6 +2603,7 @@ export class AcpAgent implements Agent {
 			displayTerminals: undefined,
 			extensionsConfigured: false,
 			closedError: undefined,
+			closing: undefined,
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
@@ -2729,8 +2760,13 @@ export class AcpAgent implements Agent {
 		);
 	}
 
+	/**
+	 * The session of a client's request. An entry whose close began, or whose close the project-move write fence
+	 * refused past the close's check, serves only its close and the connection's teardown, which read the map: every
+	 * other request finds no session, as once the entry is gone ({@link #openRecord}).
+	 */
 	#getSessionRecord(sessionId: string): ManagedSessionRecord {
-		const record = this.#sessions.get(sessionId);
+		const record = this.#openRecord(sessionId);
 		if (!record) {
 			throw RequestError.resourceNotFound(sessionId);
 		}
@@ -2747,7 +2783,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #resolveForkSourceSessionPath(sessionId: string, cwd: string): Promise<string> {
-		const loaded = this.#sessions.get(sessionId);
+		const loaded = this.#openRecord(sessionId);
 		if (loaded) {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
 				throw new Error(`ACP session fork is unavailable while a prompt is in progress: ${sessionId}`);
@@ -3632,7 +3668,7 @@ export class AcpAgent implements Agent {
 				return;
 			}
 			const record = this.#sessions.get(sessionId);
-			if (!record) {
+			if (!record || record.closedError) {
 				return;
 			}
 			this.#activateLifetimeUpdates(record);
@@ -3651,7 +3687,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitBootstrapUpdates(sessionId: string, record: ManagedSessionRecord): Promise<void> {
-		if (this.#sessions.get(sessionId) !== record) {
+		if (this.#sessions.get(sessionId) !== record || record.closedError) {
 			return;
 		}
 		// MCP startup failures queued by `#configureMcpServers` flush here,
@@ -4324,11 +4360,38 @@ export class AcpAgent implements Agent {
 		return mapped;
 	}
 
-	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
+	/**
+	 * Closes a session of this connection; returns what its end threw ({@link #disposeSessionRecord}). A close joins
+	 * the one already running on the record. The session keeps its entry until its end has settled, and after an end
+	 * that the project-move write fence refused: that end ended nothing, so the client may close the session again,
+	 * and the connection's teardown still ends it. `beforeClose` runs once this call begins a close.
+	 */
+	async #closeManagedSession(
+		sessionId: string,
+		record: ManagedSessionRecord,
+		beforeClose?: () => void,
+	): Promise<{ error: unknown } | undefined> {
+		if (record.closing) return await record.closing;
+		try {
+			// Before the close takes anything of the record down, so a refusal leaves the session as it was.
+			record.session.assertEndable();
+		} catch (error) {
+			logger.warn("ACP session close refused", { acpSessionId: sessionId, error: safeErrorMessage(error) });
+			return { error };
+		}
+		beforeClose?.();
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
-		this.#sessions.delete(sessionId);
-		await this.#cancelPromptForClose(record);
-		await this.#disposeSessionRecord(record);
+		const closing = (async () => {
+			await this.#cancelPromptForClose(record);
+			return await this.#disposeSessionRecord(record);
+		})();
+		record.closing = closing;
+		try {
+			return await closing;
+		} finally {
+			record.closing = undefined;
+			if (record.session.isDisposed && this.#sessions.get(sessionId) === record) this.#sessions.delete(sessionId);
+		}
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord, reason: string = USER_INTERRUPT_LABEL): Promise<void> {
@@ -4349,8 +4412,13 @@ export class AcpAgent implements Agent {
 	 * server goes on serving its other sessions, so the session is closed ({@link closeSession}): only its own agents
 	 * end, and the global agent lifecycle and the process-wide model clients stay. The connection's teardown passes its
 	 * reason, and disposes each session as the process exit; so does a session that ends once that teardown has begun.
+	 * Returns what the end threw, once logged: a client's `session/close` answers with it, and every other end is
+	 * best-effort.
 	 */
-	async #disposeSessionRecord(record: ManagedSessionRecord, teardown?: { reason?: postmortem.Reason }): Promise<void> {
+	async #disposeSessionRecord(
+		record: ManagedSessionRecord,
+		teardown?: { reason?: postmortem.Reason },
+	): Promise<{ error: unknown } | undefined> {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
@@ -4366,8 +4434,10 @@ export class AcpAgent implements Agent {
 		}
 		try {
 			await this.#endSession(record.session, teardown);
+			return undefined;
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
+			return { error };
 		}
 	}
 
@@ -4408,6 +4478,13 @@ export class AcpAgent implements Agent {
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
 					try {
+						// A close that is running ends its session, as the exit once the teardown began
+						// ({@link #endSession}): the teardown waits for it, and ends nothing twice. A close the
+						// project-move write fence refused ended nothing: the teardown ends that session itself.
+						if (record.closing) {
+							await record.closing;
+							if (record.session.isDisposed) return;
+						}
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
 						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, { reason });
