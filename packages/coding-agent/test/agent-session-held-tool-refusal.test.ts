@@ -6,15 +6,18 @@
  * holds when the sync lands between two prompts and when it lands while a reply streams (the request's tool snapshot
  * still holds `todo` then), and the reason names only the change that took the tool out (`think`, which
  * `externalThinking` takes out, is not blamed on `todo.enabled`, and a host tool taken back in the same window is
- * blamed on no setting). A call to a tool the prompt never declared is still not found. Cursor's exec bridge
- * refuses the same tools: its frames run them outside the agent loop.
+ * blamed on no setting). Behind a gateway that carries tool changes, a call from the request sent before the removal
+ * is refused too, though the committed head no longer lists `todo`. A call refused when prepared hears that its tool
+ * is back only once a presentation enables it. A call to a tool the prompt never declared is still not found.
+ * Cursor's exec bridge refuses the same tools: its frames run them outside the agent loop, and a native todo update
+ * it completes is not mirrored.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { ShellArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
@@ -32,7 +35,9 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 const GATEWAY = "http://gateway.test.local:4000";
 const MINUTE_MS = 60_000;
 
-const MODELS_YML = `providers:
+/** The gateway's models; `carries`: whether it takes tool changes mid-conversation (Anthropic tool controls). */
+function modelsYml(carries: boolean): string {
+	return `providers:
   anthropic:
     baseUrl: ${GATEWAY}
     api: anthropic-messages
@@ -41,11 +46,12 @@ const MODELS_YML = `providers:
     compat:
       replayUnsignedThinking: false
       supportsLongCacheRetention: true
-      supportsMidConversationToolChanges: false
+      supportsMidConversationToolChanges: ${carries}
     models:
       - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
       - {id: claude-sonnet-5-5, name: Claude Sonnet 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
 `;
+}
 
 /** The overlay a sync rewrites: one-hour cache entries, the tool gates, and the batch's other settings as given. */
 function overlay(todoEnabled: boolean, personality: string, perCall: boolean, externalThinking = false): string {
@@ -132,6 +138,18 @@ function declared(request: WireRequest | undefined): string[] {
 	return (request?.tools ?? []).flatMap(tool => (tool.name ? [tool.name] : []));
 }
 
+/** The tool names a request's tool controls take out (Anthropic `tool_removal` blocks). */
+function removals(request: WireRequest | undefined): string[] {
+	const names: string[] = [];
+	for (const message of request?.messages ?? []) {
+		if (!Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (block?.type === "tool_removal" && typeof block.tool?.name === "string") names.push(block.tool.name);
+		}
+	}
+	return names;
+}
+
 let root: string;
 
 beforeEach(async () => {
@@ -158,6 +176,13 @@ interface Scenario {
 	host?: AgentTool;
 	/** The session's tool names; `read` and `todo` by default. An explicit list activates `think` only when it names it. */
 	toolNames?: string[];
+	/**
+	 * Whether the gateway takes tool changes mid-conversation: a tool the sync takes out then leaves the committed
+	 * head at once, and the next request carries its removal.
+	 */
+	carries?: boolean;
+	/** Reads the session after the second prompt, before it is disposed; `reload` syncs another overlay. */
+	inspect?: (session: AgentSession, reload: (content: string) => Promise<void>) => Promise<void>;
 }
 
 interface Outcome {
@@ -174,7 +199,7 @@ interface Outcome {
 async function runScenario(scenario: Scenario): Promise<Outcome> {
 	const overlayPath = path.join(root, "overlay.yml");
 	await Bun.write(overlayPath, scenario.before ?? BEFORE);
-	await Bun.write(path.join(root, "models.yml"), MODELS_YML);
+	await Bun.write(path.join(root, "models.yml"), modelsYml(scenario.carries === true));
 	await Bun.write(path.join(root, "notes.txt"), "the notes file\n");
 	const settings = await Settings.loadIsolated({ cwd: root, agentDir: root, configFiles: [overlayPath] });
 	const synced = scenario.synced ?? SYNCED;
@@ -243,7 +268,9 @@ async function runScenario(scenario: Scenario): Promise<Outcome> {
 		for (const message of session.messages) {
 			if (message.role === "toolResult") results.set(message.toolCallId, message);
 		}
-		return { requests, results, todoBefore, todoAfter: structuredClone(session.getTodoPhases()) };
+		const outcome = { requests, results, todoBefore, todoAfter: structuredClone(session.getTodoPhases()) };
+		await scenario.inspect?.(session, content => reloadOverlay(session, settings, overlayPath, content));
+		return outcome;
 	} finally {
 		await session.dispose();
 		authStorage.close();
@@ -252,14 +279,15 @@ async function runScenario(scenario: Scenario): Promise<Outcome> {
 
 /**
  * Rewrites the overlay and reloads it as the config watcher does, then waits for the rebuilds and holds it starts
- * (the `externalThinking` listener's `think` reconcile included), and checks that `removed` left the live tools.
+ * (the `externalThinking` listener's `think` reconcile included), and checks that `removed`, when given, left the
+ * live tools.
  */
 async function reloadOverlay(
 	session: AgentSession,
 	settings: Settings,
 	overlayPath: string,
 	content: string,
-	removed: string,
+	removed?: string,
 ) {
 	const calls = ["refreshBaseSystemPrompt", "reconcileBuiltinTools", "holdToolDeclarationChange"] as const;
 	const spies = calls
@@ -274,7 +302,9 @@ async function reloadOverlay(
 	await Promise.all(started);
 	for (const spy of spies) spy.mockRestore();
 	thinkReconcile.mockRestore();
-	if (session.getActiveToolNames().includes(removed)) throw new Error(`Expected the sync to take out ${removed}`);
+	if (removed && session.getActiveToolNames().includes(removed)) {
+		throw new Error(`Expected the sync to take out ${removed}`);
+	}
 }
 
 const TODO_CALL: Call = { id: "toolu_held", name: "todo", input: { op: "append", items: ["check"] } };
@@ -320,6 +350,62 @@ it("refuses a todo call whose reply streamed while the sync took todo out, and r
 	expect(textOf(todo.content)).toContain("`todo` is disabled by a settings change");
 	expect(textOf(todo.content)).toContain("`todo.enabled`: `true` → `false`");
 	expect(todoAfter).toEqual(todoBefore);
+}, 60_000);
+
+it("refuses a todo call from a request sent before a carried removal, though the head no longer lists todo", async () => {
+	let afterCarry: string | undefined = "not asked";
+	const { requests, results, todoBefore, todoAfter } = await runScenario({
+		carries: true,
+		synced: overlay(false, "default", true),
+		calls: [{ id: "toolu_read", name: "read", input: { path: "notes.txt" } }, TODO_CALL],
+		syncDuring: "reply",
+		removed: "todo",
+		inspect: async session => {
+			// A later call refused at preparation: todo is still off, and no request since declares it.
+			afterCarry = session.heldToolRefusal("todo", true);
+		},
+	});
+	const [, streamed, after] = requests;
+	const read = results.get("toolu_read");
+	const todo = results.get("toolu_held");
+	if (!streamed || !after || !read || !todo) throw new Error("Expected three requests and both results");
+	// Precondition: the request whose reply made the calls declared todo, and the next one carries its removal.
+	expect(declared(streamed)).toContain("todo");
+	expect(removals(after)).toContain("todo");
+	expect(read.isError).toBe(false);
+	expect(todo.isError).toBe(true);
+	expect(textOf(todo.content)).toContain("`todo` is disabled by a settings change");
+	expect(textOf(todo.content)).toContain("`todo.enabled`: `true` → `false`");
+	// The committed head no longer lists todo: the refusal does not say it stays listed.
+	expect(textOf(todo.content)).not.toContain("stays in your tool list");
+	expect(todoAfter).toEqual(todoBefore);
+	// Never word that todo is back while it is off; the loop then says only that the call did not run.
+	expect(afterCarry).toBeUndefined();
+}, 60_000);
+
+it("says todo is back to a call refused at preparation only once a presentation enables it again", async () => {
+	const answers: Array<string | undefined> = [];
+	let enabledAgain = false;
+	await runScenario({
+		calls: [TODO_CALL],
+		syncDuring: "hold",
+		removed: "todo",
+		inspect: async (session, reload) => {
+			answers.push(session.heldToolRefusal("todo", true));
+			await reload(BEFORE);
+			enabledAgain = session.getEnabledToolNames().includes("todo");
+			answers.push(session.heldToolRefusal("todo", true), session.heldToolRefusal("todo"));
+		},
+	});
+	const [off, back, fresh] = answers;
+	expect(off).toContain("`todo.enabled`: `true` → `false`");
+	expect(off).not.toContain("is back");
+	expect(enabledAgain).toBe(true);
+	expect(back).toBe(
+		"`todo` was switched off when this call arrived and is back now; the call did not run. Call it again to run it.",
+	);
+	// A fresh call to the enabled tool is not refused.
+	expect(fresh).toBeUndefined();
 }, 60_000);
 
 it("names `externalThinking` for think, not the `todo.enabled` change made with it", async () => {
@@ -449,5 +535,31 @@ describe("Cursor's exec bridge", () => {
 		expect(
 			await handlers.mcpApprovalPreflight({ name: "bash", toolName: "bash", args: {}, rawArgs: {} } as never),
 		).toBe(false);
+	});
+
+	it("settles a native todo update with the refusal and mirrors nothing while the session refuses todo", () => {
+		const TODO_REFUSAL = "`todo` is disabled by a settings change. Do not call it.";
+		const settle = (refusal: string | undefined) => {
+			const committed: TodoPhase[][] = [];
+			const events: AgentEvent[] = [];
+			const handlers = new CursorExecHandlers({
+				cwd: root,
+				tools: new Map(),
+				refuseToolCall: name => (name === "todo" ? refusal : undefined),
+				getTodoPhases: () => [],
+				commitTodoPhases: phases => void committed.push(phases),
+				emitEvent: event => void events.push(event),
+			});
+			const result = handlers.todoSync({ todos: [{ content: "check", status: "pending" }], merged: false }, "t");
+			return { committed, events, result };
+		};
+		// Control: with todo allowed, the same completion is mirrored.
+		expect(settle(undefined).committed).toHaveLength(1);
+		const { committed, events, result } = settle(TODO_REFUSAL);
+		expect(committed).toEqual([]);
+		expect(result.isError).toBe(true);
+		expect(textOf(result.content)).toBe(TODO_REFUSAL);
+		expect(result.details).toBeUndefined();
+		expect(events).toMatchObject([{ type: "tool_execution_end", toolName: "todo", isError: true }]);
 	});
 });

@@ -4164,14 +4164,13 @@ async function executeToolCalls(
 		const abortedResult = (): AgentToolResult<unknown> =>
 			transformResult(createToolSignalAbortedResult(signal?.aborted ? signal : record.signal));
 		// Asked again right before the call runs: the request's tool snapshot still holds a tool the host switched
-		// off during the stream, and a tool refused at preparation may be back. The refusal describes the host's
-		// state now; a call refused at preparation never passed validation or `beforeToolCall`, so it does not run.
-		const refusal = refuseToolCall?.(tool?.name ?? toolCall.name);
+		// off during the stream. A call refused at preparation never passed validation or `beforeToolCall`, so it
+		// does not run whatever the host answers now: the answer is its result, and only the host can say the tool
+		// is back.
+		const refusal = refuseToolCall?.(tool?.name ?? toolCall.name, record.refused === true);
 		if (refusal !== undefined || record.refused) {
 			record.refused = true;
-			const text =
-				refusal ??
-				`Tool ${toolCall.name} was switched off when this call arrived and is back now; the call did not run. Call it again to run it.`;
+			const text = refusal ?? `Tool ${toolCall.name} was switched off when this call arrived; the call did not run.`;
 			emitToolResult(
 				record,
 				transformResult({ content: [{ type: "text", text }], details: { isError: true, error: text } }),

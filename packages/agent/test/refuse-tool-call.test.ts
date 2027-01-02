@@ -2,6 +2,7 @@
  * `refuseToolCall`: the host's answer for a tool it switched off while the request that emitted the call still
  * declares it. The refusal is asked when the call is prepared and again right before it runs, so it comes before
  * argument validation and `beforeToolCall`, reaches a tool the request's snapshot still holds, and is never stale.
+ * A call refused at preparation never runs; only the host's answer says its tool is back.
  */
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -151,14 +152,21 @@ describe("refuseToolCall", () => {
 		expect(textOf(results.get("c-invalid"))).toBe(REFUSAL);
 	});
 
-	it("does not run a call refused at preparation when its tool is back, and gives no stale reason", async () => {
+	it("does not run a call refused at preparation when its tool is back, and gives the host's answer", async () => {
 		const executed: string[] = [];
+		const asked: string[] = [];
 		let off = true;
+		const BACK = "`echo` is back; call it again.";
 		const { results } = await run(
 			[recordingTool("echo", executed), recordingTool("other", executed)],
 			[{ content: [call("echo", { value: "a" }, "c-echo"), call("other", { value: "b" }, "c-other")] }, DONE],
 			{
-				refuseToolCall: name => (off && name === "echo" ? REFUSAL : undefined),
+				refuseToolCall: (name, refusedAtPreparation) => {
+					if (name !== "echo") return undefined;
+					asked.push(refusedAtPreparation ? "again" : "fresh");
+					if (off) return REFUSAL;
+					return refusedAtPreparation ? BACK : undefined;
+				},
 				// `echo` was refused at preparation; it is switched on again before it would run.
 				beforeToolCall: async ({ toolCall }) => {
 					if (toolCall.name === "other") off = false;
@@ -167,10 +175,28 @@ describe("refuseToolCall", () => {
 			},
 		);
 		expect(executed).toEqual(["other:b"]);
+		// Asked fresh at preparation, then again at dispatch as a call refused at preparation.
+		expect(asked.at(-1)).toBe("again");
+		expect(asked.filter(answer => answer === "again")).toHaveLength(1);
 		expect(results.get("c-echo")?.isError).toBe(true);
-		expect(textOf(results.get("c-echo"))).not.toContain(REFUSAL);
-		expect(textOf(results.get("c-echo"))).toContain(
-			"Tool echo was switched off when this call arrived and is back now",
+		expect(textOf(results.get("c-echo"))).toBe(BACK);
+	});
+
+	it("says a tool is back only on the host's word; without an answer the refused call only did not run", async () => {
+		const executed: string[] = [];
+		const { results } = await run(
+			[recordingTool("echo", executed)],
+			[{ content: [call("echo", { value: "a" }, "c-echo")] }, DONE],
+			// Refused at preparation; at dispatch the host no longer answers for it (its declaration folded away).
+			{
+				refuseToolCall: (name, refusedAtPreparation) =>
+					name === "echo" && !refusedAtPreparation ? REFUSAL : undefined,
+			},
+		);
+		expect(executed).toEqual([]);
+		expect(results.get("c-echo")?.isError).toBe(true);
+		expect(textOf(results.get("c-echo"))).toBe(
+			"Tool echo was switched off when this call arrived; the call did not run.",
 		);
 	});
 

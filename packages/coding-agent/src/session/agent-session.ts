@@ -13652,9 +13652,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.reconcileBuiltinTools(options);
 	}
 
-	/** Why a call to a tool a held change took out must not run ({@link SessionTools.heldToolRefusal}). */
-	heldToolRefusal(name: string): string | undefined {
-		return this.#tools.heldToolRefusal(name);
+	/** Why a call to a tool taken out since its request went out must not run ({@link SessionTools.heldToolRefusal}). */
+	heldToolRefusal(name: string, refusedAtPreparation?: boolean): string | undefined {
+		return this.#tools.heldToolRefusal(name, refusedAtPreparation);
 	}
 
 	/** Seeds the startup head's signature after SDK session closures finish binding. */

@@ -1053,6 +1053,14 @@ export class SessionTools {
 	 * (a host, an extension, an MCP server, a model switch) has none.
 	 */
 	#settingRemovals = new Map<string, readonly string[]>();
+	/**
+	 * The tools declared by the head the latest request that went out captured ({@link markHeadSent}): the calls its
+	 * reply makes were emitted against them, even after a carry replaced that head. Unset before this process's first
+	 * request.
+	 */
+	#requestToolNames: readonly string[] | undefined;
+	/** The tools declared by the head the request in flight captured ({@link noteHeadInFlight}), until it goes out. */
+	#inFlightToolNames: readonly string[] | undefined;
 	/** The tool-gating settings' values the last built-in reconcile applied ({@link reconcileBuiltinTools}). */
 	#appliedToolGateValues: Map<string, string>;
 	/** The `externalThinking` value the last `think` reconcile applied ({@link reconcileThinkTool}). */
@@ -2974,6 +2982,8 @@ export class SessionTools {
 		// A warm revival renders the parked listing's hides until its first request captured it.
 		this.#restoredPromptHiddenSkillNames = undefined;
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		// The tools this request declares: once it goes out, a call its reply makes to one taken out meanwhile is refused.
+		this.#inFlightToolNames = head?.activeToolNames;
 		this.#inFlightHead =
 			head && !head.sent
 				? { modelKey: head.modelKey, promptHash: head.promptHash, foldedAtSeq: head.foldedAtSeq }
@@ -3006,12 +3016,15 @@ export class SessionTools {
 		if (sentHead && sentHead.promptHash === sent.promptHash && sentHead.foldedAtSeq === sent.foldedAtSeq) {
 			this.#sentPrompts.set(sent.modelKey, sent);
 		}
+		if (this.#inFlightToolNames) this.#requestToolNames = this.#inFlightToolNames;
+		this.#inFlightToolNames = undefined;
 	}
 
 	/** The run ended: a head a request captured but never sent is replaceable again. */
 	clearHeadInFlight(): void {
 		this.#inFlightHead = undefined;
 		this.#inFlightPrompt = undefined;
+		this.#inFlightToolNames = undefined;
 	}
 
 	/**
@@ -3022,6 +3035,8 @@ export class SessionTools {
 	restartHeads(restored: PersistedHead | undefined): void {
 		this.#heads.clear();
 		this.#sentPrompts.clear();
+		// No request over the new transcript went out yet: its replayed calls answer to the restored head.
+		this.#requestToolNames = undefined;
 		this.#headDrift = true;
 		// A notice prepared or taken over the old transcript tells the new one nothing, and the new one's preparation
 		// does not count it as told.
@@ -3146,19 +3161,30 @@ export class SessionTools {
 	}
 
 	/**
-	 * Why a call to `name` must not run, for a tool the committed head still declares while the session no longer
-	 * enables it in any presentation (a held change took it out): the setting change that took it out when one
-	 * did ({@link #settingRemovals}), and that the tool stays listed until the prompt is rebuilt. Undefined for every
-	 * other tool, a tool moved into a tool command included. Read from live state at each call, so it holds when asked.
+	 * Why a call to `name` must not run, for a tool the request that made the call declared while the session no
+	 * longer enables it in any presentation (taken out since): the setting change that took it out when one did
+	 * ({@link #settingRemovals}), and, while the committed head still declares it (a held change), that it stays
+	 * listed until the prompt is rebuilt. The request's declarations are those of the head the latest request that
+	 * went out captured ({@link #requestToolNames}), so a carry that replaced that head meanwhile does not let the
+	 * call run; before this process's first request over the transcript (calls replayed on resume) the committed head
+	 * stands in. Undefined for every other tool, a tool moved into a tool command included. Read from live state at
+	 * each call, so it holds when asked.
+	 *
+	 * `refusedAtPreparation`: the call was refused when prepared and does not run whatever the answer. The answer is
+	 * its result: the refusal while the tool is still off, or that it is back, only when a presentation enables it.
 	 */
-	heldToolRefusal(name: string): string | undefined {
-		if (!this.#currentHead()?.activeToolNames.includes(name)) return undefined;
-		if (this.getEnabledToolNames().includes(name)) return undefined;
+	heldToolRefusal(name: string, refusedAtPreparation = false): string | undefined {
+		if (this.getEnabledToolNames().includes(name)) {
+			return refusedAtPreparation ? prompt.render(heldToolRefusalPrompt, { tool: name, back: true }) : undefined;
+		}
+		const held = this.#currentHead()?.activeToolNames.includes(name) === true;
+		if (!(this.#requestToolNames?.includes(name) ?? held)) return undefined;
 		const changes = this.#settingRemovals.get(name) ?? [];
 		return prompt.render(heldToolRefusalPrompt, {
 			tool: name,
 			changes: changes.length > 0 ? changes.join("; ") : undefined,
 			several: changes.length > 1,
+			held,
 		});
 	}
 

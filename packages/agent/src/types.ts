@@ -308,17 +308,20 @@ export interface AgentToolCallingOptions {
 	 */
 	suggestFallbackToolNames?: () => Iterable<string>;
 	/**
-	 * The reason a call to the tool `name` must not run, or `undefined` when it may. For a tool the host has
-	 * switched off while the request that emitted the call still declares it (a held tool change): the host
-	 * answers from its live state, so the reason describes that tool's removal as it stands.
+	 * The reason a call to the tool `name` must not run, or `undefined` when it may. For a tool the request that
+	 * emitted the call declares while the host has switched it off since (a held tool change, or one carried
+	 * after the request went out): the host answers from its live state, so the reason describes that tool's
+	 * removal as it stands.
 	 *
 	 * Asked when a call is prepared, before argument validation and `beforeToolCall`, so neither can answer a
 	 * refused call in the refusal's place; and asked again right before the call would run, because the
 	 * request's tool snapshot still holds a tool switched off during its stream. A call refused at preparation
-	 * never runs: without validation and `beforeToolCall` it is not runnable, so when the tool is back by then,
-	 * its result says so and asks for the call again.
+	 * never runs: without validation and `beforeToolCall` it is not runnable. It is asked again with
+	 * `refusedAtPreparation`, and the answer is its result: the reason while the tool is still off, or word that
+	 * the tool is back when the host's roster enables it again. Without an answer, the result says only that the
+	 * call did not run, never that the tool is back.
 	 */
-	refuseToolCall?: (name: string) => string | undefined;
+	refuseToolCall?: (name: string, refusedAtPreparation?: boolean) => string | undefined;
 
 	/**
 	 * Enable intent tracing for tool calls.

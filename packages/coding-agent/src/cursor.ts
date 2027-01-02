@@ -99,7 +99,8 @@ interface CursorExecBridgeOptions {
 	getExecutableTool?: (name: string) => AgentTool | undefined;
 	/**
 	 * Why a call to the tool `name` must not run, or undefined when it may: a tool the session took out while the
-	 * request still declares it. Asked before any lookup, so the frame gets the reason and not "not available".
+	 * request still declares it. Asked before any lookup, so the frame gets the reason and not "not available", and
+	 * before a native todo completion is mirrored ({@link CursorExecHandlers.todoSync}).
 	 */
 	refuseToolCall?: (name: string) => string | undefined;
 	/**
@@ -1235,6 +1236,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * carries no `details` (text `"Todo snapshot not mirrored"`): `event-controller`
 	 * feeds `details.phases` straight into `setTodos`, so echoing the current list
 	 * back would let a call that changed nothing overwrite live UI state.
+	 *
+	 * A completion while the session refuses `todo` ({@link CursorExecBridgeOptions.refuseToolCall}: a change took it
+	 * out while the reply streamed) mirrors nothing either: Cursor applied it on its side, but the call settles with
+	 * the refusal as its error, so local state and the transcript keep what the session allows.
 	 */
 	todoSync(
 		snapshot: CursorTodoSnapshot | null,
@@ -1244,13 +1249,15 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	): ToolResultMessage {
 		const commitPhases = this.options.commitTodoPhases;
 		const existing = this.options.getTodoPhases?.() ?? [];
+		const refusal = this.options.refuseToolCall?.("todo");
+		const failure = refusal ?? error;
 
 		// Mirroring is gated on having both a snapshot and somewhere to put it.
 		// Settling the call is NOT: the interactive card leaves `pendingTools`
 		// only on a matching `tool_execution_end`, so a refusal, a server error,
 		// or a host with no local todo state must still resolve it.
 		let phases: TodoPhase[] | undefined;
-		if (snapshot && commitPhases) {
+		if (snapshot && commitPhases && refusal === undefined) {
 			const phaseByContent = new Map<string, string>();
 			for (const phase of existing) {
 				for (const task of phase.tasks) phaseByContent.set(task.content, phase.name);
@@ -1282,7 +1289,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			}
 		}
 
-		const result = buildTodoSyncResult(toolCallId, phases, error);
+		const result = buildTodoSyncResult(toolCallId, phases, failure);
 		// This completion is emitted synchronously mid-parse, while the streamed
 		// `toolcall_start` that creates the visible card rides
 		// `AssistantMessageEventStream` and lands a microtask later. When Cursor
@@ -1298,7 +1305,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			toolCallId,
 			toolName: "todo",
 			result: { content: result.content, details: result.details },
-			isError: error !== null,
+			isError: failure !== null,
 		});
 		return result;
 	}
