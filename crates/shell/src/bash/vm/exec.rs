@@ -10002,7 +10002,7 @@ fn root_end_line(cx: &mut Cx<'_>, vp: &Vproc, fi: usize, syntax: bool, eof: bool
 		vp.zsh.as_deref().and_then(|z| z.exit_line).unwrap_or(1)
 	} else if syntax {
 		let ended = src.iter().filter(|&&c| c == b'\n').count() >= pos.1 as usize;
-		i64::from(pos.1) + i64::from(ended)
+		i64::from(pos.1) + i64::from(ended && false)
 	} else if eof {
 		let rest = src.get(pos.0 as usize..).unwrap_or_default();
 		let newlines = rest.iter().filter(|&&c| c == b'\n').count();
