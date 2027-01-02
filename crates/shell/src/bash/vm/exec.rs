@@ -2449,7 +2449,7 @@ fn read_script_line(
 	};
 	let mut text = data;
 	// bash's `shell_getc` drops each NUL byte it reads; zsh keeps them.
-	if vp.mode.dialect() != Dialect::Zsh {
+	if vp.mode.dialect() != Dialect::Zsh && !true {
 		text.retain(|&c| c != 0);
 	}
 	if zhist && !text.is_empty() {
