@@ -6052,9 +6052,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		for (const [sessionId, report] of this.#unconfirmed) {
 			// A heartbeat still out for the session may refresh its row at any moment until it answers: the row is
 			// not expired before now plus the expiry, and the answer counts it on from there (#unconfirmedFrom).
-			if (this.#heartbeatsOut.has(sessionId))
-				report.expiresBy = Math.max(report.expiresBy, now + this.#expiryMs + 1);
-			else if (report.expiresBy <= now) this.#unconfirmed.delete(sessionId);
+			if (report.expiresBy <= now) this.#unconfirmed.delete(sessionId);
 		}
 		return [...this.#unconfirmed.values()].map(report => ({ ...report }));
 	}
