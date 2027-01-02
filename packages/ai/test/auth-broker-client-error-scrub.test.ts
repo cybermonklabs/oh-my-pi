@@ -89,6 +89,26 @@ describe("auth broker client errors", () => {
 		expect(Bun.inspect(error)).not.toContain(BEARER);
 	});
 
+	test.each([
+		["a part of the plain mask", "token_redacted]"],
+		["a part of the plain mask and the text after it", "ted]tail"],
+	])("carry no sent bearer that is %s, in the mask or beside it", async (_shape, bearer) => {
+		const answer = brokerAnswering(`Bad Gateway for ${bearer}tail`, `{"error":"bearer ${bearer}tail refused"}`);
+		const client = new AuthBrokerClient({
+			url: "http://broker.invalid",
+			token: bearer,
+			maxRetries: 0,
+			fetchImpl: answer,
+		});
+		for (const run of [() => client.fetchSnapshot(), () => drain(client)]) {
+			const error = await failureOf(run);
+			expect(error.status).toBe(502);
+			for (const shown of [String(error), Bun.inspect(error), error.body ?? ""]) {
+				expect(shown).not.toContain(bearer);
+			}
+		}
+	});
+
 	test("keep a reason phrase and a body that hold no bearer as the broker sent them", async () => {
 		const client = clientFor(brokerAnswering("Bad Gateway", "upstream unavailable"));
 		const polled = await failureOf(() => client.fetchSnapshot());

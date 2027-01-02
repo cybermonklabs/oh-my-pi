@@ -10,7 +10,7 @@ import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger, readSseEvents, VERSION } from "@oh-my-pi/pi-utils";
 import type { AuthCredential, DisabledCredentialSummary, OAuthRefreshReason } from "../auth-storage";
 import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "../error";
-import { AUTH_BROKER_BEARER_REDACTION } from "./credential-file-bearers";
+import { redactAuthBrokerBearers } from "./credential-file-bearers";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -221,13 +221,13 @@ export class AuthBrokerClient {
 		return bearer;
 	}
 
-	/** `text` with each bearer this client has sent replaced. */
+	/**
+	 * `text` with each bearer this client has sent replaced by a mask that holds none of them, nor an observed
+	 * credential-file bearer; the result holds no sent bearer, also none formed across the mask and the text beside it
+	 * ({@link redactAuthBrokerBearers}).
+	 */
 	#scrub(text: string): string {
-		let result = text;
-		for (const bearer of this.#sentBearers) {
-			if (result.includes(bearer)) result = result.replaceAll(bearer, AUTH_BROKER_BEARER_REDACTION);
-		}
-		return result;
+		return redactAuthBrokerBearers(text, this.#sentBearers);
 	}
 
 	/**

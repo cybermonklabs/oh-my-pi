@@ -796,6 +796,35 @@ describe("the broker credential file with secrets.maskSessionStore off", () => {
 		});
 		await manager.close();
 	});
+
+	it("keeps a bearer that holds marker text out of the stored text, beside a marker too", async () => {
+		const inMarker = "REDACTED:file";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: inMarker }));
+		await fs.promises.chmod(file, 0o600);
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			const manager = unmaskedManager();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: `Bearer ${inMarker} and [${inMarker}:x]`, timestamp: NOW });
+			const contents = await storedContents(manager);
+			await manager.close();
+			expect(contents).toEqual(["Bearer [REDACTED:#1] and [[REDACTED:#1]:x]"]);
+			expect(JSON.stringify(contents)).not.toContain(inMarker);
+			expect(errors).toEqual([]);
+		});
+	});
+
+	it("refuses a mask for text that holds a bearer inside every marker", async () => {
+		const inPrefix = "REDACTED";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: inPrefix }));
+		await fs.promises.chmod(file, 0o600);
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			const mask = storeMask.brokerFileStoreMask();
+			expect(mask?.maskText("no bearer here")).toBe("no bearer here");
+			expect(() => mask?.maskText(`Bearer ${inPrefix}`)).toThrow();
+		});
+	});
 });
 
 describe("K24: matches that overlap", () => {

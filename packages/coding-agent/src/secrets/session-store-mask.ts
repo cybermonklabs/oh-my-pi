@@ -767,29 +767,57 @@ export function settingsStoreMask(settings: Settings, cwd: string): SessionStore
 /** The bearers {@link brokerFileStoreMask} last built its mask from, and that mask. */
 let brokerFileMask: { readonly bearers: string; readonly mask: SessionStoreMask } | undefined;
 
+/** How many `#<n>` labels {@link brokerFileMarkerLabels} gives after the named ones. */
+const BROKER_FILE_MARKER_INDEXES = 64;
+
+/**
+ * The labels a broker credential file marker tries, in order: the variable that names the file, the file's position,
+ * then bare positions, for a bearer that holds `file:` marker text.
+ */
+function* brokerFileMarkerLabels(): Generator<{ readonly name: string; readonly label: string }> {
+	yield { name: AUTH_BROKER_TOKEN_FILE_ENV, label: `file:${AUTH_BROKER_TOKEN_FILE_ENV}` };
+	yield { name: "#1", label: "file:#1" };
+	for (let n = 1; n <= BROKER_FILE_MARKER_INDEXES; n++) yield { name: `#${n}`, label: `#${n}` };
+}
+
 /**
  * The mask of a write while `secrets.maskSessionStore` is off: every bearer the broker credential
  * file has held, read again at each write, or `null` while no credential file is set. The setting
  * governs the other sources; a launcher that uses the file keeps the bearer out of the environment,
- * and no setting stores it. As the masker does, a label that would show a held value is replaced by
- * its position.
+ * and no setting stores it. The marker is the first of {@link brokerFileMarkerLabels} whose text holds
+ * no held bearer in either form the mask finds (as written, JSON-escaped), so the matcher, which keeps
+ * its own markers, leaves none in the text. Each masked text is checked again: one that still holds a
+ * bearer, which only a bearer inside every marker (such as part of `[REDACTED:`) leaves, is refused
+ * with a throw, as {@link SessionStoreMask.maskText} refuses text it cannot vouch for.
  */
 export function brokerFileStoreMask(): SessionStoreMask | null {
 	const bearers = [...readAuthBrokerFileBearers()];
 	if (bearers.length === 0) return null;
 	const key = bearers.join("\0");
 	if (brokerFileMask?.bearers !== key) {
-		const name = bearers.some(bearer => AUTH_BROKER_TOKEN_FILE_ENV.includes(bearer))
-			? "#1"
-			: AUTH_BROKER_TOKEN_FILE_ENV;
-		const marker = `${MARKER_PREFIX}file:${name}]`;
-		const literals = new Map<string, string>();
-		for (const bearer of bearers) {
-			literals.set(bearer, marker);
-			literals.set(JSON.stringify(bearer).slice(1, -1), marker);
+		const forms = [...new Set(bearers.flatMap(bearer => [bearer, JSON.stringify(bearer).slice(1, -1)]))];
+		let chosen = { name: AUTH_BROKER_TOKEN_FILE_ENV, marker: `${MARKER_PREFIX}file:${AUTH_BROKER_TOKEN_FILE_ENV}]` };
+		for (const { name, label } of brokerFileMarkerLabels()) {
+			const marker = `${MARKER_PREFIX}${label}]`;
+			chosen = { name, marker };
+			if (!forms.some(form => marker.includes(form))) break;
 		}
+		const literals = new Map<string, string>();
+		for (const form of forms) literals.set(form, chosen.marker);
 		const matcher = buildSessionStoreMatcher(literals, [], new Set());
-		brokerFileMask = { bearers: key, mask: new SessionStoreMask(matcher, [{ kind: "file", name }], false) };
+		const checked: SessionStoreMatcher = {
+			mask(text) {
+				const masked = matcher.mask(text);
+				if (forms.some(form => masked.includes(form))) {
+					throw new Error("The session store mask cannot hide an auth broker bearer in its marker");
+				}
+				return masked;
+			},
+		};
+		brokerFileMask = {
+			bearers: key,
+			mask: new SessionStoreMask(checked, [{ kind: "file", name: chosen.name }], false),
+		};
 	}
 	return brokerFileMask.mask;
 }

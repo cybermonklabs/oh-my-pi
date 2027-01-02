@@ -9,8 +9,8 @@ export const AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES = 1024 * 1024;
  */
 export const AUTH_BROKER_BEARER_MIN_LENGTH = 8;
 /**
- * What an observed file bearer becomes in a provider request, and any bearer in a broker client error. A provider
- * request uses it only while it holds no observed bearer ({@link redactObservedAuthBrokerFileBearers}).
+ * What an observed file bearer becomes in a provider request, and any bearer in a broker client error, while it holds
+ * none of the bearers it hides ({@link redactObservedAuthBrokerFileBearers}, {@link redactAuthBrokerBearers}).
  */
 export const AUTH_BROKER_BEARER_REDACTION = "[auth_broker_token_redacted]";
 /** How many numbered aliases of each form {@link authBrokerFileBearerAliases} tries before the next form. */
@@ -109,9 +109,14 @@ export function hasObservedAuthBrokerFileBearers(): boolean {
 	return redactionOrder.length > 0;
 }
 
+/** Whether `text` holds one of `bearers`. */
+function holdsAny(text: string, bearers: readonly string[]): boolean {
+	return bearers.some(bearer => text.includes(bearer));
+}
+
 /** Whether `text` holds a credential-file bearer this process has observed. */
 export function holdsObservedAuthBrokerFileBearer(text: string): boolean {
-	return redactionOrder.some(bearer => text.includes(bearer));
+	return holdsAny(text, redactionOrder);
 }
 
 /**
@@ -126,41 +131,69 @@ function* bearerAliasCandidates(): Generator<string> {
 	for (let n = 1; n <= BEARER_ALIAS_LIMIT; n++) yield `[#${n}]`;
 }
 
-/** The first alias candidate that holds no observed bearer; the empty string when none is free. */
-function currentPlainMask(): string {
-	if (plainMask === undefined) {
-		plainMask = "";
-		for (const candidate of bearerAliasCandidates()) {
-			if (!holdsObservedAuthBrokerFileBearer(candidate)) {
-				plainMask = candidate;
-				break;
-			}
-		}
+/** The first alias candidate that holds none of `bearers`; the empty string when none is free. */
+function freeAlias(bearers: readonly string[]): string {
+	for (const candidate of bearerAliasCandidates()) {
+		if (!holdsAny(candidate, bearers)) return candidate;
 	}
+	return "";
+}
+
+/** The first alias candidate that holds no observed bearer ({@link freeAlias}). */
+function currentPlainMask(): string {
+	plainMask ??= freeAlias(redactionOrder);
 	return plainMask;
 }
 
-/** `text` with each observed bearer, longest first, replaced by its alias, or the plain mask where it has none. */
-function replaceHeldBearers(text: string, aliases: ReadonlyMap<string, string> | undefined): string {
+/** `text` with each of `bearers`, in their order, replaced by its alias in `aliases`, or by `mask`. */
+function replaceBearers(
+	text: string,
+	bearers: readonly string[],
+	mask: string,
+	aliases?: ReadonlyMap<string, string>,
+): string {
 	let result = text;
-	for (const bearer of redactionOrder) {
-		if (result.includes(bearer)) result = result.replaceAll(bearer, aliases?.get(bearer) ?? currentPlainMask());
+	for (const bearer of bearers) {
+		if (result.includes(bearer)) result = result.replaceAll(bearer, aliases?.get(bearer) ?? mask);
 	}
 	return result;
 }
 
 /**
- * `text` with no observed bearer left. A bearer can also form across an alias and the text beside it, so a string
- * that still holds one has its bearers replaced by the plain mask again, up to {@link BEARER_MASK_ROUNDS} times; a
- * string that holds one after that becomes the empty string. The result never holds an observed bearer.
+ * `text` with none of `bearers` left, `mask` holding none of them. A bearer can also form across a mask or an alias
+ * and the text beside it, so a string that still holds one has its bearers replaced by `mask` again, up to
+ * {@link BEARER_MASK_ROUNDS} times; a string that holds one after that becomes the empty string. The result never
+ * holds one of `bearers`.
  */
-function withoutHeldBearers(text: string): string {
+function withoutBearers(text: string, bearers: readonly string[], mask: string): string {
 	let result = text;
 	for (let round = 0; round < BEARER_MASK_ROUNDS; round++) {
-		if (!holdsObservedAuthBrokerFileBearer(result)) return result;
-		result = replaceHeldBearers(result, undefined);
+		if (!holdsAny(result, bearers)) return result;
+		result = replaceBearers(result, bearers, mask);
 	}
-	return holdsObservedAuthBrokerFileBearer(result) ? "" : result;
+	return holdsAny(result, bearers) ? "" : result;
+}
+
+/** `text` with no observed bearer left ({@link withoutBearers} with the plain mask). */
+function withoutHeldBearers(text: string): string {
+	return withoutBearers(text, redactionOrder, currentPlainMask());
+}
+
+/** `text` with each observed bearer, longest first, replaced by its alias in `aliases`, or the plain mask. */
+function replaceHeldBearers(text: string, aliases: ReadonlyMap<string, string>): string {
+	return replaceBearers(text, redactionOrder, currentPlainMask(), aliases);
+}
+
+/**
+ * `text` with each of `bearers`, such as the bearers an auth broker client has sent, replaced by one mask:
+ * {@link AUTH_BROKER_BEARER_REDACTION} unless it holds one of `bearers` or an observed credential-file bearer, else
+ * the first alias candidate ({@link bearerAliasCandidates}) that holds none. The result never holds one of `bearers`,
+ * also one formed across the mask and the text beside it ({@link withoutBearers}).
+ */
+export function redactAuthBrokerBearers(text: string, bearers: readonly string[]): string {
+	if (!holdsAny(text, bearers)) return text;
+	const order = [...bearers].sort((a, b) => b.length - a.length);
+	return withoutBearers(text, order, freeAlias([...order, ...redactionOrder]));
 }
 
 /**
