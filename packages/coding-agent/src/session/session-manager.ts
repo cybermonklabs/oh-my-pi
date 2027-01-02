@@ -4670,6 +4670,9 @@ export class SessionManager {
 			const owed = this.#claimRecheck;
 			if (!owed || owed.file !== file || owed.sessionId !== sessionId) return undefined;
 			if (this.#sessionId !== sessionId || this.#sessionFile !== file) return undefined;
+			// A seal before this read began met what waited before any answer of the store, as it would have met that
+			// write's own conflict: without the check, a close sealed then is refused, not joined to another's append.
+			const sealedBeforeRead = this.#released;
 			const holds = await this.#storeHoldsRead(file, owed);
 			// A replaced journal stays owed until the session leaves it, in the same turn, or the explicit claim reads it
 			// again: a write meanwhile still waits for a check (#waitsForClaimRecheck), not append to the other journal.
@@ -4685,15 +4688,18 @@ export class SessionManager {
 			}
 			if (this.#claimRecheck === owed) this.#claimRecheck = undefined;
 			// What waited for the check was written before any seal: it lands as it would have landed without the check,
-			// on what the store holds, also where the session was sealed meanwhile. Once sealed, the store's size is read
-			// again first: its index can still hold the size before another holder appended, and what waited, appended at
-			// that size, is refused, which leaves the close indeterminate. Where another holder appended, a sealed close
-			// reads the journal back first ({@link #unreadFile}), as the recovery of that write's conflict would have.
-			if (this.#released) await this.#settleStoredSize(file);
+			// on what the store holds, also where the session was sealed meanwhile. Sealed during the read, the store's
+			// size is read again first: its index can still hold the size before another holder appended, and what
+			// waited, appended at that size, is refused, which leaves the close indeterminate. Where another holder
+			// appended, that close reads the journal back first ({@link #unreadFile}), as the recovery of that write's
+			// conflict, begun before the seal, would have. Sealed before the read, what waited is appended at the size
+			// the index holds, as that write would have been, and the store refuses it where another holder appended.
+			const readsBack = this.#released && !sealedBeforeRead;
+			if (readsBack) await this.#settleStoredSize(file);
 			return waited => {
 				if (!waited || !this.#released || this.#sessionId !== sessionId || this.#sessionFile !== file) return;
 				if (this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
-				if (this.#hasUnsavedEntries()) this.#unreadFile = file;
+				if (readsBack && this.#hasUnsavedEntries()) this.#unreadFile = file;
 			};
 		});
 	}
