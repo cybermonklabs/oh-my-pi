@@ -2880,7 +2880,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
-					if (messageContent && Array.isArray(messageContent)) {
+					// A run this drive's prompt waits out is not this drive's ({@link noteOwnReply}): its text is
+					// neither this run's report nor its output, whether it goes on to more work or ends there.
+					if (!foreignRunOpen && messageContent && Array.isArray(messageContent)) {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
 						let completedServerWork = false;
@@ -3019,8 +3021,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				const resent = event.type === "agent_end" && pausedLoopCollected;
 				pausedLoopCollected = event.type === "agent_pause";
 				setStreaming(undefined);
-				// Extract final content from assistant messages only (not user prompts).
-				if (!resent && Array.isArray(event.messages)) {
+				// Extract final content from assistant messages only (not user prompts), and only from this drive's
+				// own runs: a run its prompt waits out ends with that run's messages.
+				if (!resent && !foreignRunOpen && Array.isArray(event.messages)) {
 					for (const msg of event.messages) {
 						if ((msg as { role?: string })?.role !== "assistant") continue;
 						const messageContent = getMessageContent(msg);
