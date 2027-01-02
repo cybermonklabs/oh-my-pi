@@ -3254,6 +3254,9 @@ pub(super) fn assignaparam_meta(
 	// scalar turned into an array), only its value is not set
 	// (`setarrvalue`).
 	let exec_on = opt(ex, ZshOpt::Exec)?;
+	if !exec_on {
+		return Ok(());
+	}
 	let (name, sub) = split_name(s);
 	revive_special(ex, name)?;
 	if exec_on
