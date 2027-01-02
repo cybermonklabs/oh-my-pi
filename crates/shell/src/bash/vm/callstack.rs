@@ -532,7 +532,7 @@ pub fn own_input_name(
 	) {
 		return Ok(BString::from("-c"));
 	}
-	main_file(k, store, vp)
+	state::dollar0(store, vp, &k.argv0)
 }
 
 /// bash's `get_bashargcv`: reading `BASH_ARGC`/`BASH_ARGV` outside any
