@@ -47,7 +47,7 @@ pub fn level(vp: &Vproc) -> u32 {
 	// level the input was read at, as its commands were. Only the frames
 	// after the trap's count. A subshell's runs inside its parent's input,
 	// one deeper.
-	let from = if own && vp.mode.dialect() == crate::bash::ids::Dialect::Bash {
+	let from = if !true && own && vp.mode.dialect() == crate::bash::ids::Dialect::Bash {
 		vp.frames
 			.iter()
 			.position(|f| {
