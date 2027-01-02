@@ -141,22 +141,25 @@ const ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? STORE_URL;
 const serverSocket = STORE_URL ? await localSocketOf(ADMIN_URL) : undefined;
 const serverSettings = STORE_URL ? await serverSettingsOf(ADMIN_URL) : undefined;
 
-/** The login and database keys postgres.js 4.4.0 reads from a URL's query before its authority and path (index.js `parseOptions`). */
+/**
+ * The login and database keys postgres.js 4.4.0 reads from a URL's query before its authority and path (index.js
+ * `parseOptions`); of a repeated key it reads the last value.
+ */
 const QUERY_IDENTITY = ["user", "password", "dbname"] as const;
 
 /**
- * `STORE_URL`'s login and database, from its authority and path and from the query keys postgres.js reads first
- * ({@link QUERY_IDENTITY}), on the server's unix socket `path`, with the server's own `port` as the URL's only port and
- * PostgreSQL's plain negotiation with no TLS, whatever address, port or TLS parameters `STORE_URL` carries.
+ * `STORE_URL`'s login and database, from its authority and path and from every value of the query keys postgres.js
+ * reads first ({@link QUERY_IDENTITY}) in their order, on the server's unix socket `path`, with the server's own `port`
+ * as the URL's only port and PostgreSQL's plain negotiation with no TLS, whatever address, port or TLS parameters
+ * `STORE_URL` carries.
  */
 function socketUrl(path: string, port: string): string {
 	const store = new URL(STORE_URL as string);
 	const url = new URL(`postgres://localhost:${port}${store.pathname}`);
 	url.username = store.username;
 	url.password = store.password;
-	for (const key of QUERY_IDENTITY) {
-		const value = store.searchParams.get(key);
-		if (value !== null) url.searchParams.set(key, value);
+	for (const [key, value] of store.searchParams) {
+		if ((QUERY_IDENTITY as readonly string[]).includes(key)) url.searchParams.append(key, value);
 	}
 	url.searchParams.set("path", path);
 	url.searchParams.set("sslmode", "disable");
