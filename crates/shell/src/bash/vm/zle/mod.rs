@@ -452,6 +452,37 @@ pub fn signal(vp: &mut Vproc, sig: Signal, trapped: bool) -> bool {
 	consumed
 }
 
+/// zsh's `SIGWINCH` handler while the line editor waits for a key
+/// (`adjustwinsize(1)`: `zle_resetprompt` and `zrefresh`, utils.c:1927-1934,
+/// then `handletrap`, signals.c:686-688): when the size changed
+/// (`resetzle`, utils.c:1866-1886), the line is drawn again at the new size
+/// before a `WINCH` trap runs, whose output then goes where the cursor is;
+/// the editor does not draw the line again after it, nor at all when the
+/// size is the same.
+/// `false`, with nothing done, when the editor does not wait for a key
+/// (shell code runs for it, a `zle -F` handler or a widget: zsh holds the
+/// signal, and the line is drawn again once that code has returned).
+pub fn resized_now(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
+	let waiting = editor(vp).is_some_and(|ed| {
+		ed.in_widget == 0
+			&& matches!(ed.tasks.last(), Some(exec::Slot { task: exec::Task::Key(_), .. }))
+			&& !ed
+				.tasks
+				.iter()
+				.any(|s| matches!(s.task, exec::Task::Frame(_)))
+	});
+	if !waiting || vp.zle.as_ref().is_none_or(|z| z.tty.is_none()) {
+		return false;
+	}
+	if reader::adjust_winsize(k, cx, vp, true) {
+		display::resized(k, cx, vp);
+	}
+	if let Some(r) = vp.zle.as_deref_mut().and_then(|z| z.reader.as_deref_mut()) {
+		r.winch = false;
+	}
+	true
+}
+
 /// The line being edited and everything `zleread` keeps while it runs
 /// (zsh's `zleline`, `zlecs`, `mark`, `zmod`, `lastcmd`, …).
 pub struct Editor {

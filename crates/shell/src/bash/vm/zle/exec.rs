@@ -204,7 +204,7 @@ impl Zw<'_, '_> {
 	pub fn getiparam(&mut self, name: &[u8]) -> i64 {
 		self
 			.getsparam(name)
-			.map_or(0, |s| crate::bash::vm::zsh::params::parse_int(&s))
+			.map_or(0, |s| crate::bash::vm::zsh::params::parse_scalar_int(&s))
 	}
 
 	/// zsh `getaparam`: an array parameter (`None`: unset or not an

@@ -282,10 +282,10 @@ pub enum Special {
 /// (`${(t)…}` per zsh 5.9) are [`PLAIN_FLAGS`], in the same order.
 const PLAIN: &[u8] = b"IFS HOME TERM TERMINFO TERMINFO_DIRS WORDCHARS KEYBOARD_HACK LANG LC_ALL \
 	LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME COLUMNS LINES SHLVL FUNCNEST OPTIND OPTARG \
-	NULLCMD READNULLCMD SPROMPT";
+	NULLCMD READNULLCMD SPROMPT ERRNO ZLE_RPROMPT_INDENT";
 
 /// The type flags of the [`PLAIN`] specials.
-const PLAIN_FLAGS: [PmFlags; 23] = [
+const PLAIN_FLAGS: [PmFlags; 25] = [
 	PmFlags::SCALAR,
 	PmFlags::SCALAR,
 	PmFlags::SCALAR,
@@ -309,6 +309,8 @@ const PLAIN_FLAGS: [PmFlags; 23] = [
 	PmFlags::SCALAR,
 	PmFlags::SCALAR,
 	PmFlags::SCALAR,
+	PmFlags::INTEGER,
+	PmFlags::INTEGER,
 ];
 
 /// Prompt specials (scalar-special), space separated.
@@ -319,6 +321,34 @@ const PROMPTS: &[u8] =
 /// (`params.c` `special_params` past its first terminator).
 const ZSH_START_ONLY: &[u8] = b"ARGC HISTCHARS status prompt PROMPT PROMPT2 PROMPT3 PROMPT4 RPROMPT RPROMPT2 \
 	MANPATH manpath argv fignore cdpath fpath mailpath psvar zsh_eval_context module_path path pipestatus";
+
+/// The specials zsh never imports from the environment (`PM_DONTIMPORT` in
+/// `params.c` `special_params`, space separated): `createparamtable`
+/// skips their entries (params.c:863-891) and leaves them in the
+/// environment the commands it runs get. `_` is the shell's own.
+const DONT_IMPORT: &[u8] = b"GID EGID UID EUID USERNAME histchars IFS KEYBOARD_HACK OPTIND \
+	TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT MODULE_PATH";
+
+/// The [`DONT_IMPORT`] specials that exist only in a shell started as zsh
+/// ([`ZSH_START_ONLY`]); started as sh or ksh, their names are ordinary.
+const DONT_IMPORT_ZSH: &[u8] =
+	b"HISTCHARS argv fignore cdpath fpath mailpath manpath psvar zsh_eval_context module_path path";
+
+/// Whether zsh leaves the environment entry `name` unimported, in a shell
+/// started as sh or ksh (`started_sh`) or as zsh.
+pub fn dont_import(name: &[u8], started_sh: bool) -> bool {
+	word_list(DONT_IMPORT).any(|n| n == name)
+		|| (!started_sh && word_list(DONT_IMPORT_ZSH).any(|n| n == name))
+}
+
+/// Whether `name` is an integer special zsh imports from the environment
+/// (`COLUMNS`, `LINES`, `SHLVL`, `FUNCNEST`, `ERRNO`,
+/// `ZLE_RPROMPT_INDENT`): its entry is read as a number
+/// (`ASSPM_ENV_IMPORT`, params.c:2621-2623).
+pub fn imported_integer(name: &[u8]) -> bool {
+	matches!(lookup(name), Some(sp @ Special::Plain(_)) if sp.flags().type_bits() == PmFlags::INTEGER)
+		&& !word_list(DONT_IMPORT).any(|n| n == name)
+}
 
 /// [`lookup`]'s answer `sp` for `name` as the shell started: started as sh
 /// or ksh ([`MiscKey::ZshStartedSh`]) the zsh-only specials are ordinary
@@ -665,6 +695,36 @@ impl Special {
 		self.flags().contains(PmFlags::READONLY)
 	}
 
+	/// The base zsh's table gives it (`params.c` `special_params`): 10 for
+	/// the computed integer specials (`IPDEF1`, `IPDEF4`), which `typeset
+	/// -p` shows as `-i10`; 0 for every other. A stored integer special
+	/// (`COLUMNS`, `OPTIND`, …: `IPDEF5`, `IPDEF6`) keeps its base in its
+	/// variable, 10 from where the shell creates it.
+	pub const fn default_base(self) -> u8 {
+		match self {
+			Self::Pound
+			| Self::Status
+			| Self::Dollar
+			| Self::Bang
+			| Self::Lineno
+			| Self::Ppid
+			| Self::Histcmd
+			| Self::ZshSubshell
+			| Self::Random
+			| Self::Seconds
+			| Self::Uid
+			| Self::Euid
+			| Self::Gid
+			| Self::Egid
+			| Self::TryBlockError
+			| Self::TryBlockInterrupt
+			| Self::Histsize
+			| Self::Savehist
+			| Self::Ttyidle => 10,
+			_ => 0,
+		}
+	}
+
 	/// Whether it is a stored variable with special flags (or a computed
 	/// default) rather than a view.
 	pub const fn is_plain(self) -> bool {
@@ -738,20 +798,40 @@ fn num(n: impl std::fmt::Display) -> BString {
 	BString::from(n.to_string())
 }
 
-/// The parameter a special shows (its value read now).
+/// The parameter a special shows (its value read now). A computed integer
+/// special shows its value in its base (zsh `getstrvalue`'s `convbase`):
+/// the one `typeset -i` chose ([`special_base`]), else its table's.
 ///
 /// # Errors
 /// [`Stop::Store`] when the state cannot be read.
 pub fn param(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<Param> {
-	let value = get(ex, sp)?;
+	let mut value = get(ex, sp)?;
 	let mut flags = sp.flags();
+	let mut chosen = false;
 	let base = if sp == Special::Seconds {
 		let (ty, b) = seconds_type(ex)?;
 		flags = flags.without(PmFlags::INTEGER).with(ty);
+		chosen = seconds_zero_chosen(ex)?;
 		b
+	} else if flags.type_bits() == PmFlags::INTEGER && !sp.is_plain() {
+		match special_base(ex, name)? {
+			Some(b) => {
+				chosen = true;
+				b
+			},
+			None => sp.default_base(),
+		}
 	} else {
 		0
 	};
+	if sp != Special::Seconds
+		&& !matches!(base, 0 | 10)
+		&& let Some(PValue::Scalar(s)) = &value
+	{
+		let o = super::arith::math_options(ex)?;
+		let n = super::params::parse_int(s);
+		value = Some(PValue::Scalar(BString::from(super::math::convbase(n, i32::from(base), o))));
+	}
 	let value = value.unwrap_or_else(|| {
 		flags = flags.with(PmFlags::UNSET);
 		match flags.type_bits() {
@@ -762,6 +842,7 @@ pub fn param(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<Param> {
 	});
 	let mut p = Param::special(name, flags, value, sp, ex.k.engine.config().platform);
 	p.base = base;
+	p.base_chosen = chosen;
 	if let Special::Comp(cp) = sp {
 		// zsh/complete's are locals of the completion function
 		// (`makecompparams` at its level); `CURRENT` has base 10.
@@ -776,11 +857,63 @@ pub fn param(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<Param> {
 	Ok(p)
 }
 
+/// The base `typeset -i` chose for the computed integer special `name`
+/// ([`MiscKey::ZshSpecialBases`]: 0 for a `-i` without one); `None`: its
+/// table's.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn special_base(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<u8>> {
+	Ok(match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshSpecialBases))? {
+		Some(Record::Words(w)) => w.iter().find_map(|e| {
+			let (n, b) = e.split_once_str("=")?;
+			(n == name)
+				.then(|| std::str::from_utf8(b).ok()?.parse().ok())
+				.flatten()
+		}),
+		_ => None,
+	})
+}
+
+/// Set or clear ([`None`]: its table's again) the base `typeset -i` chose
+/// for the computed integer special `name` ([`special_base`]).
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn set_special_base(ex: &mut Expander<'_, '_>, name: &[u8], base: Option<u8>) -> X<()> {
+	let mut words: Vec<BString> =
+		match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshSpecialBases))? {
+			Some(Record::Words(w)) => w
+				.iter()
+				.filter(|e| e.split_once_str("=").is_none_or(|(n, _)| n != name))
+				.cloned()
+				.collect(),
+			_ => Vec::new(),
+		};
+	if let Some(b) = base {
+		let mut e = BString::from(name);
+		e.push(b'=');
+		e.extend_from_slice(b.to_string().as_bytes());
+		words.push(e);
+	}
+	let rec = (!words.is_empty()).then_some(Record::Words(words));
+	state::store_record(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		KeyBuf::Misc(MiscKey::ZshSpecialBases),
+		rec,
+	);
+	Ok(())
+}
+
 /// zsh `typeset_single`'s `newspecial` for a computed special: `local
 /// NAME` in scope `scope` keeps `NAME` the special itself. Its value now
 /// (for `SECONDS` the clock start and type) is kept in the scope's
-/// binding of `NAME` ([`Attrs::ZSH_LOCAL_SPECIAL`]) and comes back when
-/// the scope ends ([`restore_locals`]).
+/// binding of `NAME` ([`Attrs::ZSH_LOCAL_SPECIAL`]), with the base
+/// `typeset -i` chose for it ([`special_base`], one more in the binding's
+/// base; 0: none), and comes back when the scope ends
+/// ([`restore_locals`]).
 ///
 /// # Errors
 /// Outside a zsh function scope (nothing would restore it); a store
@@ -806,10 +939,13 @@ pub fn make_local(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], scope: us
 		let c = match ty {
 			PmFlags::EFLOAT => 'E',
 			PmFlags::FFLOAT => 'F',
+			_ if seconds_zero_chosen(ex)? => 'z',
 			_ => 'i',
 		};
 		VarValue::Str(BString::from(format!("{}:{c}{base}", ex.k.seconds_origin(ex.vp))))
 	} else {
+		let outer = special_base(ex, name)?;
+		attrs = attrs.with_base(outer.map_or(0, |b| b.saturating_add(1)));
 		match get(ex, sp)? {
 			Some(PValue::Scalar(s)) => VarValue::Str(s),
 			Some(PValue::Array(a)) => super::params::indexed(a),
@@ -830,8 +966,9 @@ pub fn make_local(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], scope: us
 
 /// zsh `scanendscope` as the innermost scope (a zsh function's) ends: the
 /// computed specials made local in it ([`make_local`]) get their values
-/// from before back through their set functions, whose own complaints
-/// are not reported (zsh's have none at that point).
+/// and chosen bases from before back, the values through their set
+/// functions, whose own complaints are not reported (zsh's have none at
+/// that point).
 ///
 /// # Errors
 /// A store failure.
@@ -864,7 +1001,11 @@ pub fn restore_locals(ex: &mut Expander<'_, '_>) -> X<()> {
 				.ok()
 				.and_then(|s| s.parse().ok())
 				.unwrap_or(0);
-			set_seconds_type(ex, flags, base);
+			if ty.first() == Some(&b'z') {
+				set_seconds_zero(ex);
+			} else {
+				set_seconds_type(ex, flags, base);
+			}
 			Ok(())
 		} else if var.attrs.contains(Attrs::INVISIBLE) {
 			unset(ex, sp, name)
@@ -880,6 +1021,12 @@ pub fn restore_locals(ex: &mut Expander<'_, '_>) -> X<()> {
 		};
 		if let Err(Stop::Store(e)) = res {
 			return Err(Stop::Store(e));
+		}
+		if sp != Special::Seconds && !matches!(sp, Special::Zle(_) | Special::Comp(_)) {
+			let base = var.attrs.base().checked_sub(1);
+			if let Err(Stop::Store(e)) = set_special_base(ex, name, base) {
+				return Err(Stop::Store(e));
+			}
 		}
 	}
 	Ok(())
@@ -929,6 +1076,30 @@ pub fn set_seconds_type(ex: &mut Expander<'_, '_>, ty: PmFlags, base: u8) -> boo
 		rec,
 	);
 	true
+}
+
+/// `typeset -i` without a base chose base 0 for `SECONDS` (`typeset -p`
+/// shows `-i`, not its table's `-i10`): its record is exactly `i0`
+/// ([`set_seconds_zero`]).
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn seconds_zero_chosen(ex: &mut Expander<'_, '_>) -> X<bool> {
+	Ok(matches!(
+		state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshSecondsType))?,
+		Some(Record::Misc(v)) if v == "i0"
+	))
+}
+
+/// `SECONDS` is an integer with base 0 chosen ([`seconds_zero_chosen`]).
+pub fn set_seconds_zero(ex: &mut Expander<'_, '_>) {
+	state::store_record(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		KeyBuf::Misc(MiscKey::ZshSecondsType),
+		Some(Record::Misc(BString::from("i0"))),
+	);
 }
 
 /// The value of a computed special (`None`: unset).
