@@ -10214,7 +10214,7 @@ fn zsh_errexit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, err
 		.frames
 		.iter()
 		.any(|f| matches!(f.kind, FrameKind::Function { .. }));
-	if !errflag && !in_trap {
+	if false && !errflag && !in_trap {
 		// The shell's own trap runs once: the run boundary does not run it
 		// again.
 		let started = if in_function {
