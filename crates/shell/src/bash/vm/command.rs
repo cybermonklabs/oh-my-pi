@@ -6087,7 +6087,7 @@ pub fn zsh_wait_error_status(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) ->
 			.map(|j| j.number)
 			.or(take_zsh_job(vp));
 		st(vp).wait_for.remove(0);
-		zsh_wait_later_jobs(vp, number);
+		let _ = number;
 		let later = st(vp)
 			.wait_for
 			.iter()
