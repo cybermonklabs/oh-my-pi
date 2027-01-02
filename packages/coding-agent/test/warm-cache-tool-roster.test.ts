@@ -10,9 +10,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -281,12 +285,14 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 	describe("after a resume", () => {
 		/** Transcript of a process that sent its first turn with `toolNames` active. */
-		async function liveTranscript(toolNames = ["read", "bash"]): Promise<{
+		async function liveTranscript(
+			toolNames = ["read", "bash"],
+			sessionManager = SessionManager.inMemory(),
+		): Promise<{
 			sessionManager: SessionManager;
 			replyEntryId: string;
 			systemPrompt: string[];
 		}> {
-			const sessionManager = SessionManager.inMemory();
 			const live = fixture({ sessionManager });
 			await roster(live, toolNames);
 			await live.session.prompt("first");
@@ -314,6 +320,101 @@ describe("tool roster changes against a warm prompt cache", () => {
 				expect(resumed.wireTools[0]).toEqual(BOTH);
 				expect(requestText(resumed, 0)).not.toContain(NOTICE_HEADER);
 				if (forkPromptCacheKey) expect(resumed.promptCacheKeys[0]).toBe(forkPromptCacheKey);
+			},
+		);
+
+		/**
+		 * A file session whose only head lies before a compaction: the compaction's fold rendered the same bytes, so
+		 * it wrote no new head. After the reopen the head is cold, and a reply after the compaction keeps the cache warm.
+		 */
+		async function coldHeadTranscript(dir: TempDir) {
+			const storage = new FileSessionStorage();
+			const transcript = await liveTranscript(
+				undefined,
+				SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true }),
+			);
+			const live = transcript.sessionManager;
+			const liveSession = sessions.find(session => session.sessionManager === live);
+			if (!liveSession) throw new Error("live session not found");
+			live.appendCompaction("summary", undefined, transcript.replyEntryId, 1000);
+			await liveSession.prompt("after the compaction");
+			const file = live.getSessionFile();
+			if (!file) throw new Error("live session has no file");
+			await liveSession.dispose();
+
+			const sessionManager = await SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true });
+			sessionManager.buildSessionContext();
+			const heads = sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "committed-head");
+			expect(heads.map(entry => isColdEntry(entry))).toEqual([true]);
+			return { transcript, sessionManager };
+		}
+
+		/** Every read of a cold record fails, as it does when the record is gone from the store or its bytes are damaged. */
+		function breakColdReads(fault: "missing" | "damaged"): void {
+			const fail = () => {
+				if (fault === "missing") throw new Error("A cold session entry's record is missing from its store.");
+				// What the store's parse throws for a record cut in the middle.
+				JSON.parse('{"type":"custom","customType":"committed-head","data":{"modelKey":"ope');
+				throw new Error("a damaged record parsed");
+			};
+			vi.spyOn(ColdEntryStore.prototype, "materialize").mockImplementation(fail);
+			vi.spyOn(ColdEntryStore.prototype, "parse").mockImplementation(fail);
+		}
+
+		// The resume reads the cold head back from the store and keeps its bytes.
+		it("restores a head that lies before a compaction, read back from the cold store", async () => {
+			using dir = TempDir.createSync("@omp-cold-head-resume-");
+			const { transcript, sessionManager } = await coldHeadTranscript(dir);
+			const resumed = await resume(sessionManager);
+			// A head built again now would read `tools:read,bash;changed`: only the restored head sends the old bytes.
+			resumed.changePromptInputs();
+			await roster(resumed);
+			// The resume read the head's record; the turns after it read it again from memory, not the store.
+			const reads = sessionManager.coldStoreStats().materializations;
+			await resumed.session.prompt("second");
+			await resumed.session.prompt("third");
+			expect(sessionManager.coldStoreStats().materializations).toBe(reads);
+			expect(resumed.systemPrompts).toEqual([transcript.systemPrompt, transcript.systemPrompt]);
+			expect(resumed.wireTools).toEqual([BOTH, BOTH]);
+			expect(requestText(resumed, 0)).not.toContain(NOTICE_HEADER);
+		});
+
+		// An unreadable head counts as absent: the session opens and builds its head anew, as without one.
+		it.each(["missing", "damaged"] as const)(
+			"opens a resume whose cold head cannot be read (record %s) and sends a head built anew",
+			async fault => {
+				using dir = TempDir.createSync("@omp-cold-head-loss-");
+				const { sessionManager } = await coldHeadTranscript(dir);
+				breakColdReads(fault);
+				const warn = vi.spyOn(logger, "warn");
+				const resumed = await resume(sessionManager);
+				resumed.changePromptInputs();
+				await roster(resumed);
+				await resumed.session.prompt("second");
+				await resumed.session.prompt("third");
+				expect(resumed.systemPrompts).toEqual([["tools:read,bash;changed"], ["tools:read,bash;changed"]]);
+				const reports = warn.mock.calls.filter(([message]) => String(message).includes("committed head could not"));
+				expect(reports).toHaveLength(1);
+			},
+		);
+
+		it.each(["missing", "damaged"] as const)(
+			"sends the next prompt after a model switch when the cold head cannot be read (record %s)",
+			async fault => {
+				using dir = TempDir.createSync("@omp-cold-head-loss-");
+				const { transcript, sessionManager } = await coldHeadTranscript(dir);
+				const resumed = await resume(sessionManager);
+				await resumed.session.prompt("second");
+				breakColdReads(fault);
+				// The second model has no head on the branch: its lookup reads the cold head to learn its model.
+				resumed.session.agent.setModel(SECOND_MODEL);
+				await resumed.session.prompt("on the second model");
+				resumed.session.agent.setModel(FIRST_MODEL);
+				await resumed.session.prompt("back on the first");
+				expect(resumed.systemPrompts).toHaveLength(3);
+				expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
 			},
 		);
 

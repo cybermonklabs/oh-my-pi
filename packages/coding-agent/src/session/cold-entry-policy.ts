@@ -23,6 +23,7 @@ import {
 	readableCompactionAt,
 } from "./session-context";
 import {
+	COMMITTED_HEAD_CUSTOM_TYPE,
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
 	type SessionEntry,
@@ -105,6 +106,9 @@ function coldKinds(): ColdKindTable {
 			[CONTEXT_NOTES_ENTRY_TYPE, GOES_COLD],
 			// Stored by builds that send a resumed session its last system prompt again; nothing here reads it.
 			["system-prompt", GOES_COLD],
+			// The system prompt and tools of each head a request sent, one more per compaction. A resume reads
+			// the newest one for its model, a record read back only when that one lies before the cut.
+			[COMMITTED_HEAD_CUSTOM_TYPE, GOES_COLD],
 		]),
 	};
 	return coldKindTable;
@@ -113,7 +117,7 @@ function coldKinds(): ColdKindTable {
 /**
  * What `entry`'s kind says about where it lies. A type the table does not name is kept whole: a selection a resume
  * restores (model of each role, thinking level, titles, labels), the state of an extension or a feature
- * (`committed-head`, `shake-delta-v1`), or a kind a newer build wrote, whose readers nobody here knows.
+ * (`shake-delta-v1`), or a kind a newer build wrote, whose readers nobody here knows.
  */
 export function coldKindOf(entry: SessionEntry): ColdKind {
 	const kinds = coldKinds();

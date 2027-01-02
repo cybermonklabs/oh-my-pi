@@ -486,15 +486,14 @@ describe("what the cut leaves whole", () => {
 				message("u0", null, user(`u0 ${BODY}`)),
 				entry("n1", "u0", { type: "from_a_newer_build", text: BODY }),
 				entry("n2", "n1", { type: "model_preset", preset: BODY }),
-				entry("n3", "n2", { type: "custom", customType: "committed-head", data: { systemPrompt: [BODY] } }),
-				entry("n4", "n3", { type: "custom", customType: "shake-delta-v1", data: { at: 1, ops: [], note: BODY } }),
+				entry("n4", "n2", { type: "custom", customType: "shake-delta-v1", data: { at: 1, ops: [], note: BODY } }),
 				message("k0", "n4", assistant(`k0 ${BODY}`)),
 				compaction("c1", "k0", "k0"),
 			]),
 		);
 		cleanups.push(() => manager.close());
 		manager.buildSessionContext();
-		expect(["u0", "n1", "n2", "n3", "n4"].filter(id => isColdEntry(entryOf(manager, id)))).toEqual(["u0"]);
+		expect(["u0", "n1", "n2", "n4"].filter(id => isColdEntry(entryOf(manager, id)))).toEqual(["u0"]);
 	});
 
 	// The walk that finds a rollover's request passes over the turn's async-result deliveries and peer
