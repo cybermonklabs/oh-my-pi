@@ -797,7 +797,7 @@ pub fn zsh_wait_errflag(
 /// `--` (`execbuiltin`, for a builtin without an option string).
 pub fn zsh_wait_operands(args: &[BString]) -> &[BString] {
 	match args.split_first() {
-		Some((first, rest)) if first.as_slice() == b"--" => rest,
+		Some((first, rest)) if first.starts_with(b"-") && first.len() > 1 && first.as_slice() != b"--" || first.as_slice() == b"--" => rest,
 		_ => args,
 	}
 }
