@@ -515,6 +515,35 @@ export type WireFrame = GuestFrame | HostFrame;
  */
 export const COLLAB_PROTO = 3;
 
+/**
+ * `T` with its keys `K` made optional: what a guard gives back when it can remove those keys. The keys are listed
+ * by name, so that they are optional also where `T` has an index signature.
+ */
+type WithOptional<T, K extends PropertyKey> = Omit<T, K> & { [P in K]?: P extends keyof T ? T[P] : unknown };
+
+/**
+ * The session header a guest keeps of the one a host sends: a `title` that is there but is no string is no title, and
+ * its `titleSource` goes with it. A host whose session loader did not check the title's type sends the one an older
+ * session file's header holds, such as a number.
+ */
+export function guestSessionHeader<T extends object>(header: T): WithOptional<T, "title" | "titleSource"> {
+	const title: unknown = (header as { title?: unknown } | null)?.title;
+	if (title === undefined || typeof title === "string") return header as WithOptional<T, "title" | "titleSource">;
+	const kept = { ...header } as Record<string, unknown>;
+	delete kept.title;
+	delete kept.titleSource;
+	return kept as WithOptional<T, "title" | "titleSource">;
+}
+
+/** The session state a guest keeps of the one a host sends: a `sessionName` that is no string is no name. */
+export function guestSessionState<T extends object>(state: T): WithOptional<T, "sessionName"> {
+	const name: unknown = (state as { sessionName?: unknown } | null)?.sessionName;
+	if (name === undefined || typeof name === "string") return state as WithOptional<T, "sessionName">;
+	const kept = { ...state } as Record<string, unknown>;
+	delete kept.sessionName;
+	return kept as WithOptional<T, "sessionName">;
+}
+
 /** Parameter key used for intent tracing (e.g. prompt explanation/reasoning) */
 export const INTENT_FIELD = "i";
 

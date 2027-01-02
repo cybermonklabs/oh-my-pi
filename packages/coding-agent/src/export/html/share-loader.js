@@ -88,7 +88,8 @@
         var data = await new Response(
           new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))
         ).json();
-        if (data && data.header && data.header.title) {
+        // A share made before this check can hold a header title that is no string (an older file's, shared as it was).
+        if (data && data.header && typeof data.header.title === 'string' && data.header.title) {
           document.title = data.header.title + ' — omp session';
         }
         return data;

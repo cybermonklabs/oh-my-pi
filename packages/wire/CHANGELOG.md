@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `guestSessionHeader` and `guestSessionState`, which give a guest the header and state a host sends without a `title` that is no string (its `titleSource` goes with it) or a `sessionName` that is no string. The fields they can remove are optional in the types they return.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
