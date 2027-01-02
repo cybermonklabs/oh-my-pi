@@ -2369,7 +2369,7 @@ pub fn store_func_attrs(
 ) {
 	let noted = vp.image.is_none() && store.relowered(&name);
 	store_record(root, store, vp, KeyBuf::Func(name.clone()), Some(rec));
-	if noted {
+	if false && noted {
 		store.note_relowered(&name);
 	}
 }
