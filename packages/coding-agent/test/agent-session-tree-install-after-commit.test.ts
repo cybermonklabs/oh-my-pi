@@ -8,7 +8,9 @@
  * instructions, as after a move that completes. A move that a hook runs inside another, awaited or not, leaves the
  * outer move its own summary work, and no summary work stays live once both moves have settled. A prompt submitted,
  * or a peer's message that arrives, after the leaf moved and before the move installed the branch's history
- * waits for that history and sends it.
+ * waits for that history and sends it. A retry asked for just before the move sends no request with the history of
+ * the branch the leaf left. When neither the move nor its adoption of the branch can read the branch's history, the
+ * leaf goes back to the branch it left, whose history a prompt that waited then sends.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -18,6 +20,7 @@ import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secret
 import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { createTestSession, type TestSessionContext, userMsg } from "./utilities";
 
 const FAULT = "STEP-AFTER-THE-COMMIT-FAILED";
@@ -663,17 +666,101 @@ async function promptWhenTheMoveCannotReadTheBranch() {
 		});
 		const navigated = outcomeOf(session.navigateTree(keptReply).then(() => "resolved"));
 		await load.entered;
+		const requestsBefore = backend.calls.length;
 		const prompted = outcomeOf(session.prompt(NEXT).then(() => "sent"));
 		load.release();
 		const moved = await navigated;
 		const prompt = await prompted;
 		vi.restoreAllMocks();
 		await session.waitForIdle();
+		const request = backend.calls[requestsBefore];
+		// The prompts each text holds, in order.
+		const prompts = (texts: string[]) => texts.flatMap(text => [KEPT, LEFT, NEXT].filter(p => text.includes(p)));
+		const branch = sessionManager.getBranchView().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		return {
 			navigated: moved,
-			leafOnTheBranchMovedTo: sessionManager.getLeafId() === keptReply,
 			prompt,
-			nextSent: backend.calls.some(call => said(call.context.messages).some(text => text.includes(NEXT))),
+			promptsOnTheBranch: prompts(said(branch)),
+			promptsTheRequestSends: prompts(request ? said(request.context.messages) : []),
+		};
+	} finally {
+		vi.restoreAllMocks();
+		await ctx.cleanup();
+	}
+}
+
+/**
+ * A first turn, then a second whose reply fails, then a Retry asked for just before a move back to the first turn's
+ * reply whose load of the secrets that branch references is held open. With `preparing` set, the Retry is still
+ * preparing (reading and editing the history it runs again) when the move starts, until the move has had time to
+ * reach that load. The load is then released, and the requests that follow are read.
+ */
+async function retryJustBeforeMove(preparing: boolean) {
+	let answered = 0;
+	let failReply = false;
+	let requested: PromiseWithResolvers<void> | undefined;
+	const ctx = await createTestSession({
+		inMemory: true,
+		reply: () => {
+			requested?.resolve();
+			if (failReply) {
+				failReply = false;
+				return { stopReason: "error", errorMessage: "The model refused to answer." };
+			}
+			return { content: [`scripted reply ${++answered}`], usage: { input: 100, output: 10 } };
+		},
+	});
+	try {
+		const { session, sessionManager, backend } = ctx;
+		session.setAutoRetryEnabled(false);
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		const keptReply = sessionManager.getLeafId();
+		if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
+		failReply = true;
+		await outcomeOf(session.prompt(LEFT));
+		await session.waitForIdle();
+		const lastMessage = session.messages.at(-1);
+		const leftTurnFailed = lastMessage?.role === "assistant" && lastMessage.stopReason === "error";
+		const preparation = Promise.withResolvers<void>();
+		if (preparing) {
+			const retry = TurnRecovery.prototype.retry;
+			spyOn(TurnRecovery.prototype, "retry").mockImplementation(async function (
+				this: TurnRecovery,
+				...args: Parameters<TurnRecovery["retry"]>
+			) {
+				await preparation.promise;
+				return retry.apply(this, args);
+			});
+		}
+		const requestsBefore = backend.calls.length;
+		const turnRequested = (requested = Promise.withResolvers<void>());
+		const retried = outcomeOf(session.retry());
+		const load = holdSecretsLoads();
+		const navigated = outcomeOf(session.navigateTree(keptReply).then(() => "resolved"));
+		if (preparing) {
+			await Bun.sleep(50);
+			preparation.resolve();
+		}
+		await load.entered;
+		// The retry's turn starts on a real one-millisecond timer: a request it would send while the load is held is
+		// ruled out only by waiting past it.
+		const startedWhileLoading = await Promise.race([
+			turnRequested.promise.then(() => true),
+			Bun.sleep(250).then(() => false),
+		]);
+		load.release();
+		const moved = await navigated;
+		vi.restoreAllMocks();
+		const retry = await retried;
+		await session.waitForIdle();
+		const sent = backend.calls.slice(requestsBefore).map(call => said(call.context.messages));
+		return {
+			leftTurnFailed,
+			retried: retry,
+			navigated: moved,
+			startedWhileLoading,
+			requestSendsLeftTurn: sent.some(texts => texts.some(text => text.includes(LEFT))),
 		};
 	} finally {
 		vi.restoreAllMocks();
@@ -844,6 +931,23 @@ describe("a retry asked for while a /tree move loads the secrets of the branch i
 	});
 });
 
+describe("a retry asked for just before a /tree move", () => {
+	it.each([
+		["has prepared its turn when the move starts", false],
+		["is still preparing its turn when the move starts", true],
+	] as const)("sends no request with the history the leaf left, when it %s", async (_label, preparing) => {
+		// If `startedWhileLoading` is true and a request sends the left turn, the retry's turn ran on the conversation
+		// of the branch the leaf left, after the move had moved the leaf.
+		expect(await retryJustBeforeMove(preparing)).toEqual({
+			leftTurnFailed: true,
+			retried: true,
+			navigated: "resolved",
+			startedWhileLoading: false,
+			requestSendsLeftTurn: false,
+		});
+	});
+});
+
 describe("a peer's message that arrives during a /tree move beside a follow-up whose drain failed", () => {
 	it(
 		"starts its turn once the move installed the branch's history",
@@ -865,12 +969,14 @@ describe("a peer's message that arrives during a /tree move beside a follow-up w
 });
 
 describe("a prompt submitted while a /tree move loads the secrets of a branch whose history it then cannot read", () => {
-	it("is refused rather than sent with the history of the branch the leaf left", async () => {
+	it("is sent with the history of the branch the leaf left, to which the leaf goes back", async () => {
+		// If `promptsOnTheBranch` lacks the left turn while the request sends it, the prompt went out with the history
+		// of a branch the leaf is not on.
 		expect(await promptWhenTheMoveCannotReadTheBranch()).toEqual({
 			navigated: FAULT,
-			leafOnTheBranchMovedTo: true,
-			prompt: "The conversation of the branch /tree moved to could not be read, so this input was not sent.",
-			nextSent: false,
+			prompt: "sent",
+			promptsOnTheBranch: [KEPT, LEFT, NEXT],
+			promptsTheRequestSends: [KEPT, LEFT, NEXT],
 		});
 	});
 });

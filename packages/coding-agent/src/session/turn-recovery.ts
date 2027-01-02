@@ -5941,11 +5941,15 @@ export class TurnRecovery {
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
 	 *
+	 * The continuation is bound to the prompt generation the retry read the history in: a change that replaces that
+	 * history since (a /tree move, an abort) skips it.
+	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
+		const generation = this.#host.promptGeneration();
 		const replayTools = options?.replayTools !== false;
 		if (!prunedTerminalFailure) {
 			const decision = this.#retryDecision(replayTools);
@@ -5964,7 +5968,7 @@ export class TurnRecovery {
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, generation });
 
 		return true;
 	}

@@ -2582,6 +2582,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * follow-ups and peers' wakes wait for it.
 	 */
 	readonly #treeMoveInputHolds = new Set<PromiseWithResolvers<void>>();
+	/** A manual retry's preparation (reading and editing the history it runs again): a /tree move waits for it. */
+	readonly #retryPreparations = new Set<Promise<boolean>>();
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
 	readonly #independentMoveWriter = new ProjectMoveWriter();
@@ -23240,7 +23242,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
 		// A retry reads and edits the history it runs again: like a prompt, it waits for the history input waits for.
 		while (this.#inputBlocked) await this.#inputBlocked;
-		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
+		// A /tree move waits for the preparation before it commits, so the history the retry read and edited is the
+		// one its continuation runs on, or the move's new prompt generation skips that continuation.
+		const preparation = this.#recovery.retry(this.#prunedTerminalFailure, options);
+		this.#retryPreparations.add(preparation);
+		let didRetry: boolean;
+		try {
+			didRetry = await preparation;
+		} finally {
+			this.#retryPreparations.delete(preparation);
+		}
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
 		if (didRetry) this.#advisors.autoResumeSuppressed = false;
@@ -25730,7 +25741,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let branchTransitioned = false;
 		const sorted = await this.#sortQueuedResults(leaf === null ? [] : this.sessionManager.getBranch(leaf));
 		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, branchTransitioned) };
-		// The sort may wait for the store: a run admitted meanwhile refuses the move here too, and nothing has moved.
+		// A retry that read the history before this move holds input finishes preparing first, so its continuation is
+		// bound to the prompt generation this move ends below.
+		while (this.#retryPreparations.size > 0) await Promise.allSettled([...this.#retryPreparations]);
+		// The sort and that wait may wait for the store: a run admitted meanwhile refuses the move here too, and nothing
+		// has moved.
 		if (options.keepIf?.()) return { cancelled: true };
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
 
@@ -25749,9 +25764,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and a resume would restore the model the branch last recorded.
 		// The newest model change of the branch left behind, read before anything below writes to the session.
 		const modelChoice = this.sessionManager.getLastModelChange();
-		// The leaf this navigation leaves, read after the awaited hooks, during which a shell result can move it.
+		// The leaf this navigation leaves, read after the awaited hooks, during which a shell result can move it, and the
+		// state of that branch a move drops, which a move that cannot install the branch it moved to gives back.
 		const leafAtCommit = this.sessionManager.getLeafId();
+		const leftState = { prunedTerminalFailure: this.#prunedTerminalFailure, inputUnsent: this.#inputUnsent };
 		let branchAdopted = false;
+		// Set once the move has installed the conversation of the branch it moved to.
+		let conversationInstalled = false;
 		// Set once the move has tried to load the secrets the branch references, as one that failed has too.
 		let secretsLoadAttempted = false;
 		// New input waits from here, before the first leaf move, until the session runs on the branch the leaf is on
@@ -25760,8 +25779,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// left. Background deliveries already wait for the session transition this move runs in. Shell results still
 		// record meanwhile.
 		const inputHold = Promise.withResolvers<void>();
-		// Refused input is the waiters' to handle; a hold nobody waited for is refused unheard.
-		inputHold.promise.catch(() => {});
 		this.#treeMoveInputHolds.add(inputHold);
 		this.#queueDrainPauseDepth++;
 		const releaseInput = (): void => {
@@ -25773,24 +25790,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resumeStrandedIrcAsides();
 			}
 		};
-		// When the adoption below cannot install the branch's conversation either, the leaf is on a branch whose
-		// conversation is not live: input that waited is refused rather than sent with the branch the leaf left, and
-		// queued follow-ups and peers' records are not started on it; they wait for the next turn.
-		const refuseInput = (error: unknown): void => {
-			if (!this.#treeMoveInputHolds.delete(inputHold)) return;
-			inputHold.reject(
-				new Error("The conversation of the branch /tree moved to could not be read, so this input was not sent.", {
-					cause: error,
-				}),
-			);
-			this.#queueDrainPauseDepth--;
-		};
 		using _inputHold = { [Symbol.dispose]: releaseInput };
+		// When neither the move nor the adoption below installed the conversation of the branch the leaf moved to, the
+		// leaf goes back to the branch whose conversation is still live before input is let go, so every request sends
+		// the branch the leaf is on, and the move ends as one that failed before the leaf moved.
 		await using _adoptsBranch = {
 			[Symbol.asyncDispose]: async () => {
 				if (branchAdopted || this.sessionManager.getLeafId() === leafAtCommit) return;
-				const conversationLeft = await this.#adoptBranchAfterFailedStep(modelChoice, !secretsLoadAttempted);
-				if (conversationLeft) refuseInput(conversationLeft.error);
+				const adopted = await this.#adoptBranchAfterFailedStep(modelChoice, !secretsLoadAttempted);
+				if (adopted || conversationInstalled) return;
+				if (this.#returnToLeafLeft(leafAtCommit, leftState)) branchTransitioned = false;
 			},
 		};
 
@@ -25906,6 +25915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.resetAnnouncedMounts();
 		if (this.#resetWindowDepth > 0) this.#sessionGeneration = ++this.#sessionGenerationSequence;
 		this.replaceMessagesFromSessionContext(displayContext.messages);
+		conversationInstalled = true;
 		this.#restartHeads();
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });
@@ -25965,33 +25975,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * After a step of {@link navigateTree} failed once the leaf had moved: make the session run on the branch the leaf
-	 * is on, as the navigation's own steps do, each on its own so one that fails leaves the others done. The left
-	 * branch's terminal failure and unsent input are dropped first. The live preset and `modelChoice`, the newest model
-	 * change of the branch left behind, are then recorded on the branch, before its context is built, as a move that
-	 * completes records them: a resume restores them. When `loadSecrets` is set (the failed step came before the
-	 * navigation's own load), the secrets the branch references are loaded next, as the navigation loads them, and
-	 * before the context is built, so a result recorded on the branch during the load is in it; a load that fails is
-	 * logged. From the context build on, nothing awaits. When recording the eval-state snapshot the rebuild appends
-	 * fails, the branch's own messages replace the left branch's as any rebuild replaces them, so a run that goes on
-	 * without a prompt still restores the active modes' instructions, and the next rebuild appends the snapshot again.
-	 * When the branch's context cannot be built (the step the navigation itself can fail at), the conversation and the
-	 * state built from it are not replaced and the failure is logged. The navigation rejects with its own failure in
-	 * every case. Returns the failure that left the left branch's conversation live (its context could not be built,
-	 * or the branch's could not be installed), or undefined once the branch's conversation is live.
+	 * is on, as the navigation's own steps do, the steps after the conversation each on its own so one that fails leaves
+	 * the others done. The left branch's terminal failure and unsent input are dropped first. The live preset and
+	 * `modelChoice`, the newest model change of the branch left behind, are then recorded on the branch, before its
+	 * context is built, as a move that completes records them: a resume restores them. When `loadSecrets` is set (the
+	 * failed step came before the navigation's own load), the secrets the branch references are loaded next, as the
+	 * navigation loads them, and before the context is built, so a result recorded on the branch during the load is in
+	 * it; a load that fails is logged. From the context build on, nothing awaits. When recording the eval-state
+	 * snapshot the rebuild appends fails, the branch's own messages replace the left branch's as any rebuild replaces
+	 * them, so a run that goes on without a prompt still restores the active modes' instructions, and the next rebuild
+	 * appends the snapshot again.
+	 * When the branch's context cannot be built (the step the navigation itself can fail at), or its conversation
+	 * cannot be installed, the failure is logged, nothing else is adopted, and it returns false: unless the navigation
+	 * installed that conversation itself, it then moves the leaf back to the branch it left, whose conversation is
+	 * still live ({@link #returnToLeafLeft}). It returns true once the branch's conversation is live. The navigation
+	 * rejects with its own failure in every case.
 	 */
 	async #adoptBranchAfterFailedStep(
 		modelChoice: ModelChangeEntry | undefined,
 		loadSecrets: boolean,
-	): Promise<{ error: unknown } | undefined> {
+	): Promise<boolean> {
 		this.#prunedTerminalFailure = undefined;
 		this.#inputUnsent = false;
-		const attempt = (step: string, run: () => void): { error: unknown } | undefined => {
+		const attempt = (step: string, run: () => void): boolean => {
 			try {
 				run();
-				return undefined;
+				return true;
 			} catch (error) {
 				logger.warn("Adopting the branch /tree moved to failed at one step", { step, error: String(error) });
-				return { error };
+				return false;
 			}
 		};
 		attempt("preset record", () => this.#recordModelPreset());
@@ -26020,22 +26032,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("Building the context of the branch /tree moved to failed; the conversation was not replaced", {
 				error: String(error),
 			});
-			return { error };
+			return false;
 		}
+		const installed = attempt("conversation", () => {
+			this.#tools.resetAnnouncedMounts();
+			if (this.#resetWindowDepth > 0) this.#sessionGeneration = ++this.#sessionGenerationSequence;
+			try {
+				this.replaceMessagesFromSessionContext(this.#withEvalStateContext(context).messages);
+			} catch (error) {
+				logger.warn("Recording the eval state of the branch /tree moved to failed", { error: String(error) });
+				this.#replaceHistory(context.messages);
+			}
+		});
+		if (!installed) return false;
 		const steps: [string, () => void][] = [
-			[
-				"conversation",
-				() => {
-					this.#tools.resetAnnouncedMounts();
-					if (this.#resetWindowDepth > 0) this.#sessionGeneration = ++this.#sessionGenerationSequence;
-					try {
-						this.replaceMessagesFromSessionContext(this.#withEvalStateContext(context).messages);
-					} catch (error) {
-						logger.warn("Recording the eval state of the branch /tree moved to failed", { error: String(error) });
-						this.#replaceHistory(context.messages);
-					}
-				},
-			],
 			["heads", () => this.#restartHeads()],
 			["checkpoint rewind state", () => this.#rehydrateCheckpointRewindState()],
 			["advisors", () => this.#advisors.resetSessionState({ preserveCost: true })],
@@ -26044,12 +26054,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			["plan reference", () => this.#syncPlanReferenceToBranch()],
 			["provider sessions", () => this.#closeCodexProviderSessionsForHistoryRewrite()],
 		];
-		let conversationLeft: { error: unknown } | undefined;
-		for (const [step, run] of steps) {
-			const failed = attempt(step, run);
-			if (step === "conversation") conversationLeft = failed;
+		for (const [step, run] of steps) attempt(step, run);
+		return true;
+	}
+
+	/**
+	 * After a /tree move, and its adoption of the branch it moved to, could not install that branch's conversation: the
+	 * leaf goes back to `leafId`, the leaf of the branch whose conversation is still live, with the state of that branch
+	 * the move dropped (`left`), so the leaf and every request agree again. The shell writers are handed back once the
+	 * leaf is back, as the move handed them over. Moving the leaf writes nothing to the session; a failure is logged.
+	 * Returns whether the leaf went back.
+	 */
+	#returnToLeafLeft(
+		leafId: string | null,
+		left: { prunedTerminalFailure: AssistantMessage | undefined; inputUnsent: boolean },
+	): boolean {
+		try {
+			const bashTransition = this.#bash.beginSessionTransition();
+			try {
+				if (leafId === null) this.sessionManager.resetLeaf();
+				else this.sessionManager.branch(leafId);
+			} finally {
+				const moved = this.sessionManager.getLeafId() === leafId;
+				if (moved) this.#bash.markSessionTransition(bashTransition);
+				this.#bash.finishSessionTransition(bashTransition, moved);
+			}
+		} catch (error) {
+			logger.error("Moving the leaf back to the branch /tree left failed", { error: String(error) });
 		}
-		return conversationLeft;
+		if (this.sessionManager.getLeafId() !== leafId) return false;
+		this.#prunedTerminalFailure = left.prunedTerminalFailure;
+		this.#inputUnsent = left.inputUnsent;
+		return true;
 	}
 
 	/**
