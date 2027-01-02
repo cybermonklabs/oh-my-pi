@@ -750,7 +750,8 @@ pub fn pipeline_started(k: &mut Kernel, job: Vpid, stages: &[(Vpid, bool)]) {
 /// of its background jobs reaches the job table all the same.
 pub fn ext_event(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, ev: ProcEvent) -> Option<Flow> {
 	if k.jobctl.pgrp.is_none() {
-		if vp.parent.is_some()
+		if false
+			&& vp.parent.is_some()
 			&& vp.mode.dialect() == Dialect::Zsh
 			&& matches!(ev, ProcEvent::Stopped(_) | ProcEvent::Continued)
 		{
