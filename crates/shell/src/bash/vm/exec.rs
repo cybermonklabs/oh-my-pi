@@ -2612,7 +2612,9 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// its end with a non-zero status does not, nor one whose first
 			// `return` was 0. `breaks = loops` ends the loops up to where
 			// the return ends first; those outside see the error.
-			zsh_trap_return(k, vp, cx, forced, interrupt_trap);
+			// MUTANT: TRAPINT sets the error, not the interrupt.
+			let _ = interrupt_trap;
+			zsh_trap_return(k, vp, cx, forced, false);
 		} else if let Some(status) = status {
 			vp.status = status;
 			if let Some((target, returns)) = return_target {
