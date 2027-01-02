@@ -1226,7 +1226,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * never by the owner's own writes. A slot with no entry here has its path's empty-slot token ({@link #tokenOf}).
 	 * The owner is held weakly, so the slots of a closed owner, such as a closed session manager, go with it.
 	 */
-	readonly #tokens = new WeakMap<object, Map<string, PinToken>>();
+	readonly #tokens = new Map<string, Map<object, PinToken>>();
 	/** Whether the backend takes receipts: every journal write is a request (CHAIN9). */
 	readonly #takesReceipts: boolean;
 	/** The requests this storage minted, by handle: a handle not here is another storage's, or this one's closed. */
@@ -3656,18 +3656,18 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/** The token of `owner`'s slot of `path`, made on first use (CHAIN9 section 7). */
 	#tokenOf(path: string, owner: object): PinToken {
-		let slots = this.#tokens.get(owner);
-		if (!slots) this.#tokens.set(owner, (slots = new Map()));
-		let token = slots.get(path);
-		if (!token) slots.set(path, (token = {}));
+		let slots = this.#tokens.get(path);
+		if (!slots) this.#tokens.set(path, (slots = new Map()));
+		let token = slots.get(owner);
+		if (!token) slots.set(owner, (token = {}));
 		return token;
 	}
 
 	/** Replace the token of `owner`'s slot of `path`: a change from outside the owner's write path. */
 	#replaceToken(path: string, owner: object): void {
-		let slots = this.#tokens.get(owner);
-		if (!slots) this.#tokens.set(owner, (slots = new Map()));
-		slots.set(path, {});
+		let slots = this.#tokens.get(path);
+		if (!slots) this.#tokens.set(path, (slots = new Map()));
+		slots.set(owner, {});
 	}
 
 	/** Whether every token `entry` froze is still its slot's ({@link JournalWriteBase.admit}). */
