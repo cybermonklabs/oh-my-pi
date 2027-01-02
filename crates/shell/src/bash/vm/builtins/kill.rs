@@ -190,6 +190,14 @@ pub(super) fn target(
 			Some(posix) => super::zsh_jobs::getjob(ctx, arg, posix).ok_or(TargetError::Reported)?,
 			None => super::jobs::spec(ctx, arg).map_err(|_| TargetError::NoSuchJob)?,
 		};
+		// zsh `killjb` of a slot with no processes (a running pipeline's, a
+		// free one a fork's `%+` still names) signals nothing and succeeds.
+		if zsh.is_some() {
+			let jobbing = crate::bash::vm::zsh::jobslots::jobbing(ctx.k, ctx.cx.store, ctx.vp);
+			if !crate::bash::vm::zsh::jobslots::has_processes(ctx.vp, number, jobbing) {
+				return Ok(None);
+			}
+		}
 		let job = ctx.vp.jobs.get_mut(number).ok_or(TargetError::NoSuchJob)?;
 		// bash `kill_pid`: the job's state is news again (`jobs -n` lists
 		// it).

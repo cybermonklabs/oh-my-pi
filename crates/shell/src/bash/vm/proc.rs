@@ -551,9 +551,21 @@ pub struct VprocZsh {
 	pub last_math:          Option<LastMath>,
 	/// Files of `=(…)` substitutions: `(frame depth, path)` as
 	/// [`Vproc::procsubs`]; removed when the command is over (zsh's job
-	/// `filelist`). A subshell starts without.
+	/// `filelist`). A subshell starts without. The depth of one a simple
+	/// command's own redirection made carries [`TEMPFILE_REDIR`].
 	#[serde(default)]
 	pub tempfiles:          Vec<(u32, BString)>,
+	/// The recorded numbers of the job table slots the running pipelines
+	/// hold ([`crate::bash::vm::zsh::jobslots`]): kept from when a job left
+	/// the table or finished while they ran, until their frame ends or its
+	/// list moves past them.
+	#[serde(default)]
+	pub job_slots:          Vec<crate::bash::vm::zsh::jobslots::SlotPin>,
+	/// What a fork keeps of its shell's slots (zsh `entersubsh`): it holds
+	/// slot 1 itself, and the shell's outermost running pipeline is its
+	/// `list_pipe_job`. `None` in the shell itself.
+	#[serde(default)]
+	pub job_fork:           Option<crate::bash::vm::zsh::jobslots::ForkSlots>,
 	/// The code (and line) of a glob's shell-code qualifier to run above
 	/// the op that returned [`Flow::Call`](super::exec::Flow::Call) for it
 	/// (zsh `qualsheval`); pushed by the run loop, which drops it when the
@@ -582,6 +594,17 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// The status of the last job that ended (zsh `lastval2`, which
+	/// `update_job` sets to the status of the job's last process): `wait`
+	/// on a fork's own slot 1 returns it. A fork starts with its shell's
+	/// ([`crate::bash::vm::zsh::jobslots::job_ended`]).
+	#[serde(default)]
+	pub lastval2:           i32,
+	/// The background jobs `time` timed as it started them (`time coproc
+	/// cmd`: zsh's job `STAT_TIMED`), each with when it started: the report
+	/// comes as the job ends.
+	#[serde(default)]
+	pub timed_jobs:         Vec<(Vpid, TimeMark)>,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -604,6 +627,8 @@ impl VprocZsh {
 			&& self.context.is_empty()
 			&& self.first_context.is_none()
 			&& self.tempfiles.is_empty()
+			&& self.job_slots.is_empty()
+			&& self.job_fork.is_none()
 			&& self.ptys.is_empty()
 			&& self.ctty.0.is_none()
 			&& self.curses.is_none()
@@ -615,6 +640,8 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.lastval2 == 0
+			&& self.timed_jobs.is_empty()
 	}
 }
 
@@ -886,6 +913,12 @@ impl JobList {
 	pub fn push(&mut self, job: Job) {
 		self.note(self.jobs.len());
 		self.jobs.push(job);
+	}
+
+	/// Add `job` at `index`: it and the jobs after it changed.
+	pub fn insert(&mut self, index: usize, job: Job) {
+		self.note(index);
+		self.jobs.insert(index, job);
 	}
 
 	/// Remove the job at `index`.
@@ -1178,18 +1211,16 @@ impl JobTable {
 		})
 	}
 
-	/// Add a background job (bash `stop_pipeline` for an async list): it
-	/// takes the next number ([`Self::next_number`]) and becomes current as
-	/// `reset_current` decides. Returns its number.
-	pub fn add(&mut self, id: JobId, vpid: Vpid, text: BString, control: bool, wd: BString) -> u32 {
-		let number = self.next_number();
-		self.list.push(Job {
+	/// A running background job of this shell's own, `%number`, vproc
+	/// `vpid`, started in `wd`.
+	fn own_job(id: JobId, number: u32, vpid: Vpid, text: BString, wd: BString) -> Job {
+		Job {
 			id,
 			number,
 			vpid,
 			text,
 			state: JobState::Running,
-			control,
+			control: false,
 			notified: false,
 			nohup: false,
 			origin: JobOrigin::Own,
@@ -1200,9 +1231,47 @@ impl JobTable {
 			foreground: false,
 			unreaped: false,
 			held_kill: false,
-		});
+		}
+	}
+
+	/// Add a background job (bash `stop_pipeline` for an async list): it
+	/// takes the next number ([`Self::next_number`]) and becomes current as
+	/// `reset_current` decides. Returns its number.
+	pub fn add(&mut self, id: JobId, vpid: Vpid, text: BString, control: bool, wd: BString) -> u32 {
+		let number = self.next_number();
+		self
+			.list
+			.push(Job { control, ..Self::own_job(id, number, vpid, text, wd) });
 		self.reset_current();
 		number
+	}
+
+	/// Add a job as zsh numbers it (`initjob`): `%number`, the slot the
+	/// caller found free, in number order after the jobs copied from the
+	/// parent shell. An entry that still has the number (a finished job zsh
+	/// has deleted) leaves the table and is returned. The current and
+	/// previous jobs are the caller's to set (zsh `spawnjob`).
+	pub fn add_numbered(
+		&mut self,
+		number: u32,
+		id: JobId,
+		vpid: Vpid,
+		text: BString,
+		control: bool,
+		wd: BString,
+	) -> Option<Job> {
+		let old = self
+			.newest(|j| j.number == number && j.origin != JobOrigin::Parent)
+			.map(|i| self.list.remove(i));
+		let at = self
+			.list
+			.iter()
+			.position(|j| j.origin != JobOrigin::Parent && j.number > number)
+			.unwrap_or(self.list.len());
+		self
+			.list
+			.insert(at, Job { control, ..Self::own_job(id, number, vpid, text, wd) });
+		old
 	}
 
 	/// Add the job of a command the shell forked and waits for (bash
@@ -1220,22 +1289,9 @@ impl JobTable {
 	) -> u32 {
 		let number = self.next_number();
 		self.list.push(Job {
-			id,
-			number,
-			vpid,
-			text,
-			state: JobState::Running,
-			control: false,
-			notified: false,
-			nohup: false,
-			origin: JobOrigin::Own,
-			wd,
-			os_pid: None,
-			signal: None,
 			procs: procs.map(Box::new),
 			foreground: true,
-			unreaped: false,
-			held_kill: false,
+			..Self::own_job(id, number, vpid, text, wd)
 		});
 		number
 	}
@@ -1874,15 +1930,19 @@ impl Vproc {
 	/// `( … )`'s, in its forked child, so a trap set off there waits for
 	/// that child; this shell expands a simple command's redirections before
 	/// its name resolves, so it holds a trap from them back whatever the
-	/// name runs.
+	/// name runs. zsh runs a trap while the last stage of a pipeline it runs
+	/// itself goes on (the handler's `dotrap`, no `queue_signals` there): the
+	/// forked stages before it are no wait.
 	pub fn waiting_foreground(&self) -> bool {
+		let zsh = self.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		self
 			.frames
 			.last()
 			.is_some_and(super::exec::redirected_subshell_starts)
 			|| self.frames.iter().enumerate().any(|(i, frame)| {
 				frame.scratch.as_ref().is_some_and(|scratch| {
-					!scratch.children.is_empty()
+					(!scratch.children.is_empty()
+						&& !(zsh && scratch.inline() == Some(InlineStage::Running)))
 						|| match scratch.sub {
 							Some(PendingSub::NoFork { .. }) => {
 								!self
@@ -2218,6 +2278,11 @@ pub struct ParseSnapshot {
 	pub aliases:  Option<super::builtins::Aliases>,
 }
 
+/// The bit of a [`VprocZsh::tempfiles`] depth that marks a file a simple
+/// command's own redirection made: zsh expands those after it decides
+/// whether to fork the command ([`super::killed::zsh_replaced`]).
+pub const TEMPFILE_REDIR: u32 = 1 << 31;
+
 /// Source of a [`FrameKind::Script`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptKind {
@@ -2527,6 +2592,10 @@ pub struct TimeMark {
 	/// The vproc's [`OwnTraps::reset_pending`] when the `time` started: a
 	/// jump out reports it only while that is unchanged.
 	pub reset_traps: bool,
+	/// zsh: the shell forked a process for the simple command `time` timed,
+	/// or for the last stage of the pipeline it timed, which the shell runs
+	/// itself (an external or a command not found; `exec::zsh_time_fork`).
+	pub forked:      bool,
 }
 
 /// An fd slot saved by a redirection, restored when it ends.
@@ -2807,6 +2876,8 @@ impl Scratch {
 			pipeline.inline = None;
 			pipeline.procs.list.clear();
 			pipeline.procs.pipefail = false;
+			pipeline.last = None;
+			pipeline.held.clear();
 		}
 	}
 
@@ -2878,6 +2949,16 @@ pub struct PipelineWait {
 	/// for the pipeline that is a background job's command (that job's,
 	/// [`Job::procs`]).
 	pub procs:  JobProcs,
+	/// zsh: how the process the last stage forked for its own command (a
+	/// program, a `( … )`) ended, the last process of the pipeline's job
+	/// (`execcmd`'s `addproc`): the job's status once every process of it
+	/// ended ([`crate::bash::vm::zsh::jobslots::child_reaped`]).
+	pub last:   Option<i32>,
+	/// zsh: the read ends of the pipes into its forked stages after the
+	/// first, which the shell holds until its last stage ran (`addfilelist`,
+	/// closed as `zwaitjob` starts: `pipecleanfilelist`). A stage's writer
+	/// gets no `SIGPIPE` before then, though its reader ended.
+	pub held:   Vec<FdRef>,
 }
 
 /// The I/O progress of an op: redirections, the fds they saved, file
@@ -3548,11 +3629,13 @@ pub enum Awaited {
 	},
 	/// A pushed frame (function, `eval`, `source`) to return.
 	Frame,
-	/// Background children (`wait id …`); the status is the last one's.
-	/// Without `force` (`wait -f`) a job that stops ends the wait (status
-	/// 128 + the stop signal), as in bash with job control.
+	/// Background children (`wait id …`); the status is the last one's, or
+	/// as `end` has it. Without `force` (`wait -f`) a job that stops ends the
+	/// wait (status 128 + the stop signal), as in bash with job control.
 	Jobs {
 		force: bool,
+		#[serde(default)]
+		end:   WaitEnd,
 	},
 	/// Every background child (`wait` without operands); the status is 0.
 	AllJobs {
@@ -3568,6 +3651,21 @@ pub enum Awaited {
 	AnyJob {
 		waited: Option<u32>,
 	},
+}
+
+/// How zsh's `wait id …` ends ([`Awaited::Jobs`]): `bin_fg` takes its
+/// operands in turn, so the last one it took sets the status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitEnd {
+	/// The last child's status (bash; zsh for a last `PID`).
+	#[default]
+	Last,
+	/// zsh, a job spec last: `lastval2` once the jobs are waited for
+	/// ([`crate::bash::vm::zsh::jobslots::lastval2`]).
+	Lastval2,
+	/// zsh: a job spec that named no job ended the operands, after the
+	/// jobs before it were waited for: 127.
+	Failed,
 }
 
 /// Transient handles; never serialized.

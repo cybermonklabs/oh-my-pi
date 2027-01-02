@@ -1311,7 +1311,11 @@ impl Reader {
 				return None;
 			}
 		}
-		if jobctl::check_before_exit(k, cx, vp) {
+		if let Some(msg) = jobctl::check_before_exit(k, cx, vp) {
+			// zsh's `checkjobs` message is a `zerr` (bash's is written).
+			if zsh {
+				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage { msg: msg.into() });
+			}
 			return None;
 		}
 		// zsh `zexit`: `.zlogout` here; `zshexit` runs where the shell's

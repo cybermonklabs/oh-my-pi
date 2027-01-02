@@ -324,8 +324,7 @@ fn kill_takes_in_the_exits_first() {
 
 // Failure mode: zsh's `jobs` lists the held job running (zsh 5.9 without
 // job control forgets a finished job: nothing), and zsh's `kill %1`
-// signals it (zsh 5.9 finds no such job, status 1; obash words it as the
-// failed signal).
+// signals it (zsh 5.9 finds no such job, status 1).
 #[test]
 fn zsh_jobs_and_kill_take_in_the_exits_first() {
 	let world = World::new();
@@ -335,7 +334,7 @@ fn zsh_jobs_and_kill_take_in_the_exits_first() {
 	let world = World::new();
 	let (out, err, _) = run(&world, "/x/held & p=$!; /x/release; kill %1; echo \"st=$?\"", true);
 	assert_eq!(out, "st=1\n");
-	assert_eq!(err, "zsh:kill:1: kill %1 failed: no such process\n");
+	assert_eq!(err, "zsh:kill:1: %1: no such job\n");
 	assert!(world.got(FIRST).is_empty(), "the held job ended before `kill %1`");
 }
 

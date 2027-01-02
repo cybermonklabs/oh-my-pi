@@ -233,6 +233,83 @@ fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 	}
 }
 
+/// zsh `par_sublist`'s `cmplx` of pipeline `p`: whether zsh runs it as a
+/// job (`execpline`, whose `waitjobs` sets `$pipestatus`) rather than by
+/// `execsimple` (`WC_SUBLIST_SIMPLE`, `$pipestatus` as it was). A `!`,
+/// `time` or `|` makes one complex, as does a command that is
+/// ([`zsh_complex_command`]).
+fn zsh_complex_pipeline(p: st::Pipeline<'_>) -> bool {
+	let stages = p.stages();
+	p.bang() || p.time().is_some() || stages.len() != 1 || stages.iter().any(zsh_complex_command)
+}
+
+/// zsh `par_cmd`'s `cmplx` of `cmd`: a redirection, a word (a command to
+/// run, `typeset` among them), `nocorrect`, an array assignment, a process
+/// substitution in an assignment's value, a `( … )`, `select` or
+/// `coproc`, an anonymous function's argument, redirections on a function
+/// definition, or a complex list inside. `[[ … ]]`, `(( … ))` and a
+/// function definition are not.
+fn zsh_complex_command(cmd: st::Command<'_>) -> bool {
+	use st::CommandKind as C;
+	if !cmd.redirs().is_empty() {
+		return true;
+	}
+	match cmd.kind() {
+		C::Simple(s) => {
+			s.nocorrect()
+				|| !s.words().is_empty()
+				|| s.assigns().iter().any(|a| match a.value() {
+					st::AssignValue::Array(_) => true,
+					st::AssignValue::Scalar(w) => zsh_process_value(w),
+				})
+		},
+		C::Subshell(_) | C::Select(_) | C::Coproc(_) => true,
+		C::Arith(_) | C::Cond(_) => false,
+		C::Brace(l) => zsh_complex_list(l),
+		C::If(i) => {
+			i.arms()
+				.any(|arm| zsh_complex_list(arm.cond) || zsh_complex_list(arm.body))
+				|| i.else_body().is_some_and(zsh_complex_list)
+		},
+		C::While(w) => zsh_complex_list(w.cond()) || zsh_complex_list(w.body()),
+		C::For(f) => zsh_complex_list(f.body()),
+		C::ArithFor(f) => zsh_complex_list(f.body()),
+		C::Case(c) => c.arms().iter().any(|arm| zsh_complex_list(arm.body())),
+		C::Repeat(r) => zsh_complex_list(r.body()),
+		C::Try(t) => zsh_complex_list(t.body()) || zsh_complex_list(t.always()),
+		// The redirections written on a definition, which the tree keeps on
+		// its body ([`st::Tree::attach_function_redirs`]): a `{ … }` body has
+		// no other.
+		C::FuncDef(f) => {
+			let body = f.body();
+			matches!(body.kind(), C::Brace(_)) && !body.redirs().is_empty()
+		},
+		C::AnonFunc(a) => !a.args().is_empty(),
+	}
+}
+
+/// zsh `par_list`'s `cmplx`: an asynchronous item, or a complex pipeline
+/// ([`zsh_complex_pipeline`]).
+fn zsh_complex_list(l: st::List<'_>) -> bool {
+	l.items().iter().any(|item| {
+		matches!(item.sep(), syn::Sep::Amp | syn::Sep::Disown)
+			|| item.and_or().pipelines().iter().any(zsh_complex_pipeline)
+	})
+}
+
+/// zsh `par_simple`: an assignment's value with a process substitution
+/// (`=(…)`, `<(…)`, `>(…)` as tokens) needs a job.
+fn zsh_process_value(w: st::Word<'_>) -> bool {
+	use syn::zsh::tok;
+	w.parts().iter().any(|p| match p.get() {
+		st::Part::Zsh(text) => text
+			.windows(2)
+			.any(|t| t[1] == tok::INPAR && matches!(t[0], tok::EQUALS | tok::INANG | tok::OUTANGPROC)),
+		st::Part::ProcSub(_) => true,
+		_ => false,
+	})
+}
+
 /// Lower a word parsed at run time (`parse_text`: here-document bodies,
 /// arithmetic text) into a unit whose last word is the text's word (nested
 /// operator words precede it) and whose code holds the word's
@@ -843,41 +920,18 @@ impl Lower {
 			// or after each list: a `Nop` with `b` 1 marks its start (`a` the
 			// end marker, where a skipped list goes), one with `b` 2 its end.
 			let start = zsh.then(|| self.emit(Opcode::Nop, 0, Op::LIST_START, ao_id));
-			if matches!(sep, syn::Sep::Amp | syn::Sep::Disown) {
-				let spawn = self.unit.spawns.len() as u32;
-				self.unit.spawns.push(SpawnIr {
-					kind:   SpawnKind::Background,
-					stages: Vec::new(),
-					end:    0,
-				});
-				let at = self.emit(Opcode::Spawn, spawn, 0, ao_id);
-				// zsh `&|` / `&!`: disowned at once.
-				if sep == syn::Sep::Disown {
-					self.unit.ops[at as usize].flags |= Op::DISOWN;
-				}
-				let entry = self.here();
+			if matches!(sep, syn::Sep::Amp | syn::Sep::Disown) && zsh && ao.rest().len() > 0 {
+				// zsh `execlist` runs every pipeline of `a && b &` in the shell
+				// (`Z_SYNC`) but the last, which alone is the job.
+				self.and_or_in(ao, Some(sep))?;
+			} else if matches!(sep, syn::Sep::Amp | syn::Sep::Disown) {
 				// bash and zsh do not apply a background job's `!` to the job's
 				// status (bash's asynchronous child clears `CMD_INVERT_RETURN`,
 				// `execute_cmd.c:1597`); zsh 5.9 inverts a timed one.
 				let first = ao.first();
-				self.async_bang =
-					ao.rest().len() == 0 && first.bang() && !(zsh && first.time().is_some());
-				// The shell still takes that `!` when `extdebug` skips the job
-				// before it forks: the `Spawn` says the job had one.
-				if self.async_bang {
-					self.unit.ops[at as usize].flags |= Op::NEGATED;
-				}
+				let bang = ao.rest().len() == 0 && first.bang() && !(zsh && first.time().is_some());
 				let exit_trap = self.job_exit_trap(ao);
-				self.async_job = true;
-				let res = self.and_or(ao);
-				self.async_job = false;
-				res?;
-				self.emit(Opcode::SubExit, 0, 0, ao_id);
-				let end = self.here();
-				let s = &mut self.unit.spawns[spawn as usize];
-				s.stages
-					.push(StageIr { entry, pipe_stderr: false, exit_trap });
-				s.end = end;
+				self.background(ao_id, sep, bang, exit_trap, |s| s.and_or(ao))?;
 			} else {
 				self.and_or(ao)?;
 			}
@@ -889,7 +943,55 @@ impl Lower {
 		Ok(())
 	}
 
+	/// A background job at op node `node` whose body `body` lowers (`&`, or
+	/// `&|` / `&!`, disowned at once): a `Spawn` whose one stage is the body.
+	/// `bang`: the body is one pipeline whose `!` does not invert the job's
+	/// status ([`Self::async_bang`]).
+	fn background(
+		&mut self,
+		node: u32,
+		sep: syn::Sep,
+		bang: bool,
+		exit_trap: bool,
+		body: impl FnOnce(&mut Self) -> R,
+	) -> R {
+		let spawn = self.unit.spawns.len() as u32;
+		self.unit.spawns.push(SpawnIr {
+			kind:   SpawnKind::Background,
+			stages: Vec::new(),
+			end:    0,
+		});
+		let at = self.emit(Opcode::Spawn, spawn, 0, node);
+		if sep == syn::Sep::Disown {
+			self.unit.ops[at as usize].flags |= Op::DISOWN;
+		}
+		let entry = self.here();
+		self.async_bang = bang;
+		// The shell still takes that `!` when `extdebug` skips the job
+		// before it forks: the `Spawn` says the job had one.
+		if bang {
+			self.unit.ops[at as usize].flags |= Op::NEGATED;
+		}
+		self.async_job = true;
+		let res = body(self);
+		self.async_job = false;
+		res?;
+		self.emit(Opcode::SubExit, 0, 0, node);
+		let end = self.here();
+		let s = &mut self.unit.spawns[spawn as usize];
+		s.stages
+			.push(StageIr { entry, pipe_stderr: false, exit_trap });
+		s.end = end;
+		Ok(())
+	}
+
 	fn and_or(&mut self, ao: st::AndOr<'_>) -> R {
+		self.and_or_in(ao, None)
+	}
+
+	/// `job`: zsh's `a && b &` (`&|`, `&!`), whose last pipeline alone is a
+	/// background job.
+	fn and_or_in(&mut self, ao: st::AndOr<'_>, job: Option<syn::Sep>) -> R {
 		self.node(ao.id(), NodeKind::AndOr, ao.span());
 		let rest = ao.rest();
 		let n = rest.len();
@@ -909,7 +1011,14 @@ impl Lower {
 			if i + 1 == n {
 				self.cond -= 1;
 			}
-			self.pipeline(p)?;
+			match job {
+				Some(sep) if i + 1 == n => {
+					// zsh does not invert an untimed background pipeline.
+					let bang = p.bang() && p.time().is_none();
+					self.background(p.id().0, sep, bang, true, |s| s.pipeline(p))?;
+				},
+				_ => self.pipeline(p)?,
+			}
 			let end = self.here();
 			self.patch_a(br, end);
 		}
@@ -949,6 +1058,9 @@ impl Lower {
 		}
 		if let Some(stage) = lone {
 			self.command_in(stage, fork)?;
+			if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh && !async_job {
+				self.zsh_sublist_end(p, stage);
+			}
 		} else {
 			let spawn = self.unit.spawns.len() as u32;
 			self.unit.spawns.push(SpawnIr {
@@ -985,6 +1097,33 @@ impl Lower {
 			self.emit(Opcode::TimeEnd, 0, u32::from(t.posix), t.node);
 		}
 		Ok(())
+	}
+
+	/// zsh's `$pipestatus` after `stage`, the lone command of pipeline `p`:
+	/// a simple sublist leaves it as it was ([`Op::SIMPLE`] on its `Exec`);
+	/// a complex one's job without a process sets it to `$?` (`waitjobs`,
+	/// [`Opcode::PipeStatus`]) before a `!` inverts that. A simple command
+	/// sets it itself, as a `( … )` does, and zsh does not wait for a
+	/// coprocess.
+	fn zsh_sublist_end(&mut self, p: st::Pipeline<'_>, stage: st::Command<'_>) {
+		let id = stage.id().0;
+		if !zsh_complex_pipeline(p) {
+			if let Some(op) = self
+				.unit
+				.ops
+				.last_mut()
+				.filter(|op| op.code == Opcode::Exec && op.node == id)
+			{
+				op.flags |= Op::SIMPLE;
+			}
+			return;
+		}
+		if !matches!(
+			stage.kind(),
+			st::CommandKind::Simple(_) | st::CommandKind::Subshell(_) | st::CommandKind::Coproc(_)
+		) {
+			self.emit(Opcode::PipeStatus, 0, 0, id);
+		}
 	}
 
 	/// Bash ends forked compounds with `sh_exit` (no trap), except brace

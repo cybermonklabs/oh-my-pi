@@ -910,6 +910,13 @@ pub struct Kernel {
 	/// pipeline a vproc waits for ([`proc::JobProc`]), by the scheduler after
 	/// it (`Shell::adopt`); empty between turns, not imaged.
 	pub settled:            Vec<(Vpid, u32)>,
+	/// `(vproc, status)`: zsh background jobs whose vproc runs its
+	/// pipeline's last stage itself, which ended with that status during the
+	/// turn while the vproc still waits for the stages before it. The
+	/// vproc is that last process of the job ([`proc::Job::procs`]), whose
+	/// record in the job tables listing it is written by the scheduler after
+	/// the turn (`Shell::adopt`); empty between turns, not imaged.
+	pub last_stages:        Vec<(Vpid, i32)>,
 	/// `(OS pid, vproc, job)`: a job's `$!` names a program a vproc other
 	/// than the job's own runs (a background pipeline's last stage), so
 	/// `kill` of that pid signals that vproc, and finds no process once it
@@ -1176,6 +1183,7 @@ impl Kernel {
 			bang_spent: Vec::new(),
 			bang_kin: Vec::new(),
 			settled: Vec::new(),
+			last_stages: Vec::new(),
 			pid_owners: Vec::new(),
 			exits_asked: Vec::new(),
 			exits_taken: Vec::new(),
@@ -3061,6 +3069,15 @@ impl Shell {
 			self.slice = (used < left && p.has_work() && p.blocked.is_none() && !p.stopped)
 				.then_some((ran, left - used));
 			self.adopt(cx);
+			if let Some(child) = self
+				.procs
+				.iter()
+				.find(|p| p.vpid == ran)
+				.and_then(|p| takes_turn(p, &self.fresh))
+				&& let Some(at) = self.procs.iter().position(|p| p.vpid == child)
+			{
+				self.rr = at;
+			}
 			self.end_orphans(cx, Some(ran));
 			if !self.k.bangs.is_empty() {
 				self.decide_waited_bangs(ran, used);
@@ -3113,6 +3130,7 @@ impl Shell {
 		self.procs.append(&mut self.k.spawned);
 		self.k.disowned.clear();
 		self.apply_settled(cx.host);
+		self.apply_last_stages();
 		self.flushing = None;
 		let wakes = self.k.ctl.wakes();
 		let mut i = 0;
@@ -3221,6 +3239,25 @@ impl Shell {
 					.find_map(|sc| sc.process_mut(job));
 				if let Some(q) = waited {
 					q.os_pid = Some(pid);
+				}
+			}
+		}
+	}
+
+	/// Write the ends of the last stages zsh job vprocs ran themselves
+	/// during the turn ([`Kernel::last_stages`]) into the record of that
+	/// process of the job ([`proc::JobProc`]) in every job table listing it:
+	/// zsh's `jobs` shows it done while the stages before it run.
+	fn apply_last_stages(&mut self) {
+		for (job, status) in std::mem::take(&mut self.k.last_stages) {
+			for p in &mut self.procs {
+				let last = p
+					.jobs
+					.by_vpid_mut(job)
+					.and_then(|j| j.procs.as_deref_mut())
+					.and_then(|procs| procs.get_mut(job));
+				if let Some(q) = last.filter(|q| q.state == proc::ProcState::Running) {
+					q.state = proc::ProcState::Exited(status);
 				}
 			}
 		}
@@ -3468,6 +3505,9 @@ impl Shell {
 			return;
 		};
 		let owner = self.process_ended(i, vpid, proc::ProcState::ended(status, died_of));
+		// zsh `update_job` as it reaps a process of a job it waits for.
+		let ended_job =
+			zsh::jobslots::child_reaped(&mut self.k, cx.store, &mut self.procs[i], vpid, status);
 		// bash's foreground job of it ([`proc::Job::foreground`]) is done
 		// once it, or each process of the pipeline it is a stage of, ended.
 		// bash's wait for it marks it reported where the list only marks
@@ -3487,6 +3527,8 @@ impl Shell {
 				.jobs
 				.foreground_reaped(vpid, end, status, pipeline, notified, platform);
 		}
+		// zsh deletes a background job as it reaps it (its slot is free).
+		let slot = zsh::jobslots::ending(&mut self.k, cx.store, &mut self.procs[i], vpid);
 		let job = self.procs[i].jobs.by_vpid_mut(vpid);
 		let background = job.is_some();
 		// The runs of the `CHLD` trap this end owes: one for the process it
@@ -3497,6 +3539,29 @@ impl Shell {
 			if job.procs.is_some() {
 				owed = with_it;
 			}
+			// zsh `update_job` of the background job that ended: the status
+			// of its last process, `pipefail` or not.
+			let platform = self.k.engine.config().platform;
+			let last = job
+				.procs
+				.as_deref()
+				.map_or(status, |procs| last_process_status(procs, status, platform));
+			zsh::jobslots::job_ended(&mut self.procs[i], last);
+		}
+		// zsh `printjob` of a job `time` timed as it started it: its report.
+		if background
+			&& let Some(z) = self.procs[i].zsh.as_deref()
+			&& z.timed_jobs.iter().any(|&(v, _)| v == vpid)
+		{
+			let text = self.procs[i]
+				.jobs
+				.by_vpid_mut(vpid)
+				.map(|j| j.text.clone())
+				.unwrap_or_default();
+			exec::zsh_timed_job_ended(&mut self.k, &mut self.procs[i], cx, vpid, text);
+		}
+		if let Some(number) = slot {
+			zsh::jobslots::ended(&mut self.procs[i], number);
 		}
 		let parent = self.procs[i].vpid;
 		if !background && let Some(IntNote::Held(HeldInt::Job { .. })) = self.k.int_note(parent) {
@@ -3529,6 +3594,11 @@ impl Shell {
 		for _ in 0..owed {
 			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid), false);
 		}
+		// zsh `update_job` runs the `CHLD` trap for the pipeline's job that
+		// ended while its last stage runs in the shell (not `thisjob`).
+		if ended_job.is_some() {
+			owe_chld(&mut self.k, cx, &mut self.procs[i], ended_job, Some(vpid), false);
+		}
 		// A process of a pipeline job, reaped by the job's vproc: bash's
 		// parent of the job reaps it (zsh owes none for it, [`owe_chld`]).
 		if let Some(s) = owner {
@@ -3554,15 +3624,30 @@ impl Shell {
 			return None;
 		}
 		let job = p.vpid;
+		let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		let s = p
 			.parent
 			.and_then(|v| self.procs.iter().position(|q| q.vpid == v))?;
-		let q = self.procs[s]
-			.jobs
-			.by_vpid_mut(job)
-			.and_then(|j| j.procs.as_deref_mut())
-			.and_then(|procs| procs.get_mut(vpid))?;
-		q.state = end;
+		let platform = self.k.engine.config().platform;
+		let entry = self.procs[s].jobs.by_vpid_mut(job)?;
+		let procs = entry.procs.as_deref_mut()?;
+		procs.get_mut(vpid)?.state = end;
+		// zsh `update_job`: the last process that ran ended with the others
+		// stopped, so the job stops, and `lastval2` is its last process's.
+		let stopped = procs
+			.job_state()
+			.filter(|st| matches!(st, proc::JobState::Stopped(_)));
+		if zsh
+			&& entry.state == proc::JobState::Running
+			&& let Some(state) = stopped
+		{
+			let val = last_process_status(procs, 0, platform);
+			entry.state = state;
+			entry.notified = false;
+			let number = entry.number;
+			jobctl::stopped_current(&mut self.procs[s], number);
+			zsh::jobslots::job_ended(&mut self.procs[s], val);
+		}
 		Some(s)
 	}
 
@@ -3593,9 +3678,10 @@ impl Shell {
 			return;
 		};
 		let p = &self.procs[i];
-		if p.jobs.subshell
-			|| (p.mode.dialect() != crate::bash::ids::Dialect::Zsh
-				&& !state::option(&mut self.k.root, cx.store, p, OptId::Monitor).unwrap_or(false))
+		let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		// zsh waits with `WUNTRACED` in a subshell too.
+		if (p.jobs.subshell && !zsh)
+			|| (!zsh && !state::option(&mut self.k.root, cx.store, p, OptId::Monitor).unwrap_or(false))
 		{
 			return;
 		}
@@ -3603,7 +3689,9 @@ impl Shell {
 			return;
 		};
 		let number = job.number;
-		// The processes of a pipeline job the change reaches.
+		// The processes of a pipeline job the change reaches. A zsh job's
+		// vproc is its last process (`exec`'s `pipeline_job`).
+		let own = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		let reached: Option<Vec<Vpid>> = job.procs.as_deref().map(|procs| {
 			if job.vpid == vpid {
 				let live = |v: Vpid| self.procs.iter().any(|r| r.vpid == v);
@@ -3611,14 +3699,14 @@ impl Shell {
 					.list
 					.iter()
 					.map(|q| q.vpid)
-					.filter(|&v| !live(v))
+					.filter(|&v| (own && v == vpid) || !live(v))
 					.collect()
 			} else {
 				vec![vpid]
 			}
 		});
 		let p = &mut self.procs[i];
-		let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		let platform = self.k.engine.config().platform;
 		let Some(job) = p.jobs.get_mut(number) else {
 			return;
 		};
@@ -3631,7 +3719,15 @@ impl Shell {
 			if now != was {
 				job.notified = false;
 				if matches!(now, proc::JobState::Stopped(_)) {
+					// zsh `update_job`: `lastval2` is the last process's.
+					let val = job
+						.procs
+						.as_deref()
+						.map_or(0, |procs| last_process_status(procs, 0, platform));
 					jobctl::stopped_current(p, number);
+					if zsh {
+						zsh::jobslots::job_ended(p, val);
+					}
 				} else if !zsh {
 					p.jobs.reset_current();
 				}
@@ -3644,6 +3740,10 @@ impl Shell {
 				job.state = proc::JobState::Stopped(sig);
 				job.notified = false;
 				jobctl::stopped_current(p, number);
+				// zsh `update_job`: `lastval2` is 128 + the stop signal.
+				if zsh {
+					zsh::jobslots::job_ended(p, sig.exit_status(platform));
+				}
 			},
 			(None, proc::JobState::Stopped(_)) => {
 				job.state = proc::JobState::Running;
@@ -4431,13 +4531,17 @@ impl Shell {
 		};
 		// A foreground job's processes are the shell's own children, with no
 		// vproc of the job's: bash's `kill_pid` signals each one still alive
-		// ([`proc::Job::foreground`]).
+		// ([`proc::Job::foreground`]). zsh's `killjb` signals a stopped one
+		// too (its pipeline job's stages, [`zsh::jobslots::add_pipeline`]).
 		let job_roots: Vec<Vpid> = match target {
 			SigTarget::Job(id) => self
 				.procs
 				.iter()
-				.flat_map(|p| p.jobs.iter())
-				.find(|job| job.id == id)
+				.flat_map(|p| {
+					let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+					p.jobs.iter().map(move |job| (zsh, job))
+				})
+				.find(|(_, job)| job.id == id)
 				.map_or_else(
 					|| {
 						self
@@ -4448,11 +4552,14 @@ impl Shell {
 							.into_iter()
 							.collect()
 					},
-					|job| match job.procs.as_deref() {
+					|(zsh, job)| match job.procs.as_deref() {
 						Some(procs) if job.foreground => procs
 							.list
 							.iter()
-							.filter(|p| p.state == proc::ProcState::Running)
+							.filter(|p| {
+								p.state == proc::ProcState::Running
+									|| (zsh && matches!(p.state, proc::ProcState::Stopped(_)))
+							})
 							.map(|p| p.vpid)
 							.collect(),
 						_ => vec![job.vpid],
@@ -5257,7 +5364,7 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 			)
 		);
 		if waiting && e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait)) {
-			e.waiting = Some(proc::Awaited::Jobs { force: true });
+			e.waiting = Some(proc::Awaited::Jobs { force: true, end: proc::WaitEnd::Last });
 			e.wait_for.clear();
 			e.wait_into = None;
 			e.status = status;
@@ -5544,6 +5651,47 @@ pub(super) fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 			(code_at(end) == Some(ir::Opcode::SubExit)).then_some(false)
 		},
 		_ => None,
+	}
+}
+
+/// zsh: the child vproc `p` forked for the `( … )` that is all `p` has
+/// left to run, and waits for ([`transparent`]). zsh runs that `( … )` in
+/// the process `p` stands for, with no fork: it takes `p`'s turn, so it
+/// ends before the vprocs queued after `p` run (the first `( … )` stage of
+/// a pipeline ends before the job its last stage starts, as in zsh).
+fn takes_turn(p: &Vproc, fresh: &[Vpid]) -> Option<Vpid> {
+	if p.mode.dialect() != crate::bash::ids::Dialect::Zsh || transparent(p, true) != Some(false) {
+		return None;
+	}
+	let [frame] = p.frames.as_slice() else {
+		return None;
+	};
+	let unit = frame.unit.as_ref()?;
+	let op = unit.ops.get(frame.pc as usize)?;
+	if op.code != ir::Opcode::Spawn
+		|| unit.spawns.get(op.a as usize)?.kind != ir::SpawnKind::Subshell
+	{
+		return None;
+	}
+	match p.blocked.as_ref().map(|b| &b.key) {
+		Some(WaitKey::Proc(child)) if fresh.contains(child) => Some(*child),
+		_ => None,
+	}
+}
+
+/// zsh `update_job`'s `val`: the status of the last of `procs`, 128 + the
+/// signal that ended or stopped it; `running` while it runs.
+fn last_process_status(
+	procs: &crate::bash::store::JobProcs,
+	running: i32,
+	platform: crate::bash::Platform,
+) -> i32 {
+	match procs.list.last().map(|p| p.state) {
+		Some(proc::ProcState::Exited(s)) => s,
+		Some(proc::ProcState::Killed(sig) | proc::ProcState::Stopped(sig)) => {
+			sig.exit_status(platform)
+		},
+		Some(proc::ProcState::Running) | None => running,
 	}
 }
 
@@ -5976,13 +6124,22 @@ impl Vproc {
 		// parent's function, `(eval)` or file.
 		if self.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			let site = k.zsh_site_base(store, self);
+			// zsh `entersubsh`: the fork holds slot 1 of an empty table and
+			// keeps the shell's outermost pipeline and its current and
+			// previous job numbers.
+			let jobbing = zsh::jobslots::jobbing(k, store, self);
+			let fork = zsh::jobslots::fork_of(self, jobbing);
+			vp.jobs.current = self.jobs.current;
+			vp.jobs.previous = self.jobs.previous;
 			let z = vp.zsh.get_or_insert_with(Box::default);
+			z.job_fork = Some(fork);
 			z.site = Some(site);
 			z.context = zsh::specials::eval_context(self);
 			if let Some(parent) = self.zsh.as_deref() {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
 				z.last_math = parent.last_math;
+				z.lastval2 = parent.lastval2;
 			}
 		}
 		// The session's terminal (a `zpty` slave) whatever the mode.

@@ -65,6 +65,7 @@
 //! | `AlwaysEnter` | – | – | the always-list starts: record the try-list's status |
 //! | `AlwaysEnd` | – | – | pop the try record, `$?` = the try-list's status, resume what ended the try-list early |
 //! | `CallAnon` | `funcs` index | `lists` index | zsh anonymous function: expand the arguments and call the body as function `(anon)` |
+//! | `PipeStatus` | – | – | zsh: `$pipestatus` = (`$?`), after a complex sublist whose job had no process (`waitjobs`) |
 //!
 //! [`IR_VERSION`] changes with every addition, and with every change to the
 //! code a source lowers to; restore rejects frames of another version.
@@ -97,7 +98,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 31;
 
 /// Opcodes.
 #[derive(
@@ -150,6 +151,7 @@ pub enum Opcode {
 	AlwaysEnter,
 	AlwaysEnd,
 	CallAnon,
+	PipeStatus,
 }
 
 crate::bash::packed_names::packed_names!(Opcode, Display);
@@ -189,7 +191,7 @@ pub struct Op {
 	/// Opcode.
 	pub code:  Opcode,
 	/// [`Op::COND`], [`Op::CONTEXT`], [`Op::SYNTAX`], [`Op::SELECT`],
-	/// [`Op::CAT`].
+	/// [`Op::CAT`], [`Op::SIMPLE`].
 	pub flags: u8,
 	/// Event bits (see the module docs).
 	pub ev:    u16,
@@ -237,6 +239,11 @@ impl Op {
 	pub const POSITIONAL: u32 = u32::MAX;
 	/// Flag on `ForIn`: a `select` loop.
 	pub const SELECT: u8 = 1 << 3;
+	/// Flag on `Exec` in a zsh unit: the command is a simple sublist
+	/// (`WC_SUBLIST_SIMPLE`, run by `execsimple`: assignments alone), which
+	/// leaves `$pipestatus` as it was. Shares its bit with the
+	/// `ForIn`-only [`Self::SELECT`].
+	pub const SIMPLE: u8 = 1 << 3;
 	/// Flag on `Abort`: `strs[a]` is a syntax error (otherwise it names an
 	/// unsupported construct).
 	pub const SYNTAX: u8 = 1 << 2;

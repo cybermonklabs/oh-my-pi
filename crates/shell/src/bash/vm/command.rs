@@ -492,6 +492,29 @@ pub fn exec(
 							if forks {
 								forget_var_fds(k, vp, cx, scoped);
 							}
+							// zsh forks for a program before its redirections: a
+							// process of the job a `time` times. A null command's
+							// is the one `$NULLCMD` or `$READNULLCMD` names.
+							let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+							let program = if !zsh {
+								false
+							} else if !null {
+								names_program(k, cx, vp)
+							} else if cmd.assigns.is_empty()
+								&& let Some(word) = null_word(k, vp, cx, unit, list)
+							{
+								st(vp).argv.push(word);
+								let program = names_program(k, cx, vp);
+								st(vp).argv.clear();
+								program
+							} else {
+								false
+							};
+							if program {
+								exec::zsh_time_fork(vp);
+								// The fork ended with the failure's status.
+								super::zsh::jobslots::program_ended(k, cx.store, vp, 1);
+							}
 							let s = st(vp);
 							s.status = 1;
 							s.stage = if forks {
@@ -1538,7 +1561,7 @@ fn cat_stdin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Opti
 /// zsh `execcmd` for redirections without a command: without `$NULLCMD`
 /// or under `cshnullcmd` it is the error `redirection with no command`;
 /// else `:` under `shnullcmd`, `$READNULLCMD` for a lone `<`, `$NULLCMD`
-/// otherwise, runs with them. `Some` is that error's flow.
+/// otherwise, runs with them ([`null_word`]). `Some` is that error's flow.
 #[inline(never)]
 fn null_command(
 	k: &mut Kernel,
@@ -1548,6 +1571,23 @@ fn null_command(
 	list: u32,
 	line: u32,
 ) -> Option<Flow> {
+	if let Some(word) = null_word(k, vp, cx, unit, list) {
+		st(vp).argv.push(word);
+		return None;
+	}
+	k.diag(cx, vp, line, Diag::Usage { msg: "redirection with no command".into() });
+	Some(Flow::Discard(1))
+}
+
+/// The command zsh runs for the redirections `list` without a command
+/// ([`null_command`]), chosen before they are made; `None` for the error.
+fn null_word(
+	k: &mut Kernel,
+	vp: &Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Unit,
+	list: u32,
+) -> Option<BString> {
 	let option = |k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, opt| {
 		state::zsh_option(&mut k.root, cx.store, vp, opt).unwrap_or(false)
 	};
@@ -1563,7 +1603,7 @@ fn null_command(
 		.get(list as usize)
 		.is_some_and(|rs| matches!(rs.as_slice(), [r] if r.op == RedirKind::In));
 	let nullcmd = value(k, cx, vp, b"NULLCMD");
-	let word = if nullcmd.is_none() || option(k, cx, vp, ZshOpt::Cshnullcmd) {
+	if nullcmd.is_none() || option(k, cx, vp, ZshOpt::Cshnullcmd) {
 		None
 	} else if option(k, cx, vp, ZshOpt::Shnullcmd) {
 		Some(BString::from(":"))
@@ -1572,13 +1612,7 @@ fn null_command(
 			.then(|| value(k, cx, vp, b"READNULLCMD"))
 			.flatten()
 			.or(nullcmd)
-	};
-	if let Some(word) = word {
-		st(vp).argv.push(word);
-		return None;
 	}
-	k.diag(cx, vp, line, Diag::Usage { msg: "redirection with no command".into() });
-	Some(Flow::Discard(1))
 }
 
 /// zsh `magic_assign`: under `KSH_TYPESET` a `name=value` argument of a
@@ -2187,9 +2221,12 @@ fn forget_var_fds(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, scoped: Optio
 /// function or a builtin (an external, one not found), also behind
 /// `command`. Read only: [`lookup`] still resolves it.
 pub(super) fn forks_for(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
-	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		return false;
-	}
+	vp.mode.dialect() != crate::bash::ids::Dialect::Zsh && names_program(k, cx, vp)
+}
+
+/// Whether the simple command on top of `vp` (its words expanded, its
+/// name not yet looked up) names no function or builtin ([`forks_for`]).
+fn names_program(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	let mode = exec::mode_of(vp);
 	let posix =
 		state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Posix).unwrap_or(false);
@@ -2759,6 +2796,14 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 	{
 		return None;
 	}
+	// zsh forks for a command that is no function or builtin: a process of
+	// the job a `time` times ([`exec::zsh_time_fork`]).
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& !jobspec
+		&& !matches!(target, Target::Function(_) | Target::Intrinsic(_))
+	{
+		exec::zsh_time_fork(vp);
+	}
 	// zsh `addvars` sets a prefix `UID=…` through the special: an id the
 	// shell cannot take fails a builtin or function in the shell (the
 	// list is abandoned) and an external command in its child (status 1).
@@ -3053,6 +3098,12 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let in_place = super::killed::in_place(k, cx, vp, op);
 			let subshell_exec = super::killed::subshell_exec(k, cx, vp, op);
 			st(vp).no_fork = super::proc::NoFork::new(in_place, subshell_exec);
+			// zsh with job control: the last command of a `-c` string runs in
+			// place of the shell, an interactive one too
+			// ([`super::jobctl::replaced`]).
+			if super::jobctl::controls_jobs(k) && super::killed::zsh_replaced(k, cx, vp, op) {
+				super::jobctl::replaced(k);
+			}
 			// bash forks the program (`stop_pipeline` first deletes the
 			// finished jobs reported, `jobs.c:572`, and makes it a job) unless
 			// it runs it with `exec` in its own process. A spawn tried again
@@ -4994,13 +5045,16 @@ fn settle_builtin(
 					.push_back(PendingWrite::then_foreground(leader, cont));
 			}
 			e.wait_for = w.children;
+			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+				exec::release_pipe_ends(vp, &e.wait_for);
+			}
 			e.wait_into = w.into.map(Box::new);
 			e.waiting = Some(if w.any {
 				Awaited::AnyJob { waited: None }
 			} else if w.all {
 				Awaited::AllJobs { first: true }
 			} else {
-				Awaited::Jobs { force: w.force }
+				Awaited::Jobs { force: w.force, end: w.end }
 			});
 			if !w.any && !w.all {
 				let targets = e.wait_for.clone();
@@ -5380,7 +5434,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			}
 			status
 		},
-		Some(Awaited::Jobs { force }) => {
+		Some(Awaited::Jobs { force, end }) => {
 			let mut last = st(vp).status;
 			let mut waited = None;
 			let keep = keeps_statuses(k, cx, vp);
@@ -5409,7 +5463,9 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				// A foreground job (`wait %N`, [`super::proc::Job::foreground`])
 				// ends as its processes, the shell's own children, end: bash's
 				// `wait_for_job` waits for them, returns the job's status and
-				// marks it reported.
+				// marks it reported. zsh's is the job of a running pipeline,
+				// which leaves the table once waited for
+				// ([`super::zsh::jobslots::pipeline_waited`]).
 				if let Some(job) = vp.jobs.foreground(v) {
 					let pid = job.pid();
 					let JobState::Done(s) = job.state else {
@@ -5429,6 +5485,11 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					};
 					last = s;
 					waited_notice(k, vp, cx, v, line);
+					if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+						super::zsh::jobslots::pipeline_waited(k, cx.store, vp, v);
+						st(vp).wait_for.remove(0);
+						continue;
+					}
 					if let Some(job) = vp.jobs.foreground_mut(v) {
 						job.notified = true;
 					}
@@ -5468,7 +5529,12 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			if let Some(pid) = waited {
 				waited_into(k, vp, cx, line, pid);
 			}
-			last
+			// zsh `bin_fg`: a job spec returns `lastval2`, a bad one 127.
+			match end {
+				super::proc::WaitEnd::Last => last,
+				super::proc::WaitEnd::Lastval2 => super::zsh::jobslots::lastval2(vp),
+				super::proc::WaitEnd::Failed => 127,
+			}
 		},
 		Some(Awaited::AllJobs { mut first }) => {
 			// bash waits for the first job still running, again and again
@@ -5504,6 +5570,30 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 						at += 1;
 						continue;
 					}
+					st(vp).wait_for.remove(at);
+					continue;
+				}
+				// zsh waits for the job of a running pipeline too, done or
+				// not, and that job then leaves the table
+				// ([`super::zsh::jobslots::pipeline_waited`]).
+				if !bash && let Some(job) = vp.jobs.foreground(v) {
+					if !matches!(job.state, JobState::Done(_)) {
+						let running = job
+							.procs
+							.as_deref()
+							.and_then(|p| {
+								p.list
+									.iter()
+									.find(|p| p.state == crate::bash::store::ProcState::Running)
+							})
+							.map_or(v, |p| p.vpid);
+						if let Some(flow) = write_out(k, vp, cx, line) {
+							return Some(flow);
+						}
+						st(vp).waiting = Some(Awaited::AllJobs { first });
+						return Some(Flow::Block(WaitKey::Proc(running)));
+					}
+					super::zsh::jobslots::pipeline_waited(k, cx.store, vp, v);
 					st(vp).wait_for.remove(at);
 					continue;
 				}
@@ -6181,6 +6271,14 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		e.target,
 		Some(Target::External(_) | Target::Interp(_) | Target::Script(_) | Target::Refused { .. })
 	);
+	// zsh forked for a command that is no function or builtin, as for a
+	// `time` ([`exec::zsh_time_fork`]): that process ended with it.
+	let forked = e
+		.target
+		.as_ref()
+		.is_some_and(|t| !matches!(t, Target::Function(_) | Target::Intrinsic(_)))
+		&& !(e.exec_as.is_none() && e.argv.first().is_some_and(|a| a.starts_with(b"%")))
+		&& vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	// bash's `return` jumps out before its status reaches `$?` or
 	// `PIPESTATUS` (it sets only `return_catch_value`): the function's or
 	// `.` file's RETURN trap sees them as they were ([`Flow::Return`]).
@@ -6190,11 +6288,15 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		vp.status = status;
 		// bash's in-shell read of `$(< file)` runs no command: `PIPESTATUS`
 		// stays the last pipeline's (`false | true; echo "$(< f)"
-		// "${PIPESTATUS[@]}"` prints `… 1 0`).
-		if op.flags & ir::Op::CAT == 0 {
+		// "${PIPESTATUS[@]}"` prints `… 1 0`). Nor does zsh's `execsimple`
+		// of assignments alone set `$pipestatus` ([`ir::Op::SIMPLE`]).
+		if op.flags & (ir::Op::CAT | ir::Op::SIMPLE) == 0 {
 			vp.pipestatus.clear();
 			vp.pipestatus.push(status);
 		}
+	}
+	if forked {
+		super::zsh::jobslots::program_ended(k, cx.store, vp, status);
 	}
 	// A simple command ended: bash's `this_command_name` is empty
 	// (`execute_simple_command`, execute_cmd.c:4952).
@@ -6571,7 +6673,7 @@ fn not_found_hook(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) ->
 	k.spawned.push(Box::new(child));
 	let s = st(vp);
 	s.wait_for = vec![vpid];
-	s.waiting = Some(Awaited::Jobs { force: true });
+	s.waiting = Some(Awaited::Jobs { force: true, end: super::proc::WaitEnd::Last });
 	s.stage = Stage::Await;
 	Some(Flow::Block(WaitKey::Proc(vpid)))
 }

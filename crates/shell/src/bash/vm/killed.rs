@@ -97,7 +97,7 @@ use super::{
 	exec, nested,
 	proc::{
 		Comsub, FrameKind, JobProc, JobProcs, JobState, LoopKind, LoopRec, PendingWrite, ProcState,
-		ScriptKind, Vproc,
+		ScriptKind, TEMPFILE_REDIR, Vproc,
 	},
 	state,
 };
@@ -105,6 +105,7 @@ use crate::bash::{
 	Platform,
 	diag::Diag,
 	event::NodeKind,
+	fd::FdFlags,
 	ids::{Dialect, Vpid},
 	ir::{Op, Opcode, RedirTargetIr, SpawnIr, SpawnKind, Unit},
 	signal::Signal,
@@ -1143,6 +1144,39 @@ pub(super) fn in_place(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool 
 		&& misc_is(cx, vp, MiscKey::RunOrigin, b"c")
 		&& !misc_is(cx, vp, MiscKey::Interactive, b"1")
 		&& (vp.in_place() || !nested::in_subshell(cx.store, vp))
+}
+
+/// Whether zsh runs the command of `op`, an external the root's process
+/// starts, in place of itself as [`in_place`] says, in an interactive shell
+/// too (zsh's `execcmd_exec` asks only `last1`, the traps and the files to
+/// delete): the shell's process is the program from then on.
+pub(super) fn zsh_replaced(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
+	vp.mode.dialect() == Dialect::Zsh
+		&& (vp.parent.is_none() || vp.in_place())
+		&& !vp.frames.iter().any(|f| f.kind == FrameKind::Stage)
+		&& no_fork(k, cx, vp, op)
+		&& misc_is(cx, vp, MiscKey::RunOrigin, b"c")
+		&& (vp.in_place() || !nested::in_subshell(cx.store, vp))
+		&& !zsh_keeps_files(vp)
+}
+
+/// zsh forks the last command after all while files of `=(…)` wait to be
+/// deleted (`havefiles`: its arguments', an enclosing command's) or the
+/// shell holds a `zsystem flock` lock (`fdtable_flocks`). The files of its
+/// own redirections, which zsh expands after that and this shell before,
+/// do not count ([`TEMPFILE_REDIR`]).
+fn zsh_keeps_files(vp: &Vproc) -> bool {
+	let here = u32::try_from(vp.frames.len()).unwrap_or(u32::MAX);
+	let own = |depth: u32| depth & TEMPFILE_REDIR != 0 && depth & !TEMPFILE_REDIR == here;
+	let files = vp
+		.zsh
+		.as_ref()
+		.is_some_and(|z| z.tempfiles.iter().any(|(depth, _)| !own(*depth)));
+	files
+		|| vp
+			.fds
+			.iter()
+			.any(|(_, h)| h.is_open() && h.flags().contains(FdFlags::FLOCK))
 }
 
 /// Whether the misc record `key` of `vp` is `value`.
