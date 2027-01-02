@@ -1194,7 +1194,7 @@ fn expand(
 			// generation.
 			let taken = zsh_exec_words(cx, vp, &argv) as u32;
 			let child = taken == 0 && zsh_glob_in_child(k, cx, vp, &argv, &globs) == GlobSite::Child;
-			if child && zsh_glob_forks(k, cx, vp, op, &globs) && !exec::zsh_noexec(k, cx, vp, unit) {
+			if false && child && zsh_glob_forks(k, cx, vp, op, &globs) && !exec::zsh_noexec(k, cx, vp, unit) {
 				let s = st(vp);
 				s.argv = argv;
 				s.globs = globs;
