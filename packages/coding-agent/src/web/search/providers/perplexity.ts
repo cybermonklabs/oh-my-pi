@@ -10,6 +10,7 @@
 
 import {
 	type AssistantMessage,
+	assertModelCallAllowed,
 	type AssistantMessageEventStream,
 	type AuthStorage,
 	type Context,
@@ -386,6 +387,26 @@ function buildPerplexityResponsesModel(request: PerplexityRequest): Model<"opena
 	return buildModel(spec);
 }
 
+/**
+ * The ask endpoint's model, for the model-call guards: the endpoint names no model of its own beyond the subscription
+ * preference, which is its id here. It bills no usage this client can read, so it costs nothing.
+ */
+function buildPerplexityAskModel(subscriptionModel: string): Model<"openai-completions"> {
+	return buildModel({
+		id: subscriptionModel,
+		name: subscriptionModel,
+		api: "openai-completions",
+		provider: "perplexity",
+		baseUrl: PERPLEXITY_OAUTH_ASK_URL,
+		reasoning: false,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	});
+}
+
 function buildPerplexityContext(request: PerplexityRequest): Context {
 	const systemPrompt: string[] = [];
 	const messages: Context["messages"] = [];
@@ -478,7 +499,13 @@ async function drainAssistantStream(stream: AssistantMessageEventStream): Promis
 
 function throwPerplexityStreamError(message: AssistantMessage): never {
 	const status = message.errorStatus ?? 500;
-	const details = message.errorMessage ?? "Perplexity API stream failed";
+	let details = message.errorMessage ?? "Perplexity API stream failed";
+	// The shared OpenAI transport words an HTTP failure "<status> <detail>"; the error below names the status once, in
+	// its own prefix. A message without a status of its own keeps a leading number: that is the provider's text.
+	const statusPrefix = message.errorStatus === undefined ? undefined : `${message.errorStatus} `;
+	if (statusPrefix && details.startsWith(statusPrefix) && details.slice(statusPrefix.length).trim()) {
+		details = details.slice(statusPrefix.length);
+	}
 	const classified = classifyProviderHttpError("perplexity", status, details);
 	if (classified) throw classified;
 	throw new SearchProviderError("perplexity", `Perplexity API error (${status}): ${details}`, status);
@@ -499,31 +526,55 @@ async function callPerplexityApi(
 		collectPerplexityMetadata(metadata, event.data);
 	};
 
-	const message = config.useResponses
+	// A Perplexity request is a model call like any other, but it goes out through a provider stream, not pi-ai's
+	// `stream`, which asks the model-call guards (`addModelCallGuard`, a session's route cooldown among them) itself.
+	// Asked here before the stream and again before each HTTP attempt (the provider's own retries included), a guard
+	// that holds the route throws `ModelCallRefusedError`, and nothing more is sent.
+	const responsesModel = config.useResponses ? buildPerplexityResponsesModel(request) : undefined;
+	const completionsModel = buildPerplexityCompletionsModel(request);
+	const guardedModel = responsesModel ?? completionsModel;
+	assertModelCallAllowed(guardedModel);
+	// The guard's refusal of the last attempt; the stream can try again after one, and a later attempt clears it.
+	let held: unknown;
+	const send = fetchImpl ?? fetch;
+	const guardedFetch: FetchImpl = (input, init) => {
+		try {
+			assertModelCallAllowed(guardedModel);
+			held = undefined;
+		} catch (error) {
+			held = error;
+			throw error;
+		}
+		return send(input, init);
+	};
+	const message = responsesModel
 		? await drainAssistantStream(
-				streamOpenAIResponses(buildPerplexityResponsesModel(request), context, {
+				streamOpenAIResponses(responsesModel, context, {
 					apiKey: config.apiKey,
 					maxTokens: request.max_tokens ?? undefined,
 					temperature: request.temperature ?? undefined,
 					signal: requestSignal,
-					fetch: fetchImpl,
+					fetch: guardedFetch,
 					extraBody: buildPerplexityExtraBody(request),
 					onSseEvent,
 				}),
 			)
 		: await drainAssistantStream(
-				streamOpenAICompletions(buildPerplexityCompletionsModel(request), context, {
+				streamOpenAICompletions(completionsModel, context, {
 					apiKey: config.apiKey,
 					maxTokens: request.max_tokens ?? undefined,
 					temperature: request.temperature ?? undefined,
 					signal: requestSignal,
-					fetch: fetchImpl,
+					fetch: guardedFetch,
 					onPayload: payload => applyPerplexityExtraBody(payload, request),
 					onSseEvent,
 				}),
 			);
 
 	if (message.stopReason === "error" || message.stopReason === "aborted") {
+		// The stream reports a refused attempt as a provider error; when the last attempt was refused, the search
+		// rejects with the guard's reason.
+		if (held !== undefined) throw held;
 		throwPerplexityStreamError(message);
 	}
 
@@ -731,11 +782,16 @@ async function callPerplexityAsk(
 	// HTTP response (#5315). Retry the transport exactly once; once we hold an
 	// HTTP response (handled below) the outcome — including non-2xx — is final and
 	// never retried, so a real 401/429 is never papered over by a second attempt.
+	// Each attempt asks the model-call guards first, as the API-key request does: a route that began to cool while the
+	// first attempt ran holds the second.
+	const askModel = buildPerplexityAskModel(subscriptionModel);
+	assertModelCallAllowed(askModel);
 	let response: Response;
 	try {
 		response = await (params.fetch ?? fetch)(PERPLEXITY_OAUTH_ASK_URL, requestInit);
 	} catch (error) {
 		if (params.signal?.aborted) throw error;
+		assertModelCallAllowed(askModel);
 		response = await (params.fetch ?? fetch)(PERPLEXITY_OAUTH_ASK_URL, requestInit);
 	}
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, addModelCallGuard, type FetchImpl } from "@oh-my-pi/pi-ai";
 import {
 	PerplexityProvider,
 	type PerplexitySearchParams,
@@ -108,6 +108,31 @@ function chatEvents(extra: Record<string, unknown> = {}) {
 			model: "sonar-pro",
 			choices: [],
 			usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+		},
+	];
+}
+
+/** A whole Responses API stream: one text answer, then the completion. */
+function responsesEvents() {
+	const message = { id: "msg-1", type: "message", role: "assistant" };
+	return [
+		{ type: "response.created", response: { id: "resp-1", status: "in_progress" } },
+		{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [], status: "in_progress" } },
+		{ type: "response.output_text.delta", output_index: 0, item_id: "msg-1", content_index: 0, delta: "answer" },
+		{
+			type: "response.output_item.done",
+			output_index: 0,
+			item: { ...message, status: "completed", content: [{ type: "output_text", text: "answer", annotations: [] }] },
+		},
+		{
+			type: "response.completed",
+			response: {
+				id: "resp-1",
+				model: "sonar-pro",
+				status: "completed",
+				output: [],
+				usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+			},
 		},
 	];
 }
@@ -316,6 +341,289 @@ describe("Perplexity OAuth request shape", () => {
 			search_recency_filter: null,
 		});
 	});
+});
+
+describe("Perplexity requests while the Perplexity route cools down", () => {
+	// Each Perplexity request is a model call like any other: a model-call guard (a session's route cooldown) that holds
+	// the Perplexity route holds it, with nothing sent, and the search rejects with the guard's reason. The rows with no
+	// cooling route are the controls: the request goes out once.
+	const paths = [
+		{
+			path: "the ask endpoint (OAuth)",
+			url: ASK_URL,
+			respond: () => sse([askEvent()], false),
+			authStorage: () => oauthAuth,
+		},
+		{
+			path: "the API key's chat completions",
+			url: API_URL,
+			respond: () => sse(chatEvents()),
+			authStorage: () => {
+				process.env.PERPLEXITY_API_KEY = "test-key";
+				return apiKeyAuth();
+			},
+		},
+	];
+	const rows = paths.flatMap(path => [false, true].map(cooling => ({ ...path, cooling })));
+
+	it.each(rows)(
+		"sends $path once, or nothing while the route cools (cooling $cooling)",
+		async ({ url, respond, authStorage, cooling }) => {
+			const { fetch, seen } = route({ [url]: respond });
+			const drop = addModelCallGuard({
+				refuse: model => (cooling && model.provider === "perplexity" ? "perplexity is cooling down" : undefined),
+			});
+			try {
+				const outcome = await searchPerplexity({ query: "quic vs tcp", authStorage: authStorage(), fetch }).then(
+					() => "resolved",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+				// If a cooling row fails with the URL in `sent`, the request went to the route the guard holds.
+				expect({ outcome, sent: seen.urls }).toEqual({
+					outcome: cooling ? "perplexity is cooling down" : "resolved",
+					sent: cooling ? [] : [url],
+				});
+			} finally {
+				drop();
+			}
+		},
+	);
+});
+
+describe("Perplexity API-key retries while the Perplexity route cools down", () => {
+	// The provider stream retries a 503 itself. A route that began to cool while the first attempt ran holds the retry:
+	// nothing more is sent, and the search rejects with the guard's reason. The rows whose route does not start to cool
+	// are the controls: the retry goes out and the search resolves.
+	const paths = [
+		{ path: "chat completions", url: API_URL, respond: () => sse(chatEvents()), responses: false },
+		{ path: "the Responses API", url: RESPONSES_URL, respond: () => sse(responsesEvents()), responses: true },
+	];
+	const rows = paths.flatMap(path => [false, true].map(startsCooling => ({ ...path, startsCooling })));
+
+	it.each(rows)(
+		"retries $path after a 503 only while the route is not cooling (starts cooling $startsCooling)",
+		async ({ url, respond, responses, startsCooling }) => {
+			process.env.PERPLEXITY_API_KEY = "test-key";
+			if (responses) process.env.PI_PERPLEXITY_RESPONSES = "1";
+			let cooling = false;
+			let attempts = 0;
+			const { fetch, seen } = route({
+				[url]: () => {
+					if (attempts++ > 0) return respond();
+					cooling = startsCooling;
+					return new Response("unavailable", { status: 503 });
+				},
+			});
+			const drop = addModelCallGuard({
+				refuse: model => (cooling && model.provider === "perplexity" ? "perplexity is cooling down" : undefined),
+			});
+			try {
+				const outcome = await searchPerplexity({ query: "quic vs tcp", authStorage: apiKeyAuth(), fetch }).then(
+					() => "resolved",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+				// If a row that starts cooling fails with the URL twice in `sent`, the retry went to the route the guard
+				// holds.
+				expect({ outcome, sent: seen.urls }).toEqual({
+					outcome: startsCooling ? "perplexity is cooling down" : "resolved",
+					sent: startsCooling ? [url] : [url, url],
+				});
+			} finally {
+				drop();
+			}
+		},
+	);
+});
+
+describe("Perplexity ask retries while the Perplexity route cools down", () => {
+	// The ask request retries a dropped socket once. A route that began to cool while the first attempt ran holds the
+	// retry in every ask mode: nothing more is sent, and the search rejects with the guard's reason. The rows whose route
+	// does not start to cool are the controls: the retry goes out and the search resolves.
+	const anonymousPayload = {
+		answer: "Anonymous answer",
+		web_results: [{ name: "Example", url: "https://example.com", snippet: "s" }],
+	};
+	const modes = [
+		{
+			mode: "OAuth",
+			respond: () => sse([askEvent()], false),
+			authStorage: () => oauthAuth,
+			explicit: false,
+			cookie: "__Secure-next-auth.session-token=test-oauth-token",
+		},
+		{
+			mode: "cookies",
+			respond: () => sse([askEvent()], false),
+			authStorage: () => {
+				process.env.PERPLEXITY_COOKIES = "user-browser-cookies";
+				return anonymousAuth;
+			},
+			explicit: false,
+			cookie: "user-browser-cookies",
+		},
+		{
+			mode: "anonymous",
+			respond: () => sse([anonymousEvent(anonymousPayload)], false),
+			authStorage: () => anonymousAuth,
+			explicit: true,
+			cookie: null,
+		},
+	];
+	const rows = modes.flatMap(mode => [false, true].map(startsCooling => ({ ...mode, startsCooling })));
+
+	it.each(rows)(
+		"retries the $mode ask after a dropped socket only while the route is not cooling (starts cooling $startsCooling)",
+		async ({ respond, authStorage, explicit, cookie, startsCooling }) => {
+			let cooling = false;
+			let attempts = 0;
+			const { fetch, seen } = route({
+				[ASK_URL]: () => {
+					if (attempts++ > 0) return respond();
+					cooling = startsCooling;
+					throw new TypeError("socket connection closed before an HTTP response");
+				},
+			});
+			const drop = addModelCallGuard({
+				refuse: model => (cooling && model.provider === "perplexity" ? "perplexity is cooling down" : undefined),
+			});
+			try {
+				const outcome = await searchPerplexity({
+					query: "quic vs tcp",
+					authStorage: authStorage(),
+					fetch,
+					explicit,
+				}).then(
+					() => "resolved",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+				// `cookie` shows the ask mode the request went out in. If a row that starts cooling fails with the URL twice
+				// in `sent`, the retry went to the route the guard holds.
+				expect({ outcome, sent: seen.urls, cookie: seen.headers?.get("cookie") ?? null }).toEqual({
+					outcome: startsCooling ? "perplexity is cooling down" : "resolved",
+					sent: startsCooling ? [ASK_URL] : [ASK_URL, ASK_URL],
+					cookie,
+				});
+			} finally {
+				drop();
+			}
+		},
+	);
+});
+
+describe("Perplexity API-key replay after the Perplexity route's hold ends", () => {
+	// Chat completions replays a request the guard held, 500 ms later, when the guard's reason reads as transient
+	// ("overloaded"). Here the hold begins with a 503 and lasts HOLD_MS from the first request it holds: the
+	// transport's immediate retry is held, and the replay goes out after the hold has ended. The search reports the
+	// replay's own outcome, never the refusal before it. The row whose replay succeeds is the control.
+	const HOLD_MS = 200;
+	const rows = [
+		{
+			replay: "fails",
+			// `x-should-retry: false`: the transport returns the 500 at once.
+			respond: () =>
+				Response.json(
+					{ error: { message: "eligible transport failed" } },
+					{ status: 500, headers: { "x-should-retry": "false" } },
+				),
+			expected: "Perplexity API error (500): eligible transport failed",
+		},
+		{ replay: "succeeds", respond: () => sse(chatEvents()), expected: "resolved" },
+	];
+
+	it.each(rows)(
+		"reports the outcome of the replay after the hold ends (replay $replay)",
+		async ({ respond, expected }) => {
+			process.env.PERPLEXITY_API_KEY = "test-key";
+			let cooling = false;
+			let holdEndsAt: number | undefined;
+			let refusals = 0;
+			const sentAt: number[] = [];
+			const { fetch, seen } = route({
+				[API_URL]: () => {
+					sentAt.push(Date.now());
+					if (sentAt.length > 1) return respond();
+					cooling = true;
+					// No wait: the transport retries at once, while the route holds.
+					return new Response("unavailable", { status: 503, headers: { "retry-after-ms": "0" } });
+				},
+			});
+			const drop = addModelCallGuard({
+				refuse: model => {
+					if (!cooling || model.provider !== "perplexity") return undefined;
+					holdEndsAt ??= Date.now() + HOLD_MS;
+					if (Date.now() >= holdEndsAt) return undefined;
+					refusals++;
+					return "perplexity cooling (overloaded)";
+				},
+			});
+			try {
+				const outcome = await searchPerplexity({ query: "quic vs tcp", authStorage: apiKeyAuth(), fetch }).then(
+					() => "resolved",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+				// If the row whose replay fails reads the guard's reason, the search reported a refusal that the replay
+				// had cleared.
+				const replayAfterHold = holdEndsAt !== undefined && (sentAt[1] ?? 0) >= holdEndsAt;
+				expect({ outcome, sent: seen.urls, refusals, replayAfterHold }).toEqual({
+					outcome: expected,
+					sent: [API_URL, API_URL],
+					refusals: 1,
+					replayAfterHold: true,
+				});
+			} finally {
+				drop();
+			}
+		},
+	);
+});
+
+describe("Perplexity API-key stream errors", () => {
+	// The stream words an HTTP failure "<status> <detail>", and the search's error names the status in its own prefix:
+	// it names the status once, for both stream APIs. An error inside a 200 stream carries no status, and the search's
+	// error keeps its text whole, a leading number too: that row is the control.
+	const httpFailure = () =>
+		// `x-should-retry: false`: the transport returns the 502 at once.
+		Response.json(
+			{ error: { message: "upstream search failed" } },
+			{ status: 502, headers: { "x-should-retry": "false" } },
+		);
+	const rows = [
+		{
+			path: "chat completions",
+			url: API_URL,
+			responses: false,
+			respond: httpFailure,
+			expected: "Perplexity API error (502): upstream search failed",
+		},
+		{
+			path: "the Responses API",
+			url: RESPONSES_URL,
+			responses: true,
+			respond: httpFailure,
+			expected: "Perplexity API error (502): upstream search failed",
+		},
+		{
+			path: "an error inside the chat completions stream",
+			url: API_URL,
+			responses: false,
+			respond: () => sse([{ error: { message: "500 tokens is the minimum" } }]),
+			expected: "Perplexity API error (500): 500 tokens is the minimum",
+		},
+	];
+
+	it.each(rows)(
+		"keeps the detail of $path whole and names its status once",
+		async ({ url, responses, respond, expected }) => {
+			process.env.PERPLEXITY_API_KEY = "test-key";
+			if (responses) process.env.PI_PERPLEXITY_RESPONSES = "1";
+			const { fetch } = route({ [url]: respond });
+			const outcome = await searchPerplexity({ query: "quic vs tcp", authStorage: apiKeyAuth(), fetch }).then(
+				() => "resolved",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			expect(outcome).toBe(expected);
+		},
+	);
 });
 
 describe("Perplexity OAuth transport failure (issue #5315)", () => {
