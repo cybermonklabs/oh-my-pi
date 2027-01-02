@@ -13,10 +13,15 @@
 mod common;
 
 use std::{
+	cell::Cell,
 	env, fs,
+	io::{self, Write},
 	os::unix::process::{CommandExt, ExitStatusExt},
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
+	rc::Rc,
+	thread,
+	time::{Duration, Instant},
 };
 
 use omp_vcs::{
@@ -69,7 +74,7 @@ fn interrupted_add_child() {
 
 /// A source whose add takes long enough to stop midway: `count` files, tracked
 /// (`tracked`) or in the ignored `node_modules` cache the clone carries.
-fn fixture(count: usize, tracked: bool) -> (TempDir, PathBuf, GitRepo) {
+fn fixture(count: usize, tracked: bool) -> (Fixture, PathBuf, GitRepo) {
 	let temp = tempfile::tempdir().unwrap();
 	let source = temp.path().join("source");
 	fs::create_dir(&source).unwrap();
@@ -99,7 +104,7 @@ fn fixture(count: usize, tracked: bool) -> (TempDir, PathBuf, GitRepo) {
 	git(&source, &["add", "."]);
 	git(&source, &["commit", "-qm", "base"]);
 	let repo = GitRepo::require(&source).unwrap();
-	(temp, source, repo)
+	(Fixture { temp: Some(temp), keep: Rc::default() }, source, repo)
 }
 
 /// Whether a clone backend works on the filesystem holding `root`.
@@ -119,22 +124,111 @@ fn clone_works_on(root: &Path) -> bool {
 	works
 }
 
+/// A fixture's temp dir. It stays on disk, named on stderr, when the end of an
+/// add child the test started was not confirmed ([`AddChild`]): removing files
+/// a live process writes into races it, and can block where that process
+/// blocks.
+struct Fixture {
+	temp: Option<TempDir>,
+	keep: Rc<Cell<bool>>,
+}
+
+impl Fixture {
+	fn path(&self) -> &Path {
+		self.temp.as_ref().unwrap().path()
+	}
+}
+
+impl Drop for Fixture {
+	fn drop(&mut self) {
+		if !self.keep.get() {
+			return;
+		}
+		if let Some(temp) = self.temp.take() {
+			let _ = writeln!(
+				io::stderr(),
+				"kept {}: the add child's end was not confirmed",
+				temp.keep().display()
+			);
+		}
+	}
+}
+
+/// The add's child process. A drop before the test reaped it, as when the
+/// test fails midway, kills it and waits up to [`REAP_WAIT`] to reap it
+/// (`SIGKILL` ends a stopped process too), so it is gone before the fixture
+/// is removed: dropping a [`Child`] leaves its process running, stopped or
+/// writing into the fixture. A child still running after the wait, as
+/// one in uninterruptible I/O can be, or one whose wait fails, keeps the
+/// fixture on disk ([`Fixture`]), and the drop returns.
+struct AddChild {
+	child: Option<Child>,
+	keep:  Rc<Cell<bool>>,
+}
+
+/// How long the drop of an [`AddChild`] waits for the killed child to end.
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the test waits for the add child to stop, or to end, once it
+/// signalled it.
+const STEP_WAIT: Duration = Duration::from_secs(60);
+
+impl Drop for AddChild {
+	fn drop(&mut self) {
+		let Some(child) = &mut self.child else {
+			return;
+		};
+		// Neither signals nor waits once `wait` or `try_wait` reaped it.
+		let _ = child.kill();
+		let deadline = Instant::now() + REAP_WAIT;
+		loop {
+			match child.try_wait() {
+				Ok(Some(_)) => return,
+				Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+				Ok(None) => {
+					self.keep.set(true);
+					let _ = writeln!(
+						io::stderr(),
+						"add child {} still runs {REAP_WAIT:?} after SIGKILL: its fixture stays",
+						child.id()
+					);
+					return;
+				},
+				Err(err) => {
+					self.keep.set(true);
+					let _ = writeln!(
+						io::stderr(),
+						"add child {}: its end could not be confirmed ({err}): its fixture stays",
+						child.id()
+					);
+					return;
+				},
+			}
+		}
+	}
+}
+
 /// Starts the add in a child process, in a process group of its own: the
 /// tests stop it with `SIGSTOP`, and a stopped member makes some kernels
 /// (gVisor) send `SIGHUP` to its whole group, the test runner's too, when
 /// another member exits while that group has no parent outside it.
-fn spawn_add(source: &Path, target: &Path, clone: &str) -> Child {
-	Command::new(env::current_exe().unwrap())
-		.process_group(0)
-		.args(common::KEEP_ENV)
-		.args(["interrupted_add_child", "--exact", "--nocapture", "--test-threads=1"])
-		.env(CHILD_SOURCE, source)
-		.env(CHILD_TARGET, target)
-		.env(CHILD_CLONE, clone)
-		.stdout(Stdio::null())
-		.stderr(Stdio::null())
-		.spawn()
-		.unwrap()
+fn spawn_add(fixture: &Fixture, source: &Path, target: &Path, clone: &str) -> AddChild {
+	AddChild {
+		child: Some(
+			Command::new(env::current_exe().unwrap())
+				.process_group(0)
+				.args(common::KEEP_ENV)
+				.args(["interrupted_add_child", "--exact", "--nocapture", "--test-threads=1"])
+				.env(CHILD_SOURCE, source)
+				.env(CHILD_TARGET, target)
+				.env(CHILD_CLONE, clone)
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.unwrap(),
+		),
+		keep:  Rc::clone(&fixture.keep),
+	}
 }
 
 /// Entries below `dir`, 0 when it is missing.
@@ -163,36 +257,55 @@ fn signal(child: &Child, signal: libc::c_int) {
 /// Waits until the child has written `min` entries below `target`, then stops
 /// it, and checks that it stopped rather than exited. An add that finishes
 /// first fails the test: the fixture is too small to stop it midway.
-fn stop_mid_add(child: &Child, target: &Path, min: usize) {
+fn stop_mid_add(add: &mut AddChild, target: &Path, min: usize) {
+	let child = add.child.as_mut().unwrap();
 	let pid = libc::pid_t::try_from(child.id()).unwrap();
 	while count_entries(target) < min {
-		let mut status = 0;
-		// SAFETY: `status` is a live `c_int` the call writes; `pid` is our own
-		// child.
-		let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-		assert_eq!(
-			waited, 0,
-			"the add ended (status {status:#x}) before it was stopped: enlarge the fixture"
-		);
+		if let Some(status) = child.try_wait().unwrap() {
+			panic!("the add ended ({status}) before it was stopped: enlarge the fixture");
+		}
 	}
 	signal(child, libc::SIGSTOP);
 	let mut status = 0;
-	// SAFETY: as above; WUNTRACED reports the stop without reaping the child.
-	assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) }, pid);
-	assert!(
-		libc::WIFSTOPPED(status),
-		"the add ended (status {status:#x}) before the stop took: enlarge the fixture"
-	);
+	// SAFETY: `status` is a live `c_int` the call writes; `pid` is our own
+	// child, not yet reaped. WUNTRACED reports the stop without reaping it.
+	let deadline = Instant::now() + STEP_WAIT;
+	loop {
+		// SAFETY: as above; WNOHANG returns at once.
+		let got = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+		if got == pid {
+			break;
+		}
+		assert_eq!(got, 0, "waitpid({pid})");
+		assert!(Instant::now() < deadline, "the add did not stop within {STEP_WAIT:?}");
+		thread::sleep(Duration::from_millis(10));
+	}
+	if !libc::WIFSTOPPED(status) {
+		// It ended, and this wait reaped it: nothing is left to kill.
+		add.child = None;
+		panic!("the add ended (status {status:#x}) before the stop took: enlarge the fixture");
+	}
 }
 
 /// Ends the stopped child with `kill`: SIGKILL directly, SIGTERM once it runs
 /// again. Checks it died of that signal.
-fn end_stopped(mut child: Child, kill: libc::c_int) {
-	signal(&child, kill);
+fn end_stopped(mut add: AddChild, kill: libc::c_int) {
+	let child = add.child.as_mut().unwrap();
+	signal(child, kill);
 	if kill != libc::SIGKILL {
-		signal(&child, libc::SIGCONT);
+		signal(child, libc::SIGCONT);
 	}
-	let status = child.wait().unwrap();
+	let deadline = Instant::now() + STEP_WAIT;
+	let status = loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			break status;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"the add did not end within {STEP_WAIT:?} of signal {kill}"
+		);
+		thread::sleep(Duration::from_millis(10));
+	};
 	assert_eq!(status.signal(), Some(kill), "the add did not die of signal {kill}: {status}");
 }
 
@@ -226,8 +339,8 @@ fn interrupt_and_recover(clone: &str, tracked: bool, kill: libc::c_int) {
 		return;
 	}
 	let target = temp.path().join("interrupted");
-	let child = spawn_add(&source, &target, clone);
-	stop_mid_add(&child, &target, 50);
+	let mut child = spawn_add(&temp, &source, &target, clone);
+	stop_mid_add(&mut child, &target, 50);
 	let listed_while_adding = listed_block(&source, &target);
 
 	// While the add lives, an add of another path leaves it alone, and an
@@ -324,11 +437,11 @@ fn a_checkout_terminated_midway_is_emptied_by_an_add_of_its_path() {
 
 /// A checkout killed midway: the temp dir, the source, the repository and the
 /// partial tree.
-fn abandoned() -> (TempDir, PathBuf, GitRepo, PathBuf) {
+fn abandoned() -> (Fixture, PathBuf, GitRepo, PathBuf) {
 	let (temp, source, repo) = fixture(10_000, true);
 	let target = temp.path().join("interrupted");
-	let child = spawn_add(&source, &target, "off");
-	stop_mid_add(&child, &target, 50);
+	let mut child = spawn_add(&temp, &source, &target, "off");
+	stop_mid_add(&mut child, &target, 50);
 	end_stopped(child, libc::SIGKILL);
 	(temp, source, repo, target)
 }
@@ -494,4 +607,372 @@ fn an_add_reclaims_a_killed_add_whose_gitdir_is_relative() {
 		"{:?}",
 		again.notes
 	);
+}
+
+/// Rows for the guards above when a test fails midway. Each row runs in a
+/// copy of this test binary, on itself alone ([`run_copy`]). There it runs
+/// [`interrupt_and_recover`] with a `git` first on `PATH` that refuses
+/// `git worktree list`: the first git command that test runs once it has
+/// stopped the add child midway, so the test fails while that child lives.
+/// At the refusal, that `git` records the add child it finds ([`recorded`]).
+mod fixture_faults {
+	use std::{
+		fs::File,
+		os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+		panic,
+		process::ExitStatus,
+		sync::atomic::{AtomicBool, Ordering},
+		thread,
+		time::{Duration, Instant},
+	};
+
+	use super::*;
+
+	/// Set in the copy a row starts.
+	const IN_COPY: &str = "PI_VCS_TEST_FIXTURE_FAULTS_COPY";
+
+	/// Names the `git` that the refusing `git` runs otherwise.
+	const REAL_GIT: &str = "PI_VCS_TEST_FIXTURE_FAULTS_GIT";
+
+	/// Names the file where the refusing `git` records, at the refusal, each
+	/// add child of the process that ran it: `<pid> <start time>` a line.
+	const RECORD: &str = "PI_VCS_TEST_FIXTURE_FAULTS_RECORD";
+
+	/// What the refusing `git` says when it refuses.
+	const REFUSAL: &str = "this row refuses git worktree list";
+
+	/// How long a row waits for its copy, below the bound nextest gives a
+	/// test (4 periods of 60 s).
+	const COPY_WAIT: Duration = Duration::from_secs(200);
+
+	/// How long a row waits for a process it killed to end.
+	const KILL_WAIT: Duration = Duration::from_secs(10);
+
+	/// Waits up to `within` for `child` to end; `None` when it did not.
+	fn wait_for(child: &mut Child, within: Duration) -> Option<ExitStatus> {
+		let deadline = Instant::now() + within;
+		loop {
+			if let Some(status) = child.try_wait().unwrap() {
+				return Some(status);
+			}
+			if Instant::now() >= deadline {
+				return None;
+			}
+			thread::sleep(Duration::from_millis(20));
+		}
+	}
+
+	/// The state, parent and start time of process `pid`, from
+	/// `/proc/<pid>/stat`; `None` once it is gone.
+	fn stat_of(pid: libc::pid_t) -> Option<(String, String, String)> {
+		let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+		// `<pid> (<name>) <state> <parent> ...`: the name may hold spaces and
+		// parentheses, and the start time is the 22nd field.
+		let fields: Vec<&str> = stat.rsplit_once(") ")?.1.split(' ').collect();
+		Some((
+			(*fields.first()?).to_owned(),
+			(*fields.get(1)?).to_owned(),
+			(*fields.get(19)?).to_owned(),
+		))
+	}
+
+	/// The state of `pid` while it is still the process that started at
+	/// `start`, a zombie too; `None` once that process is gone.
+	fn state_of(pid: libc::pid_t, start: &str) -> Option<String> {
+		stat_of(pid)
+			.filter(|(_, _, started)| started == start)
+			.map(|(state, ..)| state)
+	}
+
+	/// The add children the refusing `git` recorded in `record`, as
+	/// `(pid, start time)`; none when it never refused.
+	fn recorded(record: &Path) -> Vec<(libc::pid_t, String)> {
+		fs::read_to_string(record)
+			.unwrap_or_default()
+			.lines()
+			.map(|line| {
+				let (pid, start) = line.split_once(' ').unwrap();
+				(pid.parse().unwrap(), start.to_owned())
+			})
+			.collect()
+	}
+
+	/// The processes whose environment names `tmp` as their temporary
+	/// directory (the copy a row started, and the processes it started),
+	/// each killed, as `<pid> (<state>)`; and those of them still there
+	/// [`KILL_WAIT`] later.
+	fn tagged_ended(tmp: &Path) -> (Vec<String>, Vec<String>) {
+		let tag = [b"TMPDIR=".as_slice(), tmp.as_os_str().as_bytes()].concat();
+		let mut found = Vec::new();
+		for entry in fs::read_dir("/proc").unwrap().flatten() {
+			let Ok(pid) = entry.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+				continue;
+			};
+			let Ok(environ) = fs::read(entry.path().join("environ")) else {
+				continue;
+			};
+			if !environ
+				.split(|&byte| byte == 0)
+				.any(|var| var == tag.as_slice())
+			{
+				continue;
+			}
+			let Some((state, _, start)) = stat_of(pid) else {
+				continue;
+			};
+			// SAFETY: `kill` takes plain integers; `pid` was a process of the
+			// copy's an instant ago.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+			found.push((pid, start, state));
+		}
+		let deadline = Instant::now() + KILL_WAIT;
+		let mut alive = found.clone();
+		while !alive.is_empty() && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(20));
+			alive.retain(|(pid, start, _)| state_of(*pid, start).is_some());
+		}
+		let show = |list: Vec<(libc::pid_t, String, String)>| -> Vec<String> {
+			list
+				.into_iter()
+				.map(|(pid, _, state)| format!("{pid} ({state})"))
+				.collect()
+		};
+		(show(found), show(alive))
+	}
+
+	/// Runs the row `test` alone in a copy of this binary, with a temporary
+	/// directory of its own and the refusing `git` first on `PATH`, and checks
+	/// that the row ran there and passed. First it kills what the copy left
+	/// running ([`tagged_ended`]); what outlives that keeps the row's
+	/// directory on disk. Returns what the copy printed, and the add children
+	/// the refusing `git` recorded.
+	fn run_copy(test: &str) -> (String, Vec<(libc::pid_t, String)>) {
+		let work = tempfile::tempdir().unwrap();
+		let (bin, tmp) = (work.path().join("bin"), work.path().join("tmp"));
+		let record = work.path().join("record");
+		fs::create_dir(&bin).unwrap();
+		fs::create_dir(&tmp).unwrap();
+		let path = env::var_os("PATH").unwrap_or_default();
+		let git = env::split_paths(&path)
+			.map(|dir| dir.join("git"))
+			.find(|git| git.is_file())
+			.expect("no git on PATH");
+		let script = format!(
+			r#"#!/bin/sh
+previous=
+for arg in "$@"; do
+	if [ "$previous" = worktree ] && [ "$arg" = list ]; then
+		for stat in /proc/[0-9]*/stat; do
+			read -r line 2>/dev/null <"$stat" || continue
+			set -- ${{line##*") "}}
+			[ "$2" = "$PPID" ] || continue
+			dir=${{stat%/stat}}
+			case "$(tr '\0' ' ' 2>/dev/null <"$dir/cmdline")" in
+			*interrupted_add_child*) echo "${{dir#/proc/}} ${{20}}" ;;
+			esac
+		done >"${RECORD}"
+		echo '{REFUSAL}' >&2
+		exit 1
+	fi
+	previous=$arg
+done
+exec "${REAL_GIT}" "$@"
+"#
+		);
+		fs::write(bin.join("git"), script).unwrap();
+		fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+		let path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path))).unwrap();
+		let name = common::test_name(module_path!(), test);
+		let (out, err) = (work.path().join("stdout"), work.path().join("stderr"));
+		let mut copy = Command::new(env::current_exe().unwrap())
+			.args(common::KEEP_ENV)
+			.args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+			.env(IN_COPY, "1")
+			.env(REAL_GIT, &git)
+			.env(RECORD, &record)
+			.env("TMPDIR", &tmp)
+			.env("PATH", path)
+			.stdout(File::create(&out).unwrap())
+			.stderr(File::create(&err).unwrap())
+			.spawn()
+			.unwrap();
+		let status = wait_for(&mut copy, COPY_WAIT);
+		if status.is_none() {
+			let _ = copy.kill();
+			let _ = wait_for(&mut copy, KILL_WAIT);
+		}
+		let (killed, alive) = tagged_ended(&tmp);
+		let text = fs::read_to_string(&out).unwrap() + &fs::read_to_string(&err).unwrap();
+		if !alive.is_empty() {
+			let kept = work.keep();
+			panic!(
+				"{alive:?}, of the copy running {name}, still run {KILL_WAIT:?} after SIGKILL: kept \
+				 {}\n{text}",
+				kept.display()
+			);
+		}
+		let status = status.unwrap_or_else(|| {
+			panic!(
+				"the copy running {name} did not end within {COPY_WAIT:?}; killed {killed:?}:\n{text}"
+			)
+		});
+		assert!(killed.is_empty(), "the copy running {name} left {killed:?} ({status}):\n{text}");
+		assert!(
+			status.success() && text.contains(" 1 passed;"),
+			"{name} in a copy of this binary ({status}):\n{text}"
+		);
+		(text, recorded(&record))
+	}
+
+	/// In the copy: runs [`interrupt_and_recover`], which fails at the refused
+	/// `git worktree list` while the add child is stopped midway. Returns what
+	/// it failed with; `None` when it passed.
+	fn fail_midway() -> Option<String> {
+		let failed =
+			panic::catch_unwind(|| interrupt_and_recover("off", true, libc::SIGKILL)).err()?;
+		Some(
+			failed
+				.downcast_ref::<String>()
+				.cloned()
+				.or_else(|| failed.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+				.unwrap_or_default(),
+		)
+	}
+
+	/// Checks that the test failed at the refusal.
+	fn assert_failed_at_refusal(failed: Option<&str>) {
+		let failed = failed.expect("the test passed with `git worktree list` refused");
+		assert!(
+			failed.contains(REFUSAL),
+			"the test failed before it stopped the add child: {failed}"
+		);
+	}
+
+	/// In the copy: the add children the refusing `git` recorded, as
+	/// `(pid, start time)`, and the state of each of them still there.
+	fn recorded_child() -> (Vec<(libc::pid_t, String)>, Vec<String>) {
+		let recorded = recorded(Path::new(&env::var_os(RECORD).unwrap()));
+		let outlived = recorded
+			.iter()
+			.filter_map(|(pid, start)| state_of(*pid, start).map(|state| format!("{pid} ({state})")))
+			.collect();
+		(recorded, outlived)
+	}
+
+	/// The child processes of this process, each as `<pid> (<state>)`, killed
+	/// and reaped; `not reaped` when that wait did not reap it.
+	fn children_ended() -> Vec<String> {
+		let me = libc::pid_t::try_from(std::process::id()).unwrap();
+		let mut seen_me = false;
+		let mut left = Vec::new();
+		for entry in fs::read_dir("/proc").unwrap().flatten() {
+			let Ok(pid) = entry.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+				continue;
+			};
+			let Some((state, parent, _)) = stat_of(pid) else {
+				continue;
+			};
+			seen_me |= pid == me;
+			if parent.parse() != Ok(me) {
+				continue;
+			}
+			// SAFETY: `kill` takes plain integers; `pid` is a child of this
+			// process, not yet reaped.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+			let deadline = Instant::now() + KILL_WAIT;
+			let mut status = 0;
+			let reaped = loop {
+				// SAFETY: `status` is a live `c_int` the call writes; WNOHANG
+				// returns at once.
+				let got = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+				if got != 0 || Instant::now() >= deadline {
+					break got == pid;
+				}
+				thread::sleep(Duration::from_millis(10));
+			};
+			left.push(format!("{pid} ({state}){}", if reaped { "" } else { ", not reaped" }));
+		}
+		assert!(seen_me, "/proc does not list this process ({me}), so it shows no child either");
+		left
+	}
+
+	/// The entries of this process's temporary directory.
+	fn fixtures() -> Vec<PathBuf> {
+		fs::read_dir(env::temp_dir())
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.collect()
+	}
+
+	/// A test that fails while its add child lives ends that child, and its
+	/// fixture goes.
+	#[test]
+	fn a_test_failing_while_its_add_child_lives_ends_it_and_removes_its_fixture() {
+		if env::var_os(IN_COPY).is_none() {
+			run_copy("a_test_failing_while_its_add_child_lives_ends_it_and_removes_its_fixture");
+			return;
+		}
+		let failed = fail_midway();
+		let (recorded, outlived) = recorded_child();
+		let left = children_ended();
+		let fixtures = fixtures();
+		assert_failed_at_refusal(failed.as_deref());
+		assert_eq!(recorded.len(), 1, "the refusing git recorded {recorded:?} as the add child");
+		assert!(outlived.is_empty(), "the add child outlived the failed test: {outlived:?}");
+		assert!(left.is_empty(), "the failed test left child processes: {left:?}");
+		assert!(fixtures.is_empty(), "the failed test left {fixtures:?}");
+	}
+
+	/// Whether the failure below set `SIGCHLD` to be ignored.
+	static IGNORED: AtomicBool = AtomicBool::new(false);
+
+	/// A test that fails while its add child lives, and cannot confirm that
+	/// child's end, keeps its fixture. Here the wait for the killed child
+	/// fails: the failure ignores `SIGCHLD` before the guards run, so the
+	/// system reaps the child once it ends, and a wait for it finds no child
+	/// (`ECHILD`). The copy's output must show that wait error for that
+	/// child.
+	#[test]
+	fn a_failed_test_that_cannot_confirm_its_add_child_ended_keeps_its_fixture() {
+		if env::var_os(IN_COPY).is_none() {
+			let (text, recorded) =
+				run_copy("a_failed_test_that_cannot_confirm_its_add_child_ended_keeps_its_fixture");
+			let [(pid, _)] = recorded.as_slice() else {
+				panic!("the refusing git recorded {recorded:?} as the add child:\n{text}");
+			};
+			let confirmed = format!("add child {pid}: its end could not be confirmed (");
+			let no_child = format!("(os error {})", libc::ECHILD);
+			assert!(
+				text
+					.lines()
+					.any(|line| line.starts_with(&confirmed) && line.contains(&no_child)),
+				"the wait for add child {pid} did not fail with ECHILD:\n{text}"
+			);
+			return;
+		}
+		let default = panic::take_hook();
+		panic::set_hook(Box::new(move |info| {
+			// SAFETY: `signal` changes this process's handling of one signal,
+			// and no handler of this process's runs.
+			let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+			IGNORED.store(previous != libc::SIG_ERR, Ordering::SeqCst);
+			default(info);
+		}));
+		let failed = fail_midway();
+		drop(panic::take_hook());
+		// SAFETY: as above.
+		unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+		let (recorded, outlived) = recorded_child();
+		let left = children_ended();
+		let fixtures = fixtures();
+		assert_failed_at_refusal(failed.as_deref());
+		assert!(IGNORED.load(Ordering::SeqCst), "the failure could not ignore SIGCHLD");
+		assert_eq!(recorded.len(), 1, "the refusing git recorded {recorded:?} as the add child");
+		assert!(
+			fixtures.len() == 1 && fixtures[0].join("source").is_dir(),
+			"the failed test did not keep its fixture, and only it: {fixtures:?}"
+		);
+		assert!(outlived.is_empty(), "the add child outlived the failed test: {outlived:?}");
+		assert!(left.is_empty(), "the failed test left child processes: {left:?}");
+	}
 }
