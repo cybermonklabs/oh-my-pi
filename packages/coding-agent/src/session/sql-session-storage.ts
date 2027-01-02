@@ -11151,7 +11151,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// An update that matched no row is the request's own answer: the row is gone, and the attempt rolls
 					// back as a known refusal (CHAIN9 section 4, decision 7). Every update sets a new `write_id`, so on
 					// MySQL and MariaDB a row it matched always counts as changed.
-					if (!(this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1)) throw enoent(path);
+					if (
+						!(this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) &&
+						((await run(transaction, this.#q.exists, { path })) as unknown[]).length === 0
+					)
+						throw enoent(path);
 					if (journal) outcome.result = await this.#leftResult(transaction, path);
 				},
 				undefined,
