@@ -4192,7 +4192,7 @@ pub fn start_sub(
 					&& let Some(FrameKind::Script { aux, .. }) =
 						child.frames.first_mut().map(|f| &mut f.kind)
 				{
-					aux.get_or_insert_with(Box::default).no_aliases = true;
+					aux.get_or_insert_with(Box::default).no_aliases = false;
 				}
 				child
 			} else {
