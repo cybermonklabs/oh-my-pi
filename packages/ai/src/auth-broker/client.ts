@@ -687,7 +687,8 @@ export class AuthBrokerClient {
 	 * ({@link recoversBearer}): it rejected the bearer before any mutation the request asked for ran. The reread and
 	 * the replay each end with `callerSignal`, and also `timeoutMs` after they start when a timeout is given: the
 	 * first attempt may have spent its own, as a snapshot long-poll does when the broker rejects it at the end of its
-	 * wait. A source that fails sets `recovery.failed`, and its error propagates as it is.
+	 * wait. A source that fails sets `recovery.failed`, and its error propagates scrubbed ({@link #scrubbed}): a
+	 * caller's source can quote a bearer this client sent before.
 	 *
 	 * The rejection is an error answer, so the next request, also one sent while the bearer is read again, drops its
 	 * pooled connection. The replay does not wait for the rejection's body, and it is always sent with
@@ -709,7 +710,7 @@ export class AuthBrokerClient {
 		} catch (error) {
 			recovery.failed = true;
 			void response.body?.cancel().catch(() => {});
-			throw error;
+			throw this.#scrubbed(error);
 		}
 		const authorization = `Bearer ${bearer}`;
 		if (authorization === init.headers.Authorization || callerSignal?.aborted) return response;
@@ -725,7 +726,8 @@ export class AuthBrokerClient {
 	 * read must not spend the transport's, which a long-poll needs whole), follows no redirect, and does not retry
 	 * a mutation whose transport failed after an unknown outcome. Each attempt, and the replay after a marked
 	 * bearer rejection, gets its own timeout from when it is sent. A bearer source that fails while recovering a
-	 * rejection is reported as it is, without a retry.
+	 * rejection is reported without a retry. A source's error leaves scrubbed ({@link #scrubbed}), before an attempt
+	 * or while recovering: a caller's source can quote a bearer this client sent before.
 	 */
 	async #fetchRaw(
 		method: "GET" | "POST" | "DELETE",
@@ -766,9 +768,12 @@ export class AuthBrokerClient {
 		let lastError: unknown;
 		for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
 			if (recovery) {
-				const bearer = this.#sent(
-					await readBearer(recovery.source, withTimeout(opts.signal, timeoutMs), opts.signal),
-				);
+				let bearer: string;
+				try {
+					bearer = this.#sent(await readBearer(recovery.source, withTimeout(opts.signal, timeoutMs), opts.signal));
+				} catch (error) {
+					throw this.#scrubbed(error);
+				}
 				headers.Authorization = `Bearer ${bearer}`;
 			}
 			const signal = withTimeout(opts.signal, timeoutMs);
@@ -804,7 +809,7 @@ export class AuthBrokerClient {
 				return response;
 			} catch (error) {
 				lastError = error;
-				if (recovery?.failed) throw error;
+				if (recovery?.failed) throw this.#scrubbed(error);
 				// Caller-driven abort wins over retry — the caller said stop.
 				if (opts.signal?.aborted) {
 					if (error instanceof AuthBrokerError && error.status !== undefined) throw error;

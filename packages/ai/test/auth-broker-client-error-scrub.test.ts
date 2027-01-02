@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import { AUTH_BROKER_VERSION_HEADER, AuthBrokerClient, RemoteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
+	AUTH_BROKER_VERSION_HEADER,
+	AuthBrokerClient,
+	RemoteAuthCredentialStore,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 
@@ -180,5 +185,66 @@ describe("auth broker client errors", () => {
 		expect(warned).toHaveLength(2);
 		expect(JSON.stringify(warned[0])).not.toContain(BEARER);
 		expect(warned[1]).toMatchObject({ brokerVersion: "0.0.1-other" });
+	});
+});
+
+describe("a bearer source that fails after the client sent its bearer", () => {
+	/**
+	 * A client whose source returns `BEARER` for its first `failAt - 1` reads and then rejects with `failure`. The
+	 * broker answers the first request 304 and each later one with the marked 401 of a retired bearer.
+	 */
+	function clientWithFailingSource(failAt: number, failure: Error): AuthBrokerClient {
+		let reads = 0;
+		let requests = 0;
+		const fetchImpl = Object.assign(
+			async () => {
+				requests += 1;
+				if (requests === 1) return new Response(null, { status: 304 });
+				return Response.json(
+					{ error: "unauthorized" },
+					{ status: 401, headers: { [AUTH_BROKER_BEARER_REJECTED_HEADER]: "1" } },
+				);
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		return new AuthBrokerClient({
+			url: "http://broker.invalid",
+			token: async () => {
+				reads += 1;
+				if (reads >= failAt) throw failure;
+				return BEARER;
+			},
+			maxRetries: 0,
+			fetchImpl,
+		});
+	}
+
+	async function secondRequestFailure(client: AuthBrokerClient): Promise<unknown> {
+		expect(await client.fetchSnapshot({ ifGenerationGt: 1 })).toEqual({ status: 304, generation: 1 });
+		return client.fetchSnapshot({ ifGenerationGt: 1 }).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+	}
+
+	for (const [read, failAt] of [
+		["the next request's read", 2],
+		["the reread after a marked 401", 3],
+	] as const) {
+		test(`returns no sent bearer in its error from ${read}`, async () => {
+			const error = await secondRequestFailure(
+				clientWithFailingSource(failAt, new Error(`bearer file unreadable, it held ${BEARER}`)),
+			);
+			expect(error).toBeInstanceOf(Error);
+			expect(String(error)).toContain("bearer file unreadable, it held ");
+			for (const shown of [String(error), Bun.inspect(error)]) expect(shown).not.toContain(BEARER);
+		});
+	}
+
+	test("keeps an error that quotes no bearer as the same object", async () => {
+		for (const failAt of [2, 3]) {
+			const failure = new Error("bearer file missing");
+			expect(await secondRequestFailure(clientWithFailingSource(failAt, failure))).toBe(failure);
+		}
 	});
 });
