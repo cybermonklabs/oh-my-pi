@@ -1102,6 +1102,21 @@ describe("TrayFeed", () => {
 		]);
 	});
 
+	it("stops a selection's turns as they run now and names in one warning those with no turn to stop", () => {
+		const f = seeded();
+		f.refs.push(ref("Keep", "running", 4));
+		f.sessions.push(observed("Keep", "active"));
+		const { host, tray } = setup(f);
+		tray.describe();
+		// After the build an agent starts and Scout's turn ends; no rebuild has run since.
+		f.refs = [ref("Scout", "idle"), ...f.refs.slice(1), ref("Late", "running", 5)];
+		f.sessions = [observed("Scout", "completed"), ...f.sessions.slice(1)];
+
+		tray.act("tray.batch.stop", JSON.stringify(["Late", "Scout", "Keep", "Gone", "Late"]));
+		expect(host.stopTurn.mock.calls).toEqual([["Late"], ["Keep"]]);
+		expect(host.warn.mock.calls).toEqual([["Stop turn found no turn running for Scout, Gone."]]);
+	});
+
 	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
 		const f = seeded();
 		f.refs.push({ ...ref("Advisor", "idle", 1), kind: "advisor" });

@@ -1293,8 +1293,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const handle = ref?.session;
-		if (handle && isAgentViewSession(handle)) void this.#inputController.stopAgent(id, handle);
-		else this.showWarning(`Agent ${id} has no session in this process, so its turn cannot be stopped here.`);
+		if (handle && isAgentViewSession(handle)) {
+			void this.#inputController.stopAgent(id, handle);
+		} else if (ref && !handle && ref.status === "running") {
+			// Registered as running before its session is built and attached; its first turn starts after that.
+			this.showWarning(`Agent ${id} is still starting, so its turn cannot be stopped yet.`);
+		} else {
+			this.showWarning(`Agent ${id} has no session in this process, so its turn cannot be stopped here.`);
+		}
 	}
 
 	/** Run failed agent `id` again from the tray (`tray.retry`): revive it and ask for a new run of its assignment. */

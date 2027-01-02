@@ -1762,7 +1762,12 @@ export class TrayFeed {
 	#batch(act: "tray.batch.steer" | "tray.batch.stop" | "tray.batch.kill" | "tray.batch.model", value: string): void {
 		const refs = tryParseJson(value);
 		if (!Array.isArray(refs) || !refs.every((ref): ref is string => typeof ref === "string")) return;
-		const active = [...new Set(refs)].filter(ref => {
+		const selected = [...new Set(refs)];
+		if (act === "tray.batch.stop") {
+			this.#stopTurns(selected);
+			return;
+		}
+		const active = selected.filter(ref => {
 			const card = this.#itemsByRef.get(ref);
 			return card?.item === "agent" && isActive(card.status);
 		});
@@ -1776,13 +1781,22 @@ export class TrayFeed {
 				if (active.every(id => input.canSwitchModel(id))) this.#host.switchModel(active);
 				break;
 			}
-			case "tray.batch.stop":
-				for (const id of active) this.#host.stopTurn(id);
-				break;
 			case "tray.batch.kill":
 				for (const id of active) this.#host.killAgent(id);
 				break;
 		}
+	}
+
+	/** Stop each selected agent's turn as a single Stop does, from what runs now; one warning names the rest. */
+	#stopTurns(refs: readonly string[]): void {
+		const input = this.#host.input();
+		const idle: string[] = [];
+		for (const ref of refs) {
+			const status = this.#agent(ref, undefined, input)?.status;
+			if (status && isActive(status)) this.#host.stopTurn(ref);
+			else idle.push(ref);
+		}
+		if (idle.length > 0) this.#host.warn(`Stop turn found no turn running for ${idle.join(", ")}.`);
 	}
 
 	/** Open or close the Tape; while open its live edge moves every {@link TAPE_TICK_MS}. */

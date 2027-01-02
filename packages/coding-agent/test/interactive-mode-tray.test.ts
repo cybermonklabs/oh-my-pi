@@ -870,6 +870,19 @@ describe("InteractiveMode tray", () => {
 		expect(manager.getJob("TrayOther")?.status).toBe("running");
 	});
 
+	it("says that an agent still starting has no turn to stop yet when its card's Stop is pressed", async () => {
+		const mode = await open();
+		// How an agent is registered before its session is built: running, with no session until that is attached.
+		sub("TrayNext", { status: "running" });
+		await traySynced();
+		const card = children(trayOf()).find(node => node.p?.ref === "TrayNext");
+		expect(JSON.stringify(card)).toContain("tray.stop=TrayNext");
+		const warned = spyOn(mode, "showWarning");
+
+		trayAction("tray.stop", "TrayNext");
+		expect(warned.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining("is still starting")]);
+	});
+
 	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {
 		const mode = await open();
 		const { promise, resolve } = Promise.withResolvers<string>();
