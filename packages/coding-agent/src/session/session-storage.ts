@@ -800,6 +800,23 @@ export function sessionLeaseRoot(file: string): { id: string; stem: string } | u
 	return undefined;
 }
 
+/**
+ * The session row `file` is written under, as given (never resolved): `file` itself when no path part before its last
+ * is a session file's stem (a session's own file, a `<stem>.<ext>` beside it, or a key of no session), else
+ * `<dir>/<stem>.jsonl` of the first such part (a file under the session's artifacts directory `<stem>/`).
+ */
+export function sessionRowOf(file: string): string {
+	const parts = file.split(path.sep);
+	for (let index = 0; index < parts.length - 1; index++) {
+		const part = parts[index]!;
+		const match = SESSION_STEM_RE.exec(part);
+		if (!match?.[1]) continue;
+		const name = part.slice(0, part.length - (match[2]?.length ?? 0));
+		return [...parts.slice(0, index), `${name}.jsonl`].join(path.sep);
+	}
+	return file;
+}
+
 /** How a caller holds a session's ownership claim; see {@link SessionStorage.claimSession}. */
 export interface SessionClaimOptions {
 	/**

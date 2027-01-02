@@ -54,10 +54,12 @@ import {
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
+	sessionRowOf,
 	storedSessionHeader,
 	storedSessionId,
 	tryAcquireSessionLock,
 } from "./session-storage";
+import { canonicalProfile, ensureMoveScope } from "./move-scope";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
@@ -231,6 +233,13 @@ export interface SqlSessionStorageOptions {
 	 * {@link SESSION_LEASE_HEARTBEAT_MS}; `expiryMs` must exceed `heartbeatMs`.
 	 */
 	lease?: { expiryMs: number; heartbeatMs: number };
+	/**
+	 * The sessions directory this store's sessions live under, as the process names it (`getSessionsDir()`). A store
+	 * that claims sessions on a table with `move_scope` and is given its sessions directory takes part in SQL project
+	 * moves: at start-up it reads (or makes) this host's scope file for that directory and writes the scope into every
+	 * session row it creates. Without it the store takes no part in moves.
+	 */
+	profile?: string;
 }
 
 /** A lease whose heartbeat is older than this, by the database clock, may be taken over. */
@@ -3232,6 +3241,7 @@ function buildQueries(
 	leaseExpiryMs: number,
 	leaseHeartbeatMs: number,
 	schema?: string,
+	scoped = false,
 ): DialectQueries {
 	// PostgreSQL statements name every table with its schema: the opening sets search_path to pg_catalog, pg_temp.
 	const relation = (relationName: string): string =>
@@ -3302,17 +3312,29 @@ function buildQueries(
 	const writesId = adapter !== "postgres";
 	const tagOf = (row: string): string => (writesId ? `${row}write_id` : `CAST(${row}xmin AS text)`);
 	const setsId = writesId ? ", write_id = @write_id" : "";
-	const rowColumns = `path, content, mtime_ms, title, title_source, title_updated_at, byte_len${writesId ? ", write_id" : ""}`;
-	const rowValues = `@path, '', @mtime, @title, @title_source, @title_updated_at, @len${writesId ? ", @write_id" : ""}`;
+	// A store that takes part in project moves ({@link SqlSessionStorageBackend.moveScope}) gives each session row it
+	// inserts a host scope; no update ever names the column, so a row keeps the scope it was made with. A row under a
+	// session's directory (`@scope_parent` names that session's file) takes the session row's scope as it is at this
+	// insert, NULL included; with no session row, and for every other row (`@scope_parent` NULL), the store's own.
+	const text = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS text)` : expr);
+	const scopeColumn = scoped ? ", move_scope" : "";
+	const scopeValue = scoped
+		? `, (CASE WHEN ${text("@scope_parent")} IS NULL THEN ${text("@move_scope")} ` +
+			`WHEN EXISTS (SELECT 1 FROM ${table} AS sp WHERE sp.path = ${text("@scope_parent")}) ` +
+			`THEN (SELECT sp.move_scope FROM ${table} AS sp WHERE sp.path = ${text("@scope_parent")}) ` +
+			`ELSE ${text("@move_scope")} END)`
+		: "";
+	const rowColumns = `path, content, mtime_ms, title, title_source, title_updated_at, byte_len${writesId ? ", write_id" : ""}${scopeColumn}`;
+	const rowValues = `@path, '', @mtime, @title, @title_source, @title_updated_at, @len${writesId ? ", @write_id" : ""}${scopeValue}`;
 	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
 	const growOnConflict = `ON CONFLICT (path) DO UPDATE SET byte_len = ${table}.byte_len + excluded.byte_len, mtime_ms = excluded.mtime_ms`;
 	// Grow the session row by `@len` bytes, inserting it when missing: the first step of an append.
 	const growRow = writesId
-		? `INSERT INTO ${table} (path, content, mtime_ms, byte_len, write_id) VALUES (@path, '', @mtime, @len, @write_id) ` +
+		? `INSERT INTO ${table} (path, content, mtime_ms, byte_len, write_id${scopeColumn}) VALUES (@path, '', @mtime, @len, @write_id${scopeValue}) ` +
 			(mysql
 				? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime, write_id = @write_id"
 				: `${growOnConflict}, write_id = excluded.write_id`)
-		: `INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
+		: `INSERT INTO ${table} (path, content, mtime_ms, byte_len${scopeColumn}) VALUES (@path, '', @mtime, @len${scopeValue}) ` +
 			(mysql ? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime" : growOnConflict);
 	// Where the stored bytes of `@path` end, the end of its last part or else of the session row's own content, as
 	// SQLite's statement that grows the row returns it before a part is written (see DialectQueries.storedEnd).
@@ -3493,8 +3515,8 @@ function buildQueries(
 			: `WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} `;
 		const made = sql(
 			sizeStep +
-				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
-				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
+				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len${scopeColumn}) ` +
+				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len}${scopeValue} ` +
 				gate +
 				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}` +
 				`${reports ? ", CAST(xmin AS text) AS left_tag" : ""}), ` +
@@ -5924,7 +5946,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
 	readonly #leaseTable: string;
-	readonly #q: DialectQueries;
+	/** The store's statements: rebuilt once at start-up to name `move_scope` when the store takes part in moves. */
+	#q: DialectQueries;
 	/** The schema of the store's PostgreSQL tables ({@link PG_SCHEMA}); unset on other dialects. */
 	readonly #schema: string | undefined;
 	readonly #createTable: boolean;
@@ -6018,6 +6041,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * without it names no `move_scope` in any statement and cannot take part in a SQL project move.
 	 */
 	#moveScopeColumn = false;
+	/** The sessions directory the store was given ({@link SqlSessionStorageOptions.profile}). */
+	readonly #profile: string | undefined;
+	/**
+	 * This host's scope, set at start-up when the store takes part in SQL project moves ({@link moveScope}): it
+	 * claims sessions, its table has `move_scope`, and this host's scope file for its sessions directory reads, or
+	 * is made, with this host. Every session row the store then creates carries it.
+	 */
+	#moveScope: string | undefined;
 	/**
 	 * MySQL's or MariaDB's `max_allowed_packet` as the server gives a new connection, once read (see
 	 * {@link #maxPacket}); read again before a write it refuses is refused, and after a write is refused for its
@@ -6083,6 +6114,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#schema = this.#adapter === "postgres" ? PG_SCHEMA : undefined;
 		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, lease.heartbeatMs, this.#schema);
 		this.#createTable = options.createTable !== false;
+		this.#profile = options.profile;
 		this.#maxRowBlobBytes = maxBlobBytes;
 		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client) : undefined;
 		this.#sqliteWrites = this.#adapter === "sqlite" ? sqliteWrites(options.client) : undefined;
@@ -6124,6 +6156,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether the session table has the host scope column `move_scope`, as start-up read it. */
 	get moveScopeColumn(): boolean {
 		return this.#moveScopeColumn;
+	}
+
+	/**
+	 * This host's scope when the store takes part in SQL project moves, as start-up decided it; `undefined` when it
+	 * does not (no claims, no `move_scope` column, no sessions directory, or no scope file of this host's).
+	 */
+	get moveScope(): string | undefined {
+		return this.#moveScope;
 	}
 
 	init(): Promise<void> {
@@ -6197,6 +6237,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
 				await this.#checkTables();
 				await this.#checkLockSyntax();
+				await this.#enableMoves();
 				return;
 			}
 			// Every table first, in one step (see #createTables). The lease table
@@ -6241,7 +6282,49 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
 			await this.#checkTables();
 			await this.#checkLockSyntax();
+			await this.#enableMoves();
 		});
+	}
+
+	/**
+	 * Start-up's last step, with `createTable` on or off: decide whether this store takes part in SQL project moves.
+	 * It does when it claims sessions, its table has `move_scope`, and it was given its sessions directory whose scope
+	 * file reads, or is made, with this host; its statements then give every session row they create this host's
+	 * scope. A store on a table without the column reads and makes no per-host file. A scope file that cannot be read
+	 * or made leaves the store out of moves, with one warning, and changes nothing else.
+	 */
+	async #enableMoves(): Promise<void> {
+		if (this.#gate === undefined || !this.#moveScopeColumn || this.#profile === undefined) return;
+		let scope: string | undefined;
+		try {
+			scope = await ensureMoveScope(canonicalProfile(this.#profile), this.#profile);
+		} catch (err) {
+			logger.warn("SqlSessionStorage: could not read or make this host's move scope file, so this store takes no part in project moves of SQL sessions", {
+				profile: this.#profile,
+				error: toError(err).message,
+			});
+			return;
+		}
+		if (scope === undefined) return;
+		this.#moveScope = scope;
+		this.#q = buildQueries(
+			this.#adapter,
+			this.#table,
+			this.#leaseTable,
+			this.#expiryMs,
+			this.#heartbeatMs,
+			this.#schema,
+			true,
+		);
+	}
+
+	/**
+	 * The scope values every statement that may create a session row binds: this store's scope, and the session row
+	 * `path` is written under when that is another row ({@link sessionRowOf}), whose scope a new row then takes.
+	 */
+	#scopeValues(path: string): { move_scope: string | null; scope_parent: string | null } {
+		const row = sessionRowOf(path);
+		return { move_scope: this.#moveScope ?? null, scope_parent: row === path ? null : row };
 	}
 
 	/**
@@ -10746,6 +10829,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
 			write_id: newWriteId(),
+			...this.#scopeValues(path),
 		};
 		if (expectedSize === null) {
 			const result = await run(transaction, this.#q.insertRowIfMissing, row);
@@ -11310,7 +11394,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						// The row grows by the whole line, and its first part goes in at the old length. On SQLite a part's
 						// rowid comes from the clock read here, after any delete it follows (see partRowids).
 						const [first, ...rest] = parts;
-						const values = { path, content: first.content, mtime: mtimeMs, len, write_id: writeId };
+						const values = {
+							path,
+							content: first.content,
+							mtime: mtimeMs,
+							len,
+							write_id: writeId,
+							...this.#scopeValues(path),
+						};
 						const answers: SqlSessionStorageResult[] = [];
 						for (const query of this.#q.append)
 							answers.push(await run(transaction, query, { ...values, now: Date.now() }));
@@ -11387,6 +11478,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// The line's one part, at the old length; an empty line inserts none.
 			o0: len > 0 ? 0 : null,
 			c0: len > 0 ? line : null,
+			...this.#scopeValues(path),
 		};
 		// A tag of another kind (`w:…`, or `none`) matches no `xmin`.
 		if (tagged) values.tag = expectedTag.startsWith("x:") ? expectedTag.slice(2) : "none";
