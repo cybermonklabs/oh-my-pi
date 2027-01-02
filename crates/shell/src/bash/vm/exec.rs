@@ -2264,7 +2264,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		// shell only under the options it left, and may return instead.
 		// The dialect of the code the trap interrupted (the mode is back),
 		// not the action's.
-		let zerr = exit && vp.mode.dialect() == Dialect::Zsh && exit_key == Some(TrapKey::Err);
+		let zerr = exit && mode.dialect() == Dialect::Zsh && exit_key == Some(TrapKey::Err);
 		let (exit, zerr_returns) = match zerr.then(|| zsh_zerr_decides(k, cx, vp)) {
 			Some(ZerrEnd::Exit) | None => (exit, false),
 			Some(ZerrEnd::Return) => (false, true),
