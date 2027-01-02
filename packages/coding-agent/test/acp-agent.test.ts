@@ -2033,13 +2033,15 @@ describe("ACP agent", () => {
 	async function openStoredOnDisk(openDelivery = true) {
 		const opened = await openWithFakeTimers({}, openDelivery);
 		const manager = opened.session.sessionManager;
+		// Before the first write: the session keeps its writer open, and the disk refuses only through a writer it opened.
+		let file: string | undefined;
+		const disk = installFullDisk(fpath => fpath === file, false);
+		onTestFinished(() => void vi.restoreAllMocks());
 		manager.appendMessage(userMessage("stored"));
 		await manager.ensureOnDisk();
 		await manager.flush();
-		const file = manager.getSessionFile();
+		file = manager.getSessionFile();
 		if (!file) throw new Error("expected a session file");
-		const disk = installFullDisk(fpath => fpath === file, false);
-		onTestFinished(() => void vi.restoreAllMocks());
 		const append = async (text: string) => {
 			manager.appendMessage(userMessage(text));
 			await manager.flush().catch(() => {});
