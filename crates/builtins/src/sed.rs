@@ -33,7 +33,7 @@ use std::{
 	collections::HashMap,
 	ffi::OsString,
 	fmt,
-	io::{BufRead, BufReader},
+	io::{self, BufRead, BufReader},
 	rc::Rc,
 };
 
@@ -43,7 +43,7 @@ use crate::{
 };
 
 use crate::sed::{
-	error_handling::{ScriptLocation, read_error},
+	error_handling::{ScriptLocation, directory_open_error, read_error},
 	fast_regex::{Captures, Match, Regex},
 	named_writer::NamedWriter,
 	script_char_provider::ScriptCharProvider,
@@ -150,13 +150,16 @@ impl LineSource {
 	}
 
 	/// Returns the next line with its terminator, or `None` at end of file or if the file can't be opened.
+	/// A directory fails as GNU's read of it does: Unix opens it and fails the read, Windows refuses the open.
 	pub fn next_line(&mut self, host: &Host, separator: u8) -> SedResult<Option<Vec<u8>>> {
 		if matches!(self.reader, LineSourceState::Unopened) {
 			self.reader = if self.stdin {
 				LineSourceState::Open(Box::new(BufReader::new(host.stdin.file().clone())))
 			} else {
-				match host.fs().open(host.resolve(&self.path)) {
+				let path = host.resolve(&self.path);
+				match host.fs().open(&path).map_err(|e| directory_open_error(host.fs(), &path, false, e)) {
 					Ok(file) => LineSourceState::Open(Box::new(BufReader::new(file))),
+					Err(e) if e.kind() == io::ErrorKind::IsADirectory => return Err(read_error(&self.path, &e)),
 					Err(_) => LineSourceState::Closed,
 				}
 			};
@@ -5312,6 +5315,8 @@ pub mod error_handling {
 
 use std::{fmt, io, path::Path, rc::Rc};
 
+use omp_vfs::BlockingFs;
+
 use crate::host::strip_errno;
 use crate::sed::{
 	command::ProcessingContext, script_char_provider::ScriptCharProvider,
@@ -5504,6 +5509,28 @@ pub fn invalid_reference(group: usize) -> String {
 pub fn read_error(name: &Path, error: &io::Error) -> SedError {
 	SedError::new(4, format!("read error on {}: {}", name.display(), strip_errno(error)))
 }
+
+/// Return `error`, from a failed open of `path` through `fs`, as the `EISDIR`
+/// Unix gives when Windows refused the open because `path` is a directory:
+/// `CreateFileW` opens no directory without `FILE_FLAG_BACKUP_SEMANTICS` and
+/// fails with `ERROR_ACCESS_DENIED`. Unix fails a `write` open of any
+/// directory with `EISDIR` before it checks permissions, and opens a
+/// directory to read only when the caller may list it, so a read open reads
+/// as `EISDIR` only when the directory opens as one. With it the caller takes
+/// the directory branch it takes on Unix, as GNU sed does. A provider's
+/// refusal keeps its meaning, as do other errors and every error on another
+/// platform.
+pub fn directory_open_error(fs: &BlockingFs, path: &Path, write: bool, error: io::Error) -> io::Error {
+	let directory = || if write { fs.is_dir(path) } else { fs.open_dir(path, true).is_ok() };
+	if cfg!(windows)
+		&& error.kind() == io::ErrorKind::PermissionDenied
+		&& fs.is_native_local(path)
+		&& directory()
+	{
+		return io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+	}
+	error
+}
 }
 pub mod fast_io {
 // Zero-copy line-based I/O
@@ -5535,7 +5562,7 @@ use std::{
 use memchr::memchr;
 use omp_vfs::BlockingFs;
 use crate::host::Host;
-use crate::sed::error_handling::{SedResult, read_error};
+use crate::sed::error_handling::{SedResult, directory_open_error, read_error};
 
 // Define two cursors for iterating over lines:
 // - SliceLineCursor over a file read whole into memory,
@@ -5844,7 +5871,9 @@ impl<'a> LineReader<'a> {
 
 		// input file operands resolve
 		// against the shell working directory.
-		let file = host.fs().open(host.resolve(path))?;
+		let resolved = host.resolve(path);
+		let file =
+			host.fs().open(&resolved).map_err(|e| directory_open_error(host.fs(), &resolved, false, e))?;
 		if file.metadata().is_ok_and(|meta| meta.is_dir()) {
 			return Err(io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"));
 		}
@@ -6066,7 +6095,7 @@ impl OutputBuffer {
 			self.flush_slice(WriteRange::Complete)?;
 		}
 
-		let mut file = match fs.open(path) {
+		let mut file = match fs.open(path).map_err(|e| directory_open_error(fs, path, false, e)) {
 			Ok(file) if file.metadata().is_ok_and(|meta| meta.is_dir()) => {
 				return Err(read_error(name, &io::Error::new(io::ErrorKind::IsADirectory, "Is a directory")));
 			},
@@ -8063,7 +8092,7 @@ use omp_vfs::{File, OpenOptions};
 use crate::host::{Host, ShellPaths, strip_errno};
 use crate::sed::{
 	command::ProcessingContext,
-	error_handling::{SedError, SedResult},
+	error_handling::{SedError, SedResult, directory_open_error},
 	fast_io::{IOChunk, OutputBuffer},
 };
 
@@ -8201,13 +8230,15 @@ impl NamedWriter {
 			Some(DescriptorPath::Fd(STDOUT_FD)) => Target::Stdout,
 			Some(DescriptorPath::Fd(STDERR_FD)) => Target::Stderr,
 			_ => {
+				let resolved = paths.resolve(&path);
 				let file = paths
 					.fs()
 					.open_with(
-						paths.resolve(&path),
+						&resolved,
 						OpenOptions::new().create(true).write(true).truncate(true),
 					)
 					.map_err(|e| {
+						let e = directory_open_error(paths.fs(), &resolved, true, e);
 						SedError::new(4, format!("couldn't open file {}: {}", path.display(), strip_errno(&e)))
 					})?;
 				Target::File(BlockWriter::new(file))
@@ -9653,7 +9684,7 @@ use crate::openfile::OpenFile;
 use crate::{
 	host::{ShellPaths, strip_errno},
 	sed::{
-		error_handling::{ScriptOrigin, SedError, SedResult},
+		error_handling::{ScriptOrigin, SedError, SedResult, directory_open_error},
 		script_char_provider::ScriptCharProvider,
 	},
 };
@@ -9846,14 +9877,19 @@ impl ScriptLineProvider {
 				if p.as_os_str() == "-" {
 					Box::new(BufReader::new(self.stdin.as_ref().expect("stdin stream missing").clone()))
 				} else {
-					let file = self.paths.fs().open(self.paths.resolve(p)).map_err(|e| {
-						SedError::new(4, format!("couldn't open file {}: {}", p.display(), strip_errno(&e)))
-					})?;
+					let fs = self.paths.fs();
+					let resolved = self.paths.resolve(p);
 					// GNU reads a directory as an empty script.
-					if file.metadata().is_ok_and(|meta| meta.is_dir()) {
-						Box::new(io::empty())
-					} else {
-						Box::new(BufReader::new(file))
+					match fs.open(&resolved).map_err(|e| directory_open_error(fs, &resolved, false, e)) {
+						Ok(file) if file.metadata().is_ok_and(|meta| meta.is_dir()) => Box::new(io::empty()),
+						Ok(file) => Box::new(BufReader::new(file)),
+						Err(e) if e.kind() == io::ErrorKind::IsADirectory => Box::new(io::empty()),
+						Err(e) => {
+							return Err(SedError::new(
+								4,
+								format!("couldn't open file {}: {}", p.display(), strip_errno(&e)),
+							));
+						},
 					}
 				}
 			},
@@ -11999,7 +12035,6 @@ mod tests {
 			(&["p", "f1", "d"][..], "a\na\n", read_error, 4),
 			(&["-n", "$p", "f1", "d"][..], "a\n", "", 0),
 			(&["N", "f1", "d"][..], "a\n", "", 0),
-			(&["r d"][..], "x\n", read_error, 4),
 			(&["-i", "p", "d"][..], "", "sed: couldn't edit d: not a regular file\n", 4),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(args, "x\n", dir.path());
@@ -12008,6 +12043,140 @@ mod tests {
 				(status, out, err),
 				"{args:?}"
 			);
+		}
+	}
+
+	#[test]
+	fn builtin_reports_a_directory_r_file_like_gnu() {
+		// GNU's `r` and `0r` open a directory and fail its read. On Windows the
+		// open failed with "Permission denied", and `r` copied nothing, as for a
+		// missing file.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		for (script, out) in [("r d", "x\n"), ("0r d", "")] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "x\n", dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(4, out, "sed: read error on d: Is a directory\n"),
+				"{script}"
+			);
+		}
+	}
+
+	#[test]
+	fn builtin_reports_a_directory_r_line_file_like_gnu() {
+		// GNU's `R` opens a directory and fails its first read. On Windows the
+		// open failed with "Permission denied", and `R` read nothing, as from a
+		// missing file.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		let (code, capture) = crate::host::run_util::<Sed>(&["R d"], "x\n", dir.path());
+		assert_eq!(
+			(code, capture.out().as_str(), capture.err().as_str()),
+			(4, "", "sed: read error on d: Is a directory\n")
+		);
+	}
+
+	#[test]
+	fn builtin_reports_a_directory_w_file_like_gnu() {
+		// GNU fails the open of a `w`, `W` or `s///w` file that is a directory
+		// with "Is a directory"; on Windows the open failed with "Permission
+		// denied".
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		for script in ["w d", "W d", "s/x/y/w d"] {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], "x\n", dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(4, "", "sed: couldn't open file d: Is a directory\n"),
+				"{script}"
+			);
+		}
+	}
+
+	/// Removes the backup and restore privileges from the process token, so
+	/// an access check honours a directory's DACL. With the backup privilege
+	/// enabled (Git Bash enables it for an administrator, and every child
+	/// inherits it) an open with `FILE_FLAG_BACKUP_SEMANTICS`, which is how
+	/// the VFS opens a directory, passes any DACL, as root lists any directory
+	/// on Unix. nextest runs each test in a process of its own.
+	#[cfg(windows)]
+	fn remove_backup_privileges() {
+		use windows_sys::Win32::{
+			Foundation::{CloseHandle, HANDLE, LUID},
+			Security::{
+				AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+				SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+			},
+			System::Threading::{GetCurrentProcess, OpenProcessToken},
+		};
+		let mut token: HANDLE = std::ptr::null_mut();
+		// SAFETY: `token` is a valid out pointer; the pseudo handle needs no close.
+		let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) };
+		assert_ne!(opened, 0, "OpenProcessToken: {}", std::io::Error::last_os_error());
+		for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+			let mut luid = LUID::default();
+			// SAFETY: `name` is a static NUL-terminated wide string; `luid` is a
+			// valid out pointer.
+			let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) };
+			assert_ne!(found, 0, "LookupPrivilegeValueW: {}", std::io::Error::last_os_error());
+			let state = TOKEN_PRIVILEGES {
+				PrivilegeCount: 1,
+				Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_REMOVED }],
+			};
+			// SAFETY: `token` was opened with TOKEN_ADJUST_PRIVILEGES and `state`
+			// outlives the call; no previous state is asked for. A token without
+			// the privilege succeeds with ERROR_NOT_ALL_ASSIGNED, as wanted.
+			let adjusted = unsafe {
+				AdjustTokenPrivileges(token, 0, &state, 0, std::ptr::null_mut(), std::ptr::null_mut())
+			};
+			assert_ne!(adjusted, 0, "AdjustTokenPrivileges: {}", std::io::Error::last_os_error());
+		}
+		// SAFETY: `token` is an open handle this function owns.
+		unsafe { CloseHandle(token) };
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn builtin_reports_an_unlistable_directory_like_gnu() {
+		// A directory the caller may not list: GNU opens it to read nowhere
+		// ("Permission denied"; `r` and `R` read it as a missing file) and
+		// fails a write open with "Is a directory", which Unix checks before
+		// permissions. `icacls` denies everyone the listing.
+		use std::os::windows::fs::OpenOptionsExt;
+
+		use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY};
+		remove_backup_privileges();
+		let dir = tempfile::tempdir().unwrap();
+		let d = dir.path().join("d");
+		std::fs::create_dir(&d).unwrap();
+		let icacls = |args: &[&str]| {
+			let out = std::process::Command::new("icacls").arg(&d).args(args).output().unwrap();
+			assert!(out.status.success(), "icacls {args:?}: {out:?}");
+		};
+		icacls(&["/deny", "*S-1-1-0:(RD)"]);
+		// The control: a listing open of `d`, as the VFS makes one, fails.
+		let listing = std::fs::OpenOptions::new()
+			.access_mode(FILE_LIST_DIRECTORY)
+			.custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+			.open(&d)
+			.map(drop);
+		let mut rows = Vec::new();
+		for (args, stdin, expected) in [
+			(&["p", "d"][..], "x\n", (2, "", "sed: can't read d: Permission denied\n")),
+			(&["-f", "d", "-e", "p"], "a\n", (4, "", "sed: couldn't open file d: Permission denied\n")),
+			(&["r d"], "x\n", (0, "x\n", "")),
+			(&["R d"], "x\n", (0, "x\n", "")),
+			(&["w d"], "x\n", (4, "", "sed: couldn't open file d: Is a directory\n")),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			rows.push((args, (code, capture.out(), capture.err()), expected));
+		}
+		// Give the listing back first, so the temporary directory can go.
+		icacls(&["/remove:d", "*S-1-1-0"]);
+		assert!(listing.is_err(), "the denial left d listable: {listing:?}");
+		for (args, (code, out, err), expected) in rows {
+			assert_eq!((code, out.as_str(), err.as_str()), expected, "{args:?}");
 		}
 	}
 
