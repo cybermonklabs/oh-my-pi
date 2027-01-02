@@ -272,13 +272,16 @@ const WT_CELL_REREAD_MS = 250;
 /** modifyOtherKeys (`CSI 27 ; mods ; code ~`) or its CSI u form (`CSI code ; mods u`). */
 const ENCODED_KEY = /^\x1b\[(?:27;(\d+);(\d+)~|(\d+);(\d+)u)$/;
 
-/** Whether `raw` is a printable key with Alt among its modifiers, sent as a CSI sequence. */
+/**
+ * Whether `raw` is a printable key with Alt alone as its modifier, sent as a CSI sequence. Ctrl+Alt or
+ * Alt+Shift in CSI form proves nothing: some encoders send only those as CSI, and plain Alt as ESC and the key.
+ */
 function isEncodedAltText(raw: string): boolean {
 	const match = ENCODED_KEY.exec(raw);
 	if (!match) return false;
 	const mods = Number(match[1] ?? match[4]);
 	const code = Number(match[2] ?? match[3]);
-	return ((mods - 1) & 2) !== 0 && code >= 0x20 && code !== 0x7f && (code < 0x80 || code >= 0xa0);
+	return mods === 3 && code >= 0x20 && code !== 0x7f && (code < 0x80 || code >= 0xa0);
 }
 
 /** Whether `path` is the terminal device open on `fd`. */
@@ -1060,8 +1063,9 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
-		if (event.type === "key" && this.#modifyOtherKeys && isEncodedAltText(event.key.raw)) {
-			// The terminal sent an Alt chord as a CSI sequence: it sends every Alt chord that way.
+		// The terminal sent an Alt chord as a CSI sequence: it sends every Alt chord that way. Key records
+		// (win32-input-mode) come from a different encoder and prove nothing about the main stream.
+		if (event.type === "key" && this.#modifyOtherKeys && !this.#win32Input && isEncodedAltText(event.key.raw)) {
 			this.#decoder.altKeysEncoded = true;
 		}
 		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
@@ -1407,6 +1411,10 @@ export class ProcessTerminalInput implements TerminalInput {
 	 * character stay an Alt chord. The proofs: tmux reporting this pane's key mode as `Ext 2`, or an
 	 * Alt chord received as a CSI sequence (see {@link #onInput}). Terminals are not queried: st, for
 	 * one, reads XTQMODKEYS (`CSI ? 4 m`) as SGR 4 and underlines.
+	 *
+	 * Limit: a reset from outside omp (`tmux send-keys -R`, or RIS or `CSI > 4 ; 0 m` written into the
+	 * pane by another process) is not seen. The proof then stays until omp's next stop or request, and
+	 * an Alt chord that arrives as ESC and a character reads as Escape and the character.
 	 */
 	#confirmAltKeys(): void {
 		const request = ++this.#altKeysRequest;

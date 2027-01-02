@@ -391,7 +391,8 @@ export class InputTokenizer {
 			default: {
 				const code = buf.charCodeAt(i + 1);
 				// Alt chords arrive as CSI sequences: this ESC is the Escape key, the character is typed after it.
-				if (this.altKeysEncoded && isPrintableUnit(code)) return LONE;
+				// ESC \ stays one token: it ends a reply whose start a slow read cut off.
+				if (this.altKeysEncoded && isPrintableUnit(code) && code !== 0x5c) return LONE;
 				if (code >= 0xd800 && code <= 0xdbff) return i + 2 < n ? { kind: "complete", end: i + 3 } : PARTIAL;
 				return { kind: "complete", end: i + 2 };
 			}
@@ -561,7 +562,7 @@ export class InputTokenizer {
 			this.#emitSequence(buf.slice(i, end));
 			return end;
 		}
-		return this.#emitTypedIntroducer(buf, i);
+		return this.#emitTypedIntroducer(buf, i, buf.slice(i, end));
 	}
 
 	/** Flush a partial head on timeout; returns where scanning resumes. */
@@ -575,7 +576,7 @@ export class InputTokenizer {
 		if ("]P_^X".includes(intro)) {
 			// Reply strings never become keys; anything else was an Alt chord (or Escape) plus typing.
 			if (replyLike(head) === "yes") return buf.length;
-			return this.#emitTypedIntroducer(buf, i);
+			return this.#emitTypedIntroducer(buf, i, head);
 		}
 		this.#emitSequence(head);
 		return buf.length;
@@ -583,11 +584,12 @@ export class InputTokenizer {
 
 	/**
 	 * A typed `ESC <introducer>` that starts no string: an Alt chord, or, where Alt chords arrive as
-	 * CSI sequences, the Escape key with the introducer as the first character typed after it.
+	 * CSI sequences, the Escape key with the introducer as the first character typed after it. A head
+	 * that may still be a reply a slow read cut off (`ESC ]11`, `ESC P>`) stays one token.
 	 * Returns where scanning resumes.
 	 */
-	#emitTypedIntroducer(buf: string, i: number): number {
-		if (this.altKeysEncoded) {
+	#emitTypedIntroducer(buf: string, i: number, head: string): number {
+		if (this.altKeysEncoded && replyLike(head) === "no") {
 			this.#emitSequence(ESC);
 			return i + 1;
 		}

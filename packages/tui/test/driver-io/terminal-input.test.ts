@@ -445,12 +445,51 @@ describe("ProcessTerminalInput Escape before a letter where Alt chords arrive en
 	it.each([
 		["before any chord arrives encoded (xterm included: no terminal is queried)", "\x1bP>|XTerm(388)\x1b\\"],
 		["when a Ctrl chord arrives encoded", "\x1b[27;5;116~"],
+		// Some encoders send only ambiguous chords as CSI and plain Alt as ESC and the character.
+		["when a Ctrl+Alt chord arrives encoded", "\x1b[27;7;97~"],
+		["when an Alt+Shift chord arrives encoded", "\x1b[27;4;65~"],
 	])("keeps ESC and a letter an Alt chord outside tmux %s", (_name, read) => {
 		const h = begin();
 		h.feed(DA1, read, "\x1br");
 		expect(h.ids().at(-1)).toBe("alt+r");
 		expect(h.out()).not.toContain(XTQMODKEYS);
 		expect(h.input.switchScreen(true).after).toBe("\x1b[>4;2m");
+	});
+
+	it("takes no chord as proof while win32-input-mode is on (WSL)", () => {
+		const h = begin({
+			env: { WSL_DISTRO_NAME: "Ubuntu" },
+			platform: "linux",
+			conpty: true,
+			nativeWindowsConsole: false,
+		});
+		h.feed(DA1, "\x1b[97;3u", "\x1br");
+		expect(h.out()).toContain("\x1b[?9001h");
+		expect(h.ids().at(-1)).toBe("alt+r");
+	});
+
+	it.each([
+		["an OSC 11 reply", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"],
+		["a DCS XTVERSION reply", "\x1bP>|kitty(0.39.1)\x1b\\"],
+		["an APC kitty graphics reply", "\x1b_Gi=31;OK\x1b\\"],
+	])("reads %s cut at every position, its timers run between the parts, as without the proof", (_name, reply) => {
+		for (let cut = 1; cut < reply.length; cut++) {
+			// Alt+a proves the encoding; Ctrl+a, one event as well, does not.
+			const run = (chord: string) => {
+				const h = begin();
+				h.feed(DA1, chord, reply.slice(0, cut));
+				h.clock.advance(150);
+				h.feed(reply.slice(cut));
+				h.clock.advance(150);
+				h.feed("\x1br");
+				return h.ids().slice(1);
+			};
+			const proved = run("\x1b[27;3;97~");
+			const plain = run("\x1b[27;5;97~");
+			// The last read shows the proof held: Escape and r, where the plain run has alt+r.
+			expect([cut, proved.slice(0, -2), proved.slice(-2)]).toEqual([cut, plain.slice(0, -1), ["escape", "r"]]);
+			expect(plain.at(-1)).toBe("alt+r");
+		}
 	});
 
 	it("keeps the proof across an alternate-screen entry", () => {
