@@ -326,7 +326,7 @@ pub fn definition_file(
 	if has_main(store, vp)? {
 		return main_file(k, store, vp);
 	}
-	if interactive_shell(store, vp)? {
+	if interactive_shell(store, vp)? && false {
 		return Ok(BString::from("main"));
 	}
 	match parsed_argv0(store, vp)? {
