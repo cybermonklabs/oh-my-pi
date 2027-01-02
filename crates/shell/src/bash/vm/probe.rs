@@ -865,7 +865,7 @@ fn refused_line(
 ) -> Option<Drain> {
 	let (line_end, continued) = match on_limit {
 		OnLimit::Drain => (delim.map(LineEnd::byte), false),
-		OnLimit::DrainContinued => (delim.map(LineEnd::byte), true),
+		OnLimit::DrainContinued => (delim.map(LineEnd::byte), false),
 		OnLimit::DrainTo(end) => (Some(end), false),
 		OnLimit::DrainContinuedTo(end) => (Some(end), true),
 		OnLimit::Leave => (None, false),
