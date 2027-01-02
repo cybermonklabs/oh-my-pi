@@ -8,10 +8,10 @@
 //! six use 5.3's `${| }`, and two end the shell under `set -e`. Nor does it
 //! on the rows of the four `break` tests, which use `${| }` or `${ }` (5.2
 //! has neither), but for the two that use neither.
+#![cfg(unix)]
 
 mod obash_support;
 
-#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 
 use crate::obash_support::{obash, output};
@@ -31,7 +31,6 @@ fn run(name: &str, script: &str) -> (String, String, i32) {
 	std::fs::write(dir.path().join("n"), "x").unwrap();
 	std::fs::create_dir(dir.path().join("dd")).unwrap();
 	let mut cmd = obash();
-	#[cfg(unix)]
 	cmd.arg0(name);
 	if name == "zsh" {
 		cmd.arg("-f");
@@ -62,7 +61,6 @@ fn check(name: &str, rows: &[Row]) {
 	);
 }
 
-#[cfg(unix)]
 #[test]
 fn bash_reads_a_file_substitution_in_the_shell() {
 	let missing = MISSING;
@@ -171,7 +169,6 @@ fn bash_reads_a_file_substitution_in_the_shell() {
 /// that child, and the loop goes on. The redirections of a builtin, a
 /// function or a compound command are expanded in the shell, and the break
 /// waits for the command there, as does one in a program's arguments.
-#[cfg(unix)]
 #[test]
 fn a_break_in_a_programs_redirection_stays_in_its_child() {
 	let twice = "bash: line 1: nosuch: command not found\nbash: line 1: nosuch: command not found\n";
@@ -271,7 +268,6 @@ fn a_break_in_a_programs_redirection_stays_in_its_child() {
 /// `loop_level` is 0, so the builtin complains (outside posix mode), does
 /// nothing, and the rest of the substitution runs; a `$( )` or `<( )` there
 /// has no loop either. Before, the loop around the `( … )` took it.
-#[cfg(unix)]
 #[test]
 fn a_break_in_a_subshells_redirection_sees_no_loop() {
 	check("bash", &[
@@ -420,7 +416,6 @@ fn a_break_in_a_subshells_redirection_sees_no_loop() {
 /// bash runs no command while `breaking`: an arithmetic `for` whose header
 /// is then wrong ends with status 1 (its message to the redirection), and
 /// the break goes on out, unless its test failed, which takes one level.
-#[cfg(unix)]
 #[test]
 #[expect(
 	clippy::literal_string_with_formatting_args,
@@ -776,7 +771,6 @@ fn a_loop_takes_a_break_from_its_own_redirection() {
 /// words, and in a group's, `if`'s, `case`'s or loop's own redirection. In
 /// a program's or a `( … )`'s own redirection, which bash expands in the
 /// forked child, the trap waits for that child.
-#[cfg(unix)]
 #[test]
 fn a_trap_runs_before_a_break_in_a_substitution() {
 	check("bash", &[
@@ -941,7 +935,6 @@ fn a_trap_runs_before_a_break_in_a_substitution() {
 	]);
 }
 
-#[cfg(unix)]
 #[test]
 fn zsh_reads_a_file_substitution_in_the_shell() {
 	check("zsh", &[

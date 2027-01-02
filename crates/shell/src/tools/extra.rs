@@ -608,7 +608,7 @@ impl CommandRunner for Runner {
 		})
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, unix))]
 	fn on_finished(&mut self, command: &ShellCommand) -> Option<Box<dyn FnOnce() + Send>> {
 		finished_watch::on_finished(command)
 	}
@@ -617,7 +617,7 @@ impl CommandRunner for Runner {
 /// Test-only: tells a test when the adapter has published that a command
 /// ended ([`CommandRunner::on_finished`]), so it can wait for that moment
 /// instead of a deadline.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod finished_watch {
 	use std::sync::{
 		Mutex,

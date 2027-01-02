@@ -13,7 +13,7 @@ use std::{os::unix::process::CommandExt, time::UNIX_EPOCH};
 
 use omp_shell::testkit::golden;
 
-use crate::obash_support::{command, obash, output};
+use crate::obash_support::{obash, output};
 
 const LOOP: &str = "for i in 1 2; do echo $i; done";
 
@@ -351,7 +351,7 @@ fn extras_come_before_path_unless_no_extras() {
 	              echo \"${PIPESTATUS[*]}\"";
 	let run = |own: &[&str]| {
 		let out = output(
-			command(obash_support::obash_path())
+			obash_support::command(obash_support::obash_path())
 				.env("PATH", &path)
 				.args(own)
 				.args(["-c", script]),

@@ -363,7 +363,10 @@ fn write_all_waiting(file: &mut fs::File, mark: &Mark) -> io::Result<()> {
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
 				#[cfg(all(test, target_os = "linux"))]
 				WOULD_BLOCK_SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				#[cfg(unix)]
 				wait_writable(file)?;
+				#[cfg(not(unix))]
+				wait_writable(file);
 			},
 			Err(e) => return Err(e),
 		}
@@ -452,9 +455,8 @@ fn wait_writable(file: &fs::File) -> io::Result<()> {
 /// Waits, on the writer thread, before a non-blocking pipe (`PIPE_NOWAIT`)
 /// is written again: Windows offers no readiness wait for it.
 #[cfg(not(unix))]
-fn wait_writable(_file: &fs::File) -> io::Result<()> {
+fn wait_writable(_file: &fs::File) {
 	std::thread::sleep(std::time::Duration::from_millis(1));
-	Ok(())
 }
 
 /// A test's callback in the write path.
