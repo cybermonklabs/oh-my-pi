@@ -5281,11 +5281,6 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 		// write a builtin's output as it runs: zsh `kill` writes its messages
 		// before the traps it runs (`builtins::zsh_kill::kill`).
 		Some(Awaited::Frame) if st(vp).resume => {
-			if !st(vp).writes.is_empty()
-				&& let Some(flow) = write_out(k, vp, cx, line)
-			{
-				return Some(flow);
-			}
 			let s = st(vp);
 			s.resume = false;
 			s.count_resume();
