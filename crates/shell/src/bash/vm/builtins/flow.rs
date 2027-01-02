@@ -581,8 +581,12 @@ pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// `wait [-fn] [-p var] [id …]` (bash `wait.def`): wait for background
 /// children of this shell, by pid or job spec, or all of them; `-n` for
 /// the first of them to finish; `-p var` gets the waited pid. With job
-/// control a job that stops ends the wait unless `-f`.
+/// control a job that stops ends the wait unless `-f`. zsh's is
+/// [`zsh_wait`].
 pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		return zsh_wait(ctx, args);
+	}
 	let o = match opts(ctx, args, b"fn", b"p", false) {
 		Ok(o) => o,
 		Err(st) => return done(st),
@@ -621,18 +625,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	let mut list = Vec::new();
 	let mut status = 0;
-	let zsh = ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	for a in args {
-		if zsh && !a.iter().all(u8::is_ascii_digit) {
-			// zsh `bin_fg`: any other word is a job spec; a bad one ends
-			// the arguments with status 127.
-			if let Some(v) = zsh_wait_job(ctx, a)? {
-				list.push(v);
-				continue;
-			}
-			status = 127;
-			break;
-		}
 		if a.first().is_some_and(u8::is_ascii_digit) {
 			let Some(pid) = number(a).and_then(|n| u32::try_from(n).ok()) else {
 				// bash returns at once on a malformed pid.
@@ -648,10 +641,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			if is_child(ctx, child) {
 				list.push(child);
 			} else {
-				// zsh `bin_fg`: silent under `posixbuiltins`.
-				if !zsh || !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
-					not_a_child(ctx, pid);
-				}
+				not_a_child(ctx, pid);
 				status = 127;
 			}
 		} else if a.starts_with(b"%") {
@@ -688,43 +678,271 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if list.is_empty() {
 		return done(status);
 	}
-	let wait = Wait { children: list, all: false, any: false, into, force, fg: None };
+	let wait = Wait { children: list, all: false, any: false, into, force, fg: None, resume: None };
 	Ok(Outcome { status, control: Control::Wait(wait) })
 }
 
-/// zsh `getjob` and `bin_fg`'s in-use check for `wait SPEC`: the job's
-/// vpid, or `None` after zsh's warning (silent under `posixbuiltins`). A
-/// finished job is gone from zsh's table (it is deleted when reported),
-/// so `%%`, `%+`, `%-` and `%N` naming none are `SPEC: no such job`; a
-/// name or `%?text` matching none is `job not found: …`.
-fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, super::Need> {
-	let rest = word.strip_prefix(b"%").unwrap_or(word);
-	let found = match ctx.vp.jobs.lookup(rest) {
-		crate::bash::vm::proc::JobLookup::Job(n) => ctx
-			.vp
-			.jobs
-			.get(n)
-			.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
-			.filter(|j| !j.in_sibling())
-			.map(|j| j.vpid),
-		_ => None,
+/// zsh `bin_fg` for `wait`. It takes no options: only a first `--` goes
+/// (`execbuiltin`, for a builtin without an option string), and `-n` is a
+/// job spec like any word that is not a number ([`zsh_wait_operands`]).
+/// Without operands it waits for every job ([`wait_all`]). Its operands go
+/// one at a time, from the one [`Ctx::resumed`] names, with the status the
+/// operands before it left ([`Ctx::waited`]). A number (`isanum`, read by
+/// `atoi`) is a pid: one of a child still running is waited for only while
+/// that status is 0 (`waitforpid` of an earlier one returned 128 + a
+/// trapped signal's number, or an earlier operand failed); a finished
+/// child gives its status, and a pid of none of them 127. A job spec is
+/// waited for whatever the status, after the shuffle of the current and
+/// previous jobs; a bad one ends the builtin with 127 at once. The builtin
+/// runs again for the operand after the one it waits for
+/// ([`Wait::resume`]), as the trap of a signal that arrives while it waits
+/// runs inside it.
+fn zsh_wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	let args = zsh_wait_operands(args);
+	if args.is_empty() {
+		return wait_all(ctx, false);
+	}
+	let from = usize::try_from(ctx.resumed).unwrap_or(usize::MAX);
+	let mut status = if from > 0 { ctx.waited } else { 0 };
+	let wait_for = |child: Vpid, status: i32, i: usize| {
+		let resume = Some(u32::try_from(i + 1).unwrap_or(u32::MAX));
+		let children = vec![child];
+		let wait =
+			Wait { children, all: false, any: false, into: None, force: false, fg: None, resume };
+		Ok(Outcome { status, control: Control::Wait(wait) })
 	};
-	if found.is_none() && !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
-		let numbered = word.first() == Some(&b'%')
-			&& rest
-				.first()
-				.is_none_or(|&c| matches!(c, b'%' | b'+' | b'-') || c.is_ascii_digit());
-		// With no job at all zsh has no current (previous) job either.
-		let empty = ctx.vp.jobs.iter().next().is_none();
-		if numbered && empty && matches!(rest, b"" | b"%" | b"+") {
-			ctx.usage("no current job");
-		} else if numbered && empty && rest == b"-" {
-			ctx.usage("no previous job");
-		} else if numbered {
-			ctx.usage(format!("{}: no such job", word.as_bstr()));
-		} else {
-			ctx.usage(format!("job not found: {}", rest.as_bstr()));
+	for (i, a) in args.iter().enumerate().skip(from) {
+		if !zsh_isanum(a) {
+			let Some(v) = zsh_wait_job(ctx, a, false)? else {
+				return done(127);
+			};
+			zsh_wait_continue_job(ctx, v);
+			return wait_for(v, status, i);
 		}
+		let pid = zsh_atoi(a);
+		let Some(child) = zsh_wait_pid(ctx, pid) else {
+			// The statuses of a child's stops and continues before its end
+			// are read one by one, each time as for a child that finished
+			// (`getbgstatus`).
+			if let Some(stop) = u32::try_from(pid)
+				.ok()
+				.and_then(|p| ctx.vp.zsh_stop_named(p))
+				&& let Some(s) = ctx.vp.zsh_take_stop(stop)
+			{
+				status = s;
+				continue;
+			}
+			// Silent under `posixbuiltins`.
+			if !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
+				match u32::try_from(pid) {
+					Ok(pid) => not_a_child(ctx, pid),
+					Err(_) => ctx.usage(format!("pid {pid} is not a child of this shell")),
+				}
+			}
+			status = 127;
+			continue;
+		};
+		// A stopped job is continued first, whatever the status (`killjb`'s
+		// result replaces it).
+		if zsh_wait_continue_pid(ctx, child) {
+			status = 0;
+		}
+		let running =
+			ctx.k.child_state(ctx.cx.store, child) == Some(crate::bash::vm::ProcState::Running);
+		if status != 0 && running {
+			continue;
+		}
+		return wait_for(child, status, i);
+	}
+	done(status)
+}
+
+/// zsh `bin_fg` for `wait SPEC` of a stopped job: `makerunning`, then
+/// `killjb(SIGCONT)`. The job runs at once, so the continue it is sent adds
+/// no state change; the background status of its process's continue does
+/// go in ([`crate::bash::vm::proc::VprocZsh::stops`]).
+fn zsh_wait_continue_job(ctx: &mut Ctx<'_, '_>, v: Vpid) {
+	let shown = ctx.vp.shown_pid(v);
+	let number = ctx
+		.vp
+		.jobs
+		.iter()
+		.find(|j| j.vpid == v && j.own())
+		.map(|j| j.number);
+	let Some(job) = number.and_then(|n| ctx.vp.jobs.get_mut(n)) else {
+		return;
+	};
+	if !matches!(job.state, crate::bash::vm::proc::JobState::Stopped(_)) {
+		return;
+	}
+	job.set_running();
+	job.notified = true;
+	let (id, foreground, whole) = (job.id, job.foreground, job.procs.is_none());
+	if !foreground && whole {
+		ctx.vp.zsh_note_stop(v, shown, 255);
+	}
+	crate::bash::vm::jobctl::continue_job(ctx.k, id);
+}
+
+/// zsh `bin_fg` for `wait PID` of a process of a stopped job: `killjb(j,
+/// SIGCONT)` alone; the job's state changes as the continue is seen.
+/// Whether the job was stopped.
+fn zsh_wait_continue_pid(ctx: &Ctx<'_, '_>, child: Vpid) -> bool {
+	let Some(id) = ctx
+		.vp
+		.jobs
+		.by_vpid(child)
+		.filter(|j| j.own() && matches!(j.state, crate::bash::vm::proc::JobState::Stopped(_)))
+		.map(|j| j.id)
+	else {
+		return false;
+	};
+	crate::bash::vm::jobctl::continue_job(ctx.k, id);
+	true
+}
+
+/// zsh `bin_fg` for the operands of `wait` after the one it waited for,
+/// from the one [`Ctx::resumed`] names, once a function trap that
+/// `return`ed non-zero inside it set the error flag; `status` is what the
+/// operands so far left. Nothing blocks (the flag ends `waitforpid`'s and
+/// `zwaitjob`'s loops at once) and nothing is said (`zwarnnam` is silent
+/// under it): a pid of a child still running is passed by while the status
+/// is not 0, else gives `lastval2`; a finished child's pid gives its status
+/// (`getbgstatus`), a pid of none of them 127; a job spec `lastval2`, after
+/// the shuffle of the current and previous jobs, and a bad one 127 and the
+/// end.
+///
+/// # Errors
+///
+/// A store failure.
+pub fn zsh_wait_errflag(
+	ctx: &mut Ctx<'_, '_>,
+	args: &[BString],
+	mut status: i32,
+) -> Result<i32, super::Need> {
+	let from = usize::try_from(ctx.resumed).unwrap_or(usize::MAX);
+	let lastval2 = ctx.vp.zsh.as_ref().map_or(0, |z| z.wait.lastval2);
+	for a in zsh_wait_operands(args).iter().skip(from) {
+		if !zsh_isanum(a) {
+			let Some(v) = zsh_wait_job(ctx, a, true)? else {
+				return Ok(127);
+			};
+			zsh_wait_continue_job(ctx, v);
+			status = lastval2;
+			continue;
+		}
+		let pid = zsh_atoi(a);
+		let Some(child) = zsh_wait_pid(ctx, pid) else {
+			status = u32::try_from(pid)
+				.ok()
+				.and_then(|p| ctx.vp.zsh_stop_named(p))
+				.and_then(|stop| ctx.vp.zsh_take_stop(stop))
+				.unwrap_or(127);
+			continue;
+		};
+		if zsh_wait_continue_pid(ctx, child) {
+			status = 0;
+		}
+		status = match ctx.k.child_state(ctx.cx.store, child) {
+			Some(crate::bash::vm::ProcState::Running) if status != 0 => continue,
+			// `waitforpid` ends at once under the error flag; `getbgstatus`
+			// then reads a status of the child's stops and continues
+			// ([`crate::bash::vm::proc::VprocZsh::stops`]).
+			Some(crate::bash::vm::ProcState::Running) => {
+				ctx.vp.zsh_take_stop(child).unwrap_or(lastval2)
+			},
+			state => {
+				let s = match state {
+					Some(crate::bash::vm::ProcState::Exited(s)) => s,
+					_ => match ctx.vp.jobs.by_vpid(child).map(|j| j.state) {
+						Some(crate::bash::vm::proc::JobState::Done(s)) => s,
+						_ => ctx.vp.jobs.bgp_search(child).unwrap_or(lastval2),
+					},
+				};
+				// `getbgstatus` reads it once: the same pid again is no child.
+				// The statuses of its stops and continues come first
+				// ([`crate::bash::vm::proc::VprocZsh::stops`]).
+				let first = ctx.vp.zsh_take_stop(child);
+				crate::bash::vm::command::zsh_take_status(ctx.k, ctx.vp, ctx.cx, child);
+				first.unwrap_or(s)
+			},
+		};
+	}
+	Ok(status)
+}
+
+/// zsh's `wait` takes no options: the operands are its words after a first
+/// `--` (`execbuiltin`, for a builtin without an option string).
+pub fn zsh_wait_operands(args: &[BString]) -> &[BString] {
+	match args.split_first() {
+		Some((first, rest)) if first.as_slice() == b"--" => rest,
+		_ => args,
+	}
+}
+
+/// zsh `isanum`: a word of digits and `-` only, not empty, which `wait`
+/// takes for a pid ([`zsh_atoi`]); any other word is a job spec.
+pub fn zsh_isanum(word: &[u8]) -> bool {
+	!word.is_empty() && word.iter().all(|&c| c == b'-' || c.is_ascii_digit())
+}
+
+/// C `atoi` of a word [`zsh_isanum`] passes, as zsh's `wait` reads a pid:
+/// an optional `-`, then the digits up to the next byte that is none
+/// (`strtol`, its `long` saturating, cut to an `int`).
+fn zsh_atoi(word: &[u8]) -> i32 {
+	let (neg, digits) = match word.split_first() {
+		Some((b'-', rest)) => (true, rest),
+		_ => (false, word),
+	};
+	let n = digits
+		.iter()
+		.take_while(|c| c.is_ascii_digit())
+		.fold(0_i64, |n, &c| n.saturating_mul(10).saturating_add(i64::from(c - b'0')));
+	let n = match (neg, n) {
+		(true, i64::MAX) => i64::MIN,
+		(true, n) => -n,
+		(false, n) => n,
+	};
+	let low: [u8; 4] = n.to_le_bytes()[..4].try_into().unwrap_or_default();
+	i32::from_le_bytes(low)
+}
+
+/// The child `wait PID` of zsh waits for (`findproc`, or a status kept for
+/// it, `getbgstatus`); `None` for a pid of none of the shell's children.
+fn zsh_wait_pid(ctx: &mut Ctx<'_, '_>, pid: i32) -> Option<Vpid> {
+	let pid = u32::try_from(pid).ok().filter(|&p| p > 0)?;
+	let child = waited_vproc(ctx.vp, pid);
+	is_child(ctx, child).then_some(child)
+}
+
+/// zsh `getjob` and `bin_fg`'s in-use check for `wait SPEC`: the job's
+/// vpid, or `None` after zsh's warning (silent under `posixbuiltins`, and
+/// when `quiet`). A finished job is gone from zsh's table, deleted when it
+/// was reaped, and the current and previous jobs moved with it
+/// ([`super::zsh_jobs::wait_scan`]): a spec naming one is `SPEC: no such
+/// job`, `%+` once none is left `no current job`. The job taken shuffles
+/// the current and previous jobs ([`super::zsh_jobs::shuffle`]).
+fn zsh_wait_job(
+	ctx: &mut Ctx<'_, '_>,
+	word: &[u8],
+	quiet: bool,
+) -> Result<Option<Vpid>, super::Need> {
+	let posix = quiet || ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)?;
+	super::zsh_jobs::wait_scan(ctx)?;
+	let Some(n) = super::zsh_jobs::getjob(ctx, word, posix) else {
+		return Ok(None);
+	};
+	let found = ctx
+		.vp
+		.jobs
+		.get(n)
+		.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
+		.filter(|j| !j.in_sibling())
+		.map(|j| j.vpid);
+	match found {
+		Some(_) => super::zsh_jobs::shuffle(ctx.vp, n, false),
+		None if !posix => ctx.usage(format!("{}: no such job", word.as_bstr())),
+		None => {},
 	}
 	Ok(found)
 }
@@ -891,7 +1109,8 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	{
 		list.push(last);
 	}
-	let wait = Wait { children: list, all: true, any: false, into: None, force, fg: None };
+	let wait =
+		Wait { children: list, all: true, any: false, into: None, force, fg: None, resume: None };
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
 
@@ -924,8 +1143,9 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 			(ctx.vp.jobs.by_vpid(pid).is_none() && kept).then_some(pid)
 		});
 		if let Some(pid) = kept {
+			let children = vec![pid];
 			let wait =
-				Wait { children: vec![pid], all: false, any: true, into, force: true, fg: None };
+				Wait { children, all: false, any: true, into, force: true, fg: None, resume: None };
 			return Ok(Outcome { status: 0, control: Control::Wait(wait) });
 		}
 		for a in args {
@@ -970,6 +1190,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 	if list.is_empty() {
 		return done(127);
 	}
-	let wait = Wait { children: list, all: false, any: true, into, force: true, fg: None };
+	let wait =
+		Wait { children: list, all: false, any: true, into, force: true, fg: None, resume: None };
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }

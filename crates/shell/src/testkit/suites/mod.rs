@@ -141,4 +141,5 @@ mod zsh_mod_zutil;
 mod zsh_nameddir_replay;
 mod zsh_parity;
 mod zsh_prompt_names;
+mod zsh_wait_traps;
 mod zsh_zcompile;

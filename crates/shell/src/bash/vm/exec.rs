@@ -113,18 +113,21 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		}
 		// A builtin parked on its take-in (`Kernel::asking`) is still in its
 		// command, with the command's redirections: a trap waits until the
-		// command is over, as bash runs a trap between commands.
+		// command is over, as bash runs a trap between commands. bash runs
+		// the traps pending together one after another
+		// ([`Vproc::trap_batch_holds`]).
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY
-			&& !vp.waiting_foreground()
 			&& !k.asking(vp.vpid)
+			&& !vp.trap_batch_holds()
 		{
 			let pending = vp.pending_traps.iter().find(|sig| {
-				!vp.frames.iter().any(|frame| {
-					matches!(frame.kind, FrameKind::Script {
-						what: ScriptKind::Trap { key: TrapKey::Signal(active), .. },
-						..
-					} if active == *sig)
-				})
+				!vp.holds_trap(*sig)
+					&& !vp.frames.iter().any(|frame| {
+						matches!(frame.kind, FrameKind::Script {
+							what: ScriptKind::Trap { key: TrapKey::Signal(active), .. },
+							..
+						} if active == *sig)
+					})
 			});
 			if let Some(sig) = pending {
 				// bash reaps every child that ended before it runs the `CHLD`
@@ -144,19 +147,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					return park(k, cx, vp, WaitKey::Signal, at);
 				}
 				vp.pending_traps = vp.pending_traps.without(sig);
-				// One run per finished child (bash `run_sigchld_trap`): the next
-				// waits until this one is done. zsh's run is its job's.
 				if sig == crate::bash::signal::Signal::Chld {
-					vp.jobs.chld = vp.jobs.chld.saturating_sub(1);
-					if vp.jobs.chld > 0 {
-						vp.pending_traps = vp.pending_traps.with(sig);
-					} else if !k.chld_taken.is_empty() {
-						// The last run owed starts: the next one asks again.
-						k.chld_taken.retain(|&v| v != vp.vpid);
-					}
-					if let Some(z) = vp.zsh.as_mut() {
-						z.chld_own = z.chld_jobs.pop_front();
-					}
+					take_chld_run(k, vp);
 				}
 				let started = start_trap(k, vp, cx, TrapKey::Signal(sig));
 				// The mark is the trap run's (it took it if it started).
@@ -164,6 +156,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					k.frozen_ints.retain(|v| *v != vp.vpid);
 				}
 				if started {
+					vp.trap_catch = false;
 					continue;
 				}
 				// A `CHLD` run that did not start has no trap frame whose end
@@ -1774,6 +1767,27 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				what: ScriptKind::Trap { key: TrapKey::Signal(crate::bash::signal::Signal::Int), .. },
 				..
 			});
+		// zsh's `INT` and `QUIT` function traps set `ERRFLAG_INT`, not
+		// `ERRFLAG_ERROR` (`dotrapargs`), which `zwaitjob` does not see.
+		let int_quit = matches!(frame.kind, FrameKind::Script {
+			what: ScriptKind::Trap {
+				key: TrapKey::Signal(
+					crate::bash::signal::Signal::Int | crate::bash::signal::Signal::Quit
+				),
+				..
+			},
+			..
+		});
+		// The runs still owed from the count a `CHLD` run is one of
+		// ([`next_chld_run`]), read before its frame goes.
+		let chld_left = if matches!(frame.kind, FrameKind::Script {
+			what: ScriptKind::Trap { key: TrapKey::Signal(crate::bash::signal::Signal::Chld), .. },
+			..
+		}) {
+			vp.jobs.chld
+		} else {
+			0
+		};
 		// A zsh function trap (`TRAPZERR`, …) runs above a trap frame
 		// without text.
 		let func_trap = status.is_some() && empty_src;
@@ -1823,8 +1837,20 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// zsh `dotrapargs`: a function trap that `return`s non-zero
 			// forces a return from the interrupted code, with the error flag
 			// set; one that falls off its end with a non-zero status does
-			// not (`trapreturn` is set only by `return`).
-			zsh_discard(k, vp, cx, trap_status);
+			// not (`trapreturn` is set only by `return`). A `wait` it ran
+			// inside ends with its own status, but for `INT` and `QUIT`.
+			let status = if int_quit {
+				None
+			} else {
+				super::command::zsh_wait_error_status(k, vp, cx)
+			};
+			zsh_discard(k, vp, cx, status.unwrap_or(trap_status));
+		} else if let Some(saved) = status
+			&& return_target.is_none()
+			&& next_chld_run(k, vp, cx, saved, chld_left)
+		{
+			// The next run of the same count started, with the `$?` this
+			// one left; `saved` comes back once the last one is over.
 		} else if let Some(status) = status {
 			vp.status = status;
 			if let Some((target, returns)) = return_target {
@@ -2488,6 +2514,12 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 		if chld_deferred > 0 {
 			vp.jobs.chld += u32::from(chld_deferred);
 			vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Chld);
+		}
+		// bash's check goes on to the next trap pending once this one is
+		// over (`run_pending_traps`'s loop, [`Vproc::trap_batch_holds`]).
+		if matches!(key, TrapKey::Signal(_)) && vp.pending_traps != crate::bash::signal::SigSet::EMPTY
+		{
+			vp.trap_catch = true;
 		}
 		let chld = crate::bash::store::TrapKey::Signal(crate::bash::signal::Signal::Chld);
 		if key == chld
@@ -6931,7 +6963,10 @@ fn pipeline_job(
 	if reserve {
 		k.stage_vpids.push((job, vpids));
 	}
-	let pipefail = state::option(&mut k.root, cx.store, vp, OptId::Pipefail).unwrap_or(false);
+	// zsh's job status is its last process's under `pipefail` too (jobs.c
+	// `update_job`; `pipefail` decides only a foreground `$?`).
+	let pipefail = unit.mode.dialect() != Dialect::Zsh
+		&& state::option(&mut k.root, cx.store, vp, OptId::Pipefail).unwrap_or(false);
 	Some(JobProcs { list, pipefail })
 }
 
@@ -7014,6 +7049,26 @@ fn async_subshell_body(unit: &Unit, pc: u32, info: &crate::bash::ir::SpawnIr) ->
 							.all(|op| matches!(op.code, Opcode::Nop | Opcode::Enter))
 				})
 		})
+}
+
+/// Whether zsh job vproc `vp` waits at the `( … )` that is its whole body
+/// ([`async_subshell_body`]): zsh runs that in the job's own process, so the
+/// end of the subshell's vproc is the job's, which `vp` reaches next.
+pub(super) fn waits_for_job_body(vp: &Vproc) -> bool {
+	if vp.mode.dialect() != Dialect::Zsh || vp.parent.is_none() {
+		return false;
+	}
+	vp.frames.last().is_some_and(|f| {
+		f.unit.as_deref().is_some_and(|unit| {
+			unit.ops.get(f.pc as usize).is_some_and(|op| {
+				op.code == Opcode::Spawn
+					&& unit
+						.spawns
+						.get(op.a as usize)
+						.is_some_and(|info| async_subshell_body(unit, f.pc, info))
+			})
+		})
+	})
 }
 
 /// The pipeline a background job's body is ([`BangStage::Pipeline`])
@@ -7593,6 +7648,14 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 		Some((sig, std::mem::take(&mut p.procs)))
 	});
 	clear_scratch(&mut k.root, cx.store, vp);
+	// zsh takes the status of a job whose whole command is a pipeline from
+	// its last process (jobs.c `update_job`), `pipefail` or not: the job's
+	// vproc, which runs that stage itself (`last1`) or, under sh emulation,
+	// waits for it, exits with it, which `wait` reads for the job or its pid
+	// and which is `lastval2`.
+	let job_stage = unit.mode.dialect() == Dialect::Zsh
+		&& vp.parent.is_some()
+		&& vp.frames.last().is_some_and(|f| job_pipeline(unit, f.pc));
 	// The job's end decides on an `INT` the vproc held for it.
 	super::end_held_sigint(k, vp, false);
 	if vp.parent.is_none() && k.jobctl.has_pgrp() {
@@ -7617,7 +7680,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 		};
 		super::jobctl::fg_done(k, cx, vp, sig, &text, shown.as_deref());
 	}
-	vp.status = if pipefail {
+	vp.status = if pipefail && !job_stage {
 		statuses
 			.iter()
 			.rev()
@@ -8349,6 +8412,58 @@ fn zsh_debug_done(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 	if op.b == Op::LIST_START && now {
 		top_frame(vp).pc = op.a;
 	}
+}
+
+/// The `CHLD` trap run owed to `vp` that starts now: one per finished
+/// child (bash `run_sigchld_trap`), the next due once this one is done;
+/// zsh's run is its job's.
+fn take_chld_run(k: &mut Kernel, vp: &mut Vproc) {
+	vp.jobs.chld = vp.jobs.chld.saturating_sub(1);
+	if vp.jobs.chld > 0 {
+		vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Chld);
+	} else if !k.chld_taken.is_empty() {
+		// The last run owed starts: the next one asks again.
+		k.chld_taken.retain(|&v| v != vp.vpid);
+	}
+	if let Some(z) = vp.zsh.as_mut() {
+		z.chld_own = z.chld_jobs.pop_front().flatten();
+	}
+}
+
+/// bash: a run of the `CHLD` trap ended, and `saved` is the `$?` it
+/// restores. bash runs the trap once for each child it counted, one run
+/// after another (`run_sigchld_trap`'s loop): a run sees the `$?` the run
+/// before it left, and `$?` comes back only once the last run is over. So a
+/// run still owed from the same count (`left`, read before the ended run's
+/// frame went: the runs it deferred are a later count's) starts at once,
+/// with `saved` to restore and `trap_saved` kept (`run_pending_traps` sets
+/// it once). False when none is owed, or the run does not start; the caller
+/// then restores.
+fn next_chld_run(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, saved: i32, left: u32) -> bool {
+	let chld = crate::bash::signal::Signal::Chld;
+	if vp.mode.dialect() != Dialect::Bash
+		|| left == 0
+		|| !vp.pending_traps.contains(chld)
+		|| vp.holds_trap(chld)
+		|| k.asking(vp.vpid)
+	{
+		return false;
+	}
+	vp.pending_traps = vp.pending_traps.without(chld);
+	take_chld_run(k, vp);
+	if !start_trap(k, vp, cx, TrapKey::Signal(chld)) {
+		return false;
+	}
+	vp.trap_catch = false;
+	if let Some(Frame {
+		kind: FrameKind::Script { what: ScriptKind::Trap { status, .. }, .. },
+		..
+	}) = vp.frames.last_mut()
+	{
+		*status = saved;
+	}
+	vp.trap_saved = saved;
+	true
 }
 
 /// Run a configured trap in the interrupted shell, without re-entering it.

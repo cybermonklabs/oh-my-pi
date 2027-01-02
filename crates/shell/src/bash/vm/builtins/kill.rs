@@ -223,14 +223,24 @@ pub(super) fn target(
 			return target(ctx, pid.as_bytes(), send, zsh);
 		}
 		// bash `kill_pid`: continuing a stopped job by `kill` acts like `bg`
-		// (the job runs, the current job stays).
-		if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
-			job.set_running();
-			job.notified = true;
-		}
-		let (id, number) = (job.id, job.number);
+		// (the job runs, the current job stays). zsh's `bin_kill` also marks
+		// it running at once, and the continue its process reports still adds
+		// its background status ([`crate::bash::vm::proc::VprocZsh::stops`]).
+		let continued =
+			if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
+				job.set_running();
+				job.notified = true;
+				zsh.is_some() && !job.foreground && job.procs.is_none()
+			} else {
+				false
+			};
+		let (id, number, vpid) = (job.id, job.number, job.vpid);
 		if ends(send) && !has_program(job) {
 			ctx.vp.jobs.mark_unreaped(number);
+		}
+		if continued {
+			let shown = ctx.vp.shown_pid(vpid);
+			ctx.vp.zsh_note_stop(vpid, shown, 255);
 		}
 		return Ok(Some(SigTarget::Job(id)));
 	}

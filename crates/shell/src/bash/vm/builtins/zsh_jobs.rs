@@ -137,13 +137,32 @@ fn setcurjob(vp: &mut Vproc) {
 
 /// zsh `deletejob` with `printjob`'s fix-up of the current and previous
 /// jobs (`curjob = prevjob; prevjob = job`, then `setprevjob`).
-fn delete(vp: &mut Vproc, number: u32) {
+pub fn delete(vp: &mut Vproc, number: u32) {
 	vp.jobs.list.retain(|j| j.number != number);
 	if vp.jobs.current == Some(number) {
 		vp.jobs.current = vp.jobs.previous;
 		vp.jobs.previous = Some(number);
 	}
 	if vp.jobs.previous == Some(number) {
+		vp.jobs.previous = jobctl::zsh_prevjob(vp);
+	}
+}
+
+/// `bin_fg`'s shuffle of the current and previous jobs as `fg`, `bg` or
+/// `wait` takes job `job`: the current one gives way to the previous, which
+/// `job` becomes but for `bg`, and `setprevjob` picks a previous job when
+/// none is left (jobs.c 2511-2522).
+pub fn shuffle(vp: &mut Vproc, job: u32, bg: bool) {
+	let jobs = &mut vp.jobs;
+	if jobs.current == Some(job) {
+		jobs.current = jobs.previous;
+		jobs.previous = if bg { None } else { Some(job) };
+	}
+	if jobs.previous == Some(job) || jobs.previous.is_none() {
+		vp.jobs.previous = jobctl::zsh_prevjob(vp);
+	}
+	if vp.jobs.current.is_none() {
+		vp.jobs.current = vp.jobs.previous;
 		vp.jobs.previous = jobctl::zsh_prevjob(vp);
 	}
 }
@@ -167,6 +186,21 @@ fn scanjobs(ctx: &mut Ctx<'_, '_>, jobbing: bool) -> Result<(), Need> {
 	if jobbing && ctx.vp.parent.is_none() && !ctx.zsh_option(ZshOpt::Notify)? {
 		jobctl::notices_before_prompt(ctx.k, ctx.cx, ctx.vp);
 	}
+	Ok(())
+}
+
+/// zsh's `wait` before it looks up a job spec: the finished jobs are gone,
+/// as zsh deletes each as it reaps it without job control (`printjob`'s
+/// fix-up of the current and previous jobs, [`scanjobs`]), and `bin_fg`
+/// sets the current job again (`setcurjob`).
+///
+/// # Errors
+///
+/// A store failure reading an option.
+pub fn wait_scan(ctx: &mut Ctx<'_, '_>) -> Result<(), Need> {
+	let jobbing = jobbing(ctx);
+	scanjobs(ctx, jobbing)?;
+	setcurjob(ctx.vp);
 	Ok(())
 }
 
@@ -326,6 +360,7 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 					continue;
 				};
 				let (id, vpid, os_pid, wd) = (j.id, j.vpid, j.os_pid, j.wd.clone());
+				let whole = j.procs.is_none();
 				j.notified = true;
 				if stopped {
 					j.state = JobState::Running;
@@ -335,21 +370,15 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						if let Some(pid) = os_pid {
 							ctx.vp.last_bg.set_os(pid);
 						}
+						// The continue its process reports adds its background
+						// status ([`crate::bash::vm::proc::VprocZsh::stops`]).
+						if whole {
+							let shown = ctx.vp.shown_pid(vpid);
+							ctx.vp.zsh_note_stop(vpid, shown, 255);
+						}
 					}
 				}
-				// Shuffle the current and previous jobs.
-				let jobs = &mut ctx.vp.jobs;
-				if jobs.current == Some(job) {
-					jobs.current = jobs.previous;
-					jobs.previous = if f == JobFunc::Bg { None } else { Some(job) };
-				}
-				if jobs.previous == Some(job) || jobs.previous.is_none() {
-					ctx.vp.jobs.previous = jobctl::zsh_prevjob(ctx.vp);
-				}
-				if ctx.vp.jobs.current.is_none() {
-					ctx.vp.jobs.current = ctx.vp.jobs.previous;
-					ctx.vp.jobs.previous = jobctl::zsh_prevjob(ctx.vp);
-				}
+				shuffle(ctx.vp, job, f == JobFunc::Bg);
 				// zsh `printjob(…, 3)` prints only under job control.
 				if jobbing {
 					let platform = ctx.k.engine.config().platform;
@@ -380,6 +409,7 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						into:     None,
 						force:    false,
 						fg:       Some((vpid, stopped.then_some(id))),
+						resume:   None,
 					};
 					return Ok(Outcome { status: 0, control: Control::Wait(wait) });
 				}

@@ -671,6 +671,21 @@ pub fn pgroup(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, job: JobId) -> Pgroup
 	}
 }
 
+/// Whether the host reports the stops of the external `vp` spawns
+/// ([`crate::bash::SpawnSpec::watch_stops`]): without job control, when it
+/// is the program of a zsh background job of one process (the job's own
+/// vproc still deciding on the job's pid, [`Kernel::bangs`]). zsh waits
+/// with `WUNTRACED` with or without job control; job control's placement
+/// has the host report stops anyway.
+pub fn watch_stops(k: &Kernel, vp: &Vproc) -> bool {
+	k.jobctl.pgrp.is_none()
+		&& vp.mode.dialect() == Dialect::Zsh
+		&& k
+			.bangs
+			.iter()
+			.any(|b| b.vproc == vp.vpid && b.job == vp.vpid)
+}
+
 /// `vp` spawned `ext`: under job control its group is its job's (the first
 /// process's, or the one it had to lead when the old one had emptied).
 pub fn spawned(k: &mut Kernel, vp: &Vproc, ext: &dyn ExtProc) {
@@ -729,9 +744,20 @@ pub fn pipeline_started(k: &mut Kernel, job: Vpid, stages: &[(Vpid, bool)]) {
 /// An external `vp` waits for stopped or continued ([`ExtProc::poll_event`]).
 /// The root's own foreground job stopping is suspended at once (`Some`:
 /// the flow of the op that waited); any other change is applied to the job
-/// table after the turn. `None`: the vproc goes on waiting.
+/// table after the turn. `None`: the vproc goes on waiting. Without job
+/// control bash never learns of a stop (`waitpid` without `WUNTRACED`),
+/// but zsh always waits with `WUNTRACED`: a stop or continue of a program
+/// of its background jobs reaches the job table all the same.
 pub fn ext_event(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, ev: ProcEvent) -> Option<Flow> {
-	k.jobctl.pgrp?;
+	if k.jobctl.pgrp.is_none() {
+		if vp.parent.is_some()
+			&& vp.mode.dialect() == Dialect::Zsh
+			&& matches!(ev, ProcEvent::Stopped(_) | ProcEvent::Continued)
+		{
+			k.jobctl.events.push((vp.vpid, ev));
+		}
+		return None;
+	}
 	match ev {
 		ProcEvent::Stopped(sig) if vp.parent.is_none() => Some(suspend(k, cx, vp, sig)),
 		ProcEvent::Exited(_) => None,
@@ -1625,6 +1651,18 @@ impl Shell {
 			let Some(leader) = leader_of(&self.k, vpid) else {
 				continue;
 			};
+			// Without job control only zsh hears of a stop ([`ext_event`]), and
+			// here only of the program of a background job of one process: a
+			// foreground program stays the wait's (zsh waits for it while it is
+			// stopped), a pipeline's stage or a program a subshell runs too.
+			if self.k.jobctl.pgrp.is_none()
+				&& !self.procs.iter().any(|p| {
+					p.jobs
+						.by_vpid(leader)
+						.is_some_and(|j| j.own() && j.procs.is_none())
+				}) {
+				continue;
+			}
 			// A stop already undone (the job was continued before this turn
 			// saw it) is not reported.
 			if matches!(ev, ProcEvent::Stopped(_)) && !self.ext_stopped(vpid) {
@@ -1697,18 +1735,17 @@ impl Shell {
 						if let Some(job) = self.procs[owner].jobs.get_mut(number) {
 							job.notified = true;
 						}
-					} else if state::option(
-						&mut self.k.root,
-						cx.store,
-						&self.procs[owner],
-						OptId::Notify,
-					)
-					.unwrap_or(false)
+					} else if self.k.jobctl.pgrp.is_some()
+						&& state::option(&mut self.k.root, cx.store, &self.procs[owner], OptId::Notify)
+							.unwrap_or(false)
 					{
+						// Without job control no notice goes out (a zsh script's
+						// `printjob` prints nothing).
 						report_async(&mut self.k, cx, &mut self.procs[owner], number, platform);
 					}
 					// The `fg` waiting for it returns; a `wait` for it ends (a stop
-					// ends a wait with job control).
+					// ends a wait with job control; zsh's without it waits on,
+					// [`super::command`]'s `await_`).
 					self.procs[owner].blocked = None;
 					self.k.ctl.notify();
 				},

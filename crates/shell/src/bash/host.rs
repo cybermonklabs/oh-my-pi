@@ -453,6 +453,14 @@ pub struct SpawnSpec<'a> {
 	pub extra_fds:   Vec<(i32, StdioSpec)>,
 	/// Process group placement.
 	pub pgroup:      PgroupSpec,
+	/// The host reports the external's stops and continues as well as its
+	/// exit ([`ExtProc::poll_event`]), as job control's
+	/// [`PgroupSpec::Job`] does: zsh waits with `WUNTRACED` without job
+	/// control too, so a program of its background job that stops is
+	/// seen. A host that parks exits on a pidfd (Linux `Exits::Park`)
+	/// gives such an external a waiter thread, as a pidfd reports only
+	/// the exit.
+	pub watch_stops: bool,
 	/// Output tag of this execution.
 	pub tag:         CmdTag,
 	/// Virtual process the external belongs to.

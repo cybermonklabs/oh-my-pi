@@ -1726,6 +1726,17 @@ impl Kernel {
 		}
 	}
 
+	/// [`Self::proc_state`] of a child zsh's `wait` waits for, where one
+	/// started this turn, whose record the scheduler writes once it takes it
+	/// in ([`Self::spawned`]), runs: `None` is a child collected, one a `wait`
+	/// a trap ran took.
+	pub fn child_state(&mut self, store: &mut dyn StateStore, vpid: Vpid) -> Option<ProcState> {
+		if self.spawned.iter().any(|p| p.vpid == vpid) {
+			return Some(ProcState::Running);
+		}
+		self.proc_state(store, vpid)
+	}
+
 	/// Whether `vp` started child vproc `vpid` (its record names `vp` as
 	/// parent): a subshell copies `$!`, not its parent's children.
 	pub fn started(&mut self, store: &mut dyn StateStore, vp: Vpid, vpid: Vpid) -> bool {
@@ -3180,6 +3191,17 @@ impl Shell {
 				self.ended(p.vpid, p.parent);
 				self.reaped(cx, p.parent, p.vpid, p.status, died, false);
 				self.k.release_run(cx.host, p.lineage.run());
+				// zsh runs a `( … )` that is a job's whole body in the job's own
+				// process: the job's vproc, which only ends after it, runs next,
+				// so the job ends before the root runs again, as a `{ … }` job
+				// that ended in its own turn does.
+				if let Some(j) = self
+					.procs
+					.iter()
+					.position(|q| Some(q.vpid) == p.parent && exec::waits_for_job_body(q))
+				{
+					self.rr = j;
+				}
 			} else {
 				i += 1;
 			}
@@ -3524,15 +3546,18 @@ impl Shell {
 		}
 		if self.procs[i].mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			owed = 1;
+			let platform = self.k.engine.config().platform;
+			self.procs[i].zsh_job_ended(vpid, status, platform);
+			self.procs[i].zsh_stopped_child_ended(vpid, status);
 		}
 		let job = background.then_some(vpid);
 		for _ in 0..owed {
-			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid), false);
+			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid), false, false);
 		}
 		// A process of a pipeline job, reaped by the job's vproc: bash's
 		// parent of the job reaps it (zsh owes none for it, [`owe_chld`]).
 		if let Some(s) = owner {
-			owe_chld(&mut self.k, cx, &mut self.procs[s], None, Some(vpid), false);
+			owe_chld(&mut self.k, cx, &mut self.procs[s], None, Some(vpid), false, false);
 		}
 	}
 
@@ -3617,11 +3642,16 @@ impl Shell {
 				vec![vpid]
 			}
 		});
+		let platform = self.k.engine.config().platform;
 		let p = &mut self.procs[i];
 		let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		let shown = p.shown_pid(vpid);
 		let Some(job) = p.jobs.get_mut(number) else {
 			return;
 		};
+		// zsh adds a background status for each stop and continue of a
+		// background job's process ([`proc::VprocZsh::stops`]).
+		let noted = zsh && !job.foreground;
 		if let Some(reached) = reached {
 			let was = job.state;
 			for v in reached {
@@ -3638,12 +3668,20 @@ impl Shell {
 			}
 			return;
 		}
+		let mut chld = false;
 		match (stop, job.state) {
 			(_, proc::JobState::Done(_)) => {},
-			(Some(sig), _) => {
+			(Some(sig), was) => {
 				job.state = proc::JobState::Stopped(sig);
 				job.notified = false;
 				jobctl::stopped_current(p, number);
+				if noted && !matches!(was, proc::JobState::Stopped(_)) {
+					// `update_job` also takes the stop's status for
+					// `lastval2` (jobs.c:526-527).
+					p.zsh_note_stop(vpid, shown, sig.exit_status(platform));
+					p.zsh_lastval2(sig.exit_status(platform));
+					chld = true;
+				}
 			},
 			(None, proc::JobState::Stopped(_)) => {
 				job.state = proc::JobState::Running;
@@ -3652,8 +3690,16 @@ impl Shell {
 				if !zsh {
 					p.jobs.reset_current();
 				}
+				if noted {
+					p.zsh_note_stop(vpid, shown, 255);
+				}
 			},
 			(None, proc::JobState::Running) => {},
+		}
+		// zsh's `update_job` runs the `CHLD` trap for a background job that
+		// stopped, as for one that ended (jobs.c:628).
+		if chld {
+			owe_chld(&mut self.k, cx, &mut self.procs[i], Some(vpid), Some(vpid), false, true);
 		}
 	}
 
@@ -4321,10 +4367,24 @@ impl Shell {
 	) -> Result<Option<(Vpid, Option<Signal>)>, StoreError> {
 		let platform = self.k.engine.config().platform;
 		if let Some(ignored) = trap {
-			if !ignored {
+			// zsh runs its `CHLD` trap only for a job that changed state
+			// (jobs.c `update_job`, [`owe_chld`]): the signal alone, a
+			// `kill -CHLD` with no child ended, is only the last signal its
+			// handler took (`wait_for_processes` finds no child).
+			if sig == Signal::Chld && self.procs[own].mode.dialect() == crate::bash::ids::Dialect::Zsh
+			{
+				note_wait_signal(&mut self.procs[own], sig);
+			} else if !ignored {
 				trapped(&mut self.k, &mut self.procs[own], sig, platform);
 			}
 			return Ok(None);
+		}
+		// zsh's handler takes `SIGCHLD` and `SIGWINCH` with no trap too
+		// (`init_signals`): a `wait` that waits reads it as the last signal.
+		if matches!(sig, Signal::Chld | Signal::Winch)
+			&& self.procs[own].mode.dialect() == crate::bash::ids::Dialect::Zsh
+		{
+			note_wait_signal(&mut self.procs[own], sig);
 		}
 		// Without job control bash holds an `INT` while it waits for a job,
 		// and while it reads a command substitution ([`Self::waits`]).
@@ -5018,7 +5078,9 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 /// is the background job whose whole command ended, if that is what ended:
 /// zsh (`update_job`) runs the trap (a `trap` action or the `TRAPCHLD`
 /// function) only for background jobs, one run per job
-/// ([`proc::VprocZsh::chld_jobs`]).
+/// ([`proc::VprocZsh::chld_jobs`]). `stopped`: zsh only, background job
+/// `job` stopped: `update_job` runs the trap for a job that stopped as for
+/// one that ended (jobs.c:628), a run that takes no job as its own.
 ///
 /// A child that ends while the `CHLD` trap runs:
 /// - bash, in the trap a `wait` started (`run_sigchld_trap` from `waitchld`,
@@ -5064,8 +5126,14 @@ pub fn owe_chld(
 	job: Option<Vpid>,
 	child: Option<Vpid>,
 	forked: bool,
+	stopped: bool,
 ) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let own = if stopped { None } else { job };
+	// Any child's end is a `SIGCHLD` to zsh, whose handler then takes it.
+	if zsh {
+		note_wait_signal(p, Signal::Chld);
+	}
 	if zsh && job.is_none() {
 		return;
 	}
@@ -5103,7 +5171,7 @@ pub fn owe_chld(
 				return;
 			}
 			*chld_deferred = chld_deferred.saturating_add(1);
-			p.zsh_state().chld_jobs.extend(job);
+			p.zsh_state().chld_jobs.push_back(own);
 		} else if !frozen {
 			p.rare_mut().chld_held += 1;
 		} else if waits && read_on.is_none() {
@@ -5127,10 +5195,11 @@ pub fn owe_chld(
 	p.jobs.chld += 1;
 	release_held_chld(p);
 	p.pending_traps = p.pending_traps.with(Signal::Chld);
+	p.trap_catch = true;
 	if zsh {
-		p.zsh_state().chld_jobs.extend(job);
+		p.zsh_state().chld_jobs.push_back(own);
 	}
-	if !p.waiting_foreground() {
+	if !p.holds_trap(Signal::Chld) {
 		p.blocked = None;
 	}
 	// bash in posix mode queues the trap and ends a `wait` it is in,
@@ -5149,6 +5218,7 @@ pub fn release_held_chld(p: &mut Vproc) {
 		p.set_chld_held(0);
 		p.jobs.chld += held;
 		p.pending_traps = p.pending_traps.with(Signal::Chld);
+		p.trap_catch = true;
 	}
 }
 
@@ -5257,7 +5327,7 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 			)
 		);
 		if waiting && e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait)) {
-			e.waiting = Some(proc::Awaited::Jobs { force: true });
+			e.waiting = Some(proc::Awaited::Jobs { force: true, zsh_job: None });
 			e.wait_for.clear();
 			e.wait_into = None;
 			e.status = status;
@@ -5265,23 +5335,101 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 	}
 }
 
+/// zsh: `sig` reaches `p` while its `wait` builtin waits, a signal zsh's
+/// handler takes (a trapped one, `SIGCHLD`, `SIGWINCH`): the handler sets
+/// `last_signal` ([`proc::ZshWait::signal`]), for the innermost wait.
+fn note_wait_signal(p: &mut Vproc, sig: Signal) {
+	if let Some(frame) = p.wait_builtin_frame() {
+		let frame = u32::try_from(frame).unwrap_or(u32::MAX);
+		p.zsh_state().wait.signal = Some(proc::WaitSignal { sig, frame });
+	}
+}
+
+/// zsh: a `wait` builtin starts, or goes on to its next operand (its
+/// frame not yet among `p`'s). An outermost one starts with no signal. One
+/// a trap runs inside another `wait` leaves the signal the shell took last
+/// to that one: zsh's `last_signal` stays as it is, and the inner wait
+/// reads it only once a signal woke it.
+pub fn zsh_wait_begins(p: &mut Vproc) {
+	let outer = p
+		.wait_builtin_frame()
+		.map(|f| u32::try_from(f).unwrap_or(u32::MAX));
+	let Some(z) = p.zsh.as_mut() else {
+		return;
+	};
+	match (outer, z.wait.signal.as_mut()) {
+		(None, _) => z.wait.signal = None,
+		(Some(outer), Some(w)) => w.frame = w.frame.min(outer),
+		(Some(_), None) => {},
+	}
+	p.trim_zsh();
+}
+
+/// zsh: a `wait` builtin blocks (jobs.c `waitforpid`'s `last_signal = -1`
+/// before `signal_suspend`; `zwaitjob` reads only what a signal that woke
+/// it set): the signal taken so far is no longer the last, for any wait.
+pub fn zsh_wait_blocks(p: &mut Vproc) {
+	if let Some(z) = p.zsh.as_mut() {
+		z.wait.signal = None;
+	}
+	p.trim_zsh();
+}
+
+/// zsh: a pass of the `wait` builtin on top of `p`'s frames, as it wakes
+/// (jobs.c `zwaitjob`, `waitforpid`, once `signal_suspend` returns). The
+/// trap of a signal that came while it waited ran inside it; the wait ends
+/// with 128 + that signal's number if the last signal the shell took since
+/// it blocked is a signal still trapped (`sigtrapped[last_signal] &
+/// ZSIG_TRAPPED`), whether or not its child ended meanwhile. `SIGCHLD` (a
+/// child ended while the trap ran: the trap's own program, subshell,
+/// command substitution or pipeline, or a job), an untrapped `SIGWINCH` or
+/// no signal: `None`, the wait goes on. The signal stays: a `wait` that the
+/// trap ran is done with leaves it to the outer one, which reads it too. One
+/// that came while an outer `wait` waited is not this one's until it blocks
+/// ([`zsh_wait_begins`]).
+pub fn wait_signal(k: &mut Kernel, cx: &mut Cx<'_>, p: &Vproc) -> Option<Signal> {
+	let top = u32::try_from(p.frames.len().checked_sub(1)?).unwrap_or(u32::MAX);
+	let w = p.zsh.as_ref()?.wait.signal.filter(|w| w.frame >= top)?;
+	let sig = Some(w.sig).filter(|&s| s != Signal::Chld)?;
+	let key = crate::bash::store::TrapKey::Signal(sig);
+	let trapped = match state::record(cx.store, p, crate::bash::store::Key::Trap(key)) {
+		Ok(Some(Record::Trap { action, .. })) => Ok(!action.is_empty()),
+		Ok(_) => {
+			let platform = k.engine.config().platform;
+			builtins::trap::find_func_trap(cx.store, p, key, platform, |_, _| ()).map(|f| f.is_some())
+		},
+		Err(err) => Err(err),
+	};
+	match trapped {
+		Ok(trapped) => trapped.then_some(sig),
+		Err(err) => {
+			k.fail(err);
+			None
+		},
+	}
+}
+
 /// A signal reaches vproc `p`, whose trap for it has an action (bash
 /// `trap_handler`): the trap is due, at once unless `p` waits for its
-/// foreground command (bash runs it once the command has ended), and a
+/// foreground command (bash runs it once the command has ended). A bash
 /// `wait` builtin `p` is in ends with 128 + the signal's number (then the
-/// trap runs); `SIGCHLD` ends none.
+/// trap runs); `SIGCHLD` ends none. zsh runs the trap inside the `wait`,
+/// which decides once it is over ([`wait_signal`]).
 fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::ids::Platform) {
 	p.pending_traps = p.pending_traps.with(sig);
+	p.trap_catch = true;
 	release_held_chld(p);
 	// bash's `wait_for` runs the `INT` trap itself, the job list frozen,
 	// once the forked foreground command it waits for has ended.
 	if sig == Signal::Int && p.waiting_for_a_fork() && !k.frozen_ints.contains(&p.vpid) {
 		k.frozen_ints.push(p.vpid);
 	}
-	if !p.waiting_foreground() {
+	if !p.holds_trap(sig) {
 		p.blocked = None;
 	}
-	if sig != Signal::Chld {
+	if p.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		note_wait_signal(p, sig);
+	} else if sig != Signal::Chld {
 		interrupt_wait(p, sig.exit_status(platform));
 	}
 }
@@ -5815,6 +5963,7 @@ impl Vproc {
 			blocked: None,
 			held_write: false,
 			pending_traps: crate::bash::signal::SigSet::EMPTY,
+			trap_catch: false,
 			stopped: false,
 			transient,
 			exit_trap_due: true,

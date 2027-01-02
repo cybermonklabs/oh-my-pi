@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 58;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -276,6 +276,8 @@ struct ProcImage {
 	fields:        Option<Fields>,
 	out:           Vec<PendingWrite>,
 	pending_traps: SigSet,
+	/// [`super::proc::Vproc::trap_catch`].
+	trap_catch:    bool,
 	stopped:       bool,
 	transient:     bool,
 	/// The fork's EXIT trap is still due; false after it starts and for
@@ -448,6 +450,8 @@ struct ScratchImage {
 	/// ([`super::proc::PipelineWait::procs`]).
 	procs:        super::proc::JobProcs,
 	inline:       Option<super::proc::InlineStage>,
+	/// [`super::proc::PipelineWait::stage_forked`].
+	stage_forked: Option<i32>,
 }
 
 fn saved_image(s: &[Saved], fds: &mut FdImager) -> Vec<SavedImage> {
@@ -556,6 +560,7 @@ fn scratch_image(
 		children: sc.children.clone(),
 		procs: sc.pipeline.as_ref().map_or_default(|p| p.procs.clone()),
 		inline: sc.inline(),
+		stage_forked: sc.pipeline.as_ref().and_then(|p| p.stage_forked),
 	}
 }
 
@@ -729,6 +734,7 @@ impl Shell {
 				fields,
 				out: p.out.iter().cloned().collect(),
 				pending_traps: p.pending_traps,
+				trap_catch: p.trap_catch,
 				stopped: p.stopped,
 				transient: p.transient,
 				exit_trap_due: p.exit_trap_due,
@@ -1080,6 +1086,7 @@ impl Shell {
 			};
 			vp.out = p.out.into();
 			vp.pending_traps = p.pending_traps;
+			vp.trap_catch = p.trap_catch;
 			vp.stopped = p.stopped;
 			vp.exit_trap_due = p.exit_trap_due;
 			if !p.procsubs.is_empty()
@@ -1277,8 +1284,9 @@ impl Shell {
 							children: img.children,
 							pipeline: (img.inline.is_some() || !img.procs.list.is_empty()).then(|| {
 								Box::new(super::proc::PipelineWait {
-									inline: img.inline,
-									procs:  img.procs,
+									inline:       img.inline,
+									procs:        img.procs,
+									stage_forked: img.stage_forked,
 								})
 							}),
 							..Scratch::default()
