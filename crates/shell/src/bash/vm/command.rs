@@ -2596,11 +2596,7 @@ fn zsh_prefix_check(
 ) -> Result<(), Option<Flow>> {
 	match zsh_prefix_scan(k, cx, vp) {
 		PrefixEnd::Run => Ok(()),
-		PrefixEnd::NoSuchBuiltin(name) => {
-			no_such_builtin(k, vp, cx, op, name);
-			exec::zsh_stage_ran_nothing(vp);
-			Err(None)
-		},
+		PrefixEnd::NoSuchBuiltin(_) => Ok(()),
 		PrefixEnd::ExecError(msg) => {
 			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
 			Err(Some(Flow::Discard(1)))
