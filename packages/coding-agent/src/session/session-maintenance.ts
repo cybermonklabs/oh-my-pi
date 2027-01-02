@@ -9083,7 +9083,8 @@ export class SessionMaintenance {
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd
-			? this.#compactionDeadEndWarning("clear large tool output", action === "handoff")
+			? // A hook that supplied the compaction on a handoff pass wrote no document: `method` is then undefined.
+				this.#compactionDeadEndWarning("clear large tool output", args.method === "handoff")
 			: undefined;
 		if (deadEndWarning) {
 			// Stamp the divider: the compaction bar badges the dead-end and

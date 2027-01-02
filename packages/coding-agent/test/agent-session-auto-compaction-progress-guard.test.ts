@@ -985,25 +985,25 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(lastCompaction()?.warning).toBe(notices()[0].message);
 		});
 
+		const SUMMARY_CAUSE = "The most recent turn alone is too large to reduce further; clear large tool output";
 		it.each([
-			{
-				pass: "a summary",
-				handoff: false,
-				cause: "The most recent turn alone is too large to reduce further; clear large tool output",
-			},
+			{ pass: "a summary", handoff: false, hook: false, cause: SUMMARY_CAUSE },
 			{
 				pass: "a handoff",
 				handoff: true,
+				hook: false,
 				cause: "The handoff document and the turns kept after it leave no room for new turns; clear large tool output",
 			},
-		])("names what is left after $pass that cannot make room", async ({ handoff, cause }) => {
+			// A hook that supplies the compaction on a handoff pass writes no document, so the words stay as they are.
+			{ pass: "a handoff pass an extension hook supplied", handoff: true, hook: true, cause: SUMMARY_CAUSE },
+		])("names what is left after $pass that cannot make room", async ({ handoff, hook, cause }) => {
 			if (handoff) {
-				// As in the handoff recovery row above; the hook's canned summary would stand in for the document.
+				// As in the handoff recovery row above.
 				cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
 				cfgCompactionThresholdTokens.set(session.settings, 5_000);
 				cfgCompactionKeepRecentTokens.set(session.settings, 1);
 				cfgContextPromotionEnabled.set(session.settings, false);
-				compactHookEnabled = false;
+				compactHookEnabled = hook;
 				sessionManager.appendMessage(
 					assistant({ content: [{ type: "text", text: "completed seed" }], usage: usage(1, 1) }),
 				);
@@ -1019,7 +1019,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(notices().map(notice => notice.message)).toEqual([
 				`${NO_PROGRESS_FRAGMENT}. ${cause} or switch to a larger-context model.`,
 			]);
-			expect(lastCompaction()?.summary.includes(HANDOFF_DOC)).toBe(handoff);
+			expect(lastCompaction()?.summary.includes(HANDOFF_DOC)).toBe(handoff && !hook);
 		});
 
 		it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {
