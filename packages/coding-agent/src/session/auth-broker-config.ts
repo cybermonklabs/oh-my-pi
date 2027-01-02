@@ -230,7 +230,9 @@ export interface AuthStorageSettingsSync {
  *   catalog for each newly unpaused provider, as a login does.
  * - On main-config `auth.broker.url` / `auth.broker.token` edits, flush staged
  *   writes and resolve the connection from the adopted global layer. Project,
- *   `--config` and runtime layers never redirect credentials.
+ *   `--config` and runtime layers never redirect credentials. A client backed by a credential file
+ *   follows the file's bearer in place, so a rotated bearer keeps the connection; a move between a
+ *   file and a static bearer opens a new one, even with the same URL and token.
  *
  * Changes apply in order (broker, then policies, then paused providers within one change); a failing
  * change is logged and leaves the current configuration active.
@@ -273,7 +275,11 @@ export function createAuthStorageSettingsSync(
 				persistedSettings,
 				configValueResolver: resolveConfigValue,
 			});
-			if (activeBroker !== undefined && activeBroker?.url === next?.url && activeBroker?.token === next?.token) {
+			const sameConnection =
+				activeBroker?.url === next?.url &&
+				activeBroker?.credentialFile === next?.credentialFile &&
+				(activeBroker?.credentialFile !== undefined || activeBroker?.token === next?.token);
+			if (activeBroker !== undefined && sameConnection) {
 				if (opened) opened.persistedSettings = persistedSettings;
 				return;
 			}

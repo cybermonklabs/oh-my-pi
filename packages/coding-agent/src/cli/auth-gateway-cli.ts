@@ -27,7 +27,12 @@ import {
 	type OAuthRequestIdentity,
 	oauthAccountKey,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, openAuthCredentialStore, type SnapshotResponse } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	type AuthBrokerClient,
+	createAuthBrokerClient,
+	openAuthCredentialStore,
+	type SnapshotResponse,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import {
 	type AuthGatewayClient,
 	DEFAULT_AUTH_GATEWAY_BIND,
@@ -96,10 +101,6 @@ const ACTIONS: readonly AuthGatewayAction[] = ["serve", "stdio", "token", "statu
 
 function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-gateway.token");
-}
-
-function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
-	return new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
 }
 
 async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotResponse> {
@@ -592,7 +593,7 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 	}
 
 	try {
-		const snapshot = await fetchBrokerSnapshot(createBrokerClient(brokerConfig));
+		const snapshot = await fetchBrokerSnapshot(createAuthBrokerClient(brokerConfig));
 		const tokenPresent = token !== null;
 		const status = {
 			ready: tokenPresent,

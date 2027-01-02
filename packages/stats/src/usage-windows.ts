@@ -13,7 +13,7 @@
  * dashboard must keep working for API-key-only setups that never record usage.
  */
 import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
-import { AuthBrokerClient, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
+import { type AuthBrokerClient, createAuthBrokerClient, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderWindowInsight, UsageWindowPoint, UsageWindowSeries } from "./shared-types";
@@ -126,7 +126,7 @@ export async function fetchUsageData(sinceMs: number): Promise<UsageDataSnapshot
 	try {
 		const brokerConfig = await resolveAuthBrokerConfig();
 		if (brokerConfig) {
-			const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+			const client = createAuthBrokerClient(brokerConfig);
 			const [response, fleetTokensByProvider] = await Promise.all([
 				client.fetchUsageHistory({ sinceMs }),
 				fetchFleetTokens(client, sinceMs),
