@@ -67,7 +67,10 @@ async fn run_collecting(command: &str) -> (Option<Duration>, Duration, String) {
 async fn hit_while_running(template: &str) -> bool {
 	let dir = tempfile::tempdir().expect("gate directory");
 	let gate = dir.path().join("gate");
-	let quoted = gate.to_str().filter(|path| !path.contains('\'')).expect("a path the test can quote");
+	let quoted = gate
+		.to_str()
+		.filter(|path| !path.contains('\''))
+		.expect("a path the test can quote");
 	let command = template.replace("{gate}", &format!("'{quoted}'"));
 	let (tx, rx) = flume::unbounded::<String>();
 	let bound_passed = Arc::new(AtomicBool::new(false));
