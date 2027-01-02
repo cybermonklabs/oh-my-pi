@@ -135,10 +135,25 @@ pub fn cond(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32, terms: &
 /// Queue one trace line: the `PS4` prefix, `body`, a newline. It goes out
 /// with the shell's other diagnostics, before the command's redirections.
 pub fn emit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32, body: &[u8]) {
+	let (fd, bytes) = line_for(k, cx, vp, line, body);
+	vp.out
+		.push_back(PendingWrite::new(fd, BString::from(bytes)));
+}
+
+/// One trace line (the `PS4` prefix, `body`, a newline) and the descriptor
+/// it goes to, for a builtin that writes it among its own output and
+/// messages (`export`'s assignments).
+pub fn line_for(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	line: u32,
+	body: &[u8],
+) -> (i32, Vec<u8>) {
 	let mut bytes = prefix(k, cx, vp, line);
 	bytes.extend_from_slice(body);
 	bytes.push(b'\n');
-	write(k, cx, vp, bytes);
+	(trace_fd(k, cx, vp), bytes)
 }
 
 /// Queue `bytes` (a whole trace line, or zsh's pieces of one) for the
