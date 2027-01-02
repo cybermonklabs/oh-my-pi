@@ -2505,11 +2505,12 @@ const unsentSummary = (kept: boolean): string =>
 /**
  * What a person can do about one live session whose entries the store has not accepted: `queued`, a write that lands
  * on its store sends them again (an outage's refusal, see {@link isSessionStoreOutage}); `writesAgain`, the session
- * is not sealed, so its own next write sends them. A sealed session whose refusal is no outage has neither.
+ * is not sealed, so its own next write sends them, and the store queue's timer takes it in turn (see
+ * {@link SessionManager.unsentEntriesReportMs}). A sealed session whose refusal is no outage has neither.
  */
 function unsentAction(queued: boolean, writesAgain: boolean, kept: boolean): string {
 	if (queued && writesAgain)
-		return `The entries are in memory. They are sent again when a write to this store lands or the session writes again, and ${atExit(kept)} first.`;
+		return `The entries are in memory. They are sent again when a write to this store lands, when the session writes again, or when the timer that sends one waiting session of this store each minute takes it, and ${atExit(kept)} first.`;
 	if (queued)
 		return `The entries are in memory. They are sent again when a write to this store lands, and ${atExit(kept)} first.`;
 	if (writesAgain)
@@ -3306,7 +3307,10 @@ export class SessionManager {
 	#heldEscalation: NodeJS.Timeout | undefined;
 	/** Whether a send of this session started since the hold's timer last ticked (see {@link #armHeldEscalation}). */
 	#heldWoken = false;
-	/** How often one line names the live sessions whose entries the store has not accepted (see {@link #reportUnsent}). */
+	/**
+	 * How often one line names the live sessions whose entries the store has not accepted (see {@link #reportUnsent}),
+	 * and the same tick sends one of them that waits for its store (see {@link #sendWaitingSessions}).
+	 */
 	static unsentEntriesReportMs = 60_000;
 	/**
 	 * The largest stored transcript whose in-place edits (or owed whole rewrite) an exit keeps in a whole record when a
@@ -4102,7 +4106,8 @@ export class SessionManager {
 	 * named once, the first time the timer finds it, with its status. Then one line on every tick says how many are
 	 * unsent now, how long the oldest has waited and the count by reason: the only line that repeats while they stay
 	 * unsent, since the lines of each session are written once and not every episode ends with a line. A held
-	 * transcript is left out: its own timer speaks for it.
+	 * transcript is left out: its own timer speaks for it. After the lines, the tick sends one waiting session of each
+	 * store ({@link #sendWaitingSessions}).
 	 */
 	static #reportUnsent(): void {
 		const now = Date.now();
@@ -4125,13 +4130,68 @@ export class SessionManager {
 			sessions++;
 			oldestMs = Math.max(oldestMs, now - manager.#unsentSince);
 		}
-		if (sessions === 0) return;
-		logger.warn("Sessions have entries the store has not accepted", {
-			sessions,
-			oldestMs,
-			reasons,
-			action: unsentSummary(!!SessionManager.#unsentRecordsDir),
-		});
+		if (sessions > 0) {
+			logger.warn("Sessions have entries the store has not accepted", {
+				sessions,
+				oldestMs,
+				reasons,
+				action: unsentSummary(!!SessionManager.#unsentRecordsDir),
+			});
+		}
+		SessionManager.#sendWaitingSessions();
+	}
+
+	/**
+	 * The timer's new try of live sessions the store refused as an outage: one waiting session of each store per tick,
+	 * sent as a landed write sends one ({@link #storeAccepted}). Without it such a session waited for another write to
+	 * land on its store or for its own next write: a refusal after its lock wait's deadline starts no resend of its own
+	 * ({@link #awaitsLock}), so a process whose sessions all waited, and whose idle ones wrote nothing, sent none of
+	 * them again. A send that lands sends the next session, as every landed write does, so once the store takes writes
+	 * again one tick starts the queue draining; a send refused again leaves the rest to the next tick or write. Only
+	 * one session per tick and store: the sessions of one process write to one store in turn, and twenty sends at once
+	 * would wait behind each other as their refused writes did. The session sent goes to the back of its queue, so one
+	 * the store keeps refusing for its own reason takes one try, and the next tick takes another. A session whose send
+	 * still runs is passed over, not joined: a send that never settles holds up no other. Each send is a write of its
+	 * own, so the store's wait for the session's lease counts from that write's start, not from the refusal.
+	 */
+	static #sendWaitingSessions(): void {
+		const queues = new Set<Set<SessionManager>>();
+		for (const manager of SessionManager.#unsent) {
+			const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(manager.#storage));
+			if (queue?.has(manager)) queues.add(queue);
+		}
+		for (const queue of queues) {
+			for (const manager of queue) {
+				if (!manager.#takesTimedSend()) continue;
+				queue.delete(manager);
+				queue.add(manager);
+				void manager.#sendOnce();
+				break;
+			}
+		}
+	}
+
+	/**
+	 * Whether the store queue's timer may send this session now ({@link #sendWaitingSessions}): a live session in an
+	 * unsent episode, not sealed, not closing (its close sends it), with no send of the queue and no resend of its lock
+	 * wait still running, and not a held transcript, which its own timer sends ({@link #armHeldEscalation}). Nor a
+	 * session whose lease another process took, or a subagent transcript its parent's lease fence refused: the claim's
+	 * loss moves or stops the session, and the lease fence would refuse the write in any case, so nothing is written
+	 * over the other holder's transcript.
+	 */
+	#takesTimedSend(): boolean {
+		return (
+			this.#heldBasis === undefined &&
+			this.#unsentSince !== undefined &&
+			!this.#released &&
+			!this.#entriesReleased &&
+			this.#runningCloses === 0 &&
+			this.#storeSend === undefined &&
+			this.#lockWait?.sends === undefined &&
+			!!this.#sessionFile &&
+			this.#parentLeaseRefusedFile !== this.#sessionFile &&
+			this.#storage.sessionClaimLost?.(this.#leaseId()) !== true
+		);
 	}
 
 	/**
@@ -11782,7 +11842,9 @@ export class SessionManager {
 	 * itself a landed write, so once the store accepts writes again the queue
 	 * drains one session after another. A session leaves the queue when its
 	 * write lands, when its close lands, or when its held transcript is dropped.
-	 * A session whose close is running is never sent (see {@link close}).
+	 * A session whose close is running is never sent (see {@link close}), nor a
+	 * live one the store queue's timer would not send ({@link #takesTimedSend}):
+	 * its send would write nothing, or nothing it may write, and end the chain.
 	 */
 	static #storeAccepted(storage: SessionStorage, sender: SessionManager): void {
 		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
@@ -11795,6 +11857,7 @@ export class SessionManager {
 				manager.#wokeWhileClosing = true;
 				continue;
 			}
+			if (manager.#heldBasis === undefined && !manager.#takesTimedSend()) continue;
 			queue.delete(manager);
 			queue.add(manager);
 			void manager.#sendOnce();
