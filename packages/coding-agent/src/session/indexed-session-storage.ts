@@ -3531,11 +3531,23 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#pushFrame(path, append);
 		this.#appendAdmission.queue(bytes);
 		if (this.#takesReceipts) {
+			const id = (JSON.parse(line) as { id?: unknown }).id;
+			const last = this.#lastAppend.get(path);
+			if (
+				last?.entry.state === "done" &&
+				last.id === id &&
+				last.entry.digest !== payloadDigest("append", line)
+			) {
+				this.#dropFrame(path, mtimeMs);
+				this.#appendAdmission.settle(bytes);
+				return { settled: Promise.resolve(last.entry.answer), handle: last.entry.handle };
+			}
 			const entry = this.#formRequest("append", [path], payloadDigest("append", line), pinOwner, {
 				kind: "append",
 				path,
 				text: line,
 			});
+			this.#lastAppend.set(path, { entry, id });
 			// Its frame is built on every earlier append of the path still pending (r6 section 13, 23:35Z).
 			let pending = this.#pendingAppends.get(path);
 			if (pending?.size) entry.dependsOn = [...pending];
@@ -3860,6 +3872,8 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/** The append requests of each path not yet conclusive: a later append's dependencies ({@link RequestEntry.dependsOn}). */
 	readonly #pendingAppends = new Map<string, Set<RequestEntry>>();
+
+	readonly #lastAppend = new Map<string, { entry: RequestEntry; id: unknown }>();
 
 	/**
 	 * Run `entry`'s first attempt (CHAIN9 sections 3, 7, 8), in its paths' queue turn: a request that is no longer
