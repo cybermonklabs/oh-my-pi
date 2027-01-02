@@ -4,10 +4,10 @@
  * The idle timeout frees those locks so a restarted process can claim the session within
  * its open's wait. A live holder keeps the session when the server ends its stalled append,
  * and the append's retry on a fresh, fenced connection lands it once; so it does behind a relay
- * that, as PgBouncer does, passes on the server's FATAL and then sends its own 08P01.
+ * that, as PgBouncer does, passes on the server's FATAL and then sends its own 08P01, at once or
+ * only when the append's next statement comes.
  */
 import { describe, expect, it } from "bun:test";
-import * as net from "node:net";
 import * as path from "node:path";
 import type {
 	SqlSessionStorage,
@@ -17,6 +17,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { openTestStoreClient } from "../helpers/sql-session-storage";
+import { postgresRelay } from "../helpers/postgres-relay";
 import {
 	DB_NOW,
 	cliDatabase,
@@ -164,76 +165,6 @@ async function waitForAppend(reached: Promise<void>, written: Promise<unknown>, 
 	} finally {
 		clearTimeout(timer);
 	}
-}
-
-/** An ErrorResponse of severity FATAL, as a server or pooler sends it. */
-function fatalResponse(sqlstate: string, text: string): Buffer {
-	const body = Buffer.from(`SFATAL\0VFATAL\0C${sqlstate}\0M${text}\0\0`);
-	const head = Buffer.alloc(5);
-	head.write("E", 0);
-	head.writeInt32BE(body.length + 4, 1);
-	return Buffer.concat([head, body]);
-}
-
-/** What PgBouncer 1.22 and later sends a client after its server connection ends mid-transaction (server.c). */
-const POOLER_SERVER_ENDED = fatalResponse("08P01", "server conn crashed?");
-
-/** Whether the backend message `message` is an ErrorResponse of severity FATAL. */
-function isFatal(message: Buffer): boolean {
-	return message[0] === 0x45 && message.subarray(5).toString("latin1").split("\0").includes("SFATAL");
-}
-
-/**
- * A TCP relay to the PostgreSQL server `url` names that passes every byte through, and after a FATAL from the server
- * sends the client one more FATAL, PgBouncer's 08P01, then closes: the wire a client behind PgBouncer in
- * transaction mode reads when the server ends the transaction it waits in. It gives `url` with the relay's address and
- * `sslmode=disable`: it reads the server's messages, so the server must take a connection without TLS.
- */
-async function poolerRelay(url: string): Promise<{ url: string } & AsyncDisposable> {
-	const upstream = new URL(url);
-	const sockets = new Set<net.Socket>();
-	const listener = net.createServer(client => {
-		const server = net.connect({ host: upstream.hostname, port: Number(upstream.port || 5432) });
-		for (const socket of [client, server]) {
-			sockets.add(socket);
-			socket.on("error", () => undefined);
-			socket.on("close", () => {
-				sockets.delete(socket);
-				client.destroy();
-				server.destroy();
-			});
-		}
-		client.pipe(server);
-		let pending = Buffer.alloc(0);
-		server.on("data", (chunk: Buffer) => {
-			pending = Buffer.concat([pending, chunk]);
-			while (pending.length >= 5 && pending.length >= 1 + pending.readInt32BE(1)) {
-				const message = pending.subarray(0, 1 + pending.readInt32BE(1));
-				pending = pending.subarray(message.length);
-				client.write(message);
-				if (isFatal(message)) {
-					server.destroy();
-					client.end(POOLER_SERVER_ENDED);
-					return;
-				}
-			}
-		});
-	});
-	const listening = Promise.withResolvers<void>();
-	listener.listen(0, "127.0.0.1", () => listening.resolve());
-	await listening.promise;
-	const relayed = new URL(url);
-	relayed.host = `127.0.0.1:${(listener.address() as net.AddressInfo).port}`;
-	relayed.searchParams.set("sslmode", "disable");
-	return {
-		url: relayed.href,
-		async [Symbol.asyncDispose]() {
-			for (const socket of sockets) socket.destroy();
-			const closed = Promise.withResolvers<void>();
-			listener.close(() => closed.resolve());
-			await closed.promise;
-		},
-	};
 }
 
 /** A client whose process dies part-way through a write (see {@link dyingClient}). */
@@ -557,8 +488,18 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 		it.skipIf(POSTGRES_TRANSACTION_POOLER || /[?&]sslmode=(?:require|verify)/.test(url ?? ""))(
 			"keeps a live holder's lease when the server ends its stalled append behind a pooler that adds its own FATAL",
 			async () => {
-				await using relay = await poolerRelay(url ?? "");
+				await using relay = await postgresRelay(url ?? "", { afterFatal: "pooler" });
 				await keepsLeaseWhenServerEndsStalledAppend(adapter, url ?? "", relay.url);
+			},
+			60_000,
+		);
+
+		it.skipIf(POSTGRES_TRANSACTION_POOLER || /[?&]sslmode=(?:require|verify)/.test(url ?? ""))(
+			"keeps a live holder's lease when a pooler sends its own FATAL only at the stalled append's next statement",
+			async () => {
+				await using relay = await postgresRelay(url ?? "", { afterFatal: "pooler-at-next-request" });
+				await keepsLeaseWhenServerEndsStalledAppend(adapter, url ?? "", relay.url);
+				expect(relay.heldBytes()).toBeGreaterThan(0);
 			},
 			60_000,
 		);

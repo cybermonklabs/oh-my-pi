@@ -389,15 +389,22 @@ function closeUncertain(connection: object | undefined): boolean | undefined {
 /** The connections {@link keepFirstFatal} made keep their first `FATAL`. */
 const keepingFirstFatal = new WeakSet<object>();
 
+/** Whether `error` is a server's error that ends its connection: severity `FATAL` or `PANIC`. */
+function endsConnection(error: unknown): error is PostgresError {
+	return error instanceof PostgresError && (error.severity === "FATAL" || error.severity === "PANIC");
+}
+
 /**
- * Make `connection` keep the first error the server sent it with no
- * statement in flight. postgres.js 4.4.0 keeps the last one (connection.js
- * `ErrorResponse` sets `fatal` at each) and makes it the `cause` of the
- * `CONNECTION_CLOSED` later statements get (`onclose`). A server ends a
- * connection after its first `FATAL`, so a second comes from a pooler
- * between them: PgBouncer passes on the server's `FATAL` (25P03, say) and
- * then sends its own 08P01 "server conn crashed?" before it closes, which
- * would hide why the server ended the connection from {@link storeError}.
+ * Make `connection` keep the first `FATAL` (or `PANIC`) the server sent it
+ * with no statement in flight. postgres.js 4.4.0 keeps the last error of any
+ * severity (connection.js `ErrorResponse` sets `fatal` at each) and makes it
+ * the `cause` of the `CONNECTION_CLOSED` later statements get (`onclose`). A
+ * server ends a connection after its first `FATAL`, so a second comes from a
+ * pooler between them: PgBouncer passes on the server's `FATAL` (25P03, say)
+ * and then sends its own 08P01 "server conn crashed?" before it closes, which
+ * would hide why the server ended the connection from {@link storeError}. An
+ * error that does not end the connection is kept only until a `FATAL` comes,
+ * as postgres.js keeps it.
  */
 function keepFirstFatal(connection: object | undefined): void {
 	if (connection === undefined || keepingFirstFatal.has(connection) || !("fatal" in connection)) return;
@@ -408,9 +415,23 @@ function keepFirstFatal(connection: object | undefined): void {
 		enumerable: true,
 		get: () => fatal,
 		set: (error: unknown) => {
-			fatal ??= error;
+			if (!endsConnection(fatal)) fatal = error;
 		},
 	});
+}
+
+/**
+ * `error`, a statement's on `connection`, or the `FATAL` the server ended
+ * `connection` with first when `error` is a later `FATAL` of that connection.
+ * postgres.js 4.4.0 gives a statement in flight when a connection's second
+ * `FATAL` (a pooler's, see {@link keepFirstFatal}) arrives that `FATAL`
+ * itself, not the connection's close (connection.js `ErrorResponse`,
+ * `onclose`): a statement sent after the server's `FATAL` came and before the
+ * pooler's.
+ */
+function firstFatal(error: unknown, connection: object | undefined): unknown {
+	if (!endsConnection(error) || connection === undefined || !("fatal" in connection)) return error;
+	return endsConnection(connection.fatal) ? connection.fatal : error;
 }
 
 /**
@@ -441,7 +462,8 @@ async function run(
 	try {
 		return (await pending) as unknown as SqlSessionStorageResult;
 	} catch (err) {
-		throw storeError(err, closeUncertain(queryConnection(pending) ?? lane.connection));
+		const connection = queryConnection(pending) ?? lane.connection;
+		throw storeError(firstFatal(err, connection), closeUncertain(connection));
 	} finally {
 		lane.connection = queryConnection(pending) ?? lane.connection;
 		keepFirstFatal(lane.connection);
@@ -517,7 +539,7 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 				await callback({ unsafe: (query, values) => run(tx, query, values, this.#prepare, lane) });
 			});
 		} catch (err) {
-			throw storeError(err, closeUncertain(lane.connection));
+			throw storeError(firstFatal(err, lane.connection), closeUncertain(lane.connection));
 		}
 	}
 
