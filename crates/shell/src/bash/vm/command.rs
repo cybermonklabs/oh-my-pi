@@ -4336,7 +4336,7 @@ fn hold_unit(k: &mut Kernel, cx: &mut Cx<'_>, unit: &Unit) {
 	if k.written.contains(&unit.id) {
 		return;
 	}
-	if super::frames::stored_unit_runs(cx.store, unit.id) {
+	if true {
 		k.note_written(unit.id);
 	} else {
 		write_unit(k, cx, unit);
