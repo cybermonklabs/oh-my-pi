@@ -21,7 +21,7 @@ export async function readTokenFile(file: string): Promise<string | null> {
 }
 
 /** Generate a random URL-safe bearer token. */
-function generateToken(): string {
+export function generateToken(): string {
 	return crypto.randomBytes(32).toString("base64url");
 }
 

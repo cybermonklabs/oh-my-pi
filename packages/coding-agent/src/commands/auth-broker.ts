@@ -31,9 +31,17 @@ export default class AuthBroker extends Command {
 		json: Flags.boolean({ description: "Output JSON" }),
 		bind: Flags.string({ description: "Bind address for `serve` (host:port)", char: "b" }),
 		"bearer-digests-file": Flags.string({
-			description: "Load the accepted bearer digests and reread them every 500 ms (serve)",
+			description:
+				"Load the accepted bearer digests and reread them every 500 ms (serve); the file to rotate (token --rotate)",
 		}),
 		regenerate: Flags.boolean({ description: "Regenerate the bearer token" }),
+		rotate: Flags.boolean({
+			description: "Rotate a running digest-file broker's bearer and its client file, with no restart (token)",
+		}),
+		"client-file": Flags.string({
+			description: "Client credential file ({url, token}) that gets the new bearer (token --rotate)",
+		}),
+		url: Flags.string({ description: "Broker URL to probe when it differs from the client file's (token --rotate)" }),
 		via: Flags.string({
 			description: "SSH user@host for remote login (login --via=user@host)",
 		}),
@@ -73,6 +81,7 @@ export default class AuthBroker extends Command {
 		"# Serve without loading installed or project extensions\n  omp auth-broker serve --no-extensions",
 		"# Print the bearer token\n  omp auth-broker token",
 		"# Rotate the bearer token\n  omp auth-broker token --regenerate",
+		"# Rotate a running digest-file broker's bearer and its clients' credential file, with no restart\n  omp auth-broker token --rotate --bearer-digests-file=/etc/omp/broker.digests --client-file=/home/agent/broker.json",
 		"# List supported OAuth providers\n  omp auth-broker list",
 		"# Local login (run on the broker host)\n  omp auth-broker login anthropic",
 		"# Interactive provider selection\n  omp auth-broker login",
@@ -99,6 +108,9 @@ export default class AuthBroker extends Command {
 				bind: flags.bind,
 				bearerDigestsFile: flags["bearer-digests-file"],
 				regenerate: flags.regenerate,
+				rotate: flags.rotate,
+				clientFile: flags["client-file"],
+				url: flags.url,
 				via: flags.via,
 				// `login`/`logout` reuse the legacy `provider` slot; `import` keeps `source` separate
 				// so `provider` flag (used as an override) is unambiguous.

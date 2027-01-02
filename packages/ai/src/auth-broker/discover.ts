@@ -143,11 +143,13 @@ async function readTokenFile(): Promise<string | null> {
 }
 
 /**
+ * The URL and bearer of the client credential file at `file`, checked as discovery checks them; a failure is an
+ * {@link AuthBrokerCredentialFileError} that quotes neither. `omp auth-broker token --rotate` reads the file this way.
  * Without O_NOFOLLOW the path is checked with lstat before it is opened, and an atomic replacement, which is how
  * the credential rotates, can land between the two. Such a read is done again, up to three times; a path that
  * keeps changing fails as before.
  */
-async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
+export async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
 	for (let attempt = 1; ; attempt += 1) {
 		try {
 			return await readBrokerCredentialFileOnce(file);

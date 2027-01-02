@@ -2,8 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs/promises";
 import { AuthStorage as BrokerAuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { AUTH_BROKER_BEARER_REJECTED_HEADER, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
+	AUTH_BROKER_CLIENT_VERSION_HEADER,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -18,7 +23,6 @@ import { saveEnv } from "./helpers/t-coding-agen-41";
 const API_SOURCE = "omp-test/auth-broker-live-session-rotation";
 const PROVIDER = "live-rotation-provider";
 const OLD_BEARER = "rotation-old-live-session-bearer";
-const NEW_BEARER = "rotation-new-live-session-bearer";
 const PROVIDER_MASK = "[auth_broker_token_redacted]";
 const STORE_MARKER = "[REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]";
 const BROKER_ENV = [
@@ -29,11 +33,15 @@ const BROKER_ENV = [
 	"OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
 ] as const;
 
-/** One request the session's broker client made, as the broker answered it. */
+/** One request to the broker, as the broker answered it. */
 interface BrokerAnswer {
 	readonly path: string;
 	readonly bearer: string | null;
 	readonly status: number;
+	/** Sent by the session's broker client, which names its version; the rotation's own probes do not. */
+	readonly session: boolean;
+	/** Sent after the rotation command returned. A response can complete later than one sent after it. */
+	readonly sentAfterRotation: boolean;
 }
 
 describe("a live session through an auth broker bearer rotation", () => {
@@ -72,20 +80,13 @@ describe("a live session through an auth broker bearer rotation", () => {
 		}
 	}
 
-	it("sends the new bearer, is refused the old one, and keeps both out of provider requests and the stored session", async () => {
+	it("rotates with one command: the session sends the new bearer with no failed request, the old one is refused, and neither reaches provider requests or the stored session", async () => {
 		const agentDir = tempDir.join("agent");
 		const digests = tempDir.join("bearer-digests");
 		const clientFile = tempDir.join("client.json");
-		const publishDigests = async (...tokens: string[]) => {
-			await Bun.write(`${digests}.new`, tokens.map(token => Bun.SHA256.hash(token, "hex")).join("\n"));
-			await fs.rename(`${digests}.new`, digests);
-		};
-		const publishClient = async (url: string, token: string) => {
-			await fs.writeFile(`${clientFile}.new`, JSON.stringify({ url, token }), { mode: 0o600 });
-			await fs.rename(`${clientFile}.new`, clientFile);
-		};
+		const digest = (token: string) => Bun.SHA256.hash(token, "hex");
 
-		await publishDigests(OLD_BEARER);
+		await fs.writeFile(digests, `${digest(OLD_BEARER)}\n`, { mode: 0o600 });
 		const brokerStore = await SqliteAuthCredentialStore.open(tempDir.join("broker.db"));
 		await brokerStore.saveApiKey(PROVIDER, "key-before-rotation");
 		const brokerStorage = new BrokerAuthStorage(brokerStore);
@@ -106,14 +107,19 @@ describe("a live session through an auth broker bearer rotation", () => {
 		const realFetch = globalThis.fetch;
 		const brokerOrigin = new URL(broker.url).origin;
 		const answers: BrokerAnswer[] = [];
+		let rotated = false;
 		spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
 			const url = new URL(input instanceof Request ? input.url : String(input));
+			const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+			const sentAfterRotation = rotated;
 			const response = await realFetch(input, init);
 			if (url.origin === brokerOrigin) {
 				answers.push({
 					path: url.pathname,
-					bearer: new Headers(init?.headers).get("authorization"),
+					bearer: headers.get("authorization"),
 					status: response.status,
+					session: headers.has(AUTH_BROKER_CLIENT_VERSION_HEADER),
+					sentAfterRotation,
 				});
 			}
 			return response;
@@ -128,10 +134,13 @@ describe("a live session through an auth broker bearer rotation", () => {
 		const openedStreams = (token: string) =>
 			answers.filter(
 				answer =>
-					answer.path === "/v1/snapshot/stream" && answer.bearer === `Bearer ${token}` && answer.status === 200,
+					answer.session &&
+					answer.path === "/v1/snapshot/stream" &&
+					answer.bearer === `Bearer ${token}` &&
+					answer.status === 200,
 			).length;
 
-		await publishClient(broker.url, OLD_BEARER);
+		await fs.writeFile(clientFile, JSON.stringify({ url: broker.url, token: OLD_BEARER }), { mode: 0o600 });
 		process.env.OMP_AUTH_BROKER_TOKEN_FILE = clientFile;
 		const authStorage: AuthStorage = await sdk.discoverAuthStorage(agentDir);
 		cleanups.push(() => authStorage.close());
@@ -143,9 +152,10 @@ describe("a live session through an auth broker bearer rotation", () => {
 			content: [{ type: "toolCall", name: "bash", arguments: { command: "cat broker-history.log" } }],
 		});
 		model.push({ content: ["done"] });
-		const execute = vi
-			.spyOn(BashTool.prototype, "execute")
-			.mockResolvedValue({ content: [{ type: "text", text: `was ${OLD_BEARER}, now ${NEW_BEARER}` }] });
+		let newBearer = "";
+		const execute = vi.spyOn(BashTool.prototype, "execute").mockImplementation(async () => ({
+			content: [{ type: "text", text: `was ${OLD_BEARER}, now ${newBearer}` }],
+		}));
 		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		vi.spyOn(registry, "find").mockImplementation((provider, id) =>
 			provider === model.provider && id === model.id ? model : undefined,
@@ -186,17 +196,34 @@ describe("a live session through an auth broker bearer rotation", () => {
 		await live.prompt("before the rotation");
 		expect(model.calls.map(call => call.options?.apiKey)).toEqual(["key-before-rotation"]);
 
-		await publishDigests(OLD_BEARER, NEW_BEARER);
-		await until(async () => (await probe(NEW_BEARER)).status === 200, "the broker to accept the new bearer");
-		await publishClient(broker.url, NEW_BEARER);
-		const switchedAt = answers.length;
-		await publishDigests(NEW_BEARER);
-		await until(async () => (await probe(OLD_BEARER)).status === 401, "the broker to retire the old bearer");
+		const stdout = spyOn(process.stdout, "write").mockReturnValue(true);
+		try {
+			await runAuthBrokerCommand({
+				action: "token",
+				flags: { rotate: true, bearerDigestsFile: digests, clientFile, json: true },
+			});
+			rotated = true;
+			expect(JSON.parse(stdout.mock.calls.map(([text]) => String(text)).join(""))).toEqual({
+				ok: true,
+				url: broker.url,
+				clientFile,
+				bearerDigestsFile: digests,
+			});
+		} finally {
+			stdout.mockRestore();
+		}
+		const published = (await Bun.file(clientFile).json()) as { url: string; token: string };
+		newBearer = published.token;
+		expect(published.url).toBe(broker.url);
+		expect(newBearer).not.toBe(OLD_BEARER);
+		expect((await fs.stat(clientFile)).mode & 0o777).toBe(0o600);
+		expect(await Bun.file(digests).text()).toBe(`${digest(newBearer)}\n`);
 		const refused = await probe(OLD_BEARER);
 		expect(refused.status).toBe(401);
 		expect(refused.headers.get(AUTH_BROKER_BEARER_REJECTED_HEADER)).toBe("1");
+		expect((await probe(newBearer)).status).toBe(200);
 
-		await until(() => openedStreams(NEW_BEARER) >= 1, "the session's stream to reopen with the new bearer");
+		await until(() => openedStreams(newBearer) >= 1, "the session's stream to reopen with the new bearer");
 		await brokerStorage.credentials.upsert("live-rotation-added", { type: "api_key", key: "key-after-rotation" });
 		await until(async () => {
 			await authStorage.credentials.poll();
@@ -215,13 +242,12 @@ describe("a live session through an auth broker bearer rotation", () => {
 			"key-before-rotation",
 			"key-before-rotation",
 		]);
-		const afterSwitch = answers.slice(switchedAt);
-		expect(afterSwitch.filter(answer => answer.bearer !== `Bearer ${NEW_BEARER}` || answer.status >= 400)).toEqual(
-			[],
-		);
-		expect(afterSwitch.map(answer => answer.path)).toEqual(
-			expect.arrayContaining(["/v1/snapshot/stream", "/v1/credential"]),
-		);
+		const sessionAnswers = answers.filter(answer => answer.session);
+		expect(sessionAnswers.filter(answer => answer.status >= 400)).toEqual([]);
+		const afterRotation = sessionAnswers.filter(answer => answer.sentAfterRotation);
+		expect(afterRotation.filter(answer => answer.bearer !== `Bearer ${newBearer}`)).toEqual([]);
+		expect(afterRotation.map(answer => answer.path)).toContain("/v1/credential");
+		expect(sessionAnswers.filter(answer => answer.bearer === `Bearer ${OLD_BEARER}`).length).toBeGreaterThan(0);
 
 		const toolResult = model.calls[2]?.context.messages.find(message => message.role === "toolResult");
 		expect(toolResult).toMatchObject({
@@ -230,12 +256,12 @@ describe("a live session through an auth broker bearer rotation", () => {
 		for (const { context } of model.calls) {
 			const sent = JSON.stringify(context);
 			expect(sent).not.toContain(OLD_BEARER);
-			expect(sent).not.toContain(NEW_BEARER);
+			expect(sent).not.toContain(newBearer);
 		}
 
 		const stored = await Bun.file(live.sessionFile!).text();
 		expect(stored).not.toContain(OLD_BEARER);
-		expect(stored).not.toContain(NEW_BEARER);
+		expect(stored).not.toContain(newBearer);
 		expect(stored).toContain(`was ${STORE_MARKER}, now ${STORE_MARKER}`);
 	}, 30_000);
 });

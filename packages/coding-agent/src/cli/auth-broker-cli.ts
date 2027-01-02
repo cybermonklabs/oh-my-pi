@@ -4,6 +4,8 @@
  * Sub-verbs:
  *   - `serve [--bind=…] [--trust-proxy-headers]` — boots the broker against the local SQLite store.
  *   - `token` / `token --regenerate` — manages the bearer token file.
+ *   - `token --rotate --bearer-digests-file=… --client-file=…` — rotates a
+ *     digest-file broker's bearer while it and its clients keep running.
  *   - `login <provider> [--via=user@host]` — logs into a provider locally, or
  *     via SSH tunnel into a remote broker host.
  *   - `import <file|dir>` — imports CLIProxyAPI-style JSON credentials into
@@ -32,11 +34,13 @@ import {
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
 	type AuthBrokerClientConfig,
 	AuthBrokerCredentialFileError,
 	createAuthBrokerClient,
 	DEFAULT_AUTH_BROKER_BIND,
 	openLocalAuthCredentialStore,
+	readBrokerCredentialFile,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { refreshProviderOAuthToken, registerOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
@@ -54,6 +58,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
 import { cfgAuthBrokerExtensions } from "../config/model-settings";
@@ -68,11 +73,12 @@ import {
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { EventBus } from "../utils/event-bus";
 import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 import { untilShutdownSignal } from "./shutdown-signal";
-import { ensureTokenFile, printTokenFile } from "./token-file";
+import { ensureTokenFile, generateToken, printTokenFile } from "./token-file";
 
 export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status" | "import" | "migrate" | "list";
 
@@ -85,6 +91,12 @@ export interface AuthBrokerCommandArgs {
 		bearerDigestsFile?: string;
 		trustProxyHeaders?: boolean;
 		regenerate?: boolean;
+		/** `token`: rotate the bearer of a digest-file broker and its client credential file. */
+		rotate?: boolean;
+		/** `token --rotate`: the client credential file (`{url, token}`) that gets the new bearer. */
+		clientFile?: string;
+		/** `token --rotate`: the broker URL to probe, when it differs from the client file's. */
+		url?: string;
 		via?: string;
 		provider?: string;
 		dryRun?: boolean;
@@ -858,13 +870,125 @@ async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	}
 }
 
+/** How long `token --rotate` waits for the broker to apply each digest file it writes. */
+const ROTATE_APPLY_TIMEOUT_MS = 15_000;
+/** The pause between two probes of the broker while `token --rotate` waits. */
+const ROTATE_PROBE_INTERVAL_MS = 100;
+/** How long the old bearer stays accepted after the client file holds the new one, for requests already sent. */
+const ROTATE_GRACE_MS = 1_000;
+
+/** What the broker answered a bearer: a snapshot, the marked 401 of a bearer it does not accept, or anything else. */
+type BearerProbe = "accepted" | "rejected" | "unknown";
+
+/** One authenticated snapshot request to the broker at `url` with `bearer`; a failed connection is `unknown`. */
+async function probeBrokerBearer(url: string, bearer: string): Promise<BearerProbe> {
+	try {
+		const response = await fetch(`${url}/v1/snapshot`, {
+			headers: { Authorization: `Bearer ${bearer}` },
+			redirect: "error",
+			signal: AbortSignal.timeout(ROTATE_APPLY_TIMEOUT_MS),
+		});
+		await response.body?.cancel().catch(() => {});
+		if (response.status === 200) return "accepted";
+		if (response.status === 401 && response.headers.get(AUTH_BROKER_BEARER_REJECTED_HEADER) === "1") {
+			return "rejected";
+		}
+		return "unknown";
+	} catch {
+		return "unknown";
+	}
+}
+
+/** Whether the broker at `url` answers each bearer as `expected` within {@link ROTATE_APPLY_TIMEOUT_MS}. */
+async function brokerAnswers(url: string, expected: ReadonlyArray<readonly [string, BearerProbe]>): Promise<boolean> {
+	const deadline = Date.now() + ROTATE_APPLY_TIMEOUT_MS;
+	for (;;) {
+		const answers = await Promise.all(expected.map(([bearer]) => probeBrokerBearer(url, bearer)));
+		if (answers.every((answer, index) => answer === expected[index][1])) return true;
+		if (Date.now() >= deadline) return false;
+		await Bun.sleep(ROTATE_PROBE_INTERVAL_MS);
+	}
+}
+
+/**
+ * `token --rotate`: give a running digest-file broker (`serve --bearer-digests-file`) and the clients of one
+ * credential file a new bearer, with no restart. Under a lock on the digest file it
+ * 1. generates a bearer and replaces the digest file with the client file's bearer and the new one;
+ * 2. waits until the broker accepts both, else puts the digest file back and stops with the client file unchanged;
+ * 3. replaces the client file with the new bearer (mode 0600), which each client rereads before its next request;
+ * 4. after {@link ROTATE_GRACE_MS}, replaces the digest file with the new bearer alone, and waits until the broker
+ *    refuses the old bearer with the marked 401 and still accepts the new one.
+ * Each file is replaced in one rename, so the broker and the clients never read half of one. The digest file keeps
+ * its mode; any digest in it besides the client file's bearer, such as one an interrupted rotation staged, is
+ * dropped at step 1. No output or error holds either bearer.
+ */
+async function rotateBrokerBearer(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+	const digestsFile = flags.bearerDigestsFile;
+	const clientFlag = flags.clientFile;
+	if (flags.regenerate) throw new Error("`token --rotate` does not take --regenerate");
+	if (!digestsFile || !clientFlag) {
+		throw new Error("`token --rotate` needs --bearer-digests-file=<path> and --client-file=<path>");
+	}
+	const clientFile = path.resolve(clientFlag);
+	const url = await withFileLock(digestsFile, async () => {
+		let current: AuthBrokerClientConfig;
+		try {
+			current = await readBrokerCredentialFile(clientFile);
+		} catch (error) {
+			const reason = error instanceof AuthBrokerCredentialFileError ? error.message : "could not be read";
+			throw new Error(`The client file ${clientFile}: ${reason}`);
+		}
+		const uid = process.getuid?.();
+		if (uid !== undefined && (await fs.stat(clientFile)).uid !== uid) {
+			throw new Error(`Run \`token --rotate\` as the user that owns ${clientFile}, which its clients require`);
+		}
+		const brokerUrl = (flags.url ?? current.url).replace(/\/+$/, "");
+		const previous = await fs.readFile(digestsFile, "utf8");
+		const mode = (await fs.stat(digestsFile)).mode & 0o777;
+		const digest = (bearer: string): string => Bun.SHA256.hash(bearer, "hex");
+		const bearer = generateToken();
+		await writeFileAtomically(digestsFile, `${digest(current.token)}\n${digest(bearer)}\n`, mode);
+		if (
+			!(await brokerAnswers(brokerUrl, [
+				[current.token, "accepted"],
+				[bearer, "accepted"],
+			]))
+		) {
+			await writeFileAtomically(digestsFile, previous, mode);
+			throw new Error(
+				`The broker at ${brokerUrl} did not accept both bearers within ${ROTATE_APPLY_TIMEOUT_MS / 1000} s; the digest file is restored and ${clientFile} is unchanged`,
+			);
+		}
+		await writeFileAtomically(clientFile, `${JSON.stringify({ url: current.url, token: bearer })}\n`, 0o600);
+		await Bun.sleep(ROTATE_GRACE_MS);
+		await writeFileAtomically(digestsFile, `${digest(bearer)}\n`, mode);
+		if (
+			!(await brokerAnswers(brokerUrl, [
+				[current.token, "rejected"],
+				[bearer, "accepted"],
+			]))
+		) {
+			throw new Error(
+				`The broker at ${brokerUrl} did not refuse the old bearer and accept the new one within ${ROTATE_APPLY_TIMEOUT_MS / 1000} s of the old digest's removal; ${clientFile} holds the new bearer`,
+			);
+		}
+		return brokerUrl;
+	});
+	process.stdout.write(
+		flags.json
+			? `${JSON.stringify({ ok: true, url, clientFile, bearerDigestsFile: digestsFile })}\n`
+			: `Rotated the auth-broker bearer: ${clientFile} holds the new one, and ${url} refuses the old one.\n`,
+	);
+}
+
 export async function runAuthBrokerCommand(cmd: AuthBrokerCommandArgs): Promise<void> {
 	switch (cmd.action) {
 		case "serve":
 			await runServe(cmd.flags);
 			return;
 		case "token":
-			await printTokenFile(getTokenFilePath(), cmd.flags);
+			if (cmd.flags.rotate) await rotateBrokerBearer(cmd.flags);
+			else await printTokenFile(getTokenFilePath(), cmd.flags);
 			return;
 		case "login":
 			await runLogin(cmd.flags);
