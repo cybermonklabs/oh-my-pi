@@ -3342,6 +3342,7 @@ export class SessionManager {
 		}
 		const window = this.#moveWindow;
 		if (!window) throw new Error(`Session ${this.#sessionId} is not frozen for a project move`);
+		if (window.adopted && paths.length === 0) return;
 		if (window.row === undefined) await this.#proveMoveSource(window, file);
 		else await this.#checkMoveProof(window, file);
 	}
