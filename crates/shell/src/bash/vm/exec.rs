@@ -322,7 +322,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				&& op.a == Op::LAST_ITEM
 				&& op.flags & Op::EXITING != 0
 			{
-				if let Some(owed) = vp.frames[fi].err.take_owed() {
+				if let Some(owed) = vp.frames[fi].err.take_owed().filter(|_| false) {
 					unblock(k, cx, vp);
 					let prev = vp.frames[fi]
 						.pc
