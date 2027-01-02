@@ -40,6 +40,15 @@ import { failureDetail, sessionOpenFailure } from "./session-open-failure";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
 import { SessionStorageConfigError } from "./session-storage-errors";
 import {
+	SESSION_SQL_DSN_FILE_ENV,
+	SESSION_SQL_DSN_FILE_SETTING,
+	SESSION_STORAGE_ENV,
+	SESSION_STORAGE_SETTING,
+	SessionStorageUnsupportedError,
+	sessionSqlDsnFile,
+	sessionStorageKind,
+} from "./session-storage-kind";
+import {
 	isPostgresUrl,
 	POSTGRES_STORE_DRIVER,
 	POSTGRES_STORE_DRIVER_VERSION,
@@ -56,8 +65,8 @@ import {
 import { cfgSessionSqlDsnFile, cfgSessionSqlStorageThread, cfgSessionStorage } from "./storage-settings";
 import { startSessionStorageThread } from "./storage-thread-host";
 
-const SESSION_STORAGE_ENV = "OMP_SESSION_STORAGE";
-const SESSION_SQL_DSN_FILE_ENV = "OMP_SESSION_SQL_DSN_FILE";
+export { SessionStorageUnsupportedError };
+
 /**
  * `0` or `false` opens the store with `createTable: false`: it makes no table
  * or index and refuses to start until they exist. A pod whose login may not
@@ -72,8 +81,6 @@ const SESSION_SQL_CREATE_TABLE_ENV = "OMP_SESSION_SQL_CREATE_TABLE";
  * start before any connection.
  */
 const SESSION_SQL_LEASE_HOLDER_ENV = "OMP_SESSION_SQL_LEASE_HOLDER";
-const SESSION_STORAGE_SETTING = cfgSessionStorage.id;
-const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 
 // At most two connections: Bun's SQL (MySQL) opens them all on its first
 // query, postgres.js (PostgreSQL) as statements need them. Two let a
@@ -135,15 +142,9 @@ export async function resolveSessionStorage({
 	env,
 	openOnFirstUse = false,
 }: ResolveSessionStorageInput): Promise<SessionStorage> {
-	const envKind = env[SESSION_STORAGE_ENV]?.trim();
-	// The configured value unvalidated: the handle would read a typo as the `file` default,
-	// and a misconfigured storage must refuse rather than quietly write sessions to files.
-	// The environment comes from `env`, not the handle, for the same reason.
-	const kind: unknown = envKind || (settings.rawValue(cfgSessionStorage) ?? cfgSessionStorage.default);
-	if (kind === "file") return new FileSessionStorage();
-	if (kind !== "sql") {
-		const source = envKind ? SESSION_STORAGE_ENV : SESSION_STORAGE_SETTING;
-		throw new SessionStorageConfigError(`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`);
+	// The environment comes from `env`, not the handle, and the configured value unvalidated (see sessionStorageKind).
+	if (sessionStorageKind(env[SESSION_STORAGE_ENV], settings.rawValue(cfgSessionStorage)) === "file") {
+		return new FileSessionStorage();
 	}
 
 	const { dsn, source, dsnFile } = await readSqlDsn(settings, env);
@@ -214,14 +215,16 @@ async function readSqlDsn(
 	settings: Settings,
 	env: NodeJS.ProcessEnv,
 ): Promise<{ dsn: string; source: string; dsnFile: string }> {
-	const envPath = env[SESSION_SQL_DSN_FILE_ENV]?.trim();
-	const dsnFile = envPath || cfgSessionSqlDsnFile.layered(settings)?.trim();
-	if (!dsnFile) {
+	// The setting is read only when the variable names no file: a read reports a value it cannot use.
+	const named =
+		sessionSqlDsnFile(env[SESSION_SQL_DSN_FILE_ENV], undefined) ??
+		sessionSqlDsnFile(undefined, cfgSessionSqlDsnFile.layered(settings));
+	if (!named) {
 		throw new SessionStorageConfigError(
 			`session storage is sql but no connection-string file is named: set ${SESSION_SQL_DSN_FILE_ENV} or ${SESSION_SQL_DSN_FILE_SETTING}`,
 		);
 	}
-	const source = envPath ? SESSION_SQL_DSN_FILE_ENV : SESSION_SQL_DSN_FILE_SETTING;
+	const { dsnFile, source } = named;
 	let dsn: string;
 	try {
 		dsn = (await Bun.file(dsnFile).text()).trim();
@@ -417,14 +420,6 @@ export async function installConfiguredSessionStorage(cwd: string = process.cwd(
 	});
 	setDefaultSessionStorage(storage);
 	return storage;
-}
-
-/** A feature that works only on session files on disk, asked for while sessions are database rows. */
-export class SessionStorageUnsupportedError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "SessionStorageUnsupportedError";
-	}
 }
 
 /**

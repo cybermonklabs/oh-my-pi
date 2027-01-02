@@ -10,11 +10,18 @@ import { configBaseDir } from "@oh-my-pi/pi-utils/project-trust";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { YAML } from "bun";
 
-/** Overlay files in merge order: `PI_CONFIG_FILES` entries, then `files` (the `--config` values), resolved against `cwd`. */
-export function configOverlayPaths(cwd: string, files: readonly string[] = []): string[] {
-	const env = process.env.PI_CONFIG_FILES?.split(path.delimiter).filter(Boolean) ?? [];
-	const base = configBaseDir(cwd);
-	return [...env, ...files].map(file => path.resolve(base, expandTilde(file)));
+/**
+ * Overlay files in merge order: `PI_CONFIG_FILES` entries, then `files` (the `--config` values), resolved against
+ * `cwd`. `env` is this process's environment unless a caller reads for another launch's (`omp mv`).
+ */
+export function configOverlayPaths(
+	cwd: string,
+	files: readonly string[] = [],
+	env: Record<string, string | undefined> = process.env,
+): string[] {
+	const listed = env.PI_CONFIG_FILES?.split(path.delimiter).filter(Boolean) ?? [];
+	const base = configBaseDir(cwd, env);
+	return [...listed, ...files].map(file => path.resolve(base, expandTilde(file)));
 }
 
 /**
