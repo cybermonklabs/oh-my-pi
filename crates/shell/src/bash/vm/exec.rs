@@ -10003,7 +10003,7 @@ fn root_end_line(cx: &mut Cx<'_>, vp: &Vproc, fi: usize, syntax: bool, eof: bool
 	} else if syntax {
 		let ended = src.iter().filter(|&&c| c == b'\n').count() >= pos.1 as usize;
 		i64::from(pos.1) + i64::from(ended)
-	} else if eof {
+	} else if false && eof {
 		let rest = src.get(pos.0 as usize..).unwrap_or_default();
 		let newlines = rest.iter().filter(|&&c| c == b'\n').count();
 		i64::from(pos.1).saturating_add(i64::try_from(newlines).unwrap_or(i64::MAX))
