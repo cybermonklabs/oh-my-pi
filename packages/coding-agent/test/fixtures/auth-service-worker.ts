@@ -1,6 +1,6 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
 import { AuthStorage, type CredentialBlockStatus, type SessionRestrictionLease } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import { MissingApiKeyError, OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
@@ -30,6 +30,16 @@ export interface AuthProbe {
 		apiKey: string | undefined;
 	}>;
 	observeWrapUp(lane: string): Promise<{ remoteLane: boolean; stage: string | undefined }>;
+	/**
+	 * Reads a model's key through the worker's registry mirror twice: the probing way, then with
+	 * `surfaceRefreshFailure`, as a prompt's key check does.
+	 */
+	refreshFailure(
+		registry: ModelRegistry,
+		provider: string,
+		modelId: string,
+		sessionId: string,
+	): Promise<{ probed: string | undefined; refreshUnavailable: boolean; message: string }>;
 }
 
 /** Test-only boot globals next to the services' own. */
@@ -95,6 +105,21 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 				hasModel: registry.find("unit-mirror", "mirror-model") !== undefined,
 				apiKey: await registry.getApiKeyForProvider("unit-mirror"),
 			};
+		},
+		refreshFailure: async (registry, provider, modelId, sessionId) => {
+			const model = registry.find(provider, modelId);
+			if (!model) throw new Error(`no model ${provider}/${modelId} in the mirror`);
+			const probed = await registry.getApiKey(model, sessionId);
+			try {
+				await registry.getApiKey(model, sessionId, { surfaceRefreshFailure: true });
+				return { probed, refreshUnavailable: false, message: "resolved" };
+			} catch (error) {
+				return {
+					probed,
+					refreshUnavailable: error instanceof OAuthRefreshUnavailableError,
+					message: error instanceof Error ? error.message : String(error),
+				};
+			}
 		},
 		observeWrapUp: async lane => {
 			const nowSec = Math.floor(Date.now() / 1000);

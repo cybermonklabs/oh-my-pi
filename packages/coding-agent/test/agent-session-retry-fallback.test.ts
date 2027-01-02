@@ -880,15 +880,20 @@ describe("AgentSession retry fallback", () => {
 	describe.each([
 		{
 			refusal: "an account pool none of whose accounts can serve",
-			message: "is restricted to its OAuth account pool",
+			message: /is restricted to its OAuth account pool/,
+			waits: 0,
 			refuse: (session: AgentSession) => {
 				h.authStorage.sessions.restrict("anthropic", session.sessionId, ["email:spent@example.test|org:spent"]);
 			},
 		},
 		{
 			refusal: "a login whose refresh fails",
-			message: "OAuth token refresh failed for provider anthropic: ETIMEDOUT",
+			// The login service is waited out with the turn's retry budget (10 waits) before the prompt comes back.
+			message:
+				/^The login service for anthropic could not be reached for \d+ s \(OAuth token refresh failed for provider anthropic: ETIMEDOUT\)\./,
+			waits: 10,
 			refuse: () => {
+				mockSchedulerWaitWithClock();
 				const getApiKey = h.registry.getApiKey.bind(h.registry);
 				vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
 					model.provider === "anthropic"
@@ -897,7 +902,7 @@ describe("AgentSession retry fallback", () => {
 				);
 			},
 		},
-	])("a prompt whose key check meets $refusal", ({ message, refuse }) => {
+	])("a prompt whose key check meets $refusal", ({ message, waits, refuse }) => {
 		function refused(setup: FallbackSetup) {
 			const run = h.fallback(setup);
 			refuse(run.session);
@@ -907,18 +912,20 @@ describe("AgentSession retry fallback", () => {
 		}
 
 		it("is served by the fallback chain", async () => {
-			const { session, requested, dropped } = refused({ chains: [MINI] });
+			const { session, requested, dropped, events } = refused({ chains: [MINI] });
 			await turn(session, "Go on without that login");
 			expect(requested).toEqual([MINI]);
 			expect(dropped).toEqual([]);
+			expect(events("auto_retry_start")).toEqual([]);
 		});
 
 		it("comes back to the person with the reason when no other model can serve", async () => {
-			const { session, requested, dropped } = refused({});
+			const { session, requested, dropped, events } = refused({});
 			await expect(session.prompt("A long typed text")).rejects.toThrow(message);
 			expect(dropped).toEqual(["A long typed text"]);
 			expect(requested).toEqual([]);
 			expect(session.messages).toEqual([]);
+			expect(events("auto_retry_start")).toHaveLength(waits);
 		});
 	});
 

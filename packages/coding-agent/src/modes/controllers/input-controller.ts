@@ -40,7 +40,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
-import { isHandedBackPromptError, PromptDroppedError } from "../../session/agent-session";
+import { isAnnouncedPromptError, isHandedBackPromptError, PromptDroppedError } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -662,6 +662,15 @@ export class InputController {
 		error: unknown,
 	): void {
 		if (!isHandedBackPromptError(error)) restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
+		this.#showPromptError(error);
+	}
+
+	/**
+	 * Shows why a main-session prompt failed, unless the main view showed it already as the end of the retry notice
+	 * it announced. A focused agent's view does not show the main session's notice, so there it is shown.
+	 */
+	#showPromptError(error: unknown): void {
+		if (isAnnouncedPromptError(error) && !this.ctx.focusedAgentId) return;
 		this.ctx.showError(error instanceof Error ? error.message : String(error));
 	}
 
@@ -2947,7 +2956,7 @@ export class InputController {
 					} catch (error) {
 						for (const dispose of disposeRest) dispose();
 						if (!followUps) throw error;
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
+						this.#showPromptError(error);
 						return;
 					}
 				}
@@ -2974,7 +2983,7 @@ export class InputController {
 			} else {
 				this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
 			}
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#showPromptError(error);
 		}
 
 		this.ctx.updatePendingMessagesDisplay();
