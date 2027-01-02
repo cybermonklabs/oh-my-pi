@@ -329,7 +329,7 @@ pub fn definition_file(
 	if interactive_shell(store, vp)? {
 		return Ok(BString::from("main"));
 	}
-	match parsed_argv0(store, vp)? {
+	match parsed_argv0(store, vp)?.filter(|_| false) {
 		Some(name) => Ok(name),
 		None => state::dollar0(store, vp, &k.argv0),
 	}
