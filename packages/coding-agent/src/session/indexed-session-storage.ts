@@ -3754,7 +3754,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (entry.paths.length !== named.length || entry.paths.some((path, index) => path !== named[index])) {
 			throw new SessionWriteHandleMismatchError("other paths");
 		}
-		if (entry.digest !== digest) throw new SessionWriteHandleMismatchError("another payload");
 		return entry;
 	}
 
