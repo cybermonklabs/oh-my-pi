@@ -73,8 +73,6 @@ const UNIT_MAGIC: [u8; 4] = *b"OBU1";
 /// this engine's [`IR_VERSION`], then the unit. [`load_unit`] serves a blob
 /// only when the version is its own.
 pub(crate) fn unit_blob(unit: &Unit, mut buf: Vec<u8>) -> postcard::Result<Vec<u8>> {
-	buf.extend_from_slice(&UNIT_MAGIC);
-	buf.extend_from_slice(&IR_VERSION.to_le_bytes());
 	postcard::to_extend(unit, buf)
 }
 
