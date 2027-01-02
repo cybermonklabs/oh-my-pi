@@ -6546,13 +6546,15 @@ export class SessionManager {
 	 * Start over with `store` as the cold store: the cut is computed again, for
 	 * no model yet, at the next context build when `stale`, else once a trigger
 	 * marks it stale. A cut that is not stale is the one the load applied, for
-	 * no model, to the entries it read (a cleared session holds none).
+	 * no model, to the entries it read (a cleared session holds none). A load
+	 * keeps no drawn window whole ({@link keepDisplayWindowWhole}), so while a
+	 * window is kept the cut is stale and the next build applies it.
 	 */
 	#resetColdCut(store: ColdEntryStore | undefined, stale: boolean): void {
 		this.#adoptColdStore(store);
 		this.#coldCutModel = undefined;
-		this.#coldCutStale = stale;
-		if (stale || !this.#coldStoreEnabled) {
+		this.#coldCutStale = stale || this.#displayWindowMessages !== undefined;
+		if (this.#coldCutStale || !this.#coldStoreEnabled) {
 			this.#appliedCut = undefined;
 		} else {
 			const rules = this.#coldRulesFor(this.#index.branchView(), undefined, this.#index.branchFacts());
