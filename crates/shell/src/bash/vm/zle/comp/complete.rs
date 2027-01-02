@@ -24,7 +24,7 @@ use crate::bash::{
 		proc::{Probe, ProbeResult, Vproc},
 		zsh::{
 			assoc_order::ZHash,
-			params::{PValue, PmFlags, parse_int},
+			params::{PValue, PmFlags, parse_int, parse_scalar_int},
 			subst::singsub,
 			zpattern,
 		},
@@ -583,7 +583,7 @@ fn set_compstate(ex: &mut Expander<'_, '_>, c: &mut Comp, new: Vec<(BString, BSt
 		let mv = BString::from(metafy(&v));
 		match (i, kt) {
 			(kpn::LIST, _) => super::compresult::comp_list(c, Some(&mv)),
-			(kpn::LISTMAX, _) => c.complete.complistmax = parse_int(&v),
+			(kpn::LISTMAX, _) => c.complete.complistmax = parse_scalar_int(&v),
 			(_, Kt::Str) => {
 				if i == kpn::PATMATCH {
 					c.complete.comppatmatch_gen = c.complete.comppatmatch_gen.wrapping_add(1);

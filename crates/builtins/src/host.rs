@@ -33,7 +33,6 @@
 
 use std::{
 	cell::Cell,
-	collections::HashMap,
 	ffi::{OsStr, OsString},
 	future::poll_fn,
 	io::{self, BufWriter, LineWriter, Read, Write},
@@ -62,6 +61,18 @@ use crate::{
 	speech::SpeechHost,
 	stdio::{AsyncOut, Source},
 };
+
+/// The exported environment a builtin gets, in the order the shell gives
+/// it (`env` prints it so).
+pub type EnvMap = indexmap::IndexMap<String, String>;
+
+/// An [`EnvMap`] of `vars` in name order: an environment from a map with no
+/// order of its own (`std::env::vars()` collected, a test's table).
+pub(crate) fn sorted_env(vars: impl IntoIterator<Item = (String, String)>) -> EnvMap {
+	let mut vars: Vec<(String, String)> = vars.into_iter().collect();
+	vars.sort();
+	vars.into_iter().collect()
+}
 
 /// A command-line utility implemented as a shell builtin.
 ///
@@ -189,7 +200,7 @@ pub(crate) struct Host {
 
 	name:                  String,
 	paths:                 ShellPaths,
-	env:                   HashMap<String, String>,
+	env:                   EnvMap,
 	cancel:                Arc<AtomicBool>,
 	exit_code:             i32,
 	stdin_is_search_input: bool,
@@ -3872,7 +3883,7 @@ pub struct Invocation {
 	/// The arguments, `argv[0]` included.
 	pub argv:           Vec<OsString>,
 	/// The exported environment.
-	pub env:            HashMap<String, String>,
+	pub env:            EnvMap,
 	/// The shell's working directory, which relative paths resolve against.
 	pub cwd:            PathBuf,
 	/// Descriptors 0, 1, and 2; [`Fd::Closed`] reads as end of input and
@@ -3925,7 +3936,7 @@ impl Invocation {
 		Self {
 			name,
 			argv,
-			env: HashMap::new(),
+			env: EnvMap::new(),
 			cwd,
 			stdio: [Fd::Closed, Fd::Closed, Fd::Closed],
 			fds: Vec::new(),
@@ -3986,7 +3997,7 @@ impl Invocation {
 pub(crate) struct Opened {
 	pub name:           String,
 	pub argv:           Vec<OsString>,
-	pub env:            HashMap<String, String>,
+	pub env:            EnvMap,
 	pub cwd:            PathBuf,
 	pub stdio:          [Option<OpenFile>; 3],
 	pub fds:            Vec<(i32, OpenFile)>,
@@ -4868,14 +4879,16 @@ pub(crate) use matches_parser;
 mod testing {
 	//! In-memory [`Host`] construction for unit tests.
 
+	use std::collections::HashMap;
+
 	use parking_lot::Mutex;
 
 	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
 	use super::{Fd, Invocation};
 	use super::{
-		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
-		OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility, Write,
-		async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
+		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, EnvMap, GuardedStream, Host,
+		OpenFile, OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility,
+		Write, async_out_for, io, openfile, output_handle, run_caught, run_caught_async, sorted_env,
 	};
 	#[cfg(all(target_os = "linux", any(feature = "util.rg", feature = "util.find")))]
 	use super::run_async_utility;
@@ -5677,7 +5690,7 @@ mod testing {
 				umask:                 Default::default(),
 				name:                  name.to_string(),
 				paths:                 ShellPaths::with_cwd(cwd),
-				env:                   HashMap::new(),
+				env:                   EnvMap::new(),
 				cancel,
 				exit_code:             0,
 				stdin_is_search_input: false,
@@ -6364,7 +6377,7 @@ mod testing {
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
-		invocation.env = vars;
+		invocation.env = sorted_env(vars);
 		invocation.stdio = [
 			crate::extras::Fd::File(input),
 			crate::extras::Fd::File(output.try_clone().expect("stdout")),
@@ -6756,7 +6769,7 @@ mod testing {
 	/// [`TestRunner::ending_with`]'s token fires: the shell's cancel of a
 	/// utility ends its commands too.
 	pub(crate) struct TestRunner {
-		env:    HashMap<String, String>,
+		env:    EnvMap,
 		cwd:    PathBuf,
 		stdout: std::fs::File,
 		stderr: std::fs::File,
@@ -6773,7 +6786,7 @@ mod testing {
 			stdout: std::fs::File,
 			stderr: std::fs::File,
 		) -> Self {
-			Self { env, cwd, stdout, stderr, cancel: None }
+			Self { env: super::sorted_env(env), cwd, stdout, stderr, cancel: None }
 		}
 
 		/// Kills the commands that take signals once `cancel` fires: pass the
@@ -7047,30 +7060,42 @@ mod testing {
 	}
 
 	/// The variable `name` of the environment `env`.
-	fn var<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+	fn var<'a>(env: &'a EnvMap, name: &str) -> Option<&'a str> {
 		env.iter().find(|(key, _)| same_name(key, name)).map(|(_, value)| value.as_str())
 	}
 
 	/// Sets `name` to `value` in `env`. A variable that is the same name
-	/// spelled otherwise is replaced and keeps its spelling, so the child
-	/// gets one entry and the new value (two spellings of one Windows name
-	/// leave which one the child sees to the map's order).
-	fn set_var(env: &mut HashMap<String, String>, name: &str, value: &str) {
-		let spelling = env.keys().find(|key| same_name(key, name)).cloned().unwrap_or_else(|| name.to_owned());
-		env.retain(|key, _| !same_name(key, name));
-		env.insert(spelling, value.to_owned());
+	/// spelled otherwise is replaced in its place and keeps its spelling, so
+	/// the child gets one entry, the new value and the order it was given;
+	/// further spellings of that name are dropped.
+	fn set_var(env: &mut EnvMap, name: &str, value: &str) {
+		let Some(at) = env.keys().position(|key| same_name(key, name)) else {
+			env.insert(name.to_owned(), value.to_owned());
+			return;
+		};
+		// No entry before `at` has the name, so the one kept stays at `at`.
+		let mut index = 0;
+		env.retain(|key, _| {
+			let keep = index == at || !same_name(key, name);
+			index += 1;
+			keep
+		});
+		if let Some((_, old)) = env.get_index_mut(at) {
+			*old = value.to_owned();
+		}
 	}
 
 	/// Removes the variable `name` from `env`, in whatever spelling it has.
-	fn remove_var(env: &mut HashMap<String, String>, name: &str) {
+	fn remove_var(env: &mut EnvMap, name: &str) {
 		env.retain(|key, _| !same_name(key, name));
 	}
 
 	/// A command's changes to `PATH` reach the inherited variable however
 	/// Windows spells it (`Path`): after removing or replacing it the fixture
-	/// on the old directory is not found. Each round builds a new map, whose
-	/// order is random, so a replacement that left both spellings would find
-	/// the fixture in about half the rounds.
+	/// on the old directory is not found. The runner looks the program up
+	/// itself (`locate`) before it starts the child, through the first entry
+	/// whose name is `PATH` in any case (`var`), so a change that missed the
+	/// inherited `Path` would find the fixture there.
 	#[cfg(windows)]
 	#[tokio::test]
 	async fn windows_runner_path_changes_match_the_name_without_case() {
@@ -7110,18 +7135,45 @@ mod testing {
 		}
 	}
 
+	/// A search tries the extensions of the command's own `PATHEXT`, here one
+	/// outside the fallback list; without `PATHEXT` the fallback list does not
+	/// find that file (the control).
+	#[cfg(windows)]
+	#[test]
+	fn windows_lookup_tries_the_commands_own_pathext() {
+		let temp = tempfile::tempdir().expect("lookup fixture");
+		std::fs::write(temp.path().join("tool.pxt"), b"").expect("a file with the custom extension");
+		let runner = |pathext: Option<&str>| {
+			let mut env = HashMap::from([("Path".to_owned(), temp.path().to_str().unwrap().to_owned())]);
+			if let Some(pathext) = pathext {
+				env.insert("pAtHeXt".to_owned(), pathext.to_owned());
+			}
+			TestRunner::new(env, temp.path().to_owned(), tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap())
+		};
+		assert_eq!(locate(&runner(Some(".EXE;.PXT")), "tool").ok(), Some(temp.path().join("tool.pxt")));
+		let fallback = locate(&runner(None), "tool");
+		assert!(fallback.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound), "{fallback:?}");
+	}
+
 	/// On Windows a set or a removal of a name spelled otherwise changes the
 	/// one existing entry, which keeps its spelling; on unix the spellings are
 	/// different names.
 	#[test]
 	fn env_changes_keep_one_entry_per_name() {
-		let mut env = HashMap::from([("Path".to_owned(), "a".to_owned()), ("TEMP".to_owned(), "t".to_owned())]);
+		let pairs = |pairs: [(&str, &str); 4]| EnvMap::from(pairs.map(|(k, v)| (k.to_owned(), v.to_owned())));
+		let mut env = pairs([("A", "1"), ("Path", "a"), ("TEMP", "t"), ("Z", "z")]);
+		// One set, then the order: a set that removed the entry and appended
+		// it would leave `Path` last here.
 		set_var(&mut env, "PATH", "b");
+		if cfg!(windows) {
+			assert_eq!(env.keys().collect::<Vec<_>>(), ["A", "Path", "TEMP", "Z"], "`Path` kept in its place");
+		}
 		set_var(&mut env, "Temp", "u");
 		if cfg!(windows) {
-			assert_eq!(env, HashMap::from([("Path".to_owned(), "b".to_owned()), ("TEMP".to_owned(), "u".to_owned())]));
+			assert_eq!(env, pairs([("A", "1"), ("Path", "b"), ("TEMP", "u"), ("Z", "z")]));
+			assert_eq!(env.keys().collect::<Vec<_>>(), ["A", "Path", "TEMP", "Z"], "each kept in its place");
 		} else {
-			assert_eq!(env.len(), 4, "{env:?}");
+			assert_eq!(env.len(), 6, "{env:?}");
 			assert_eq!((env["Path"].as_str(), env["PATH"].as_str()), ("a", "b"));
 		}
 		remove_var(&mut env, "path");

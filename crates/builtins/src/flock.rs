@@ -1170,7 +1170,7 @@ mod tests {
 			output.try_clone().expect("stdout"),
 			error.try_clone().expect("stderr"),
 		)));
-		invocation.env = env;
+		invocation.env = crate::host::sorted_env(env);
 		invocation.stdio = [
 			Fd::File(File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).expect("null device")),
 			Fd::File(output.try_clone().expect("stdout")),

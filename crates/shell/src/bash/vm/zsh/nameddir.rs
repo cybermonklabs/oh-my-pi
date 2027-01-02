@@ -345,7 +345,7 @@ pub fn finddir(ex: &mut Expander<'_, '_>, s: &[u8]) -> X<Option<Found>> {
 	if let Some(ares) = dirname_hook(ex, b"d", s)?
 		&& ares.len() >= 2
 	{
-		let len = usize::try_from(params::parse_int(&ares[1])).unwrap_or(0);
+		let len = usize::try_from(params::parse_scalar_int(&ares[1])).unwrap_or(0);
 		if len > best {
 			let mut name = BString::from("[");
 			name.extend_from_slice(&ares[0]);

@@ -109,6 +109,38 @@ pub struct JobCtl {
 	/// The terminal `read -k`/`-q` put in cbreak mode, with the modes it
 	/// had ([`set_cbreak`]).
 	cbreak:      Option<(FdRef, Termios)>,
+	/// A zsh root that is not interactive catches `WINCH` too (zsh
+	/// installs its handler in every shell, init.c:1275-1277): set at
+	/// startup when it has a terminal ([`catch_winch`]).
+	winch:       bool,
+	/// zsh `shttyinfo.winsize`: the terminal's `[rows, columns]` as the
+	/// shell last read or kept them ([`held_size`]), which a size read
+	/// after a foreground job is compared with; `None` after a restore.
+	winsize:     Option<[i64; 2]>,
+	/// zsh `tclines` and `tccolumns`: the terminal database's numbers an
+	/// interactive shell read as it started (`init_term`), `[rows,
+	/// columns]` ([`tc_size`]).
+	tc:          Option<[i64; 2]>,
+}
+
+/// zsh `shttyinfo.winsize` ([`JobCtl::winsize`]).
+pub fn held_size(k: &Kernel) -> Option<[i64; 2]> {
+	k.jobctl.winsize
+}
+
+/// Set zsh `shttyinfo.winsize` ([`JobCtl::winsize`]).
+pub fn set_held_size(k: &mut Kernel, size: [i64; 2]) {
+	k.jobctl.winsize = Some(size);
+}
+
+/// zsh `tclines` and `tccolumns` ([`JobCtl::tc`]).
+pub fn tc_size(k: &Kernel) -> Option<[i64; 2]> {
+	k.jobctl.tc
+}
+
+/// Set zsh `tclines` and `tccolumns` ([`JobCtl::tc`]).
+pub fn set_tc_size(k: &mut Kernel, tc: Option<[i64; 2]>) {
+	k.jobctl.tc = tc;
 }
 
 /// Notices reach the terminal in order, each written and settled before
@@ -421,9 +453,93 @@ const IGNORED: [Signal; 2] = [Signal::Quit, Signal::Term];
 const STOPS: [Signal; 3] = [Signal::Tstp, Signal::Ttin, Signal::Ttou];
 
 /// Whether the root catches `sig` for its interactive handler
-/// ([`untrapped`]): [`CAUGHT`], interactive only.
+/// ([`untrapped`]): [`CAUGHT`], interactive only; `WINCH` also in a zsh
+/// root with a terminal ([`catch_winch`]).
 pub fn catches(k: &Kernel, sig: Signal) -> bool {
-	k.jobctl.interactive && CAUGHT.contains(&sig)
+	(k.jobctl.interactive && CAUGHT.contains(&sig)) || (sig == Signal::Winch && k.jobctl.winch)
+}
+
+/// zsh `init_signals` installs its `SIGWINCH` handler in a shell that is
+/// not interactive too (init.c:1275-1277), which takes a resize while it
+/// waits for a foreground command (signals.c:686-687, [`zsh_winsize`]):
+/// called at startup for such a zsh root with a controlling terminal.
+pub fn catch_winch(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) {
+	if !winch_rule(k, cx) {
+		return;
+	}
+	if let Err(err) = rule::reinstall_these(k, cx, vp, [Signal::Winch].into_iter()) {
+		k.fail(err);
+	}
+}
+
+/// [`catch_winch`]'s rule without asking the host: `WINCH` is caught when
+/// the shell has a controlling terminal. A restore calls it before it
+/// asks the host for every signal's disposition again; `true` when the
+/// shell catches it.
+pub fn winch_rule(k: &mut Kernel, cx: &mut Cx<'_>) -> bool {
+	let tty = cx
+		.host
+		.terminal()
+		.is_some_and(|t| t.open_controlling().is_ok_and(|s| s.is_some()));
+	k.jobctl.winch = tty;
+	tty
+}
+
+/// The terminal's window size, `[rows, columns]` (zsh's `TIOCGWINSZ` on
+/// `SHTTY`): a `zpty` command's slave in `vp` (zpty.c:365), else through
+/// the shell's terminal when it holds one open, else the controlling
+/// terminal; `None` when there is none or the size cannot be read.
+pub(crate) fn tty_size(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Option<[i64; 2]> {
+	let term = cx.host.terminal()?;
+	let size = match (session_terminal(vp), k.jobctl.handle) {
+		(Some(tty), _) => term.size(tty.os_handle()?).ok()?,
+		(None, Some(h)) => term.size(h).ok()?,
+		(None, None) => {
+			let tty = term.open_controlling().ok()??;
+			term.size(tty.file.os_handle()?).ok()?
+		},
+	};
+	Some([i64::from(size.rows), i64::from(size.cols)])
+}
+
+/// Keep `size` as the size the shell holds ([`set_held_size`]), unless
+/// `vp` runs a `zpty` command: that fork's `shttyinfo` is its own, so the
+/// shell's stays.
+pub(crate) fn hold_size(k: &mut Kernel, vp: &Vproc, size: [i64; 2]) {
+	if session_terminal(vp).is_none() {
+		set_held_size(k, size);
+	}
+}
+
+/// zsh's window-size check (`adjustwinsize`) in `vp`: in the root after
+/// its foreground job gave the terminal back under `MONITOR` (`signalled`
+/// false, jobs.c:542-586: a resize it missed meanwhile is taken), or for
+/// a `SIGWINCH` a zsh shell took, the line editor reading or not
+/// (`signalled`, signals.c:686-687: every zsh process has the handler,
+/// subshells too); `LINES` and `COLUMNS` follow
+/// ([`super::zsh::params::zterm_winsize`]). Nothing in bash, or without a
+/// terminal size.
+pub fn zsh_winsize(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, signalled: bool) {
+	if vp.mode.dialect() != Dialect::Zsh || (!signalled && vp.parent.is_some()) {
+		return;
+	}
+	if !signalled {
+		match state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Monitor) {
+			Ok(true) => {},
+			Ok(false) => return,
+			Err(err) => {
+				k.fail(err);
+				return;
+			},
+		}
+	}
+	let Some(real) = tty_size(k, cx, vp) else {
+		return;
+	};
+	let mut log = Vec::new();
+	let mut ex = super::expand::Expander::new(k, cx, vp, &mut log, false, 0);
+	// As the line editor's `adjustwinsize`: a failure leaves the values.
+	let _ = super::zsh::params::zterm_winsize(&mut ex, real, signalled);
 }
 
 /// Whether the root ignores `sig` itself (zsh `init_signals`,
@@ -834,8 +950,8 @@ fn undo_scratch(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sc: &Scratch) {
 			vp.fds.set(s.fd, s.prev.clone());
 		}
 	}
-	if sc.exec.as_ref().is_some_and(|e| e.scoped) {
-		state::drop_scope(&mut k.root, cx.store, vp);
+	if let Some(e) = sc.exec.as_ref().filter(|e| e.scoped) {
+		exec::end_temp_scope(&mut k.root, cx.store, vp, e.target.as_ref());
 	}
 }
 
@@ -1112,7 +1228,13 @@ pub fn fg_done(
 		return;
 	}
 	take_group(k, vp.vpid);
-	reclaim(k, cx, None, super::zle::active(vp));
+	let editing = super::zle::active(vp);
+	reclaim(k, cx, None, editing);
+	// zsh `attachtty(mypgrp); adjustwinsize(0)` (signals.c:553-554,
+	// jobs.c:584-586).
+	if !editing {
+		zsh_winsize(k, cx, vp, false);
+	}
 	match killed {
 		Some(Signal::Int) => notice(k, vp, b"\n"),
 		Some(Signal::Pipe) | None => {},
@@ -1156,7 +1278,11 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 		return;
 	};
 	if k.jobctl.fg == Some(vpid) {
-		reclaim(k, cx, None, super::zle::active(vp));
+		let editing = super::zle::active(vp);
+		reclaim(k, cx, None, editing);
+		if !editing {
+			zsh_winsize(k, cx, vp, false);
+		}
 		// bash: a job a signal killed (`Job::signal`, set as it ends), not one
 		// that exited with 128 + a signal's number (an exit with 130 prints
 		// no newline). zsh mode still reads the status.

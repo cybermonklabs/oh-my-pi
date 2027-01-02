@@ -976,6 +976,16 @@ fn terminal_size(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8], default: 
 /// Empty `select` replies one step takes before it gives the turn back.
 const SELECT_REPLIES_PER_STEP: u32 = 16;
 
+/// zsh's `zterm_columns` / `zterm_lines` for `select`: `$COLUMNS` /
+/// `$LINES` as zsh stores them, whatever their sign (0 without a
+/// terminal), kept by an `unset`; `default` when the shell has none.
+fn zterm(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8], default: i64) -> i64 {
+	crate::bash::vm::zsh::params::integer_special_value(&k.root, cx.store, vp, name)
+		.ok()
+		.flatten()
+		.unwrap_or(default)
+}
+
 /// The next `select` choice: print the menu (first time, or after an
 /// empty reply) and `$PS3`, read a line into `REPLY`. `Ok(None)` at end of
 /// input, and on a reply past the input limit, which is reported and ends
@@ -1019,8 +1029,8 @@ pub fn select_next(
 		// zsh pages the menu: each page moves `more` on, so a part run again
 		// after a wait computes it again from the loop's `more`.
 		let zsh_menu = if zsh && print_menu {
-			let columns = terminal_size(k, cx, vp, b"COLUMNS", 80);
-			let lines = terminal_size(k, cx, vp, b"LINES", 24);
+			let columns = zterm(k, cx, vp, b"COLUMNS", 80);
+			let lines = zterm(k, cx, vp, b"LINES", 24);
 			let (text, next) = zsh_select_list(&items, more, columns, lines);
 			more = next;
 			Some(text)
@@ -1137,8 +1147,10 @@ pub fn select_next(
 
 /// zsh `selectlist`: the menu page starting at row `start`, in columns
 /// over `columns - 1` and at most `lines - 2` rows; the row the next page
-/// starts at (0 once the menu is complete).
-fn zsh_select_list(items: &[BString], start: u32, columns: usize, lines: usize) -> (Vec<u8>, u32) {
+/// starts at (0 once the menu is complete). zsh computes in `size_t`
+/// (loop.c:362-368): `COLUMNS` or `LINES` 0 or below wraps to a huge
+/// width or height, so the menu is one row, or all rows on one page.
+fn zsh_select_list(items: &[BString], start: u32, columns: i64, lines: i64) -> (Vec<u8>, u32) {
 	let ct = items.len();
 	let mut longest = items.iter().map(|i| i.len()).max().unwrap_or(0).max(1) + 1;
 	let mut t0 = ct;
@@ -1146,18 +1158,22 @@ fn zsh_select_list(items: &[BString], start: u32, columns: usize, lines: usize) 
 		t0 /= 10;
 		longest += 1;
 	}
-	let width = columns.saturating_sub(1);
+	let width = columns.wrapping_sub(1) as u64 as usize;
 	let fct = (width / (longest + 3)).max(1);
 	let fw = if width / (longest + 3) == 0 {
 		0
 	} else {
 		width / fct
 	};
-	let colsz = ct.div_ceil(fct);
+	let colsz = ct.wrapping_add(fct - 1) / fct;
+	let height = lines.wrapping_sub(2) as u64 as usize;
 	let start = start as usize;
 	let mut out = Vec::new();
 	let mut t1 = start;
-	while t1 != colsz && t1 - start < lines.saturating_sub(2) {
+	// zsh stops at `t1 != colsz`: a page start kept from a taller layout
+	// (`LINES` or `COLUMNS` changed in the loop) can be past the last row,
+	// where zsh reads past its list; here the page is empty.
+	while t1 < colsz && t1.wrapping_sub(start) < height {
 		let mut ap = t1;
 		loop {
 			let n = ap + 1;
@@ -1391,5 +1407,18 @@ mod tests {
 		);
 		let items: Vec<BString> = ["a", "b", "c"].map(BString::from).to_vec();
 		assert_eq!(String::from_utf8(select_menu(&items, 80)).unwrap(), "1) a\n2) b\n3) c\n");
+	}
+
+	// zsh 5.9: `COLUMNS=6 LINES=4; select x in a b c d e; do COLUMNS=80
+	// LINES=1; done <<< $'1\n\n2'` lists `1) a` and `2) b`, then takes page 2
+	// into a one-row layout, where zsh crashes.
+	#[test]
+	fn a_select_page_past_the_last_row_is_empty() {
+		let items: Vec<BString> = ["a", "b", "c", "d", "e"]
+			.into_iter()
+			.map(BString::from)
+			.collect();
+		assert_eq!(zsh_select_list(&items, 0, 6, 4), (b"1) a\n2) b\n".to_vec(), 2));
+		assert_eq!(zsh_select_list(&items, 2, 80, 1), (Vec::new(), 0));
 	}
 }
