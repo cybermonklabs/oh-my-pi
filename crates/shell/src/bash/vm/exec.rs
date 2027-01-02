@@ -327,7 +327,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				continue;
 			}
 			// The `EXIT` trap as a list zsh runs with `exiting` ends.
-			if (op.b == Op::LIST_END || op.b == Op::LIST_EMPTY)
+			// MUTANT: no EXIT trap at the end of a list of the chain.
+			if op.b == Op::LIST_EMPTY
 				&& op.a == Op::LAST_ITEM
 				&& op.flags & Op::EXITING != 0
 				&& zsh_list_exit_trap(k, vp, cx)
