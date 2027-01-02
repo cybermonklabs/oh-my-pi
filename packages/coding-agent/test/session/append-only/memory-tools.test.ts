@@ -1,4 +1,5 @@
 import { expect, it, vi } from "bun:test";
+import { readFileSync } from "node:fs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
@@ -363,4 +364,117 @@ for (const target of WARM_TARGETS) {
 		},
 		ROW_TIMEOUT_MS,
 	);
+}
+
+for (const target of WARM_TARGETS) {
+	for (const revert of [false, true]) {
+		it(
+			`a held prompt's notice tells the instructions ${revert ? "put back after an edit made" : "edited"} while it renders / ${target.name}`,
+			async () => {
+				using dir = TempDir.createSync("@pi-instruction-edit-");
+				const base = "Use the baseline validation command.";
+				const first = "Run the parser tests before editing.";
+				const later = "Run the renderer tests before editing.";
+				const instructions = dir.join("instructions.txt");
+				await Bun.write(instructions, `${base}\n`);
+				await writeModels(dir, target);
+				const settings = Settings.isolated({
+					...defaultSettings,
+					"memory.backend": "mnemopi",
+					"mnemopi.autoRecall": false,
+					"mnemopi.autoRetain": false,
+					"mnemopi.scoping": "global",
+					"mnemopi.dbPath": dir.join("mnemopi.db"),
+					"mnemopi.noEmbeddings": true,
+					"mnemopi.llmMode": "none",
+					"mnemopi.recallRelevance": "off",
+					"autolearn.enabled": false,
+				});
+				const capture = captureRequests();
+				let renderCount = 0;
+				try {
+					await withSession(
+						dir,
+						target,
+						{
+							settings,
+							toolNames: ["read", ...MEMORY_TOOLS],
+							systemPrompt: blocks => [...blocks, readFileSync(instructions, "utf8").trim()],
+						},
+						async ({ session }) => {
+							await session.prompt("Warm the prefix.");
+							await Bun.write(instructions, `${first}\n`);
+							await session.setActiveToolsByName(
+								session.getEnabledToolNames().filter(name => name !== "retain"),
+							);
+							expect(session.headChangeHeld).toBe(true);
+							const renderingAgain = Promise.withResolvers<void>();
+							const releaseSecondRender = Promise.withResolvers<void>();
+							const time = loggerModule.time as (
+								op: string,
+								fn: (...args: unknown[]) => unknown,
+								...args: unknown[]
+							) => unknown;
+							const spy = vi.spyOn(loggerModule, "time").mockImplementation(((
+								op: string,
+								fn: (...args: unknown[]) => unknown,
+								...args: unknown[]
+							) => {
+								if (
+									op === "resolveActiveRepoContext" &&
+									new Error().stack?.includes("renderPromptChangeNotice")
+								) {
+									renderCount++;
+									if (renderCount === 2) {
+										renderingAgain.resolve();
+										return releaseSecondRender.promise.then(() => time(op, fn, ...args));
+									}
+								}
+								return time(op, fn, ...args);
+							}) as typeof loggerModule.time);
+							const turn = session.prompt("Send the updated instructions.");
+							try {
+								await withTimeout(
+									Promise.race([renderingAgain.promise, turn]),
+									8_000,
+									"Did not reach the render or finish the request",
+								);
+								await Bun.write(instructions, `${later}\n`);
+							} finally {
+								releaseSecondRender.resolve();
+								try {
+									await turn;
+								} finally {
+									spy.mockRestore();
+								}
+							}
+							if (revert) await Bun.write(instructions, `${first}\n`);
+							await session.prompt("Continue with the current instructions.");
+							await session.prompt("Continue again.");
+						},
+						() => undefined,
+					);
+					const prefixes = capture.requests.map(({ logical: request }) =>
+						request.messages ? request.system : [request.instructions, ...leadingDeveloperTexts(request)],
+					);
+					expect(textOf(prefixes[0])).toContain(base);
+					expect(prefixes.every(prefix => withoutCacheControl(prefix) === withoutCacheControl(prefixes[0]))).toBe(
+						true,
+					);
+					expect(capture.errors).toEqual([]);
+					const told = capture.requests.map(({ logical: request }) =>
+						Array.from(textOf(request.messages ?? request.input).matchAll(PROMPT_CHANGE_NOTICE), ([notice]) =>
+							notice.includes(later) ? "later" : notice.includes(first) ? "first" : "other",
+						),
+					);
+					expect(told).toHaveLength(4);
+					expect(told.at(-1)?.at(-1)).toBe(revert ? "first" : "later");
+					expect(told.every(notices => notices.filter(notice => notice === "later").length <= 1)).toBe(true);
+				} finally {
+					capture.restore();
+				}
+			},
+			ROW_TIMEOUT_MS,
+		);
+	}
 }

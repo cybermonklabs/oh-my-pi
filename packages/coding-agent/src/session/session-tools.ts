@@ -122,6 +122,7 @@ import {
 	type SystemPromptChangeDetails,
 	systemPromptChangeNotice,
 	systemPromptSectionNotice,
+	withoutToolInventory,
 } from "./prompt-change-notice";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
@@ -238,7 +239,6 @@ export type SystemPromptRebuilder = (
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
 	carriedRecalls?: readonly string[],
-	callableToolNames?: readonly string[],
 ) => Promise<BuildSystemPromptResult>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
@@ -2589,7 +2589,6 @@ export class SessionTools {
 		activeToolNames: string[],
 		candidate: PromptSurface,
 		signature: string,
-		callableToolNames: readonly string[] = activeToolNames,
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
@@ -2600,7 +2599,6 @@ export class SessionTools {
 				this.#toolCommands,
 				candidate.hiddenSkillNames,
 				this.#carriedRecalls(),
-				callableToolNames,
 			),
 		);
 		return { built, candidate, signature, activeToolNames };
@@ -3568,15 +3566,17 @@ export class SessionTools {
 
 	/**
 	 * Renders the live instructions with the surface the current head's prompt was rendered with, where the head may
-	 * hold a prompt change its model was not told, and prepares the notice of it. On a model that reads its input
-	 * append-only, which takes a new head only at a compaction, the render is for the live tools. Elsewhere the render
-	 * that decides whether a notice is due lists the tools the head's prompt was rendered with, so a tool change alone
-	 * adds no notice, and its memory and auto-learn guidance name the tools the head declares that are still live: a
-	 * carried tool change has the head declare the live tools, and a change held for the next refresh adds none to what
-	 * it declares. A notice that is due holds the prompt rendered for those same tools, tool list included. The caller
-	 * holds the tool registry's mutation lock. An earlier preparation's notice stays takeable until this one has its
-	 * own: a turn start or a step that comes while this renders takes that one. The prompt the notice holds is kept for
-	 * a turn's section notice ({@link #liveBasePrompt}).
+	 * hold a prompt change its model was not told, and prepares the notice of it. One render decides whether a notice
+	 * is due, gives the hash the notice records and is the prompt the notice holds. On a model that reads its input
+	 * append-only, which takes a new head only at a compaction, it is rendered for the live tools and compared whole.
+	 * Elsewhere it is rendered for the tools the head declares that are still live, which its Tool Inventory lists and
+	 * its memory and auto-learn guidance name: a carried tool change has the head declare the live tools, and a change
+	 * held for the next refresh adds none to what it declares. There the Tool Inventory's list is left out of the
+	 * comparison ({@link withoutToolInventory}), so a change of the tool list alone sends no notice, while other text
+	 * that follows the tools, such as memory guidance or a tool's guidance line, does. The caller holds the tool
+	 * registry's mutation lock. An earlier preparation's notice stays takeable until this one has its own: a turn
+	 * start or a step that comes while this renders takes that one. The rendered prompt is kept for a turn's section
+	 * notice ({@link #liveBasePrompt}).
 	 */
 	async #renderPromptChangeNotice(): Promise<void> {
 		this.#liveBasePrompt = undefined;
@@ -3592,43 +3592,27 @@ export class SessionTools {
 			const liveNames = new Set(live);
 			const appendOnly = isAppendOnlyModel(this.#host.model());
 			const callable = appendOnly ? live : head.activeToolNames.filter(name => liveNames.has(name));
-			const rendered = await this.#renderHead(
-				appendOnly ? live : [...head.promptToolNames],
-				head.surface,
-				head.signature ?? "",
-				callable,
-			);
+			const rendered = await this.#renderHead(callable, head.surface, head.signature ?? "");
 			if (!rendered) return;
-			const mask = this.#host.sessionManager.storeMask();
-			const context = this.#promptChangeContext();
 			// The skills the rendered text lists; without the render's sources the notice records none.
-			const skillsOf = ({ built }: RenderedHead) =>
-				built.sources?.sources.flatMap(source => {
-					const skill = source.kind === "skills" ? skillsByName.get(source.label) : undefined;
-					return skill ? [skill] : [];
-				});
-			let told = rendered;
-			let notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, context, mask, skillsOf(rendered));
-			if (notice && !appendOnly) {
-				const listed = await this.#renderHead(callable, head.surface, head.signature ?? "");
-				if (listed) {
-					told = listed;
-					notice = systemPromptChangeNotice(
-						head,
-						rendered.built.systemPrompt,
-						this.#promptChangeContext(),
-						mask,
-						skillsOf(listed),
-						listed.built.systemPrompt,
-					);
-				}
-			}
+			const skills = rendered.built.sources?.sources.flatMap(source => {
+				const skill = source.kind === "skills" ? skillsByName.get(source.label) : undefined;
+				return skill ? [skill] : [];
+			});
+			const notice = systemPromptChangeNotice(
+				head,
+				rendered.built.systemPrompt,
+				this.#promptChangeContext(),
+				this.#host.sessionManager.storeMask(),
+				skills,
+				appendOnly ? undefined : withoutToolInventory,
+			);
 			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 			this.#liveBasePrompt = {
 				modelKey: head.modelKey,
 				promptHash: head.promptHash,
 				foldedAtSeq: head.foldedAtSeq,
-				prompt: told.built.systemPrompt,
+				prompt: rendered.built.systemPrompt,
 			};
 		} catch (error) {
 			logger.debug("Prompt render for the change notice failed", { error: String(error) });

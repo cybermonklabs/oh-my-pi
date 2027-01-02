@@ -5199,7 +5199,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands,
 			hiddenSkillNames,
 			carriedRecalls = [],
-			callableToolNames = toolNames,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
 			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
@@ -5266,7 +5265,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const mountedPromptToolNames = toolCommands ? toolCommandEntries(toolCommands).map(entry => entry.name) : [];
-			const offeredToolRefs = promptToolRefs(tools, callableToolNames, mountedPromptToolNames);
+			const offeredToolRefs = promptToolRefs(tools, toolNames, mountedPromptToolNames);
 			const memoryRead = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(
 						agentDir,

@@ -16815,6 +16815,7 @@ exports[`restart-lacks-sent-tool / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -16848,6 +16849,15 @@ exports[`restart-lacks-sent-tool / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:d89222df13daf11f (15493 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -17510,6 +17520,7 @@ exports[`restart-lacks-sent-tool / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -17538,6 +17549,15 @@ exports[`restart-lacks-sent-tool / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:913239d69cf4cf14 (16028 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -18408,6 +18428,7 @@ exports[`restart-carried-tool-by-settings control / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "system",
       ],
       "request": {
@@ -18437,15 +18458,24 @@ exports[`restart-carried-tool-by-settings control / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:0b3b236727513ba1 (15538 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -18592,6 +18622,7 @@ exports[`restart-carried-tool-by-settings control / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "system",
         "assistant",
         "user",
@@ -18628,6 +18659,15 @@ exports[`restart-carried-tool-by-settings control / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:0b3b236727513ba1 (15538 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -18796,6 +18836,7 @@ exports[`restart-carried-tool-by-settings control / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "system",
         "assistant",
         "user",
@@ -18834,6 +18875,15 @@ exports[`restart-carried-tool-by-settings control / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:0b3b236727513ba1 (15538 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [

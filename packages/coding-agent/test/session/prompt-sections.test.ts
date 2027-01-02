@@ -230,6 +230,14 @@ describe("promptSections", () => {
 			start: project.indexOf(repeated),
 			end: project.indexOf(repeated) + repeated.length,
 		});
+		const framed = promptSections(blocks, { withSpans: true, includeFrame: true });
+		expect(framed.map(({ blockIndex, start, end }) => blocks[blockIndex].slice(start, end))).toEqual(
+			promptSections(blocks, { includeFrame: true }).map(section => section.text),
+		);
+		expect(framed.find(section => section.kind === "heading" && section.name === "Next")).toMatchObject({
+			blockIndex: 2,
+			start: project.indexOf("# Next"),
+		});
 	});
 });
 
