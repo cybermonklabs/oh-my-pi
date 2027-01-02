@@ -2791,8 +2791,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
 			// bash's `exec`: a nonempty name not found that is a directory
 			// "cannot execute" (126); an empty name never names the cwd.
+			// zsh looks for a name without a slash in no directory.
 			let name = argv0(vp);
-			let dir = !name.is_empty() && {
+			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+			let dir = !zsh && !name.is_empty() && {
 				let path = absolute(&vp.cwd, &name);
 				match command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
 					Err(key) => return Some(Flow::Block(key)),
@@ -2816,6 +2818,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				exec_failed(k, cx, vp);
 				return None;
 			}
+			// zsh's `exec` fails as the command would (exec.c `execute`):
+			// the not-found hook, else `command not found: NAME`.
+			if zsh {
+				return not_found(k, vp, cx, line);
+			}
 			let (msg, status) = if dir {
 				(format!("{name}: cannot execute: Is a directory"), 126)
 			} else {
@@ -2829,18 +2836,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			None
 		},
 		Target::NotFound | Target::Search | Target::SearchNative(_) | Target::SearchTool(_) => {
-			if let Some(flow) = not_found_hook(k, vp, cx, line) {
-				return Some(flow);
-			}
-			let name = argv0(vp);
-			k.diag(cx, vp, line, Diag::CommandNotFound { name });
-			let s = st(vp);
-			s.status = 127;
-			// The message goes to the command's own (redirected) stderr:
-			// `nosuch 2>/dev/null` prints nothing.
-			s.stage = Stage::Output;
-			exec_failed(k, cx, vp);
-			None
+			not_found(k, vp, cx, line)
 		},
 		Target::SelfShell => match build_env(k, cx, vp) {
 			Ok(env) => super::nested::start(k, vp, cx, line, &env),
@@ -6493,6 +6489,23 @@ fn exec_failed(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	if execfail || interactive {
 		st(vp).control = None;
 	}
+}
+
+/// A command not found: the not-found hook ([`not_found_hook`]), else
+/// `command not found` and status 127.
+fn not_found(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
+	if let Some(flow) = not_found_hook(k, vp, cx, line) {
+		return Some(flow);
+	}
+	let name = st(vp).argv[0].clone();
+	k.diag(cx, vp, line, Diag::CommandNotFound { name });
+	let s = st(vp);
+	s.status = 127;
+	// The message goes to the command's own (redirected) stderr:
+	// `nosuch 2>/dev/null` prints nothing.
+	s.stage = Stage::Output;
+	exec_failed(k, cx, vp);
+	None
 }
 
 /// The not-found hook function of `vp`'s dialect: bash's
