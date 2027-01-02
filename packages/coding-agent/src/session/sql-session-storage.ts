@@ -59,10 +59,24 @@ import {
 	storedSessionId,
 	tryAcquireSessionLock,
 } from "./session-storage";
-import { claimLease, enrolSession, type LeaseHandle, sessionClaimEnrolled, updateSessionOwner } from "./lease-client";
-import { canonicalProfile, ensureMoveScope } from "./move-scope";
+import { claimLease, confirmMove, enrolSession, type LeaseHandle, sessionClaimEnrolled, updateSessionOwner } from "./lease-client";
+import { canonicalProfile, eligibleScope, ensureMoveScope } from "./move-scope";
 import type { SessionOwnerInfo } from "./move-control";
-import { eexist, enoent, SessionClaimUnverifiedError, SessionDaemonUnavailableError } from "./session-storage-errors";
+import { spliceHeader } from "./sql-header-splice";
+import {
+	eexist,
+	enoent,
+	SessionClaimUnverifiedError,
+	SessionDaemonUnavailableError,
+	SessionMoveChangedError,
+	SessionMoveDestinationTakenError,
+	SessionMoveNotConfirmedError,
+	SessionMovePathIndexError,
+	SessionMoveScopeError,
+	SessionMoveTooLargeError,
+	SessionStoreMismatchError,
+} from "./session-storage-errors";
+import { SessionStorageUnsupportedError } from "./session-storage-kind";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
@@ -559,6 +573,54 @@ interface DialectQueries {
 	 * COMMIT.
 	 */
 	renameParts: Statement;
+	/**
+	 * A project move's membership read of one directory: the path, size, time, tag and host scope (`move_scope`; NULL on a
+	 * table without the column) of each session row under `@dir`, in path order, at most `limit` rows. It is the range
+	 * read of {@link loadUnder} with an order and a limit, never {@link loadUnderScan}, so a dropped index still
+	 * returns no more than `limit` rows. With `topLevel`, only the top-level journals of the directories under `@dir`
+	 * (`@dir<directory>/<name>.jsonl`): the server still reads the range, and sends only those rows.
+	 */
+	moveRowsUnder: (limit: number, topLevel?: boolean) => Statement;
+	/**
+	 * A project move's lock of one source row by its key (`FOR UPDATE` where the dialect has it): its size, tag, host
+	 * scope and the bytes of its own `content`.
+	 */
+	lockMoveRow: Statement;
+	/** The offset and byte length of each part of `@path`, in offset order. */
+	partSpans: Statement;
+	/** The offset and content of each part of `@path` from `@from` up to, not including, `@to`, in offset order. */
+	partsBetween: Statement;
+	/** The content of `@path`'s session row. */
+	rowContent: Statement;
+	/** Move the part of `@src` at `@offset` to `@dst`, by its primary key (a project move on MySQL and MariaDB). */
+	renamePart: Statement;
+	/** Move the part of `@path` at `@offset` to `@offset + @delta`, by its primary key. */
+	shiftPart: Statement;
+	/** Delete the part of `@path` at `@offset`, by its primary key. */
+	deletePart: Statement;
+	/**
+	 * After a project move rewrote the header of `@path`: the row's own content now held by its parts (`''`), its size
+	 * grown by `@delta`, a new time and tag.
+	 */
+	spliceRow: Statement;
+	/** Give `@path`'s row the host scope `@scope`; `undefined` where the table has no `move_scope` column. */
+	assignScope: Statement | undefined;
+	/**
+	 * MySQL and MariaDB: a request's receipt read with a share lock (MySQL `FOR SHARE`, MariaDB `LOCK IN SHARE MODE`),
+	 * which fixes no REPEATABLE READ snapshot. `undefined` elsewhere.
+	 */
+	sharedReceipt: Record<MysqlLockForm, Statement> | undefined;
+	/**
+	 * The identity reads of a project move's record: the name of the database (`name`), and whether the relation
+	 * `@name` (as the store's statements spell it, or its bare name off PostgreSQL) exists (`found` above 0).
+	 */
+	identity: { database: Statement; relation: Statement };
+	/** The id row of `@path`, read without a lock: a project move looks for one at each destination. */
+	idRowAt: Statement;
+	/** How many parts each of `count` paths (`@p0` …) has (`path`, `parts`); a path with none is left out. */
+	partCountsOf: (count: number) => Statement;
+	/** Which of `count` paths (`@p0` …) have an id row, read without a lock. */
+	idRowsOf: (count: number) => Statement;
 	exists: Statement;
 	/**
 	 * Update indexed title metadata without touching the content; answers the row it updated (MySQL:
@@ -2153,6 +2215,247 @@ const LAPSE_POLL_MS = 50;
  * statement, one part of the line's own length.
  */
 const PART_BYTES = 1024 * 1024;
+/**
+ * The budgets of one project move's SQL request ({@link SqlSessionStorage.moveTrees}): the session rows whose key it
+ * changes; every key it changes in every table (session rows, parts, references, and id rows where the store keeps
+ * them); the bytes of every row and part whose key changes plus the header bytes it writes; the rows its membership
+ * reads may return in all; and the time from before its `BEGIN` to its `COMMIT` hand-off.
+ */
+export const MOVE_MAX_ROWS = 1000;
+/** See {@link MOVE_MAX_ROWS}: keys on PostgreSQL and SQLite, and on MySQL and MariaDB. */
+export const MOVE_MAX_KEYS: Readonly<Record<SqlSessionStorageAdapter, number>> = {
+	postgres: 60_000,
+	sqlite: 60_000,
+	mysql: 12_000,
+};
+/** See {@link MOVE_MAX_ROWS}. */
+export const MOVE_MAX_BYTES = 256 * 1024 * 1024;
+/** See {@link MOVE_MAX_ROWS}. */
+export const MOVE_MAX_SCAN_KEYS = 20_000;
+/** See {@link MOVE_MAX_ROWS}. */
+export const MOVE_DEADLINE_MS = 5000;
+
+/** The budgets of one project move (see {@link MOVE_MAX_ROWS}). */
+export interface SqlMoveCaps {
+	readonly rows: number;
+	readonly keys: number;
+	readonly bytes: number;
+	readonly scan: number;
+}
+
+/** One key a project move gives a new key. */
+export interface SqlKeyMove {
+	readonly from: string;
+	readonly to: string;
+}
+
+/**
+ * One session a project move gives new keys: its journal first, then each key under its directory. `holder` is the
+ * lease holder of the live writer the move froze, whose lease row fences the request; none for a closed session.
+ */
+export interface SqlTreeMove {
+	readonly sessionId: string;
+	readonly holder?: string;
+	readonly keys: readonly SqlKeyMove[];
+}
+
+/**
+ * A header a project move rewrites: the bytes `start`..`end` of `key` (its key before the move), read after the
+ * freeze as `before`, replaced by `after` (padded with spaces when shorter; a longer one moves every later byte).
+ * `holder` fences it as {@link SqlTreeMove.holder} does, when the key belongs to no moved tree.
+ */
+export interface SqlHeaderEdit {
+	readonly key: string;
+	readonly sessionId: string;
+	readonly holder?: string;
+	readonly start: number;
+	readonly end: number;
+	readonly before: Uint8Array;
+	readonly after: Uint8Array;
+}
+
+/** A session the move gives a new key before its first publication: no row at either key. */
+export interface SqlDraftMove {
+	readonly sessionId: string;
+	readonly holder?: string;
+	readonly from: string;
+	readonly to: string;
+}
+
+/**
+ * A directory a project move reads the membership of: `from` and `to` end with the separator; `keys` are every key
+ * under `from` as the move froze them, the keys it leaves included.
+ */
+export interface SqlMoveBucket {
+	readonly from: string;
+	readonly to: string;
+	readonly keys: readonly string[];
+}
+
+/**
+ * One project move's SQL request. `request` holds the frozen revision of every source and edited key and `absent`
+ * for every destination and draft key; `ownScope` is this host's scope, and `assignScope` lets a row with none move
+ * and take it. `deadlineMs` is the time the request may take from before its `BEGIN` ({@link MOVE_DEADLINE_MS});
+ * `moveToken` is the move's token, which the omp daemon must confirm; `anchor` is the request id the coordinator
+ * settled `void` before it wrote the move's record. `caps` overrides the budgets, for tests and benchmarks.
+ */
+export interface SqlTreeMoveRequest {
+	readonly request: SessionWriteRequest;
+	readonly trees: readonly SqlTreeMove[];
+	readonly headerEdits: readonly SqlHeaderEdit[];
+	readonly drafts: readonly SqlDraftMove[];
+	readonly buckets: readonly SqlMoveBucket[];
+	readonly ownScope: string;
+	readonly assignScope: boolean;
+	readonly mtimeMs: number;
+	readonly deadlineMs?: number;
+	readonly moveToken: string;
+	readonly anchor?: string;
+	readonly caps?: Partial<SqlMoveCaps>;
+}
+
+/** What a project move would use of each budget (see {@link SqlSessionStorage.moveBudget}). */
+export interface SqlMoveBudgetUse {
+	readonly rows: number;
+	readonly keys: number;
+	readonly bytes: number;
+	readonly scan: number;
+}
+
+/** The store a project move's record names: its engine, its database, and its relations as its statements spell them. */
+export interface SqlStoreIdentity {
+	readonly adapter: SqlSessionStorageAdapter;
+	readonly database: string;
+	readonly relations: readonly string[];
+}
+
+/** One session row of {@link SqlSessionStorage.scopedIndexUnder}. */
+export interface SqlScopedIndexRow {
+	readonly path: string;
+	readonly scope: string | null;
+	readonly size: number;
+	readonly tag: JournalTag;
+	readonly mtimeMs: number;
+}
+
+/** A frozen writer a project move fences: its lease row under `holder`; `key` names it in a refusal. */
+interface MoveFence {
+	readonly sessionId: string;
+	readonly holder: string;
+	readonly key: string;
+}
+
+/** A project move's request as `SqlSessionStorageBackend.moveTrees` checked it before any statement. */
+interface MovePlan {
+	readonly caps: SqlMoveCaps;
+	/** Every key re-keyed, tree by tree, each tree's journal first. */
+	readonly moving: readonly SqlKeyMove[];
+	/** Each re-keyed key's key after the move. */
+	readonly target: ReadonlyMap<string, string>;
+	/** The header edits by their key before the move. */
+	readonly edits: ReadonlyMap<string, SqlHeaderEdit>;
+	/** The keys the move reads and locks: every re-keyed key and every edited key, in key order. */
+	readonly sources: readonly string[];
+	/** Every key a re-keyed key or a draft takes, in key order. */
+	readonly destinations: readonly string[];
+	/** The keys of the request's frozen revisions: the receipt's manifest. */
+	readonly manifest: readonly string[];
+	/** The key the request's errors name: the least key of the manifest and the drafts. */
+	readonly requestPath: string;
+	readonly fences: readonly MoveFence[];
+}
+
+/** A row of `DialectQueries.moveRowsUnder`. */
+interface MoveRow {
+	path: string;
+	byte_len: unknown;
+	mtime_ms: number | bigint | string;
+	tag?: string | Uint8Array | null;
+	scope?: string | null;
+}
+
+/** A source a project move locked: its revision, its host scope, and the bytes of its row's own content. */
+interface LockedMoveRow {
+	readonly revision: Exclude<JournalRevision, "absent">;
+	readonly scope: string | null;
+	readonly contentLen: number;
+}
+
+/**
+ * A header edit as a project move writes it at `to` (its key after the move): the offsets of the parts it replaces,
+ * of the later parts that move by `delta`, and the new parts.
+ */
+interface MoveSplice {
+	readonly key: string;
+	readonly to: string;
+	readonly replaced: readonly number[];
+	readonly later: readonly number[];
+	readonly pieces: ReadonlyArray<{ offset: number; bytes: Uint8Array }>;
+	readonly delta: number;
+	readonly scope: string | null;
+}
+
+/** A project move's clock passed its deadline between statements: the attempt rolls back. Never leaves the store. */
+class MoveDeadlinePassed extends Error {
+	constructor() {
+		super("SqlSessionStorage: a project move's request passed its deadline");
+	}
+}
+
+/**
+ * A statement a project move's time bound stopped: a lock wait past its timeout, PostgreSQL's `statement_timeout`
+ * (57014), MariaDB's `max_statement_time` (1969) or MySQL's `MAX_EXECUTION_TIME` (3024).
+ */
+function isMoveTimeout(error: unknown): boolean {
+	if (isLockTimeoutError(error)) return true;
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === "57014" || errno === 1969 || errno === 3024;
+}
+
+/** The values of a range read of the rows under `dir`, a directory and its separator (see `DialectQueries.loadUnder`). */
+function directoryValues(dir: string): StatementValues {
+	const stem = dir.slice(0, -1);
+	// The range ends where the prefix's last character is raised by one (a separator "/" to "0").
+	const end = `${stem}${String.fromCharCode(dir.charCodeAt(dir.length - 1) + 1)}`;
+	return { dir, len: [...dir].length, stem, dir_end: end };
+}
+
+/**
+ * What a project move uses of its budgets as the move froze it, before any statement: the rows it writes, the keys
+ * it re-keys, the bytes of their frozen revisions and of the headers it writes, and its frozen membership.
+ */
+function frozenUse(
+	move: SqlTreeMoveRequest,
+	moving: readonly SqlKeyMove[],
+	edits: ReadonlyMap<string, SqlHeaderEdit>,
+): SqlMoveBudgetUse {
+	const keys = new Set(moving.map(key => key.from));
+	let bytes = 0;
+	for (const key of keys) {
+		const expected = move.request.expect.get(key);
+		if (expected !== undefined && expected !== "absent" && expected !== "any") bytes += expected.size;
+	}
+	for (const edit of edits.values()) bytes += edit.after.byteLength;
+	return {
+		rows: keys.size + [...edits.keys()].filter(key => !keys.has(key)).length,
+		keys: keys.size,
+		bytes,
+		scan: move.buckets.reduce((sum, bucket) => sum + bucket.keys.length, 0),
+	};
+}
+
+/** Refuse a project move that passes one of `caps` ({@link SessionMoveTooLargeError}), rows first. */
+function refuseOverBudget(use: SqlMoveBudgetUse, caps: SqlMoveCaps): void {
+	for (const budget of ["rows", "keys", "bytes", "scan"] as const) {
+		if (use[budget] > caps[budget]) throw new SessionMoveTooLargeError(budget, caps[budget], { needed: use[budget] });
+	}
+}
+
+/** The UTF-8 bytes of a stored text value, as the driver returns it (text, or bytes). */
+function storedBytes(value: string | Uint8Array): Buffer {
+	return typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value);
+}
 /** The largest rowid SQLite has, 2^63 - 1 (see `DialectQueries.partRowids`). */
 const SQLITE_MAX_ROWID = 2n ** 63n - 1n;
 /**
@@ -2498,6 +2801,8 @@ export type PgOperation =
 	| "settle"
 	| "remove"
 	| "move"
+	| "moveTrees"
+	| "moveRead"
 	| "findPathsById"
 	| "findPathsNamedFor"
 	| "findPathsByIdPrefix"
@@ -3396,6 +3701,15 @@ function buildQueries(
 		const key = adapter === "postgres" ? `${column} COLLATE "C"` : column;
 		return `${key} >= @stem AND ${key} < @dir_end AND ${startsWith(column, "@dir")}`;
 	};
+	// A path under `@dir` (of `@len` characters) that is a top-level journal of one of its directories: the rest of the
+	// path is `<directory>/<name>.jsonl`, with no other "/". Compared by code point: MySQL's as binary, SQLite's by GLOB
+	// (its LIKE folds ASCII case), PostgreSQL's in the "C" collation.
+	const topLevelJournal = (() => {
+		const rest = "substr(path, @len + 1)";
+		if (adapter === "sqlite") return `${rest} GLOB '*/*.jsonl' AND ${rest} NOT GLOB '*/*/*'`;
+		const compared = mysql ? `CAST(${rest} AS BINARY)` : `${rest} COLLATE "C"`;
+		return `${compared} LIKE '%/%.jsonl' AND ${compared} NOT LIKE '%/%/%'`;
+	})();
 	// SQLite only: the rowid a part inserted at `@now` (ms since the epoch) takes, see DialectQueries.partRowids; null,
 	// for SQLite to pick one, when the largest rowid is SQLITE_MAX_ROWID already, whose `+ 1` is a REAL no rowid takes.
 	// `@now * 1024` stays below 2^63 for every date a `Date` holds.
@@ -3765,6 +4079,68 @@ function buildQueries(
 			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime${setsId} WHERE path = @src${mysql ? "" : " RETURNING path"}`,
 		),
 		renameParts: sql(`UPDATE ${parts}${mysql ? " FORCE INDEX (PRIMARY)" : ""} SET path = @dst WHERE path = @src`),
+		moveRowsUnder: (limit, topLevel = false) =>
+			sql(
+				`SELECT path, byte_len, mtime_ms, ${tagOf("")} AS tag, ${scoped ? "move_scope" : "NULL"} AS scope ` +
+					`FROM ${table} WHERE ` +
+					(adapter === "postgres"
+						? `path COLLATE "C" >= @dir AND path COLLATE "C" < @dir_end AND ${startsWith("path", "@dir")}`
+						: underDirectory("path")) +
+					(topLevel ? ` AND ${topLevelJournal}` : "") +
+					(adapter === "postgres" ? ` ORDER BY path COLLATE "C"` : " ORDER BY path") +
+					` LIMIT ${Math.max(1, Math.trunc(limit))}`,
+			),
+		lockMoveRow: sql(
+			`SELECT byte_len, ${tagOf("")} AS tag, ${scoped ? "move_scope" : "NULL"} AS scope, ${utf8Length} AS content_len ` +
+				`FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`,
+		),
+		partSpans: sql(
+			`SELECT start_offset, ${utf8Length} AS len FROM ${parts} WHERE path = @path ORDER BY start_offset`,
+		),
+		partsBetween: sql(
+			`SELECT start_offset, content FROM ${parts} WHERE path = @path AND start_offset >= @from ` +
+				"AND start_offset < @to ORDER BY start_offset",
+		),
+		rowContent: sql(`SELECT content FROM ${table} WHERE path = @path`),
+		renamePart: sql(`UPDATE ${parts} SET path = @dst WHERE path = @src AND start_offset = @offset`),
+		shiftPart: sql(
+			`UPDATE ${parts} SET start_offset = start_offset + @delta WHERE path = @path AND start_offset = @offset`,
+		),
+		deletePart: sql(`DELETE FROM ${parts} WHERE path = @path AND start_offset = @offset`),
+		spliceRow: sql(
+			`UPDATE ${table} SET content = '', byte_len = byte_len + @delta, mtime_ms = @mtime${setsId} WHERE path = @path`,
+		),
+		assignScope: scoped ? sql(`UPDATE ${table} SET move_scope = @scope WHERE path = @path`) : undefined,
+		sharedReceipt: mysql
+			? {
+					mysql: sql(`SELECT state, result FROM ${relation(`${name}_reqs`)} WHERE request_id = @id FOR SHARE`),
+					mariadb: sql(
+						`SELECT state, result FROM ${relation(`${name}_reqs`)} WHERE request_id = @id LOCK IN SHARE MODE`,
+					),
+				}
+			: undefined,
+		idRowAt: sql(`SELECT path FROM ${ids} WHERE path = @path`),
+		partCountsOf: count =>
+			sql(`SELECT path, COUNT(*) AS parts FROM ${parts} WHERE path IN (${inList("p", count)}) GROUP BY path`),
+		idRowsOf: count => sql(`SELECT path FROM ${ids} WHERE path IN (${inList("p", count)})`),
+		identity: {
+			database: sql(
+				{
+					postgres: "SELECT current_database() AS name",
+					mysql: "SELECT DATABASE() AS name",
+					sqlite: "SELECT file AS name FROM pragma_database_list WHERE name = 'main'",
+				}[adapter],
+			),
+			relation: sql(
+				{
+					postgres: "SELECT CASE WHEN to_regclass(@name) IS NULL THEN 0 ELSE 1 END AS found",
+					mysql:
+						"SELECT COUNT(*) AS found FROM information_schema.tables " +
+						"WHERE table_schema = DATABASE() AND table_name = @name",
+					sqlite: "SELECT COUNT(*) AS found FROM sqlite_master WHERE type = 'table' AND name = @name",
+				}[adapter],
+			),
+		},
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
@@ -5467,6 +5843,76 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 */
 	sweepExpiredLeases(): Promise<string[] | undefined> {
 		return this.#backend.sweepExpiredLeases();
+	}
+
+	/**
+	 * The session rows under each of `dirs` (a directory and its separator) with their host scope, size, tag and time,
+	 * as a project move's planner reads them: one range read per directory, at most `limit` rows in all (`more` when
+	 * there were more); with `topLevelOnly`, only the top-level journals of the directories under each. Refused with
+	 * {@link SessionStorageUnsupportedError} on a table without `move_scope`, and with
+	 * {@link SessionMovePathIndexError} on PostgreSQL without the index on `path COLLATE "C"`. Writes and locks nothing.
+	 */
+	async scopedIndexUnder(
+		dirs: readonly string[],
+		limit: number,
+		options?: { topLevelOnly?: boolean },
+	): Promise<{ rows: SqlScopedIndexRow[]; more: boolean }> {
+		await this.pendingOpen();
+		return this.#backend.scopedIndexUnder(dirs, limit, options);
+	}
+
+	/** The holder of `sessionId`'s live lease row, by which a project move fences that frozen writer; none when no row is live. */
+	async moveHolder(sessionId: string): Promise<string | undefined> {
+		await this.pendingOpen();
+		return this.#backend.moveHolder(sessionId);
+	}
+
+	/** The store a project move's record names: its engine, its database and its relations. */
+	async storeIdentity(): Promise<SqlStoreIdentity> {
+		await this.pendingOpen();
+		return this.#backend.storeIdentity();
+	}
+
+	/** What `move` would use of each budget, read without a lock; a budget it passes throws {@link SessionMoveTooLargeError}. */
+	async moveBudget(move: SqlTreeMoveRequest): Promise<SqlMoveBudgetUse> {
+		await this.pendingOpen();
+		return this.#backend.moveBudget(move);
+	}
+
+	/**
+	 * Run a project move's SQL request (see {@link SqlTreeMoveRequest}): one transaction and one receipt, sent only
+	 * once the omp daemon confirms `move.moveToken` as this process's move in its publication phase. After it commits,
+	 * the index entries of every key it touched are read again. Throws {@link SessionMoveNotConfirmedError},
+	 * {@link SessionMoveDestinationTakenError}, {@link SessionMoveTooLargeError}, {@link SessionMoveChangedError},
+	 * {@link SessionMoveScopeError}, {@link SessionStoreMismatchError} or {@link SessionMovePathIndexError} with
+	 * nothing changed; a request whose `COMMIT` answer was lost is settled as every journal write's is.
+	 */
+	async moveTrees(move: SqlTreeMoveRequest): Promise<JournalOutcome> {
+		await this.pendingOpen();
+		const answer = await this.#backend.moveTrees(move);
+		const paths = [
+			...move.trees.flatMap(tree => tree.keys.flatMap(key => [key.from, key.to])),
+			...move.headerEdits.map(edit => edit.key),
+		];
+		// The move committed: an index that cannot be read again now is read again by the next refresh.
+		await this.refresh({ paths }).catch(err => {
+			logger.warn("SqlSessionStorage could not read its index again after a project move", {
+				error: toError(err).message,
+			});
+		});
+		return answer;
+	}
+
+	/**
+	 * Settle `request` by its id (see `SqlSessionStorageBackend.settleRequest`); with `store`, inside the settle's
+	 * transaction, only on the store a project move's record names (its identity and its `void` anchor request).
+	 */
+	async settleRequest(
+		request: SessionWriteRequest,
+		store?: { anchor: string; identity: SqlStoreIdentity },
+	): Promise<RequestSettle> {
+		await this.pendingOpen();
+		return this.#backend.settleRequest(request, store);
 	}
 
 	/**
@@ -11331,8 +11777,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that holds the id's lock or key, so it never voids an attempt still running. `unknown` when it could not run in
 	 * time, lost its own reply (no commit proof of its own `COMMIT`), or met a store fault (an insert that inserted
 	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone.
+	 *
+	 * With `anchor` and `identity` (a project move's record): inside the settle's transaction, on its connection,
+	 * before the `void` insert, it checks that this is the store `identity` names and that `anchor` has a `void`
+	 * receipt (on MySQL and MariaDB the identity reads run on the reserved connection before its transaction, and the
+	 * anchor read is share-locked). A mismatch rolls the transaction back and throws {@link SessionStoreMismatchError};
+	 * a read-only refusal then answers `unknown`.
 	 */
-	async settleRequest(request: SessionWriteRequest): Promise<RequestSettle> {
+	async settleRequest(
+		request: SessionWriteRequest,
+		store?: { anchor: string; identity: SqlStoreIdentity },
+	): Promise<RequestSettle> {
 		const id = request.id;
 		if (!REQUEST_ID_RE.test(id)) {
 			throw new Error(
@@ -11342,7 +11797,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const deadline = performance.now() + LEASE_CLAIM_LOCK_BOUND_MS;
 		const hooks = this.#hooksOf(id);
 		try {
-			const settling = this.#settleOnce(id, deadline, hooks);
+			const settling = this.#settleOnce(id, deadline, hooks, store);
 			settling.catch(() => undefined);
 			const found = await beforeDeadline(settling, deadline, () => undefined);
 			if (found === PAST_DEADLINE) {
@@ -11353,7 +11808,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			return this.#settled(request, found);
 		} catch (err) {
-			if (isReadOnlyRefusal(err)) {
+			if (err instanceof SessionStoreMismatchError) throw err;
+			if (isReadOnlyRefusal(err) && !store) {
 				try {
 					const rows = (await this.#exclusive(() =>
 						this.#readOne("settle", this.#q.receipts.read, { id }),
@@ -11383,7 +11839,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/** One settle transaction of {@link settleRequest}, per dialect. */
-	async #settleOnce(id: string, deadline: number, hooks: AttemptHooks): Promise<StoredReceipt> {
+	async #settleOnce(
+		id: string,
+		deadline: number,
+		hooks: AttemptHooks,
+		store?: { anchor: string; identity: SqlStoreIdentity },
+	): Promise<StoredReceipt> {
 		const receipts = this.#q.receipts;
 		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
 		const late = (): void => {
@@ -11395,6 +11856,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#adapter === "postgres") {
 				await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
 				if (receipts.lockText) await transaction.unsafe(receipts.lockText(id));
+			}
+			if (store) {
+				if (this.#adapter !== "mysql") await this.#checkIdentity(transaction, store.identity);
+				await this.#checkAnchor(transaction, store.anchor);
 			}
 			const inserted = await run(transaction, receipts.settleVoid, { id });
 			if (this.#adapter === "mysql" && inserted.affectedRows === 1) {
@@ -11413,6 +11878,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let broken = false;
 			try {
 				late();
+				if (store) await this.#checkIdentity(connection, store.identity);
 				const [before] = (await connection.unsafe("SELECT @@SESSION.innodb_lock_wait_timeout AS wait")) as Array<{
 					wait?: unknown;
 				}>;
@@ -13049,6 +13515,683 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The replaced session's blobs that no reference names now go after COMMIT, as a delete's do.
 		await this.#deleteOrphansAfter("move", replaced, parts);
 		return answer;
+	}
+
+	/**
+	 * Refuse a project move's reads before any statement: a session table without the host scope column, or a
+	 * PostgreSQL table without its index on `path COLLATE "C"`, on which every range read would be a scan.
+	 */
+	#refuseMoveReads(): void {
+		if (!this.#moveScopeColumn) {
+			throw new SessionStorageUnsupportedError(
+				`The session table has no move_scope column, so its sessions cannot take part in project moves; run: ${this.#q.moveScope.ddl}`,
+			);
+		}
+		if (this.#scopeReads === "scan") throw new SessionMovePathIndexError(this.#q.createPathIndex ?? "");
+	}
+
+	/**
+	 * The session rows under each of `dirs` (a directory and its separator) with their host scope, size, tag and time:
+	 * one range read per directory, in path order, the directories in the order given. `limit` bounds the rows of all
+	 * reads together; `more` is set when a read found more than were left, and the rows up to the limit come back.
+	 * With `topLevelOnly` only the top-level journals of each directory's subdirectories are read. It writes nothing
+	 * and locks nothing.
+	 */
+	async scopedIndexUnder(
+		dirs: readonly string[],
+		limit: number,
+		options: { topLevelOnly?: boolean } = {},
+	): Promise<{ rows: SqlScopedIndexRow[]; more: boolean }> {
+		this.#refuseMoveReads();
+		const rows: SqlScopedIndexRow[] = [];
+		let remaining = Math.max(0, Math.trunc(limit));
+		for (const dir of dirs) {
+			const read = (await this.#exclusive(() =>
+				this.#readOne(
+					"moveRead",
+					this.#q.moveRowsUnder(remaining + 1, options.topLevelOnly === true),
+					directoryValues(dir),
+				),
+			)) as MoveRow[];
+			for (const row of read.slice(0, remaining)) rows.push(this.#scopedRow(row));
+			if (read.length > remaining) return { rows, more: true };
+			remaining -= read.length;
+		}
+		return { rows, more: false };
+	}
+
+	#scopedRow(row: MoveRow): SqlScopedIndexRow {
+		return {
+			path: row.path,
+			scope: row.scope === null || row.scope === undefined ? null : String(row.scope),
+			size: this.#measured(row.path, row.byte_len, "move.byte_len"),
+			tag: this.#tagOf(row.tag),
+			mtimeMs: rowNumber(row.mtime_ms),
+		};
+	}
+
+	/** The holder of `sessionId`'s live lease row, as a project move fences a frozen writer by it; none when no row is live. */
+	async moveHolder(sessionId: string): Promise<string | undefined> {
+		const [row] = await this.#exclusive(() => this.#probeLease(sessionId));
+		return row && rowNumber(row.stale) !== 1 ? row.holder : undefined;
+	}
+
+	/** The store a project move's record names (see {@link SqlStoreIdentity}), the database's name read from it. */
+	async storeIdentity(): Promise<SqlStoreIdentity> {
+		const [row] = (await this.#exclusive(() => this.#readOne("moveRead", this.#q.identity.database))) as Array<{
+			name?: unknown;
+		}>;
+		return { adapter: this.#adapter, database: String(row?.name ?? ""), relations: this.#moveRelations() };
+	}
+
+	/** The relations a project move's record names: the store's tables, the id table only when the store keeps it. */
+	#moveRelations(): string[] {
+		const names = ["", "_parts", "_blobs", "_refs", "_reqs", ...(this.#ids ? ["_ids"] : [])];
+		return names.map(suffix => this.#relation(`${this.#table}${suffix}`));
+	}
+
+	/**
+	 * Refuse unless this is the store `identity` names: its engine, its database, and each of its relations, each
+	 * looked up by name (PostgreSQL pins `search_path` in the store's transactions, so it reads each qualified name).
+	 * A mismatch throws {@link SessionStoreMismatchError}.
+	 */
+	async #checkIdentity(executor: SqlSessionStorageTransaction, identity: SqlStoreIdentity): Promise<void> {
+		if (identity.adapter !== this.#adapter) {
+			throw new SessionStoreMismatchError(`the record names a ${identity.adapter} store; this is ${this.#adapter}`);
+		}
+		const [row] = (await run(executor, this.#q.identity.database, {})) as Array<{ name?: unknown }>;
+		const database = String(row?.name ?? "");
+		if (database !== identity.database) {
+			throw new SessionStoreMismatchError(`the record names database ${identity.database}; this is ${database}`);
+		}
+		for (const relation of identity.relations) {
+			const [found] = (await run(executor, this.#q.identity.relation, { name: relation })) as Array<{
+				found?: number | bigint | string;
+			}>;
+			if (!found || rowNumber(found.found ?? 0) === 0) {
+				throw new SessionStoreMismatchError(`relation ${relation} is not in this database`);
+			}
+		}
+	}
+
+	/**
+	 * Refuse unless the request `anchor` has a `void` receipt: the coordinator settled it before it wrote the move's
+	 * record, so a store without it is not the one the record names. On MySQL and MariaDB a share-locked read.
+	 */
+	async #checkAnchor(transaction: SqlSessionStorageTransaction, anchor: string | undefined): Promise<void> {
+		if (anchor === undefined) return;
+		if (!REQUEST_ID_RE.test(anchor)) throw new SessionStoreMismatchError("the anchor is not a request id");
+		const shared = this.#q.sharedReceipt && this.#mysqlLocks ? this.#q.sharedReceipt[this.#mysqlLocks] : undefined;
+		const found = storedReceipt(
+			(await run(transaction, shared ?? this.#q.receipts.read, { id: anchor })) as ReceiptRow[],
+		);
+		if (found?.state !== "void") {
+			throw new SessionStoreMismatchError(
+				found ? "the move's anchor request is not void" : "the move's anchor request is not in this store",
+			);
+		}
+	}
+
+	/** The budgets of `move`: the store's, or those `move.caps` gives. */
+	#moveCaps(move: Pick<SqlTreeMoveRequest, "caps">): SqlMoveCaps {
+		return {
+			rows: move.caps?.rows ?? MOVE_MAX_ROWS,
+			keys: move.caps?.keys ?? MOVE_MAX_KEYS[this.#adapter],
+			bytes: move.caps?.bytes ?? MOVE_MAX_BYTES,
+			scan: move.caps?.scan ?? MOVE_MAX_SCAN_KEYS,
+		};
+	}
+
+	/**
+	 * The shape of `move`, checked before any statement: every key moved once, to a key no other source or
+	 * destination names; the request path (the least key of the receipt's manifest and the drafts); and the budgets
+	 * as the frozen move already passes them (rows, keys, bytes from the frozen sizes, scan keys of the frozen
+	 * membership).
+	 */
+	#movePlan(move: SqlTreeMoveRequest): MovePlan {
+		const moving = move.trees.flatMap(tree => tree.keys);
+		const target = new Map<string, string>();
+		const taken = new Set<string>();
+		const claim = (key: string): void => {
+			if (taken.has(key)) throw new Error(`SqlSessionStorage: a project move names ${key} more than once`);
+			taken.add(key);
+		};
+		for (const { from, to } of moving) {
+			claim(from);
+			claim(to);
+			target.set(from, to);
+		}
+		for (const draft of move.drafts) {
+			claim(draft.from);
+			claim(draft.to);
+		}
+		const edits = new Map<string, SqlHeaderEdit>();
+		for (const edit of move.headerEdits) {
+			if (edits.has(edit.key)) throw new Error(`SqlSessionStorage: a project move edits ${edit.key} twice`);
+			if (taken.has(edit.key) && !target.has(edit.key)) {
+				throw new Error(`SqlSessionStorage: a project move edits ${edit.key}, which it names as a destination`);
+			}
+			edits.set(edit.key, edit);
+		}
+		const sources = [...new Set([...target.keys(), ...edits.keys()])].sort();
+		const destinations = [...moving.map(key => key.to), ...move.drafts.map(draft => draft.to)].sort();
+		const manifest = [...move.request.expect].flatMap(([key, expected]) =>
+			expected === "absent" || expected === "any" ? [] : [key],
+		);
+		const requestPath = [...manifest, ...move.drafts.map(draft => draft.from)].sort()[0];
+		if (requestPath === undefined) throw new Error("SqlSessionStorage: a project move's request names no key");
+		const fences = new Map<string, MoveFence>();
+		const fence = (sessionId: string, holder: string | undefined, key: string): void => {
+			if (holder !== undefined && !fences.has(`${sessionId} ${holder}`)) {
+				fences.set(`${sessionId} ${holder}`, { sessionId, holder, key });
+			}
+		};
+		for (const tree of move.trees) fence(tree.sessionId, tree.holder, tree.keys[0]?.from ?? tree.sessionId);
+		for (const edit of move.headerEdits) fence(edit.sessionId, edit.holder, edit.key);
+		for (const draft of move.drafts) fence(draft.sessionId, draft.holder, draft.from);
+		const caps = this.#moveCaps(move);
+		const frozen = frozenUse(move, moving, edits);
+		refuseOverBudget(frozen, caps);
+		return {
+			caps,
+			moving,
+			target,
+			edits,
+			sources,
+			destinations,
+			manifest,
+			requestPath,
+			fences: [...fences.values()].sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0)),
+		};
+	}
+
+	/**
+	 * What `move` uses of each budget, read without a lock: the frozen rows and scan keys, and, of each key it moves,
+	 * the row's size, its parts, its references and (where the store keeps them) its id row. A budget the move passes
+	 * throws {@link SessionMoveTooLargeError}.
+	 */
+	async moveBudget(move: SqlTreeMoveRequest): Promise<SqlMoveBudgetUse> {
+		this.#refuseMoveReads();
+		const plan = this.#movePlan(move);
+		const froms = plan.moving.map(key => key.from);
+		const use = await this.#exclusive(() =>
+			this.#read("moveRead", async executor => {
+				const counted = await this.#keysAndBytes(executor, froms);
+				const sizes = await this.#revisionsIn(executor, froms);
+				let bytes = 0;
+				for (const revision of sizes.values()) if (revision !== "absent") bytes += revision.size;
+				for (const edit of plan.edits.values()) bytes += edit.after.byteLength;
+				return {
+					rows: plan.moving.length + [...plan.edits.keys()].filter(key => !plan.target.has(key)).length,
+					keys: plan.moving.length + counted.parts + counted.refs.length + counted.ids.length,
+					bytes,
+					scan: move.buckets.reduce((sum, bucket) => sum + bucket.keys.length, 0),
+				};
+			}),
+		);
+		refuseOverBudget(use, plan.caps);
+		return use;
+	}
+
+	/** The revision of each of `paths` that has a row, read in batches without a lock. */
+	async #revisionsIn(
+		executor: SqlSessionStorageTransaction,
+		paths: readonly string[],
+	): Promise<Map<string, JournalRevision>> {
+		const found = new Map<string, JournalRevision>();
+		for (const batch of batches([...new Set(paths)], BLOB_READ_BATCH)) {
+			for (const row of (await run(executor, this.#q.revisionsOf(batch.length), listValues("p", batch))) as Array<
+				RevisionRow & { path: string }
+			>) {
+				found.set(row.path, this.#revisionOf(row.path, row));
+			}
+		}
+		return found;
+	}
+
+	/** Of `paths`, how many parts they have in all, their references, and which have an id row (where the store keeps them). */
+	async #keysAndBytes(
+		executor: SqlSessionStorageTransaction,
+		paths: readonly string[],
+	): Promise<{ parts: number; partsOf: Map<string, number>; refs: RefRow[]; ids: string[] }> {
+		const partsOf = new Map<string, number>();
+		let parts = 0;
+		const ids: string[] = [];
+		for (const batch of batches(paths, BLOB_READ_BATCH)) {
+			const values = listValues("p", batch);
+			for (const row of (await run(executor, this.#q.partCountsOf(batch.length), values)) as Array<{
+				path: string;
+				parts: number | bigint | string;
+			}>) {
+				const count = rowNumber(row.parts);
+				partsOf.set(row.path, count);
+				parts += count;
+			}
+			if (this.#ids) {
+				for (const row of (await run(executor, this.#q.idRowsOf(batch.length), values)) as PathRow[]) {
+					ids.push(row.path);
+				}
+			}
+		}
+		return { parts, partsOf, refs: await this.#refsOf(executor, paths), ids };
+	}
+
+	/**
+	 * Run one project move's SQL request (see {@link SqlTreeMoveRequest}) as one transaction and one receipt. Before
+	 * any statement, the omp daemon must confirm `moveToken` as this process's move in its publication phase
+	 * ({@link confirmMove}), and the store must be able to read moves by range ({@link #refuseMoveReads}). From before
+	 * `BEGIN` the request has `deadlineMs`: PostgreSQL's `lock_timeout` and `statement_timeout`, MySQL's and MariaDB's
+	 * lock wait and statement bounds, the clock between statements, and `admit()` at the `COMMIT` hand-off refuse it
+	 * past that time ({@link SessionMoveTooLargeError} `deadline`). In the transaction: the receipt gate; the anchor
+	 * (PostgreSQL, SQLite); each frozen writer's lease row under its holder (MySQL and MariaDB: an exclusive lock,
+	 * taken without waiting and the whole transaction run again until the deadline); the anchor (MySQL, MariaDB); one
+	 * consistent read of sources, destinations and each directory's membership; the sources locked by key and
+	 * compared with the request's frozen revisions and with their host scope; the budgets; the header bytes compared
+	 * with the frozen ones; then the writes: source staging deleted, each key re-keyed (its parts with it, by key on
+	 * MySQL and MariaDB), each header spliced with later parts shifted, id rows and references moved by key; and the
+	 * receipt over the manifest (`{size: -1, count, paths_sha256}`).
+	 */
+	async moveTrees(move: SqlTreeMoveRequest): Promise<JournalOutcome> {
+		const deadlineMs = move.deadlineMs ?? MOVE_DEADLINE_MS;
+		const deadline = performance.now() + deadlineMs;
+		const profile = this.#canonical;
+		if (profile === undefined || this.#moveScope === undefined) {
+			throw new SessionMoveNotConfirmedError("this store takes no part in project moves of SQL sessions");
+		}
+		if (!(await confirmMove(profile, move.moveToken))) {
+			throw new SessionMoveNotConfirmedError("it is not this process's move in its publication phase");
+		}
+		this.#refuseMoveReads();
+		const plan = this.#movePlan(move);
+		const base: JournalWriteBase = { request: move.request, admit: () => performance.now() < deadline };
+		for (;;) {
+			try {
+				const answer = await this.#journal(plan.requestPath, base, (journal, outcome) =>
+					this.#fencedTransaction(
+						"moveTrees",
+						[],
+						transaction => this.#moveTreesWork(transaction, move, plan, base, deadline, outcome),
+						undefined,
+						undefined,
+						journal,
+					),
+				);
+				if (!answer) throw new Error("SqlSessionStorage: a project move's request ended with no answer");
+				return answer;
+			} catch (err) {
+				if (err instanceof FenceLockRefused && performance.now() < deadline) {
+					await Bun.sleep(NOWAIT_RETRY_MS);
+					continue;
+				}
+				if (
+					err instanceof FenceLockRefused ||
+					err instanceof JournalAdmissionRefused ||
+					err instanceof MoveDeadlinePassed ||
+					isMoveTimeout(err)
+				) {
+					throw new SessionMoveTooLargeError("deadline", deadlineMs, { cause: err });
+				}
+				throw err;
+			}
+		}
+	}
+
+	/** One attempt's statements of {@link moveTrees}, after the receipt gate; `outcome.result` is its receipt. */
+	async #moveTreesWork(
+		transaction: SqlSessionStorageTransaction,
+		move: SqlTreeMoveRequest,
+		plan: MovePlan,
+		base: JournalWriteBase,
+		deadline: number,
+		outcome: { result?: RequestResult },
+	): Promise<void> {
+		const mysql = this.#adapter === "mysql";
+		const postgres = this.#adapter === "postgres";
+		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
+		const clock = (): void => {
+			if (performance.now() >= deadline) throw new MoveDeadlinePassed();
+		};
+		clock();
+		let waitBefore: number | undefined;
+		if (postgres) {
+			await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
+			await transaction.unsafe(`SET LOCAL statement_timeout = ${left()}`);
+		} else if (mysql) {
+			const [row] = (await transaction.unsafe("SELECT @@SESSION.innodb_lock_wait_timeout AS wait")) as Array<{
+				wait?: unknown;
+			}>;
+			waitBefore = Number(row?.wait ?? 50);
+			await transaction.unsafe(`SET SESSION innodb_lock_wait_timeout = ${Math.max(1, Math.ceil(left() / 1000))}`);
+		}
+		try {
+			if (!mysql) await this.#checkAnchor(transaction, move.anchor);
+			await this.#moveFences(transaction, plan);
+			if (mysql) await this.#checkAnchor(transaction, move.anchor);
+			clock();
+			const present = await this.#moveFirstRead(transaction, move, plan, left());
+			clock();
+			const locked = await this.#lockMoveSources(transaction, move, plan, base, present);
+			const counted = await this.#keysAndBytes(
+				transaction,
+				plan.moving.map(key => key.from),
+			);
+			let bytes = 0;
+			for (const { from } of plan.moving) bytes += locked.get(from)?.revision.size ?? 0;
+			for (const edit of plan.edits.values()) bytes += edit.after.byteLength;
+			refuseOverBudget(
+				{
+					rows: 0,
+					keys: plan.moving.length + counted.parts + counted.refs.length + counted.ids.length,
+					bytes,
+					scan: 0,
+				},
+				plan.caps,
+			);
+			const splices = await this.#prepareSplices(transaction, plan, locked);
+			clock();
+			await this.#moveWrites(transaction, move, plan, locked, counted, splices);
+			clock();
+			outcome.result = { size: -1, count: plan.manifest.length, paths_sha256: deletePathsDigest(plan.manifest) };
+			if (postgres) await transaction.unsafe("SET LOCAL statement_timeout = 0");
+		} finally {
+			if (waitBefore !== undefined) {
+				await transaction.unsafe(`SET SESSION innodb_lock_wait_timeout = ${waitBefore}`).catch(() => undefined);
+			}
+		}
+	}
+
+	/**
+	 * The lease row of each frozen writer, under its holder, before the move's first consistent read: PostgreSQL
+	 * share-locks it within the move's `lock_timeout`; MySQL and MariaDB lock it exclusive without waiting, and a
+	 * refusal runs the whole transaction again ({@link FenceLockRefused}). A row that is not there, or is another
+	 * holder's, refuses the move ({@link SessionLeaseLostError}). SQLite has no lease rows: `BEGIN IMMEDIATE` keeps
+	 * every other writer out.
+	 */
+	async #moveFences(transaction: SqlSessionStorageTransaction, plan: MovePlan): Promise<void> {
+		const lease = this.#q.lease;
+		if (!lease || this.#gate !== "row") return;
+		for (const { sessionId, holder, key } of plan.fences) {
+			const values = { sid: sessionId, holder };
+			let rows: SqlSessionStorageResult;
+			try {
+				rows =
+					this.#adapter === "mysql"
+						? await run(transaction, this.#mysqlForms(lease).releaseLock, values)
+						: await run(transaction, lease.held, values);
+			} catch (err) {
+				if (this.#adapter === "mysql" && isLockTimeoutError(err)) throw new FenceLockRefused(err);
+				throw err;
+			}
+			if (rows.length === 0) throw new SessionLeaseLostError(key, sessionId);
+		}
+	}
+
+	/**
+	 * The move's first consistent read: each source there, each destination free (no row, parts, staging,
+	 * references, nor, where the store keeps them, an id row), each draft still unpublished, and each directory's
+	 * membership, read bucket by bucket in key order with one scan budget, equal to the frozen keys. Answers the
+	 * revision of each source and destination read.
+	 */
+	async #moveFirstRead(
+		transaction: SqlSessionStorageTransaction,
+		move: SqlTreeMoveRequest,
+		plan: MovePlan,
+		leftMs: number,
+	): Promise<Map<string, JournalRevision>> {
+		const drafts = move.drafts.map(draft => draft.from);
+		const present = await this.#revisionsIn(transaction, [...plan.sources, ...plan.destinations, ...drafts]);
+		for (const source of plan.sources) {
+			if (!present.has(source)) throw new SessionMoveChangedError(source, "it is gone");
+		}
+		for (const draft of drafts) {
+			if (present.has(draft)) throw new SessionMoveChangedError(draft, "the draft was published");
+		}
+		for (const destination of plan.destinations) {
+			if (present.has(destination)) throw new SessionMoveDestinationTakenError(destination, "a session row");
+			if ((await run(transaction, this.#q.hasParts, { path: destination })).length > 0) {
+				throw new SessionMoveDestinationTakenError(destination, "parts");
+			}
+			const low = this.#stagingPrefix(destination);
+			const range = { low, high: `${low}${"9".repeat(STAGING_EPOCH_DIGITS)}`, len: [...low].length };
+			if ((await run(transaction, this.#q.hasStaging, range)).length > 0) {
+				throw new SessionMoveDestinationTakenError(destination, "staged parts");
+			}
+			if (this.#ids && (await run(transaction, this.#q.idRowAt, { path: destination })).length > 0) {
+				throw new SessionMoveDestinationTakenError(destination, "an id row");
+			}
+		}
+		const [referenced] = await this.#refsOf(transaction, plan.destinations);
+		if (referenced) throw new SessionMoveDestinationTakenError(referenced.path, "blob references");
+		let remaining = plan.caps.scan;
+		let read = 0;
+		const buckets = [...move.buckets].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+		for (const bucket of buckets) {
+			const rows = (await run(
+				transaction,
+				this.#boundedRead(this.#q.moveRowsUnder(remaining + 1), leftMs),
+				directoryValues(bucket.from),
+			)) as MoveRow[];
+			read += rows.length;
+			if (rows.length > remaining) throw new SessionMoveTooLargeError("scan", plan.caps.scan, { read });
+			remaining -= rows.length;
+			const frozen = new Set(bucket.keys);
+			const found = new Set(rows.map(row => row.path));
+			const added = rows.find(row => !frozen.has(row.path));
+			if (added) throw new SessionMoveChangedError(added.path, "it was added under a moved directory");
+			const gone = bucket.keys.find(key => !found.has(key));
+			if (gone !== undefined) throw new SessionMoveChangedError(gone, "it is gone from a moved directory");
+		}
+		return present;
+	}
+
+	/**
+	 * A MySQL or MariaDB read bounded by the move's time left (MySQL's `MAX_EXECUTION_TIME` hint, MariaDB's
+	 * `SET STATEMENT max_statement_time`); PostgreSQL's `statement_timeout` bounds it already, and SQLite runs alone.
+	 */
+	#boundedRead(statement: Statement, leftMs: number): Statement {
+		if (this.#adapter !== "mysql" || !this.#mysqlLocks) return statement;
+		const ms = Math.max(1, Math.ceil(leftMs));
+		if (this.#mysqlLocks === "mariadb") {
+			return { ...statement, sql: `SET STATEMENT max_statement_time = ${(ms / 1000).toFixed(3)} FOR ${statement.sql}` };
+		}
+		return { ...statement, sql: statement.sql.replace(/^SELECT /, `SELECT /*+ MAX_EXECUTION_TIME(${ms}) */ `) };
+	}
+
+	/**
+	 * Lock each source by its key, in key order, only those the first read found (on MySQL and MariaDB a locking read
+	 * of a missing key would lock its gap); compare every key the request expects with its frozen revision, and each
+	 * source's host scope with this host's ({@link eligibleScope}).
+	 */
+	async #lockMoveSources(
+		transaction: SqlSessionStorageTransaction,
+		move: SqlTreeMoveRequest,
+		plan: MovePlan,
+		base: JournalWriteBase,
+		present: ReadonlyMap<string, JournalRevision>,
+	): Promise<Map<string, LockedMoveRow>> {
+		const locked = new Map<string, LockedMoveRow>();
+		for (const source of plan.sources) {
+			const [row] = (await run(transaction, this.#q.lockMoveRow, { path: source })) as Array<
+				RevisionRow & { scope?: string | null; content_len?: number | bigint | string }
+			>;
+			if (!row) throw new SessionMoveChangedError(source, "it is gone");
+			const revision = this.#revisionOf(source, row);
+			if (revision === "absent") throw new SessionMoveChangedError(source, "it is gone");
+			const scope = row.scope === null || row.scope === undefined ? null : String(row.scope);
+			if (!eligibleScope(scope, move.ownScope, move.assignScope)) throw new SessionMoveScopeError(source, scope);
+			locked.set(source, { revision, scope, contentLen: rowNumber(row.content_len ?? 0) });
+		}
+		// Every key the first read looked at and did not find is absent; a key it did not look at is locked here.
+		const looked = new Set([...plan.destinations, ...move.drafts.map(draft => draft.from)]);
+		for (const key of move.request.expect.keys()) {
+			const known = locked.get(key)?.revision ?? present.get(key) ?? (looked.has(key) ? "absent" : undefined);
+			await this.#expectRow(transaction, key, base, false, known);
+		}
+		return locked;
+	}
+
+	/**
+	 * Each header edit as the writes apply it: the stored bytes of its range (the row's own content and the parts that
+	 * hold the range) compared with the frozen `before`, then spliced ({@link spliceHeader}). Read at the key before
+	 * the move, written at the key after it.
+	 */
+	async #prepareSplices(
+		transaction: SqlSessionStorageTransaction,
+		plan: MovePlan,
+		locked: ReadonlyMap<string, LockedMoveRow>,
+	): Promise<MoveSplice[]> {
+		const splices: MoveSplice[] = [];
+		for (const edit of plan.edits.values()) {
+			const row = locked.get(edit.key);
+			if (!row) throw new SessionMoveChangedError(edit.key, "it is gone");
+			const spans = (
+				(await run(transaction, this.#q.partSpans, { path: edit.key })) as Array<{
+					start_offset: number | bigint | string;
+					len: number | bigint | string;
+				}>
+			).map(span => ({ offset: rowNumber(span.start_offset), len: rowNumber(span.len) }));
+			const touched = spans.filter(span => span.offset < edit.end && span.offset + span.len > edit.start);
+			const pieces: Array<{ offset: number; bytes: Uint8Array }> = [];
+			if (row.contentLen > 0) {
+				const [content] = (await run(transaction, this.#q.rowContent, { path: edit.key })) as Array<{
+					content: string | Uint8Array;
+				}>;
+				pieces.push({ offset: 0, bytes: storedBytes(content?.content ?? "") });
+			}
+			if (touched.length > 0) {
+				const first = touched[0].offset;
+				const last = touched[touched.length - 1].offset;
+				const rows = (await run(transaction, this.#q.partsBetween, {
+					path: edit.key,
+					from: first,
+					to: last + 1,
+				})) as Array<{ start_offset: number | bigint | string; content: string | Uint8Array }>;
+				for (const part of rows) pieces.push({ offset: rowNumber(part.start_offset), bytes: storedBytes(part.content) });
+			}
+			const runEnd = pieces.length > 0 ? pieces[pieces.length - 1].offset + pieces[pieces.length - 1].bytes.byteLength : 0;
+			const runStart = pieces[0]?.offset ?? 0;
+			if (pieces.length === 0 || runStart > edit.start || runEnd < edit.end) {
+				throw new SessionMoveChangedError(edit.key, "its header is not where the move read it");
+			}
+			const stored = Buffer.concat(pieces.map(piece => piece.bytes));
+			if (!stored.subarray(edit.start - runStart, edit.end - runStart).equals(Buffer.from(edit.before))) {
+				throw new SessionMoveChangedError(edit.key, "its header changed");
+			}
+			let spliced: Array<{ offset: number; bytes: Uint8Array }>;
+			try {
+				spliced = spliceHeader(pieces, edit.start, edit.end, edit.after, PART_BYTES);
+			} catch (err) {
+				throw new SessionMoveChangedError(edit.key, toError(err).message);
+			}
+			splices.push({
+				key: edit.key,
+				to: plan.target.get(edit.key) ?? edit.key,
+				replaced: touched.map(span => span.offset),
+				later: spans.filter(span => span.offset >= runEnd).map(span => span.offset),
+				pieces: spliced,
+				delta: Math.max(0, edit.after.byteLength - (edit.end - edit.start)),
+				scope: row.scope,
+			});
+		}
+		return splices;
+	}
+
+	/**
+	 * The move's writes, in the store's order: the sources' staging deleted; each key re-keyed with its parts (by key
+	 * on MySQL and MariaDB, where an update of a path's range locks the gaps it passes), a row with no host scope
+	 * given this host's; each header spliced at its key after the move (the parts it replaced deleted, later parts
+	 * shifted from the last, the new parts inserted, the row's size grown); the id rows moved by key; the references
+	 * moved by key, their blob rows share-locked first.
+	 */
+	async #moveWrites(
+		transaction: SqlSessionStorageTransaction,
+		move: SqlTreeMoveRequest,
+		plan: MovePlan,
+		locked: ReadonlyMap<string, LockedMoveRow>,
+		counted: { partsOf: Map<string, number>; refs: RefRow[]; ids: string[] },
+		splices: readonly MoveSplice[],
+	): Promise<void> {
+		const mysql = this.#adapter === "mysql";
+		for (const { from } of plan.moving) await this.#deleteStagingFrom(transaction, this.#stagingPrefix(from));
+		for (const { from, to } of plan.moving) {
+			this.#wrote(from);
+			this.#wrote(to);
+			const result = await run(transaction, this.#q.renameRow, {
+				src: from,
+				dst: to,
+				mtime: move.mtimeMs,
+				write_id: newWriteId(),
+			});
+			const moved = mysql ? result.affectedRows === 1 : result.length === 1;
+			if (!moved) throw new SessionMoveChangedError(from, "it is gone");
+			if ((counted.partsOf.get(from) ?? 0) > 0) {
+				if (mysql) {
+					const spans = (await run(transaction, this.#q.partSpans, { path: from })) as Array<{
+						start_offset: number | bigint | string;
+					}>;
+					for (const span of spans) {
+						await run(transaction, this.#q.renamePart, {
+							src: from,
+							dst: to,
+							offset: rowNumber(span.start_offset),
+						});
+					}
+				} else {
+					await run(transaction, this.#q.renameParts, { src: from, dst: to });
+				}
+			}
+			if (locked.get(from)?.scope === null) await this.#assignScope(transaction, to, move.ownScope);
+		}
+		for (const splice of splices) {
+			this.#wrote(splice.to);
+			for (const offset of splice.replaced) await run(transaction, this.#q.deletePart, { path: splice.to, offset });
+			if (splice.delta > 0) {
+				for (const offset of [...splice.later].sort((a, b) => b - a)) {
+					await run(transaction, this.#q.shiftPart, { path: splice.to, offset, delta: splice.delta });
+				}
+			}
+			for (const piece of splice.pieces) {
+				await run(transaction, this.#q.insertPart, {
+					path: splice.to,
+					offset: piece.offset,
+					content: Buffer.from(piece.bytes).toString("utf8"),
+					now: Date.now(),
+				});
+			}
+			await run(transaction, this.#q.spliceRow, {
+				path: splice.to,
+				delta: splice.delta,
+				mtime: move.mtimeMs,
+				write_id: newWriteId(),
+			});
+			if (splice.key === splice.to && splice.scope === null) {
+				await this.#assignScope(transaction, splice.to, move.ownScope);
+			}
+		}
+		if (this.#ids) {
+			const withIds = new Set(counted.ids);
+			for (const { from, to } of plan.moving) {
+				if (withIds.has(from)) await run(transaction, this.#q.ids.move, { src: from, dst: to });
+			}
+		}
+		if (counted.refs.length > 0) {
+			await this.#lockBlobRows(
+				transaction,
+				counted.refs.map(row => row.sha256),
+			);
+			for (const { path, sha256 } of counted.refs) {
+				await run(transaction, this.#q.deleteRef, { path, sha256 });
+				const to = plan.target.get(path);
+				if (to !== undefined) await this.#insertRefs(transaction, to, [sha256]);
+			}
+		}
+	}
+
+	/** Give `path`'s row this host's scope `scope`: a project move of a row older builds stored with none. */
+	async #assignScope(transaction: SqlSessionStorageTransaction, path: string, scope: string): Promise<void> {
+		const assign = this.#q.assignScope;
+		if (!assign) throw new Error("SqlSessionStorage: a project move gave a scope on a table without move_scope");
+		await run(transaction, assign, { path, scope });
 	}
 
 	/**

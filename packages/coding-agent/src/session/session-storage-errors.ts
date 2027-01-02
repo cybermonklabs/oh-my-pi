@@ -120,3 +120,113 @@ export class SessionDaemonUnavailableError extends Error {
 		this.name = "SessionDaemonUnavailableError";
 	}
 }
+
+/**
+ * A SQL store's re-key request for a project move named a move the daemon does not confirm as this process's move in
+ * its publication phase (begun by another process, not yet publishing, ended, or unknown): the store sent nothing.
+ */
+export class SessionMoveNotConfirmedError extends Error {
+	constructor(detail: string) {
+		super(`The omp daemon does not confirm this project move: ${detail}; nothing was sent`);
+		this.name = "SessionMoveNotConfirmedError";
+	}
+}
+
+/** A project move found data at a key it would give a session: the move changed nothing. */
+export class SessionMoveDestinationTakenError extends Error {
+	readonly path: string;
+
+	constructor(path: string, what: string) {
+		super(`Cannot move a session to ${path}: the store already holds ${what} there; nothing was moved`);
+		this.name = "SessionMoveDestinationTakenError";
+		this.path = path;
+	}
+}
+
+/** Which budget of a SQL project move a move would pass. */
+export type SessionMoveBudget = "rows" | "keys" | "bytes" | "scan" | "deadline";
+
+/**
+ * A SQL project move would pass one of its budgets (rows, keys, bytes, or the keys its membership reads may return),
+ * or its deadline: the move changed nothing. `read` is how many rows the move's membership reads returned in all.
+ */
+export class SessionMoveTooLargeError extends Error {
+	readonly budget: SessionMoveBudget;
+	readonly limit: number;
+	readonly read: number | undefined;
+
+	constructor(
+		budget: SessionMoveBudget,
+		limit: number,
+		options: { read?: number; needed?: number; cause?: unknown } = {},
+	) {
+		const needed = options.needed === undefined ? "" : ` (it needs ${options.needed})`;
+		const read = options.read === undefined ? "" : `; its membership reads returned ${options.read} rows`;
+		super(
+			budget === "deadline"
+				? `The SQL step of this project move did not finish within ${limit} ms; nothing was moved`
+				: `This project move passes the SQL ${budget} budget of ${limit}${needed}${read}; nothing was moved`,
+			options.cause === undefined ? undefined : { cause: options.cause },
+		);
+		this.name = "SessionMoveTooLargeError";
+		this.budget = budget;
+		this.limit = limit;
+		this.read = options.read;
+	}
+}
+
+/**
+ * The sessions a SQL project move froze are not as it found them (a key added or gone under a moved directory, a
+ * source gone, a header changed): the move changed nothing.
+ */
+export class SessionMoveChangedError extends Error {
+	readonly path: string;
+
+	constructor(path: string, detail: string) {
+		super(`${path} changed since this project move read it (${detail}); nothing was moved`);
+		this.name = "SessionMoveChangedError";
+		this.path = path;
+	}
+}
+
+/**
+ * A SQL project move met a row it may not move: another host's, or one older builds stored with no host scope while
+ * the move was not told to treat those as this host's. The move changed nothing.
+ */
+export class SessionMoveScopeError extends Error {
+	readonly path: string;
+	readonly scope: string | null;
+
+	constructor(path: string, scope: string | null) {
+		super(
+			scope === null
+				? `${path} has no host scope (an older omp stored it); nothing was moved`
+				: `${path} belongs to another host's sessions; nothing was moved`,
+		);
+		this.name = "SessionMoveScopeError";
+		this.path = path;
+		this.scope = scope;
+	}
+}
+
+/** A PostgreSQL session table without its path index cannot take part in project moves: the move sent nothing. */
+export class SessionMovePathIndexError extends Error {
+	readonly ddl: string;
+
+	constructor(ddl: string) {
+		super(`The session table has no index on path COLLATE "C", so it cannot move sessions; run: ${ddl}`);
+		this.name = "SessionMovePathIndexError";
+		this.ddl = ddl;
+	}
+}
+
+/**
+ * The store a project move's record names is not the one reached (another database, a missing relation, or an anchor
+ * request the move did not leave): the check changed nothing.
+ */
+export class SessionStoreMismatchError extends Error {
+	constructor(detail: string) {
+		super(`This is not the session store the project move wrote: ${detail}`);
+		this.name = "SessionStoreMismatchError";
+	}
+}

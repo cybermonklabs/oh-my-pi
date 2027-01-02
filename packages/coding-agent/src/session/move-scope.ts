@@ -93,6 +93,15 @@ export function ownScope(file: MoveScopeFile | undefined): string | undefined {
 	return file && file.host === os.hostname() ? file.scope : undefined;
 }
 
+/**
+ * Whether a project move may move or edit a session row whose host scope is `scope`: a row of this host's scope
+ * `own`, or a row older builds stored with no scope (`null`) when the caller attests that such rows are this host's
+ * (`attested`). The planner and the move's transaction decide by the same test.
+ */
+export function eligibleScope(scope: string | null, own: string, attested: boolean): boolean {
+	return scope === null ? attested : scope === own;
+}
+
 /** Write `file` whole, in place of the one at `target`: a temporary file, synced, then renamed over it. */
 async function replaceScopeFile(target: string, file: MoveScopeFile): Promise<void> {
 	const temporary = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
