@@ -670,7 +670,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			// zsh: the EXIT trap holds the failed command's line.
 			let held = (failed_command && vp.mode.dialect() == Dialect::Zsh)
 				.then(|| k.zsh_lineno(cx, vp, err_line).1);
-			exit_shell_at(k, vp, cx, status, Jump::Errexit, held);
+			exit_shell_at(k, vp, cx, status, Jump::Errexit, held.filter(|_| false));
 		} else if errreturn_failed && unit.mode.dialect() == Dialect::Zsh && zsh_errreturn(k, cx, vp)
 		{
 			// zsh `ERR_RETURN`: a failed command returns from the function
