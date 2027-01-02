@@ -20213,9 +20213,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const copy = { ...(record as CustomMessage), excludeFromContext: true, display: false };
 					entryIds.push(this.sessionManager.appendCustomMessage(copy));
 					stored.push(record);
-					// A sender that counts a message handled when its line ends (the Envoy plugin) hears it end here.
-					void this.#emitSessionEvent({ type: "message_start", message: copy }, { detachExtensions: true });
-					void this.#emitSessionEvent({ type: "message_end", message: copy }, { detachExtensions: true });
+					// A sender that counts a message handled when its line ends (the Envoy plugin) hears it end here. The
+					// extension queue delivers in order, one at a time, and keeps a failed notification from escaping.
+					for (const event of [
+						{ type: "message_start", message: copy },
+						{ type: "message_end", message: copy },
+					] satisfies AgentSessionEvent[]) {
+						this.#emit(event);
+						this.#queueExtensionEvent(event);
+					}
 				}
 				indexId = this.sessionManager.appendCustomEntry(QUEUED_INDEX_CUSTOM_TYPE, { entryIds });
 			} catch (error) {

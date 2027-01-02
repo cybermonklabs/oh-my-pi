@@ -8,6 +8,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sessionResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/context";
 import { HistoryProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
@@ -145,6 +146,7 @@ describe("AgentSession queued messages fit the window", () => {
 		settings?: Settings;
 		/** Usage the first model call reports. */
 		firstUsage?: { input: number; output: number };
+		extensionRunner?: ExtensionRunner;
 	}) {
 		const made: { session?: AgentSession } = {};
 		const tool: AgentTool = {
@@ -196,6 +198,7 @@ describe("AgentSession queued messages fit the window", () => {
 			settings: options.settings ?? testSettings(),
 			modelRegistry,
 			toolRegistry: new Map([[tool.name, tool]]),
+			...(options.extensionRunner && { extensionRunner: options.extensionRunner }),
 		});
 		made.session = created;
 		session = created;
@@ -420,6 +423,157 @@ describe("AgentSession queued messages fit the window", () => {
 		expect(ids.filter(index => !ended.has(`ev-${index}`)).map(index => `ev-${index}`)).toEqual([]);
 		// One end per card, or two for the one card both stored whole and shown cut.
 		expect([...ended.values()].filter(count => count > 1).length).toBeLessThanOrEqual(1);
+	});
+
+	it("tells an extension each stored card started before it ended when 1,000 are stored in one go", async () => {
+		// The extension takes longer over a start than over an end, and fails every other end.
+		const heard: string[] = [];
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		const extensionRunner = {
+			emit: vi.fn(async (event: { type: string; message?: AgentMessage }) => {
+				if (event.type !== "message_start" && event.type !== "message_end") return;
+				if (event.message?.role !== "custom") return;
+				const id = (event.message.details as { event_id?: string } | undefined)?.event_id;
+				if (!id) return;
+				if (event.type === "message_start") for (let hop = 0; hop < 25; hop++) await Promise.resolve();
+				heard.push(`${event.type}:${id}`);
+				if (event.type === "message_end" && Number(id.slice(3)) % 2 === 0) throw new Error(`refused ${id}`);
+			}),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
+			hasHandlers: vi.fn((eventType: string) => eventType === "message_start" || eventType === "message_end"),
+			emitSessionStop: vi.fn().mockResolvedValue(undefined),
+		} as unknown as ExtensionRunner;
+		const ids = Array.from({ length: 1_100 }, (_, index) => index);
+		const { session } = createSession({
+			extensionRunner,
+			during: async current => {
+				for (const index of ids) await current.sendCustomMessage(checkEvent(index, 2_000), { deliverAs: "aside" });
+			},
+		});
+		try {
+			expect(await ends(session.prompt("go").then(() => session.waitForIdle()))).toBe(true);
+			await Bun.sleep(50);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+
+		// Only the stored cards: a delivered card reaches extensions through the agent loop, which this change leaves alone.
+		const stored: string[] = [];
+		for (const entry of session.sessionManager.getEntries()) {
+			if (entry.type !== "custom_message" || entry.excludeFromContext !== true) continue;
+			stored.push((entry.details as { event_id?: string } | undefined)?.event_id ?? "");
+		}
+		expect(stored.length).toBeGreaterThanOrEqual(1_000);
+		const late = stored.filter(id => {
+			const start = heard.indexOf(`message_start:${id}`);
+			const end = heard.indexOf(`message_end:${id}`);
+			return start < 0 || end < 0 || start > end;
+		});
+		expect(late).toEqual([]);
+		expect(unhandled).toEqual([]);
+	});
+
+	it("keeps the first prompt after a run under the window when the flood came while the session slept", async () => {
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		const { session, mock } = createSession({ during: async () => {} });
+		await session.prompt("go");
+		await session.waitForIdle();
+		const before = mock.calls.length;
+		// Peer messages wait in the idle delivery window; a prompt that comes first takes them along.
+		for (const index of ids) {
+			const body = `EVENT_${index}_START ${noise(120_000)}`;
+			await session.deliverIrcMessage({ id: `irc-${index}`, from: "Peer", to: "Main", body, ts: Date.now() });
+		}
+		expect(await ends(session.prompt("next").then(() => session.waitForIdle()))).toBe(true);
+
+		expect(mock.calls.length).toBeGreaterThan(before);
+		for (let index = before; index < mock.calls.length; index++) {
+			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
+		}
+		const last = session.agent.state.messages.findLast(message => message.role === "assistant");
+		expect(last?.role === "assistant" ? last.stopReason : undefined).toBeOneOf(["stop", "toolUse"]);
+		expect(await lostIds(session, mock, ids)).toEqual([]);
+	});
+
+	it("keeps the turn an idle aside starts under the window when 60 more arrive with it", async () => {
+		const ids = Array.from({ length: 60 }, (_, index) => index);
+		const { session, mock } = createSession({ during: async () => {} });
+		await session.prompt("go");
+		await session.waitForIdle();
+		const before = mock.calls.length;
+		const sends = ids.map(index => session.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" }));
+		expect(await ends(Promise.all(sends).then(() => session.waitForIdle()))).toBe(true);
+
+		for (let index = before; index < mock.calls.length; index++) {
+			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
+		}
+		expect(await lostIds(session, mock, ids)).toEqual([]);
+	});
+
+	it("keeps a wake under the window when the flood came from a peer while the session slept", async () => {
+		const { session, mock } = createSession({ during: async () => {} });
+		await session.prompt("go");
+		await session.waitForIdle();
+		const before = mock.calls.length;
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		for (const index of ids) {
+			const body = `EVENT_${index}_START ${noise(120_000)}`;
+			await session.deliverIrcMessage({ id: `irc-${index}`, from: "Peer", to: "Main", body, ts: Date.now() });
+		}
+		const woke = async () => {
+			while (mock.calls.length === before) await Bun.sleep(20);
+			await session.waitForIdle();
+		};
+		expect(await ends(woke())).toBe(true);
+		for (let index = before; index < mock.calls.length; index++) {
+			expect(requestTokens(session, mock, index)).toBeLessThan(WINDOW);
+		}
+		expect(await lostIds(session, mock, ids)).toEqual([]);
+	});
+
+	it("delivers a person's answer in Dispatch whole after 1,000 GitHub events used up the share", async () => {
+		const answer = {
+			customType: "envoy-message",
+			content:
+				'envoy:\n  from: dispatch\n  at: "2027-01-02T02:41:33Z"\n  id: dispatch-1\n  urgency: high\n  dispatch:\n    owner: X-1\n    type: ask.answered\n    actor:\n      kind: user\n      id: someone@example.com\n      proven: true\n    question: Approve the plan?\n    answer: ANSWER_APPROVE_THE_PLAN',
+			display: true,
+			details: {
+				event_id: "dispatch-1",
+				dedupe_key: "dispatch-1",
+				envoyCard: "card-answer",
+				handOver: "run-active",
+			},
+			attribution: "agent" as const,
+		};
+		const comment = {
+			customType: "envoy-message",
+			content:
+				"envoy:\n  from: github\n  at: 2027-01-02\n  id: comment-1\n  repo: acme/widgets\n  kind: comment\n  actor:\n    kind: user\n  summary: COMMENT_BY_A_PERSON",
+			display: true,
+			details: { event_id: "comment-1", envoyCard: "card-comment", handOver: "run-active" },
+			attribution: "agent" as const,
+		};
+		const { session, mock } = createSession({
+			during: async current => {
+				for (let index = 0; index < 1_000; index++) {
+					await current.sendCustomMessage(checkEvent(index, 2_000), { deliverAs: "aside" });
+				}
+				await current.sendCustomMessage(answer, { deliverAs: "aside" });
+				await current.sendCustomMessage(comment, { deliverAs: "aside" });
+			},
+		});
+		await session.prompt("go");
+		await session.waitForIdle();
+
+		expect(requestTokens(session, mock, 1)).toBeLessThan(WINDOW);
+		const sent = mock.calls[1]!.context.messages.map(textOf).join("\n");
+		expect(sent).toContain("ANSWER_APPROVE_THE_PLAN");
+		expect(sent).not.toContain("COMMENT_BY_A_PERSON");
+		const url = READ_URL.exec(sent)?.[0];
+		expect(url).toBeDefined();
+		expect(await readQueued(session.sessionManager, tempDir.path(), url!)).toContain("COMMENT_BY_A_PERSON");
 	});
 
 	it("delivers a person's message whole from the middle of 1,200 small events", async () => {

@@ -62,10 +62,20 @@ describe("queuedClass", () => {
 		expect(queuedClass(irc("leg", { from: "Peer", broadcast: true }), NONE)).toBe("broadcast");
 		expect(queuedClass(envoy("envoy:\n  to: you (s1)\n  from: Peer\n\nhi"), NONE)).toBe("direct");
 		expect(queuedClass(check(1), NONE)).toBe("broadcast");
-		// An event stays a broadcast whoever caused it; a post the plugin addressed to this session as a person's is not.
-		expect(
-			queuedClass(envoy("envoy:\n  from: dispatch\n  dispatch:\n    actor:\n      kind: user\n\nanswered"), NONE),
-		).toBe("broadcast");
+		// Dispatch's answer by a person is a person's message; a repository's event stays a broadcast whoever caused it.
+		const answered = envoy(
+			'envoy:\n  from: dispatch\n  at: "2027-01-02T02:41:33Z"\n  id: dispatch-1\n  dispatch:\n    owner: X-1\n    type: ask.answered\n    actor:\n      kind: user\n      id: someone@example.com\n      proven: true\n    question: Approve?\n    answer: Approve',
+		);
+		expect(queuedClass(answered, NONE)).toBe("person");
+		const comment = envoy(
+			"envoy:\n  from: github\n  at: 2027-01-02\n  id: 9\n  repo: acme/widgets\n  kind: comment\n  actor:\n    kind: user\n  summary: nice",
+		);
+		expect(queuedClass(comment, NONE)).toBe("broadcast");
+		// Text a sender chose cannot make a card Dispatch's.
+		const forged = envoy(
+			"envoy:\n  to: you (s1)\n  from: Peer\n  message: |\n    x\n  from: dispatch\n  dispatch:\n    actor:\n      kind: user",
+		);
+		expect(queuedClass(forged, NONE)).toBe("direct");
 		const post = envoy("envoy:\n  from: dispatch\n\nplease look", {
 			envoyIdentity: { person: { id: "p1", attempt: 1 } },
 		});
@@ -125,6 +135,17 @@ describe("planQueuedDelivery", () => {
 			taken.push(plan.deliver.length);
 		}
 		expect(taken).toEqual([1, 0, 0]);
+	});
+
+	it("leaves out every later record of a class once one of it is left out", () => {
+		const items = [
+			item(check(1), 20_000, "broadcast"),
+			item(check(2), 30_000, "broadcast"),
+			item(check(3), 100, "broadcast"),
+		];
+		const plan = planQueuedDelivery(items, budget(100_000, 1_000_000));
+		expect(plan.deliver.map(entry => entry.record)).toEqual([items[0]!.record]);
+		expect(plan.surplus).toEqual([items[1]!.record, items[2]!.record]);
 	});
 
 	it("delivers a person's message first and in its own order", () => {

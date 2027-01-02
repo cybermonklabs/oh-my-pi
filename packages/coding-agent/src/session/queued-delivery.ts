@@ -84,6 +84,16 @@ export function queuedImageCount(record: AgentMessage): number {
 	return Array.isArray(content) ? content.filter(part => isRecord(part) && part.type === "image").length : 0;
 }
 
+/**
+ * The lines the Envoy plugin writes at the top of a card, before the text a sender chose (its `message`, `summary`,
+ * `question` or `answer`, each of which may run over lines).
+ */
+function envoyHeader(text: string): string {
+	const head = text.slice(0, 2_000);
+	const body = /^ +(?:message|summary|question|answer|body|text):/m.exec(head);
+	return body ? head.slice(0, body.index) : head;
+}
+
 /** The value of `key:` among the first lines of an Envoy card, or undefined. */
 function envoyField(head: string, key: string): string | undefined {
 	const match = new RegExp(`^\\s+${key}: ?"?([^"\\n]*)"?$`, "m").exec(head);
@@ -103,9 +113,18 @@ export function queuedClass(record: AgentMessage, keep: ReadonlySet<AgentMessage
 		// A person's post the plugin addressed to this session. Who caused a repository's or a topic's event does not
 		// make it a person's message: its text is anyone's, and a busy repository would bring the flood back.
 		if (isRecord(details?.envoyIdentity) && isRecord(details.envoyIdentity.person)) return "person";
-		const head = queuedText(record).slice(0, 800);
-		if (/^envoy:\n\s+to: you\b/.test(head)) return "direct";
-		return envoyField(head, "from") ? "broadcast" : "direct";
+		const head = envoyHeader(queuedText(record));
+		if (/^envoy:\n {2}to: you\b/.test(head)) return "direct";
+		// A person's answer in Dispatch (an ask answered) is what a session may wait hours for: never a digest's. The
+		// source is the card's own `from:` line and the actor its `dispatch:` block, both written by the plugin; only
+		// Dispatch publishes as `dispatch`, and it proves the actor.
+		if (
+			/^ {2}from: "?dispatch"?$/m.test(head) &&
+			/^ {2}dispatch:\n(?: {4}\S.*\n)*? {4}actor:\n {6}kind: user$/m.test(head)
+		) {
+			return "person";
+		}
+		return /^ {2}from: /m.test(head) ? "broadcast" : "direct";
 	}
 	return "direct";
 }
@@ -173,6 +192,8 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 	for (const item of items) {
 		if (item.klass === "person") left -= item.tokens;
 	}
+	// Order holds within a class: once one record of it is left out, every later one is too.
+	const closed = new Set<QueuedClass>();
 	for (const { record, tokens, klass, whole } of items) {
 		if (klass === "person") {
 			if (!whole && tokens > windowRoom && windowRoom >= QUEUED_MIN_SHOWN_TOKENS) {
@@ -184,7 +205,7 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 			continue;
 		}
 		const broadcast = klass === "broadcast";
-		const allowance = broadcast ? Math.min(left, broadcastLeft) : left;
+		const allowance = closed.has(klass) ? 0 : broadcast ? Math.min(left, broadcastLeft) : left;
 		const into = broadcast ? later : first;
 		if (tokens <= allowance) {
 			into.push({ record });
@@ -193,6 +214,7 @@ export function planQueuedDelivery(items: readonly QueuedItem[], budget: QueuedB
 			continue;
 		}
 		surplus.push(record);
+		closed.add(klass);
 		// One record larger than the whole room shows its beginning, as much as its class may still take.
 		if (!whole && tokens > room && allowance >= QUEUED_MIN_SHOWN_TOKENS) {
 			into.push({ record, cutTo: allowance });
