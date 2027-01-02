@@ -1855,7 +1855,7 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
  */
 export function cursorMcpResourceAdapter(manager: MCPManagerApi): CursorMcpResourceAdapter {
 	return {
-		serverNames: async () => (await manager.getResourceCatalogsAsync()).map(catalog => catalog.name),
+		serverNames: async () => manager.getConnectedServers(),
 		getServerResources: async name => {
 			// The manager registers a server's tools before its background
 			// resource load finishes, so a frame arriving in that window
