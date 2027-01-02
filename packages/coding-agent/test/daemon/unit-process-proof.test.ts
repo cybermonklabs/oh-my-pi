@@ -2,10 +2,12 @@
  * The daemon signals a unit's process only with proof that the pid still names the process the unit started: the pid
  * and the start mark recorded with it. A pid whose start could not be read when it was launched (no free descriptor)
  * proves nothing, and neither does a pid the daemon cannot read now: such a process is neither signalled nor reported
- * as exited.
+ * as exited. A unit row whose write failed (a full disk) is written again once the store takes writes, so a restarted
+ * daemon does not read a stale row.
  *
- * A missing descriptor is injected as the natives report it (`Process.fromPid` cannot pin any process). A process of
- * the test's own (`sleep`, in its own session) stands for an unrelated process that took a unit's pid.
+ * A missing descriptor is injected as the natives report it (`Process.fromPid` cannot pin any process), and a full disk
+ * as a store write that throws. A process of the test's own (`sleep`, in its own session) stands for an unrelated
+ * process that took a unit's pid.
  */
 import { afterEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -88,6 +90,23 @@ function noDescriptor() {
 	const spy = spyOn(Process, "fromPid").mockReturnValue(null);
 	cleanups.push(() => spy.mockRestore());
 	return spy;
+}
+
+/** SQLite's answer on a full disk, for every unit write that `fails` picks, until `heal`. */
+function fullDisk(store: DaemonStore, fails: (unit: StoredUnit) => boolean = () => true) {
+	let full = true;
+	const save = store.saveUnit.bind(store);
+	const spy = spyOn(store, "saveUnit").mockImplementation(unit => {
+		if (full && fails(unit)) throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+		save(unit);
+	});
+	cleanups.push(() => spy.mockRestore());
+	return {
+		spy,
+		heal() {
+			full = false;
+		},
+	};
 }
 
 function stored(store: DaemonStore): StoredUnit | undefined {
@@ -253,6 +272,71 @@ it("keeps a re-adopted detached service running while no descriptor is free, and
 		during: "running",
 		pids: first.unit.pids,
 		created: false,
+		first: ProcessStatus.Running,
+	});
+}, 60_000);
+
+it("writes a service's exit once the store takes writes again, without a busy retry while it refuses them", async () => {
+	const dir = scratch();
+	const { table, store } = await startTable(dir);
+	const first = await openSleeper(table, dir, { hold: "persist" });
+	const disk = fullDisk(store);
+	first.ref.signal(9);
+	const exited = await settled(
+		() => listed(table).state,
+		state => state === "failed" || state === "exited",
+		5_000,
+	);
+	const whileFull = stored(store)?.snapshot.state;
+	// Negative contract: the store is not retried in a busy loop. The retries run on the daemon's real timers and no
+	// event marks their absence, so the attempts are counted over a real wait.
+	await Bun.sleep(2_000);
+	const attemptsWhileFull = disk.spy.mock.calls.length;
+	disk.heal();
+	const row = await settled(
+		() => stored(store),
+		unit => unit?.snapshot.state !== "running",
+		10_000,
+	);
+	expect({
+		exited,
+		whileFull,
+		busy: attemptsWhileFull > 10,
+		state: row?.snapshot.state,
+		exitCode: row?.snapshot.exitCode,
+		pid: row?.pid,
+	}).toEqual({ exited: "failed", whileFull: "running", busy: false, state: "failed", exitCode: 137, pid: undefined });
+}, 60_000);
+
+it("writes a detached service's pid once the store takes writes again, so a restarted daemon keeps it", async () => {
+	const dir = scratch();
+	const previous = await startTable(dir);
+	// The write that records the launched process fails.
+	const disk = fullDisk(previous.store, unit => unit.pid !== undefined);
+	const first = await openSleeper(previous.table, dir, { hold: "detached" });
+	const whileFull = stored(previous.store);
+	disk.heal();
+	const row = await settled(
+		() => stored(previous.store),
+		unit => unit?.pid !== undefined,
+		10_000,
+	);
+	if (!row) throw new Error(`${KEY} was not stored`);
+	const successor = await startTable(dir, [row]);
+	const restored = listed(successor.table);
+	expect({
+		whileFull: whileFull?.pid,
+		pid: row.pid,
+		marked: row.pidStartedAt !== undefined,
+		restored: restored.state,
+		pids: restored.pids,
+		first: first.ref.status(),
+	}).toEqual({
+		whileFull: undefined,
+		pid: first.unit.pids[0],
+		marked: true,
+		restored: "running",
+		pids: first.unit.pids,
 		first: ProcessStatus.Running,
 	});
 }, 60_000);

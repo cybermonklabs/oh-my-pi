@@ -67,6 +67,9 @@ const MAX_TERMINAL_UNITS_PER_SCOPE = 10;
 const DETACHED_POLL_MS = 250;
 /** How often an unleased unit that reports in-flight work is re-checked for idleness. */
 const BUSY_RECHECK_MS = 1_000;
+/** First wait before rows the store refused are written again; it doubles while the store keeps refusing them. */
+const PERSIST_RETRY_BASE_MS = 1_000;
+const PERSIST_RETRY_MAX_MS = 30_000;
 /** Store meta key: fds the previous image kept across its re-exec, claimed by restored units or closed. */
 const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
@@ -533,6 +536,10 @@ export class UnitTable {
 	readonly #moduleChildren = new Set<ManagedChild>();
 	/** Fds the previous image kept across the re-exec that no unit has claimed yet. */
 	readonly #inheritedFds = new Set<number>();
+	/** Units whose row the store refused (a full or read-only disk); each is written again later. */
+	readonly #owedWrites = new Set<UnitEntry>();
+	#owedRetry: NodeJS.Timeout | undefined;
+	#owedRetryMs = PERSIST_RETRY_BASE_MS;
 	#holdIdleUntil = 0;
 	#shuttingDown = false;
 
@@ -1198,6 +1205,8 @@ export class UnitTable {
 			const state = child.state();
 			keep.add(state.stdin).add(state.stdout).add(state.stderr);
 		}
+		// The next image reads the store: rows it refused before get one more write.
+		this.#writeOwed();
 		const fds = Array.from(keep);
 		this.#store.setMeta(INHERITED_FDS_META, JSON.stringify(fds));
 		return fds;
@@ -1268,6 +1277,10 @@ export class UnitTable {
 			clearTimeout(runtime?.restartTimer);
 			await runtime?.log?.close();
 		}
+		// The next daemon reads the store: rows it refused before get one more write.
+		this.#writeOwed();
+		clearTimeout(this.#owedRetry);
+		this.#owedRetry = undefined;
 		await this.#disposeModules();
 	}
 
@@ -2881,9 +2894,26 @@ export class UnitTable {
 		}
 	}
 
+	/** Write the unit's row. A row the store refuses is owed: written with the next row it takes, or by a retry. */
 	#persist(entry: UnitEntry): void {
 		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) return;
+		if (this.#write(entry)) this.#writeOwed();
+	}
+
+	/** Write every owed row; stops at the first the store refuses again, which schedules the next try. */
+	#writeOwed(): void {
+		for (const entry of this.#owedWrites) {
+			if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) {
+				this.#owedWrites.delete(entry);
+			} else if (!this.#write(entry)) return;
+		}
+		this.#owedRetryMs = PERSIST_RETRY_BASE_MS;
+	}
+
+	/** One row write; false when the store refused it (a full or read-only disk), and the row is then owed. */
+	#write(entry: UnitEntry): boolean {
 		const snapshot = entry.snapshot;
+		this.#owedWrites.delete(entry);
 		try {
 			this.#store.saveUnit({
 				id: snapshot.id,
@@ -2903,8 +2933,27 @@ export class UnitTable {
 				completion: entry.completion,
 				pendingCompletions: entry.pendingCompletions,
 			});
+			return true;
 		} catch (error) {
-			logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
+			logger.warn("Failed to persist daemon unit; it is written again later", {
+				id: snapshot.id,
+				error: errorMessage(error),
+			});
+			this.#owedWrites.add(entry);
+			this.#retryOwedWrites();
+			return false;
 		}
+	}
+
+	/** Try the owed rows again after a wait that doubles while the store keeps refusing them. */
+	#retryOwedWrites(): void {
+		if (this.#owedRetry || this.#shuttingDown) return;
+		const delay = this.#owedRetryMs;
+		this.#owedRetryMs = Math.min(delay * 2, PERSIST_RETRY_MAX_MS);
+		this.#owedRetry = setTimeout(() => {
+			this.#owedRetry = undefined;
+			this.#writeOwed();
+		}, delay);
+		this.#owedRetry.unref();
 	}
 }
