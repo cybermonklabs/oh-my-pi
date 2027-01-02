@@ -24326,6 +24326,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// The session does not count as disposed yet: a refusal still says the job finished while it was closing.
 			if (!this.#keepResultsAtDispose(message, undefined, undefined, true)) continue;
+			this.#recordWithoutTurn([{ ...message }]);
 			if (this.#keptUnconfirmed.get(message)?.flushConfirms) this.#heldResults.push(message);
 		}
 	}
