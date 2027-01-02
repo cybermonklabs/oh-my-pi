@@ -2651,6 +2651,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fullContextPauseHeld = false;
 	/** An automatic continue that the hold turned away; the hold's end starts one turn for it. */
 	#fullContextWakeOwed = false;
+	/**
+	 * Messages that asked for a turn while the hold stood, with what to call when they get none: they wait in the aside
+	 * queue for its end ({@link #keepFullContextHeldTurns}).
+	 */
+	readonly #fullContextHeldTurns = new WeakMap<AgentMessage, (() => void) | undefined>();
 	/** Compaction notices of a turn that may be a repeat dead end, shown only if it is not one. */
 	#heldCompactionNotices: { level: "info" | "warning" | "error"; message: string }[] | undefined;
 	readonly #fullContextHoldListeners = new Set<(active: boolean) => void>();
@@ -7485,6 +7490,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (!pending) this.#irc.restorePending(queues);
 		return kept;
+	}
+
+	/**
+	 * A message that asked for a turn while a full-context wait stood waits in the aside queue for the wait's end. A
+	 * transition that leaves the conversation before that end writes it into that conversation, with no turn, and tells
+	 * its sender that it got none. They leave `pending`, the queues a switch took, or else the queues themselves.
+	 */
+	#keepFullContextHeldTurns(pending?: IrcPendingSnapshot): void {
+		const held = (record: AgentMessage): boolean => this.#fullContextHeldTurns.has(record);
+		const records: AgentMessage[] = [];
+		if (pending) {
+			for (const queue of [pending.asides, pending.deferredWakes, pending.idleWakes]) {
+				records.push(...queue.filter(held));
+				queue.splice(0, queue.length, ...queue.filter(record => !held(record)));
+			}
+		} else {
+			records.push(...this.#irc.withdrawAsides(held), ...this.#irc.withdrawIdleWakes(held));
+		}
+		if (records.length === 0) return;
+		const drops = records.map(record => this.#fullContextHeldTurns.get(record));
+		for (const record of records) this.#fullContextHeldTurns.delete(record);
+		this.#recordWithoutTurn(records);
+		for (const drop of drops) drop?.();
 	}
 
 	/**
@@ -13509,6 +13537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#settleBeforeLeaving();
 		this.#keepWaitingWakeResults();
 		this.#keepIrcResults();
+		this.#keepFullContextHeldTurns();
 		this.#keepQueuedResults();
 		// One whose format step started during that wait is kept without its artifact, as at a close's deadline.
 		this.#keepResultsStillFormatting();
@@ -19421,7 +19450,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// hold's end gives them one turn (see {@link #onFullContextHoldEnd}), as a run that started meanwhile would.
 		if (this.#fullContextHold.active) {
 			inputAdmission?.finish();
-			if (turnRequested) this.#turnRequestingAsides.add(message);
+			if (turnRequested) {
+				this.#turnRequestingAsides.add(message);
+				this.#fullContextHeldTurns.set(message, options?.onDropped);
+			}
 			this.#irc.queueAside([message]);
 			return false;
 		}
@@ -21546,6 +21578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A completed result that a wake turn or the IRC queue holds stays in this conversation, with no turn.
 			this.#keepWaitingWakeResults();
 			this.#keepIrcResults();
+			this.#keepFullContextHeldTurns();
 			this.#sessionGeneration = ++this.#sessionGenerationSequence;
 			this.#fullContextHold.release("session");
 			this.#settleDiscardedIrcRecords(this.#irc.clearPending());
@@ -22025,6 +22058,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const formattingKept = await this.#settleBeforeLeaving();
 			const wakeKept = this.#keepWaitingWakeResults();
 			const ircKept = this.#keepIrcResults();
+			this.#keepFullContextHeldTurns();
 			const queuedKept = this.#keepQueuedResults();
 			// One whose format step started during that wait is kept without its artifact, as at a close's deadline.
 			const lateKept = this.#keepResultsStillFormatting();
@@ -25342,6 +25376,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionGeneration = this.#sessionGeneration;
 		const openedGeneration = ++this.#sessionGenerationSequence;
 		this.#sessionGeneration = openedGeneration;
+		// A wait for the conversation left behind does not hold the one opened; its owed turn starts in neither.
+		this.#fullContextHold.release("session");
 		// A reload that a hook below starts and does not wait for can carry this one's session on.
 		using reload = switchingToDifferentSession
 			? undefined
@@ -25382,6 +25418,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// hold; the switch has moved the generation already.
 				const wakeKept = this.#keepWaitingWakeResults(previousSessionGeneration);
 				const ircKept = this.#keepIrcResults(previousIrcPending);
+				this.#keepFullContextHeldTurns(previousIrcPending);
 				keptForTurn = this.#keepQueuedResults() || formattingKept || wakeKept || ircKept;
 				previousAgentMessages = [...this.agent.state.messages];
 			}
@@ -25975,6 +26012,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
+		// A wait for the conversation left behind does not hold the branch; its owed turn starts in neither.
+		this.#fullContextHold.release("session");
 
 		// A branch that copies this session's spills holds bash artifact writes until its background
 		// copy is done, so no spill lands in the source mid-copy and arrives half-written.
@@ -26257,6 +26296,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					throw new SessionBusyError("branch /btw");
 				}
 				this.#promptGeneration++;
+				// A wait for the conversation left behind does not hold the branch; its owed turn starts in neither.
+				this.#fullContextHold.release("session");
 				const left = this.#leftOutput();
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });

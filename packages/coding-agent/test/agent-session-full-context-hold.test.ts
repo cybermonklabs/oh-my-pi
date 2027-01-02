@@ -1,4 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -11,6 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as fullContextHold from "@oh-my-pi/pi-coding-agent/session/full-context-hold";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const OVERFLOW_ERROR = "prompt is too long: 250000 tokens > 200000 maximum";
 const HOLD_FRAGMENT = "Automatic turns wait";
@@ -429,6 +432,124 @@ describe("AgentSession waits after repeated full-context dead ends", () => {
 			await scheduler.wait(FIRST_WAIT_MS * 2);
 			expect(requests.count()).toBe(before);
 		});
+	});
+
+	describe("a move to another conversation ends the wait there at once", () => {
+		let home: TempDir | undefined;
+
+		afterEach(() => {
+			home?.removeSync();
+			home = undefined;
+		});
+
+		/** The session in memory, waiting after two dead ends. */
+		async function holdInMemory(): Promise<ReturnType<typeof spyRequests>> {
+			const requests = spyRequests();
+			await endTurn(overflow());
+			await endTurn(overflow());
+			expect(session.fullContextHoldActive).toBe(true);
+			return requests;
+		}
+
+		/** The session on disk, as a switch and the file reads need, waiting after two dead ends. */
+		async function holdOnDisk(): Promise<ReturnType<typeof spyRequests>> {
+			await session.dispose();
+			home = TempDir.createSync("pi-full-context-hold-");
+			sessionManager = SessionManager.create(home.path(), home.path());
+			sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+			session = createTestSession(sessionManager);
+			const requests = spyRequests();
+			await endTurn(overflow());
+			await endTurn(overflow());
+			expect(session.fullContextHoldActive).toBe(true);
+			return requests;
+		}
+
+		/** A conversation of six messages on the same model, with no compaction: nothing in it helps the old one. */
+		async function otherConversation(): Promise<string> {
+			const other = SessionManager.create(home!.path(), home!.path());
+			for (let i = 0; i < 6; i++) {
+				if (i % 2 === 0) other.appendMessage({ role: "user", content: `other ${i}`, timestamp: Date.now() });
+				else other.appendMessage(assistant({ content: [{ type: "text", text: `reply ${i}` }] }));
+			}
+			await other.flush();
+			const file = other.getSessionFile()!;
+			await other.close();
+			return file;
+		}
+
+		/** In the conversation opened, a message that asks for a turn starts one at once, and no other turn follows. */
+		async function expectTurnsAtOnce(requests: ReturnType<typeof spyRequests>): Promise<void> {
+			expect(session.fullContextHoldActive).toBe(false);
+			const before = requests.count();
+			const started = await session.sendCustomMessage(
+				{ customType: "test-ping", content: "PING", display: false },
+				{ triggerTurn: true },
+			);
+			expect(started).toBe(true);
+			expect(requests.count()).toBe(before + 1);
+			await scheduler.wait(FIRST_WAIT_MS * 2);
+			await session.waitForIdle();
+			expect(requests.count()).toBe(before + 1);
+		}
+
+		it("a switch to another conversation", async () => {
+			const requests = await holdOnDisk();
+			const file = await otherConversation();
+			expect(await session.switchSession(file, { keepCwd: true })).toBe(true);
+			expect(session.sessionManager.getSessionFile()).toBe(file);
+			await expectTurnsAtOnce(requests);
+		});
+
+		it("a fork", async () => {
+			const requests = await holdInMemory();
+			const first = session.sessionManager.getEntries().find(entry => entry.type === "message")!.id;
+			expect(await session.fork(first)).toBe(true);
+			await expectTurnsAtOnce(requests);
+		});
+
+		it("a branch", async () => {
+			const requests = await holdInMemory();
+			const first = session.sessionManager.getEntries().find(entry => entry.type === "message")!.id;
+			await session.branch(first);
+			await expectTurnsAtOnce(requests);
+		});
+
+		for (const [name, leave] of [
+			["/new", () => session.newSession()],
+			["/clear", () => session.resetSessionContext()],
+		] as const) {
+			it(`${name} writes a message that asked for a turn into the conversation left, and tells its sender`, async () => {
+				const requests = await holdOnDisk();
+				const oldFile = session.sessionManager.getSessionFile()!;
+				let dropped = 0;
+				const started = await session.sendCustomMessage(
+					{ customType: "test-card", content: "HELD_CARD", display: false },
+					{ triggerTurn: true, onDropped: () => dropped++ },
+				);
+				expect(started).toBe(false);
+				const before = requests.count();
+
+				await leave();
+				await scheduler.wait(FIRST_WAIT_MS * 2);
+				await session.waitForIdle();
+				await session.sessionManager.flush();
+
+				expect(dropped).toBe(1);
+				expect(requests.count()).toBe(before);
+				const inFile = (file: string) => fs.readFileSync(file, "utf8").split("HELD_CARD").length - 1;
+				expect(inFile(oldFile)).toBe(1);
+				const others = fs
+					.readdirSync(home!.path())
+					.filter(file => file.endsWith(".jsonl") && path.join(home!.path(), file) !== oldFile);
+				expect(others.map(file => inFile(path.join(home!.path(), file)))).toEqual(others.map(() => 0));
+				if (name === "/new") {
+					expect(session.agent.state.messages.some(message => JSON.stringify(message).includes("HELD_CARD"))).toBe(
+						false,
+					);
+				}
+			});
+		}
 	});
 
 	it("a manual /compact that fails in this state does not end the wait, so the notice does not name it", async () => {
