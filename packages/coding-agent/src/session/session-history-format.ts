@@ -8,7 +8,7 @@
  * result pairs collapsed to single lines, thinking elided, custom messages
  * as one-liners. No system prompt, no tool catalog, no config sections.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, toProviderReplayMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { countNewlines, escapeXmlText, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -599,6 +599,10 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 		resultsByCallId = local;
 	}
 	const consumed = opts?.consumedToolCallIds ?? new Set<string>();
+	// A model reads a result as the session's own requests send it (`toProviderReplayMessage`): the placeholder of a
+	// call whose turn a provider error ended, a refusal perhaps, does not quote that error into another model's request.
+	const shown = (result: ToolResultMessage | undefined): ToolResultMessage | undefined =>
+		result && audience === "model" ? (toProviderReplayMessage(result) as ToolResultMessage) : result;
 	// In watched mode, consecutive same-role messages collapse under one label
 	// (the watched agent emits one assistant message per tool call, so otherwise
 	// every call repeats `**agent**:`). Cleared whenever a
@@ -645,7 +649,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 					if (block.type === "text") {
 						if (block.text.trim()) body.push(block.text);
 					} else if (block.type === "toolCall") {
-						const result = resultsByCallId.get(block.id);
+						const result = shown(resultsByCallId.get(block.id));
 						if (result) consumed.add(block.id);
 						body.push(
 							toolCallLine(
@@ -684,7 +688,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 					toolCallLine(
 						msg.toolName,
 						undefined,
-						msg,
+						shown(msg),
 						opts?.includeToolIntent,
 						opts?.expandEditDiffs,
 						opts?.expandToolIO,
