@@ -1927,7 +1927,7 @@ impl Vproc {
 	pub fn holds_trap(&self, sig: crate::bash::signal::Signal) -> bool {
 		let zsh = self.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		// A wait for a forked child: a job's process, an external, a `$( )`.
-		let forks = !(zsh && sig == crate::bash::signal::Signal::Chld);
+		let forks = !(zsh && sig == crate::bash::signal::Signal::Chld) || zsh;
 		let comsub = forks && !zsh;
 		self
 			.frames
