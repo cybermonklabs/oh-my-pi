@@ -4819,6 +4819,11 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 			this.#trackPromise(answer.then(() => undefined)).catch(() => {});
 			return answer;
 		}
+		const at = line.indexOf("\n") + 1;
+		if (at > 0 && at < line.length) {
+			void this.append(line.slice(0, at)).catch(() => undefined);
+			return this.append(line.slice(at), options);
+		}
 		const append = this.#storage._appendForWriter(this.#path, line);
 		const { settled, handle } = this.#storage._queueAppend(
 			this.#path,
