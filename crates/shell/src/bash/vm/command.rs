@@ -5071,7 +5071,7 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	if let Some(z) = vp.zsh.as_deref_mut()
 		&& let Some(called) = z.trace_closed
 	{
-		z.trace_closed = (!called).then_some(true);
+		z.trace_closed = Some(true).filter(|_| !called);
 	}
 	// zsh's function wrappers (zsh/zprof, zsh/example): nothing unless their
 	// module is loaded.
