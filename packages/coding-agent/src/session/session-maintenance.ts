@@ -2444,11 +2444,15 @@ export class SessionMaintenance {
 						excludeEncryptedReasoning: true,
 					});
 					const reductionBaseline = this.#projectPreSnapcompactContextTokens(preparation);
-					if (projectedForReduction >= reductionBaseline) {
+					// The local count can price text well above the provider's bill, so an archive that is smaller
+					// by that count alone can still grow the context.
+					const billed = this.#billedContextTokens();
+					if (projectedForReduction >= reductionBaseline || (billed !== undefined && projected >= billed)) {
 						logger.warn("Snapcompact projection would not reduce context", {
 							model: this.#model?.id,
 							projected: projectedForReduction,
 							reductionBaseline,
+							billed,
 						});
 						throw snapcompactFailure("snapcompact would not reduce context");
 					}
@@ -4178,6 +4182,18 @@ export class SessionMaintenance {
 		tokens += this.#tokenizer.countMessages(preparation.turnPrefixMessages, opts);
 		tokens += this.#tokenizer.countMessages(preparation.recentMessages, opts);
 		return tokens;
+	}
+
+	/**
+	 * The live context as the provider billed it, plus the local count of what came after that bill. `undefined`
+	 * when no reply to a request of this session carries one (an imported session), or when an extension can
+	 * rewrite a request: that bill prices another context than the stored one (#10023).
+	 */
+	#billedContextTokens(): number | undefined {
+		const runner = this.#host.extensionRunner;
+		if (runner?.hasHandlers("context") || runner?.hasHandlers("before_provider_request")) return undefined;
+		const breakdown = this.#host.getContextBreakdown();
+		return breakdown?.anchor?.contextSnapshot ? breakdown.usedTokens : undefined;
 	}
 
 	/**
@@ -8430,8 +8446,10 @@ export class SessionMaintenance {
 									? reductionBaseline
 									: Math.max(0, reductionBaseline - options.preparedContextTokens) +
 										this.#projectPreSnapcompactContextTokens(preparation);
+							const billed = this.#billedContextTokens();
 							if (
 								projectedForReduction >= preparedReductionBaseline ||
+								(billed !== undefined && projected >= billed) ||
 								!this.#compactionReducesContext(
 									preparation,
 									pathEntriesForCompaction,
@@ -8446,6 +8464,7 @@ export class SessionMaintenance {
 									model: this.#model?.id,
 									projected: projectedForReduction,
 									reductionBaseline: preparedReductionBaseline,
+									billed,
 								});
 								snapcompactBlocker =
 									"snapcompact would not reduce context; trying the next preferred compaction method.";

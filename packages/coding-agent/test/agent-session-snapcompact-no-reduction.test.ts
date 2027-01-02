@@ -8,6 +8,7 @@ import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -134,6 +135,66 @@ describe("AgentSession snapcompact no-reduction guard", () => {
 		expect(entry.tokensAfter!).toBeLessThan(entry.tokensBefore);
 		expect(entry.tokensAfter!).toBeLessThanOrEqual(Math.floor(40_000 * 0.8));
 	});
+});
+
+describe("AgentSession snapcompact no-reduction guard against the size the provider billed", () => {
+	/**
+	 * Compacts a text of 40,000 tokens by the local count onto three frames, which is smaller by that count.
+	 * `billed` is the provider's price of the same context, on a reply that this session requested itself
+	 * unless it is `imported`. Says whether the archive was committed.
+	 */
+	async function commits(
+		billed: number,
+		{ automatic = false, imported = false, hook }: { automatic?: boolean; imported?: boolean; hook?: string } = {},
+	): Promise<boolean> {
+		const sessionManager = SessionManager.inMemory();
+		const reply = assistant(SONNET, "read", billed, 10);
+		if (!imported) {
+			reply.contextSnapshot = { promptTokens: billed, nonMessageTokens: 0, toolSchemaTokens: 0, compactionEpoch: 0 };
+		}
+		const seed: Message[] = [user("abcd".repeat(40_000)), reply, user("next question")];
+		for (const message of seed) sessionManager.appendMessage(message);
+		const extensionRunner = hook
+			? ({ hasHandlers: (type: string) => type === hook, emit: async () => undefined } as unknown as ExtensionRunner)
+			: undefined;
+		const session = harness.create(
+			SONNET,
+			{ ...SNAPCOMPACT_ONLY, ...(automatic ? { "compaction.thresholdTokens": 1_000 } : {}) },
+			{ sessionManager, messages: seed, streamFn: mockStream(), extensionRunner },
+		);
+		vi.spyOn(snapcompact, "compact").mockResolvedValue(archiveResult(sessionManager.getBranch().at(-1)!.id, 3));
+		if (automatic) {
+			await session.prompt("one more question");
+		} else {
+			const compacting = session.compact(undefined, { mode: "snapcompact" });
+			if (billed < 40_000 && !imported && !hook) {
+				expect(String(await rejectionOf(compacting))).toContain(NO_REDUCTION);
+			} else {
+				await compacting;
+			}
+		}
+		expect(snapcompact.compact).toHaveBeenCalled();
+		return compactions(session).length > 0;
+	}
+
+	it.each([{ automatic: false }, { automatic: true }])(
+		"rejects an archive that outgrows the billed context, and commits one that does not (automatic: $automatic)",
+		async ({ automatic }) => {
+			expect(await commits(1_000, { automatic })).toBe(false);
+			expect(await commits(40_000, { automatic })).toBe(true);
+		},
+	);
+
+	it("keeps to the local count when the bill is not for a request of this session", async () => {
+		expect(await commits(1_000, { imported: true })).toBe(true);
+	});
+
+	it.each(["context", "before_provider_request"])(
+		"keeps to the local count when a %s hook can rewrite the request",
+		async hook => {
+			expect(await commits(1_000, { hook })).toBe(true);
+		},
+	);
 });
 
 describe("AgentSession snapcompact no-reduction guard on a resumed session that already holds an archive", () => {
