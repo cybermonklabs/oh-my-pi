@@ -1,9 +1,10 @@
 /**
  * A PostgreSQL server that speaks just enough of the protocol for tests of the store's PostgreSQL client: it trusts
  * every login, answers each simple query as the test says, can end a connection with a `FATAL` while no statement
- * is in flight, and keeps the messages each connection sent. No database is needed.
+ * is in flight, and keeps the startup parameters and the messages each connection sent. It listens on TCP, or on a
+ * unix socket file. No database is needed.
  */
-import type { Socket } from "bun";
+import type { Socket, SocketHandler } from "bun";
 
 const encoder = new TextEncoder();
 
@@ -52,6 +53,8 @@ export interface FakeConnection {
 	readonly socket: Socket<FakeState>;
 	/** Resolves once the fake's socket closed. */
 	readonly closed: Promise<void>;
+	/** The parameters of the client's startup message (`user`, `database` and any other it sent), once it came. */
+	readonly startup: Readonly<Record<string, string>>;
 	/** The messages the client sent after its startup, in order: `Q <query>` for a simple query, `X` for a Terminate. */
 	readonly messages: string[];
 }
@@ -60,11 +63,12 @@ interface FakeState {
 	buffer: Uint8Array;
 	starting: boolean;
 	closed: PromiseWithResolvers<void>;
+	startup: Record<string, string>;
 	messages: string[];
 }
 
 export interface FakePostgres {
-	/** The URL the store's client opens the fake with. */
+	/** The URL the store's client opens the fake with: by TCP, or with `path` naming the unix socket file. */
 	readonly url: string;
 	/** Every connection the fake accepted, in order. */
 	readonly connections: readonly FakeConnection[];
@@ -77,20 +81,33 @@ export interface FakePostgres {
 	stop(): void;
 }
 
-/** Start a fake server that answers each simple query as `answer` says. */
-export function fakePostgres(answer: (query: string) => Answer): FakePostgres {
+/** Listen on the unix socket file `unix` when given, else on TCP at 127.0.0.1, and give the URL to open the fake with. */
+function listen(unix: string | undefined, options: { socket: SocketHandler<FakeState> }) {
+	if (unix) {
+		const listener = Bun.listen<FakeState>({ unix, ...options });
+		const url = `postgres://fake@localhost/fake-db?path=${encodeURIComponent(unix)}&sslmode=disable`;
+		return { url, stop: () => listener.stop(true) };
+	}
+	const listener = Bun.listen<FakeState>({ hostname: "127.0.0.1", port: 0, ...options });
+	return { url: `postgres://fake@127.0.0.1:${listener.port}/fake?sslmode=disable`, stop: () => listener.stop(true) };
+}
+
+/**
+ * Start a fake server that answers each simple query as `answer` says: on TCP at 127.0.0.1, or on the unix socket
+ * file `unix` when given.
+ */
+export function fakePostgres(answer: (query: string) => Answer, { unix }: { unix?: string } = {}): FakePostgres {
 	const connections: FakeConnection[] = [];
 	const queries: string[] = [];
 	const waits: Array<{ count: number; resolve: () => void }> = [];
-	const listener = Bun.listen<FakeState>({
-		hostname: "127.0.0.1",
-		port: 0,
+	const listener = listen(unix, {
 		socket: {
 			open(socket) {
 				const closed = Promise.withResolvers<void>();
+				const startup: Record<string, string> = {};
 				const messages: string[] = [];
-				socket.data = { buffer: new Uint8Array(0), starting: true, closed, messages };
-				connections.push({ socket, closed: closed.promise, messages });
+				socket.data = { buffer: new Uint8Array(0), starting: true, closed, startup, messages };
+				connections.push({ socket, closed: closed.promise, startup, messages });
 				for (const wait of waits.filter(wait => connections.length >= wait.count)) wait.resolve();
 			},
 			data(socket, data) {
@@ -100,6 +117,9 @@ export function fakePostgres(answer: (query: string) => Answer): FakePostgres {
 					const view = new DataView(state.buffer.buffer, state.buffer.byteOffset, state.buffer.byteLength);
 					if (state.starting) {
 						if (state.buffer.byteLength < 8 || state.buffer.byteLength < view.getInt32(0)) return;
+						// After the length and the protocol version: name and value C strings, ended by an empty name.
+						const fields = new TextDecoder().decode(state.buffer.subarray(8, view.getInt32(0))).split("\0");
+						for (let i = 0; fields[i]; i += 2) state.startup[fields[i] as string] = fields[i + 1] ?? "";
 						state.buffer = state.buffer.subarray(view.getInt32(0));
 						state.starting = false;
 						socket.write(concat([AUTHENTICATION_OK, readyForQuery("I")]));
@@ -132,7 +152,7 @@ export function fakePostgres(answer: (query: string) => Answer): FakePostgres {
 		},
 	});
 	return {
-		url: `postgres://fake@127.0.0.1:${listener.port}/fake?sslmode=disable`,
+		url: listener.url,
 		connections,
 		queries,
 		async endIdle(error) {
@@ -147,6 +167,6 @@ export function fakePostgres(answer: (query: string) => Answer): FakePostgres {
 			else waits.push({ count, resolve });
 			return promise;
 		},
-		stop: () => listener.stop(true),
+		stop: listener.stop,
 	};
 }
