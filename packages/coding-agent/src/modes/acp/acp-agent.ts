@@ -476,6 +476,8 @@ const STEERING_BLOCK_STRING_FIELDS: Record<string, string[]> = {
 };
 
 const MESSAGE_ID_KEY = "dev.theorem.legion/messageId";
+/** The time of a replayed message: the `timestamp` of its stored row, in milliseconds since the epoch. */
+const SAVED_AT_KEY = "dev.theorem.legion/at";
 
 /** The client's own ID of a message, which its saved row keeps as `tag`. */
 function messageIdOf(meta: unknown): string | undefined {
@@ -590,6 +592,8 @@ type ManagedSessionRecord = {
 type ReplayableMessage = {
 	role: string;
 	content?: unknown;
+	timestamp?: unknown;
+	tag?: unknown;
 	display?: boolean;
 	errorMessage?: string;
 	toolCallId?: string;
@@ -4038,6 +4042,21 @@ export class AcpAgent implements Agent {
 		return { file: 0, skip: parsed };
 	}
 
+	/**
+	 * Gives each replayed line of a stored message what its row has of it: the message's own time, and the ID
+	 * under which it was saved (`tag`). A client that opens the session again can then show each earlier line with
+	 * its own time, and find a message that it sent by its ID.
+	 */
+	#withSavedMeta(notifications: SessionNotification[], message: ReplayableMessage): SessionNotification[] {
+		const saved: { [key: string]: unknown } = {};
+		if (typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+			saved[SAVED_AT_KEY] = message.timestamp;
+		}
+		if (typeof message.tag === "string") saved[MESSAGE_ID_KEY] = message.tag;
+		if (Object.keys(saved).length === 0) return notifications;
+		return notifications.map(notification => ({ ...notification, _meta: { ...notification._meta, ...saved } }));
+	}
+
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {
 		const cwd = record.session.sessionManager.getCwd();
 		const replayedToolCallIds = new Set<string>();
@@ -4045,12 +4064,15 @@ export class AcpAgent implements Agent {
 		const { sessionManager } = record.session;
 		const cursorRows = this.#sessionCursors ? replayedCursorRows(sessionManager.getBranch()) : undefined;
 		for (const message of sessionManager.buildSessionContext().messages) {
-			const notifications = this.#messageToReplayNotifications(
-				record.protocolSessionId,
+			const notifications = this.#withSavedMeta(
+				this.#messageToReplayNotifications(
+					record.protocolSessionId,
+					message as ReplayableMessage,
+					cwd,
+					replayedToolCallIds,
+					replayedToolCallArgs,
+				),
 				message as ReplayableMessage,
-				cwd,
-				replayedToolCallIds,
-				replayedToolCallArgs,
 			);
 			const row = cursorRows?.(message);
 			const shown = row === undefined ? undefined : notifications.at(-1)?.update;

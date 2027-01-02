@@ -2126,6 +2126,29 @@ describe("ACP agent", () => {
 		expect(persistenceReports(harness)).toEqual([failed]);
 	});
 
+	it("replays each stored message with its own time and the ID under which it was saved", async () => {
+		const harness = await createHarness();
+		const asked = { ...userMessage("hello"), timestamp: 1_798_864_591_975, tag: "m-1" };
+		const answered = { ...makeAssistantMessage("reply", "reasoning"), timestamp: 1_798_864_593_612 };
+		const stored = await storeSession(harness, [asked, answered]);
+		await loadSession(harness, stored.sessionId);
+		const replayed = harness.updates.filter(
+			n =>
+				n.sessionId === stored.sessionId &&
+				["user_message_chunk", "agent_message_chunk", "agent_thought_chunk"].includes(n.update.sessionUpdate),
+		);
+		const saved = replayed.map(n => [
+			n.update.sessionUpdate,
+			n._meta?.["dev.theorem.legion/at"],
+			n._meta?.["dev.theorem.legion/messageId"],
+		]);
+		expect(saved).toContainEqual(["user_message_chunk", asked.timestamp, "m-1"]);
+		expect(saved).toContainEqual(["agent_message_chunk", answered.timestamp, undefined]);
+		expect(saved).toContainEqual(["agent_thought_chunk", answered.timestamp, undefined]);
+		expect(saved.every(([, at]) => typeof at === "number")).toBe(true);
+		expectAcpNotifications(harness.updates);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
