@@ -564,7 +564,9 @@ interface AgentHarness {
 	abortController: AbortController;
 	sessions: FakeAgentSession[];
 	setToolUIContextSpies: SetToolUIContextSpy[];
-	sessionFactoryOptions: Array<{ interactivePrompts?: boolean; agentTurns?: boolean } | undefined>;
+	sessionFactoryOptions: Array<
+		{ interactivePrompts?: boolean; agentTurns?: boolean; userInputRelayHooks?: ReadonlySet<string> } | undefined
+	>;
 	cwdA: string;
 	cwdB: string;
 	findSession(sessionId: string): FakeAgentSession | undefined;
@@ -2831,6 +2833,34 @@ describe("ACP agent", () => {
 		harness.abortController.abort();
 	});
 
+	it("declares plan mode alone as the host feature ACP's sendUserInput relay runs, and refuses the others", async () => {
+		let actions: ExtensionActions | undefined;
+		const harness = await createHarness({
+			decorateSession: session => {
+				Object.assign(session, {
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						sends: new ExtensionSendQueue(),
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+
+		expect(actions.sendUserInputRelayHooks).toEqual(new Set(["setPlanMode"]));
+		for (const text of ["/goal show", "/guided-goal ship the release", "/loop 3 check the build", "/live status"]) {
+			expect([text, await actions.sendUserInput(text)]).toEqual([text, { handled: "terminal-only" }]);
+		}
+
+		harness.abortController.abort();
+	});
+
 	it("gives /mcp an extension sends through sendUserInput the session's live MCP manager, as typed input gets it", async () => {
 		// A client-declared server lives only in the session's MCP manager, in no config file. Typed
 		// `/mcp reauth broken` resolves it there (and answers with the stdio guidance); without the
@@ -4115,7 +4145,9 @@ describe("ACP agent", () => {
 		async ({ clientCapabilities, interactivePrompts }) => {
 			const { harness, sessionId } = await openSession({ clientCapabilities });
 			await promptText(harness, sessionId, "ping");
-			expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts, agentTurns: false }]);
+			expect(harness.sessionFactoryOptions).toEqual([
+				{ interactivePrompts, agentTurns: false, userInputRelayHooks: new Set(["setPlanMode"]) },
+			]);
 			const [spy] = harness.setToolUIContextSpies;
 			if (interactivePrompts) {
 				expect(spy).toHaveBeenCalledTimes(1);

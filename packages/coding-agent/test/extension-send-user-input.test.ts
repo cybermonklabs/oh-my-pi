@@ -19,16 +19,22 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import {
+	headlessSlashCommandHost,
+	listUserInputBuiltinCommands,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
 	InputEvent,
 	InputEventResult,
+	SendUserInputResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { RpcCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { SlashCommandHost } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -40,6 +46,7 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { awaitJsonlRecords } from "./helpers/jsonl-records";
 
 interface Harness {
 	api: ExtensionAPI;
@@ -57,6 +64,27 @@ interface Harness {
 	invoking: Promise<unknown>[];
 	/** The model, whose `calls` hold each request's context. */
 	mock: MockModel;
+	/** Each built-in's `terminalOnly` mark as the extension's factory read it. */
+	factoryMarks: Map<string, boolean>;
+	/** The bus the bridge extension's `pi.events` uses. */
+	eventBus: EventBus;
+	/**
+	 * One entry per `host-event` the bridge extension's `pi.events` listener received: the marks it read, and the
+	 * answer `pi.sendUserInput` gave the event's text.
+	 */
+	eventReads: Promise<{ listed: Map<string, boolean>; result: SendUserInputResult }>[];
+}
+
+/** Each built-in's `terminalOnly` mark from `listUserInputBuiltinCommands()`, by name. */
+function builtinMarks(): Map<string, boolean> {
+	return new Map(listUserInputBuiltinCommands().map(command => [command.name, command.terminalOnly]));
+}
+
+/** The marks as the extension code of `session` reads them. */
+function sessionMarks(session: AgentSession): Map<string, boolean> {
+	const runner = session.extensionRunner;
+	if (!runner) throw new Error("expected an extension runner");
+	return runner.runScoped(builtinMarks);
 }
 
 type WithdrawalMembers = Pick<ExtensionContext, "withdrawQueued" | "withdrawsQueuedCards">;
@@ -91,7 +119,7 @@ function userTurns(started: AgentMessage[]): AgentMessage[] {
 describe("pi.sendUserInput", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
+	const sessions: AgentSession[] = [];
 	let tempDir: string | undefined;
 
 	beforeEach(async () => {
@@ -101,8 +129,7 @@ describe("pi.sendUserInput", () => {
 	});
 
 	afterEach(async () => {
-		await session?.dispose();
-		session = undefined;
+		for (const open of sessions.splice(0)) await open.dispose();
 		authStorage.close();
 		if (tempDir) await removeWithRetries(tempDir);
 		tempDir = undefined;
@@ -112,16 +139,21 @@ describe("pi.sendUserInput", () => {
 		skills?: Skill[];
 		promptTemplates?: PromptTemplate[];
 		/**
-		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
-		 * the interactive TUI's controller, a host that leaves `sendUserInput` out, or a session without extensions.
+		 * Which host wires the actions: `initializeExtensions` as subagent sessions use it (default) or as print mode
+		 * does, with its headless host, the interactive TUI's controller, a host that leaves `sendUserInput` out, or a
+		 * session without extensions.
 		 */
-		host?: "runtime-init" | "interactive" | "unwired" | "no-runner";
+		host?: "runtime-init" | "print" | "interactive" | "unwired" | "no-runner";
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined;
 		/** Sees the context of each `before_agent_start` event, `/read-extension-context` and `/read-context` run. */
 		onContext?: (context: string, ctx: WithdrawalMembers) => void;
 		/** The model's scripted replies, one per turn. */
 		responses?: MockResponse[];
+		/** The relay host `initializeExtensions` gets, for the default host. */
+		slashCommandHost?: (session: AgentSession) => SlashCommandHost;
+		/** The bus the bridge extension's `pi.events` uses; its own by default. */
+		eventBus?: EventBus;
 	}): Promise<Harness> {
 		const manager = SessionManager.inMemory();
 		const runtime = new ExtensionRuntime();
@@ -131,9 +163,13 @@ describe("pi.sendUserInput", () => {
 		const reports: string[] = [];
 		const invoking: Promise<unknown>[] = [];
 		let api: ExtensionAPI | undefined;
+		let factoryMarks: Map<string, boolean> | undefined;
+		const eventBus = options?.eventBus ?? new EventBus();
+		const eventReads: Harness["eventReads"] = [];
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				api = pi;
+				factoryMarks = builtinMarks();
 				pi.registerCommand("deploy", {
 					handler: async args => {
 						deployRuns.push(args);
@@ -154,13 +190,18 @@ describe("pi.sendUserInput", () => {
 				}
 				const onInput = options?.onInput;
 				if (onInput) pi.on("input", event => onInput(event));
+				pi.events.on("host-event", data => {
+					eventReads.push(
+						(async () => ({ listed: builtinMarks(), result: await pi.sendUserInput(String(data)) }))(),
+					);
+				});
 			},
 			manager.getCwd(),
-			new EventBus(),
+			eventBus,
 			runtime,
 			"bridge",
 		);
-		if (!api) throw new Error("extension factory did not run");
+		if (!api || !factoryMarks) throw new Error("extension factory did not run");
 
 		const mock = createMockModel({
 			responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
@@ -190,7 +231,7 @@ describe("pi.sendUserInput", () => {
 			skillsSettings: { enableSkillCommands: true },
 			promptTemplates: options?.promptTemplates,
 		});
-		session = created;
+		sessions.push(created);
 
 		if (options?.host === "unwired") {
 			runner.initialize(
@@ -249,9 +290,27 @@ describe("pi.sendUserInput", () => {
 				trackAgentInvokingMessage: task => {
 					invoking.push(task);
 				},
+				...(options?.host === "print"
+					? { slashCommandHost: headlessSlashCommandHost(created) }
+					: options?.slashCommandHost
+						? { slashCommandHost: options.slashCommandHost(created) }
+						: {}),
 			});
 		}
-		return { api, session: created, manager, started, deployRuns, statuses, reports, invoking, mock };
+		return {
+			api,
+			session: created,
+			manager,
+			started,
+			deployRuns,
+			statuses,
+			reports,
+			invoking,
+			mock,
+			factoryMarks,
+			eventBus,
+			eventReads,
+		};
 	}
 
 	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
@@ -483,6 +542,130 @@ describe("pi.sendUserInput", () => {
 		expect(session.sessionId).toBe(sessionId);
 	});
 
+	it.each(["interactive", "print"] as const)(
+		"lists /goal, /guided-goal, /loop, /plan and /live terminal-only in the %s host, whose relay cannot run them, from the factory on, and answers terminal-only for each",
+		async host => {
+			const { api, session, started, statuses, factoryMarks } = await start({ host });
+			const inputs = {
+				goal: "/goal show",
+				"guided-goal": "/guided-goal ship the release",
+				loop: "/loop 3 check the build",
+				plan: "/plan",
+				live: "/live status",
+			};
+			const listed = sessionMarks(session);
+
+			expect(Object.keys(inputs).map(name => [name, factoryMarks.get(name), listed.get(name)])).toEqual(
+				Object.keys(inputs).map(name => [name, true, true]),
+			);
+			expect([factoryMarks.get("rename"), listed.get("rename")]).toEqual([false, false]);
+			for (const text of Object.values(inputs)) {
+				expect([text, await api.sendUserInput(text)]).toEqual([text, { handled: "terminal-only" }]);
+			}
+			await session.waitForIdle();
+			expect(userTurns(started)).toHaveLength(0);
+			expect(statuses).toEqual([]);
+		},
+	);
+
+	it.each([
+		{
+			hook: "runGoalCommand",
+			host: { runGoalCommand: async () => ({ message: "Ran goal hook" }) },
+			runnable: "goal",
+			text: "/goal show",
+			answer: { handled: "command", output: "Ran goal hook" },
+		},
+		{
+			hook: "startGuidedGoal",
+			host: { startGuidedGoal: async (initial: string) => `Interview about ${initial}` },
+			runnable: "guided-goal",
+			text: "/guided-goal ship the release",
+			answer: { handled: "prompt" },
+		},
+	])("lists and runs only the goal command whose hook a relay host with just $hook has", async options => {
+		const { api, session } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), ...options.host }),
+		});
+		const listed = sessionMarks(session);
+		const other = options.runnable === "goal" ? "/guided-goal ship the release" : "/goal show";
+
+		expect({ goal: listed.get("goal"), "guided-goal": listed.get("guided-goal") }).toEqual({
+			goal: options.runnable !== "goal",
+			"guided-goal": options.runnable !== "guided-goal",
+		});
+		expect(await api.sendUserInput(options.text)).toEqual(options.answer);
+		expect(await api.sendUserInput(other)).toEqual({ handled: "terminal-only" });
+		await session.waitForIdle();
+	});
+
+	it("lists /plan runnable in a pi.events listener that a host event outside extension code calls, as its relay runs it", async () => {
+		const { eventBus, eventReads } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+
+		eventBus.emit("host-event", "/plan off");
+		const [read] = await Promise.all(eventReads);
+
+		expect([read?.listed.get("plan"), read?.result.handled]).toEqual([false, "command"]);
+	});
+
+	it("gives each session's pi.events listener its own session's marks when another session's extension emits", async () => {
+		const eventBus = new EventBus();
+		const planning = await start({
+			eventBus,
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+		const printing = await start({ eventBus, host: "print" });
+
+		printing.session.extensionRunner!.runScoped(() => eventBus.emit("host-event", "/plan off"));
+		planning.session.extensionRunner!.runScoped(() => eventBus.emit("host-event", "/plan off"));
+		const plan = async (reads: Harness["eventReads"]) =>
+			(await Promise.all(reads)).map(read => [read.listed.get("plan"), read.result.handled]);
+
+		expect(await plan(planning.eventReads)).toEqual([
+			[false, "command"],
+			[false, "command"],
+		]);
+		expect(await plan(printing.eventReads)).toEqual([
+			[true, "terminal-only"],
+			[true, "terminal-only"],
+		]);
+	});
+
+	it("lists /plan runnable in a pi.events presence watcher that a listener outside extension code wakes", async () => {
+		const { api, eventBus } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+		const seen: Array<boolean | undefined> = [];
+		api.events.watchListeners("host-presence", () => {
+			seen.push(builtinMarks().get("plan"));
+		});
+
+		eventBus.on("host-presence", () => {})();
+
+		expect(seen).toEqual([false, false]);
+	});
+
+	it("keeps the session's marks in callbacks its extension code schedules and in work after an await", async () => {
+		const { session } = await start({
+			slashCommandHost: created => ({ ...headlessSlashCommandHost(created), setPlanMode: async () => {} }),
+		});
+		const plan = () => builtinMarks().get("plan");
+
+		const later = await session.extensionRunner!.runScoped(async () => {
+			const immediate = Promise.withResolvers<boolean | undefined>();
+			const microtask = Promise.withResolvers<boolean | undefined>();
+			globalThis.setImmediate(() => immediate.resolve(plan()));
+			queueMicrotask(() => microtask.resolve(plan()));
+			const scheduled = await Promise.all([immediate.promise, microtask.promise]);
+			await setImmediate();
+			return [...scheduled, plan()];
+		});
+
+		expect([later, plan()]).toEqual([[false, false, false], true]);
+	});
+
 	it("sends slash text that names no command to the model, as typed input does", async () => {
 		const { api, session, started } = await start();
 		// Both shapes: a bare `/name` word, and prose that starts with an absolute path.
@@ -618,14 +801,24 @@ describe("pi.sendUserInput", () => {
 	);
 });
 
-/** Sends RPC commands in response order, collecting bridge results alongside the client's frames. */
+/**
+ * Sends RPC commands in response order to the bridge fixture, `--no-ui` when `headless`; once each is answered, waits
+ * for the fixture to record `results` results, and returns the client's frames and those results in order.
+ */
 async function runRpcBridge(
 	commands: RpcCommand[],
+	options: { results: number; headless?: boolean },
 ): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-rpc-${Snowflake.next()}-`));
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "send-user-input-rpc-agent.ts")], {
 		cwd: directory,
-		env: { PATH: Bun.env.PATH, HOME: directory, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: directory,
+			PI_CODING_AGENT_DIR: directory,
+			PI_NO_TITLE: "1",
+			...(options.headless ? { BRIDGE_HEADLESS: "1" } : {}),
+		},
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -633,46 +826,70 @@ async function runRpcBridge(
 	});
 	const stderr = new Response(child.stderr).text();
 	const frames: Record<string, unknown>[] = [];
-	const results: unknown[] = [];
-	let completed = 0;
-	const send = async (index: number): Promise<void> => {
-		child.stdin.write(`${JSON.stringify({ ...commands[index], id: `p${index}` })}\n`);
-		await child.stdin.flush();
-	};
-	try {
-		await send(0);
+	const responses = new Map<string, PromiseWithResolvers<void>>();
+	const reader = (async () => {
 		for await (const frame of readJsonl<unknown>(child.stdout)) {
 			if (!isRecord(frame)) continue;
 			frames.push(frame);
-			if (frame.type === "extension_ui_request" && frame.method === "notify") {
-				results.push(JSON.parse(String(frame.message)));
-			}
-			if (frame.type !== "response" || frame.id !== `p${completed}`) continue;
-			completed++;
-			if (completed === commands.length) break;
-			await send(completed);
+			if (frame.type === "response") responses.get(String(frame.id))?.resolve();
 		}
+		const ended = new Error(`RPC bridge ended early: ${await stderr}`);
+		for (const response of responses.values()) response.reject(ended);
+	})();
+	try {
+		for (const [index, command] of commands.entries()) {
+			const response = Promise.withResolvers<void>();
+			responses.set(`p${index}`, response);
+			child.stdin.write(`${JSON.stringify({ ...command, id: `p${index}` })}\n`);
+			await child.stdin.flush();
+			await response.promise;
+		}
+		const results = await awaitJsonlRecords<unknown>(
+			path.join(directory, "bridge-results.jsonl"),
+			records => records.length >= options.results,
+		);
+		return { frames: [...frames], results };
 	} finally {
 		child.stdin.end();
 		await child.exited;
+		await reader;
 		await removeWithRetries(directory);
 	}
-	if (completed !== commands.length) throw new Error(`RPC bridge ended early: ${await stderr}`);
-	return { frames, results };
+}
+
+interface BridgeCheck {
+	listed: Record<string, boolean>;
+	answers: Array<{ text: string; result: SendUserInputResult }>;
+}
+
+/** For each host-feature input of `check`: the command, its mark, and whether the relay answered it terminal-only. */
+function markAgreement(check: BridgeCheck): Array<[string, boolean | undefined, boolean]> {
+	return check.answers.map(({ text, result }) => {
+		const name = text.slice(1).split(" ")[0]!;
+		return [name, check.listed[name], result.handled === "terminal-only"];
+	});
+}
+
+/** {@link markAgreement} when each mark matches its answer. */
+function agreeing(check: BridgeCheck): Array<[string, boolean | undefined, boolean]> {
+	return markAgreement(check).map(([name, _listed, refused]) => [name, refused, refused]);
 }
 
 describe("pi.sendUserInput in RPC mode", () => {
 	it("keeps typed and extension rename notifications on the durable session after provider rotation", async () => {
-		const { frames, results } = await runRpcBridge([
-			{ type: "get_state" },
-			{ type: "prompt", message: "/session info" },
-			{ type: "prompt", message: "/fresh" },
-			{ type: "prompt", message: "/session info" },
-			{ type: "prompt", message: "/rename Typed title" },
-			{ type: "get_state" },
-			{ type: "prompt", message: "/bridge /rename Bridge title" },
-			{ type: "get_state" },
-		]);
+		const { frames, results } = await runRpcBridge(
+			[
+				{ type: "get_state" },
+				{ type: "prompt", message: "/session info" },
+				{ type: "prompt", message: "/fresh" },
+				{ type: "prompt", message: "/session info" },
+				{ type: "prompt", message: "/rename Typed title" },
+				{ type: "get_state" },
+				{ type: "prompt", message: "/bridge /rename Bridge title" },
+				{ type: "get_state" },
+			],
+			{ results: 1 },
+		);
 
 		expect(results).toEqual([{ handled: "command", output: "Session renamed to Bridge title." }]);
 		expect(frames).toContainEqual(
@@ -707,4 +924,61 @@ describe("pi.sendUserInput in RPC mode", () => {
 		]);
 		expect(titleUpdates.map(frame => frame.sessionId)).not.toContain(providerIds[1]);
 	}, 30_000);
+
+	it.each([false, true])(
+		"lists each host-feature built-in for the RPC session's extension as its relay answers it (--no-ui: %p)",
+		async headless => {
+			const { results } = await runRpcBridge([{ type: "prompt", message: "/bridge-check" }], {
+				results: 1,
+				headless,
+			});
+
+			const [check] = results as [BridgeCheck];
+			expect(markAgreement(check)).toEqual(agreeing(check));
+			expect(
+				check.answers.filter(({ text }) => ["/plan off", "/live status", "/loop 3 check the build"].includes(text)),
+			).toEqual([
+				{ text: "/loop 3 check the build", result: { handled: "terminal-only" } },
+				{
+					text: "/plan off",
+					result: headless ? { handled: "terminal-only" } : { handled: "command", output: "Plan mode off." },
+				},
+				{ text: "/live status", result: { handled: "command", output: "No live call is open." } },
+			]);
+			for (const { result } of check.answers)
+				expect(result.output ?? "").not.toContain("not available in this mode");
+		},
+		30_000,
+	);
+
+	it.each([false, true])(
+		"lists each host-feature built-in terminal-only for a subagent's extension in an RPC process, as its relay answers (--no-ui: %p)",
+		async headless => {
+			const { results } = await runRpcBridge([{ type: "prompt", message: "/bridge-child" }], {
+				results: 1,
+				headless,
+			});
+
+			const [child] = results as [BridgeCheck];
+			expect(markAgreement(child)).toEqual(markAgreement(child).map(([name]) => [name, true, true]));
+		},
+		30_000,
+	);
+
+	it.each([false, true])(
+		"keeps the RPC session's marks to its own relay while a print-wired session runs in the process and after it closes (--no-ui: %p)",
+		async headless => {
+			const { results } = await runRpcBridge([{ type: "prompt", message: "/bridge-print" }], {
+				results: 3,
+				headless,
+			});
+
+			const [beside, printed, after] = results as [BridgeCheck, BridgeCheck, BridgeCheck];
+			expect(markAgreement(beside)).toEqual(agreeing(beside));
+			expect(markAgreement(after)).toEqual(agreeing(after));
+			expect([beside.listed.live, after.listed.live]).toEqual([false, false]);
+			expect(markAgreement(printed)).toEqual(markAgreement(printed).map(([name]) => [name, true, true]));
+		},
+		30_000,
+	);
 });

@@ -192,6 +192,7 @@ export interface ExtensionUISelectOption {
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
 
 import type { ExtensionUISearchSource } from "./search-select";
+import type { UserInputRelayHooks } from "./user-input-scope";
 
 import type {
 	ExtensionAskDialogQuestion,
@@ -3087,6 +3088,12 @@ export interface ExtensionActions {
 	sendUserMessage: SendUserMessageHandler;
 	/** Optional so SDK embedders that build their own actions keep compiling; unwired, the API answers `unavailable`. */
 	sendUserInput?: SendUserInputHandler;
+	/**
+	 * The relay hooks of the host `sendUserInput` runs built-ins with (`userInputRelayHooks(host)`), which
+	 * `listUserInputBuiltinCommands()` reads in this session's extension code. Left out, the session keeps the
+	 * hooks its runtime was created with.
+	 */
+	sendUserInputRelayHooks?: UserInputRelayHooks;
 	appendEntry: AppendEntryHandler;
 	agentsList?: AgentsListHandler;
 	agentsGet?: AgentsGetHandler;

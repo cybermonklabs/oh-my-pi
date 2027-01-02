@@ -63,6 +63,7 @@ import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
+import { runInUserInputScope, setUserInputRelayHooks } from "./user-input-scope";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
 import { extensionLinkClicksAvailable } from "./link-clicks";
@@ -1162,6 +1163,7 @@ export class ExtensionRunner {
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		this.runtime.sendUserInput = actions.sendUserInput ?? answerSendUserInputUnavailable;
+		if (actions.sendUserInputRelayHooks) setUserInputRelayHooks(this.runtime, actions.sendUserInputRelayHooks);
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.agentsList = actions.agentsList ?? throwUnsupportedAgentsAction;
 		this.runtime.agentsGet = actions.agentsGet ?? throwUnsupportedAgentsAction;
@@ -1442,13 +1444,13 @@ export class ExtensionRunner {
 						yield {
 							handler: async req => {
 								if (runner.#suspendedExtensions.has(ext)) return false;
-								return handler(req, context());
+								return runner.runScoped(() => handler(req, context()));
 							},
 							checkLocks:
 								checkLocks &&
 								(async dst => {
 									if (runner.#suspendedExtensions.has(ext)) throw new Error("The extension is suspended");
-									return checkLocks.call(handler, dst, context());
+									return runner.runScoped(() => checkLocks.call(handler, dst, context()));
 								}),
 							extensionPath: ext.path,
 						};
@@ -2291,12 +2293,14 @@ export class ExtensionRunner {
 	/**
 	 * Run an extension-owned callback within this session's settings scope, so a
 	 * synchronous `SettingsManager.create(ctx.cwd)` inside it resolves THIS
-	 * session's manager rather than a same-cwd sibling's. Event handlers get this
-	 * scope via {@link #runHandlerWithTimeout}; slash commands and shortcuts are
-	 * invoked directly by their controllers and route through here instead.
+	 * session's manager rather than a same-cwd sibling's, and within its
+	 * `sendUserInput` scope, so `listUserInputBuiltinCommands()` answers for THIS
+	 * session. Event handlers get this scope via {@link #runHandlerWithTimeout};
+	 * slash commands and shortcuts are invoked directly by their controllers and
+	 * route through here instead.
 	 */
 	runScoped<T>(fn: () => T): T {
-		return withActiveSettings(this.settings, fn);
+		return withActiveSettings(this.settings, () => runInUserInputScope(this.runtime, fn));
 	}
 
 	/**
@@ -2580,7 +2584,7 @@ export class ExtensionRunner {
 		let handlerResult: R | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED | undefined;
 		let handlerFailure: { error: unknown } | undefined;
 		try {
-			handlerResult = await withActiveSettings(this.settings, () =>
+			handlerResult = await this.runScoped(() =>
 				raceHandlerWithTimeout(
 					async (handlerSignal, budget, deadlineSignal) => {
 						registrationScope.signal = handlerSignal;

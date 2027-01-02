@@ -66,6 +66,12 @@ import type {
 	ToolInfo,
 	TranscriptPresenter,
 } from "./types";
+import {
+	runInUserInputScope,
+	setUserInputRelayHooks,
+	shareUserInputScope,
+	type UserInputRelayHooks,
+} from "./user-input-scope";
 
 installLegacyPiSpecifierShim();
 
@@ -132,6 +138,11 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+
+	/** `relayHooks`: those of the host that will run `sendUserInput` for this session, known before factories run. */
+	constructor(relayHooks?: UserInputRelayHooks) {
+		if (relayHooks) setUserInputRelayHooks(this, relayHooks);
+	}
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -227,16 +238,30 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 }
 
+/**
+ * An extension's `pi.events`: the shared bus, with each listener and presence watcher it adds run in the
+ * `sendUserInput` scope of the runtime the extension is bound to when the callback runs, whoever emits.
+ */
 class ExtensionEventBus extends EventBus {
 	readonly #subscriptions = new Set<() => void>();
+	readonly #scopedWatchers = new WeakMap<(present: boolean) => void, (present: boolean) => void>();
 	#disposed = false;
 
-	constructor(bus: EventBus) {
+	constructor(bus: EventBus, binding: { runtime: IExtensionRuntime }) {
 		super();
 		this.emit = bus.emit;
 		this.hasListeners = bus.hasListeners;
-		this.on = (channel, handler) => this.#subscribe(() => bus.on(channel, handler));
-		this.watchListeners = (channel, handler) => this.#subscribe(() => bus.watchListeners(channel, handler));
+		this.on = (channel, handler) =>
+			this.#subscribe(() => bus.on(channel, data => runInUserInputScope(binding.runtime, () => handler(data))));
+		this.watchListeners = (channel, onChange) => {
+			let scoped = this.#scopedWatchers.get(onChange);
+			if (!scoped) {
+				scoped = present => runInUserInputScope(binding.runtime, () => onChange(present));
+				this.#scopedWatchers.set(onChange, scoped);
+			}
+			const watcher = scoped;
+			return this.#subscribe(() => bus.watchListeners(channel, watcher));
+		};
 		this.clear = () => {
 			for (const unsubscribe of this.#subscriptions) unsubscribe();
 			this.#subscriptions.clear();
@@ -265,7 +290,7 @@ async function bindFactory(
 	eventBus: EventBus,
 	binding: { runtime: IExtensionRuntime },
 ): Promise<Extension> {
-	const events = new ExtensionEventBus(eventBus);
+	const events = new ExtensionEventBus(eventBus, binding);
 	const api = new ConcreteExtensionAPI(extension, binding, cwd, events);
 	try {
 		await runExtensionFactory(factory, api, binding.runtime);
@@ -700,7 +725,9 @@ export async function loadExtensionFromFactory(
 	runtime: IExtensionRuntime,
 	name = "<inline>",
 ): Promise<Extension> {
-	return bindFactory(createExtension(name, name), factory, cwd, eventBus, { runtime });
+	return runInUserInputScope(runtime, () =>
+		bindFactory(createExtension(name, name), factory, cwd, eventBus, { runtime }),
+	);
 }
 
 /**
@@ -728,7 +755,9 @@ export async function loadExtensions(
  * Reloads can provide `runtimeAfterBinding` to use startup registration and
  * rollback semantics, then route the bound APIs to the initialized runtime, and
  * `running` (by resolved path) to bind the version that ran before in place of
- * one that fails; the failure is still reported.
+ * one that fails; the failure is still reported. Factories, and the event
+ * listeners they add, run in the `sendUserInput` scope of the runtime they end
+ * up bound to, also while binding.
  */
 export async function bindPreparedExtensions(
 	preparedExtensions: readonly PreparedExtension[],
@@ -737,6 +766,20 @@ export async function bindPreparedExtensions(
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
 	runtimeAfterBinding?: IExtensionRuntime,
 	running?: ReadonlyMap<string, PreparedExtension>,
+): Promise<LoadExtensionsResult> {
+	if (runtimeAfterBinding) shareUserInputScope(runtimeAfterBinding, runtime);
+	return runInUserInputScope(runtime, () =>
+		bindInRuntime(preparedExtensions, cwd, eventBus, runtime, runtimeAfterBinding, running),
+	);
+}
+
+async function bindInRuntime(
+	preparedExtensions: readonly PreparedExtension[],
+	cwd: string,
+	eventBus: EventBus | undefined,
+	runtime: IExtensionRuntime,
+	runtimeAfterBinding: IExtensionRuntime | undefined,
+	running: ReadonlyMap<string, PreparedExtension> | undefined,
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];

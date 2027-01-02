@@ -95,6 +95,7 @@ import {
 	resolveTrustedExtensionPaths,
 } from "./extensibility/extensions/session-discovery";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
+import type { UserInputRelayHooks } from "./extensibility/extensions/user-input-scope";
 import {
 	scheduleMarketplaceAutoUpdate,
 	type MarketplaceAutoUpdateOptions,
@@ -105,6 +106,7 @@ import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatResumedInLaunchDirectoryNotice, formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
+import { rpcUserInputRelayHooks } from "./modes/rpc/rpc-user-input-relay";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import { hasPendingDefaultChanges } from "./modes/default-changes";
@@ -554,7 +556,7 @@ interface AcpSessionHandle {
 
 type AcpSessionFactory = (
 	cwd: string,
-	options?: { interactivePrompts?: boolean; agentTurns?: boolean },
+	options?: { interactivePrompts?: boolean; agentTurns?: boolean; userInputRelayHooks?: UserInputRelayHooks },
 ) => Promise<AcpSessionHandle>;
 
 const API_KEY_REQUIRES_MODEL =
@@ -669,7 +671,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
 		const eventBus = new EventBus();
 		const trustedExtensions = args.parsedArgs.trustedExtensions?.length
-			? await loadTrustedSessionExtensions(args.baseOptions, cwd, eventBus)
+			? await loadTrustedSessionExtensions(args.baseOptions, cwd, eventBus, factoryOptions?.userInputRelayHooks)
 			: undefined;
 		if (trustedExtensions) assertTrustedExtensionsLoaded(trustedExtensions.errors);
 		// Like every top-level session, it holds process-wide effects on its own project's settings until disposed.
@@ -690,6 +692,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			titleSystemPrompt,
 			eventBus,
 			preloadedExtensions: trustedExtensions,
+			userInputRelayHooks: factoryOptions?.userInputRelayHooks,
 		});
 		const runner = nextSession.extensionRunner;
 		const reparsedArgs = applyExtensionFlags(
@@ -2608,10 +2611,15 @@ export async function runRootCommand(
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			!parsedArgs.tools?.length &&
 			!(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || parsedArgs.restore || foreignSource);
+		const userInputRelayHooks = isRpcMode(mode) ? rpcUserInputRelayHooks(parsedArgs.noUi === true) : undefined;
 		const extensionsResult = parsedArgs.trustedExtensions?.length
-			? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
+			? {
+					...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus, userInputRelayHooks)),
+					deferredPaths: [],
+				}
 			: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
 					deferStartupSafe: deferStartupSafeExtensions,
+					userInputRelayHooks,
 				});
 		const extensionFlagSink: ExtensionFlagSink = {
 			getFlags: () => aggregateExtensionFlags(extensionsResult.extensions),

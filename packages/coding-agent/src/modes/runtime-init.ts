@@ -11,7 +11,7 @@ import { createExtensionAgentActions } from "../extensibility/extensions/agents-
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import { dispatchSessionMessage, sendExtensionMessage } from "../extensibility/extensions/send-message-handler";
-import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
+import { sendSessionUserInput, userInputRelayHooks } from "../extensibility/extensions/send-user-input-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
@@ -179,6 +179,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				}
 				return inputTask;
 			},
+			sendUserInputRelayHooks: userInputRelayHooks(slashCommandHost),
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);
 			},

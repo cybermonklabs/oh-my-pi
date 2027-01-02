@@ -14,6 +14,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { listUserInputBuiltinCommands } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -93,7 +94,11 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 	// Mode bits constrain neither root nor Windows.
 	const itDenied = it.skipIf(process.platform === "win32" || process.getuid?.() === 0);
 
-	const startSession = async (tempDir: string, factory?: ExtensionFactory) => {
+	const startSession = async (
+		tempDir: string,
+		factory?: ExtensionFactory,
+		userInputRelayHooks?: ReadonlySet<"setPlanMode">,
+	) => {
 		const { session } = await createAgentSession({
 			...bareSessionOptions(),
 			cwd: tempDir,
@@ -103,6 +108,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 			settings: Settings.isolated({ "edit.mode": "hashline" }),
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			extensions: factory ? [factory] : [],
+			userInputRelayHooks,
 			rules: [],
 			workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		});
@@ -176,6 +182,38 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 			// The edit only works if the snapshot was recorded under the real path.
 			await run("edit", { input: `${headerLine}\nPUT 1-1:\n+export const value = 43;\n` });
 			expect(fs.readFileSync(targetPath, "utf8")).toBe("export const value = 43;\n");
+		},
+	);
+
+	itDenied(
+		"write: a registered fallback reads the built-in marks of its own session's sendUserInput, also for another session's write",
+		async () => {
+			const tempDir = makeTempDir();
+			const dir = lockedDir(tempDir, "locked-marks");
+			const { handler } = brokerWrite(dir);
+			const planMarks: Array<[string, boolean | undefined]> = [];
+			const planMark = () => listUserInputBuiltinCommands().find(command => command.name === "plan")?.terminalOnly;
+			const owner = await startSession(
+				tempDir,
+				pi => {
+					planMarks.push(["factory", planMark()]);
+					pi.registerFileWriteFallback(async req => {
+						planMarks.push(["fallback", planMark()]);
+						return handler(req);
+					});
+				},
+				new Set(["setPlanMode"]),
+			);
+			const other = await startSession(tempDir, () => {});
+
+			await owner.run("write", { path: path.join(dir, "own.txt"), content: "own\n" });
+			await other.run("write", { path: path.join(dir, "other.txt"), content: "other\n" });
+
+			expect(planMarks).toEqual([
+				["factory", false],
+				["fallback", false],
+				["fallback", false],
+			]);
 		},
 	);
 
