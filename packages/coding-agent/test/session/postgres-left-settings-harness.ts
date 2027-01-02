@@ -126,6 +126,11 @@ export interface LeftClientOptions {
 	 * case holds the boundary between a work error and its cleanup open with it.
 	 */
 	readonly beforeRollback?: (failed: LeftError, reservation: LeftReservation) => Promise<void>;
+	/**
+	 * Called before each message the store sends on a reserved connection; the message goes once the returned promise
+	 * settles. A case makes another client's commit land between two statements of one store transaction with it.
+	 */
+	readonly beforeReserved?: (query: string) => Promise<void>;
 }
 
 /** The after-case read: the backend, the value still on it, and the rows of the temporary table when one was named. */
@@ -314,6 +319,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 				const previous = failed;
 				failed = undefined;
 				if (previous && query === "ROLLBACK") await options.beforeRollback?.(previous, reservation);
+				await options.beforeReserved?.(query);
 				return send(connection, pid, "reserve", query, values, error => {
 					last = error;
 					failed = error;
@@ -411,7 +417,10 @@ export interface LeftLogLine {
 export interface LeftLogVerdict {
 	/** The lines of the store's backends that the rule does not allow. */
 	readonly flagged: LeftLogLine[];
-	/** Each store backend whose `statement:` and `execute` lines, less the test's own, are not one per message. */
+	/**
+	 * Each store backend whose lines of statements, less the test's own, are not one per message: its `statement:` and
+	 * `execute` lines, and each `STATEMENT` record of an `ERROR` whose statement the backend did not log first.
+	 */
 	readonly counts: Array<{ readonly pid: number; readonly lines: number; readonly messages: number }>;
 	/** The allowed openings that appear on the store's backends. */
 	readonly openings: string[];
@@ -472,9 +481,16 @@ function* logLines(log: string): Generator<ParsedLine> {
  * `LOG` line holding a parse tree, a rewritten parse tree or a plan is
  * allowed too, with the `DETAIL` and `STATEMENT` records that directly follow
  * it on that backend. Every other line of those backends is flagged. Each
- * backend's `statement:` and `execute` lines, less those that begin with
- * `marker`, must number its recorded messages. Lines of other backends are
- * not read.
+ * backend's lines of statements, less those that begin with `marker`, must
+ * number its recorded messages: its `statement:` and `execute` lines, and the
+ * `STATEMENT` record that directly follows an `ERROR` when its text is not the
+ * statement the backend logged last. That record is the only line of a message
+ * that failed before the server logged it: a SELECT with bound parameters
+ * starts its executor at Bind (PostgreSQL's PortalStart), before any `execute`
+ * line, so a permission error there leaves only the `ERROR` and its
+ * `STATEMENT`. A statement the server logged and then failed repeats its text
+ * in the `STATEMENT` record and counts once. Lines of other backends are not
+ * read.
  */
 export function checkServerLog(
 	log: string,
@@ -490,16 +506,35 @@ export function checkServerLog(
 	/** For a backend whose last record was part of an accepted debug print: the levels its next record may have. */
 	const follows = new Map<number, readonly string[]>();
 	const lines = new Map<number, number>();
+	/** Each backend's last logged statement text, the test's own included. */
+	const lastLogged = new Map<number, string>();
+	/** The backends whose last record was an `ERROR`. */
+	const afterError = new Set<number>();
 	for (const parsed of logLines(log)) {
 		const store = pids.get(parsed.pid);
 		if (!store) continue;
 		const { message, ...line } = parsed;
 		const statement = line.level === "LOG" && message.startsWith("statement: ") ? message.slice(11) : undefined;
 		const own = statement?.startsWith(marker) === true;
-		if ((statement !== undefined || (line.level === "LOG" && EXECUTE.test(message))) && !own) {
-			lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
+		const executed = line.level === "LOG" && EXECUTE.test(message) ? message.replace(EXECUTE, "") : undefined;
+		const logged = statement ?? executed;
+		if (logged !== undefined) {
+			if (!own) lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
+			lastLogged.set(line.pid, logged.trim());
 		}
-		if (line.level === "ERROR") errors.push(line);
+		if (line.level === "STATEMENT" && afterError.has(line.pid)) {
+			const failed = message.trim();
+			if (failed !== lastLogged.get(line.pid) && !failed.startsWith(marker)) {
+				lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
+				lastLogged.set(line.pid, failed);
+			}
+		}
+		if (line.level === "ERROR") {
+			afterError.add(line.pid);
+			errors.push(line);
+		} else {
+			afterError.delete(line.pid);
+		}
 		let opening: string | undefined;
 		if (statement !== undefined) {
 			opening = allowed.has(statement)

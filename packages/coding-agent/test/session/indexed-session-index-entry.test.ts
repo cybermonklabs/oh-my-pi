@@ -399,7 +399,7 @@ function storeCases(open: (cleanup: AsyncDisposableStack) => Promise<SharedStore
 				const outcomes: Array<{ point: string; raced: boolean; pair: string }> = [];
 				for (const point of pointsUpTo(gate.sent)) {
 					await writer.writeText(file, bodyOf(FIRST));
-					gate.arm(point, () => writer.writeText(file, bodyOf(SECOND)));
+					gate.arm(point, () => writer.writeText(file, bodyOf(SECOND)).then(() => {}));
 					const pair = await read(reader, file);
 					outcomes.push({ point: pointName(point), raced: gate.ran, pair });
 				}

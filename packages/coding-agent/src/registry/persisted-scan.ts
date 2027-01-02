@@ -22,6 +22,7 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
+import { SessionIndexUnconfirmedError } from "../session/session-storage-errors";
 import { isSubSessionTranscriptName } from "../session/sub-sessions";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
@@ -226,9 +227,11 @@ function setAssistantContent(metrics: AssistantMetrics, content: unknown): void 
  * roster latch so the next call retries — instead of masquerading as an
  * incomplete transcript. So does a stored transcript that another process
  * rewrote between two chunks of the read: what was read mixes two bodies.
+ * So does a key the store holds as unconfirmed (CHAIN9 section 5): neither its
+ * presence nor its absence is known until a reconcile reads it.
  */
 function isFilesystemError(error: unknown): boolean {
-	if (error instanceof SessionReadConflictError) return true;
+	if (error instanceof SessionReadConflictError || error instanceof SessionIndexUnconfirmedError) return true;
 	const code = (error as NodeJS.ErrnoException | null)?.code;
 	return typeof code === "string" && code !== "ENOENT";
 }

@@ -30,7 +30,7 @@ import { AgentSession } from "../session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
 import { resolveSessionFileArg } from "./session-arg";
 import { SessionManager } from "../session/session-manager";
-import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage, statReconciled } from "../session/session-storage";
 import { enoent } from "../session/session-storage-errors";
 import { copyTranscript } from "../session/session-transcript-tree";
 import { initTheme } from "../ui/theme/service";
@@ -81,7 +81,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	const storage = defaultSessionStorage();
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);
 	await storage.load?.({ paths: [sourcePath] });
-	const sourceSize = storage.statSync(sourcePath).size;
+	const sourceSize = (await statReconciled(storage, sourcePath)).size;
 
 	// Copy before opening: SessionManager.open takes the single-writer lock and
 	// session teardown appends a session_exit entry — neither may touch a live

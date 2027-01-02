@@ -207,7 +207,7 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
 	});
 
-	it("purges history and stats when SQL removal commits the delete and then loses its reply", async () => {
+	it("purges history and stats when SQL removal commits the delete and then loses its reply: its receipt answers replayed", async () => {
 		const { sessionPath, keepPath, dbs, content, stores } = await setup();
 		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
 		const fault: { deletePath?: string; afterCommit?: boolean } = {};
@@ -216,9 +216,20 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		await storage.writeText(artifactPath, "artifact");
 
 		fault.afterCommit = true;
-		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql commit reply lost");
+		// A COMMIT with no answer is settled at once by the request's receipt, which says done, so the delete answers
+		// `replayed` with every path it removed. The journal outcome is kept apart from the local cleanup, which purges
+		// history and stats as after any committed delete.
+		const answer = await storage.deleteSessionWithArtifacts(sessionPath, dbs);
+		expect(answer?.journal.outcome).toBe("replayed");
+		expect(answer?.journal.result?.paths).toEqual([sessionPath, artifactPath]);
+		expect(answer?.cleanup).toBeUndefined();
 		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([]);
 		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+		// A replayed outcome is historical: the index marks the paths unconfirmed until a read confirms them.
+		expect(storage.isUnconfirmed?.(sessionPath)).toBe(true);
+		await storage.reconcile?.([sessionPath, artifactPath]);
+		expect(storage.existsSync(sessionPath)).toBe(false);
+		expect(storage.existsSync(artifactPath)).toBe(false);
 	});
 
 	it("keeps history, stats and a live session when SQL removal fails before deleting the transcript row", async () => {

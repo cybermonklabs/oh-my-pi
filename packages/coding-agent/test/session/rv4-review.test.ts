@@ -522,6 +522,8 @@ for (const config of DEL_CONFIGS) {
 				tally[scenario] = counts;
 				// The statements of the delete with nothing injected (k = 0 is that dry run), then one case per statement.
 				let statements = 0;
+				// The dry run's statement that locks the delete's session rows (1-based; 0 before the dry run).
+				let lockAt = 0;
 				let injectedRetries = 0;
 				for (let k = 0; k <= statements && k < 80; k++) {
 					caseNo++;
@@ -590,13 +592,30 @@ for (const config of DEL_CONFIGS) {
 					} catch (err) {
 						opError = String((err as Error).message).slice(0, 80);
 					}
-					if (scenario.includes("retry") && opError) {
+					// A retry after a deadlock of an attempt that already took its row locks compares the target set that
+					// attempt took (what each row was, or that it was absent): P was absent
+					// then (the stale unlink), so a P the other store wrote between the attempts refuses the retry (a
+					// known refusal, nothing removed) and stays whole. Only that refusal is a retry allowed to fail.
+					const frozen = scenario.startsWith("B") && lockAt > 0 && k > lockAt && k < statements;
+					const refusedByFrozenSet = frozen && opError.startsWith("Session file changed before rewrite:");
+					if (scenario.includes("retry") && opError && !refusedByFrozenSet) {
 						bad.push(
 							`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}): retry did not succeed: ${opError}`,
 						);
 					}
+					const log = counter.log;
 					const sent = counter.disarm();
-					if (k === 0) statements = sent;
+					if (k === 0) {
+						statements = sent;
+						// PostgreSQL locks the named rows in the transaction; MySQL and MariaDB read them before it, without a
+						// lock, and take none of a path they found absent there, so they have no such statement.
+						lockAt =
+							log.findIndex(statement =>
+								/^SELECT path FROM \S+ WHERE path IN \(.*\bFOR UPDATE/.test(statement),
+							) + 1;
+						if (config.adapter === "postgres" && scenario.startsWith("B") && lockAt === 0)
+							bad.push(`${scenario}: the dry run locked no session row`);
+					}
 					const wrote = pending ? await pending : "none";
 					const states: string[] = [];
 					if (
@@ -613,6 +632,13 @@ for (const config of DEL_CONFIGS) {
 							);
 						if (wrote === "none" && !opError && p !== "gone" && !sqliteInside)
 							bad.push(`${scenario} k=${k}: the delete ran and P is ${p}`);
+						// The file another store wrote after the first attempt's locks is never removed by the retry.
+						if (frozen && wrote === "ok" && p !== "whole")
+							bad.push(
+								`${scenario} k=${k} (${counter.log[k - 1]?.slice(0, 70)}) op=${opError}: the retry left P ${p}`,
+							);
+						if (refusedByFrozenSet && p !== "whole")
+							bad.push(`${scenario} k=${k}: the retry was refused and P is ${p}`);
 					} else {
 						const p = await stateOf(db, P, bodyA, ID_A, hash);
 						states.push(`P ${p}`);

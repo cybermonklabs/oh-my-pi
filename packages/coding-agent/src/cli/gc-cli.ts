@@ -45,7 +45,13 @@ import {
 } from "../session/session-archive";
 import { codeOf, statIfPresent, withGcLock } from "../session/gc-lock";
 import type { LeaseHandle } from "../session/lease-client";
-import { collectBlobRefHashes, readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
+import type { JournalRevision } from "../session/journal-revision";
+import {
+	collectBlobRefHashes,
+	readSessionHeaderId,
+	storedTranscriptChunks,
+	transcriptByteChunks,
+} from "../session/session-loader";
 import {
 	FileSessionStorage,
 	retryRacedRead,
@@ -53,6 +59,7 @@ import {
 	type SessionStorage,
 	tryAcquireSessionLease,
 } from "../session/session-storage";
+import { SessionIndexUnconfirmedError } from "../session/session-storage-errors";
 import { resolveSessionStorage } from "../session/session-storage-config";
 import {
 	type CompressCandidate,
@@ -158,6 +165,11 @@ export interface BlobGcResult {
 	errors: string[];
 	/** Under SQL session storage: the blob table's rows no session names (see `SessionBlobTier.sweep`). */
 	table?: SessionBlobSweep;
+	/**
+	 * The blob table's pass failed, so its counts are unknown: a pass whose reply was lost may have deleted rows. A
+	 * later gc run is a fresh pass and reports only its own counts (CHAIN9 section 9).
+	 */
+	tableCountsUnknown?: true;
 	/** Stored-session roots came from complete references; no stored transcript was read. */
 	fromReferences?: true;
 	/** Nonempty stored-session reference sets written by an explicit backfill, and whether it wrote its mark. */
@@ -616,6 +628,24 @@ function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
 		return;
 	}
 	collectBlobRefHashes(line, hashes);
+}
+
+/** How many times gc's backfill reads a session again after a `stale` reference answer (CHAIN9 section 9a). */
+const BACKFILL_STALE_RETRIES = 3;
+
+/**
+ * The stored bytes of `file` from one read, handing `onRevision` the revision of the row they came from (the read's
+ * start record): the revision a reference backfill compares under the session row's lock.
+ */
+async function* storedBytesAt(
+	file: string,
+	storage: SessionStorage,
+	onRevision: (revision: JournalRevision | undefined) => void,
+): AsyncGenerator<Uint8Array> {
+	for await (const chunk of storedTranscriptChunks(file, storage)) {
+		if (chunk instanceof Uint8Array) yield chunk;
+		else onRevision(chunk.journalRevision);
+	}
 }
 
 /** Scan one complete line at a time, holding only the current chunk and partial line. */
@@ -1080,22 +1110,48 @@ async function runBlobGc(
 			let unwritten = false;
 			for (const file of stored) {
 				let named = new Set<string>();
-				try {
-					// A rewrite raced the read: start again rather than overlooking that transcript's references.
-					await retryRacedRead(() => {
-						named = new Set();
-						return collectBlobHashesFromChunks(transcriptByteChunks(file, storage), named);
-					});
-				} catch (error) {
-					// Removed since the listing: it references nothing anymore.
-					if (codeOf(error) !== "ENOENT") throw error;
-					continue;
-				}
-				for (const hash of named) referenced.hashes.add(hash);
+				// The revision of the transcript `named` came from, read with its bytes when gc writes references.
+				let at: JournalRevision | undefined;
+				// Whether the session is still there; a rewrite that raced the read starts the read again rather than
+				// overlooking that transcript's references.
+				const read = async (): Promise<boolean> => {
+					try {
+						await retryRacedRead(() => {
+							named = new Set();
+							at = undefined;
+							const chunks = writing
+								? storedBytesAt(file, storage, revision => {
+										at = revision;
+									})
+								: transcriptByteChunks(file, storage);
+							return collectBlobHashesFromChunks(chunks, named);
+						});
+					} catch (error) {
+						// Removed since the listing: it references nothing anymore.
+						if (codeOf(error) !== "ENOENT") throw error;
+						return false;
+					}
+					for (const hash of named) referenced.hashes.add(hash);
+					return true;
+				};
+				if (!(await read())) continue;
 				if (!writing?.backfillReferences || !backfill || named.size === 0) continue;
 				try {
-					await writing.backfillReferences(file, [...named]);
-					backfill.sessions++;
+					// A `stale` answer (the session's row moved since the read: a rewrite, or a title-only update that
+					// wrote no reference) is never done: the session is read again and the references go in at its new
+					// revision, at most BACKFILL_STALE_RETRIES more times (CHAIN9 section 9a).
+					let stale = 0;
+					for (;;) {
+						if (at === undefined) throw new Error("the read gave no revision to write the references at");
+						if (await writing.backfillReferences(file, [...named], at)) {
+							backfill.sessions++;
+							break;
+						}
+						if (++stale > BACKFILL_STALE_RETRIES) {
+							throw new Error(`the session changed under each of ${stale} tries`);
+						}
+						if (!(await read()) || named.size === 0) break;
+					}
 				} catch (error) {
 					unwritten = true;
 					referenced.unresolved.push(`${file}: its blob references could not be written: ${errorMessage(error)}`);
@@ -1203,6 +1259,7 @@ async function runBlobGc(
 			try {
 				result.table = await tier.sweep(kept, GC_WRITE_GRACE_MS, options.apply);
 			} catch (error) {
+				result.tableCountsUnknown = true;
 				result.errors.push(`blob table: ${errorMessage(error)}`);
 			}
 		}
@@ -1254,7 +1311,13 @@ async function listFilesIfPresent(dir: string): Promise<string[]> {
  * the removal, never authorize it.
  */
 async function sessionFileMissing(sessionFile: string, storage: SessionStorage): Promise<boolean> {
-	if (!(storage instanceof FileSessionStorage) && (await storage.exists(sessionFile))) return false;
+	try {
+		if (!(storage instanceof FileSessionStorage) && (await storage.exists(sessionFile))) return false;
+	} catch (error) {
+		// A target the store holds as unconfirmed (CHAIN9 section 5) is not verifiably gone: it counts as present.
+		if (error instanceof SessionIndexUnconfirmedError) return false;
+		throw error;
+	}
 	try {
 		return !(await fs.stat(sessionFile)).isFile();
 	} catch (error) {
@@ -2279,6 +2342,12 @@ function renderText(result: GcResult): string {
 		if (result.blobs.table) {
 			const table = result.blobs.table;
 			lines.push(`blob table: ${table.deleted}/${table.candidates} rows, ${formatBytes(table.bytes)}`);
+		} else if (result.blobs.tableCountsUnknown) {
+			const failure = result.blobs.errors.find(error => error.startsWith("blob table: "));
+			lines.push(
+				`blob table: counts unknown (the pass failed: ${failure?.slice("blob table: ".length) ?? "no error recorded"}); ` +
+					"the next gc run reports its own pass",
+			);
 		}
 		if (result.blobs.fromReferences) lines.push("blob refs: read from the references table (marked complete)");
 		if (result.blobs.backfill) {

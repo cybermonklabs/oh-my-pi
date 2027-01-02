@@ -7,7 +7,7 @@ import { isEnoent, isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import { settlesTurn } from "../session/exit-diagnostics";
 import { type FileEntry, type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { readAdoptionSlices, sessionHeaderAdoption } from "../session/session-loader";
-import { retryRacedRead, type SessionStorage } from "../session/session-storage";
+import { retryRacedRead, type SessionStorage, statReconciled } from "../session/session-storage";
 import type { SubSessionFile } from "../session/sub-sessions";
 
 /** Share the first 4 KiB of I/O between header validation and the transcript tail. */
@@ -32,7 +32,7 @@ async function readAdoptedSlices(
 		return await retryRacedRead(async () => {
 			// The parse follows the size, and a key-indexed store answers the synchronous stat only for a key it loaded.
 			await storage.load?.({ paths: [file] });
-			const size = storage.statSync(file).size;
+			const size = (await statReconciled(storage, file)).size;
 			const [head, tail] = await readAdoptionSlices(storage, file, HEADER_BYTES, suffixBytes, size);
 			const { header } = await sessionHeaderAdoption(file, storage, size, head, HEADER_BYTES);
 			return { tail, size, header: header !== undefined };

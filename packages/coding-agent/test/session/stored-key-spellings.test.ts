@@ -23,6 +23,7 @@ import {
 	SessionLeaseLostError,
 	type SessionStorage,
 	type SessionStorageScope,
+	type SessionWriteOwner,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import {
@@ -518,13 +519,16 @@ for (const store of STORES) {
 			const release = Promise.withResolvers<void>();
 			scope.defer(() => release.resolve());
 			const rename = w.storage.renameNoReplace?.bind(w.storage);
-			const spy = spyOn(w.storage, "renameNoReplace").mockImplementation(async (from: string, to: string) => {
-				if (from === child) {
-					atChild.resolve();
-					await release.promise;
-				}
-				return rename?.(from, to);
-			});
+			const spy = spyOn(w.storage, "renameNoReplace").mockImplementation(
+				async (from: string, to: string, options?: SessionWriteOwner) => {
+					if (from === child) {
+						atChild.resolve();
+						await release.promise;
+					}
+					// The options too: they carry the move's `pinOwner` (r6 section 13, 02:58Z).
+					return rename?.(from, to, options);
+				},
+			);
 			scope.defer(() => spy.mockRestore());
 			const move = manager.moveTo(w.here, path.dirname(destination));
 			await atChild.promise;

@@ -1,23 +1,29 @@
 /**
- * SQL session storage sends the transcript lines a path queues behind an
- * append in flight to the database together: one transaction checks the size
- * once and stores them all, as parts of at most 1 MiB, with no string past
- * 16 MiB. A batch whose transaction rolled back runs again one transaction a
- * line, each line taking the outcome it would have had alone; a batch whose
- * COMMIT may have landed is not sent again.
+ * SQL session storage sends each `append` call as one request, in a transaction of its own, so that each call's
+ * retry handle binds its own lines: the calls a path queues behind one in flight run after it, one at a time, in the
+ * order queued. The session manager joins the entries that wait behind its call in flight into one call
+ * (sql-session-manager-append-join.test.ts). A call's lines (the manager's chunk) are one request: they commit
+ * together or not at all, as parts of at most 1 MiB on MySQL, MariaDB and SQLite (one part a call on PostgreSQL), with
+ * no string past 16 MiB. A call queued behind one refused before its COMMIT is not sent. A call whose COMMIT answer
+ * is lost is settled by its receipt (`replayed`) and never sent again.
  *
  * Runs on SQLite always, on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names
  * a throwaway database, and on MySQL when `OMP_TEST_SQL_MYSQL_URL` does.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	SessionWriteConflictError,
+	SessionWriteNotSentError,
+	statReconciled,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 import { TestClient, type TransactionRecord } from "./sql-transaction-recorder";
 
 const MiB = 1024 * 1024;
-/** The largest part SQL storage stores for a batch of appends. */
+/** The largest part SQL storage stores for an append on MySQL, MariaDB and SQLite. */
 const PART_BYTES = MiB;
 /** No statement text or bound value may reach past this. */
 const STRING_BOUND = 16 * MiB;
@@ -63,12 +69,59 @@ function holdNextPartWrite(db: LeaseDb, client: TestClient): { reached: Promise<
 	return { reached: reached.promise, release: () => gate.resolve() };
 }
 
+/**
+ * `client` counting the store's transactions open at once: `BEGIN`/`START TRANSACTION` to `COMMIT`/`ROLLBACK` on a
+ * reserved connection or on SQLite's one connection, and each `transaction()`.
+ */
+function countingOpen(client: SqlSessionStorageClient, count: { open: number; most: number }): SqlSessionStorageClient {
+	const opened = (query: string): void => {
+		if (!/^\s*(?:BEGIN|START\s+TRANSACTION)\b/i.test(query)) return;
+		count.open++;
+		count.most = Math.max(count.most, count.open);
+	};
+	const ended = (query: string): void => {
+		if (query === "COMMIT" || query === "ROLLBACK") count.open--;
+	};
+	const unsafe =
+		(executor: Pick<SqlSessionStorageClient, "unsafe">): SqlSessionStorageClient["unsafe"] =>
+		async (query, values) => {
+			opened(query);
+			try {
+				return await executor.unsafe(query, values);
+			} finally {
+				ended(query);
+			}
+		};
+	return {
+		options: client.options,
+		unsafe: unsafe(client),
+		transaction: async callback => {
+			opened("BEGIN");
+			try {
+				return await client.transaction(callback);
+			} finally {
+				ended("COMMIT");
+			}
+		},
+		reserve: client.reserve
+			? async () => {
+					const connection = await client.reserve!();
+					return { ...connection, unsafe: unsafe(connection) };
+				}
+			: undefined,
+		end: () => client.end?.() ?? Promise.resolve(),
+	};
+}
+
 /** A claimed session through `client`, with its header written. */
 async function openSession(
 	db: LeaseDb,
 	client: TestClient,
+	count?: { open: number; most: number },
 ): Promise<{ storage: SqlSessionStorage; file: string; header: string; release: () => void }> {
-	const storage = await db.open({ wrap: inner => client.wrap(inner) });
+	const storage = await db.open({
+		wrap: inner => (count ? countingOpen(client.wrap(inner), count) : client.wrap(inner)),
+	});
 	const file = path.join(db.dir.path(), "sessions", "-project-", `2026-11-23T00-00-00-000Z_${ID}.jsonl`);
 	const release = await storage.acquireSessionClaim?.(ID, file);
 	if (!release) throw new Error("the store did not claim the session");
@@ -110,16 +163,17 @@ function sha256(text: string): string {
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
-	describe.skipIf(!url)(`SQL session storage appends a path's queued lines together (${adapter})`, () => {
+	describe.skipIf(!url)(`SQL session storage appends a path's queued calls (${adapter})`, () => {
 		it(
-			"appends a path's queued lines in one transaction, in order, and settles each line with its batch",
+			"appends each queued call in a transaction of its own, one at a time, in the order queued",
 			async () => {
-				// If this regresses, a busy session sends each transcript line in its own transaction, so ten
-				// subagents' lines outrun the connection pool and pile up in memory; or a batch stores a part,
-				// or builds a string, as long as everything it carries.
+				// If this regresses, a busy session's queued appends run at once and outrun the connection pool, or
+				// land out of order; or an append stores a part, or builds a string, as long as everything it carries.
+				// Each call is its own request: the store joins no calls.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const client = new TestClient();
-				const { storage, file, header, release } = await openSession(db, client);
+				const count = { open: 0, most: 0 };
+				const { storage, file, header, release } = await openSession(db, client, count);
 				try {
 					const writer = storage.openWriter(file);
 					const mark = client.transactions.length;
@@ -132,11 +186,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					await held.reached;
 					// Queued while the first line's transaction runs: about 17 MiB of ~100 KiB lines of one-,
 					// three- and four-byte characters, and in the middle one of 3 MiB, longer than a part.
+					const long = message("long", "€😀".repeat(Math.ceil((3 * MiB) / 7)));
 					const queued: string[] = [];
 					for (let n = 0; n < 170; n++) {
-						if (n === 85) queued.push(message("long", "€😀".repeat(Math.ceil((3 * MiB) / 7))));
+						if (n === 85) queued.push(long);
 						queued.push(message(`m${n}`, `${n} ${"a€😀b".repeat(11_000 + n)}`));
 					}
+					count.most = count.open;
 					for (const line of queued) appends.push(writer.append(line).then(() => settledAt.push(commits())));
 					held.release();
 					await Promise.all(appends);
@@ -146,13 +202,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					expect({
 						commits: commits(),
 						settledAt,
-						partsWithinPartBytes: Math.max(...parts) <= PART_BYTES,
+						openAtOnce: count.most,
+						largestPart: Math.max(...parts),
 						longestString: client.longest.bytes <= STRING_BOUND ? "bounded" : client.longest.what,
 					}).toEqual({
-						// The first line alone, then every line queued behind it in one transaction.
-						commits: 2,
-						settledAt: [1, ...queued.map(() => 2)],
-						partsWithinPartBytes: true,
+						// The first line, then each queued call in a transaction of its own, in the order queued.
+						commits: 1 + queued.length,
+						settledAt: [1, ...queued.map((_, n) => n + 2)],
+						openAtOnce: 1,
+						// MySQL, MariaDB and SQLite cut a line into parts of at most 1 MiB; PostgreSQL stores an append
+						// as one part, bound in its one statement.
+						largestPart: adapter === "postgres" ? Buffer.byteLength(long) : PART_BYTES,
 						longestString: "bounded",
 					});
 					const body = header + first + queued.join("");
@@ -172,10 +232,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		it(
-			"runs a failed batch's lines again one transaction each, so the lines before a failing size check commit and the lines after it fail as they did",
+			"refuses a queued call whose size check fails and sends no call queued behind it",
 			async () => {
-				// If this regresses, one failed statement loses every line of a batch that would have landed
-				// alone, or lands lines behind a size check that refused the line before them, mixing this
+				// If this regresses, a line lands behind a size check that refused the line before it, mixing this
 				// session's lines into another writer's.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const client = new TestClient();
@@ -193,16 +252,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					const held = holdNextPartWrite(db, client);
 					const zero = writer.append(lines.zero);
 					await held.reached;
-					// The batch's statement that carries its lines fails, unsent (on MySQL and SQLite its part insert,
-					// after its row grew; on PostgreSQL its one statement): the transaction rolls back.
-					const batched = lines.one + lines.two + lines.three;
-					client.beforeStatement = (_query, values) => {
-						if (!values.includes(batched)) return;
-						client.beforeStatement = undefined;
-						throw new Error("canceling statement due to statement timeout");
-					};
-					// Once the first line committed again, alone, another writer appends: the second line's size
-					// check, and so the second line, fails.
+					// Once the first queued line committed, another writer appends: the second line's size check, and so
+					// the second line, fails.
 					client.afterCommit = async record => {
 						if (!record.values.includes(lines.one)) return;
 						client.afterCommit = undefined;
@@ -214,10 +265,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					const [one, two, three] = await Promise.all(queued);
 
 					const conflict = two && "error" in two ? two.error : undefined;
+					const notSent = three && "error" in three ? three.error : undefined;
 					expect({
 						one,
 						two: conflict instanceof SessionWriteConflictError,
-						three: three && "error" in three && three.error === conflict,
+						// Not sent: its frame holds the refused line before it; the refusal is its cause.
+						three: notSent instanceof SessionWriteNotSentError && notSent.cause === conflict,
 						writerError: writer.getError() === conflict,
 					}).toEqual({ one: { ok: true }, two: true, three: true, writerError: true });
 					expect(
@@ -227,7 +280,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							.map(record => ({ committed: record.committed, lines: carried(record, Object.keys(lines)) })),
 					).toEqual([
 						{ committed: true, lines: ["zero"] },
-						{ committed: false, lines: ["one", "two", "three"] },
 						{ committed: true, lines: ["one"] },
 						// Refused at its size check, so the third line sends nothing. On MySQL and SQLite the check comes
 						// before the line is bound; on PostgreSQL it is in the statement that carries the line.
@@ -248,11 +300,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		it(
-			"fails a batch whose COMMIT outcome is unknown without replaying its lines",
+			"fails a call whose statement fails before its COMMIT as a whole, runs none of its lines again, and sends no call queued behind it",
 			async () => {
-				// If this regresses, a batch whose connection dropped as it committed is sent again, and a
-				// store that does not check sizes appends its lines twice; or such a batch stores a part past
-				// 1 MiB.
+				// If this regresses, one failed statement lands some of a call's lines, or runs them again one by one
+				// (a call is one request, which only `void` splits); or a call queued behind it lands
+				// after the gap.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const client = new TestClient();
 				const { storage, file, header, release } = await openSession(db, client);
@@ -261,56 +313,124 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					const mark = client.transactions.length;
 					const lines = {
 						zero: message("zero", "the line in flight"),
-						one: message("one", "first queued line"),
-						two: message("two", `a line longer than a part ${"€😀".repeat(Math.ceil((2.5 * MiB) / 7))}`),
-						three: message("three", "third queued line"),
+						one: message("one", "first line of the call"),
+						two: message("two", "second line of the call"),
+						three: message("three", "third line of the call"),
+						four: message("four", "a call of its own"),
 					};
 					const held = holdNextPartWrite(db, client);
 					const zero = writer.append(lines.zero);
 					await held.reached;
-					// The batch's COMMIT lands, and then its connection is lost: the store cannot tell it landed.
+					// The statement that carries the call's lines fails, unsent (on MySQL and SQLite its part insert,
+					// after its row grew; on PostgreSQL its one statement): the transaction rolls back.
+					const call = lines.one + lines.two + lines.three;
+					const timeout = new Error("canceling statement due to statement timeout");
+					client.beforeStatement = (_query, values) => {
+						if (!values.includes(call)) return;
+						client.beforeStatement = undefined;
+						throw timeout;
+					};
+					const batch = outcome(writer.append(call));
+					const four = outcome(writer.append(lines.four));
+					held.release();
+					await zero;
+					const [failed, after] = await Promise.all([batch, four]);
+
+					const notSent = "error" in after ? after.error : undefined;
+					expect({
+						// Thrown as it is: an attempt that never handed its COMMIT over (sql-session-storage.ts #journal).
+						failed,
+						four: notSent instanceof SessionWriteNotSentError && notSent.cause === timeout,
+					}).toEqual({ failed: { error: timeout }, four: true });
+					expect(
+						client.transactions
+							.slice(mark)
+							.filter(record => touchesSession(db, record))
+							.map(record => ({ committed: record.committed, lines: carried(record, Object.keys(lines)) })),
+					).toEqual([
+						{ committed: true, lines: ["zero"] },
+						{ committed: false, lines: ["one", "two", "three"] },
+					]);
+					const stored = header + lines.zero;
+					expect({ row: await db.row(file), indexed: storage.statSync(file).size }).toEqual({
+						row: { content: stored, byteLen: Buffer.byteLength(stored), title: null },
+						indexed: Buffer.byteLength(stored),
+					});
+				} finally {
+					release();
+					await storage.drain().catch(() => undefined);
+				}
+			},
+			TIMEOUT,
+		);
+
+		it(
+			"settles a call whose COMMIT answer is lost by its receipt and sends none of its lines again",
+			async () => {
+				// If this regresses, a call whose connection dropped as it committed is sent again, and a store that
+				// does not check sizes appends its lines twice; or such a call stores a part past 1 MiB.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const client = new TestClient();
+				const { storage, file, header, release } = await openSession(db, client);
+				try {
+					const writer = storage.openWriter(file);
+					const mark = client.transactions.length;
+					const lines = {
+						zero: message("zero", "the line in flight"),
+						one: message("one", "first line of the call"),
+						two: message("two", `a line longer than a part ${"€😀".repeat(Math.ceil((2.5 * MiB) / 7))}`),
+						three: message("three", "third line of the call"),
+					};
+					const held = holdNextPartWrite(db, client);
+					const zero = writer.append(lines.zero);
+					await held.reached;
+					// The call's COMMIT lands, and then its connection is lost: the store cannot tell it landed.
 					const commitLost = new Error("Connection closed after COMMIT was sent");
 					client.afterCommit = async record => {
 						if (!carried(record, ["three"]).length) return;
 						client.afterCommit = undefined;
 						throw commitLost;
 					};
-					const queued = [lines.one, lines.two, lines.three].map(line => outcome(writer.append(line)));
+					const call = outcome(writer.append(lines.one + lines.two + lines.three));
 					held.release();
 					await zero;
 
-					expect(await Promise.all(queued)).toEqual([
-						{ error: commitLost },
-						{ error: commitLost },
-						{ error: commitLost },
-					]);
+					// The settle at once reads the call's receipt, `done`: the call answers `replayed`.
+					expect(await call).toEqual({ ok: true });
+					const stored = header + lines.zero + lines.one + lines.two + lines.three;
+					const parts = await partBytes(db, file);
+					const row = await db.row(file);
 					expect({
+						// No transaction after the call's carries its lines: the settle only reads its receipt.
 						transactions: client.transactions
 							.slice(mark)
-							.filter(record => touchesSession(db, record))
+							.filter(record => writesParts(db, record))
 							.map(record => ({ committed: record.committed, lines: carried(record, Object.keys(lines)) })),
 						writerError: writer.getError(),
+						stored: row?.content === stored,
+						byteLen: row?.byteLen,
+						largestPart: Math.max(...parts),
+						// The index holds no size from the attempt until a read started after the settle confirms it.
+						indexed: (() => {
+							try {
+								return storage.statSync(file).size;
+							} catch (err) {
+								return err instanceof Error ? err.name : err;
+							}
+						})(),
+						reconciled: (await statReconciled(storage, file)).size,
 					}).toEqual({
-						// No transaction after the batch's: none of its lines runs again.
 						transactions: [
 							{ committed: true, lines: ["zero"] },
 							{ committed: true, lines: ["one", "two", "three"] },
 						],
-						writerError: commitLost,
-					});
-					const stored = header + lines.zero + lines.one + lines.two + lines.three;
-					const row = await db.row(file);
-					expect({
-						stored: row?.content === stored,
-						byteLen: row?.byteLen,
-						partsWithinPartBytes: Math.max(...(await partBytes(db, file))) <= PART_BYTES,
-						// Each line failed as a failed append fails: the index rolls back past them.
-						indexed: storage.statSync(file).size,
-					}).toEqual({
+						writerError: undefined,
 						stored: true,
 						byteLen: Buffer.byteLength(stored),
-						partsWithinPartBytes: true,
-						indexed: Buffer.byteLength(header + lines.zero),
+						largestPart:
+							adapter === "postgres" ? Buffer.byteLength(lines.one + lines.two + lines.three) : PART_BYTES,
+						indexed: "SessionIndexUnconfirmedError",
+						reconciled: Buffer.byteLength(stored),
 					});
 				} finally {
 					release();

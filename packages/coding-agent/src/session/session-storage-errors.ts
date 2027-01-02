@@ -49,3 +49,22 @@ export class SessionIndexScopeError extends Error {
 		this.path = path;
 	}
 }
+
+/**
+ * A synchronous answer, or `exists`, of an indexed session storage that takes receipts, for a key whose index entry
+ * (present or absent) is unconfirmed (CHAIN9 section 5): a write of it ended replayed, void after its attempt was sent,
+ * or unknown, so the store may hold another size or another presence than the index. The storage refuses rather than
+ * answer a value a caller could act on as confirmed; a caller that needs one awaits `reconcile([path])`
+ * (`SessionStorage.reconcile`), which installs a current read once no request of the key is ambiguous.
+ */
+export class SessionIndexUnconfirmedError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(
+			`Session storage cannot confirm ${path}: a write of it has an outcome the index has not read back; reconcile it first`,
+		);
+		this.name = "SessionIndexUnconfirmedError";
+		this.path = path;
+	}
+}

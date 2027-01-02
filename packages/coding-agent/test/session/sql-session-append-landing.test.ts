@@ -20,11 +20,11 @@ const file = `/sessions/landing/${id}.jsonl`;
 const otherFile = `/sessions/landing/${otherId}.jsonl`;
 const base = transcript(id, "journal one");
 const otherBase = transcript(otherId, "journal two");
-const line = (lineId: string, content: string) =>
-	`${JSON.stringify({ type: "message", id: lineId, message: { role: "user", content } })}\n`;
-const first = line("aa", "alpha");
-const second = line("bb", "bravo");
-const sizeOfPart = Buffer.byteLength(first);
+/** The store's part size on SQLite, MySQL and MariaDB (PART_BYTES in sql-session-storage.ts). */
+const PART_BYTES = 1024 * 1024;
+/** One line of about 1.5 MiB: two parts, the second placed past the first. */
+const long = `${JSON.stringify({ type: "message", id: "aa", message: { role: "user", content: "x".repeat(PART_BYTES + PART_BYTES / 2) } })}\n`;
+const longBytes = Buffer.byteLength(long);
 
 const ELSEWHERE = "a client's size of a file puts an append where the file's bytes do not end";
 const NOT_A_FLAG = "a client's row holds no true or false where the statement projects one";
@@ -200,11 +200,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 	});
 
-	// An append batch on SQLite and MySQL lands its parts at the grown size less its bytes, as the store reads that
-	// size: answered a byte off, its part would land over a byte the file holds or past a gap.
-	describe.skipIf(!url || adapter === "postgres")(`an append batch's landing offset (${adapter})`, () => {
+	// One append on SQLite and MySQL stores a line longer than a part (1 MiB) in parts, each placed from the grown size
+	// less the line's bytes, in the append's one transaction. Each append call is its own request, so two calls no
+	// longer join into one part. A grown size answered a byte off would put a part over a byte the file holds or past
+	// a gap: the append refuses it, and rolls back with nothing written.
+	describe.skipIf(!url || adapter === "postgres")(`an appended line's part offsets (${adapter})`, () => {
 		it.each([-1, 1])(
-			"a batch of two lines whose grown size the client answers %i byte off",
+			"a line of two parts whose grown size the client answers %i byte off",
 			async by => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const writer = await db.open({ claims: false });
@@ -216,61 +218,60 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					await writer.drain();
 					const size = Buffer.byteLength(original);
 					let changed = 0;
-					let batchParts = 0;
+					let partInserts = 0;
 					let arm = false;
 					const storage = await db.open({
 						claims: false,
 						wrap: client =>
 							clientWithRows(client, (query, rows) => {
 								if (!arm) return rows;
-								if (query.startsWith("INSERT INTO") && query.includes("start_offset, content) VALUES")) {
-									batchParts++;
-								}
+								if (query.startsWith("INSERT INTO") && query.includes("start_offset, content) VALUES"))
+									partInserts++;
 								const grown = adapter === "sqlite" ? GROWN(query) : LOCKED(query);
 								if (!armed || changed > 0 || !grown || rows.length !== 1) return rows;
 								changed++;
-								expect(Number(rows[0]?.byte_len)).toBe(size + sizeOfPart * 2);
+								expect(Number(rows[0]?.byte_len)).toBe(size + longBytes);
 								return rows.map(row => ({ ...row, byte_len: shifted(row.byte_len, by) }));
 							}),
 					});
 					arm = true;
-					const lines = storage.openWriter(path);
-					const appended = await outcome(
-						Promise.all([lines.append(first), lines.append(second)])
-							.then(() => lines.close())
-							.then(() => storage.drain())
-							.then(() => "committed"),
-					);
+					const appended = await outcome(appendText(storage, path, long).then(() => "committed"));
 					const parts = await db.sql(
 						`SELECT start_offset FROM ${db.table}_parts WHERE path = @1 ORDER BY start_offset`,
 						[path],
 					);
 					const fresh = await db.open({ claims: false });
+					const read = await outcome(fresh.readText(path));
 					const observed = {
 						appended,
 						changed,
 						starts: parts.map(row => Number(row.start_offset)),
-						readBack: await outcome(fresh.readText(path)),
+						readBack:
+							"value" in read
+								? read.value === original + long
+									? "with the line"
+									: read.value === original
+										? "as before"
+										: "other"
+								: read,
 					};
-					const want = original + first + second;
 					if (!armed) {
-						// The control: the batch's two chained lines land as one part, where the file's bytes end.
-						expect({ ...observed, batchParts }).toEqual({
+						// The control: the line lands in two parts, the second where the first ends, in one request.
+						expect({ ...observed, partInserts: partInserts > 0 }).toEqual({
 							appended: { value: "committed" },
 							changed: 0,
-							starts: [0, size],
-							readBack: { value: want },
-							batchParts: 1,
+							starts: [0, size, size + PART_BYTES],
+							readBack: "with the line",
+							partInserts: true,
 						});
 						continue;
 					}
-					// The batch refuses before it writes a part, and rolls back; the writer then appends each line on its own,
-					// each where the file's bytes end. No part lands over another.
+					// The append refuses before it places a part by the size, and rolls back: the file's bytes as they were.
 					expect(observed).toEqual({
-						appended: { value: "committed" },
+						appended: { refused: expect.stringContaining(ELSEWHERE) },
 						changed: 1,
-						starts: [0, size, size + sizeOfPart],
-						readBack: { value: want },
+						starts: [0],
+						readBack: "as before",
 					});
 				}
 			},
