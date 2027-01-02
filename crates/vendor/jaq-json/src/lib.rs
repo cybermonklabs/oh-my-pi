@@ -358,7 +358,7 @@ fn str_bounds(b: &[u8], utf8: bool, start: Option<&Val>, end: Option<&Val>) -> R
 fn str_bounds_from_start(b: &[u8], start: Option<&Val>, end: Option<&Val>) -> Option<core::ops::Range<usize>> {
     let bound = |v: Option<&Val>| match v {
         Some(Val::Null) => Some(None),
-        Some(Val::Num(n)) if n.as_f64() >= 0.0 => Some(Some(n.as_f64())),
+        Some(Val::Num(n)) => Some(Some(n.as_f64().max(0.0))),
         _ => None,
     };
     let (ds, de) = (bound(start)?, bound(end)?);
