@@ -2787,7 +2787,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 				}
 				flushProgress = true;
-				if (assistantStreaming && !endsRun && !foreignRunOpen) {
+				if (assistantStreaming && !endsRun) {
 					progress.requests += 1;
 					// A sibling yield still validating may be the run's terminal
 					// report; checking now could abort the response before it lands.
