@@ -869,6 +869,13 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 	onLockedOut?: () => void;
 	/** Called when the claim, once held, is lost to another holder. */
 	onLost?: () => void;
+	/**
+	 * Refuse a claim whose holding cannot be verified, with `SessionClaimUnverifiedError`: an error of the claim
+	 * statement, or a SQLite session lock that cannot be taken. Without it such a claim counts as held and guards
+	 * nothing. A strict claim is never registered with the omp daemon: it is a transfer guard held across one
+	 * operation, not a writer a project move waits for.
+	 */
+	strict?: boolean;
 }
 
 /**
