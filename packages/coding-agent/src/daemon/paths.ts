@@ -17,24 +17,24 @@ import { DAEMON_DIR_ENV, DAEMON_ENABLED_ENV, DAEMON_TCP_ENV } from "./protocol";
 /** How the user turns the daemon off, named in every refusal. */
 const DAEMON_OFF_HOW = `daemon.enabled is false or ${DAEMON_ENABLED_ENV}=off`;
 
-/** Whether this process set `OMP_DAEMON=off` for `daemon.enabled: false`. */
-let exportedOff = false;
+/** `daemon.enabled` as this process first applied it; undefined until then. */
+let appliedEnabled: boolean | undefined;
 
 /**
- * Apply the `daemon.enabled` setting to this process. Off sets `OMP_DAEMON=off` unless the
- * environment already names a value, so worker threads and child processes (a nested `omp`, an
- * `o2ctl` in a bash step) refuse the daemon too. The variable then outranks the configured value,
- * so the daemon stays off for the life of the process.
+ * Apply the `daemon.enabled` setting to this process, once: the first value applied holds until
+ * the process exits, and later changes take effect at the next start of omp. Off sets
+ * `OMP_DAEMON=off` unless the environment already names a value, so worker threads and child
+ * processes (a nested `omp`, an `o2ctl` in a bash step) refuse the daemon too.
  */
 export function setDaemonEnabled(enabled: boolean): void {
-	if (!enabled) {
-		if (process.env[DAEMON_ENABLED_ENV]) return;
-		process.env[DAEMON_ENABLED_ENV] = "off";
-		exportedOff = true;
-	} else if (exportedOff && process.env[DAEMON_ENABLED_ENV] === "off") {
-		delete process.env[DAEMON_ENABLED_ENV];
-		exportedOff = false;
-	}
+	if (appliedEnabled !== undefined) return;
+	appliedEnabled = enabled;
+	if (!enabled && !process.env[DAEMON_ENABLED_ENV]) process.env[DAEMON_ENABLED_ENV] = "off";
+}
+
+/** Whether this process already applied `daemon.enabled` ({@link setDaemonEnabled}). */
+export function daemonSettingApplied(): boolean {
+	return appliedEnabled !== undefined;
 }
 
 /**

@@ -35,6 +35,7 @@ import {
 	daemonDir,
 	daemonDisabled,
 	daemonEndpoint,
+	daemonOffMessage,
 	daemonTcpAddress,
 	daemonTokenPath,
 } from "./paths";
@@ -64,8 +65,9 @@ import {
 	type UnitSnapshot,
 } from "./protocol";
 import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
+import { daemonTurnedOff } from "./off";
 
-export { canonicalProjectDir, DaemonDisabledError, daemonDisabled };
+export { canonicalProjectDir, DaemonDisabledError, daemonDisabled, daemonOffMessage, daemonTurnedOff };
 
 /** Per-attempt dial timeout. */
 const DIAL_TIMEOUT_MS = 250;
@@ -736,7 +738,7 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	async #connectOnce(): Promise<void> {
-		if (daemonDisabled()) throw new DaemonDisabledError();
+		if (await daemonTurnedOff()) throw new DaemonDisabledError();
 		let token: string;
 		if (this.#options.spawn) {
 			// Read per attempt: a deleted runtime dir needs a fresh token before any daemon can start.
@@ -1334,7 +1336,7 @@ export async function probeDaemon(options?: {
 	/** False: a request refused by a restarting daemon rejects with {@link DaemonRestartingError} at once. */
 	awaitRestart?: boolean;
 }): Promise<DaemonClient | undefined> {
-	if (daemonDisabled()) return undefined;
+	if (await daemonTurnedOff()) return undefined;
 	const client = new DaemonConnection({
 		spawn: false,
 		upgrade: options?.capability ?? false,

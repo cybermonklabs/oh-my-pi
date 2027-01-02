@@ -15,6 +15,8 @@ import {
 	smolLmWeightsReady,
 } from "../predict/smollm-weights";
 import { shutdownTinyTitleClient, tinyTitleClient, tinyWorkerUsesMlx } from "../tiny/title-client";
+import { daemonTurnedOff } from "../daemon/off";
+import { daemonOffMessage } from "../daemon/paths";
 
 /** CLI key for the word-completion model (`spelling.autocomplete` `auto`/`smollm`). */
 const SMOLLM_KEY = "smollm";
@@ -194,18 +196,29 @@ export async function runTinyModelsCommand(command: TinyModelsCommandArgs): Prom
 
 	const wantsSmolLm = command.model === SMOLLM_KEY || command.model === "all";
 	const models = command.model === SMOLLM_KEY ? [] : resolveModels(command.model);
+	const daemonOff = models.length > 0 && (await daemonTurnedOff());
 	const results: DownloadResult[] = [];
-	try {
-		for (const model of models) {
-			results.push(await downloadOne(model, command.flags.json));
+	if (daemonOff) {
+		const error = daemonOffMessage("omp tiny-models download");
+		for (const model of models) results.push({ model, ok: false, error });
+		if (!command.flags.json) process.stderr.write(`${error}\n`);
+	} else {
+		try {
+			for (const model of models) {
+				results.push(await downloadOne(model, command.flags.json));
+			}
+		} finally {
+			await shutdownTinyTitleClient();
 		}
-	} finally {
-		await shutdownTinyTitleClient();
 	}
 	if (wantsSmolLm) results.push(await downloadSmolLm(command.flags.json));
 
 	if (command.flags.json) {
 		writeLine(JSON.stringify({ results }));
+	}
+	if (daemonOff) {
+		process.exitCode = 1;
+		return;
 	}
 	if (results.some(result => !result.ok)) {
 		throw new Error("One or more tiny title models failed to download");

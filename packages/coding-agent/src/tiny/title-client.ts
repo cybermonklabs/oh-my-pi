@@ -24,6 +24,7 @@ import {
 	type InferOpenSpec,
 	smokeTestInferWorker,
 } from "../daemon/modules/infer";
+import { daemonDisabled, daemonOffMessage } from "../daemon/paths";
 import { inferenceWorkerEnv, resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import { MLX_DEVICE, resolveTinyModelDevicePreference, tinyMlxSupported, tinyModelDeviceSettingToEnv } from "./device";
 import { tinyModelDtypeSettingToEnv } from "./dtype";
@@ -283,6 +284,7 @@ export class TinyTitleClient {
 	#progressListeners = new Set<(event: TinyTitleProgressEvent) => void>();
 	#downloads = new ModelDownloadActivity(modelKey => getTinyLocalModelSpec(modelKey)?.label ?? modelKey);
 	#nextRequestId = 0;
+	#offNoticed = false;
 
 	/** `active` turns false once the worker opening this spec was replaced or terminated. */
 	async #openSpec(modelKey: TinyLocalModelKey, active: () => boolean): Promise<InferOpenSpec> {
@@ -341,6 +343,11 @@ export class TinyTitleClient {
 	): Promise<string | null> {
 		const options = normalizeTinyTitleGenerateOptions(optionsOrSignal);
 		if (!isTinyLocalModelKey(modelKey)) return null;
+		if (daemonDisabled()) {
+			if (!this.#offNoticed) logger.warn(daemonOffMessage("Automatic session titles"));
+			this.#offNoticed = true;
+			return null;
+		}
 		if (options.signal?.aborted || this.#hasFailed(modelKey)) return null;
 		const { promise, resolve } = Promise.withResolvers<string | null>();
 		const request: TinyWorkerRequest = {

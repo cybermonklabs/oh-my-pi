@@ -71,6 +71,7 @@ import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
+import { setDaemonSettingsLoader } from "../daemon/off";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -5102,6 +5103,8 @@ export const settings = new Proxy({} as Settings, {
 		return value;
 	},
 });
+
+setDaemonSettingsLoader(() => Settings.loadReadOnly());
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Helpers

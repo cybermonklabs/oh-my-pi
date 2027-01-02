@@ -21,6 +21,8 @@ import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
+import { Settings } from "../config/settings";
+import { daemonTurnedOff } from "./off";
 import {
 	daemonDbPath,
 	daemonDir,
@@ -28,6 +30,7 @@ import {
 	daemonHandoverPath,
 	daemonLaunchClaimPath,
 	daemonLockPath,
+	daemonOffMessage,
 	daemonStartFailurePath,
 	daemonTcpAddress,
 	daemonTokenPath,
@@ -597,8 +600,16 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 	}
 }
 
-/** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
+/**
+ * Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another
+ * daemon holds the lock. Refuses, creating nothing, while the daemon is turned off.
+ */
 export async function startDaemonFromEnvironment(): Promise<void> {
+	if (await daemonTurnedOff(() => Settings.loadReadOnly())) {
+		process.stderr.write(`${daemonOffMessage("omp daemon")}\n`);
+		process.exitCode = 1;
+		return;
+	}
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
 	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });

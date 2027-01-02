@@ -35,6 +35,8 @@ import { isGuardError, keepGuardFields } from "@oh-my-pi/pi-utils/held-file";
 import { requireSqliteLocksForDsn, SqliteLegacyConnectionError } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
+import { setDaemonEnabled } from "../daemon/paths";
+import { cfgDaemonEnabled } from "../daemon/settings";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
 import {
 	isPostgresUrl,
@@ -426,14 +428,14 @@ export function serverSqlState(error: Error): string | undefined {
  * Resolve the configured storage and install it as the process default. A
  * command outside the root command (`omp anonymize`, `omp render`, `omp
  * share`, …) never reaches the start-up install, so it calls this before it
- * resolves or lists any session. Throws {@link SessionStorageConfigError} on
- * the same refusals as {@link resolveSessionStorage}.
+ * resolves or lists any session. It also applies `daemon.enabled` from the same
+ * settings, before any session lease reaches the daemon. Throws
+ * {@link SessionStorageConfigError} on the same refusals as {@link resolveSessionStorage}.
  */
 export async function installConfiguredSessionStorage(cwd: string = process.cwd()): Promise<SessionStorage> {
-	const storage = await resolveSessionStorage({
-		settings: await Settings.loadReadOnly({ cwd }),
-		env: process.env,
-	});
+	const settings = await Settings.loadReadOnly({ cwd });
+	setDaemonEnabled(cfgDaemonEnabled.get(settings));
+	const storage = await resolveSessionStorage({ settings, env: process.env });
 	setDefaultSessionStorage(storage);
 	return storage;
 }

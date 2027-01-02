@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const mcpFixture = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
@@ -119,6 +120,8 @@ interface Launch {
 	/** Configure the `probe` MCP server, with its tool offered top-level (`tools.commands: false`) rather than as a bash command. */
 	mcp?: boolean;
 	args?: string[];
+	/** The whole argument list after the CLI entry, in place of the agent flags and `args`. */
+	argv?: string[];
 }
 
 /** Runs `omp -p` in a clean home whose one model is served at `baseUrl`, with a private daemon dir. */
@@ -137,6 +140,7 @@ async function runCli(temp: TempDir, launch: Launch) {
 	const config = {
 		daemon: launch.off === "config" ? { enabled: false } : undefined,
 		tools: { commands: !launch.mcp },
+		providers: { maxInFlightRequests: { loopback: 1 } },
 	};
 	if (launch.mcp) {
 		const probe = { type: "stdio", command: process.execPath, args: [mcpFixture], env: { SRV_NAME: "probe" } };
@@ -153,10 +157,14 @@ async function runCli(temp: TempDir, launch: Launch) {
 		NODE_ENV: "test",
 	};
 	if (launch.off === "env") env.OMP_DAEMON = "off";
-	const proc = Bun.spawn(
-		[process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", ...(launch.args ?? ["-p", "go"])],
-		{ cwd: temp.path(), env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
-	);
+	const argv = launch.argv ?? ["--no-title", "--no-lsp", "--no-extensions", ...(launch.args ?? ["-p", "go"])];
+	const proc = Bun.spawn([process.execPath, cliEntry, ...argv], {
+		cwd: temp.path(),
+		env,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	const [exitCode, stdout, stderr] = await Promise.all([
 		proc.exited,
 		new Response(proc.stdout).text(),
@@ -171,6 +179,42 @@ function expectNoDaemon(daemonDir: string) {
 	expect(fs.existsSync(daemonDir) ? fs.readdirSync(daemonDir, { recursive: true }) : "no daemon dir").toBe(
 		"no daemon dir",
 	);
+}
+
+/**
+ * A private daemon dir holding a token and a listening socket at the daemon endpoint, so a client
+ * that ignores the off switch dials it: counts every connection made to that socket.
+ */
+function daemonSentinel(daemonDir: string) {
+	fs.mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path.join(daemonDir, "token"), "sentinel-token", { mode: 0o600 });
+	let accepted = 0;
+	const listener = Bun.listen({
+		unix: ipcEndpoint(daemonDir, "daemon"),
+		socket: {
+			open(socket) {
+				accepted++;
+				socket.end();
+			},
+			data() {},
+		},
+	});
+	const files = () => fs.readdirSync(daemonDir, { recursive: true }).sort();
+	const before = files();
+	return {
+		/** The run dialed nothing and left only the sentinel's own files and no daemon process. */
+		expectUntouched() {
+			expect(processesOf(daemonDir).map(({ cmdline }) => cmdline.replaceAll("\0", " "))).toEqual([]);
+			expect({ accepted, files: files() }).toEqual({ accepted: 0, files: before });
+		},
+		stop: () => listener.stop(true),
+	};
+}
+
+/** Stderr is exactly one line that says the daemon is off, with no stack. */
+function expectOneOffLine(stderr: string) {
+	expect(stderr.trim().split("\n")).toHaveLength(1);
+	expect(stderr).toContain(OFF_NOTICE);
 }
 
 describe("omp with the daemon turned off", () => {
@@ -257,4 +301,101 @@ describe("omp with the daemon turned off", () => {
 			server.stop(true);
 		}
 	}, 90_000);
+
+	test("a limited provider request completes with the daemon off", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-limited-provider-");
+		const { server, requests } = scriptedProvider([]);
+		try {
+			const result = await runCli(temp, { baseUrl: server.url, off: "config" });
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+			expect(requests).toHaveLength(1);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 20_000);
+
+	test("the daemon worker entry refuses in one line, exits 1 and creates nothing", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-worker-");
+		const { server } = scriptedProvider([]);
+		try {
+			for (const off of ["env", "config"] as const) {
+				const result = await runCli(temp, { baseUrl: server.url, off, argv: ["__omp_worker_daemon"] });
+				expectOneOffLine(result.stderr);
+				expect(result.exitCode).toBe(1);
+				expectNoDaemon(result.daemonDir);
+			}
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("omp --smoke-test says the daemon is off in one line and exits 1", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-smoke-");
+		const { server } = scriptedProvider([]);
+		try {
+			const result = await runCli(temp, { baseUrl: server.url, off: "env", argv: ["--smoke-test"] });
+			expectOneOffLine(result.stderr);
+			expect(result.exitCode).toBe(1);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+});
+
+describe("omp commands with daemon.enabled false in config.yml only", () => {
+	const commands: { name: string; argv: (temp: TempDir) => string[] }[] = [
+		{ name: "omp images status", argv: () => ["images", "status", "--json"] },
+		{ name: "omp session lease", argv: () => ["session", "lease", "--json", "--", "a-session-id"] },
+		{
+			name: "omp mv",
+			argv: temp => {
+				fs.mkdirSync(temp.join("source"), { recursive: true });
+				return ["mv", temp.join("source"), temp.join("destination")];
+			},
+		},
+		{ name: "omp tiny-models download", argv: () => ["tiny-models", "download", "lfm2.5-230m", "--json"] },
+	];
+
+	for (const command of commands) {
+		test(`${command.name} neither dials nor starts a daemon`, async () => {
+			using temp = TempDir.createSync("omp-daemon-off-command-");
+			const { server } = scriptedProvider([]);
+			const sentinel = daemonSentinel(temp.join("daemon"));
+			try {
+				await runCli(temp, { baseUrl: server.url, off: "config", argv: command.argv(temp) });
+				sentinel.expectUntouched();
+			} finally {
+				sentinel.stop();
+				server.stop(true);
+			}
+		}, 60_000);
+	}
+
+	test("omp tiny-models download prints the refusal in its JSON, no stack, and exits 1", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-tiny-");
+		const { server } = scriptedProvider([]);
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				off: "config",
+				argv: ["tiny-models", "download", "lfm2.5-230m", "--json"],
+			});
+			expect(JSON.parse(result.stdout)).toEqual({
+				results: [
+					{
+						model: "lfm2.5-230m",
+						ok: false,
+						error: expect.stringContaining(`tiny-models download: unavailable, ${OFF_NOTICE}`),
+					},
+				],
+			});
+			expect(result.stderr).not.toMatch(/\n\s+at /);
+			expect(result.exitCode).toBe(1);
+			expectNoDaemon(result.daemonDir);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
 });

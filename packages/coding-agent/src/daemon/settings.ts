@@ -16,7 +16,7 @@ export const cfgDaemonEnabled = register({
 		group: "Developer",
 		label: "Shared Daemon",
 		description:
-			"Start and use the per-user omp daemon. Off: file tracking, request limits, language servers, MCP servers and the headless browser run in this process; named services, messages to other omp processes, disassembly, text prediction, tiny models, embeddings and speech are off. Applies to daemon uses that start after the change",
+			"Start and use the per-user omp daemon. Off: file tracking, request limits, language servers, MCP servers and the headless browser run in this process; named services, messages to other omp processes, disassembly, text prediction, tiny models, embeddings and speech are off. Takes effect at the next start of omp",
 	},
 });
 effect(cfgDaemonEnabled, setDaemonEnabled);

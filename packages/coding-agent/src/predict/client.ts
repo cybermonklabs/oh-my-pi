@@ -59,6 +59,7 @@ class TextPredictionClient {
 	#retryAt = 0;
 	#backends = new Map<TextPredictMethod, WordPredictionBackend>();
 	#offReconnect: (() => void) | undefined;
+	#offNoticed = false;
 
 	backend(method: WordCompletionEngine): WordPredictionBackend {
 		const resolved = resolveTextPredictMethod(method);
@@ -69,7 +70,12 @@ class TextPredictionClient {
 					try {
 						return (await this.complete(resolved, before, prefix)).suggestion?.suffix ?? null;
 					} catch (error) {
-						logger.debug("text-predict: completion unavailable", { error: String(error) });
+						if (error instanceof DaemonDisabledError) {
+							if (!this.#offNoticed) logger.warn(error.message);
+							this.#offNoticed = true;
+						} else {
+							logger.debug("text-predict: completion unavailable", { error: String(error) });
+						}
 						return null;
 					}
 				},

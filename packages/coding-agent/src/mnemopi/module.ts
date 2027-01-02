@@ -7,6 +7,7 @@ import type * as MnemopiNs from "@oh-my-pi/pi-mnemopi";
 import type * as MnemopiCoreNs from "@oh-my-pi/pi-mnemopi/core";
 import type { LocalModelInitializer } from "@oh-my-pi/pi-mnemopi/core";
 import { mnemopiEmbedClient } from "./embed-client";
+import { daemonDisabled, daemonOffMessage } from "../daemon/paths";
 
 let mnemopiMod: typeof MnemopiNs | undefined;
 let mnemopiCoreMod: typeof MnemopiCoreNs | undefined;
@@ -22,7 +23,9 @@ function installLocalModelInitializer(setInitializer: (initializer: LocalModelIn
 	setInitializer(({ model, cacheDir }) =>
 		mnemopiEmbedClient.initialize(model, cacheDir).then(handle => {
 			if (handle) return handle;
-			throw new Error("mnemopi embedding server unavailable");
+			throw new Error(
+				daemonDisabled() ? daemonOffMessage("Memory embeddings") : "mnemopi embedding server unavailable",
+			);
 		}),
 	);
 }

@@ -183,9 +183,15 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
-	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
+	const { daemonOffMessage, daemonTurnedOff, isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } =
+		await import("./daemon/client");
 	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
+	if (await daemonTurnedOff()) {
+		process.stderr.write(`${daemonOffMessage("omp --smoke-test")}\n`);
+		process.exitCode = 1;
+		return;
+	}
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
 	try {
