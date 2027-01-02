@@ -401,6 +401,7 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 			),
 		connectedServers: manager => manager.getConnectedServers(),
 		serverResources: (manager, name) => manager.getServerResources(name),
+		resourceCatalogs: manager => manager.getResourceCatalogsAsync(),
 		ensureServerResources: (manager, name) => manager.ensureServerResources(name),
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),

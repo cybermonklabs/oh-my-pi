@@ -1,12 +1,20 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
-import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { CursorExecHandlers } from "../../src/cursor";
+import { getEnabledEvalPreludes } from "../../src/eval/preludes";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
+import { HelpProtocolHandler } from "../../src/internal-urls/help-protocol";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
+import { McpProtocolHandler } from "../../src/internal-urls/mcp-protocol";
+import { parseInternalUrl } from "../../src/internal-urls/parse";
+import type { ResolveContext } from "../../src/internal-urls/types";
+import { MCPEvalNamespaceCatalog, type MCPResourceSource } from "../../src/mcp/eval-namespaces";
 import { MCPManager, type MCPManagerApi } from "../../src/mcp/manager";
+import * as sdk from "../../src/sdk";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
@@ -18,6 +26,16 @@ import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
 import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
 import { settingsThreadService } from "../../src/thread/services/settings";
+import { getEvalDocTopics } from "../../src/tools/eval-doc-topics";
+import { RESOURCE_TEXT, RESOURCE_URI } from "./instructions-mcp";
+
+/**
+ * A read of main's MCP catalogs that {@link IntegrationsProbe.mcpPreparedCall} makes through the code a turn runs:
+ * `resource` reads the advertised {@link RESOURCE_URI} through the `mcp://` handler, `listing` lists the catalogs
+ * (a bare `mcp://`), `missing` reads a URI no server advertises, `cursor` lists the resources as a Cursor resource
+ * frame does, and `eval-docs` reads the server's MCP eval namespace docs (`help://eval/<namespace>`).
+ */
+export type McpCatalogRead = "resource" | "listing" | "missing" | "cursor" | "eval-docs";
 
 /** Outcome of one tool call made from the worker. */
 export interface ToolCallOutcome {
@@ -77,10 +95,11 @@ export interface IntegrationsProbe {
 	 * Call the prepared proxy, as a turn does, and watch this thread meanwhile: `blockingWaits` counts its parks on
 	 * `Atomics.wait`, where every blocking call to main waits for main's reply, and `maxGapMs` is the longest gap
 	 * between ticks of a 5 ms timer (a blocking call holds the thread, and every session on it, while main is busy).
-	 * With `blockingRead` (the control) the window also holds one blocking read of main's connected servers.
+	 * With `blockingRead` `true` (the control) the window also holds one blocking read of main's connected servers;
+	 * with a {@link McpCatalogRead} it first makes that read, which throws unless it answers from main's catalog.
 	 */
 	mcpPreparedCall(
-		blockingRead: boolean,
+		blockingRead: boolean | McpCatalogRead,
 	): Promise<{ outcome: ToolCallOutcome; maxGapMs: number; blockingWaits: number }>;
 	/** Execute a main-defined custom tool with a worker-side context; optionally abort on its first update. */
 	customCall(
@@ -151,6 +170,56 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 		abort: onAbort,
 		localProtocolOptions: { getArtifactsDir: () => "/tmp/worker-artifacts", getSessionId: () => "worker-session" },
 	};
+}
+
+/**
+ * Make `read` (see {@link McpCatalogRead}) with `manager`; `tool` is one of the server's MCP tools, for its eval
+ * namespace. Throws unless the read answers from main's catalog, which advertises {@link RESOURCE_URI}.
+ */
+async function readCatalog(manager: MCPManagerApi, read: McpCatalogRead, tool: CustomTool): Promise<void> {
+	let answer: string;
+	if (read === "cursor") {
+		const mcpResources = sdk.cursorMcpResourceAdapter(manager);
+		const handlers = new CursorExecHandlers({ cwd: "/tmp/worker-cwd", tools: new Map(), mcpResources });
+		answer = JSON.stringify(await handlers.listMcpResources({}));
+	} else if (read === "eval-docs") {
+		const namespaces = new MCPEvalNamespaceCatalog({ resources: () => manager });
+		const preludes = namespaces.preludes([tool as unknown as AgentTool], { taken: new Set(), groupAbove: 0 });
+		const context = { session: { getEvalPreludes: () => preludes } } as unknown as ResolveContext;
+		const url = parseInternalUrl(`help://eval/${preludes[0]?.name}`);
+		answer = String((await new HelpProtocolHandler().resolve(url, context)).content);
+	} else {
+		const context = { session: { mcpManager: manager } } as unknown as ResolveContext;
+		const url = parseInternalUrl(read === "listing" ? "mcp://" : read === "missing" ? "review://none" : RESOURCE_URI);
+		try {
+			const { content } = await new McpProtocolHandler().resolve(url, context);
+			answer = read === "missing" ? "" : String(content);
+		} catch (error) {
+			// A URI no server advertises is refused with the list of the ones they do.
+			if (read !== "missing") throw error;
+			answer = String(error);
+		}
+	}
+	if (!answer.includes(read === "resource" ? RESOURCE_TEXT : RESOURCE_URI)) {
+		throw new Error(`MCP ${read} read did not answer from main's catalog: ${answer}`);
+	}
+}
+
+/**
+ * Render the eval docs of `tool`'s namespace once from an empty catalog, which reads nothing of main. The first render
+ * in a thread compiles the docs' templates, a cost of the thread's first read of any eval docs and not of the catalog
+ * reads that {@link IntegrationsProbe.mcpPreparedCall} watches. The catalog answers every read the docs may make, the
+ * sync one too, so docs that read the live catalogs synchronously fail in the watched read, not here.
+ */
+function warmEvalDocs(tool: CustomTool): void {
+	const empty: MCPResourceSource & Pick<MCPManagerApi, "getServerResources"> = {
+		getResourceCatalogsAsync: async () => [],
+		ensureServerResources: async () => {},
+		getServerResources: () => undefined,
+	};
+	const namespaces = new MCPEvalNamespaceCatalog({ resources: () => empty });
+	const preludes = namespaces.preludes([tool as unknown as AgentTool], { taken: new Set(), groupAbove: 0 });
+	getEvalDocTopics({ preludes: getEnabledEvalPreludes(preludes) });
 }
 
 /** The sessions `openAgentSession` built, kept for the worker's life: the session directory holds them weakly. */
@@ -290,6 +359,7 @@ function buildProbe(): IntegrationsProbe {
 		},
 		mcpPreparedCall: async blockingRead => {
 			if (!prepared) throw new Error("no prepared call");
+			if (blockingRead === "eval-docs") warmEvalDocs(prepared);
 			let last = performance.now();
 			let maxGapMs = 0;
 			let blockingWaits = 0;
@@ -306,7 +376,8 @@ function buildProbe(): IntegrationsProbe {
 				},
 			});
 			try {
-				if (blockingRead) timed().getConnectedServers();
+				if (blockingRead === true) timed().getConnectedServers();
+				else if (blockingRead) await readCatalog(timed(), blockingRead, prepared);
 				const outcome = await runTool(prepared, {} as CustomToolContext, {}, undefined);
 				maxGapMs = Math.max(maxGapMs, performance.now() - last);
 				return { outcome, maxGapMs, blockingWaits };
