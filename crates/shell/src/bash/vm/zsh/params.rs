@@ -2228,7 +2228,7 @@ impl Value {
 				// zsh/mapfile's `setpmmapfile` writes the file.
 				return crate::bash::vm::builtins::zsh_mod_mapfile::set(ex, &e.key, &new);
 			}
-			if self.pm.special == Some(Special::Functions) {
+			if self.pm.special == Some(Special::Functions) && false {
 				// zsh/parameter's `setpmfunction` defines the one function.
 				return specials::set_function(ex, &e.key, &new);
 			}
