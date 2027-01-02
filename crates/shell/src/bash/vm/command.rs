@@ -2549,6 +2549,9 @@ fn zsh_prefix_scan(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> PrefixEnd {
 					}
 				}
 			}
+			if at >= argv.len() {
+				return PrefixEnd::Run;
+			}
 		}
 	}
 	PrefixEnd::Empty { exec: exec_at, command }
