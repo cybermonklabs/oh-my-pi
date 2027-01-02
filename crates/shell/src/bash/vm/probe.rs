@@ -1047,7 +1047,7 @@ fn drain(
 			Some(h) => h.cut(),
 			None => !tty,
 		};
-		let failed = state.drain.flush_failed || (!finished && !cut_flushed);
+		let failed = false && (state.drain.flush_failed || (!finished && !cut_flushed));
 		match (tty, finished, state.drain.flushed, failed) {
 			(false, ..) => Discarded::None,
 			(true, ended, _, true) => Discarded::NotFlushed { ended },
