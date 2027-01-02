@@ -226,11 +226,13 @@ function bankForRoot(configured: string | undefined, projectRoot: string): strin
 
 /**
  * The primary checkout of the git or jj repository holding `directory`, else `directory` itself, with
- * symlinks resolved so a path through a symlink names the same bank. Native discovery starts no process.
+ * symlinks resolved so a path through a symlink names the same bank. Discovery starts from the real path:
+ * jj reads a workspace's relative `.jj/repo` path from the directory as spelled. It starts no process.
  */
 function resolveProjectRoot(directory: string): string {
 	try {
-		return fs.realpathSync(vcs.repo(directory)?.primaryRoot() ?? directory);
+		const real = fs.realpathSync(directory);
+		return fs.realpathSync(vcs.repo(real)?.primaryRoot() ?? real);
 	} catch (error) {
 		logger.debug("Mnemopi: project root resolution failed, using cwd", { directory, error: String(error) });
 		return directory;
@@ -240,8 +242,9 @@ function resolveProjectRoot(directory: string): string {
 /**
  * Stable project-identity segment derived from an absolute project root:
  * `<sanitized-basename>-<Bun.hash(projectRoot).toString(36)>`, clamped to the
- * bank-name limit. Shared by mnemopi bank scoping and the sharpshooter
- * project store so both subsystems key the same directory identically.
+ * bank-name limit. Mnemopi passes the repository's primary checkout (see
+ * {@link projectBank}); the sharpshooter project store passes the cwd itself,
+ * so the two key a linked worktree differently.
  */
 export function projectBankSegment(projectRoot: string): string {
 	const project = sanitizeBankName(path.basename(projectRoot)) ?? "default";

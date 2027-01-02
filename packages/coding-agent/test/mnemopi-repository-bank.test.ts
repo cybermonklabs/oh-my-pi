@@ -51,7 +51,12 @@ function pointJjWorkspaceAt(workspace: string, primary: string): void {
 let base: TempDir;
 let dbPath: string;
 /** The places a session can start in that belong to one repository. */
-let checkouts: Record<"main" | "worktree" | "jjWorkspace" | "jjWithoutGit" | "symlink", string>;
+let checkouts: Record<
+	"main" | "worktree" | "jjWorkspace" | "jjWithoutGit" | "symlink" | "jjWithoutGitLink" | "jjWithoutGitLinkBesideApp",
+	string
+>;
+/** A plain directory that a jj workspace's relative `.jj/repo` path names when read from a symlink beside it. */
+let appBesideLink: string;
 let unrelatedRepository: string;
 let plainDirectory: string;
 const states: MnemopiSessionState[] = [];
@@ -74,7 +79,16 @@ beforeAll(async () => {
 	pointJjWorkspaceAt(jjWithoutGit, main);
 	const symlink = base.join("app-link");
 	fs.symlinkSync(main, symlink, "dir");
-	checkouts = { main, worktree, jjWorkspace, jjWithoutGit, symlink };
+	// jj reads the relative `.jj/repo` path from the directory as spelled, so from a symlink in another
+	// parent directory it leads to `<that parent>/app`: absent in `links`, an unrelated directory in `links-app`.
+	const jjWithoutGitLink = base.join("links", "app-jj-only");
+	fs.mkdirSync(path.dirname(jjWithoutGitLink), { recursive: true });
+	fs.symlinkSync(jjWithoutGit, jjWithoutGitLink, "dir");
+	const jjWithoutGitLinkBesideApp = base.join("links-app", "app-jj-only");
+	appBesideLink = base.join("links-app", "app");
+	fs.mkdirSync(appBesideLink, { recursive: true });
+	fs.symlinkSync(jjWithoutGit, jjWithoutGitLinkBesideApp, "dir");
+	checkouts = { main, worktree, jjWorkspace, jjWithoutGit, symlink, jjWithoutGitLink, jjWithoutGitLinkBesideApp };
 	unrelatedRepository = base.join("other");
 	initRepository(unrelatedRepository);
 	plainDirectory = base.join("notes");
@@ -148,6 +162,8 @@ describe("per-project-tagged memory across the checkouts of one repository", () 
 		jjWorkspace: "NOTE-JJ",
 		jjWithoutGit: "NOTE-JJ-ONLY",
 		symlink: "NOTE-SYMLINK",
+		jjWithoutGitLink: "NOTE-JJ-LINK",
+		jjWithoutGitLinkBesideApp: "NOTE-JJ-LINK-APP",
 	} as const;
 
 	beforeAll(async () => {
@@ -157,17 +173,23 @@ describe("per-project-tagged memory across the checkouts of one repository", () 
 		for (const state of states.splice(0)) await state.dispose();
 	});
 
-	it.each(["main", "worktree", "jjWorkspace", "jjWithoutGit", "symlink"] as const)(
-		"recalls in the %s what every checkout of the repository retained",
-		async place => {
-			const recalled = await notesRecalledIn(checkouts[place]);
-			expect(recalled).toEqual(expect.arrayContaining(Object.values(notes)));
-		},
-	);
+	it.each([
+		"main",
+		"worktree",
+		"jjWorkspace",
+		"jjWithoutGit",
+		"symlink",
+		"jjWithoutGitLink",
+		"jjWithoutGitLinkBesideApp",
+	] as const)("recalls in the %s what every checkout of the repository retained", async place => {
+		const recalled = await notesRecalledIn(checkouts[place]);
+		expect(recalled).toEqual(expect.arrayContaining(Object.values(notes)));
+	});
 
 	it("keeps an unrelated repository and a plain directory apart", async () => {
 		expect(await notesRecalledIn(unrelatedRepository)).toEqual([]);
 		expect(await notesRecalledIn(plainDirectory)).toEqual([]);
+		expect(await notesRecalledIn(appBesideLink)).toEqual([]);
 	});
 });
 
@@ -231,11 +253,10 @@ describe("memories release 4 stored in a bank of the directory alone", () => {
 		// readdir order depends on the filesystem; put every filler first.
 		const realReaddir = fs.readdirSync;
 		const readdir = spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof realReaddir>) => {
-			const entries = realReaddir(...args) as (string | fs.Dirent)[];
-			if (!Array.isArray(entries)) return entries;
-			const name = (entry: string | fs.Dirent) => (typeof entry === "string" ? entry : String(entry.name));
+			const entries: unknown[] = realReaddir(...args);
+			const name = (entry: unknown) => String(typeof entry === "string" ? entry : (entry as fs.Dirent).name);
 			return [...entries].sort((a, b) => Number(name(b).startsWith("aaa-")) - Number(name(a).startsWith("aaa-")));
-		}) as typeof realReaddir);
+		}) as unknown as typeof realReaddir);
 		try {
 			const settings = Settings.isolated({ "mnemopi.scoping": "per-project-tagged", "mnemopi.dbPath": dbPath });
 			spyOn(settings, "getCwd").mockReturnValue(worktree);
