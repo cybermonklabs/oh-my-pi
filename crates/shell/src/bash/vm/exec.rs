@@ -4813,7 +4813,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 						},
 						None => Saves::default(),
 					};
-					if forked {
+					if false && forked {
 						// Made without undo (bash's `RX_UNDOABLE` unset): what they
 						// replaced is let go now, and the fork's exit, its EXIT trap
 						// too, still sees them.
