@@ -7,7 +7,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
@@ -22,8 +22,9 @@ import {
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { openTestSqlClient } from "../helpers/sql-session-storage";
+import { useSettingsSandbox, writeYaml } from "../helpers/tcodingagen35-settings";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
 function sqliteTables(databasePath: string): string[] {
@@ -515,5 +516,32 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		} finally {
 			await otherClient.end();
 		}
+	});
+});
+
+describe("session.sql.dsnFile beside OMP_SESSION_SQL_DSN_FILE", () => {
+	const box = useSettingsSandbox();
+
+	it("is read only when the variable names no file, at start and in store-check", async () => {
+		// Reading the setting reports a value it cannot use; an unused setting is not read, so nothing is reported.
+		await writeYaml(box.configPath, { session: { storage: "sql", sql: { dsnFile: { fixture: "unused-setting" } } } });
+		const blank = await writeDsnFile("\n");
+		// Each entry point gets its own instance: an instance reports a given value once.
+		const profile = () => Settings.loadReadOnly({ cwd: box.cwd, agentDir: box.agentDir });
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const reported = () =>
+			warn.mock.calls.filter(([message]) => String(message).startsWith("Settings: ignoring invalid value")).length;
+		const env = { OMP_SESSION_SQL_DSN_FILE: ` ${blank} ` };
+		const opened = await rejection(resolveSessionStorage({ settings: await profile(), env }));
+		const checked = await rejection(
+			checkSessionStore({ settings: await profile(), env, sessionId: Bun.randomUUIDv7() }),
+		);
+		for (const error of [opened, checked]) {
+			expect(error.message).toBe(`OMP_SESSION_SQL_DSN_FILE names ${blank}, which is empty`);
+		}
+		expect(reported()).toBe(0);
+		// With no file named by the variable the setting is read, and its unusable value is reported.
+		await rejection(resolveSessionStorage({ settings: await profile(), env: {} }));
+		expect(reported()).toBe(1);
 	});
 });

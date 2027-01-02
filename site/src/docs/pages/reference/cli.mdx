@@ -183,7 +183,7 @@ See [Headless & CI](/docs/headless), [RPC](/docs/rpc), and [Editors (ACP)](/docs
 | `omp session unpack <archive.tar> --cwd <dir>` | Unpack a packed session into a project directory on this machine. |
 | `omp session moved <session> --to <label>` | Mark the local copy as moved, so resuming it later creates a fork. |
 | `omp session lease [--json] -- <id>...` | Report which sessions a running omp currently owns. |
-| `omp mv <source> <destination>` | Move a folder and its saved sessions, prompt history, and recaps. A daemon with session-lease support pauses live writers and resumes them at the new paths. Otherwise the move is uncoordinated. |
+| `omp mv [--virtual] [--config <file>]... <source> <destination>` | Move a folder and its saved sessions, prompt history, and recaps. A daemon with session-lease support pauses live writers and resumes them at the new paths. Otherwise the move is uncoordinated. It refuses, before it changes anything, when a session started under the folder may be kept in a SQL store; `--config` names an overlay those sessions were started with. |
 | `omp gc [flags]` | Clean up storage. Shows what it would do unless you add `--apply`. Scope it with `--blobs`, `--archive`, `--wal`, `--stale`, `--compress`, or `--strip`. |
 | `omp play [file] [-s <speed>] [-i <seconds>]` | Replay a `/record` recording in the terminal. <Kbd>Space</Kbd> pauses, <Kbd>q</Kbd> quits. |
 | `omp clip [file] [-t <title>] [-d <description>]` | Upload a `/record` recording to live.omp.sh as a public clip and print its URL. |

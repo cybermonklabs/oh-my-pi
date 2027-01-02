@@ -1,6 +1,10 @@
+import * as path from "node:path";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
+import { pruneDeferredJitDumps } from "@oh-my-pi/pi-utils/jit-dump";
+import { expandTilde } from "@oh-my-pi/pi-utils/path";
 import { mvHelp } from "../cli/command-help";
 import { moveProject } from "../session/project-move";
+import { SessionStorageConfigError, SessionStorageUnsupportedError } from "../session/session-storage-kind";
 
 /** Move a directory and relocate its saved OMP history. */
 export default class Move extends Command {
@@ -19,6 +23,11 @@ export default class Move extends Command {
 		virtual: Flags.boolean({
 			description: "You already moved the directory: relocate OMP history to DESTINATION and touch nothing",
 		}),
+		config: Flags.string({
+			description:
+				"A config.yml-style overlay the project's sessions were started with (repeatable; relative to the current directory), read to tell where they are kept",
+			multiple: true,
+		}),
 	};
 
 	static examples = ["omp mv ~/src/old-name ~/src/new-name", "omp mv --virtual ~/src/old-name ~/src/new-name"];
@@ -29,7 +38,24 @@ export default class Move extends Command {
 		if (source === undefined || destination === undefined) {
 			throw new CliUsageError("Usage: omp mv <source> <destination>");
 		}
-		const moved = await moveProject(source, destination, { virtual: flags.virtual ?? false });
+		let moved: string;
+		try {
+			moved = await moveProject(source, destination, {
+				virtual: flags.virtual ?? false,
+				// Like SOURCE and DESTINATION, a relative overlay path names a file from here.
+				configFiles: (flags.config ?? []).map(file => path.resolve(expandTilde(file))),
+			});
+		} catch (error) {
+			if (error instanceof SessionStorageUnsupportedError || error instanceof SessionStorageConfigError) {
+				// A refusal by the storage check: nothing changed, the JIT dump directory included.
+				process.stderr.write(`error: ${error.message}\n`);
+				process.exitCode = 1;
+				return;
+			}
+			// Dumps of exited processes stay for the next launch to delete.
+			throw error;
+		}
+		pruneDeferredJitDumps();
 		process.stdout.write(`${moved}\n`);
 	}
 }

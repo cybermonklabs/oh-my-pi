@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	$envExact,
 	$otelEnv,
+	bunAutoloadedEnv,
 	claimOmpOtelEnvFileEntry,
 	filterChildShellEnv,
 	filterProcessEnv,
@@ -184,6 +185,19 @@ describe("filterChildShellEnv", () => {
 		expect(result).toEqual(["synthetic-mode-local-value", null, "production"]);
 	});
 
+	it("takes the launch mode from BUN_ENV before NODE_ENV", async () => {
+		const cwd = tempProject("", { ".env.production": "OMP_DOTENV_REPRO_MARKER=synthetic-production-value\n" });
+		const result = await runFresh(
+			evalArgs(
+				importEnv("filterChildShellEnv, explicitEnv"),
+				"const child = filterChildShellEnv(process.env, process.cwd());",
+				"process.stdout.write(JSON.stringify([process.env.OMP_DOTENV_REPRO_MARKER ?? null, child.OMP_DOTENV_REPRO_MARKER ?? null, explicitEnv().OMP_DOTENV_REPRO_MARKER ?? null]));",
+			),
+			{ cwd, env: { BUN_ENV: "production", NODE_ENV: "development", OMP_DOTENV_REPRO_MARKER: undefined } },
+		);
+		expect(result).toEqual(["synthetic-production-value", null, null]);
+	});
+
 	it.skipIf(onWindows)("keeps filtering after the process working directory is deleted", async () => {
 		const child = await runFresh(
 			evalArgs(
@@ -207,6 +221,150 @@ it("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on P
 	const posixEnv: Record<string, string> = { GIT_DIR: "a", git_dir: "b", KEEP: "d" };
 	stripGitRepoLocationEnv(posixEnv, "linux");
 	expect(posixEnv).toEqual({ git_dir: "b", KEEP: "d" });
+});
+
+describe("bunAutoloadedEnv", () => {
+	// Each case: the dotenv files of a launch directory, the launcher's variables, and the names to compare with what a
+	// fresh Bun process launched there gets.
+	const cases: { name: string; files: Record<string, string>; launcher?: Record<string, string>; keys: string[] }[] = [
+		{ name: "a forward reference in one file", files: { ".env.local": "A=$B\nB=sql\n" }, keys: ["A", "B"] },
+		{
+			name: "a reference to a file read earlier",
+			files: { ".env.local": "A=$C\n", ".env.production.local": "C=sql\n" },
+			launcher: { NODE_ENV: "production" },
+			keys: ["A", "C"],
+		},
+		{
+			name: "a reference to a file read later",
+			files: { ".env.development.local": "A=$D\n", ".env": "D=x\n" },
+			keys: ["A", "D"],
+		},
+		{
+			name: "an unknown NODE_ENV reads the development files",
+			files: { ".env.development": "A=dev\n", ".env.staging": "A=staging\n" },
+			launcher: { NODE_ENV: "staging" },
+			keys: ["A"],
+		},
+		{
+			name: "test mode skips .env.local",
+			files: { ".env.local": "A=local\n", ".env.test.local": "B=tl\n", ".env.test": "C=t\nD=$A\n" },
+			launcher: { NODE_ENV: "test" },
+			keys: ["A", "B", "C", "D"],
+		},
+		{
+			name: "production mode",
+			files: { ".env.production": "A=prod\n", ".env.development": "A=dev\nB=dev\n" },
+			launcher: { NODE_ENV: "production" },
+			keys: ["A", "B"],
+		},
+		{
+			name: "the first file to define a name wins",
+			files: {
+				".env": "A=1\nB=1\nC=1\nD=1\n",
+				".env.development": "A=3\nB=3\nC=3\n",
+				".env.local": "A=2\nB=2\n",
+				".env.development.local": "A=4\n",
+			},
+			keys: ["A", "B", "C", "D"],
+		},
+		{
+			name: "a launcher value, empty or not, is kept",
+			files: { ".env.local": "A=sql\nB=sql\n" },
+			launcher: { A: "", B: "file" },
+			keys: ["A", "B"],
+		},
+		{
+			name: "references to launcher values",
+			files: { ".env": "A=$L\nB=${L}x\nC=$E\n", ".env.local": "E=fromfile\n" },
+			launcher: { L: "val", E: "" },
+			keys: ["A", "B", "C", "E"],
+		},
+		{
+			name: "escapes and quotes",
+			files: { ".env": "A=\\$B\nB=x\nC='$B'\nD=\"$B\"\nE='\\$B'\n" },
+			keys: ["A", "C", "D", "E"],
+		},
+		{ name: "unset references", files: { ".env": "A=$NOPE\nB=pre${NOPE}post\n" }, keys: ["A", "B"] },
+		{
+			name: "NODE_ENV from a file does not change the mode",
+			files: { ".env": "NODE_ENV=production\n", ".env.production": "A=prod\n", ".env.development": "A=dev\n" },
+			keys: ["A", "NODE_ENV"],
+		},
+		{
+			name: "an empty or differently cased NODE_ENV",
+			files: { ".env.development": "A=dev\n", ".env.production": "A=prod\n", ".env.test": "A=test\n" },
+			launcher: { NODE_ENV: "Production" },
+			keys: ["A"],
+		},
+		{
+			name: "references expand one level, in file order",
+			files: { ".env": "A=$B\nB=$C\nC=sql\nD=$E\nE=$C\n", ".env.local": "F=${F}y\n" },
+			keys: ["A", "B", "D", "E", "F"],
+		},
+		{
+			name: "defaults and other brace forms",
+			files: { ".env": "A=${E:-d1}\nB=${E-d2}\nC=${U:-d4}\nD=${U:=d5}\nF=${U:-${L}}\nG=${\n" },
+			launcher: { E: "", L: "lv" },
+			keys: ["A", "B", "C", "D", "F", "G"],
+		},
+		{
+			name: "the last definition in a file, and names with digits",
+			files: { ".env": "A=first\nA=second\nB=x$1y\nC=price$\nD=a$-b\nE=$lower\nlower=lw\nF=$A.c\n" },
+			keys: ["A", "B", "C", "D", "E", "F"],
+		},
+		{
+			name: "BUN_ENV decides the mode when the launcher sets it",
+			files: { ".env.production": "A=prod\n", ".env.development": "A=dev\n", ".env.local": "L=local\n" },
+			launcher: { BUN_ENV: "production" },
+			keys: ["A", "L"],
+		},
+		{
+			name: "BUN_ENV test skips .env.local whatever NODE_ENV says",
+			files: { ".env.local": "L=local\n", ".env.test": "A=test\n", ".env.production": "A=prod\n" },
+			launcher: { BUN_ENV: "test", NODE_ENV: "production" },
+			keys: ["A", "L"],
+		},
+		{
+			name: "an empty BUN_ENV still wins over NODE_ENV",
+			files: { ".env.production": "A=prod\n", ".env.development": "A=dev\n" },
+			launcher: { BUN_ENV: "", NODE_ENV: "production" },
+			keys: ["A"],
+		},
+		{
+			name: "unsupported and unclosed brace forms stay as written",
+			files: {
+				".env":
+					"A=a\nV1=${Z-${A}}\nV2=${ $A\nV3=${Z-$A}\nV4=${Z:=$A}x\nV5=x${A\nV6=${}y\nV7=${A }z\nV8=${Z:-${Y:-$A}}\nV9=${A}}\nV10={$A}\n",
+			},
+			keys: ["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10"],
+		},
+		{
+			name: "multi-line values, comments and export",
+			files: { ".env": 'A="x\ny"\nB=v # comment\nC="q#r"\nexport D=sql\n' },
+			keys: ["A", "B", "C", "D"],
+		},
+	];
+	for (const { name, files, launcher = {}, keys } of cases) {
+		it(`matches a fresh Bun process: ${name}`, () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-bun-dotenv-"));
+			tempDirs.push(dir);
+			for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text);
+			const env = { PATH: process.env.PATH ?? "", HOME: dir, ...launcher };
+			const child = Bun.spawnSync(
+				[
+					process.execPath,
+					"-e",
+					"const k = JSON.parse(process.argv[1]); process.stdout.write(JSON.stringify(Object.fromEntries(k.map(n => [n, process.env[n] ?? null]))))",
+					JSON.stringify(keys),
+				],
+				{ cwd: dir, env, stdout: "pipe", stderr: "pipe" },
+			);
+			const replayed = bunAutoloadedEnv(dir, env);
+			expect(Object.fromEntries(keys.map(key => [key, replayed[key] ?? null]))).toEqual(
+				JSON.parse(child.stdout.toString()),
+			);
+		}, 30_000);
+	}
 });
 
 describe("isBunTestRuntime", () => {

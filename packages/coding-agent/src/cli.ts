@@ -663,8 +663,13 @@ export async function runCli(argv: string[]): Promise<void> {
 	// Before anything is spawned: worker subprocesses, shells and tools
 	// inherit the policy, so reads of cloud-only files download everywhere.
 	if (isProcessEntry) materializeDatalessFiles();
-	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's.
-	if (isProcessEntry) adoptJitDump();
+	// `omp mv` changes nothing, a log included, before its storage check passes (`commands/mv.ts`). It makes no
+	// network request, so it skips the PI_PROXY set-up below, which logs the proxy variables it sees.
+	const routed = resolveCliArgv(resolvedArgv);
+	const moving = !("error" in routed) && routed.argv[0] === "mv";
+	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's. `omp mv` deletes the dumps
+	// of exited processes only once its move completes, as the dump directory may be inside what it moves.
+	if (isProcessEntry) adoptJitDump({ deferPrune: moving });
 
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.
@@ -694,7 +699,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// The speculative composer owns stdin before either loader yields, so input
 	// typed during initialization stays buffered. Neither graph is needed to
 	// produce that frame.
-	await Promise.all([setFullProcessName(), helpOrVersion ? Promise.resolve() : installNetworkBootstrap()]);
+	await Promise.all([setFullProcessName(), helpOrVersion || moving ? Promise.resolve() : installNetworkBootstrap()]);
 
 	if (resolvedArgv[0] === "--smoke-test") {
 		await runSmokeTest();
@@ -705,7 +710,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		const { run } = await import("@oh-my-pi/pi-utils/cli");
 		// --help and --version are handled by run() directly; --license returned above.
 		// Everything else that isn't a known subcommand routes to "launch".
-		const resolved = resolveCliArgv(resolvedArgv);
+		const resolved = routed;
 		if ("error" in resolved) {
 			process.stderr.write(`error: ${resolved.error}\n`);
 			process.exitCode = 1;
