@@ -4249,7 +4249,9 @@ fn load_body(
 	// `LINENO` counts from the text's first line, and `declare -F` under
 	// `extdebug` finds no line while the record names the unusable unit
 	// (unless this engine holds that unit for another store).
-	let unit = k.engine.intern(Arc::unwrap_or_clone(f.body));
+	let mut body = Arc::unwrap_or_clone(f.body);
+	body.id = unit_id;
+	let unit = k.engine.intern(body);
 	k.written.remove(&unit.id);
 	k.persist_unit(cx.store, &unit);
 	if k.written.contains(&unit.id)
