@@ -21,20 +21,34 @@ const DUMP_VARS = ["BUN_JSC_useJITDump", "BUN_JSC_jitDumpDirectory"] as const;
 /** JSC's dump file name; the last number is the writer's pid. */
 const DUMP_FILE = /^jit-\d+-(\d+)\.dump$/;
 
+/** The dump directory {@link adoptJitDump} left for {@link pruneDeferredJitDumps}. */
+let deferredPruneDir: string | undefined;
+
 /**
  * Keep a startup-enabled JSC jitdump to this process: unset its variables in
  * `process.env` and libc's environ, so nothing spawned from now on dumps, and
  * delete the dumps of exited processes in the dump directory. For the CLI
- * process entry, before it spawns anything.
+ * process entry, before it spawns anything. With `deferPrune` the deletion
+ * waits for {@link pruneDeferredJitDumps}: `omp mv` deletes nothing before its
+ * move completes, and the dump directory may be inside the directory it moves.
  *
  * Never throws: an unreadable directory or a failed unlink leaves those files.
  */
-export function adoptJitDump(): void {
+export function adoptJitDump(options: { deferPrune?: boolean } = {}): void {
 	const enabled = process.env.BUN_JSC_useJITDump;
 	if (enabled === undefined) return;
 	const dir = process.env.BUN_JSC_jitDumpDirectory;
 	unsetEnv(DUMP_VARS);
-	if (dir && enabled !== "0" && enabled !== "false") pruneExitedDumps(dir);
+	if (!dir || enabled === "0" || enabled === "false") return;
+	if (options.deferPrune) deferredPruneDir = dir;
+	else pruneExitedDumps(dir);
+}
+
+/** Delete the dumps of exited processes that {@link adoptJitDump} left with `deferPrune`, once. */
+export function pruneDeferredJitDumps(): void {
+	const dir = deferredPruneDir;
+	deferredPruneDir = undefined;
+	if (dir) pruneExitedDumps(dir);
 }
 
 function pruneExitedDumps(dir: string): void {
