@@ -20,7 +20,6 @@ import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 
 import { cfgAutolearnAutoContinue, cfgAutolearnEnabled, cfgAutolearnMinToolCalls } from "./settings";
 
-/** The built-in tools auto-learn records with. */
 export const AUTO_LEARN_TOOL_NAMES = ["manage_skill", "learn"] as const;
 
 /**
@@ -30,25 +29,16 @@ export const AUTO_LEARN_TOOL_NAMES = ["manage_skill", "learn"] as const;
  * Driven by tool presence rather than settings: keying the guidance on
  * `autolearn.enabled` would let a subagent that filtered the tools out — or a
  * session whose registry has not yet reconciled — inject guidance pointing at
- * tools the session does not have. Each part is included only when its tool is
- * present: the managed-skill guidance with `manage_skill`, the long-term memory
- * guidance with `learn` (it requires a memory backend).
- *
- * `toolRefs` holds the auto-learn tools the request offers, each by the name it
- * offers it by (`promptToolRefs`); the guidance names them so.
+ * tools the session does not have. The `learn` addendum is included only when
+ * the `learn` tool is present (it requires a memory backend).
  */
 export function buildAutoLearnInstructions(toolRefs: Readonly<Record<string, string>>): string | null {
 	if (!toolRefs.manage_skill && !toolRefs.learn) return null;
 	return prompt.render(autolearnGuidance, { toolRefs }).trim();
 }
 
-/**
- * A capture turn's prompt: fixed text, or rendered from the capture tools its request offers, each by the name it
- * offers it by (`promptToolRefs`).
- */
 export type AutoLearnCaptureContent = string | ((captureToolRefs: Readonly<Record<string, string>>) => string);
 
-/** The auto-continue capture prompt, naming only the capture tools its request offers, by the names it offers them by. */
 export function autoLearnNudge(captureToolRefs: Readonly<Record<string, string>>): string {
 	return prompt.render(autolearnNudgeAutoContinue, { toolRefs: captureToolRefs }).trim();
 }

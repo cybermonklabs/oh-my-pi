@@ -105,19 +105,36 @@ describe("advisor memory context", () => {
 		expect(["recall", "read", "retain", "edit"].map(name => tools.has(name))).toEqual([true, true, false, false]);
 	});
 
-	it("names no tool in the advisor's memory block: the advisor calls only its own", async () => {
-		tempDir = TempDir.createSync("@pi-advisor-memory-tools-");
-		const { session, advisor, tools } = await startAdvised("mnemopi");
-		expect(namedBuiltinTools(memoryBlock(session.agent.state.systemPrompt.join("\n\n")))).toEqual(
-			expect.arrayContaining(["recall", "retain", "reflect"]),
-		);
-		expect(["recall", "retain", "reflect"].map(name => tools.has(name))).toEqual([true, false, false]);
-		const context = /<memory-context>\n[\s\S]*?\n<\/memory-context>/.exec(
-			advisor.state.systemPrompt.join("\n\n"),
-		)?.[0];
-		expect(context).toContain("# Memory");
-		expect(namedBuiltinTools(context ?? "")).toEqual([]);
-	});
+	it.each([
+		["the default advisor", undefined, ["recall"]],
+		["an advisor given read alone", "[read]", []],
+		["an advisor given every memory tool", "[read, recall, retain, reflect]", ["recall", "reflect", "retain"]],
+	])(
+		"names in the memory block of %s the memory tools it can call, and no other",
+		async (_advisor, toolList, memoryTools) => {
+			tempDir = TempDir.createSync("@pi-advisor-memory-tools-");
+			if (toolList) {
+				await Bun.write(`${tempDir.path()}/WATCHDOG.yml`, `advisors:\n  - name: memory\n    tools: ${toolList}\n`);
+			}
+			const { session, advisor, tools } = await startAdvised("mnemopi");
+			expect(namedBuiltinTools(memoryBlock(session.agent.state.systemPrompt.join("\n\n")))).toEqual(
+				expect.arrayContaining(["recall", "retain", "reflect"]),
+			);
+			await session.applyMemoryBackend();
+			const callable = ["recall", "reflect", "retain"].filter(name => tools.has(name));
+			expect(callable).toEqual(memoryTools);
+			if (callable.includes("recall")) {
+				const result = await tools.get("recall")!.execute("recall", { query: "project testing fact" });
+				expect(result.isError).not.toBe(true);
+			}
+			const context = /<memory-context>\n[\s\S]*?\n<\/memory-context>/.exec(
+				advisor.state.systemPrompt.join("\n\n"),
+			)?.[0];
+			expect(context).toContain("# Memory");
+			const named = new Set(namedBuiltinTools(context ?? ""));
+			expect(["recall", "reflect", "retain"].filter(name => named.has(name))).toEqual(callable);
+		},
+	);
 
 	it("names an advisor's own tools in its memory tool descriptions, not the primary's replacements", async () => {
 		tempDir = TempDir.createSync("@pi-advisor-memory-registry-");

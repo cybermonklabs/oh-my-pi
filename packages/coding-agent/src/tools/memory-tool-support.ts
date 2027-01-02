@@ -7,12 +7,6 @@ import type { MnemopiBankTarget, MnemopiSessionState } from "../mnemopi/state";
 import { type BuiltinToolName, callableToolRefs } from "./builtin-names";
 import type { ToolSession } from "./registry";
 
-/**
- * A memory tool's description: `render` names each of `names` (by `toolRefs[name]`) only while the session can call
- * it ({@link callableToolRefs}). A tool that names itself lists its own name, so it goes by the name the request
- * offers it by. A render is reused until those tools change. `render` calls `prompt.render` on the template import
- * itself: `gen:prompts` types a template's parameters only from such a literal call.
- */
 export function callableToolsDescription(
 	names: readonly BuiltinToolName[],
 	render: (toolRefs: Readonly<Record<string, string>>) => string,

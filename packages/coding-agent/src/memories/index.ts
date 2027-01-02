@@ -214,10 +214,6 @@ interface MemoryCacheKey {
 	sessionId: string;
 }
 
-/**
- * The consolidated memory block as one read rendered it, for the tools a session can call (as `promptToolRefs`
- * names them): the block names a tool only when `toolRefs` holds it.
- */
 export type MemoryToolDeveloperInstructionsRender = (toolRefs: Readonly<Record<string, string>>) => string;
 
 interface CachedMemoryToolDeveloperInstructions {
@@ -393,9 +389,6 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
  * `cwd` is the session's project directory, the same scope consolidation and
  * `learn` write to; never `settings.getCwd()`, which an embedding host may pin
  * to one directory for sessions spanning several projects.
- *
- * `toolRefs` holds the tools the session can call, as `promptToolRefs` names
- * them; the instructions name a tool only when it holds it.
  */
 export async function buildMemoryToolDeveloperInstructions(
 	agentDir: string,
@@ -407,10 +400,6 @@ export async function buildMemoryToolDeveloperInstructions(
 	return (await readMemoryToolDeveloperInstructions(agentDir, cwd, settings, session))?.(toolRefs);
 }
 
-/**
- * {@link buildMemoryToolDeveloperInstructions} as one read of the memory: renders of it for different tools (a
- * session's, its advisors') all show what that read found.
- */
 export async function readMemoryToolDeveloperInstructions(
 	agentDir: string,
 	cwd: string,

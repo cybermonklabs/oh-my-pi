@@ -140,10 +140,6 @@ export function toolWireName(registry: Pick<ReadonlyMap<string, AgentTool>, "get
 	return typeof tool?.customWireName === "string" ? tool.customWireName : name;
 }
 
-/**
- * How a prompt names each tool a session can call, as the system prompt's `toolRefs` does: a top-level tool by
- * {@link toolWireName}, a tool mounted as a command by its bare name, which is the command to run.
- */
 export function promptToolRefs(
 	registry: Pick<ReadonlyMap<string, AgentTool>, "get">,
 	toolNames: Iterable<string>,
@@ -155,11 +151,6 @@ export function promptToolRefs(
 	return refs;
 }
 
-/**
- * How a tool description names each of `names` the session can call now ({@link promptToolRefs}): a top-level tool
- * by {@link toolWireName}, a tool mounted as a command by its bare name. A session that does not report its active
- * tools (`isToolActive`) has none of them at top level.
- */
 export function callableToolRefs(
 	session: Pick<ToolSession, "isToolActive" | "toolCommands" | "toolRegistry">,
 	names: readonly BuiltinToolName[],

@@ -45,6 +45,7 @@ import type { CacheWarmer } from "./cache-warmer";
 import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
+import type { MemoryInstructions } from "../memory-backend/types";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { InheritedContext } from "./agent-session-handle";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
@@ -585,7 +586,7 @@ export interface AgentSessionConfig {
 	/** Project context rendered for advisor sessions. */
 	advisorContextPrompt?: string;
 	/** Memory backend developer instructions rendered for advisor sessions. */
-	advisorMemoryPrompt?: string;
+	advisorMemoryPrompt?: MemoryInstructions;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
 	/** Config problems collected during WATCHDOG.yml discovery. */

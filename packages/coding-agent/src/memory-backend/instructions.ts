@@ -3,7 +3,6 @@ import type { AgentSession } from "../session/agent-session";
 import { promptToolRefs } from "../tools/builtin-names";
 import type { MemoryBackend, MemoryInstructions, MemoryInstructionsAudience } from "./types";
 
-/** `instructions` rendered for `audience`; text reads the same for every audience. */
 export function renderMemoryInstructions(
 	instructions: MemoryInstructions | undefined,
 	audience: MemoryInstructionsAudience,
@@ -11,10 +10,6 @@ export function renderMemoryInstructions(
 	return typeof instructions === "function" ? instructions(audience) : instructions;
 }
 
-/**
- * What the backend's instructions say to `session` itself (`/memory view`): rendered for the session's own top-level
- * and mounted tools, as `promptToolRefs` names them; without a session, for none.
- */
 export async function viewMemoryInstructions(
 	backend: MemoryBackend,
 	agentDir: string,

@@ -266,8 +266,6 @@ export interface MnemopiSessionStateApi {
  * backend that failed to start retains nothing. Read from the settings, not from a
  * Mnemopi state: a session renders its first system prompt before its state exists.
  * A live `mnemopi.*` edit re-applies the backend, so the state's config agrees with the settings.
- * They tell the model to use `recall`, `retain` or `reflect` only when `toolRefs` (the
- * tools the session can call, as `promptToolRefs` names them) holds it, by the name it gives.
  */
 export function renderMnemopiInstructions(
 	settings: Settings,
@@ -280,7 +278,6 @@ export function renderMnemopiInstructions(
 	});
 }
 
-/** The memory tools the instructions can name. */
 const kInstructionMemoryTools = ["recall", "retain", "reflect"] as const;
 
 export class MnemopiSessionState implements MnemopiSessionStateApi {
@@ -734,8 +731,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/**
 	 * Cuts a recall block to what the prompt carries next to the memory instructions: the
 	 * canonical prompt budget (`mnemopi.injectionTokenLimit`), keeping a prefix of the block
-	 * that ends in "…" when it cut one. It leaves room for the instructions as they read with
-	 * every memory tool, so the block's share does not move with the session's tools.
+	 * that ends in "…" when it cut one.
 	 */
 	budgetRecallBlock(block: string): string {
 		const instructions = renderMnemopiInstructions(
@@ -751,10 +747,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			.trim();
 	}
 
-	/**
-	 * Every memory tool the instructions can name, each by the longer of the names a prompt can give it: its wire
-	 * name, when a request offers it at top level, or its bare name, when the session mounts it as a command.
-	 */
 	#everyMemoryToolRefs(): Record<string, string> {
 		const registry = { get: (name: string) => this.session.getToolByName(name) };
 		const refs: Record<string, string> = {};

@@ -100,11 +100,14 @@ import { MODEL_ROLES } from "../config/model-roles";
 import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
+import { renderMemoryInstructions } from "../memory-backend/instructions";
+import type { MemoryInstructions } from "../memory-backend/types";
 import { computeSessionToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { promptToolRefs } from "../tools/builtin-names";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import {
 	AUTO_THINKING,
@@ -548,7 +551,7 @@ export interface SessionAdvisorsOptions {
 	sharedMaxNotesPerUpdate?: number;
 	contextPrompt?: string;
 	/** Active memory backend's developer instructions, wrapped for advisors. */
-	memoryPrompt?: string;
+	memoryPrompt?: MemoryInstructions;
 	configs?: AdvisorConfig[];
 	/** WATCHDOG.yml problems found during discovery; surfaced once as a warning. */
 	configWarnings?: string[];
@@ -666,7 +669,7 @@ export class SessionAdvisors {
 	#advisorSharedInstructions: string | undefined;
 	#advisorSharedMaxNotesPerUpdate: number | undefined;
 	#advisorContextPrompt: string | undefined;
-	#advisorMemoryPrompt: string | undefined;
+	#advisorMemoryPrompt: MemoryInstructions | undefined;
 	#advisorStreamFn: StreamFn | undefined;
 	#createTransformProviderContext:
 		| (() => (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>)
@@ -1478,13 +1481,6 @@ export class SessionAdvisors {
 				emissionGuard,
 			);
 
-			const systemPrompt = [prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate })];
-			if (this.#advisorContextPrompt) systemPrompt.push(this.#advisorContextPrompt);
-			if (this.#advisorMemoryPrompt) systemPrompt.push(this.#advisorMemoryPrompt);
-			if (this.#advisorWatchdogPrompt) systemPrompt.push(this.#advisorWatchdogPrompt);
-			if (this.#advisorSharedInstructions) systemPrompt.push(this.#advisorSharedInstructions);
-			if (config.instructions?.trim()) systemPrompt.push(config.instructions.trim());
-
 			// The default roster additionally gets `recall` when the active memory
 			// backend built it (MemoryRecallTool.createIf — hindsight/mnemopi only;
 			// sharpshooter/local expose no recall tool, so the extra name filters
@@ -1502,6 +1498,21 @@ export class SessionAdvisors {
 				advisorToolMap.set(tool.name, tool);
 				if (tool.customWireName !== undefined) advisorToolMap.set(tool.customWireName, tool);
 			}
+
+			const systemPrompt = [prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate })];
+			if (this.#advisorContextPrompt) systemPrompt.push(this.#advisorContextPrompt);
+			const memoryPrompt = renderMemoryInstructions(this.#advisorMemoryPrompt, {
+				toolRefs: promptToolRefs(
+					advisorToolMap,
+					tools.map(tool => tool.name),
+					[],
+				),
+			});
+			if (memoryPrompt) systemPrompt.push(memoryPrompt);
+			if (this.#advisorWatchdogPrompt) systemPrompt.push(this.#advisorWatchdogPrompt);
+			if (this.#advisorSharedInstructions) systemPrompt.push(this.#advisorSharedInstructions);
+			if (config.instructions?.trim()) systemPrompt.push(config.instructions.trim());
+
 			let quarantinedAdvisorOutput: string | undefined;
 			let currentAdvisorInput = "";
 
@@ -3396,7 +3407,7 @@ export class SessionAdvisors {
 	 * drop its prompt cache. Live advisors pick the new
 	 * value up at the next natural runtime build (compaction, reset, toggle).
 	 */
-	setMemoryPrompt(memoryPrompt: string | undefined): void {
+	setMemoryPrompt(memoryPrompt: MemoryInstructions | undefined): void {
 		this.#advisorMemoryPrompt = memoryPrompt;
 	}
 

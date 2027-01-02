@@ -230,7 +230,12 @@ import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt
 import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
-import { createSessionMemoryRuntimeContext, renderMemoryInstructions, resolveMemoryBackend } from "./memory-backend";
+import {
+	createSessionMemoryRuntimeContext,
+	type MemoryInstructions,
+	renderMemoryInstructions,
+	resolveMemoryBackend,
+} from "./memory-backend";
 import { withoutDeliveredRecalls } from "./memory-backend/recall-entry";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
@@ -2046,10 +2051,7 @@ function skillMutationFromDetails(
 	return { name, action };
 }
 
-/**
- * Build a private capture runner over a detached message snapshot and provider session. A capture prompt given as a
- * function is rendered from the capture tools this run offers, each by the name it offers it by.
- */
+/** Build a private capture runner over a detached message snapshot and provider session. */
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
 ): (content: AutoLearnCaptureContent, signal?: AbortSignal) => Promise<void> {
@@ -5108,7 +5110,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Populated by the initial rebuildSystemPrompt below (before the session is
 		// constructed) and refreshed on every later rebuild via
 		// `setAdvisorMemoryPrompt`.
-		let advisorMemoryPrompt: string | undefined;
+		let advisorMemoryPrompt: MemoryInstructions | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
 		// Either opens only when a hint is first looked up, so a session that
@@ -5197,6 +5199,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands,
 			hiddenSkillNames,
 			carriedRecalls = [],
+			callableToolNames = toolNames,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
 			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
@@ -5263,7 +5266,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const mountedPromptToolNames = toolCommands ? toolCommandEntries(toolCommands).map(entry => entry.name) : [];
-			const offeredToolRefs = promptToolRefs(tools, toolNames, mountedPromptToolNames);
+			const offeredToolRefs = promptToolRefs(tools, callableToolNames, mountedPromptToolNames);
 			const memoryRead = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(
 						agentDir,
@@ -5275,7 +5278,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					)
 				: undefined;
 			const memoryInstructions = renderMemoryInstructions(memoryRead, { toolRefs: offeredToolRefs });
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(renderMemoryInstructions(memoryRead, { toolRefs: {} }));
+			advisorMemoryPrompt =
+				memoryRead === undefined
+					? undefined
+					: audience => formatAdvisorMemoryPrompt(renderMemoryInstructions(memoryRead, audience));
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
 			// A fixed string or array in systemPrompt replaces all generated blocks.
@@ -5299,8 +5305,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// not just an active name): a custom/extension tool that merely shares the
 			// name is not built-in, and the settings reconcile adds/removes the built-ins
 			// as `autolearn.enabled` flips — so a subagent that filtered them out or a
-			// same-named custom tool while auto-learn is off get no guidance. A built-in
-			// the session registers but its requests do not offer gets none either.
+			// same-named custom tool while auto-learn is off get no guidance.
 			const autoLearnToolRefs = Object.fromEntries(
 				AUTO_LEARN_TOOL_NAMES.filter(
 					name =>
@@ -6485,6 +6490,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// they mount no tool commands. Images are inlined,
 			// and the provider boundary handles text-only advisor models.
 			toolCommands: undefined,
+			// Each slate binds its own predicate in `create`. The primary's active
+			// set, and the callback that mutates it, are not advisor state.
 			isToolActive: undefined,
 			setActiveToolNames: undefined,
 			toolRegistry: undefined,

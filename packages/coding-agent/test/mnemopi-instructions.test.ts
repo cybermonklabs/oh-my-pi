@@ -1,9 +1,7 @@
 /**
  * The Mnemopi instructions state whether automatic retention is enabled: only with `mnemopi.autoRetain`
- * on in a top-level session (a subagent aliases its parent's banks). They, the memory tools' own
- * descriptions and the auto-learn guidance tell the model to use only the tools the session can call. A
- * session renders its first system prompt before its Mnemopi state exists, so these tests read what each
- * real request carries.
+ * on in a top-level session (a subagent aliases its parent's banks). A session renders its first system
+ * prompt before its Mnemopi state exists, so these tests read the prompt each real request carries.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -52,12 +50,8 @@ function retentionClaim(systemPrompt: readonly string[]): "enabled" | "off" | "p
 }
 
 /**
- * Runs `body` with real SDK sessions on one Mnemopi store, capturing every request's system prompt, the
- * names of the tools it offers and their descriptions. `open` gives a session no tools unless it names them
- * (`"default"`: the SDK's default tools); `options` adds session options as a launch mode sets them. `spawn`
- * runs a subagent of `agent`'s kind for `parent` through the task executor and returns its session. Mnemopi
- * starts in the background as in production; `started(n)` settles once the n-th start finished. `stream`,
- * when given, answers the requests in place of the mock model.
+ * Runs `body` with real SDK sessions on one Mnemopi store, capturing every request's system prompt.
+ * Mnemopi starts in the background as in production; `started(n)` settles once the n-th start finished.
  */
 async function withHarness(
 	overrides: Record<string, unknown>,
@@ -210,7 +204,6 @@ function transcriptRowSessions(session: AgentSession): string[] {
 		.map(row => row.sessionId);
 }
 
-/** Gives the session's tool `name` another wire name, as a replacement tool may declare one. */
 function giveWireName(session: AgentSession, name: string, wireName: string): void {
 	const tool = session.getToolByName(name);
 	if (!tool) throw new Error(`the session has no ${name} tool`);

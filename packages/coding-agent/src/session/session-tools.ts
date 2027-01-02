@@ -238,6 +238,7 @@ export type SystemPromptRebuilder = (
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
 	carriedRecalls?: readonly string[],
+	callableToolNames?: readonly string[],
 ) => Promise<BuildSystemPromptResult>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
@@ -2588,6 +2589,7 @@ export class SessionTools {
 		activeToolNames: string[],
 		candidate: PromptSurface,
 		signature: string,
+		callableToolNames: readonly string[] = activeToolNames,
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
@@ -2598,6 +2600,7 @@ export class SessionTools {
 				this.#toolCommands,
 				candidate.hiddenSkillNames,
 				this.#carriedRecalls(),
+				callableToolNames,
 			),
 		);
 		return { built, candidate, signature, activeToolNames };
@@ -3580,7 +3583,12 @@ export class SessionTools {
 		try {
 			// Skills as they were when the render began: one a change adds meanwhile is told again, never lost.
 			const skillsByName = new Map(this.#skills.map(skill => [skill.name, skill]));
-			const rendered = await this.#renderHead([...head.promptToolNames], head.surface, head.signature ?? "");
+			const rendered = await this.#renderHead(
+				[...head.promptToolNames],
+				head.surface,
+				head.signature ?? "",
+				this.getActiveToolNames(),
+			);
 			if (!rendered) return;
 			const mask = this.#host.sessionManager.storeMask();
 			// The skills the rendered text lists; without the render's sources the notice records none.

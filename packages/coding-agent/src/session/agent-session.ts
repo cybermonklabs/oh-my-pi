@@ -300,6 +300,7 @@ import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
+import type { MemoryInstructions } from "../memory-backend/types";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
@@ -27859,7 +27860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Store-only: live advisors pick the new value up at their next runtime
 	 * build (compaction, reset, toggle) — see `SessionAdvisors#setMemoryPrompt`.
 	 */
-	setAdvisorMemoryPrompt(memoryPrompt: string | undefined): void {
+	setAdvisorMemoryPrompt(memoryPrompt: MemoryInstructions | undefined): void {
 		this.#advisors.setMemoryPrompt(memoryPrompt);
 	}
 
