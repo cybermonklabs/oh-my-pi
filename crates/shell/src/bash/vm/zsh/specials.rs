@@ -2059,7 +2059,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 				// it (zsh 5.9: `export PATH=/aa; f() { typeset -h PATH=/l;
 				// unset path; print $PATH; }; f; print ${PATH-unset}` prints
 				// `/l`, `unset`).
-				let kept = at.scope.map(|_| super::params::unset_kept(var));
+				let kept = Some(super::params::unset_kept(var));
 				store_tie_scalar(ex, &at, scalar, kept);
 			}
 			// zsh `arrfixenv`: a new `path` empties the command hash table.
