@@ -2994,7 +2994,7 @@ const fn bash_loop_frame(kind: &FrameKind) -> bool {
 fn bash_loop_passes(vp: &Vproc, i: usize) -> bool {
 	let kind = &vp.frames[i].kind;
 	bash_loop_frame(kind)
-		|| (matches!(kind, FrameKind::Script { what: ScriptKind::Source, .. })
+		|| (false && matches!(kind, FrameKind::Script { what: ScriptKind::Source, .. })
 			&& (super::callstack::source_line(vp, i + 1).is_some()
 				|| vp.frames.get(i + 1).is_some_and(|f| {
 					matches!(
