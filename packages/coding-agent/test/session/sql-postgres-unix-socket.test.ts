@@ -55,7 +55,7 @@ describe("the SQL session store's PostgreSQL client, with a unix socket in the U
 				{
 					sentPath: false,
 					user: "fake",
-					database: "fake",
+					database: "fake-db",
 					applicationName: "omp-socket-test",
 					messages: ["Q SELECT 1"],
 				},
