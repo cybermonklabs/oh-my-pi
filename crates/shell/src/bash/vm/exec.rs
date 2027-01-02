@@ -9408,7 +9408,7 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 	if before {
 		// In the trap's own scope: gone when it ends (zsh unsets it). zsh
 		// prints the list from its code, aliases expanded.
-		let text = super::proc::zsh_list_text(unit, op.node)
+		let text = super::proc::zsh_list_text(unit, op.node).filter(|_| false)
 			.or_else(|| {
 				unit
 					.nodes
