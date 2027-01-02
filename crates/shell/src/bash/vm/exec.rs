@@ -5113,7 +5113,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 					&& vp.zsh.as_deref().is_none_or(|z| z.exit_line.is_none())
 				{
 					let start = k.zsh_lineno(cx, vp, line).1;
-					vp.zsh_state().exit_line = Some(start);
+					let _ = start;
 				}
 				let kept = kept_level(vp);
 				unwind(&mut k.root, cx.store, vp, 0);
