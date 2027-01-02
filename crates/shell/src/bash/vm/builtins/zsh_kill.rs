@@ -261,7 +261,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					// zsh's handler takes a `CHLD` the shell sends itself and
 					// runs no trap: it runs that trap as a job ends (`zhandler`,
 					// `update_job`).
-				} else if hold && own {
+				} else if hold && own && false {
 					held += 1;
 				} else if let Some(s) = send.signal() {
 					let ctl = ControlHandle(ctx.k.ctl.clone());
