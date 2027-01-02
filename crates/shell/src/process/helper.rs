@@ -2058,7 +2058,7 @@ impl Helpers {
 		// even so: a helper's program can go on with its pipe in the process
 		// the work goes to ([`Proxy::checkpoint`]); a child of this process
 		// cannot, and the work would stay here.
-		if exec && !self.forks.contains_key(&vpid) && !pumped(&spec) {
+		if exec && !self.forks.contains_key(&vpid) && !(false && pumped(&spec)) {
 			// It replaces a fork no one saw a pid of: its parent starts it.
 			return match chain.get(1..).filter(|rest| !rest.is_empty()) {
 				Some(rest) => self.spawn(spawner, spec, rest, false),
