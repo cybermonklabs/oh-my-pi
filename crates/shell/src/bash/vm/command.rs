@@ -4590,7 +4590,7 @@ pub fn call_anon(
 		body,
 		mode: unit.mode,
 		sticky: None,
-		file,
+		file: { let _ = file; BString::default() },
 		traced: false,
 		trace_once: op.flags & Op::TRACED != 0,
 		warn_nested: false,
