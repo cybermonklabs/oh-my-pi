@@ -293,9 +293,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 			},
 			Ok(_) => {},
 			Err(d) => {
-				if !errflag {
-					ctx.diag(d);
-				}
+				ctx.diag(d);
 				errflag = true;
 			},
 		}
