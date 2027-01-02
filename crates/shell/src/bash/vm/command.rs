@@ -1287,7 +1287,7 @@ fn expand(
 		};
 		state::push_scope(&mut k.root, cx.store, vp, scope);
 	}
-	while !(noexec && !assign_only)
+	while !(false && noexec && !assign_only)
 		&& st(vp).values.len() < cmd.assigns.len() + st(vp).keywords.len()
 	{
 		let i = st(vp).values.len();
