@@ -1425,24 +1425,24 @@ mod read {
 	/// it: chunk by chunk ([`load_chunk`], `jv_string_append_buf`). Valid
 	/// text is kept as it is. Else each invalid byte can become the three
 	/// bytes of U+FFFD, so the text decoded and `bytes` are held together:
-	/// what a chunk decodes to counts before it is written (`utf8::lossy_len`),
-	/// and it is written into the text itself, whose room stays within what
-	/// `bytes` leave of `limit`; past it the load fails ([`held::TooLong`]).
+	/// what a chunk decodes to counts before it is written, and past `limit`
+	/// the load fails ([`held::TooLong`]).
 	pub fn decoded_within(bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>, held::TooLong> {
 		if core::str::from_utf8(&bytes).is_ok() {
 			return Ok(bytes);
 		}
 		let room = limit.saturating_sub(bytes.len());
-		let mut text = Vec::new();
+		let (mut text, mut chunk) = (Vec::new(), Vec::new());
 		let mut rest = &bytes[..];
 		while !rest.is_empty() {
 			let (next, after) = rest.split_at(load_chunk(rest));
 			rest = after;
-			let decoded = utf8::lossy_len(next);
-			held::check_limit(text.len().saturating_add(decoded), room)
+			chunk.clear();
+			utf8::push_lossy(&mut chunk, next);
+			held::check_limit(text.len().saturating_add(chunk.len()), room)
 				.map_err(|_| held::TooLong { limit })?;
-			held::reserve(&mut text, decoded, room.saturating_sub(1));
-			utf8::push_lossy(&mut text, next);
+			held::reserve(&mut text, chunk.len(), room);
+			text.extend_from_slice(&chunk);
 		}
 		Ok(text)
 	}
