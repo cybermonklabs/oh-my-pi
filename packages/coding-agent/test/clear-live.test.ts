@@ -295,6 +295,7 @@ await runRpcMode(session, { headless: true });
 		env: {
 			PATH: Bun.env.PATH,
 			HOME: dir.join("home"),
+			TMPDIR: dir.path(),
 			PI_CODING_AGENT_DIR: dir.join("agent"),
 			XDG_CONFIG_HOME: dir.join("config"),
 			XDG_DATA_HOME: dir.join("data"),
