@@ -604,7 +604,7 @@ mod filter {
 			array: &Self::V<'a>,
 		) -> Result<(), CoreError<Self::V<'a>>> {
 			data.session.input.kept.collected(array, held);
-			over_limit(data.session, 0)
+			Ok(())
 		}
 
 		/// An array that `+` makes of two (`reduce inputs as $x ([]; . +
