@@ -5,6 +5,7 @@ import {
 	planStableOpenAIEffort,
 } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -131,6 +132,27 @@ describe("planStableOpenAIEffort", () => {
 		expect(planStableOpenAIEffort(state, compacted, "high")).toBe("high");
 		expect(compacted).toHaveLength(2);
 		expect(state.baseEffort).toBe("high");
+	});
+
+	it("keeps the baseline without configuration_update until the history under it is rewritten", () => {
+		const state = createOpenAIEffortControlState<string>("session");
+		expect(planStableOpenAIEffort(state, [user("one")], "high", undefined, false)).toBe("high");
+
+		// The change waits: no update item, and the request-level effort stays.
+		const changed = [user("one"), assistant("msg_1", "a"), user("two")];
+		expect(planStableOpenAIEffort(state, changed, "low", undefined, false)).toBe("high");
+		expect(changed).toHaveLength(3);
+		const later = [user("one"), assistant("msg_1", "a"), user("two"), assistant("msg_2", "b"), user("three")];
+		expect(planStableOpenAIEffort(state, later, "low", undefined, false)).toBe("high");
+		expect(later).toHaveLength(5);
+		expect(state.transitions).toEqual([]);
+
+		// A compaction rewrote the history under the baseline: the next request runs at its own effort.
+		const compacted = [{ type: "compaction", encrypted_content: "fixture" }, user("four")];
+		expect(planStableOpenAIEffort(state, compacted, "low", undefined, false)).toBe("low");
+		expect(compacted).toHaveLength(2);
+		const after = [{ type: "compaction", encrypted_content: "fixture" }, user("four"), assistant("msg_4", "d")];
+		expect(planStableOpenAIEffort(state, [...after, user("five")], "high", undefined, false)).toBe("low");
 	});
 });
 
@@ -458,6 +480,90 @@ describe("openai-responses configuration_update", () => {
 		expectUpdate(bodies[3], "low");
 	});
 
+	/** The same model with its reasoning bound to the prompt prefix: it reads its input append-only. */
+	const appendOnlyModel = {
+		...model,
+		thinking: { ...model.thinking!, prefixBinding: true },
+	} as Model<"openai-responses">;
+
+	it.each(["disableReasoning", "forceReasoningOff"] as const)(
+		"runs Off at the lowest effort through configuration_update on an append-only model (%s)",
+		async off => {
+			expect(appendOnlyModel.compat.requiresReasoningOffJuiceInstruction).toBe(true);
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const run = (
+				messages: Context["messages"],
+				options: { reasoning?: "high"; disableReasoning?: boolean; forceReasoningOff?: boolean },
+			) =>
+				streamOpenAIResponses(
+					appendOnlyModel,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId: "append-only-off-session", ...options },
+				).result();
+			const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
+			const firstResponse = await run([firstUser], { reasoning: "high" });
+			await run(
+				[firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }],
+				off === "disableReasoning" ? { disableReasoning: true } : { forceReasoningOff: true },
+			);
+			expect(bodies).toHaveLength(2);
+			expect(bodies[0]!.reasoning).toEqual({ effort: "high", summary: "auto" });
+			expect(bodies[1]!.reasoning).toEqual(bodies[0]!.reasoning);
+			expectUpdate(bodies[1]!, "low");
+			expect(JSON.stringify(bodies[1])).not.toMatch(/"effort":"none"|Juice:/);
+		},
+	);
+
+	it.each([
+		["configuration_update", true, "low"],
+		["no configuration_update", false, undefined],
+	] as const)(
+		"plans a restarted append-only conversation against the effort its responses recorded (%s)",
+		async (_name, updates, changed) => {
+			const target = {
+				...appendOnlyModel,
+				compat: { ...appendOnlyModel.compat, supportsConfigurationUpdate: updates },
+			} as Model<"openai-responses">;
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const run = (
+				messages: Context["messages"],
+				reasoning: "high" | "low",
+				providerSessionState: Map<string, ProviderSessionState>,
+			) =>
+				streamOpenAIResponses(
+					target,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId: "restarted-session", reasoning },
+				).result();
+			const before = new Map<string, ProviderSessionState>();
+			const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+			const a1 = await run([u1], "high", before);
+			const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+			const a2 = await run([u1, a1, u2], "low", before);
+
+			// A restart: the provider session state is new, the transcript holds the records.
+			const restored = JSON.parse(JSON.stringify([u1, a1, u2, a2])) as Context["messages"];
+			const u3 = { role: "user" as const, content: "third", timestamp: 3 };
+			await run([...restored, u3], "low", new Map<string, ProviderSessionState>());
+			expect(bodies).toHaveLength(3);
+			expect(bodies[2]!.reasoning).toEqual(bodies[0]!.reasoning);
+			const sent = inputItems(bodies[2]);
+			expect(sent.filter(item => item.type === "configuration_update")).toEqual(changed ? [update(changed)] : []);
+			const second = sent.find(item => item.role === "user" && JSON.stringify(item).includes('"second"'));
+			if (changed) expect(sent[sent.indexOf(second!) - 1]).toEqual(update(changed));
+			expect(a2.responsesEffortControls).toMatchObject({ baseEffort: "high", currentEffort: changed ?? "high" });
+		},
+	);
+
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],
@@ -480,5 +586,181 @@ describe("openai-responses configuration_update", () => {
 			expect(inputItems(next).some(item => item.type === "configuration_update")).toBe(false);
 			expect(response.stopReason).toBe("stop");
 		}
+	});
+
+	it.each([
+		["authorization", { authorization: "fixture-mcp-token" }],
+		["headers", { headers: { Authorization: "Bearer fixture-mcp-token" } }],
+	] as const)(
+		"sends the effort change of an append-only request whose tools carry MCP credentials (%s) in reasoning",
+		async (_name, credential) => {
+			expect(isAppendOnlyModel(appendOnlyModel), "the model reads its input append-only").toBe(true);
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const mcp = { type: "mcp", server_label: "fixture", server_url: "https://mcp.example.com/mcp", ...credential };
+			// A payload hook adds the credential-bearing declaration after the request planned its effort.
+			const addCredential = (payload: unknown) => {
+				const body = payload as RequestBody & { tools?: unknown[] };
+				return { ...body, tools: [...(body.tools ?? []), mcp] };
+			};
+			const run = (messages: Context["messages"], reasoning: "high" | "low", credentialed = false) =>
+				streamOpenAIResponses(
+					appendOnlyModel,
+					{ systemPrompt: ["stable system"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						providerSessionState,
+						sessionId: "credential-effort-session",
+						reasoning,
+						onPayload: credentialed ? addCredential : undefined,
+					},
+				).result();
+			const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+			const a1 = await run([u1], "high");
+			const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+			const a2 = await run([u1, a1, u2], "low", true);
+			const u3 = { role: "user" as const, content: "third", timestamp: 3 };
+			await run([u1, a1, u2, a2, u3], "low");
+			expect(bodies).toHaveLength(3);
+			const [first, credentialed, next] = bodies;
+			expect(credentialed!.tools, "the credential request sends the hook's tools").toContainEqual(mcp);
+			expect(credentialed!.reasoning, "the credential request sends its effort in reasoning").toEqual({
+				effort: "low",
+				summary: "auto",
+			});
+			expect(inputItems(credentialed).filter(item => item.type === "configuration_update")).toEqual([]);
+			expect(next!.reasoning, "the next request keeps the baseline").toEqual(first!.reasoning);
+			expect(
+				[credentialed!.previous_response_id, next!.previous_response_id],
+				"each request continues the response before it",
+			).toEqual(["resp_1", "resp_2"]);
+			const sent = inputItems(next);
+			expect(sent.filter(item => item.type === "configuration_update")).toEqual([update("low")]);
+			const third = sent.findIndex(item => item.role === "user" && JSON.stringify(item).includes('"third"'));
+			expect(sent[third - 1], "the next request places the update before its own turn").toEqual(update("low"));
+		},
+	);
+
+	it("sends a credential request's planned effort in reasoning after a remembered effort fallback", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as RequestBody;
+			bodies.push(body);
+			if (requestEffort(body) === "high") {
+				return new Response(
+					JSON.stringify({
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: "reasoning.effort",
+							message:
+								"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return sse(`resp_${bodies.length}`);
+		};
+		const mcp = {
+			type: "mcp",
+			server_label: "fixture",
+			server_url: "https://mcp.example.com/mcp",
+			authorization: "fixture-mcp-token",
+		};
+		const addCredential = (payload: unknown) => {
+			const body = payload as RequestBody & { tools?: unknown[] };
+			return { ...body, tools: [...(body.tools ?? []), mcp] };
+		};
+		const run = (messages: Context["messages"], reasoning: "high" | "low", credentialed = false) =>
+			streamOpenAIResponses(
+				appendOnlyModel,
+				{ systemPrompt: ["stable system"], messages },
+				{
+					apiKey: "test-key",
+					fetch,
+					providerSessionState,
+					sessionId: "credential-fallback-session",
+					reasoning,
+					onPayload: credentialed ? addCredential : undefined,
+				},
+			).result();
+		const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+		const a1 = await run([u1], "high");
+		expect(bodies.map(requestEffort), "the endpoint refused high, the session remembers medium").toEqual([
+			"high",
+			"medium",
+		]);
+		const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+		await run([u1, a1, u2], "low", true);
+		expect(bodies).toHaveLength(3);
+		expect(requestEffort(bodies[2]), "the credential request sends the effort it planned").toBe("low");
+		expect(inputItems(bodies[2]).filter(item => item.type === "configuration_update")).toEqual([]);
+	});
+
+	it("records the effort state without the change a credential request sent in reasoning, for a restart", async () => {
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_${bodies.length}`);
+		};
+		const mcp = {
+			type: "mcp",
+			server_label: "fixture",
+			server_url: "https://mcp.example.com/mcp",
+			authorization: "fixture-mcp-token",
+		};
+		const addCredential = (payload: unknown) => {
+			const body = payload as RequestBody & { tools?: unknown[] };
+			return { ...body, tools: [...(body.tools ?? []), mcp] };
+		};
+		const run = (
+			messages: Context["messages"],
+			reasoning: "high" | "low",
+			providerSessionState: Map<string, ProviderSessionState>,
+			credentialed = false,
+		) =>
+			streamOpenAIResponses(
+				appendOnlyModel,
+				{ systemPrompt: ["stable system"], messages },
+				{
+					apiKey: "test-key",
+					fetch,
+					providerSessionState,
+					sessionId: "credential-restart-session",
+					reasoning,
+					onPayload: credentialed ? addCredential : undefined,
+				},
+			).result();
+		const before = new Map<string, ProviderSessionState>();
+		const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+		const a1 = await run([u1], "high", before);
+		const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+		const a2 = await run([u1, a1, u2], "low", before, true);
+		expect(bodies[1]!.reasoning, "the credential request sends its effort in reasoning").toMatchObject({
+			effort: "low",
+		});
+		expect(a2.responsesEffortControls, "the credential response records no change").toEqual({
+			baseEffort: "high",
+			currentEffort: "high",
+			transitions: [],
+		});
+
+		// A restart: the provider session state is new, the transcript holds the records.
+		const restored = JSON.parse(JSON.stringify([u1, a1, u2, a2])) as Context["messages"];
+		const u3 = { role: "user" as const, content: "third", timestamp: 3 };
+		await run([...restored, u3], "low", new Map<string, ProviderSessionState>());
+		expect(bodies).toHaveLength(3);
+		expect(bodies[2]!.reasoning, "the restarted request keeps the baseline").toEqual(bodies[0]!.reasoning);
+		const sent = inputItems(bodies[2]);
+		expect(sent.filter(item => item.type === "configuration_update")).toEqual([update("low")]);
+		const third = sent.findIndex(item => item.role === "user" && JSON.stringify(item).includes('"third"'));
+		expect(sent[third - 1], "the restarted request places the update before its own turn").toEqual(update("low"));
 	});
 });

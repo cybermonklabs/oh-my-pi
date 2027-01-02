@@ -558,7 +558,13 @@ exports[`per-turn-prune / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -689,9 +695,6 @@ exports[`per-turn-prune / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -756,9 +759,6 @@ exports[`per-turn-prune / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -836,9 +836,6 @@ exports[`per-turn-prune / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -937,9 +934,6 @@ exports[`per-turn-prune / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -965,8 +959,28 @@ exports[`per-turn-prune / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -1074,7 +1088,9 @@ exports[`per-turn-prune / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -2064,7 +2080,13 @@ exports[`idle-flush / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -2195,9 +2217,6 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2262,9 +2281,6 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2350,9 +2366,6 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2451,9 +2464,6 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2573,9 +2583,6 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2716,9 +2723,6 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2744,8 +2748,28 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -2853,7 +2877,9 @@ exports[`idle-flush / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",

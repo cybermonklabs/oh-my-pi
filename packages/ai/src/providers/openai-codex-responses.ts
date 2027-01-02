@@ -67,8 +67,10 @@ import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJso
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { dispatchWhenOpen, preparedWhenOpen } from "../utils/dispatch-hold";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
 import { ToolInputLoopDetector } from "../utils/tool-input-loop";
+import { awaitDispatchHold } from "../utils/transport-fetch";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	armPreResponseTimeout,
@@ -164,9 +166,9 @@ import {
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
-	hasExecutableIncompleteResponsesToolCalls,
 	hasResponsesVideoItems,
 	mapOpenAIResponsesStopReason,
+	markIncompleteResponsesCall,
 	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
@@ -174,8 +176,10 @@ import {
 	parseAssistantMessagePhase,
 	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
+	responsesToolCallKind,
 	type ResponsesCacheWriteTtlDetails,
 	type ResponsesVideoCallIds,
+	settleCutResponsesToolCalls,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 	computerCallStreamingBlock,
@@ -189,6 +193,8 @@ import {
 	videoReadCallStreamingBlock,
 	videoReadToolArgs,
 } from "./openai-shared";
+import { withOpenAIVendorBaseUrl } from "./openai-vendor-model";
+import { ResponsesCallIds } from "./responses-call-ids";
 import {
 	isResponsesWebSocketProgressEvent,
 	ResponsesWebSocketConnection,
@@ -791,6 +797,11 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	/**
+	 * An extension deliberately replaced the leading prompt of a model that binds reasoning to it: a payload hook may
+	 * not move the request off the `previous_response_id` its build chose.
+	 */
+	keepsBuiltChain?: boolean;
 }
 
 interface CodexRequestSetup {
@@ -832,10 +843,11 @@ class CodexStreamRuntime {
 	closedToolCallKeys = new Set<string>();
 	/**
 	 * Set when routing cannot tell which call a tool call's item belongs to: its ids name two open calls, or
-	 * name no call at the output index of a call that owns an id. Then no call of the turn runs: it ends at
-	 * `length`.
+	 * name no call while its output index, or its order, leads to a call that owns an id. Then no call of the
+	 * turn runs: it ends at `length`.
 	 */
 	keysDisagree = false;
+	callIds = new ResponsesCallIds();
 	/**
 	 * Most recently added open item for events that omit both `item_id` and
 	 * `output_index`. Always tracks the latest `output_item.added`, including
@@ -888,6 +900,7 @@ class CodexStreamRuntime {
 		this.pendingSummaryDeltas.clear();
 		this.closedToolCallKeys.clear();
 		this.keysDisagree = false;
+		this.callIds = new ResponsesCallIds();
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -1052,6 +1065,7 @@ class CodexStreamRuntime {
 		// Route to the entry the event keys to; a delta whose item already closed
 		// is dropped instead of leaking into a sibling tool call (#2619).
 		const entry = this.openItemForEvent(rawEvent);
+		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (!entry) return undefined;
 		if (entry.item.type !== itemType || entry.block?.type !== "toolCall") return undefined;
 		if (itemType === "function_call") {
@@ -1064,6 +1078,7 @@ class CodexStreamRuntime {
 
 	handleToolCallArgumentsDone(rawEvent: Record<string, unknown>): void {
 		const entry = this.openItemForEvent(rawEvent);
+		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
 		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
@@ -1071,6 +1086,7 @@ class CodexStreamRuntime {
 
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
 		const entry = this.openItemForEvent(rawEvent);
+		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
 		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input, tools);
@@ -1441,6 +1457,7 @@ function createCodexRequestContext(
 		responsesLite: boolean;
 		startNewTurn?: boolean;
 		turnStartedAtUnixMs?: number;
+		keepsBuiltChain?: boolean;
 	},
 ): CodexRequestContext {
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
@@ -1549,6 +1566,7 @@ function createCodexRequestContext(
 		codexClientVersion,
 		transformedBody,
 		rawRequestDump,
+		keepsBuiltChain: contextOptions.keepsBuiltChain,
 	};
 }
 
@@ -1568,6 +1586,7 @@ async function buildCodexRequestContext(
 		responsesLite,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
+		keepsBuiltChain: model.thinking?.prefixBinding === true && context.systemPromptReplacedAt !== undefined,
 	});
 }
 
@@ -1935,6 +1954,8 @@ async function openCodexWebSocketTransport(
 	transport: CodexTransport;
 }> {
 	const onSseEvent = codexRawEventObserver(options, model);
+	const hold = options?.beforeDispatch;
+	await awaitDispatchHold(model, hold, requestSetup.requestSignal);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
 	const websocketHeaders = createCodexHeaders(
@@ -1948,9 +1969,15 @@ async function openCodexWebSocketTransport(
 		requestContext.turnState,
 		requestContext.responsesLite,
 		requestContext.requestMetadata,
-		await getCodexAttestationHeader(requestContext.accountId),
+		undefined,
 		requestContext.transformedBody,
 	);
+	const connectionOptions: CodexWebSocketOpenOptions = {
+		signal: requestSetup.requestSignal,
+		captureResponseHeaders: options?.onResponse !== undefined,
+		beforeDispatch: hold,
+		accountId: requestContext.accountId,
+	};
 	// One socket carries one request at a time. While another request on this
 	// session streams over it, reusing, replacing, or closing it would cut that
 	// request off, so this one goes over SSE instead.
@@ -1969,7 +1996,7 @@ async function openCodexWebSocketTransport(
 		toWebSocketUrl(requestContext.url),
 		websocketHeaders,
 		model.provider,
-		{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+		connectionOptions,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -2036,7 +2063,7 @@ async function openCodexWebSocketTransport(
 					toWebSocketUrl(requestContext.url),
 					websocketHeaders,
 					model.provider,
-					{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+					connectionOptions,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -2057,10 +2084,12 @@ async function openCodexWebSocketTransport(
 			...chainedBody,
 			client_metadata: websocketClientMetadata,
 		};
+		const builtPreviousResponseId = websocketRequest.previous_response_id;
 		const replacementWebsocketRequest = await options?.onPayload?.(websocketRequest, model);
 		if (replacementWebsocketRequest !== undefined) {
 			websocketRequest = replacementWebsocketRequest as RequestBody;
 		}
+		assertPayloadKeepsBuiltChain(requestContext, builtPreviousResponseId, websocketRequest);
 		requestContext.recordSentLivePrefix?.(websocketRequest);
 		// The hook dropped the chain: the server no longer holds the chained
 		// prefix, so the frame must carry it. An untouched delta becomes the full
@@ -2101,8 +2130,15 @@ async function openCodexWebSocketTransport(
 			});
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
+		const onWireRequest = options?.onWireRequest;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+			{
+				send: withCodexRoutingFieldsFirst(websocketRequest),
+				onWire: onWireRequest
+					? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
+					: undefined,
+				hold,
+			},
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -2153,6 +2189,21 @@ function codexRawEventObserver(
 	return options?.onSseEvent ? event => options.onSseEvent?.(event, model) : undefined;
 }
 
+/**
+ * After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on the
+ * chain its build chose: a hook that attaches another response would send that response's reasoning and policy
+ * again under the new prompt.
+ */
+function assertPayloadKeepsBuiltChain(
+	requestContext: CodexRequestContext,
+	builtPreviousResponseId: unknown,
+	payload: RequestBody,
+): void {
+	if (requestContext.keepsBuiltChain && payload.previous_response_id !== builtPreviousResponseId) {
+		throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
+	}
+}
+
 async function openCodexSseTransport(
 	model: Model<"openai-codex-responses">,
 	requestContext: CodexRequestContext,
@@ -2190,15 +2241,18 @@ async function openCodexSseTransport(
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
 				retry => notifyProviderRetry(options, model, retry),
+				options?.beforeDispatch,
 			),
 		);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
+	const builtPreviousResponseId = wireBody.previous_response_id;
 	const replacementWireBody = await options?.onPayload?.(wireBody, model);
 	if (replacementWireBody !== undefined) {
 		wireBody = replacementWireBody as RequestBody;
 	}
+	assertPayloadKeepsBuiltChain(requestContext, builtPreviousResponseId, wireBody);
 	requestContext.recordSentLivePrefix?.(wireBody);
 	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
@@ -2418,6 +2472,9 @@ class CodexStreamProcessor {
 			this.runtime.currentEntry = entry;
 			if (itemId) this.runtime.openItems.set(itemId, entry);
 			if (outputIndex !== undefined) this.runtime.openItemsByOutputIndex.set(outputIndex, entry);
+			if (responsesToolCallKind(item.type)) {
+				this.runtime.callIds.item(entry, itemId, "call_id" in item && item.call_id, rawEvent.output_index);
+			}
 			if (!this.runtime.currentBlock) return firstTokenTime;
 			stream.push({
 				type: getOutputBlockStartEventType(this.runtime.currentBlock),
@@ -2622,8 +2679,11 @@ class CodexStreamProcessor {
 			return;
 		}
 		this.#steerConnection = connection;
-		this.#steerPump = new CodexSteerPump(source, connection, messages =>
-			toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+		this.#steerPump = new CodexSteerPump(
+			source,
+			connection,
+			messages => toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+			this.options?.beforeDispatch,
 		);
 		this.#steerPump.start(responseId);
 	}
@@ -2695,12 +2755,14 @@ class CodexStreamProcessor {
 		// routes `output_item.done` to the block that received `output_item.added`.
 		// A tool call's item binds to the call its id or call id names, whatever its
 		// output index says. Ids that name only a closed call, two open calls, or no
-		// call at the output index of a call that owns an id bind to none: no other
-		// call takes the item, no second call starts, and native history keeps no
-		// second item with the call's ids. In the last two cases routing cannot tell
-		// which call the item belongs to, so no call of the turn runs.
+		// call, while its output index (or, without one, the latest open item) leads
+		// to a call that owns an id, bind to none: no other call takes the item, no
+		// second call starts, and native history keeps no second item with the call's
+		// ids. In the last two cases routing cannot tell which call the item belongs
+		// to, so no call of the turn runs.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
 		const callId = "call_id" in item && typeof item.call_id === "string" ? item.call_id : "";
+		const isToolCall = responsesToolCallKind(item.type) !== undefined;
 		const byId = itemId ? runtime.openItems.get(itemId) : undefined;
 		const byCallId = callId ? runtime.openToolCallByCallId(callId) : undefined;
 		if (byId && byCallId && byId !== byCallId) {
@@ -2712,12 +2774,18 @@ class CodexStreamProcessor {
 			return;
 		}
 		if (!byId && !byCallId) {
-			if (runtime.closedToolCallKeys.has(itemId) || runtime.closedToolCallKeys.has(callId)) return;
+			if (runtime.closedToolCallKeys.has(itemId) || runtime.closedToolCallKeys.has(callId)) {
+				if (isToolCall) runtime.callIds.item(item, itemId, callId, rawEvent.output_index);
+				return;
+			}
 			const outputIndex =
 				typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
 					? Math.trunc(rawEvent.output_index)
 					: undefined;
-			const holder = outputIndex === undefined ? undefined : runtime.openItemsByOutputIndex.get(outputIndex);
+			const holder =
+				outputIndex === undefined
+					? runtime.openItemForEvent(rawEvent)
+					: runtime.openItemsByOutputIndex.get(outputIndex);
 			if (
 				"call_id" in item &&
 				(itemId || callId) &&
@@ -2725,14 +2793,16 @@ class CodexStreamProcessor {
 				runtime.ownsAnId(holder)
 			) {
 				runtime.keysDisagree = true;
+				const place = outputIndex === undefined ? "without an output index, after" : "at the output index of";
 				logger.warn(
-					"[codex] a tool call item's ids name no call, at the output index of a call that owns an id; no tool call of the turn runs, and the turn ends at length",
+					`[codex] a tool call item's ids name no call, ${place} a call that owns an id; no tool call of the turn runs, and the turn ends at length`,
 					{ itemId, callId, outputIndex },
 				);
 				return;
 			}
 		}
 		const entry = byId ?? byCallId ?? runtime.openItemForEvent(rawEvent);
+		if (isToolCall) runtime.callIds.item(entry ?? item, itemId, callId, rawEvent.output_index);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
 		else runtime.nativeOutputItems.push(nativeOutputItem);
@@ -2787,6 +2857,7 @@ class CodexStreamProcessor {
 			runtime.closeOpenItem(entry);
 			for (const key of [itemId, callId]) if (key) runtime.closedToolCallKeys.add(key);
 			runtime.canSafelyReplayWebsocketOverSse = false;
+			markIncompleteResponsesCall(item, toolCall, block?.type === "toolCall" ? block : undefined);
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
 		};
 
@@ -2975,10 +3046,12 @@ class CodexStreamProcessor {
 			}
 		}
 
+		const listing = response && "output" in response ? response.output : undefined;
 		const shouldPromoteIncompleteToolUse =
 			status === "incomplete" &&
 			incompleteReason === "max_output_tokens" &&
-			hasExecutableIncompleteResponsesToolCalls(output);
+			settleCutResponsesToolCalls(output, listing) &&
+			!runtime.callIds.mixed(listing);
 		finalizePendingResponsesToolCalls(output);
 
 		calculateCost(model, output.usage, output.timestamp);
@@ -3647,11 +3720,15 @@ export async function prewarmOpenAICodexResponses(
 		| "providerSessionState"
 		| "responsesLite"
 		| "serviceTier"
+		| "beforeDispatch"
 	> & {
 		/** Retain upgrade headers for the first turn's response observer. */
 		captureResponseHeaders?: boolean;
 	},
 ): Promise<void> {
+	// Open the socket where this model's turns go: `stream` and `streamSimple`
+	// move an `openai` model at OpenAI's own address to `OPENAI_BASE_URL` first.
+	model = withOpenAIVendorBaseUrl(model);
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
 	const accountId = getCodexAccountId(apiKey);
@@ -3673,7 +3750,6 @@ export async function prewarmOpenAICodexResponses(
 	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	requestIdentity.affinitySessionId = normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options));
-	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
 		model: model.requestModelId ?? model.id,
 	};
@@ -3692,7 +3768,7 @@ export async function prewarmOpenAICodexResponses(
 		turnState,
 		responsesLite,
 		requestIdentity,
-		attestation,
+		undefined,
 		routedRequest,
 	);
 	const existing = state.connection;
@@ -3722,7 +3798,12 @@ export async function prewarmOpenAICodexResponses(
 			toWebSocketUrl(url),
 			headers,
 			model.provider,
-			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
+			{
+				signal: options?.signal,
+				captureResponseHeaders: options?.captureResponseHeaders,
+				beforeDispatch: options?.beforeDispatch,
+				accountId,
+			},
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -4121,7 +4202,13 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown> }
+	| {
+			send: Record<string, unknown>;
+			/** Sees the request frame's exact message once the socket took it. */
+			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+			/** The request's `beforeDispatch`, asked again in the step the frame goes out. */
+			hold?: StreamOptions["beforeDispatch"];
+	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 
@@ -4397,13 +4484,22 @@ function translateCodexWebSocketError(error: unknown): unknown {
 	return new CodexWebSocketTransportError(message, { cause: error.cause ?? error });
 }
 
+interface CodexWebSocketOpenOptions {
+	signal?: AbortSignal;
+	captureResponseHeaders?: boolean;
+	/** Asked right before a socket opens. */
+	beforeDispatch?: StreamOptions["beforeDispatch"];
+	/** The account a socket's attestation is minted for. */
+	accountId: string | undefined;
+}
+
 async function getOrCreateCodexWebSocketConnection(
 	state: CodexWebSocketSessionState,
 	turnState: CodexTurnStateCell,
 	url: string,
 	headers: Headers,
 	provider: string,
-	options: { signal?: AbortSignal; captureResponseHeaders?: boolean },
+	options: CodexWebSocketOpenOptions,
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4417,8 +4513,9 @@ async function getOrCreateCodexWebSocketConnection(
 		const pending = state.connection;
 		if (!pending || pending.isOpen() || !pending.isConnecting()) break;
 		try {
-			await pending.connect();
+			await pending.connect(options.signal);
 		} catch {
+			options.signal?.throwIfAborted();
 			// The handshake owner surfaces its own failure; re-evaluate below
 			// (state.connection may have been replaced or cleared).
 		}
@@ -4448,18 +4545,29 @@ async function getOrCreateCodexWebSocketConnection(
 			resetCodexWebSocketAppendState(state);
 		}
 	}
-	state.connection?.close("reconnect");
-	resetCodexWebSocketAppendState(state);
-	logger.time("codexWs:newSocket");
-	state.connection = new CodexWebSocketConnection(url, headerRecord, {
-		onHandshakeHeaders: handshakeHeaders => {
-			updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
-		},
-		captureResponseHeaders: options.captureResponseHeaders,
-		proxy,
+	const found = state.connection;
+	const attestation = await preparedWhenOpen(options.beforeDispatch, options.signal, () =>
+		getCodexAttestationHeader(options.accountId),
+	);
+	if (attestation) headerRecord[OPENAI_HEADERS.ATTESTATION] = attestation;
+	const opened = await dispatchWhenOpen(options.beforeDispatch, options.signal, async () => {
+		// Another caller moved the session on while this one waited: look at what it left.
+		if (state.connection !== found) return undefined;
+		found?.close("reconnect");
+		resetCodexWebSocketAppendState(state);
+		logger.time("codexWs:newSocket");
+		const connection = new CodexWebSocketConnection(url, headerRecord, {
+			onHandshakeHeaders: handshakeHeaders => {
+				updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
+			},
+			captureResponseHeaders: options.captureResponseHeaders,
+			proxy,
+		});
+		state.connection = connection;
+		await connection.connect(options.signal);
+		return connection;
 	});
-	await state.connection.connect(options.signal);
-	return state.connection;
+	return opened ?? getOrCreateCodexWebSocketConnection(state, turnState, url, headers, provider, options);
 }
 
 async function openCodexSseEventStream(
@@ -4481,6 +4589,7 @@ async function openCodexSseEventStream(
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
 	onRetry?: (retry: FetchRetry) => void,
+	hold?: StreamOptions["beforeDispatch"],
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4493,7 +4602,7 @@ async function openCodexSseEventStream(
 		turnState,
 		responsesLite,
 		requestMetadata,
-		await getCodexAttestationHeader(accountId),
+		await preparedWhenOpen(hold, signal, () => getCodexAttestationHeader(accountId)),
 		body,
 	);
 	// `wrapCodexSseStream` arms the iterator-level idle watchdog only after this
@@ -4706,6 +4815,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	// gpt-5.x reject raw Harmony control-token spellings anywhere in replayed
 	// input, including the model's own tool-call arguments (#6913).
 	const escapeControlTokens = isHarmonyDialectModel(model);
+	// Reasoning bound to a prompt prefix that an extension deliberately replaced is not replayed: turns at or before
+	// the replacement carry no reasoning, and later turns' reasoning was issued under the new prefix.
+	const reasoningCutoff = model.thinking?.prefixBinding ? context.systemPromptReplacedAt : undefined;
+	const withoutReasoning = <T extends { type?: unknown }>(items: T[]): T[] =>
+		items.filter(item => item?.type !== "reasoning");
 	let msgIndex = 0;
 	// Track call_ids that originated as custom tool calls so paired tool-result
 	// messages can be replayed as `custom_tool_call_output` rather than
@@ -4742,13 +4856,15 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 	for (const msg of transformedMessages) {
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
+		const beforePromptReplacement = reasoningCutoff !== undefined && msg.timestamp <= reasoningCutoff;
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider) as
 				| Array<ResponseInput[number]>
 				| undefined;
 			if (historyItems) {
-				const redactedHistoryItems = redactSensitiveInObject(historyItems).result as Array<ResponseInput[number]>;
+				const replayedItems = beforePromptReplacement ? withoutReasoning(historyItems) : historyItems;
+				const redactedHistoryItems = redactSensitiveInObject(replayedItems).result as Array<ResponseInput[number]>;
 				const sanitizedHistoryItems = dropMalformedOpenAIResponsesToolCalls(redactedHistoryItems);
 				const clampedHistoryItems = clampOpenAIResponsesImageDetailForReplay(
 					sanitizedHistoryItems,
@@ -4783,9 +4899,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 			const historyItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
+				const replayedItems = beforePromptReplacement ? withoutReasoning(historyItems) : historyItems;
 				// Calls and messages keep their output `status`, as codex-rs replays them: GPT-6.2 drops every
 				// reasoning item after a call replayed without it (`prefix_mismatch`).
-				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
+				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(replayedItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 					keepItemStatus: true,
 				});
@@ -4833,7 +4950,8 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				model,
 				msgIndex,
 				knownCallIds,
-				!suppressHiddenEmptyFallback,
+				// A thinking signature embeds the turn's reasoning item, blob included.
+				!suppressHiddenEmptyFallback && !beforePromptReplacement,
 				customCallIds,
 				false,
 				true,

@@ -40,7 +40,13 @@ describe("linked find candidates", () => {
 				sortByMtime,
 			});
 			expect(result.matches).toEqual([
-				{ path: "source.ts", fileType: FileType.File, size: Buffer.byteLength(source), mtime: 1_600_000_000_000 },
+				{
+					path: "source.ts",
+					fileType: FileType.File,
+					size: Buffer.byteLength(source),
+					mtime: 1_600_000_000_000,
+					symlink: true,
+				},
 			]);
 		}
 	});

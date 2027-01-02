@@ -313,13 +313,13 @@ export interface InlineSwapPlan {
 }
 
 /**
- * Most frames that may stand in for text in one request to `model`: a third of its image byte budget at the estimated
- * frame size. The densest frames take 1.6 times that, about half the budget. The byte clamp never drops these frames
- * (`markTextFrames`), so the rest has to hold the conversation's own images.
+ * Most frames that may stand in for text in one request to `model`: half of its image byte budget at the estimated
+ * frame size, which the densest frames stay under, so they take at most about half the budget. The byte clamp never
+ * drops these frames (`markTextFrames`), so the rest has to hold the conversation's own images.
  */
 function swapFrameLimit(model: Model, shape: snapcompact.Shape): number | undefined {
 	const byteBudget = resolveInlineImageByteBudget(model, reachesBudgetedHost(model));
-	return byteBudget === undefined ? undefined : snapcompact.maxFramesForDataBudget(shape, byteBudget / 3);
+	return byteBudget === undefined ? undefined : snapcompact.maxFramesForDataBudget(shape, byteBudget / 2);
 }
 
 /**

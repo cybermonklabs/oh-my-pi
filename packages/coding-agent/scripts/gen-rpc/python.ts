@@ -559,15 +559,17 @@ class PythonEmitter {
 			const envelope = this.#def(command.result);
 			const field = envelope.kind === "object" ? envelope.fields.find(f => f.key === command.unwrap) : undefined;
 			if (!field) throw new Error(`${command.name}: unwrap field ${command.unwrap} not in ${command.result}`);
-			this.#runtime.add("required");
+			const read = field.required ? "required" : "optional";
+			this.#runtime.add(read);
 			this.#runtime.add("expect_object");
 			const decoder = this.#decoder(field.type, `${command.result}.${field.key}`);
-			const value = `required(expect_object(${call}, ${pyString(command.name)}), ${pyString(field.key)}, ${decoder}, ${pyString(command.name)})`;
+			const value = `${read}(expect_object(${call}, ${pyString(command.name)}), ${pyString(field.key)}, ${decoder}, ${pyString(command.name)})`;
 			if (this.#binding.pathResults.includes(command.name)) {
 				this.#usesPath = true;
 				return { returns: "Path", statement: `return Path(${value})` };
 			}
-			return { returns: this.#annotation(field.type, "record"), statement: `return ${value}` };
+			const annotation = this.#annotation(field.type, "record");
+			return { returns: field.required ? annotation : `${annotation} | None`, statement: `return ${value}` };
 		}
 		const decoder = this.#decoder({ kind: "ref", name: command.result }, command.name);
 		if (command.nullable) {

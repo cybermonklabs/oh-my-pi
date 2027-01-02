@@ -11,6 +11,7 @@ import type {
 	ProviderSessionState,
 	SimpleStreamOptions,
 	Tool,
+	WireRequestObserver,
 } from "@oh-my-pi/pi-ai/types";
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -259,6 +260,23 @@ const marked = (text: string) => [{ type: "input_text", text, prompt_cache_break
 
 // These tests exercise the public provider stream against real Bun HTTP/WS endpoints.
 describe("standard OpenAI Responses WebSocket opt-in", () => {
+	it("passes each request's exact sent frame to its wire observer", async () => {
+		const f = endpoint();
+		const retained: unknown[] = [];
+		const onWireRequest: WireRequestObserver = (transport, _model, _url, _headers, body) => {
+			retained.push([transport, body]);
+		};
+		for (const text of ["first frame", "second frame"]) {
+			const context: Context = { messages: [{ role: "user", content: text, timestamp: 1 }] };
+			const result = await f.simple({ onWireRequest }, context);
+			expect(result.stopReason).toBe("stop");
+		}
+		expect(f.upgrades).toHaveLength(1);
+		expect(f.requests).toHaveLength(2);
+		expect(f.requests[0]!.wireText).not.toBe(f.requests[1]!.wireText);
+		expect(retained).toEqual(f.requests.map(request => ["websocket", request.wireText]));
+	});
+
 	it.each(localRejections)("settles %s locally", async (_name, extra, stopReason, message, upgrades) => {
 		const f = endpoint();
 		let payloadCalls = 0;

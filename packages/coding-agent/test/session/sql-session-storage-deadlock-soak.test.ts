@@ -137,7 +137,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 								return store.refresh().then(() => store.rename(src, dst));
 							},
 						],
-						["sweep", store => store.blobTier.sweep(new Set(), Date.now() + 60_000, true)],
+						["sweep", store => store.blobTier.sweep(new Set(), -60_000, true)],
 						[
 							"dangling",
 							async (_store, paths) => {
@@ -177,7 +177,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 								}
 								await store.refresh();
 								const settled = await Promise.allSettled([
-									store.blobTier.sweep(new Set(), Date.now() + 60_000, true),
+									store.blobTier.sweep(new Set(), -60_000, true),
 									(async () => {
 										await store.writeText(low, content);
 										await store.writeText(high, content);
@@ -235,7 +235,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 					const hashesThere = async (): Promise<Set<string>> =>
 						new Set((await db.sql(`SELECT sha256 FROM ${db.table}_blobs`)).map(row => String(row.sha256)));
 					const beforeSweep = await hashesThere();
-					await stores[0]?.blobTier.sweep(new Set(), Date.now() + 60_000, true);
+					await stores[0]?.blobTier.sweep(new Set(), -60_000, true);
 					const there = await hashesThere();
 					const stored = adapter === "postgres" ? "octet_length(content)" : "length(content)";
 					const blobRows = await db.sql(`SELECT sha256, byte_len, ${stored} AS stored_len FROM ${db.table}_blobs`);

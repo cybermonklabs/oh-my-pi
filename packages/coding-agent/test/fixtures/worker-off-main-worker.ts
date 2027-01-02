@@ -408,6 +408,16 @@ const probe: OffMainProbe = async (op, ...args) => {
 			if (!wakeObserver) throw new Error("arm the wake monitor first");
 			return wakeObserver([ircMessage(String(args[0]))]) !== undefined;
 		}
+		// The native job limit a shell run of this worker's agent gets from main's free slots: `undefined` is none.
+		case "shellLimit": {
+			if (!mainManager) throw new Error("open the worker session first");
+			const admission = await shellJobController(mainManager).admit();
+			try {
+				return { unlimited: admission.jobLimit === undefined, slots: admission.jobLimit ?? null };
+			} finally {
+				admission.release();
+			}
+		}
 		// A shell run of this worker's agent whose command args[0] leaves a background job: the run's admit, the job's
 		// publish and its end go to main's job manager. Returns the job's id.
 		case "shellJob": {

@@ -13,10 +13,10 @@ export type ToolArgumentSource = "parsed" | "payload";
 
 /**
  * Validate a call's arguments against `tool`'s schema, honoring
- * {@link AgentTool.lenientArgValidation}: a lenient tool keeps unknown root
- * keys its closed schema would heal away, and on a schema mismatch receives its
- * raw arguments minus the internal `__parseError`/`__rawJson` sentinels.
- * Malformed JSON from a provider stream is never lenient.
+ * {@link AgentTool.lenientArgValidation}: a lenient tool keeps the unknown keys
+ * its closed schema would heal away, at every depth, and on a schema mismatch
+ * receives its raw arguments minus the internal `__parseError`/`__rawJson`
+ * sentinels. Malformed JSON from a provider stream is never lenient.
  *
  * @throws the validation error when the tool is strict or the arguments failed to parse.
  */

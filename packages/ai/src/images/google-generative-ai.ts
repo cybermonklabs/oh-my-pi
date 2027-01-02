@@ -2,7 +2,7 @@ import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { modelHeaders } from "../utils/media-request";
-import { errorMessage, ImageApiError, imageBaseUrl, usageFromWire, validateImageInput } from "./shared";
+import { imageBaseUrl, imageResponseError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 interface GeminiPart {
@@ -54,13 +54,7 @@ export async function generateGoogleImage(
 				},
 			);
 			const text = await result.text();
-			if (!result.ok) {
-				throw new ImageApiError(
-					`${model.provider}/${model.id} image request failed (${result.status}): ${errorMessage(text)}`,
-					result.status,
-					{ headers: result.headers },
-				);
-			}
+			if (!result.ok) throw imageResponseError(`${model.provider}/${model.id} image request failed`, result, text);
 			try {
 				return JSON.parse(text) as GeminiResponse;
 			} catch (cause) {

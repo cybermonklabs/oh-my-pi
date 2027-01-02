@@ -35,7 +35,8 @@ import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-re
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
@@ -88,6 +89,7 @@ import {
 	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
+	OPENAI_REMOTE_COMPACTION_PRESERVE_KEY,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 	shouldUseOpenAiRemoteCompaction,
@@ -1253,7 +1255,7 @@ export interface HandoffFromContextOptions {
 	 * session's payload/response hooks. Sending the same routing + payload shape
 	 * the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `maxTokens` and `toolChoice` are set internally; `reasoning` too,
+	 * prefix. `maxTokens`, `toolChoice` and `toolFreeTurn` are set internally; `reasoning` too,
 	 * unless {@link conversationShaped}.
 	 */
 	streamOptions: SimpleStreamOptions;
@@ -1290,8 +1292,10 @@ export interface HandoffFromContextOptions {
  * `streamOptions` that mirror the live turn's cache routing. That keeps the
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
- * cache-first `toolChoice: "none"`, clamped reasoning effort, one retry for
- * auto-only `tool_choice` providers, oneshot telemetry, text-only extraction,
+ * cache-first `toolChoice: "none"` (with `toolFreeTurn` on Anthropic Messages), clamped reasoning
+ * effort, one retry for auto-only `tool_choice` providers, one retry with a hard `none` for an
+ * Anthropic Messages reply that ends on a tool call (not on the live session, and not after the
+ * auto-only retry), oneshot telemetry, text-only extraction (which drops the reply's tool calls),
  * and provider-error mapping.
  */
 export async function generateHandoffFromContext(
@@ -1306,6 +1310,12 @@ export async function generateHandoffFromContext(
 				`leave no room for output in its ${model.contextWindow}-token window`,
 		);
 	}
+	// Anthropic Messages keys its cached messages on `tool_choice`, and a live turn sends none, so a `none` there
+	// would write the whole conversation to the cache again: the request goes out as `none` with `toolFreeTurn`, and
+	// the adapter sends no `tool_choice` (the live tools stay only for the cache) unless the request as sent, after
+	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
+	// `none` keeps the model from calling them.
+	const toolFreeTurn = isAnthropicMessagesModel(model);
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document like a summary: without an explicit cap a local
@@ -1315,6 +1325,7 @@ export async function generateHandoffFromContext(
 		maxTokens: MAX_SUMMARY_TOKENS,
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
 		toolChoice: "none",
+		toolFreeTurn,
 	};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
@@ -1322,13 +1333,40 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: options.liveSession ? undefined : {},
 	});
-	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
+	// An endpoint that accepts only `auto` refuses `none` with a 400: ask again with `auto` and take that reply's
+	// text, dropping any tool call it makes, since a further `none` request would be refused the same way.
+	const refusedNone =
+		response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response);
+	if (refusedNone) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
 			{ ...requestOptions, toolChoice: "auto" },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
+	}
+	// On an Anthropic Messages fork, when no auto-only retry ran: a reply that ends on a tool call holds no finished
+	// document, whether it stopped for the call or ended its turn there. Ask once more with a hard `none` and the same
+	// tools, rather than rewriting the cached prefix up front. If an auto-only endpoint refuses this hard `none`, keep
+	// the text of the earlier reply. The live session's request is sent once (`liveSession`).
+	if (
+		toolFreeTurn &&
+		!options.liveSession &&
+		!refusedNone &&
+		(response.stopReason === "toolUse" || response.stopReason === "stop") &&
+		response.content.at(-1)?.type === "toolCall"
+	) {
+		const toolCallReply = response;
+		const hardNoneReply = await instrumentedCompleteSimple(
+			model,
+			context,
+			{ ...requestOptions, toolFreeTurn: false },
+			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+		);
+		response =
+			hardNoneReply.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(hardNoneReply)
+				? toolCallReply
+				: hardNoneReply;
 	}
 
 	if (response.stopReason === "error") {
@@ -1544,14 +1582,37 @@ export interface CompactionPreparation {
 /**
  * Whether the active model's normal encoder can consume stored native history.
  * Creating future compactions is a separate policy: disabling it does not disable
- * Responses-family replay. Local summaries have no provider restriction.
+ * Responses-family replay. Local summaries have no provider restriction. A history
+ * {@link retireRemoteCompaction} retired for the model is not read either.
  */
 export function canReplayRemoteCompaction(
 	preserveData: Record<string, unknown> | undefined,
 	activeModel: Model,
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
-	return !remote || (remote.provider === activeModel.provider && isOpenAiRemoteCompactionApi(activeModel.api));
+	return (
+		!remote ||
+		(remote.provider === activeModel.provider &&
+			isOpenAiRemoteCompactionApi(activeModel.api) &&
+			!retiredReaders(preserveData).includes(activeModel.id))
+	);
+}
+
+/** Ids of the provider's models that read a stored native history no more. */
+function retiredReaders(preserveData: Record<string, unknown> | undefined): unknown[] {
+	const remote = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	return isRecord(remote) && Array.isArray(remote.retiredFor) ? remote.retiredFor : [];
+}
+
+/**
+ * `preserveData` with its native history retired for `model`, whose system prompt was replaced since: the opaque item
+ * holds what the model reasoned under the old one. The model then reads the history behind the compaction, as a model
+ * of another provider does. The mark is on the native history, so a later compaction does not inherit it.
+ */
+export function retireRemoteCompaction(preserveData: Record<string, unknown>, model: Model): Record<string, unknown> {
+	const remote = preserveData[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	const retiredFor = [...retiredReaders(preserveData), model.id];
+	return { ...preserveData, [OPENAI_REMOTE_COMPACTION_PRESERVE_KEY]: { ...(remote as object), retiredFor } };
 }
 
 /**
@@ -1583,11 +1644,9 @@ export function remotePreserveReusable(
 	settings: CompactionSettings,
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
-	if (!remote) return true;
 	return (
-		remote.provider === activeModel.provider &&
-		isOpenAiRemoteCompactionApi(activeModel.api) &&
-		shouldUseProviderNativeCompaction(activeModel, settings)
+		!remote ||
+		(canReplayRemoteCompaction(preserveData, activeModel) && shouldUseProviderNativeCompaction(activeModel, settings))
 	);
 }
 
@@ -1978,12 +2037,13 @@ function formatRemoteCompactionSummary(inputTokens: number): string {
  */
 export async function compact(
 	preparation: CompactionPreparation,
-	model: Model,
+	requestedModel: Model,
 	apiKey: ApiKey,
 	customInstructions?: string,
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<CompactionResult> {
+	const model = withOpenAIVendorBaseUrl(requestedModel);
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -2209,6 +2269,8 @@ export async function compact(
 						)
 					: undefined;
 			const requestTools = live ? live.tools : summaryOptions.tools;
+			// The live turn's prompt replacement time, so the request replays no reasoning bound to a replaced prompt.
+			const systemPromptReplacedAt = live?.systemPromptReplacedAt;
 			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
 			const { systemPrompt, messages } = defuseToolMarkup(model, {
 				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
@@ -2250,6 +2312,7 @@ export async function compact(
 						tools: requestTools,
 						inactiveTools: live?.inactiveTools,
 						supersededTools: live?.supersededTools,
+						systemPromptReplacedAt,
 					},
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
@@ -2313,6 +2376,7 @@ export async function compact(
 					tools: requestTools,
 					inactiveTools: live?.inactiveTools,
 					supersededTools: live?.supersededTools,
+					systemPromptReplacedAt,
 				},
 				turnOptions,
 				summaryOptions.providerSessionState,
@@ -2505,12 +2569,14 @@ export async function compact(
 				messages: live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
 				tools: live ? live.tools : summaryOptions.tools,
 			});
-			// The live history carries the replacement history in its summary.
+			// The live history carries the replacement history in its summary, and the live turn's prompt
+			// replacement time, so the request replays no reasoning bound to a replaced prompt.
 			const history = buildOpenAiNativeHistory(
 				messages,
 				model,
 				live ? undefined : previousReplacementHistory,
 				supportsOriginalDetail,
+				live?.systemPromptReplacedAt,
 			);
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};

@@ -26,7 +26,9 @@ import {
 import type { ImageContent, Usage } from "@oh-my-pi/pi-ai/types";
 import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { withEnv } from "./helpers";
+import { withEnv, withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 

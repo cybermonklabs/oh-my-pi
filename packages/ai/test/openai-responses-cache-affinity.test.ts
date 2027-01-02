@@ -17,7 +17,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { withEnv } from "./helpers";
+import { withEnv, withOfficialVendorEndpoints } from "./helpers";
 
 type Body = Record<string, unknown>;
 type Options = OpenAIResponsesOptions & SimpleStreamOptions;
@@ -113,6 +113,8 @@ async function capture(
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+withOfficialVendorEndpoints();
 
 describe("OpenAI Responses explicit prompt cache policy", () => {
 	const historicalContext: Context = {

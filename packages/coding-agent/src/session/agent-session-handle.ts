@@ -141,8 +141,22 @@ export interface AgentSessionHandle {
 	readonly isStreaming: boolean;
 	/** When the current run started; undefined between runs. */
 	readonly runStartedAt: number | undefined;
-	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
+	/**
+	 * Whether the session still owes turns to IRC messages (held, queued, awaiting compaction, or taken by a wake turn
+	 * that has not ended). A handle of a session homed on another thread reads its home's last publish, which can
+	 * lag; {@link ircWakesPendingNow} asks the home.
+	 */
 	readonly ircWakesPending: boolean;
+	/** {@link ircWakesPending} as the session's home thread reads it now; false once a remote home is gone. */
+	ircWakesPendingNow(): Promise<boolean>;
+	/**
+	 * Whether a turn is in flight, so that parking the session now would dispose it in the middle of one. A local
+	 * session counts a submission from its admission or run setup until its run settles, a scheduled continuation,
+	 * and any run it starts by itself. A handle of a session homed on another thread counts the prompts, steers,
+	 * resumes and retries asked through it until they return, and reads the home's own value, which the home
+	 * publishes before every answer and reply.
+	 */
+	readonly turnInFlight: boolean;
 	/**
 	 * Whether the agent acts again without anyone messaging it: its turn is streaming or
 	 * continues, or something wakes it once the turn ends (queued input, or a background
@@ -181,6 +195,12 @@ export interface AgentSessionHandle {
 	 * forwarding subscription on main by an awaited call. Transitions reach `listener` once this settles.
 	 */
 	subscribeRunStateAsync(listener: (state: "running" | "idle") => void): Promise<() => void>;
+	/**
+	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link turnInFlight} that no session event
+	 * carries (an IRC wake that ends without a turn, a hold released, a job settling, a prompt that fails before its
+	 * turn); returns the unsubscribe function.
+	 */
+	subscribeWakeState(listener: () => void): () => void;
 	/** Token, request, tool, and cost totals of the session. */
 	getSessionStats(): SessionStats;
 	/** Advisor overview of the session. */

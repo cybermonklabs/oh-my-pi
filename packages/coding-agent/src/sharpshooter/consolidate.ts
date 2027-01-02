@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { errorMessage, prompt, withFileLock } from "@oh-my-pi/pi-utils";
@@ -109,6 +109,8 @@ export async function runSharpshooterConsolidation(options: {
 	force?: boolean;
 	/** Session journal the pass's model usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	/** Ends the wait of a pass held for `/pause`, whose request is then never sent. */
+	signal?: AbortSignal;
 }): Promise<SharpshooterConsolidationResult> {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	try {
@@ -187,6 +189,7 @@ async function consolidateLocked(
 		getSessionProvider?: () => string | undefined;
 		force?: boolean;
 		usageLedger?: Partial<ModelUsageLedger>;
+		signal?: AbortSignal;
 	},
 	bankDir: string,
 ): Promise<SharpshooterConsolidationResult> {
@@ -252,6 +255,7 @@ async function consolidateLocked(
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
+						beforeDispatch: agentPauseGate.userPauseHold(options.signal),
 						oneOff: true,
 					},
 				);
@@ -287,7 +291,8 @@ async function consolidateLocked(
 		return { ran: true, sessions: groups.length, deltas: deltaCount };
 	} catch (error) {
 		const message = errorMessage(error);
-		await recordConsolidationError(options.agentDir, options.cwd, state, message);
+		// A pass given up with its scheduler failed at nothing, so the bank's next one is due as before.
+		if (!options.signal?.aborted) await recordConsolidationError(options.agentDir, options.cwd, state, message);
 		return { ran: false, reason: "error", error: message };
 	}
 }

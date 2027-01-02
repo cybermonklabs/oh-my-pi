@@ -87,6 +87,10 @@ pub(crate) struct Description {
 	stamp:  native::Stamp,
 	access: Access,
 	pool:   Weak<Pool>,
+	/// Actual lookup authority for an fd-relative open. A unique native claim
+	/// retires it before the caller starts walking another directory.
+	#[cfg(unix)]
+	at:     Option<Mutex<Option<native::AtPath>>>,
 }
 
 impl Description {
@@ -122,13 +126,26 @@ impl Pool {
 	/// The file pooled for `path`, if `path` still names it with the same
 	/// owner and mode; one it no longer does is let go of.
 	pub(crate) fn find(&self, path: &Path) -> Option<Arc<Description>> {
+		self.find_with(path, || native::stamp(path))
+	}
+
+	#[cfg(unix)]
+	pub(crate) fn find_at(&self, path: &Path, at: &native::AtPath) -> Option<Arc<Description>> {
+		self.find_with(path, || at.stamp())
+	}
+
+	fn find_with(
+		&self,
+		path: &Path,
+		stamp: impl FnOnce() -> Option<native::Stamp>,
+	) -> Option<Arc<Description>> {
 		let found = self
 			.files
 			.lock()
 			.iter()
 			.find(|file| file.path.as_os_str() == path.as_os_str())
 			.cloned()?;
-		if native::stamp(path) == Some(found.stamp) {
+		if stamp() == Some(found.stamp) {
 			return Some(found);
 		}
 		self.forget(&found);
@@ -143,6 +160,34 @@ impl Pool {
 		path: &Path,
 		access: Access,
 	) -> Result<Arc<Description>, std::fs::File> {
+		#[cfg(unix)]
+		{
+			self.adopt_with(file, path, access, None)
+		}
+		#[cfg(not(unix))]
+		{
+			self.adopt_with(file, path, access)
+		}
+	}
+
+	#[cfg(unix)]
+	pub(crate) fn adopt_at(
+		self: &Arc<Self>,
+		file: std::fs::File,
+		path: &Path,
+		access: Access,
+		at: native::AtPath,
+	) -> Result<Arc<Description>, std::fs::File> {
+		self.adopt_with(file, path, access, Some(at))
+	}
+
+	fn adopt_with(
+		self: &Arc<Self>,
+		file: std::fs::File,
+		path: &Path,
+		access: Access,
+		#[cfg(unix)] at: Option<native::AtPath>,
+	) -> Result<Arc<Description>, std::fs::File> {
 		let Some(stamp) = native::regular_stamp(&file) else {
 			return Err(file);
 		};
@@ -152,6 +197,8 @@ impl Pool {
 			stamp,
 			access,
 			pool: Arc::downgrade(self),
+			#[cfg(unix)]
+			at: at.map(|at| Mutex::new(Some(at))),
 		});
 		let mut files = self.files.lock();
 		let replaced = match files
@@ -276,6 +323,11 @@ impl Opened {
 		// Out of the pool, nothing can share the file any more but the opens
 		// already holding it.
 		if Arc::strong_count(&self.file) == 1 && self.access == self.file.access {
+			#[cfg(unix)]
+			if let Some(authority) = &self.file.at {
+				let released = authority.lock().take();
+				drop(released);
+			}
 			return Own::Pooled;
 		}
 		self.reopen().map_or(Own::Pooled, Own::Fresh)
@@ -284,6 +336,15 @@ impl Opened {
 	/// The file opened afresh for this open's access; `None` when that fails
 	/// or the path names another file by now.
 	fn reopen(&self) -> Option<std::fs::File> {
+		#[cfg(unix)]
+		if let Some(authority) = &self.file.at {
+			let authority = authority.lock();
+			let file = authority
+				.as_ref()?
+				.open(&self.access.options(&OpenOptions::new()))
+				.ok()?;
+			return (native::regular_stamp(&file) == Some(self.file.stamp)).then_some(file);
+		}
 		let file = self
 			.access
 			.options(&OpenOptions::new())

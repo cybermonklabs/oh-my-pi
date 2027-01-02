@@ -4,21 +4,31 @@
 
 ### Added
 
+- Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
+- Chat and judgment spans now split cache writes into `gen_ai.usage.cache_creation.ephemeral_5m_input_tokens` and `gen_ai.usage.cache_creation.ephemeral_1h_input_tokens` when the provider reports cache lifetimes
+- `agentPauseGate.userPauseHold(owner?)` is a dispatch hold that only the user's pause parks: a host that holds the gate itself (`hold()`) lets the request go. `waitOutUserPause(signal?)` waits the same way before a request's own time limit starts, `userPauseHolds` tells whether it would, and `userPaused` whether the user's pause is on. `onChange` listeners also hear the user's pause change under a host's hold.
 - `CustomMessage` has an optional `tag`, a caller's correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `Agent.removePendingQueuedMessages()` and a filter on `Agent.withdrawUndeliveredQueuedMessages()` remove chosen queued messages; `Agent.steer()` and `Agent.followUp()` accept a group of messages ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `Agent.detachTools()` raises the running tool batch's `detachSignal` without aborting the run.
 - Remote compaction requests ask pi-ai's model-call guards before each attempt, and `Agent.modelCallScope` sets the scope of the model calls made while the agent runs. A run whose host chose its route (`setRouteHook`) passes the guards.
 - Added `BeforeToolCallResult.deadlineMs` and `ToolCallContext.holdDeadline` for per-call execution deadlines that pause during approval. Expired calls abort, return one error, discard late output and context, and let the loop continue even when the tool ignores its signal. Hosts dispatching outside the loop can use the exported `ToolCallDeadline`.
 - `AgentContinueOptions.onNoTurn` hears that `Agent.continue()` ended without starting a turn: a `queuedOnly` drain found nothing to deliver (a dequeue hook can take the queue back as the drain starts), an `accept` wake found no batch it accepts, or an abort came first.
+- `Agent.setSystemPromptReplacedAt(reader)` gives the time of a deliberate system prompt replacement to every model call, as `AgentContext.systemPromptReplacedAt` and `Context.systemPromptReplacedAt`. Side requests and remote compaction carry it too.
+- `retireRemoteCompaction(preserveData, model)` marks a stored OpenAI compaction as one that `model` reads no more, and `canReplayRemoteCompaction` and `remotePreserveReusable` honour the mark: the context is built on the history behind it, as for a model of another provider.
 
 ### Fixed
 
+- A per-call message that repeats the bytes the previous main request sent at the same position goes out as history. Before, a fixed note that a `context` hook adds to every request took one of the two rolling cache breakpoints from the Anthropic request, right after a compaction.
+- Remote compaction of a built-in `openai` model goes to the address in `OPENAI_BASE_URL` when it is set; before, it sent the key and the history to OpenAI.
+- `Agent.replaceMessages` drops the tokenizer's estimates of the messages the new history leaves out (`Tokenizer.forget`), so a compaction's summarized messages no longer keep their counts for the session's life.
+- A handoff on an Anthropic Messages model sends no `tool_choice`, as the turns before it do, so it reads their prompt cache instead of writing the whole conversation to it again. It sends `tool_choice: none` only when the request declares a tool the provider runs itself. A reply that ends on a tool call is asked again once with `tool_choice: none` (not on the conversation's own provider session), and the handoff prompt says that tools are not available.
 - `compact()` ends with a `NativeCompactionError` when OpenAI refuses the history with `cyber_policy`. Before, it sent the same history over the other protocol, to `remoteEndpoint` or to a local summary.
 - A run that starts while the process is paused chooses its route after the pause, and a request that a later pause held no longer counts as `routeChosen`, so the model-call guards are asked about it.
 - `/pause` holds every request the agent loop sends until resume, including a provider's retries of a failed request sent over HTTP (not over a WebSocket); a held request that its run aborts is never sent. `SummaryOptions.beforeDispatch` holds remote compaction requests the same way.
 - `Tokenizer.countsAlike` now also compares the model's identity (API, provider and id), which decides which turns a model that filters reasoning history takes for its own, and its deployment (an Anthropic `officialEndpoint` or prefix-bound thinking), which decides whether another Claude model's signed thinking can be replayed natively (the request may still drop it, for example after a history rewrite). Two identities never compare equal unless all three fields are equal, whatever characters a provider or id holds. `Agent.setModel` and every caller that keeps a Tokenizer while `countsAlike` holds counted a model that differs only there with the rules of the model before it
 - Added `CustomMessage.startedTurn`, set on a custom message that a run took as its input.
 - `Agent.setRouteHook` lets a host choose the model that serves each run once, before the run records or sends anything, make the run wait, or end it with a reason (`agent_end.stop`), and hand a task to another model at a turn boundary.
+- A tool with `lenientArgValidation` receives the unknown fields of its arguments at every depth. Before, only those of the arguments object itself reached it.
 
 ## [19.8.16] - 2026-12-29
 

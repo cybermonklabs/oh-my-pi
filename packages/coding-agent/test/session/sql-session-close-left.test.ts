@@ -1,14 +1,15 @@
 /**
- * What a session manager's close waits for on a SQL store once the manager has left a session (`/new`, a fork): the
- * transcripts of that session's subagents, which can still be written. Such a write has no claim of its own. While the
- * left session's claim is being released, the release waits for the write; once the claim has gone, nothing at the
- * process's exit does. The close waits for that release too. A flush waits for its own session alone. Runs against PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database; `indexed-session-storage-drain.test.ts` holds
- * the same for a store without claims.
+ * What a session manager's close waits for on a SQL store once the manager has left a session (`/new`, a fork, a switch
+ * that was rolled back): the transcripts of that session's subagents, which can still be written. Such a write has no
+ * claim of its own. While the left session's claim is being released, the release waits for the write; once the claim
+ * has gone, nothing at the process's exit does. The close waits for that release too. A flush waits for its own session
+ * alone. Runs against PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database;
+ * `indexed-session-storage-drain.test.ts` holds the same for a store without claims.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type GatedClient,
 	gatedClient,
@@ -54,7 +55,16 @@ async function openedSession(db: LeaseDb, heldLease?: string) {
 	await manager.ensureOnDisk();
 	await manager.flush();
 	const queueWorker = () => store.writeTextSync(worker, transcript(WORKER, "the subagent's last line"));
-	return { store, manager, worker, workerGate, leaseGate, queueWorker };
+	return { store, manager, file, worker, workerGate, leaseGate, queueWorker };
+}
+
+/** A manager on another stored session of `store`, beside `file`. */
+async function anotherSession(store: SessionStorage, file: string): Promise<SessionManager> {
+	const manager = SessionManager.create("/project", path.dirname(file), store, { suppressBreadcrumb: true });
+	manager.appendMessage({ role: "user", content: "another question", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	return manager;
 }
 
 /** Close `manager`; `closed` says whether the close has returned. */
@@ -102,6 +112,62 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				expect((await db.row(worker))?.content).toContain("the subagent's last line");
 			}, 60_000);
 		}
+
+		it("waits for a subagent's write in the session that a rolled-back switch had opened", async () => {
+			// If this regresses, a session that a failed switch opened and gave back is forgotten, and its subagent's write
+			// is lost when the process exits after the close.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { store, manager: earlier, file, worker, workerGate, queueWorker } = await openedSession(db);
+			await earlier.close();
+			const manager = await anotherSession(store, file);
+			const before = manager.captureState();
+			await manager.setSessionFile(file);
+			workerGate.close();
+			queueWorker();
+			await workerGate.paused();
+			try {
+				manager.restoreState(before);
+				expect(manager.getSessionFile()).not.toBe(file);
+				const close = closing(manager);
+				await until(() => close.closed, HELD_MS).catch(() => undefined);
+				expect(close.closed).toBe(false);
+				workerGate.open();
+				await close.done;
+			} finally {
+				workerGate.open();
+			}
+			expect((await db.row(worker))?.content).toContain("the subagent's last line");
+		}, 60_000);
+
+		it("returns while another manager's subagent has a write open, whose transcript a rolled-back switch was refused", async () => {
+			// If this regresses, a close waits for a session that this manager never had, whose writes need not end.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { store, manager: parent, file, worker, workerGate } = await openedSession(db);
+			const child = await SessionManager.open(worker, undefined, store, {
+				initialCwd: "/project",
+				suppressBreadcrumb: true,
+			});
+			child.appendMessage({ role: "user", content: "the subagent's task", timestamp: Date.now() });
+			await child.flush();
+			const manager = await anotherSession(store, file);
+			const before = manager.captureState();
+			await manager.setSessionFile(worker, { claim: {} });
+			expect(manager.getSessionFile()).toBe(worker);
+			manager.restoreState(before);
+			workerGate.close();
+			child.appendMessage({ role: "user", content: "the subagent's next line", timestamp: Date.now() });
+			await workerGate.paused();
+			const close = closing(manager);
+			try {
+				await until(() => close.closed, HELD_MS, { what: "the close while the other manager's write is held" });
+			} finally {
+				workerGate.open();
+				await close.done;
+			}
+			await child.close();
+			await parent.close();
+			expect((await db.row(worker))?.content).toContain("the subagent's next line");
+		}, 60_000);
 
 		it("waits for a subagent's write queued after the left session's claim has gone", async () => {
 			// If this regresses, no claim is left that holds the exit open, so even a short write that overlaps the

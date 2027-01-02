@@ -20,26 +20,38 @@ mod imp {
 	use std::{
 		fs::{self, FileTimes, FileType},
 		os::unix::fs::PermissionsExt,
-		path::Path,
+		path::{Path, PathBuf},
 	};
 
 	use crate::{
-		IsoError, IsoResult, cow,
+		CloneExclusions, IsoError, IsoResult, cow,
 		tree::{self, TreeCopy},
 	};
 
 	pub fn start(lower: &Path, merged: &Path) -> IsoResult<()> {
-		clone_tree(lower, merged, &[])
+		clone_tree(lower, merged, &CloneExclusions::default()).map(drop)
 	}
 
-	pub fn clone_tree(lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
+	pub fn clone_tree(
+		lower: &Path,
+		merged: &Path,
+		exclusions: &CloneExclusions,
+	) -> IsoResult<Vec<PathBuf>> {
 		let lower = tree::canonical_existing_dir(lower, "reflink source", IsoError::other)?;
-		tree::prepare_destination(merged, "reflink clone", tree::remove_existing)?;
+		// An empty directory already there is filled in place: its caller may
+		// know it by its inode. Anything else is replaced.
+		let fill_in_place = tree::is_empty_dir(merged);
+		if !fill_in_place {
+			tree::prepare_destination(merged, "reflink clone", tree::remove_existing)?;
+		}
 		let result = (|| {
-			fs::create_dir(merged)
-				.map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
-			tree::copy_dir_contents(&lower, merged, skip, &Reflink)?;
-			Reflink.finish_dir(&lower, merged)
+			if !fill_in_place {
+				fs::create_dir(merged)
+					.map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
+			}
+			let marked = tree::copy_dir_contents(&lower, merged, exclusions, &Reflink)?;
+			Reflink.finish_dir(&lower, merged)?;
+			Ok(marked)
 		})();
 		if result.is_err() {
 			let _ = fs::remove_dir_all(merged);

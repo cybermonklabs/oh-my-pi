@@ -1,3 +1,4 @@
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
@@ -16,6 +17,7 @@ export async function generateTextReviewContextSummary(
 	const model = ctx.model;
 	if (!model) return undefined;
 
+	await agentPauseGate.waitOutUserPause(signal);
 	const timeout = AbortSignal.timeout(60_000);
 	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	// The command context types its manager read-only; the session manager behind it journals, any other is skipped.
@@ -31,6 +33,7 @@ export async function generateTextReviewContextSummary(
 			disableReasoning: true,
 			maxTokens: 512,
 			signal: requestSignal,
+			beforeDispatch: agentPauseGate.userPauseHold(requestSignal),
 			// A one-off summary, not a turn of the live chat.
 			oneOff: true,
 		},

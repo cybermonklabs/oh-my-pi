@@ -22,6 +22,7 @@ export interface CustomCommandContext extends HookCommandContext {
 	/** Aborts when the session is aborted while the command runs; pass it to work the command waits on. */
 	signal?: AbortSignal;
 	withdrawQueued?: ExtensionContext["withdrawQueued"];
+	readonly withdrawsQueuedCards?: ExtensionContext["withdrawsQueuedCards"];
 }
 
 /**

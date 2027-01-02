@@ -405,14 +405,14 @@ pub fn optind_enter(
 		.and_then(state::Var::as_scalar)
 		.map(BString::from);
 	let fresh = text.as_ref().is_some_and(|t| t.as_slice() == b"1");
-	let saved = if fresh && vp.getopts == GetoptsState::default() {
+	let saved = if fresh && *vp.getopts() == GetoptsState::NONE {
 		None
 	} else {
-		let next = vp.getopts.next.filter(|_| vp.getopts.optind == text);
+		let next = vp.getopts().next.filter(|_| vp.getopts().optind == text);
 		Some(Box::new(GetoptsState { optind: text, next, at: None }))
 	};
 	if !state::zsh_option(root, store, vp, ZshOpt::Posixbuiltins)? {
-		vp.getopts = GetoptsState::default();
+		vp.set_getopts(GetoptsState::NONE);
 		set_optind(root, store, vp, b"1")?;
 	}
 	Ok(saved)
@@ -433,7 +433,7 @@ pub fn optind_leave(
 	let saved = saved.map_or_else(GetoptsState::default, |s| *s);
 	let text = saved.optind.clone().unwrap_or_else(|| BString::from("1"));
 	set_optind(root, store, vp, &text)?;
-	vp.getopts = saved;
+	vp.set_getopts(saved);
 	Ok(())
 }
 
@@ -472,7 +472,7 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		.and_then(|v| v.to_str().ok().and_then(|s| s.trim().parse().ok()))
 		.unwrap_or(0);
 	// zsh's `optcind`: kept while `OPTIND` is what the last call left.
-	let state = &ctx.vp.getopts;
+	let state = ctx.vp.getopts();
 	let mut optcind: usize = if zoptind < 1 {
 		zoptind = 1;
 		0
@@ -576,8 +576,9 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		0
 	};
 	let ind_text = BString::from(zoptind.to_string());
-	ctx.vp.getopts.optind = Some(ind_text.clone());
-	ctx.vp.getopts.next =
+	let state = &mut ctx.vp.rare_mut().getopts;
+	state.optind = Some(ind_text.clone());
+	state.next =
 		Some((u32::try_from(zoptind).unwrap_or(u32::MAX), u32::try_from(optcind).unwrap_or(0)));
 	let r = zx(ctx, |ex| {
 		params::assignsparam(ex, b"OPTIND", &ind_text, 0)?;
@@ -626,7 +627,13 @@ fn bytes_wanted(data: &[u8], n: usize, utf8: bool) -> usize {
 /// The bytes `read` takes in: everything up to the delimiter `delim` (a
 /// character's bytes; more lines while a backslash continues them, unless
 /// `raw`), or `nchars` characters (UTF-8 sequences when `utf8`); whether
-/// input ended first.
+/// input ended first. As zsh's `read_poll`, the timeout only waits for
+/// input to be there: the first part asks for one byte by it, and the
+/// rest of the read has none, so input that is there is all read. The
+/// parts share the bound on input (`span_parts`). The probe takes a
+/// one-byte delimiter's continuation lines itself (`escapes`), so they
+/// stay one part; it starts with no `\` pending, so a part after a `\`
+/// the poll took takes the next byte alone.
 #[expect(clippy::too_many_arguments, reason = "zsh bin_read's input loop")]
 fn read_input(
 	ctx: &mut Ctx<'_, '_>,
@@ -643,17 +650,29 @@ fn read_input(
 	// The probe stops at the delimiter's last byte; the whole sequence
 	// must end the data.
 	let stop = delim.and_then(|d| d.last().copied());
+	// zsh ends a read at a `\` delimiter before it looks for escapes.
+	let pairs = delim
+		.filter(|d| d.len() == 1 && d[0] != b'\\' && !raw)
+		.map(|d| d[0]);
 	loop {
 		let want = nchars.map(|n| bytes_wanted(&data, n, utf8));
+		let polls = part == 0 && timeout_ns.is_some();
+		let pending = !raw && data.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1;
+		let one = polls || pending;
 		let probe = Probe::Input {
 			fd,
 			delim: stop,
 			lines: 1,
-			nchars: want,
+			nchars: if one {
+				Some(want.map_or(1, |w| w.min(1)))
+			} else {
+				want
+			},
 			part,
-			timeout_ns,
+			timeout_ns: timeout_ns.filter(|_| polls),
 			squeeze_nul: false,
-			span_parts: false,
+			escapes: pairs.filter(|_| !one),
+			span_parts: true,
 		};
 		let answer = match ctx.probe(probe) {
 			Ok(a) => a,
@@ -661,9 +680,7 @@ fn read_input(
 				if part == 0
 					&& let Some(p) = prompt
 				{
-					ctx.vp
-						.out
-						.push_back(PendingWrite { fd: 2, bytes: p.into(), off: 0 });
+					ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 				}
 				return Err(need);
 			},
@@ -692,7 +709,9 @@ fn read_input(
 			if raw || run % 2 == 0 {
 				return Ok((data, false, false));
 			}
-		} else if eof {
+		}
+		// Input that ends after an escaped delimiter ends the read too.
+		if eof {
 			return Ok((data, true, false));
 		}
 		part += 1;
@@ -756,6 +775,7 @@ pub fn assign_zsh_loop_var(
 	match params::assignsparam(&mut ex, name, value, 0) {
 		Ok(()) => Ok(()),
 		Err(Stop::Fail(d) | Stop::Fatal(d)) => Err(d),
+		Err(Stop::ForkFailed) => Err(Diag::ZshForkFailed),
 		Err(Stop::Store(e)) => {
 			k.fail(e);
 			Err(Diag::StoreFailed)
@@ -790,9 +810,7 @@ fn read_zle(
 	if !reading_bytes(ctx.vp)
 		&& let Some(p) = prompt
 	{
-		ctx.vp
-			.out
-			.push_back(PendingWrite { fd: 2, bytes: p.into(), off: 0 });
+		ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 	}
 	// zsh: the timeout in hundredths of a second, rounded up.
 	let timeout_cs = timeout_ns.map(|ns| {
@@ -869,7 +887,7 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let keys = ops.isset(b'k') || ops.isset(b'q');
 	let fd = if ops.isset(b'p') || ops.arg(b'u') == Some(b"p") {
 		// The coprocess's output.
-		let Some(co) = ctx.vp.coprocs.last() else {
+		let Some(co) = ctx.vp.coprocs().last() else {
 			ctx.usage("-p: no coprocess");
 			return done(1);
 		};
@@ -936,13 +954,12 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			// zsh `bin_read`: keys come from the terminal (`SHTTY`, opened
 			// when the shell has none), in cbreak mode, not from stdin.
 			let Some(tty) = jobctl::key_terminal(ctx.k, ctx.cx, ctx.vp) else {
-				ctx.vp.out.push_back(PendingWrite {
-					fd:    2,
-					bytes: b"not interactive and can't open terminal\n"
+				ctx.vp.out.push_back(PendingWrite::new(
+					2,
+					b"not interactive and can't open terminal\n"
 						.as_slice()
 						.into(),
-					off:   0,
-				});
+				));
 				return done(1);
 			};
 			let tty_fd = Probe::TERMINAL_FD;

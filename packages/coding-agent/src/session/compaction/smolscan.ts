@@ -18,7 +18,7 @@
  * query rather than firing speculatively on an idle timer.
  */
 
-import type { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type CompactionResult, estimateShakeEntryTokens, type SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type AssistantMessage,
@@ -974,6 +974,7 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 					apiKey: options.apiKey,
 					reasoning: options.reasoning,
 					signal: options.signal,
+					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 					oneOff: true,
 				},
 			),

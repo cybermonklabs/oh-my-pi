@@ -15,11 +15,14 @@ import {
 	type AgentTelemetry,
 	type AgentTelemetryConfig,
 	agentPauseGate,
+	classifyTelemetryAuthKind,
 	recordJudgmentTelemetry,
 	resolveTelemetry,
+	type TelemetryAuthKind,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	type Answer,
+	type ApiKeyResolver,
 	type AssistantMessage,
 	type BoxEdges,
 	chatTextBackend,
@@ -53,6 +56,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
@@ -693,10 +697,14 @@ export class ChainJudge implements Judge {
 		// to an implicit (priority-default or session) candidate.
 		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
+		// After OpenAI refuses the judgment with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family candidates (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
 		for (const [index, candidate] of candidates.entries()) {
 			if (signal?.aborted) {
 				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 			}
+			if (walk.skips(candidate.model)) continue;
 			if (timedOutBefore && !candidate.explicit) continue;
 			const configuredFallbackRemains = index < lastExplicitIndex;
 			const identity = formatModelStringWithRouting(candidate.model);
@@ -742,6 +750,7 @@ export class ChainJudge implements Judge {
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;
+				walk.note(candidate.model, error);
 				const rejected = rejectionOf(error, candidate.model);
 				if (rejected) {
 					const fresh = !rejections.has(identity);
@@ -781,7 +790,7 @@ export class ChainJudge implements Judge {
 	}
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
-	#report(attempt: JudgmentAttempt): void {
+	#report(attempt: JudgmentAttempt, authKind?: TelemetryAuthKind): void {
 		const { startedAt, responseModel, questions, cachedQuestions, ...rest } = attempt;
 		const usage: JudgmentUsage = { purpose: this.#deps.purpose, ...rest };
 		if (questions === undefined || cachedQuestions !== questions) {
@@ -799,6 +808,7 @@ export class ChainJudge implements Judge {
 			startTime: startedAt,
 			questions,
 			cachedQuestions,
+			authKind,
 		}).catch(error => logger.warn("judgment telemetry failed", { error: String(error) }));
 	}
 
@@ -882,7 +892,14 @@ export class ChainJudge implements Judge {
 			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
 		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
-		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
+		const resolver = this.#deps.registry.resolver(model, this.#deps.sessionId);
+		// Each attempt's span records the credential kind its latest resolution used.
+		let authKind: TelemetryAuthKind = "unknown";
+		const apiKey: ApiKeyResolver = async ctx => {
+			const resolved = await resolver(ctx);
+			if (resolved !== undefined) authKind = classifyTelemetryAuthKind(resolved);
+			return resolved;
+		};
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
 			const judge = createNativeJudge(model, { apiKey, headers });
@@ -893,7 +910,7 @@ export class ChainJudge implements Judge {
 						judge,
 						model,
 						this.#deps.cache,
-						attempt => this.#report(attempt),
+						attempt => this.#report(attempt, authKind),
 						route => servedCatalogModel(registry, model, route),
 					),
 				),
@@ -909,17 +926,20 @@ export class ChainJudge implements Judge {
 			// Sole attribution point for prompted judgments: TextJudge's result.usage
 			// aggregates these same attempts and must never be billed again.
 			onAttempt: attempt =>
-				this.#report({
-					role: "judge",
-					api: attempt.api,
-					provider: attempt.provider,
-					model: attempt.model,
-					usage: attempt.usage,
-					stopReason: attempt.stopReason,
-					errorMessage: attempt.errorMessage,
-					duration: attempt.duration,
-					startedAt: attempt.timestamp,
-				}),
+				this.#report(
+					{
+						role: "judge",
+						api: attempt.api,
+						provider: attempt.provider,
+						model: attempt.model,
+						usage: attempt.usage,
+						stopReason: attempt.stopReason,
+						errorMessage: attempt.errorMessage,
+						duration: attempt.duration,
+						startedAt: attempt.timestamp,
+					},
+					authKind,
+				),
 		});
 		return pauseHeld(new TextJudge(backend));
 	}

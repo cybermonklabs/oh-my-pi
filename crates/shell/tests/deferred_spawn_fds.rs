@@ -8,18 +8,23 @@
 #[path = "obash_support/executable.rs"]
 mod executable;
 mod owned_shell;
+mod real_bash;
 
-use std::{path::Path, sync::mpsc, time::Duration};
+use std::{
+	path::{Path, PathBuf},
+	sync::mpsc,
+	time::Duration,
+};
 
 use owned_shell::start;
 
 /// A wait that only names a hang.
 const HANG: Duration = Duration::from_secs(30);
 
-fn shells() -> Vec<(&'static str, String)> {
-	let mut shells = vec![("obash", executable::obash_path().to_owned())];
-	if Path::new("/bin/bash").exists() {
-		shells.push(("bash", "/bin/bash".to_owned()));
+fn shells() -> Vec<(&'static str, PathBuf)> {
+	let mut shells = vec![("obash", PathBuf::from(executable::obash_path()))];
+	if let Some(bash) = real_bash::real_bash() {
+		shells.push(("bash", bash));
 	}
 	shells
 }
@@ -77,7 +82,7 @@ const ROWS: &[(&str, &str, bool)] = &[
 /// [`HANG`]. The shell and what it left in its process group are killed
 /// however the run ends ([`owned_shell::Owned`]), and its end is waited for
 /// within [`HANG`] too.
-fn run(shell: &str, script: &str) -> Result<String, String> {
+fn run(shell: &Path, script: &str) -> Result<String, String> {
 	let dir = tempfile::tempdir().unwrap();
 	mkfifo(&dir.path().join("fifo"));
 	mkfifo(&dir.path().join("gate"));

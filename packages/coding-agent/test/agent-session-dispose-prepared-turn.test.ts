@@ -324,7 +324,7 @@ describe("AgentSession.dispose while a turn is being prepared", () => {
 		});
 		const ends = await watchEnds(session);
 
-		// No classification of this text is cached, so the judge classifies it before maintenance, held until the quit.
+		// No classification of this text is cached: the judge, asked after maintenance, would get a request of its own.
 		const text = `Rename the module ${crypto.randomUUID()}`;
 		const prompting = session.prompt(text, { followUps: ["Then update its docs"] }).catch(() => false);
 		await maintaining.promise;

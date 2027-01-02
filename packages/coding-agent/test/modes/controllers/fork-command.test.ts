@@ -273,7 +273,15 @@ describe("/fork terminal placement", () => {
 		});
 		await controller.handleForkCommand("pane");
 		const { env } = launched();
-		for (const name of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP_PROFILE", "PI_PROFILE"]) {
+		for (const name of [
+			"XDG_DATA_HOME",
+			"XDG_STATE_HOME",
+			"XDG_CACHE_HOME",
+			"OMP_PROFILE",
+			"PI_PROFILE",
+			"OMP_CONFIG_ROOT",
+			"OMP_DOWNLOAD_ROOT",
+		]) {
 			expect(env[env.indexOf(name) - 1]).toBe("-u");
 			expect(env.some(arg => arg.startsWith(`${name}=`))).toBe(false);
 		}
@@ -301,10 +309,9 @@ describe("/fork terminal placement", () => {
 
 	it("uses the active model and effective config environment instead of startup values", async () => {
 		const dirs = Object.fromEntries(
-			["custom agent", "xdg data", "xdg state", "xdg cache", "config files.yml"].map(name => [
-				name,
-				path.join(tempDirectory, name),
-			]),
+			["custom agent", "xdg data", "xdg state", "xdg cache", "config files.yml", "config root", "download root"].map(
+				name => [name, path.join(tempDirectory, name)],
+			),
 		);
 		const configFiles = dirs["config files.yml"]!;
 		const { controller, launched } = createContext({
@@ -323,6 +330,8 @@ describe("/fork terminal placement", () => {
 					XDG_DATA_HOME: dirs["xdg data"],
 					XDG_STATE_HOME: dirs["xdg state"],
 					XDG_CACHE_HOME: dirs["xdg cache"],
+					OMP_CONFIG_ROOT: dirs["config root"],
+					OMP_DOWNLOAD_ROOT: dirs["download root"],
 				}) as NodeJS.ProcessEnv,
 			argv: [
 				"--provider",
@@ -345,6 +354,8 @@ describe("/fork terminal placement", () => {
 			`XDG_DATA_HOME=${dirs["xdg data"]}`,
 			`XDG_STATE_HOME=${dirs["xdg state"]}`,
 			`XDG_CACHE_HOME=${dirs["xdg cache"]}`,
+			`OMP_CONFIG_ROOT=${dirs["config root"]}`,
+			`OMP_DOWNLOAD_ROOT=${dirs["download root"]}`,
 		]) {
 			expect(command).toContain(assignment);
 		}

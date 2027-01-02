@@ -95,8 +95,7 @@ impl Screen {
 		self
 			.grid
 			.get(i)
-			.map(|line| line.concat().trim_end().to_owned())
-			.unwrap_or_default()
+			.map_or_default(|line| line.concat().trim_end().to_owned())
 	}
 
 	/// Every row without trailing blanks, joined by newlines, without
@@ -260,7 +259,7 @@ impl Screen {
 				self.row = self
 					.row
 					.saturating_sub(arg(0, 1))
-					.max(self.top.min(self.row))
+					.max(self.top.min(self.row));
 			},
 			b'B' => self.row = (self.row + arg(0, 1)).min(self.bottom.max(self.row)),
 			b'C' => self.col = (self.col + arg(0, 1)).min(self.cols - 1),

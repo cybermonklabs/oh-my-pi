@@ -79,30 +79,45 @@ export async function collectSubSessions(
 	const result: Record<string, SubSession> = {};
 	const storage = options.storage ?? defaultSessionStorage();
 	for (const found of await listSubSessionFiles(sessionFile, { ...options, storage })) {
-		const loaded = await loadCollectedSession(found.file, storage);
-		if (!loaded) continue;
-		const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
-		applyToolResultPrunes(fileEntries);
-		applyEntryPatches(fileEntries);
-		// Empty files load as [] and are skipped; a corrupt or missing header is reported so exports do
-		// not look complete while omitting the transcript.
-		if (!invalidHeader && fileEntries.length > 0) {
-			const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-			const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
-			result[found.key] = {
-				agentId: found.agentId,
-				parent: found.parent,
-				header,
-				entries,
-				leafId: resolveSessionLeafId(entries),
-				aborted: found.aborted,
-				malformedRecords,
-			};
-		} else if (invalidHeader) {
-			options.onUnreadable?.(found.key);
-		}
+		const sub = await loadSubSession(found, storage, options.onUnreadable);
+		if (sub) result[found.key] = sub;
 	}
 	return result;
+}
+
+/**
+ * Load one transcript {@link listSubSessionFiles} found, as {@link collectSubSessions} does: undefined
+ * for a file gone since the listing, an empty one, or a corrupt or missing header, which is reported
+ * to `onUnreadable`. A caller that loads one transcript at a time holds only that one.
+ */
+export async function loadSubSession(
+	found: SubSessionFile,
+	storage: SessionStorage,
+	onUnreadable?: UnreadableSubSessionHandler,
+): Promise<SubSession | undefined> {
+	const loaded = await loadCollectedSession(found.file, storage);
+	if (!loaded) return undefined;
+	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
+	applyToolResultPrunes(fileEntries);
+	applyEntryPatches(fileEntries);
+	// Empty files load as [] and are skipped; a corrupt or missing header is reported so exports do
+	// not look complete while omitting the transcript.
+	if (invalidHeader) {
+		onUnreadable?.(found.key);
+		return undefined;
+	}
+	if (fileEntries.length === 0) return undefined;
+	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
+	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	return {
+		agentId: found.agentId,
+		parent: found.parent,
+		header,
+		entries,
+		leafId: resolveSessionLeafId(entries),
+		aborted: found.aborted,
+		malformedRecords,
+	};
 }
 
 /**
