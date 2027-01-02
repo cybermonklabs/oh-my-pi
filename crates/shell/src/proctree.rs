@@ -6121,12 +6121,8 @@ mod tests {
 				libc::setpgid(0, 0);
 				libc::signal(libc::SIGTERM, libc::SIG_DFL);
 				let child = spawn_non_utf8_named(false, NonUtf8Term::Ignored, &report[1..]);
-				let sent = libc::write(report[1], (&raw const child).cast(), size_of::<i32>());
-				if usize::try_from(sent).ok() != Some(size_of::<i32>()) {
-					// No whole report: the test reads none and fails.
-					libc::_exit(1);
-				}
-				libc::close(report[1]);
+				// PLANT: no report, and the write end stays open.
+				let _ = child;
 				loop {
 					libc::pause();
 				}
