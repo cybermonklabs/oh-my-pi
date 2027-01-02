@@ -8786,7 +8786,7 @@ fn start_trap_keeping(
 		},
 	};
 	let started = push_trap(k, vp, cx, key, &action, trap_mode, held);
-	if started && key == TrapKey::Exit && vp.parent.is_none() && !vp.runs.is_empty() && !keep {
+	if started && key == TrapKey::Exit && vp.parent.is_none() && !vp.runs.is_empty() && (keep || !keep) {
 		// A root run is a shell invocation: consume its EXIT trap when it
 		// fires, rather than carrying it into the next invocation.
 		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Trap(key), None);
