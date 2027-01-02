@@ -386,9 +386,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}
 
 		// The database stops answering at the signal: postmortem's cleanup deadline ends the exit (its log line says
-		// so, or the store's release logs that it gave up after its bound; runs measured both), the row stays, and
-		// the next resume waits on it and takes it over once it expired, 30 s after its last heartbeat. Through the
-		// same proxy, not frozen, the row is gone at the exit and neither line is logged: the control.
+		// so), or the release gives up after its bound and logs it: the store's own lines ("could not release a
+		// session lease", "release not confirmed; the lease row expires on its own", sql-session-storage.ts) or, with
+		// the store on the storage thread, the exit coordinator's ("release of held claims was not confirmed",
+		// storage-thread-host.ts). The row stays, and the next resume waits on it and takes it over once it expired,
+		// 30 s after its last heartbeat. Through the same proxy, not frozen, the row is gone at the exit and none of
+		// these lines is logged: the control.
 		for (const freeze of [true, false]) {
 			it(
 				freeze
@@ -421,7 +424,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						const rowsAfterStop = await leaseRows(db.sql);
 						const stopped = await leaseRow(db.sql);
 						const deadlineLogged = (await logLines(home, /Cleanup deadline exceeded/)).length > 0;
-						const releaseLogged = (await logLines(home, /release a session lease/)).length > 0;
+						const releaseLogged =
+							(
+								await logLines(
+									home,
+									/release a session lease|release not confirmed; the lease row expires|release of held claims was not confirmed/,
+								)
+							).length > 0;
 						proxy.thaw();
 						let resumeWaitedOnPid: number | undefined;
 						let takenAfter: number | undefined;
