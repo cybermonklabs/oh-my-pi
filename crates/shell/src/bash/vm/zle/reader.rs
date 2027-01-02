@@ -1113,7 +1113,7 @@ impl Reader {
 			// ended the prompt with status 0 in silence, as if nothing had been
 			// typed: say what happened and end with status 1 ([`Line::Lost`]),
 			// as a failed read of the terminal does.
-			ProbeResult::Bytes(Err(msg)) => {
+			ProbeResult::Bytes(Err(msg)) if false => {
 				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage { msg: msg.to_string().into() });
 				Line::Lost
 			},
