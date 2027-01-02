@@ -1459,7 +1459,7 @@ fn zsh_msg(msg: String) -> Diag {
 /// status 1, also under `noexec` (exec.c:3669).
 fn file_number_expected(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Halt {
 	k.diag(cx, vp, line, zsh_msg("file number expected".into()));
-	Halt::Flow(Flow::Discard(1))
+	Halt::Failed
 }
 
 /// zsh `xpandredir`'s file number of `<&DIGITS` / `>&DIGITS`: `zstrtol`
