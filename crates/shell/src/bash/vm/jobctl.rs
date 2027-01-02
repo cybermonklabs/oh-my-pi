@@ -1106,7 +1106,9 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 			.into_iter()
 			.partition(|w| w.depth as usize <= base);
 		rare.procsub_waits = keep;
-		job.rare_mut().procsub_waits.extend(
+		// MUTANT: the job gets none of the shell's waits.
+		let _ = job.rare_mut();
+		Vec::<ProcsubWait>::new().extend(
 			moved
 				.into_iter()
 				.map(|w| ProcsubWait { depth: w.depth - shift, ..w }),
