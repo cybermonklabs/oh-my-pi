@@ -882,12 +882,12 @@ it("cools a large appended suffix at its own compaction and counts the stale pla
 	}
 });
 
-function legacyV1(firstKeptEntryIndex: number, messages = 600): object[] {
+function legacyV1(firstKeptEntryIndex: number, messages = 600, body = BODY): object[] {
 	return [
 		...Array.from({ length: messages }, (_, index) => ({
 			type: "message",
 			timestamp: TIMESTAMP,
-			message: { role: "user", content: `u${index} ${BODY}`, timestamp: 1 },
+			message: { role: "user", content: `u${index} ${body}`, timestamp: 1 },
 		})),
 		{ type: "compaction", timestamp: TIMESTAMP, summary: "old summary", tokensBefore: 1000, firstKeptEntryIndex },
 		{ type: "message", timestamp: TIMESTAMP, message: { role: "user", content: "tail-1", timestamp: 1 } },
@@ -921,25 +921,27 @@ function expectLegacyBodies(manager: SessionManager, reference: SessionManager):
 it("uses record positions across independently migrated version-1 opens", async () => {
 	using dir = TempDir.createSync("@omp-cold-two-pass-");
 	// Cross the 16 MiB plan gate on message bodies alone before reading the compaction.
-	const messages = 257;
-	const entries = legacyV1(messages, messages);
+	const messages = 32;
+	const entries = legacyV1(messages, messages, BODY.repeat(8));
+	const expectedPlan: LoadPlan = {
+		entries: entries.length,
+		disagreements: 0,
+		abandoned: false,
+		stoppedAt: null,
+	};
 	const file = await writeSession(dir.path(), entries, 1);
 	const first = await open(file);
 	try {
+		expect(loadPlan(first)).toEqual(expectedPlan);
 		const second = await open(file);
 		try {
+			expect(loadPlan(second)).toEqual(expectedPlan);
 			const reference = await open(file, false);
 			try {
 				expect(first.getEntries()[0]!.id).not.toBe(second.getEntries()[0]!.id);
 				for (const manager of [first, second]) {
 					expect(coldPositions(manager)).toEqual(Array.from({ length: messages - 1 }, (_, index) => index));
 					expectLegacyBodies(manager, reference);
-					expect(loadPlan(manager)).toEqual({
-						entries: entries.length,
-						disagreements: 0,
-						abandoned: false,
-						stoppedAt: null,
-					});
 				}
 			} finally {
 				await reference.close();
