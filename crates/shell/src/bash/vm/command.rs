@@ -4216,7 +4216,7 @@ fn load_body(
 	};
 	let (id, feat) = recovered(k, vp, cx, unit_id, mode, sticky.as_deref(), source)?;
 	// A kept body the store cannot read is lowered again, as a missing one.
-	if let Ok(Some(unit)) = usable_body(k, vp, cx, id) {
+	if let Some(unit) = usable_body(k, vp, cx, id)? {
 		return Ok(Some(unit));
 	}
 	let Some(f) = ir::function_from_source(source, mode, feat) else {
