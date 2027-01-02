@@ -374,7 +374,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				header_flow = arith_for_header(k, vp, cx, unit, op).err();
 			} else if !starts && !expands {
 				// bash prints the header as the command (`BASH_COMMAND`).
-				note_at(vp, unit, super::proc::COMMAND_OP | pc);
+				let _ = pc;
 			}
 			if header_flow.is_none() && (debug || !expands) {
 				vp.frames[fi].debug_pc = Some(pc);
