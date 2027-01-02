@@ -9928,7 +9928,7 @@ fn interrupted_line(vp: &Vproc) -> u32 {
 				return line_in(vp, fi, id as u32);
 			}
 		}
-		return line_in(vp, fi, *node);
+		return current_line(vp);
 	}
 	current_line(vp)
 }
