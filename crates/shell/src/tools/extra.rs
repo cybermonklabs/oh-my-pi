@@ -9,9 +9,7 @@
 //! an extra) runs through `command`, so shell functions never run, as in
 //! pi's earlier shell; any other name is searched on the
 //! command's own `PATH` (with environment changes applied; the C library's
-//! default path without one; on Windows a name spelled with the extensions
-//! of the command's own `PATHEXT`, as the shell's search spells it) and runs
-//! by absolute path through `exec -a`, so
+//! default path without one) and runs by absolute path through `exec -a`, so
 //! the program sees the name it was asked for. A command line
 //! ([`ShellCommand::line`]: `awk`'s `system()` and pipes) is not looked up:
 //! its source runs verbatim in the subshell, with no positional parameters,
@@ -204,10 +202,9 @@ impl Extra {
 			let too_long = call.too_long_to_caller.then(|| Arc::new(AtomicI32::new(0)));
 			invocation.too_long_to_caller.clone_from(&too_long);
 			let lookup = Lookup {
-				path:    invocation.env.get("PATH").cloned(),
-				pathext: invocation.env.get("PATHEXT").cloned(),
-				cwd:     invocation.cwd.clone(),
-				config:  turn.config.clone(),
+				path:   invocation.env.get("PATH").cloned(),
+				cwd:    invocation.cwd.clone(),
+				config: turn.config.clone(),
 			};
 			invocation.commands =
 				Some(Box::new(Runner { requests, waker: turn.waker.clone(), lookup, signalled: 0 }));
@@ -701,13 +698,10 @@ fn cancelled() -> io::Error {
 /// What a command name runs, as of the utility's start.
 struct Lookup {
 	/// The utility's `PATH`.
-	path:    Option<String>,
-	/// The utility's `PATHEXT`: the session's, the value the shell's own
-	/// search reads, not the host process's.
-	pathext: Option<String>,
+	path:   Option<String>,
 	/// The utility's working directory.
-	cwd:     PathBuf,
-	config:  ToolConfig,
+	cwd:    PathBuf,
+	config: ToolConfig,
 }
 
 impl Lookup {
@@ -742,34 +736,28 @@ impl Lookup {
 	}
 
 	fn path_for<'a>(&'a self, changes: &'a [EnvChange]) -> &'a OsStr {
-		changed(changes, self.path.as_ref().map(OsStr::new), "PATH")
+		changes
+			.iter()
+			.fold(self.path.as_ref().map(OsStr::new), |path, change| match change {
+				EnvChange::Clear => None,
+				EnvChange::Remove(var) if var == "PATH" => None,
+				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_os_str()),
+				_ => path,
+			})
 			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH))
-	}
-
-	/// The command's `PATHEXT`: the utility's with `changes` applied.
-	fn pathext_for<'a>(&'a self, changes: &'a [EnvChange]) -> Option<&'a OsStr> {
-		changed(changes, self.pathext.as_ref().map(OsStr::new), "PATHEXT")
 	}
 
 	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
 		if has_separator(name) {
-			// A path runs as written, as the shell runs it: no `PATHEXT`
-			// spelling.
-			return match executable(cwd.join(name), cwd, &[]) {
+			return match executable(cwd.join(name), cwd) {
 				Some(Candidate::Runs(path)) => Ok(path),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		// On Windows the shell's search spells a name with its `PATHEXT`.
-		let extensions = if cfg!(unix) {
-			Vec::new()
-		} else {
-			crate::sys::pathext::Pathext::parse(self.pathext_for(changes)).into_extensions()
-		};
 		let mut denied = false;
 		for dir in std::env::split_paths(self.path_for(changes)) {
-			match executable(cwd.join(dir).join(name), cwd, &extensions) {
+			match executable(cwd.join(dir).join(name), cwd) {
 				Some(Candidate::Runs(path)) => return Ok(path),
 				Some(Candidate::Denied) => denied = true,
 				None => {},
@@ -812,17 +800,6 @@ impl Lookup {
 		let path = self.find(command.env_changes(), name, cwd).ok()?;
 		Some(Program::Path { path, skip })
 	}
-}
-
-/// The value of `var` once `changes` (`env -i`, `-u`, `NAME=VALUE`) apply
-/// to `value`.
-fn changed<'a>(changes: &'a [EnvChange], value: Option<&'a OsStr>, var: &str) -> Option<&'a OsStr> {
-	changes.iter().fold(value, |value, change| match change {
-		EnvChange::Clear => None,
-		EnvChange::Remove(name) if name == var => None,
-		EnvChange::Set(name, new) if name == var => Some(new.as_os_str()),
-		_ => value,
-	})
 }
 
 /// What runs `name` in-process: an engine intrinsic or a shell the engine
@@ -870,10 +847,9 @@ enum Candidate {
 /// nothing; [`Candidate::Denied`] for a directory, a file without an execute
 /// bit, or a path through a directory the user cannot search (`EACCES`). Only
 /// on Linux is a script also refused for its `#!` interpreter
-/// ([`interpreted`]); elsewhere the run reports it. `PATHEXT` spellings play
-/// no part off Windows.
+/// ([`interpreted`]); elsewhere the run reports it.
 #[cfg(unix)]
-fn executable(path: PathBuf, cwd: &std::path::Path, _extensions: &[String]) -> Option<Candidate> {
+fn executable(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	let meta = match std::fs::metadata(&path) {
 		Ok(meta) => meta,
 		// A path through a directory the user cannot search: `execve` fails
@@ -957,19 +933,18 @@ fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	}
 }
 
-/// What `path` names as a command, as the shell's own search finds it
-/// ([`crate::sys::pathext::search`]): the file itself, or, missing, the file
-/// with `.exe` (Git for Windows' bash finds `java` as `java.exe` whatever
-/// `PATHEXT` says, and so do the shell's lookups,
-/// [`omp_vfs::msys::with_exe`]); then, unless the name already ends in one
-/// of `extensions`, the name spelled with each of them in turn, each also
-/// tried as `.exe` (the command's `PATHEXT` for a `PATH` search, so
-/// `python3.11` finds `python3.11.exe`, not `python3.exe`; none for a path,
-/// which the shell runs as written); `None` for nothing (a directory is
-/// passed over).
+/// What `path` names as a command: the file itself, else the file with `.exe`
+/// appended (as a shell's `PATHEXT` search does, so `python3.11` finds
+/// `python3.11.exe`, not `python3.exe`); `None` for nothing (or a directory).
 #[cfg(not(unix))]
-fn executable(path: PathBuf, _cwd: &std::path::Path, extensions: &[String]) -> Option<Candidate> {
-	crate::sys::pathext::search(&path, extensions, |_| true).map(Candidate::Runs)
+fn executable(path: PathBuf, _cwd: &std::path::Path) -> Option<Candidate> {
+	if path.is_file() {
+		return Some(Candidate::Runs(path));
+	}
+	let mut exe = path.into_os_string();
+	exe.push(".exe");
+	let exe = PathBuf::from(exe);
+	exe.is_file().then_some(Candidate::Runs(exe))
 }
 
 #[cfg(test)]
@@ -1055,10 +1030,9 @@ mod tests {
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
 		let lookup = Lookup {
-			path:    Some(root.display().to_string()),
-			pathext: None,
-			cwd:     root.to_path_buf(),
-			config:  ToolConfig::default(),
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: ToolConfig::default(),
 		};
 		let mut rows = vec![
 			("./runs", Ok(())),
@@ -1102,10 +1076,9 @@ mod tests {
 	fn an_empty_command_name_is_not_found() {
 		let dir = tempfile::tempdir().unwrap();
 		let lookup = Lookup {
-			path:    Some(dir.path().display().to_string()),
-			pathext: None,
-			cwd:     dir.path().to_path_buf(),
-			config:  ToolConfig::default(),
+			path:   Some(dir.path().display().to_string()),
+			cwd:    dir.path().to_path_buf(),
+			config: ToolConfig::default(),
 		};
 		assert_eq!(lookup_outcome(&lookup, ""), Err(io::ErrorKind::NotFound));
 	}
@@ -1134,10 +1107,9 @@ mod tests {
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
 		let lookup = Lookup {
-			path:    Some(root.display().to_string()),
-			pathext: None,
-			cwd:     root.to_path_buf(),
-			config:  ToolConfig::default(),
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: ToolConfig::default(),
 		};
 		for (name, expected) in [
 			("./rel-missing", Err(ErrorKind::NotFound)),
@@ -1168,10 +1140,9 @@ mod tests {
 		std::fs::write(root.join("echo"), "#!/bin/sh\n").unwrap();
 		std::fs::set_permissions(root.join("echo"), std::fs::Permissions::from_mode(0o755)).unwrap();
 		let lookup = Lookup {
-			path:    Some(root.display().to_string()),
-			pathext: None,
-			cwd:     root.to_path_buf(),
-			config:  config_with_a_session_command(),
+			path:   Some(root.display().to_string()),
+			cwd:    root.to_path_buf(),
+			config: config_with_a_session_command(),
 		};
 		for (name, expected) in [
 			(".", Err(ErrorKind::PermissionDenied)),
@@ -1216,10 +1187,9 @@ mod tests {
 			(blocked.as_os_str(), "./blocked/x", Err(ErrorKind::PermissionDenied)),
 		] {
 			let lookup = Lookup {
-				path:    Some(path.to_str().unwrap().to_owned()),
-				pathext: None,
-				cwd:     root.to_path_buf(),
-				config:  ToolConfig::default(),
+				path:   Some(path.to_str().unwrap().to_owned()),
+				cwd:    root.to_path_buf(),
+				config: ToolConfig::default(),
 			};
 			outcomes.push((name, lookup_outcome(&lookup, name), expected));
 		}
@@ -1239,14 +1209,12 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("python3.11.exe"), b"").unwrap();
 		std::fs::write(dir.path().join("python3.exe"), b"").unwrap();
-		let extensions = crate::sys::pathext::Pathext::parse(None).into_extensions();
-		let Some(Candidate::Runs(file)) =
-			executable(dir.path().join("python3.11"), dir.path(), &extensions)
+		let Some(Candidate::Runs(file)) = executable(dir.path().join("python3.11"), dir.path())
 		else {
 			panic!("python3.11 did not resolve");
 		};
 		assert_eq!(file, dir.path().join("python3.11.exe"));
-		assert!(executable(dir.path().join("missing"), dir.path(), &extensions).is_none());
+		assert!(executable(dir.path().join("missing"), dir.path()).is_none());
 	}
 
 	/// The lookup reports the file that runs, not the name it was asked
@@ -1268,20 +1236,20 @@ mod tests {
 			std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
 				.expect("executable");
 		}
-		let found = executable(dir.join("tool"), dir, &[]);
+		let found = executable(dir.join("tool"), dir);
 		assert!(matches!(&found, Some(Candidate::Runs(path)) if *path == tool), "{}", tool.display());
-		assert!(executable(dir.join("missing"), dir, &[]).is_none());
+		assert!(executable(dir.join("missing"), dir).is_none());
 		#[cfg(unix)]
 		assert!(
-			matches!(executable(dir.to_path_buf(), dir, &[]), Some(Candidate::Denied)),
+			matches!(executable(dir.to_path_buf(), dir), Some(Candidate::Denied)),
 			"a directory runs nothing"
 		);
 		#[cfg(not(unix))]
-		assert!(executable(dir.to_path_buf(), dir, &[]).is_none(), "a directory runs nothing");
+		assert!(executable(dir.to_path_buf(), dir).is_none(), "a directory runs nothing");
 		#[cfg(unix)]
 		{
 			std::fs::write(dir.join("notes.txt"), b"plain\n").expect("notes.txt");
-			assert!(matches!(executable(dir.join("notes.txt"), dir, &[]), Some(Candidate::Denied)));
+			assert!(matches!(executable(dir.join("notes.txt"), dir), Some(Candidate::Denied)));
 		}
 	}
 }
