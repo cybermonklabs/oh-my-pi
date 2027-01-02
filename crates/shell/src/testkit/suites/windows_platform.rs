@@ -2070,6 +2070,60 @@ fn an_empty_zsh_tie_scalar_is_one_empty_word() {
 	}
 }
 
+/// zsh 5.9 searches the directories of the array `path`, so a command in
+/// the current directory is not found when `path` is empty: after
+/// `path=()`, after `unset PATH`, and after `PATH=/cc; f() { local -h
+/// PATH=/qq; unset path; }; f` (the caller's `PATH` goes, and `path` stays
+/// empty);
+/// each is status 127 and starts nothing. `path+=('')` after `path=()`
+/// runs it again. The engine read the empty (or missing) `PATH` as one
+/// empty entry, the current directory, and ran `/aa/p`. The controls, the
+/// same at the join: `PATH=`, `path=('')`, `path=(); PATH=` and a scope
+/// that bound `PATH` ending over `path=()` leave `path` one empty word,
+/// which is the current directory; `PATH='/none{sep}'` ends in an empty
+/// entry; `path=(/cc)` searches `/cc`. One assertion per platform holds
+/// every case.
+#[test]
+fn an_empty_zsh_path_array_searches_no_directory() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			";"
+		} else {
+			":"
+		};
+		let ran = (0, "st=0\n".to_owned(), files(&["/aa/p"]));
+		let missed = (0, "st=127\n".to_owned(), files(&[]));
+		let cases = [
+			("PATH=; p".to_owned(), ran.clone()),
+			("path=(''); p".to_owned(), ran.clone()),
+			("path=(); PATH=; p".to_owned(), ran.clone()),
+			("path=(); f() { local PATH=/xx; }; f; p".to_owned(), ran.clone()),
+			(format!("path=(); PATH='/none{sep}'; p"), ran.clone()),
+			("path=(/cc); p".to_owned(), (0, "st=0\n".to_owned(), files(&["/cc/p"]))),
+			("path=(); p".to_owned(), missed.clone()),
+			("unset PATH; p".to_owned(), missed.clone()),
+			("PATH=/cc; f() { local -h PATH=/qq; unset path; }; f; p".to_owned(), missed.clone()),
+			(
+				"path=(); p; print -n ${#path} ; path+=(''); p".to_owned(),
+				(0, "st=127\n0st=0\n".to_owned(), files(&["/aa/p"])),
+			),
+		];
+		let mut seen = Vec::new();
+		let mut want = Vec::new();
+		for (src, out) in cases {
+			let full = format!("cd /aa; {}; print st=$?", src.replace("; p;", "; p; print st=$?;"));
+			let (st, stdout, _, files) = zsh_full(&fs, platform, &full);
+			seen.push((full.clone(), (st, stdout, files)));
+			want.push((full, out));
+		}
+		assert_eq!(
+			seen, want,
+			"six controls, then an empty `path` that finds nothing, on {platform:?}"
+		);
+	}
+}
+
 /// zsh 5.9 imports a special tie's scalar through its setter, so an empty
 /// one in the environment is one empty word (`${#cdpath}` is 1), and `:`
 /// is two. zsh never imports `MODULE_PATH` or `WATCH`: `module_path` keeps

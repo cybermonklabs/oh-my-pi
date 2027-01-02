@@ -2229,10 +2229,42 @@ pub fn array_marked_unset(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
 
 /// Whether the `Record::Words` of `key` holds the array name of tie `t`.
 fn tie_marked(ex: &mut Expander<'_, '_>, key: MiscKey, t: Tie) -> X<bool> {
+	Ok(tie_marked_in(ex.cx.store, ex.vp, key, t)?)
+}
+
+/// [`tie_marked`] over the store itself.
+fn tie_marked_in(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	key: MiscKey,
+	t: Tie,
+) -> Result<bool, StoreError> {
 	Ok(matches!(
-		state::record(ex.cx.store, ex.vp, Key::Misc(key))?,
+		state::record(store, vp, Key::Misc(key))?,
 		Some(Record::Words(w)) if w.iter().any(|n| n == t.array().as_bytes())
 	))
+}
+
+/// The directories zsh's command search (`execute`'s walk over `path`)
+/// reads from the special `PATH`'s value `scalar` ([`state::lookup_special`]):
+/// the array side `path`, which is empty when `PATH` is unset, or empty
+/// with no store that made it one empty word ([`tied_array_value`]).
+/// `None`: no directory. zsh 5.9 finds no `p` in the current directory
+/// after `path=()`, after `unset PATH`, and after `f() { local -h PATH=/q;
+/// unset path; }; f`, and runs it after `PATH=` or `path=('')`.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn search_path_in(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	scalar: Option<BString>,
+) -> Result<Option<BString>, StoreError> {
+	Ok(match scalar {
+		Some(s) if !s.is_empty() => Some(s),
+		Some(s) if tie_marked_in(store, vp, MiscKey::ZshTieEmptyWord, Tie::Path)? => Some(s),
+		_ => None,
+	})
 }
 
 /// Whether the array side of tie `t` reads as unset where the shell is: an

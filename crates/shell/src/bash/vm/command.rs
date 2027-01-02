@@ -2545,13 +2545,30 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				},
 				hashed => {
 					let path = if std_path {
-						BString::from(probe::standard_path(k.engine.config().platform))
+						Some(BString::from(probe::standard_path(k.engine.config().platform)))
+					} else if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+						// zsh searches the directories of the array `path`
+						// ([`crate::bash::vm::zsh::specials::search_path_in`]).
+						let scalar = state::lookup_special(&k.root, cx.store, vp, b"PATH")
+							.map(|v| v.and_then(|v| v.as_scalar().map(BString::from)))
+							.and_then(|scalar| {
+								crate::bash::vm::zsh::specials::search_path_in(cx.store, vp, scalar)
+							});
+						match scalar {
+							Ok(path) => path,
+							Err(err) => {
+								k.fail(err);
+								return Some(Flow::Discard(1));
+							},
+						}
 					} else {
-						state::lookup_special(&k.root, cx.store, vp, b"PATH")
-							.ok()
-							.flatten()
-							.and_then(|v| v.as_scalar().map(BString::from))
-							.unwrap_or_default()
+						Some(
+							state::lookup_special(&k.root, cx.store, vp, b"PATH")
+								.ok()
+								.flatten()
+								.and_then(|v| v.as_scalar().map(BString::from))
+								.unwrap_or_default(),
+						)
 					};
 					// `checkhash`: the hashed path first, if it is still an
 					// executable file.
@@ -2566,13 +2583,15 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						)
 						.collect();
 					let extensions = probe::executable_extensions(k, cx, vp);
-					cands.extend(candidates(
-						&path,
-						&name,
-						&vp.cwd,
-						k.engine.config().platform,
-						&extensions,
-					));
+					if let Some(path) = path {
+						cands.extend(candidates(
+							&path,
+							&name,
+							&vp.cwd,
+							k.engine.config().platform,
+							&extensions,
+						));
+					}
 					sc.io().search =
 						Some(Box::new(PathSearch { cands, idx: 0, checking_exec: false, nonexec: None }));
 				},
