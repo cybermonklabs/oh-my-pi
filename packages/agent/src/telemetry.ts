@@ -1333,7 +1333,9 @@ export async function finishChatSpan(
  * Record a chat that failed before producing a final `AssistantMessage`
  * (e.g. the provider stream threw mid-iteration). Mirrors `finishChatSpan`'s
  * span-end side effects and pushes a failed `ChatRecord` to the collector so
- * the run summary still reflects the failed step.
+ * the run summary still reflects the failed step. The span's `error.type` and
+ * the collector's error label, which becomes a metric label, are one value with
+ * each auth-broker credential-file bearer masked.
  */
 export function failChatSpan(
 	telemetry: AgentTelemetry | undefined,
@@ -1348,17 +1350,17 @@ export function failChatSpan(
 	if (!span) return;
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
 	const err = options.errorObject;
+	const errorType = redactAuthBrokerFileBearersInObject(
+		options.errorType ?? (err instanceof Error ? err.name || "Error" : "Error"),
+	);
+	span.setAttribute(GenAIAttr.ErrorType, errorType);
 	if (err instanceof Error) {
 		recordMaskedException(span, err);
-		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? redactAuthBrokerFileBearersInObject(err.name));
 		setErrorStatus(span, err.message);
 	} else {
-		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? "Error");
 		setErrorStatus(span, String(err));
 	}
-	telemetry?.collector.failChat(span, {
-		errorType: options.errorType ?? (err instanceof Error ? err.name || "Error" : "Error"),
-	});
+	telemetry?.collector.failChat(span, { errorType });
 	span.end();
 }
 

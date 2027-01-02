@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { AgentRunSummary } from "@oh-my-pi/pi-agent-core/run-collector";
+import { GenAIAttr } from "@oh-my-pi/pi-agent-core/telemetry";
 import type { AgentMessage, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
@@ -50,8 +52,16 @@ afterAll(async () => {
 	await temp.remove();
 });
 
-/** Runs one loop over `responses` with telemetry whose content capture is off, until it ends or throws. */
-async function runWithoutContentCapture(responses: MockResponse[], tools: AgentTool[], stream?: StreamFn) {
+/**
+ * Runs one loop over `responses` with telemetry whose content capture is off, until it ends or throws, and returns
+ * the run summaries its telemetry reported.
+ */
+async function runWithoutContentCapture(
+	responses: MockResponse[],
+	tools: AgentTool[],
+	stream?: StreamFn,
+): Promise<AgentRunSummary[]> {
+	const summaries: AgentRunSummary[] = [];
 	const mock = createMockModel({ id: "mock-model", provider: "mock-provider", responses });
 	const loop = agentLoop(
 		[createUserMessage("hi")],
@@ -60,7 +70,7 @@ async function runWithoutContentCapture(responses: MockResponse[], tools: AgentT
 			model: mock.model,
 			convertToLlm: (messages: AgentMessage[]) =>
 				messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[],
-			telemetry: { tracer, captureMessageContent: "none" },
+			telemetry: { tracer, captureMessageContent: "none", onRunEnd: summary => void summaries.push(summary) },
 		},
 		undefined,
 		stream ?? mock.stream,
@@ -68,6 +78,7 @@ async function runWithoutContentCapture(responses: MockResponse[], tools: AgentT
 	try {
 		for await (const _ of loop);
 	} catch {}
+	return summaries;
 }
 
 /** Each span's status message and exception-event text, by span name. */
@@ -131,5 +142,22 @@ describe("telemetry of an error that quotes the auth-broker credential file's be
 			expect({ span, text }).toEqual({ span, text: expect.not.stringContaining(OLD_BEARER) });
 			expect({ span, text }).toEqual({ span, text: expect.not.stringContaining(NEW_BEARER) });
 		}
+	});
+
+	it("masks both bearers in the error label of a failed chat, on its span and in the run summary's error counts", async () => {
+		const failing: StreamFn = () => {
+			const error = new Error("provider failed");
+			error.name = `Failure(${QUOTE})`;
+			throw error;
+		};
+		const summaries = await runWithoutContentCapture([], [], failing);
+
+		const chat = exporter.getFinishedSpans().find(span => span.name === "chat mock-model");
+		expect(chat?.attributes[GenAIAttr.ErrorType]).toBe(`Failure(${MASKED_QUOTE})`);
+		expect(summaries).toHaveLength(1);
+		expect(summaries[0].errors.byType).toEqual({ [`Failure(${MASKED_QUOTE})`]: 1 });
+		const exported = JSON.stringify([summaries, exporter.getFinishedSpans().map(span => span.attributes)]);
+		expect(exported).not.toContain(OLD_BEARER);
+		expect(exported).not.toContain(NEW_BEARER);
 	});
 });
