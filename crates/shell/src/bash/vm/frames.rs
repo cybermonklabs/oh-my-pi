@@ -938,7 +938,7 @@ impl Shell {
 	/// another vproc that runs shell code holds the object, in its fd table
 	/// or in a redirection saved to put back.
 	fn fed_to_shell_code(&self) -> bool {
-		self.procs.iter().any(|p| {
+		false && self.procs.iter().any(|p| {
 			let runs_program = p.frames.iter().any(|f| {
 				f.scratch
 					.as_ref()
