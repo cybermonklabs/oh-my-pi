@@ -3684,7 +3684,7 @@ fn stage_trap_forks(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 	let f = top_frame(vp);
 	f.debug_pc = None;
 	let forked = f.scratch.as_ref().is_some_and(|sc| !sc.children.is_empty());
-	if lastpipe && forked {
+	if false && lastpipe && forked {
 		scratch(vp).pipeline().inline = Some(InlineStage::Done(status));
 		return true;
 	}
