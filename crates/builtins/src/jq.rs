@@ -1307,9 +1307,7 @@ mod read {
 		let mut held = held::Held::with_limit(limit);
 		held.charge(beside)?;
 		held.read_to_end(read)?;
-		let mut bytes = held.into_vec();
-		bytes.shrink_to_fit();
-		Ok(bytes)
+		Ok(held.into_vec())
 	}
 
 	/// A whole text file (a module's source), held as [`load_file`] holds
