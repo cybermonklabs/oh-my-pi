@@ -388,6 +388,21 @@ export class SessionFileMissingError extends Error {
  * and the rest would mix two bodies. Reading the session again from its start
  * sees one body.
  */
+/**
+ * A read of a session whose stored bytes are not UTF-8, on a store that hands its bytes over as decoded text
+ * (Redis): the text the read would give is not the bytes the store holds, so it gives none. Not a race: a read of
+ * the same bytes again meets the same bytes.
+ */
+export class SessionStoredBytesNotUtf8Error extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file ${JSON.stringify(path)} cannot be read: its stored bytes are not UTF-8.`);
+		this.name = "SessionStoredBytesNotUtf8Error";
+		this.path = path;
+	}
+}
+
 export class SessionReadConflictError extends Error {
 	readonly path: string;
 
