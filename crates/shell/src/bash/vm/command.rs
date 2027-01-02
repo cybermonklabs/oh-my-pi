@@ -5522,9 +5522,6 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					// returns what the last one it waited for returned: 128 + a
 					// trapped signal whose trap ran inside the wait (above), else
 					// 0.
-					if zsh_wait {
-						st(vp).status = 0;
-					}
 					zsh_wait_block(vp);
 					// A job stopped meanwhile is skipped (job control). The
 					// notices so far are out before the wait for this one.
