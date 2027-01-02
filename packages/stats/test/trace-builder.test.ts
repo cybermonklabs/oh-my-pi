@@ -481,6 +481,16 @@ describe("getTraceEntry", () => {
 });
 
 describe("listSessionSummaries", () => {
+	it("keeps the trace title and folder after non-object lines before the header", async () => {
+		const file = path.join(getSessionsDir(), "--stored--sessions--", "trace.jsonl");
+		const cwd = "/tmp/trace-project";
+		const title = "Trace from header";
+		await Bun.write(file, jsonl([null, 7, { ...header("trace"), cwd, title }]));
+
+		const row = (await listSessionSummaries()).find(summary => summary.file === file);
+		expect(row).toMatchObject({ folder: cwd, title });
+	});
+
 	it("uses the session cwd for home-relative storage keys and keeps the legacy path fallback", async () => {
 		const sessionsDir = getSessionsDir();
 		const titled = (title: string, id: string, cwd: string, extra = {}) =>

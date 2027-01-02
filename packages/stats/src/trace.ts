@@ -13,7 +13,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModel, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
-import { getSessionsDir, isEnoent, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, isEnoent, isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { initDb, isScheduledCatalogModel } from "./db";
 import { extractFolderFromPath, parseAllSessionEntries, resolveUsageTotal } from "./parser";
 import { getSessionRollups } from "./rollup";
@@ -1184,13 +1184,13 @@ async function readSessionMetadata(file: string): Promise<SessionMetadata> {
 		const head = await readSessionMetadataHead(file);
 		for (const line of head.split("\n")) {
 			if (!line.trim()) continue;
-			let parsed: EntryView;
+			let parsed: unknown;
 			try {
-				// Boundary cast: fields re-checked with typeof below.
-				parsed = JSON.parse(line) as EntryView;
+				parsed = JSON.parse(line);
 			} catch {
 				continue;
 			}
+			if (!isRecord(parsed)) continue;
 			if (parsed.type === "title" && typeof parsed.title === "string") {
 				title = parsed.title;
 				continue;
