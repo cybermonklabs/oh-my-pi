@@ -593,8 +593,15 @@ class PostgresHold extends CommitHold {
 
 /**
  * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
+<<<<<<< HEAD
  * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write on a reserved connection,
  * its `START TRANSACTION` and `COMMIT` sent by the store (r6 section 4).
+=======
+ * COMMIT answer was lost; it commits when the hold ends. The store runs a write through `transaction()`, or, for a
+ * guarded rewrite on a client that reserves connections, on a reserved connection of its own: there the COMMIT the
+ * store sends is held the same way, and that connection closes only once the held COMMIT has ended (the store's
+ * close() of it returns at once, as a close of a connection that is gone does).
+>>>>>>> a4f6785f90c4e8aacdc1ae79bb49de95f599fa5f
  */
 class MysqlHold extends CommitHold {
 	#gate = Promise.withResolvers<void>();
@@ -614,6 +621,7 @@ class MysqlHold extends CommitHold {
 					callback({ unsafe: (query, values) => this.recorded(transaction, query, values) }),
 				),
 			end: () => client.end?.() ?? Promise.resolve(),
+<<<<<<< HEAD
 			reserve: async () => {
 				const connection = await reserve();
 				let target = false;
@@ -650,6 +658,40 @@ class MysqlHold extends CommitHold {
 					close: () => later(() => connection.close()),
 				};
 			},
+=======
+			reserve: reserve
+				? async () => {
+						const connection = await reserve();
+						let target = false;
+						// The held COMMIT's connection closes once that COMMIT has ended: the store's close() of it does not
+						// wait, as a close of a connection that is gone does not.
+						let closeAfter: Promise<unknown> | undefined;
+						return {
+							unsafe: async (query, values) => {
+								if (/^\s*START TRANSACTION\b/i.test(query)) target = false;
+								if (this.takesRowLock(query)) target = true;
+								if (target && query === "COMMIT") {
+									target = false;
+									// The transaction stays open on the server, its locks held, until the hold ends; then it commits.
+									const commit = this.#gate.promise.then(() => connection.unsafe(query, values));
+									closeAfter = commit.catch(() => undefined);
+									if (this.fillPool) await this.occupyPool(reserve);
+									this.lose(commit);
+									throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
+										code: "ERR_MYSQL_CONNECTION_CLOSED",
+									});
+								}
+								return this.recorded(connection, query, values);
+							},
+							release: () => connection.release(),
+							close: async () => {
+								if (!closeAfter) return connection.close();
+								void closeAfter.then(() => connection.close());
+							},
+						};
+					}
+				: undefined,
+>>>>>>> a4f6785f90c4e8aacdc1ae79bb49de95f599fa5f
 		};
 	}
 }
