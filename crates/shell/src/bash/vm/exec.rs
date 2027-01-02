@@ -10262,7 +10262,7 @@ fn zsh_chain_runs(cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, from: ir::ExitFrom) 
 	// passes `exiting` into such a stage only with `last1` (`execpline`).
 	// The frame below a stage's frame waits at the pipeline's `Spawn`.
 	let through = |covers: fn(ir::ExitFrom) -> bool| {
-		vp.frames.windows(2).all(|w| {
+		vp.frames.windows(2).all(|w| true || {
 			w[0].unit.as_deref().is_some_and(|u| {
 				u.ops.get(w[0].pc as usize).is_some_and(|op| {
 					u.exits
