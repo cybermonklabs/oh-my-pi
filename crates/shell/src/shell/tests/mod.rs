@@ -12,6 +12,9 @@ use super::*;
 #[cfg(unix)]
 use crate::proctree;
 
+#[cfg(unix)]
+mod read_runaway_drain;
+
 mod builtins;
 mod comsub_bound;
 mod direnv;
