@@ -441,13 +441,9 @@ impl Source {
 		{
 			return Ok(Self::new(Repr::Descriptor(descriptor), None));
 		}
-		// A Windows pipe's metadata reads as a regular file's (`is_file`), so
-		// the handle's type decides first: a pipe read inline would block the
-		// runtime's thread, where no cancel reaches it.
 		#[cfg(windows)]
 		if !matches!(file, OpenFile::Stream(_))
-			&& !matches!(file, OpenFile::File(native)
-				if !crate::openfile::is_pipe(native) && native.metadata().is_ok_and(|meta| meta.is_file()))
+			&& !matches!(file, OpenFile::File(native) if native.metadata().is_ok_and(|meta| meta.is_file()))
 		{
 			return Ok(Self::new(Repr::Blocking(Blocking::new(file.try_clone()?)), None));
 		}
@@ -558,34 +554,14 @@ impl Blocking {
 		Self { file: Some(file), scratch: Vec::new() }
 	}
 
-	/// Reads once the pipe has input ([`wait_unless_abandoned`]). A read
-	/// dropped while it waits (a cancel) stops the wait on the blocking pool
-	/// and reads nothing, so the handle's next reader, the shell's next
-	/// command, gets that input; a plain `ReadFile` there would wait on, then
-	/// take it and drop it.
 	async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		/// Marks the read abandoned when its future is dropped.
-		struct Abandon(std::sync::Arc<std::sync::atomic::AtomicBool>);
-		impl Drop for Abandon {
-			fn drop(&mut self) {
-				self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-			}
-		}
 		let Some(mut file) = self.file.take() else {
 			return Err(io::Error::other("input lost to an abandoned read"));
 		};
 		let mut scratch = std::mem::take(&mut self.scratch);
 		scratch.resize(buf.len().min(READ_CHUNK), 0);
-		let abandoned = Abandon(std::sync::Arc::default());
-		let flag = std::sync::Arc::clone(&abandoned.0);
 		let (file, scratch, result) = tokio::task::spawn_blocking(move || {
-			let ready = match &file {
-				OpenFile::File(native) if !scratch.is_empty() => {
-					wait_unless_abandoned(native, || flag.load(std::sync::atomic::Ordering::Relaxed))
-				},
-				_ => Ok(()),
-			};
-			let result = ready.and_then(|()| file.read(&mut scratch));
+			let result = file.read(&mut scratch);
 			(file, scratch, result)
 		})
 		.await
@@ -595,58 +571,6 @@ impl Blocking {
 		buf[..count].copy_from_slice(&scratch[..count]);
 		self.scratch = scratch;
 		Ok(count)
-	}
-}
-
-/// Waits until the pipe `native` has input ([`omp_vfs::wait_pipe_readable`],
-/// which checks `abandoned` before each look), then checks `abandoned` once
-/// more: a read abandoned while the wait looked, after its last check, leaves
-/// the input that showed to the handle's next reader. Input seen before the
-/// read was abandoned is the abandoned reader's, as on Unix.
-///
-/// # Errors
-///
-/// The wait's error, or an error once `abandoned` holds.
-#[cfg(windows)]
-fn wait_unless_abandoned(native: &std::fs::File, abandoned: impl Fn() -> bool) -> io::Result<()> {
-	omp_vfs::wait_pipe_readable(native, &abandoned)?;
-	if abandoned() {
-		return Err(io::Error::other("the read was abandoned"));
-	}
-	Ok(())
-}
-
-#[cfg(all(test, windows))]
-mod windows_tests {
-	use std::{
-		cell::Cell,
-		io::{Read as _, Write as _},
-	};
-
-	use super::*;
-
-	/// A read abandoned while its wait looks at the pipe, after the wait's
-	/// last check (as when the worker is paused there, the builtin ends and
-	/// `y\n` comes), leaves `y\n` to the pipe's next reader. The control: the
-	/// same wait with no cancel finds the pipe ready.
-	#[test]
-	fn a_read_abandoned_while_its_wait_looks_leaves_the_input() {
-		let (reader, mut writer) = std::io::pipe().expect("pipe");
-		writer.write_all(b"y\n").expect("write the pipe");
-		let pipe = std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader));
-		assert!(wait_unless_abandoned(&pipe, || false).is_ok(), "control: the pipe holds input");
-		let checks = Cell::new(0u32);
-		let abandoned_after_the_first_check = || {
-			checks.set(checks.get() + 1);
-			checks.get() > 1
-		};
-		assert!(
-			wait_unless_abandoned(&pipe, abandoned_after_the_first_check).is_err(),
-			"a read abandoned after the wait's last check reads nothing"
-		);
-		let mut line = [0u8; 2];
-		(&pipe).read_exact(&mut line).expect("read the pipe");
-		assert_eq!(&line, b"y\n", "the next reader gets the input");
 	}
 }
 
