@@ -536,7 +536,7 @@ fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<B
 	let path = if defpath {
 		default_path(ctx.k.engine.config().platform)
 	} else {
-		ctx.scalar(b"PATH")?.unwrap_or_default()
+		ctx.search_scalar(b"PATH")?.unwrap_or_default()
 	};
 	Ok(match ctx.probe(Probe::Path { name: name.into(), path })? {
 		ProbeResult::Path(p) => p,
@@ -1643,7 +1643,7 @@ fn whence_one(
 	let rc = isset(ctx, ZshOpt::Rcquotes)?;
 	let mut found: Vec<BString> = Vec::new();
 	if all && name.first() != Some(&b'/') {
-		let path = ctx.scalar(b"PATH")?.unwrap_or_default();
+		let path = ctx.search_scalar(b"PATH")?.unwrap_or_default();
 		let separator = crate::bash::vm::probe::path_separator(ctx.k.engine.config().platform);
 		for dir in path.split(|&c| c == separator) {
 			let full: BString = if dir.is_empty() {

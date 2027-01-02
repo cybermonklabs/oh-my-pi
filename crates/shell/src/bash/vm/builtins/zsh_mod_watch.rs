@@ -239,21 +239,25 @@ pub fn log(ctx: &mut Ctx<'_, '_>) -> R {
 }
 
 /// zsh/watch's `boot_`: `$watch` empty, `WATCHFMT` and `LOGCHECK` set to
-/// their defaults unless set.
+/// their defaults unless set. With its `WATCH` feature off (`scalar`
+/// false) a `WATCH` of the shell stays as it is; the module's variable is
+/// held apart (zsh_module's `watch_features`).
 ///
 /// # Errors
 /// A store failure, a parameter error.
-pub fn boot(ex: &mut Expander<'_, '_>) -> X<()> {
+pub fn boot(ex: &mut Expander<'_, '_>, scalar: bool) -> X<()> {
 	// Straight to the stored scalar: `WATCH` is the module's own parameter,
 	// which does not exist yet while the module boots.
-	state::store_var(
-		&mut ex.k.root,
-		ex.cx.store,
-		ex.vp,
-		b"WATCH",
-		Some(state::Var::scalar(BString::default(), Attrs::NONE)),
-		state::Level::Global,
-	);
+	if scalar {
+		state::store_var(
+			&mut ex.k.root,
+			ex.cx.store,
+			ex.vp,
+			b"WATCH",
+			Some(state::Var::scalar(BString::default(), Attrs::NONE)),
+			state::Level::Global,
+		);
+	}
 	if params::getparam(ex, b"WATCHFMT")?.is_none() {
 		params::assignsparam(ex, b"WATCHFMT", DEFAULT_WATCHFMT, 0)?;
 	}

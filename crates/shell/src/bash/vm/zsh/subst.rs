@@ -1521,7 +1521,7 @@ pub fn equalsubstr(
 		{
 			return Ok(vec![path.clone()]);
 		}
-		let path_var = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+		let path_var = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 			.and_then(|v| v.as_scalar().map(BString::from))
 			.unwrap_or_default();
 		let why = crate::bash::host::ResolveCtx {

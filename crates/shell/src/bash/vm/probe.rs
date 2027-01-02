@@ -960,7 +960,7 @@ pub fn executable_extensions(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Vec<Str
 	if k.engine.config().platform != Platform::Windows {
 		return Vec::new();
 	}
-	let var = super::state::lookup(&k.root, cx.store, vp, b"PATHEXT")
+	let var = super::state::lookup_special(&k.root, cx.store, vp, b"PATHEXT")
 		.ok()
 		.flatten();
 	let raw = var

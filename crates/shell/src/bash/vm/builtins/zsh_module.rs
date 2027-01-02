@@ -31,7 +31,7 @@ use super::{
 use crate::bash::{
 	diag::Diag,
 	ids::IntrinsicId,
-	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
+	store::{Attrs, Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	vm::{
 		Cx, Kernel,
 		expand::{Expander, X},
@@ -962,6 +962,7 @@ impl Tables {
 				self.mods.remove(i);
 				return 1;
 			}
+			self.boot(msgs, &name);
 			return r;
 		};
 		if self.mods[i].loaded {
@@ -1003,6 +1004,7 @@ impl Tables {
 			self.mods[i].loaded = false;
 			return 1;
 		}
+		self.boot(msgs, &name);
 		r
 	}
 
@@ -1016,6 +1018,30 @@ impl Tables {
 		requires
 			.iter()
 			.all(|r| self.require_module(msgs, r.as_bytes(), None, false) != 1)
+	}
+
+	/// What a module's `boot_` changes in the tables. zsh/watch's looks up
+	/// `watch` and `WATCH` (`paramtab->getnode`), which loads the feature
+	/// of each whose autoload stub is left (zsh `loadparamnode`): a load
+	/// with a feature list still enables both sides while their stubs are
+	/// left (zsh 5.9's `zmodload -F zsh/watch -p:WATCH; zmodload -lF
+	/// zsh/watch` lists `+p:WATCH` and `+p:watch`, with no stub left), and
+	/// a side whose stub went stays off (after `unset WATCH`, `: $watch`
+	/// lists `-p:WATCH`). Its module is loaded, so no other boot runs.
+	fn boot(&mut self, msgs: &mut Vec<Msg>, name: &[u8]) {
+		if name != b"zsh/watch" {
+			return;
+		}
+		for side in [&b"watch"[..], b"WATCH"] {
+			let Some(stub) = self.auto(b'p', side).cloned() else {
+				continue;
+			};
+			if stub.module.as_slice() != name {
+				continue;
+			}
+			self.remove_auto(b'p', side);
+			self.ensurefeature(msgs, name, b'p', (!stub.autoall).then_some(side));
+		}
 	}
 
 	/// zsh `do_load_module`/`module_linked`: whether the module's code
@@ -1266,8 +1292,10 @@ pub fn tables(store: &mut dyn StateStore, vp: &Vproc) -> Result<Tables, StoreErr
 }
 /// Give `t`, for an operation that may add module parameters, the shell
 /// parameters of their names that block them (zsh `checkaddparam`). A
-/// parameter that is the special's own storage (zsh/watch's `WATCH`) does
-/// not count.
+/// parameter that is the special's own storage (zsh/watch's `WATCH` while
+/// its module provides it) does not count; a `WATCH` made while no module
+/// provided it does (zsh 5.9: `unset WATCH; WATCH=/y; zmodload zsh/watch`
+/// says "Can't add module parameter `WATCH'").
 ///
 /// # Errors
 /// A store failure.
@@ -1284,9 +1312,10 @@ fn find_existing(
 			let Some(name) = f.strip_prefix("p:").map(str::as_bytes) else {
 				continue;
 			};
-			if specials::lookup(name).is_some_and(|s| s.is_backed_by(name))
-				|| state::lookup_declared(root, store, vp, name)?.is_none()
-			{
+			let storage = specials::lookup(name).is_some_and(|s| {
+				s.is_backed_by(name) && (s.module().is_none() || t.provider(f.as_bytes()).is_some())
+			});
+			if storage || state::lookup_declared(root, store, vp, name)?.is_none() {
 				continue;
 			}
 			let local = in_function && state::binding_scope(root, store, vp, name)?.is_some();
@@ -1387,7 +1416,7 @@ fn transitions(before: &Tables, after: &Tables) -> (Vec<&'static str>, Vec<&'sta
 /// builtin), before the tables are stored: a [`Need`] re-runs the whole
 /// builtin from scratch, so a hook must be idempotent. It cannot push
 /// frames.
-fn boot_hook(ctx: &mut Ctx<'_, '_>, module: &'static str) -> Result<(), Need> {
+fn boot_hook(ctx: &mut Ctx<'_, '_>, module: &'static str, after: &Tables) -> Result<(), Need> {
 	match module {
 		"zsh/zftp" => super::zsh_mod_zftp::boot(ctx),
 		"zsh/zprof" => {
@@ -1418,7 +1447,8 @@ fn boot_hook(ctx: &mut Ctx<'_, '_>, module: &'static str) -> Result<(), Need> {
 			Ok(super::zsh_mod_terminfo::boot(&mut ctx.k.root, ctx.cx.store, ctx.vp)?)
 		},
 		"zsh/watch" => {
-			if let Err(d) = super::zsh_args::zx(ctx, super::zsh_mod_watch::boot)? {
+			let scalar = after.provider(b"p:WATCH").is_some();
+			if let Err(d) = super::zsh_args::zx(ctx, |ex| super::zsh_mod_watch::boot(ex, scalar))? {
 				ctx.diag(d);
 			}
 			Ok(())
@@ -1489,13 +1519,13 @@ fn finish_hook(ctx: &mut Ctx<'_, '_>, module: &'static str, after: &Tables) -> R
 
 /// [`boot_hook`] for a module an expansion autoloaded (a parameter, math
 /// function or condition).
-fn boot_hook_ex(ex: &mut Expander<'_, '_>, module: &'static str) -> X<()> {
+fn boot_hook_ex(ex: &mut Expander<'_, '_>, module: &'static str, after: &Tables) -> X<()> {
 	match module {
 		"zsh/example" => {
 			super::zsh_mod_example::boot_ex(ex);
 			Ok(())
 		},
-		"zsh/watch" => super::zsh_mod_watch::boot(ex),
+		"zsh/watch" => super::zsh_mod_watch::boot(ex, after.provider(b"p:WATCH").is_some()),
 		"zsh/terminfo" | "zsh/termcap" => {
 			Ok(super::zsh_mod_terminfo::boot(&mut ex.k.root, ex.cx.store, ex.vp)?)
 		},
@@ -1510,7 +1540,10 @@ fn run_hooks(ctx: &mut Ctx<'_, '_>, before: &Tables, after: &Tables) -> Result<(
 		finish_hook(ctx, m, after)?;
 	}
 	for m in booted {
-		boot_hook(ctx, m)?;
+		boot_hook(ctx, m, after)?;
+	}
+	if let Err(d) = super::zsh_args::zx(ctx, |ex| watch_features(ex, before, after))? {
+		ctx.diag(d);
 	}
 	Ok(())
 }
@@ -1518,7 +1551,89 @@ fn run_hooks(ctx: &mut Ctx<'_, '_>, before: &Tables, after: &Tables) -> Result<(
 /// Run the boot hooks of the modules an expansion loaded.
 fn run_hooks_ex(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) -> X<()> {
 	for m in transitions(before, after).0 {
-		boot_hook_ex(ex, m)?;
+		boot_hook_ex(ex, m, after)?;
+	}
+	watch_features(ex, before, after)
+}
+
+/// Whether zsh/watch's side `name` is a parameter in `t`: its feature is
+/// on, or its autoload stub is left (a use of the name loads the
+/// feature).
+fn watch_side(t: &Tables, name: &[u8]) -> bool {
+	t.provider(&feature_name(b'p', name)).is_some() || t.auto(b'p', name).is_some()
+}
+
+/// zsh/watch's `WATCH` and `watch` share one variable, each side a
+/// feature of the module. A side that is no parameter (its feature off
+/// and no autoload stub of it left, [`watch_side`]) has an ordinary name
+/// ([`state::set_detached`]): an `unset` of its autoload stub leaves it
+/// off when the module loads (zsh 5.9's `unset WATCH; print ${+watch};
+/// print ${(t)WATCH}` prints `1` and an empty line, and a later
+/// `WATCH=/x` is a plain scalar `$watch` never shows), and `zmodload -F
+/// zsh/watch -p:WATCH` turns it off. Turning a side off that was on
+/// empties the variable (zsh unsets the parameter); turning it on again
+/// gives the special back, empty. Unloaded, neither name is held, and
+/// the module's `WATCH` goes: zsh deletes a module's parameters when it
+/// unloads it, and the autoload stubs give them back empty (zsh 5.9's
+/// `WATCH=/x; zmodload -u zsh/watch; print -r -- "<$WATCH>" "<$watch>"`
+/// prints `<> <>`).
+fn watch_features(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) -> X<()> {
+	let was = before.module_loaded(b"zsh/watch");
+	let loaded = after.module_loaded(b"zsh/watch");
+	if !was && !loaded {
+		return Ok(());
+	}
+	let tie = specials::Tie::Watch;
+	for name in [&b"WATCH"[..], b"watch"] {
+		let feature = feature_name(b'p', name);
+		let on = watch_side(after, name);
+		let was_on = was && before.provider(&feature).is_some();
+		let held = state::detached(ex.cx.store, ex.vp, name)?.is_some();
+		if loaded && !on && !held {
+			// The variable is emptied when a side it served goes.
+			if was_on {
+				specials::store_tied_array(ex, tie, params::PValue::Array(Vec::new()))?;
+			}
+			if name == b"WATCH" {
+				// `WATCH` held the variable while it was a parameter (its
+				// feature on, or its autoload stub left); the record holds it
+				// from now on, emptied when the feature went.
+				let mut kept = BString::default();
+				if was && watch_side(before, name) {
+					if !was_on {
+						kept = state::lookup(&ex.k.root, ex.cx.store, ex.vp, name)?
+							.and_then(|v| v.as_scalar())
+							.map_or_else(BString::default, |s| BString::from(s.to_vec()));
+					}
+					state::store_var(
+						&mut ex.k.root,
+						ex.cx.store,
+						ex.vp,
+						name,
+						None,
+						state::Level::Global,
+					);
+				}
+				state::set_detached(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(&kept));
+			} else {
+				state::set_detached(&mut ex.k.root, ex.cx.store, ex.vp, name, None);
+			}
+		} else if held && (on || !loaded) {
+			state::clear_detached(&mut ex.k.root, ex.cx.store, ex.vp, name);
+			if on && loaded && name == b"WATCH" {
+				let var = state::Var::scalar(BString::default(), Attrs::NONE);
+				state::store_var(
+					&mut ex.k.root,
+					ex.cx.store,
+					ex.vp,
+					name,
+					Some(var),
+					state::Level::Global,
+				);
+			}
+		} else if !loaded && !held && name == b"WATCH" {
+			state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, name, None, state::Level::Global);
+		}
 	}
 	Ok(())
 }
@@ -1713,6 +1828,8 @@ pub fn param_state(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<ParamStat
 	let before = t.clone();
 	let mut msgs = Vec::new();
 	t.remove_auto(b'p', name);
+	// zsh/watch's boot loads the other side too while its stub is left
+	// (Tables::boot).
 	t.ensurefeature(&mut msgs, &stub.module, b'p', (!stub.autoall).then_some(name));
 	let ok = t.provider(&feature).is_some();
 	if !ok {
