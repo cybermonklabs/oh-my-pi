@@ -459,7 +459,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 	}
 	if let Some(mut v) = cd_able_vars(ctx, dest)? {
 		if cd.windows {
-			v = cd_spelling(&v, &cd.pwd);
+			v = windows_spelling(&v, &cd.pwd);
 		}
 		match try_chdir(ctx, cd, None, &v)? {
 			Ok(p) => {
