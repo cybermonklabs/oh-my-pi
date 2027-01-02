@@ -11818,8 +11818,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#maxPacketBytes = undefined;
 		const packet = await this.#maxPacket(operation, query);
 		if (need <= packet) return need;
-		if (!refuse) return packet;
-		throw new SessionWriteTooLargeError(path, bytes, packet);
+		return packet;
 	}
 
 	/** Of `hashes`, the ones the table holds, each with its size; reads no blob's bytes. */
