@@ -760,7 +760,8 @@ fn document(
 /// `{ … } > >(…) >/dev/null` leaves the substitution no writer in the shell.
 fn set_fd(vp: &mut Vproc, fd: i32, h: Option<FdRef>) {
 	let prev = vp.fds.get(fd).cloned();
-	let once = vp.mode.dialect() == Dialect::Zsh;
+	// MUTANT: every redirection saves what it replaces.
+	let once = false && vp.mode.dialect() == Dialect::Zsh;
 	let saved = &mut io(vp).saved;
 	if !(once && saved.iter().any(|s| s.fd == fd)) {
 		saved.push(Saved { fd, prev });
