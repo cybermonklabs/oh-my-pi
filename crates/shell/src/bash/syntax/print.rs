@@ -96,7 +96,7 @@ pub fn export_text(list: List<'_>) -> Option<Vec<u8>> {
 	let mut p = Bp::new(false);
 	p.put(b"() ");
 	p.indentation = 1;
-	p.indent_amount = 0;
+	p.indent_amount = INDENT_AMOUNT;
 	p.inside_function_def += 1;
 	p.put(b"{ ");
 	let redirs = p.function_body(f.body());
