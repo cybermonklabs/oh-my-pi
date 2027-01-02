@@ -1011,11 +1011,33 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 		if is_windows_absolute(name) {
 			return name.into();
 		}
-		if let Some((drive, rest)) = drive_relative(name) {
+		// A root-relative name (`\x`) is at the root of the working
+		// directory's drive or share, as Windows resolves it. (`\\x` is a UNC
+		// path, absolute above.)
+		if let [b'\\', rest @ ..] = name
+			&& let Some((prefix, verbatim)) = windows_prefix(cwd)
+		{
+			if verbatim {
+				let mut root = BString::from(prefix);
+				root.push(b'\\');
+				return join_on(&root, rest, platform);
+			}
+			return [prefix, name].concat().into();
+		}
+		// `C:` alone is that drive's current directory, the directory that
+		// `C:file` is in.
+		let bare_drive = match name {
+			[drive, b':'] if drive.is_ascii_alphabetic() => Some((*drive, &name[2..])),
+			_ => None,
+		};
+		if let Some((drive, rest)) = drive_relative(name).or(bare_drive) {
 			// `C:file` is that drive's current directory, which this shell
 			// keeps only for the drive it is on; on any other drive it is
 			// the root, as it is for a process that never went there.
 			if windows_drive(cwd).is_some_and(|c| c.eq_ignore_ascii_case(&drive)) {
+				if rest.is_empty() {
+					return cwd.into();
+				}
 				return join_on(cwd, rest, platform);
 			}
 			return join_on(&[drive, b':', b'/'], rest, platform);
@@ -1080,10 +1102,12 @@ fn join_on(dir: &[u8], name: &[u8], platform: Platform) -> BString {
 }
 
 /// The length of the root of the verbatim path `path`, which `..` does not
-/// climb above: `\\?\C:\`, `\\?\UNC\srv\share\`, or `\\?\` and its first
-/// component (`\\?\Volume{…}\`); all of `path` when it ends there.
+/// climb above: `\\?\C:\`, `\\?\UNC\srv\share\` (Rust reads `UNC/` there as
+/// `UNC\`, as [`windows_prefix`] does), or `\\?\` and its first component
+/// (`\\?\Volume{…}\`); all of `path` when it ends there.
 fn verbatim_root_len(path: &[u8]) -> usize {
-	let unc = path.len() >= 8 && path[4..8].eq_ignore_ascii_case(br"UNC\");
+	let unc =
+		path.len() >= 8 && path[4..7].eq_ignore_ascii_case(b"UNC") && matches!(path[7], b'\\' | b'/');
 	let (mut end, parts) = if unc { (8, 2) } else { (4, 1) };
 	for _ in 0..parts {
 		match path[end..].iter().position(|&c| c == b'\\') {
@@ -1092,6 +1116,57 @@ fn verbatim_root_len(path: &[u8]) -> usize {
 		}
 	}
 	end
+}
+
+/// The drive or share prefix of the Windows path `path`, and whether it is
+/// verbatim (`\\?\`): `C:` for `C:\x`; `\\srv\share` (either separator) for
+/// a UNC path; `\\.\pipe` for a device; `\\?\C:`, `\\?\UNC\srv\share` or
+/// `\\?\` and its first component for a verbatim path, whose separator is
+/// `\` alone (Rust reads `UNC/` there as `UNC\`). `None` for any other
+/// path: a `/` one, or a UNC path without a share.
+fn windows_prefix(path: &[u8]) -> Option<(&[u8], bool)> {
+	let sep = |c: u8| c == b'/' || c == b'\\';
+	// The length of the next component of `s`: up to a `\`, or for a path
+	// that is not verbatim any separator.
+	let next = |s: &[u8], verbatim: bool| {
+		s.iter()
+			.position(|&c| c == b'\\' || (!verbatim && c == b'/'))
+			.unwrap_or(s.len())
+	};
+	let verbatim = is_verbatim(path);
+	let len = if verbatim {
+		let rest = &path[4..];
+		if let [b'U', b'N', b'C', b'\\' | b'/', unc @ ..] = rest {
+			let server = next(unc, true);
+			let share = unc.get(server + 1..).map_or(0, |s| next(s, true));
+			8 + server + if share > 0 { 1 + share } else { 0 }
+		} else {
+			4 + next(rest, true)
+		}
+	} else if let [a, b, rest @ ..] = path
+		&& sep(*a)
+		&& sep(*b)
+	{
+		if let [b'.', s, device @ ..] = rest
+			&& sep(*s)
+		{
+			4 + next(device, false)
+		} else {
+			let server = next(rest, false);
+			let share = rest.get(server + 1..).map_or(0, |s| next(s, false));
+			if server == 0 || share == 0 {
+				return None;
+			}
+			3 + server + share
+		}
+	} else if let [drive, b':', ..] = path
+		&& drive.is_ascii_alphabetic()
+	{
+		2
+	} else {
+		return None;
+	};
+	Some((&path[..len], verbatim))
 }
 
 /// A Windows drive-relative path (`C:file`): the drive and the rest of the
@@ -1110,10 +1185,17 @@ pub const fn drive_relative(name: &[u8]) -> Option<(u8, &[u8])> {
 /// The drive a Windows path is on: `C` for `C:\x`, and for the verbatim
 /// `\\?\C:\x` that `cd -P` keeps for a long path. `None` for a UNC or other
 /// verbatim path.
+///
+/// `\\?\C:device` is on no drive: a verbatim disk prefix is `C:` alone or
+/// `C:` and a `\`, as Rust reads it.
 pub fn windows_drive(path: &[u8]) -> Option<u8> {
-	match path.strip_prefix(br"\\?\").unwrap_or(path) {
-		[drive, b':', ..] if drive.is_ascii_alphabetic() => Some(*drive),
-		_ => None,
+	match path.strip_prefix(br"\\?\") {
+		Some([drive, b':'] | [drive, b':', b'\\', ..]) if drive.is_ascii_alphabetic() => Some(*drive),
+		Some(_) => None,
+		None => match path {
+			[drive, b':', ..] if drive.is_ascii_alphabetic() => Some(*drive),
+			_ => None,
+		},
 	}
 }
 
@@ -1327,6 +1409,10 @@ mod tests {
 		assert_eq!(windows_drive(br"c:\project"), Some(b'c'));
 		assert_eq!(windows_drive(br"\\?\UNC\srv\share"), None);
 		assert_eq!(windows_drive(br"\\srv\share"), None);
+		// A verbatim disk prefix is `C:` alone or `C:\`: `\\?\C:device` is a
+		// verbatim path on no drive.
+		assert_eq!(windows_drive(br"\\?\C:"), Some(b'C'));
+		assert_eq!(windows_drive(br"\\?\C:device\x"), None);
 		let verbatim = |cwd: &[u8], name: &[u8], want: &str| {
 			assert_eq!(
 				absolute_on(cwd, name, Platform::Windows),
@@ -1363,6 +1449,58 @@ mod tests {
 			absolute_on(br"\\?\UNC\srv\share", b"C:tool.exe", Platform::Windows),
 			BString::from("C:/tool.exe")
 		);
+	}
+
+	/// `name` made absolute against `cwd` on a Windows engine is `want`.
+	fn on_windows(cwd: &[u8], name: &[u8], want: &str) {
+		assert_eq!(
+			absolute_on(cwd, name, Platform::Windows),
+			BString::from(want),
+			"{} in {}",
+			BStr::new(name),
+			BStr::new(cwd)
+		);
+	}
+
+	#[test]
+	fn a_windows_root_relative_name_is_at_the_root_of_the_cwds_drive_or_share() {
+		// `\x` is at the root of the working directory's drive or share, as
+		// Windows resolves it: the name goes after the prefix of a plain
+		// working directory as written, and into a verbatim one (`\\?\`)
+		// with `\`.
+		on_windows(br"C:\wd", br"\top", r"C:\top");
+		on_windows(b"//srv/share/wd", br"\top", r"//srv/share\top");
+		on_windows(br"\\?\C:\wd", br"\top", r"\\?\C:\top");
+		on_windows(br"\\?\UNC\srv\share\wd", br"\top", r"\\?\UNC\srv\share\top");
+		// `..` stops at the share of a verbatim UNC root, `UNC/` spelled
+		// too (the control is the `UNC\` spelling).
+		on_windows(br"\\?\UNC/srv\share\wd", br"\..\top", r"\\?\UNC/srv\share\top");
+		on_windows(br"\\?\UNC\srv\share\wd", br"\..\top", r"\\?\UNC\srv\share\top");
+		on_windows(br"C:\wd", br"\", r"C:\");
+		// Controls: a UNC name stays as written, and off Windows `\top` is a
+		// relative name.
+		on_windows(br"C:\wd", br"\\srv\share\x", r"\\srv\share\x");
+		assert_eq!(
+			absolute_on(b"/home/u", br"\top", Platform::Linux),
+			BString::from(r"/home/u/\top")
+		);
+	}
+
+	#[test]
+	fn a_bare_windows_drive_is_that_drives_current_directory() {
+		// `C:` alone is the directory `C:file` is in: the working directory
+		// on the drive the shell is on, else the drive's root.
+		on_windows(br"C:\wd", b"C:", r"C:\wd");
+		on_windows(br"c:\wd", b"C:", r"c:\wd");
+		on_windows(br"\\?\C:\wd", b"C:", r"\\?\C:\wd");
+		on_windows(br"D:\wd", b"C:", "C:/");
+		// `\\?\C:device` is on no drive (a verbatim disk prefix is `C:` alone
+		// or `C:\`), so `C:` there is drive C's root.
+		on_windows(br"\\?\C:device\wd", b"C:", "C:/");
+		// Controls: `C:file` is unchanged, and off Windows `C:` is a
+		// relative name.
+		on_windows(br"C:\wd", b"C:f", r"C:\wd/f");
+		assert_eq!(absolute_on(b"/home/u", b"C:", Platform::Linux), BString::from("/home/u/C:"));
 	}
 
 	/// Windows refuses a `/` in a verbatim path (the control), so each name
