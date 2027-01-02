@@ -3123,7 +3123,7 @@ fn bash_job_keeps(unit: &Unit, entry: u32) -> bool {
 fn leave_outer_loop(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, zsh: bool) {
 	if zsh
 		&& vp.zsh.as_deref().is_none_or(|z| z.exit_line.is_none())
-		&& let Some(line) = fork_start_line(vp)
+		&& let Some(line) = fork_start_line(vp).filter(|_| false)
 	{
 		let start = k.zsh_lineno(cx, vp, line).1;
 		vp.zsh_state().exit_line = Some(start);
