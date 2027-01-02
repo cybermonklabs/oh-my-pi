@@ -112,6 +112,7 @@ mod zsh_commands_replay;
 mod zsh_compctl;
 mod zsh_cond;
 mod zsh_history;
+mod zsh_job_slots;
 mod zsh_jobs;
 mod zsh_mod_attr;
 mod zsh_mod_cap;

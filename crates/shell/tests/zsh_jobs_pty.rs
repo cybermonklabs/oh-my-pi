@@ -1,7 +1,8 @@
 //! Job control of `obash` invoked as an interactive `zsh -f -i`, against the
 //! real `/bin/zsh` on the same pty sessions: `^Z` on a foreground external,
-//! `jobs`, `bg`, `fg` and `^C`, the terminal modes after a suspension, and
-//! `exit` with a stopped job. Only the job lines are compared (`zsh: …`,
+//! `jobs`, `bg`, `fg` and `^C`, the terminal modes after a suspension, a
+//! background job's start line, and `exit` with a stopped job or running
+//! ones (also of a `-c` string). Only the job lines are compared (`zsh: …`,
 //! `[n] …`) with pids masked: the prompts are the line editor's.
 //!
 //! A key that signals a job is typed once the job's processes run in the
@@ -309,6 +310,309 @@ fn exit_with_a_stopped_job_warns_once() -> io::Result<()> {
 		assert_eq!(ours, real);
 	}
 	Ok(())
+}
+
+/// A background job's start line (`[1] 1846 1847`) is out before the
+/// shell runs what follows it on the line: zsh prints it right after the
+/// fork (`spawnjob`), so `jobs` lists the job after it. Here the job's
+/// stages are loops the shell runs itself.
+#[test]
+fn a_background_jobs_start_line_comes_before_the_next_command() -> io::Result<()> {
+	let (ours, real) = both(|pty| {
+		line(pty, "while :; do :; done | while :; do :; done & jobs")?;
+		pty.read_until("running    while", TIMEOUT)?;
+		line(pty, "kill %1")?;
+		line(pty, "echo next")?;
+		pty.wait_screen_contains("terminated", TIMEOUT)?;
+		end(pty)
+	})?;
+	assert_eq!(ours, [
+		"[1] PID PID",
+		"[1]  + running    while :; do; :; done | while :; do; :; done",
+		"[1]  + terminated  while :; do; :; done | while :; do; :; done",
+	]);
+	if let Some(real) = real {
+		assert_eq!(ours, real);
+	}
+	Ok(())
+}
+
+/// `exit` with running jobs warns (`zsh: you have running jobs.`); the
+/// `exit` right after leaves, hangs the jobs up and says how many (zsh
+/// `killrunjobs`): also jobs the shell runs itself (loops), which end with
+/// it.
+#[test]
+fn exit_with_running_jobs_counts_the_jobs_it_hangs_up() -> io::Result<()> {
+	for (jobs, starts, count) in [
+		("while :; do :; done &", vec!["[1] PID"], 1),
+		("while :; do :; done | while :; do :; done &", vec!["[1] PID PID"], 1),
+		("while :; do :; done & while :; do :; done &", vec!["[1] PID", "[2] PID"], 2),
+	] {
+		let (ours, real) = both(|pty| {
+			line(pty, jobs)?;
+			line(pty, "exit")?;
+			pty.read_until("you have running jobs.", TIMEOUT)?;
+			line(pty, "exit")?;
+			pty.wait(TIMEOUT)?;
+			Ok(())
+		})?;
+		let mut expected: Vec<String> = starts.iter().map(|&s| s.to_owned()).collect();
+		expected.push("zsh: you have running jobs.".to_owned());
+		expected.push(format!("zsh: warning: {count} jobs SIGHUPed"));
+		assert_eq!(ours, expected, "{jobs}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "{jobs}");
+		}
+	}
+	Ok(())
+}
+
+/// The same for a program the job runs: its process group gets the
+/// `SIGHUP`.
+#[test]
+fn exit_with_a_running_program_hangs_up_its_group() -> io::Result<()> {
+	let (ours, real) = both(|pty| {
+		line(pty, "sleep 100 &")?;
+		line(pty, "exit")?;
+		pty.read_until("you have running jobs.", TIMEOUT)?;
+		line(pty, "exit")?;
+		pty.wait(TIMEOUT)?;
+		Ok(())
+	})?;
+	assert_eq!(ours, ["[1] PID", "zsh: you have running jobs.", "zsh: warning: 1 jobs SIGHUPed",]);
+	if let Some(real) = real {
+		assert_eq!(ours, real);
+	}
+	Ok(())
+}
+
+/// An interactive `zsh -c` string that leaves jobs running: its start
+/// lines and the lines of the `SIGHUP` warning, which names line 1 of the
+/// string (zsh `execlist` puts back the line it started at), of obash and,
+/// when present, the real zsh.
+fn command_string(script: &str) -> io::Result<(Vec<String>, Option<Vec<String>>)> {
+	let run = |spawn: Spawn| -> io::Result<Vec<String>> {
+		let mut pty = spawn
+			.args(["-f", "-i", "-c", script])
+			.env("PS1", "")
+			.spawn()?;
+		pty.wait(TIMEOUT)?;
+		let out = pty.output();
+		let mut lines = job_lines(&out);
+		lines.extend(
+			out.split('\n')
+				.map(|l| {
+					l.trim_end_matches('\r')
+						.rsplit('\r')
+						.next()
+						.unwrap_or(l)
+						.trim_end()
+				})
+				.filter(|l| l.starts_with("zsh:1: "))
+				.map(str::to_owned),
+		);
+		Ok(lines)
+	};
+	let ours = run(Spawn::zsh())?;
+	if !have_real_zsh() {
+		return Ok((ours, None));
+	}
+	Ok((ours, Some(run(Spawn::real_zsh())?)))
+}
+
+/// A `-c` string is not read from standard input: the warning names the
+/// shell and line 1 (`zsh:1: warning: …`), and a pipeline of loops the
+/// shell runs itself has its start line.
+#[test]
+fn a_command_string_names_its_line_in_the_hang_up_warning() -> io::Result<()> {
+	for (script, want) in [
+		("while :; do :; done & print x", ["[1] PID", "zsh:1: warning: 1 jobs SIGHUPed"]),
+		("while :; do :; done | while :; do :; done & print x", [
+			"[1] PID PID",
+			"zsh:1: warning: 1 jobs SIGHUPed",
+		]),
+	] {
+		let (ours, real) = command_string(script)?;
+		assert_eq!(ours, want, "{script}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "{script}");
+		}
+	}
+	Ok(())
+}
+
+/// A disowned job is no longer the shell's: nothing to hang up.
+#[test]
+fn a_command_string_does_not_hang_up_a_disowned_job() -> io::Result<()> {
+	let (ours, real) = command_string("while :; do :; done & disown; print x")?;
+	assert_eq!(ours, ["[1] PID"]);
+	if let Some(real) = real {
+		assert_eq!(ours, real);
+	}
+	Ok(())
+}
+
+/// zsh runs the last command of a `-c` string in place of itself when no
+/// trap is set (`execcmd_exec`'s `last1`): the shell is that program from
+/// then on, so it hangs up no job as it leaves and reports no job that
+/// ends while the program runs (the program here kills the job, then
+/// lingers).
+#[test]
+fn a_command_string_run_in_place_reports_no_job_after_it() -> io::Result<()> {
+	for script in [
+		"while :; do :; done & /bin/sleep .2",
+		"while :; do :; done & print a; /bin/sleep .2",
+		"/bin/sleep 100 & /bin/sh -c 'kill -9 $1; sleep 2' sh $!",
+		// A file of its own redirection is made after the fork is decided.
+		"/bin/sleep 100 & /bin/sh -c 'kill -9 $1; sleep 2' sh $! <=(print x)",
+	] {
+		let (ours, real) = command_string(script)?;
+		assert_eq!(ours, ["[1] PID"], "{script}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "{script}");
+		}
+	}
+	// Controls: with a trap set, or a command after it, the program is a
+	// child of the shell.
+	let warned = ["[1] PID", "zsh:1: warning: 1 jobs SIGHUPed"];
+	for script in [
+		"trap 'print T' EXIT; while :; do :; done & /bin/sleep .2",
+		"while :; do :; done & /bin/sleep .2; print x",
+	] {
+		let (ours, real) = command_string(script)?;
+		assert_eq!(ours, warned, "{script}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "{script}");
+		}
+	}
+	// zsh forks it after all while files of `=(…)` wait to be deleted or the
+	// shell holds a `zsystem flock` lock (`havefiles`, `fdtable_flocks`).
+	for script in [
+		"/bin/sleep 100 & /bin/sh -c 'kill -9 $1; sleep 2' sh $!; :",
+		"/bin/sleep 100 & /bin/sh -c 'kill -9 $1; sleep 2' sh $! =(print x)",
+		"/bin/sleep 100 & /bin/sh -c 'kill -9 $1; sleep 2' sh $! =(print x)[a](N)",
+		"/bin/sleep 100 & { /bin/sh -c 'kill -9 $1; sleep 2' sh $! } <=(print x)",
+		"zmodload zsh/system; f=${TMPDIR:-/tmp}/zsh-lock.$$; : >$f; zsystem flock -f fd $f; \
+		 /bin/sleep 100 & /bin/sh -c 'kill -9 $1; rm -f $2; sleep 2' sh $! $f",
+	] {
+		let (ours, real) = command_string(script)?;
+		assert_eq!(ours, ["[1] PID", "[1]  + killed     /bin/sleep 100"], "{script}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "{script}");
+		}
+	}
+	Ok(())
+}
+
+/// Every line an interactive `zsh -c` string prints, a job's start line
+/// with its pids masked ([`job_lines`]), of obash and, when present, the
+/// real zsh.
+fn command_string_lines(script: &str) -> io::Result<(Vec<String>, Option<Vec<String>>)> {
+	let run = |spawn: Spawn| -> io::Result<Vec<String>> {
+		let mut pty = spawn
+			.args(["-f", "-i", "-c", script])
+			.env("PS1", "")
+			.spawn()?;
+		pty.wait(TIMEOUT)?;
+		let out = pty.output();
+		let mut lines = Vec::new();
+		for l in out.split('\n') {
+			let l = l.trim_end_matches('\r');
+			let l = l.rsplit('\r').next().unwrap_or(l).trim_end();
+			if l.starts_with('[') {
+				lines.extend(job_lines(l));
+			} else if !l.is_empty() {
+				lines.push(l.to_owned());
+			}
+		}
+		Ok(lines)
+	};
+	let ours = run(Spawn::zsh())?;
+	if !have_real_zsh() {
+		return Ok((ours, None));
+	}
+	Ok((ours, Some(run(Spawn::real_zsh())?)))
+}
+
+/// `exit` with jobs left is refused with an error (zsh `checkjobs` calls
+/// `zerr`): the message names the line, the function or the `eval`, as
+/// zsh's errors do; the rest of the `-c` string does not run, and the
+/// error is still set when the string ends, so no EXIT trap runs. An
+/// `eval`, or an `always` list that clears `TRY_BLOCK_ERROR`, ends the
+/// error: the rest goes on, and the EXIT trap runs at the end.
+#[test]
+fn a_refused_exit_is_an_error_that_ends_the_command_string() -> io::Result<()> {
+	let hup = "zsh:1: warning: 1 jobs SIGHUPed";
+	for (script, want) in [
+		("trap 'print T' EXIT; while :; do :; done & exit; print after", vec![
+			"[1] PID",
+			"zsh:1: you have running jobs.",
+			hup,
+		]),
+		("while :; do :; done & print a\nexit\nprint after", vec![
+			"[1] PID",
+			"a",
+			"zsh:2: you have running jobs.",
+			hup,
+		]),
+		("trap 'print T' EXIT; f() { exit 4; }; while :; do :; done & f; print after", vec![
+			"[1] PID",
+			"f: you have running jobs.",
+			hup,
+		]),
+		(
+			"trap 'print T' EXIT; while :; do :; done & eval 'exit; print in' || print caught:$?; \
+			 print after",
+			vec!["[1] PID", "(eval):1: you have running jobs.", "caught:1", "after", "T", hup],
+		),
+		(
+			"trap 'print T' EXIT; while :; do :; done & { exit; print in } always { \
+			 TRY_BLOCK_ERROR=0; print al }; print after",
+			vec!["[1] PID", "zsh:1: you have running jobs.", "al", "after", "T", hup],
+		),
+		// `logout` outside a login shell is an error (`zerrnam`) too.
+		("while :; do :; done & logout; print after", vec![
+			"[1] PID",
+			"zsh:logout:1: not login shell",
+			hup,
+		]),
+	] {
+		let (ours, real) = command_string_lines(script)?;
+		assert_eq!(ours, want, "{script}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "{script}");
+		}
+	}
+	// `exit` itself returns 0 (`bin_break`): the string ends with it.
+	let (ours, real) = command_string_code("while :; do :; done & exit 3; print after")?;
+	assert_eq!(ours, Some(0));
+	if let Some(real) = real {
+		assert_eq!(ours, real);
+	}
+	// Control: with no job left, `exit` leaves and the EXIT trap runs.
+	let (ours, real) = command_string_lines("trap 'print T' EXIT; exit; print after")?;
+	assert_eq!(ours, ["T"]);
+	if let Some(real) = real {
+		assert_eq!(ours, real);
+	}
+	Ok(())
+}
+
+/// The exit status of an interactive `zsh -c` string, of obash and, when
+/// present, the real zsh.
+fn command_string_code(script: &str) -> io::Result<(Option<i32>, Option<Option<i32>>)> {
+	let run = |spawn: Spawn| -> io::Result<Option<i32>> {
+		let mut pty = spawn
+			.args(["-f", "-i", "-c", script])
+			.env("PS1", "")
+			.spawn()?;
+		Ok(pty.wait(TIMEOUT)?.code())
+	};
+	let ours = run(Spawn::zsh())?;
+	if !have_real_zsh() {
+		return Ok((ours, None));
+	}
+	Ok((ours, Some(run(Spawn::real_zsh())?)))
 }
 
 /// Keys typed while the terminal changes hands are read once the shell has
