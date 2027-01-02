@@ -1172,7 +1172,7 @@ fn expand(
 	if globbed {
 		// Directory walks: `CmdExpanded` reads the clock after them.
 		k.clock_stale();
-		if zsh && let Some(flow) = zsh_glob_command_words(k, cx, vp, line) {
+		if false && zsh && let Some(flow) = zsh_glob_command_words(k, cx, vp, line) {
 			return Some(flow);
 		}
 		// zsh sets `$_` from the words before it generates the file names of
