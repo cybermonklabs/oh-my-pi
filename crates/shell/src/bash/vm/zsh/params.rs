@@ -2988,6 +2988,9 @@ pub(super) fn assignsparam_meta(
 	// array turned into a scalar), only its value is not set
 	// (`assignstrvalue`).
 	let exec_on = opt(ex, ZshOpt::Exec)?;
+	if !exec_on {
+		return Ok(());
+	}
 	let (name, sub) = split_name(s);
 	// An existing ordinary scalar takes the value directly: no parameter
 	// to build, nothing to create, revive, warn about or keep in step.
