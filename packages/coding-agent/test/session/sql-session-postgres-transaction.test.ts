@@ -186,7 +186,7 @@ const CHUNKS_PAGE =
 
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
-	'CREATE TABLE IF NOT EXISTS "public".omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)',
+	'CREATE TABLE IF NOT EXISTS "public".omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT, move_scope TEXT)',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_cpath ON "public".omp_session_files (path COLLATE "C")',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_parts (path TEXT NOT NULL, start_offset BIGINT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_ppath ON "public".omp_session_files_parts (path COLLATE "C")',
