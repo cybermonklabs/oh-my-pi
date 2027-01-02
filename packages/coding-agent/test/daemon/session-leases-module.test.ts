@@ -384,3 +384,73 @@ it("hands live claims to the next daemon image for their process to take back, o
 	await later.module.init(context);
 	expect(await later.call(cli, "probe", { profile, ids: ["a"] })).toEqual([false]);
 });
+
+/** The value a call answered, or the text it was refused with. */
+async function outcome(promise: Promise<unknown>): Promise<{ value: unknown } | { error: string }> {
+	try {
+		return { value: await promise };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+it("K11 a rename reservation lists both files until its own settle; another id never clears it", async () => {
+	const f = fixture();
+	const key = "session:a";
+	const src = "/old/journals/a";
+	const dst = "/old/journals/renamed";
+	const later = "/old/journals/renamed-again";
+	const reserve = (client: ModuleClient, file: string, reservation: string) =>
+		outcome(f.call(client, "reserveOwnerFile", { profile, key, file, reservation }));
+	const settle = (client: ModuleClient, file: string, reservation: string) =>
+		outcome(f.call(client, "settleOwnerFile", { profile, key, file, reservation }));
+	async function owners() {
+		const move = await f.begin();
+		await f.call(cli, "endMove", { token: move.token });
+		return move.owners;
+	}
+	const info = (file: string, pending?: { file: string; reservation: string }) => ({
+		id: "a",
+		file,
+		cwd: "/old",
+		directories: ["/older", "/old/src"],
+		...(pending && { pending }),
+	});
+	expect(await f.claim(live, "a", true)).toBe(true);
+	expect(await f.claim(live, "b", true)).toBe(true);
+
+	expect(await reserve(live, dst, "r1")).toEqual({ value: true });
+	expect(await owners()).toContainEqual(info(src, { file: dst, reservation: "r1" }));
+	// Only the claim's own connection reserves, and only one reservation of a claim is pending at a time.
+	expect(await reserve({ ...live, connectionId: "elsewhere" }, later, "r2")).toEqual({
+		error: expect.stringContaining("this connection"),
+	});
+	expect(await reserve(live, later, "r2")).toEqual({ error: expect.stringContaining("pending") });
+	// No reservation is made while a move fences any profile.
+	const move = await f.begin();
+	expect(
+		await outcome(f.call(live, "reserveOwnerFile", { profile, key: "session:b", file: later, reservation: "rb" })),
+	).toEqual({ error: expect.stringContaining("during a project move") });
+	await f.call(cli, "endMove", { token: move.token });
+
+	// A settle applies only the pending reservation's id.
+	expect(await settle(live, src, "r0")).toEqual({ value: "stale" });
+	expect(await owners()).toContainEqual(info(src, { file: dst, reservation: "r1" }));
+	expect(await settle(live, dst, "r1")).toEqual({ value: "applied" });
+	expect(await owners()).toContainEqual(info(dst));
+	expect(await settle(live, dst, "r1")).toEqual({ value: "already" });
+
+	// An old retry, or any other id, leaves a newer reservation pending.
+	expect(await reserve(live, later, "r2")).toEqual({ value: true });
+	expect(await settle(live, dst, "r1")).toEqual({ value: "already" });
+	expect(await settle(live, later, "r9")).toEqual({ value: "stale" });
+	expect(await owners()).toContainEqual(info(dst, { file: later, reservation: "r2" }));
+
+	// The claiming process takes its claim back on a new connection: the daemon's pending reservation stays.
+	f.module.disconnected(live);
+	const back = { ...live, connectionId: "back" };
+	expect(await f.call(back, "claim", { profile, key, session: info(dst) })).toBe(true);
+	expect(await owners()).toContainEqual(info(dst, { file: later, reservation: "r2" }));
+	expect(await settle(back, later, "r2")).toEqual({ value: "applied" });
+	expect(await owners()).toContainEqual(info(later));
+});
