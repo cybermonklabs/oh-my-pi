@@ -141,7 +141,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 	}
 	// bash's `_evalfile` names the file it found.
-	let shown = found.unwrap_or_else(|| file.clone());
+	let shown = found.unwrap_or_else(|| absolute(&ctx.vp.cwd, file));
 	let path = path.unwrap_or_else(|| absolute(&ctx.vp.cwd, file));
 	if bang_before_read(ctx, &path) {
 		return Err(Need::Park(WaitKey::Signal));
