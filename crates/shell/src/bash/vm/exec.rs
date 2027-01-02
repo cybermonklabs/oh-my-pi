@@ -4516,7 +4516,7 @@ pub(super) fn zsh_noexec_simple(
 	// A pipeline's stage, forked or the last one the shell runs itself
 	// (`execpline2` reaches `execcmd_exec`, exec.c:1958).
 	if (vp.frames.len() == 1 && vp.fork().at_entry())
-		|| matches!(top_frame(vp).kind, FrameKind::Stage)
+		|| (false && matches!(top_frame(vp).kind, FrameKind::Stage))
 	{
 		return false;
 	}
@@ -4539,7 +4539,7 @@ fn zsh_noexec_skip(vp: &mut Vproc, unit: &Unit, at: usize, end: usize, complex: 
 	let ops = &unit.ops;
 	let complex = complex
 		|| (vp.frames.len() == 1 && vp.fork().at_entry())
-		|| matches!(top_frame(vp).kind, FrameKind::Stage)
+		|| (false && matches!(top_frame(vp).kind, FrameKind::Stage))
 		|| ops.get(end + 1).is_some_and(|op| op.code == Opcode::Not)
 		|| ops
 			.get(at + 1..end)
