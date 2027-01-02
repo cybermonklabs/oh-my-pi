@@ -21,6 +21,7 @@ import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import * as persistedScan from "@oh-my-pi/pi-coding-agent/registry/persisted-scan";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -533,7 +534,7 @@ describe("history:// reads while the session store has writes queued", () => {
 		expect(child.settled()).toBe(false);
 	});
 
-	it("fails a read of an unregistered id 10 s after it started, when it waited for the agent list and then for the transcript", async () => {
+	it("fails a read of an unregistered id 10 s after it started, when the agent list waited for one write of its transcript and then for the next", async () => {
 		const t = await tree();
 		registerParked(t);
 		// The agent list waits for this write of the sibling, which no agent of the registry names.
@@ -546,7 +547,9 @@ describe("history:// reads while the session store has writes queued", () => {
 		vi.advanceTimersByTime(9_500);
 		await drain();
 		expect(read.settled()).toBe(false);
-		// The first write lands and the list ends; the sibling's stored transcript then waits for the next write.
+		// The first write lands and the list reads the sibling's head; it then reads the sibling's transcript on its own,
+		// and that read waits for the next write: the list goes on waiting, within the same limit. The case in which the
+		// list ends and the transcript then waits is the closed agent's first read above.
 		t.backend.letGo(SIBLING);
 		t.backend.held.add(SIBLING);
 		await ioTurns(t);
@@ -556,9 +559,7 @@ describe("history:// reads while the session store has writes queued", () => {
 		vi.advanceTimersByTime(1);
 		await drain();
 		expect(read.settled()).toBe(true);
-		expect(String(read.error())).toContain(
-			"history://Sibling: the session store has not finished writing Sibling's transcript, 10 s after the read started.",
-		);
+		expect(String(read.error())).toContain(`history://Sibling: ${LISTING}, 10 s after the read started. ${RETRY}`);
 		expect(next.settled()).toBe(false);
 	});
 
@@ -881,6 +882,9 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		const storage = new IndexedSessionStorage(t.backend);
 		await storage.initialize();
 		t.backend.heldReads.add(SIBLING);
+		// Each scan of the tree, and each read of a whole stored transcript.
+		const scans = vi.spyOn(persistedScan, "scanPersistedSubagents");
+		const wholeReads = vi.spyOn(t.backend, "readFull");
 		const r = readContext(t);
 		const context = { ...r.context, sessionStorage: storage };
 		vi.useFakeTimers();
@@ -896,18 +900,20 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		await drain();
 		expect(String(read.error())).toContain(`history://Sibling: ${LISTING}, 10 s after the read started. ${RETRY}`);
 		vi.useRealTimers();
-		// The reading went on without the read; once it ends, the next read finds the sibling, and it joined the
-		// first scan: no second scan reads the root again.
-		const rootReads = () => t.backend.reads.filter(target => target === ROOT).length;
-		const rootReadsBefore = rootReads();
-		expect(rootReadsBefore).toBeGreaterThan(0);
+		// The reading went on without the read; once it ends, the next read finds the sibling. It joined the first scan:
+		// no second scan runs, and the root's whole transcript is read once. That scan reads the root's header when the
+		// sibling's read lands, which is a bounded read of the first page.
+		const rootWholeReads = () => wholeReads.mock.calls.filter(([target]) => target === ROOT).length;
+		expect(scans).toHaveBeenCalledTimes(1);
+		expect(rootWholeReads()).toBe(1);
 		t.backend.letReadsGo(SIBLING);
 		const again = await InternalUrlRouter.instance().resolve("history://Sibling", {
 			sessionFile: ROOT,
 			sessionStorage: storage,
 		});
 		expect(again.content).toContain("Sibling: answer");
-		expect(rootReads()).toBe(rootReadsBefore);
+		expect(scans).toHaveBeenCalledTimes(1);
+		expect(rootWholeReads()).toBe(1);
 	});
 
 	it("says at 3 s that it builds a whole transcript and names the read of the newest turns, and builds on past the read's time", async () => {
