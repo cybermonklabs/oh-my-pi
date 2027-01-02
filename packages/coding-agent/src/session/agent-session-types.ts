@@ -494,6 +494,8 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** {@link rebuildSystemPrompt} replays blocks a transcript stored; see `CreateAgentSessionOptions.replaysStoredSystemPrompt`. */
+	replaysStoredSystemPrompt?: boolean;
 	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */

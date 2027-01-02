@@ -289,6 +289,11 @@ interface SessionToolsOptions {
 	 */
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/**
+	 * Whether {@link rebuildSystemPrompt} replays blocks a transcript stored (a cold revive) rather than rendering the
+	 * live inputs: such a render holds no change the model was not told, so no prompt-change notice comes from it.
+	 */
+	replaysStoredSystemPrompt?: boolean;
 	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
@@ -1052,6 +1057,7 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
+	readonly #replaysStoredSystemPrompt: boolean;
 	readonly #modelInstructions: SessionToolsOptions["modelInstructions"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	#isMcpServerDormant: SessionToolsOptions["isMcpServerDormant"];
@@ -1137,6 +1143,7 @@ export class SessionTools {
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
+		this.#replaysStoredSystemPrompt = options.replaysStoredSystemPrompt === true;
 		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#isMcpServerDormant = options.isMcpServerDormant;
@@ -3555,6 +3562,8 @@ export class SessionTools {
 	 * the head that may no longer hold.
 	 */
 	#untoldPromptChangeHead(): CommittedHead | undefined {
+		// A replayed prompt is the stored one: it would tell the model a change it was told is undone.
+		if (this.#replaysStoredSystemPrompt) return undefined;
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
 		if (!this.#headDrift && !hasSystemPromptChangeNotice(head.promptHash, this.#noticeMessages())) {

@@ -4878,6 +4878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ensureGoalRegistered: config.ensureGoalRegistered,
 			reconcileSettingsGatedTools: config.reconcileSettingsGatedTools,
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
+			replaysStoredSystemPrompt: config.replaysStoredSystemPrompt,
 			modelInstructions: config.modelInstructions,
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			isMcpServerDormant: config.isMcpServerDormant,
