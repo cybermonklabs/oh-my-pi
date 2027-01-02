@@ -25608,8 +25608,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userWantsSummary: options.summarize ?? false,
 		};
 
-		// Set up abort controller for summarization
-		this.#branchSummaryAbortController = new AbortController();
+		// Set up abort controller for summarization. Every exit of the move ends it: one left set reads as background work
+		// still running, and a project move then refuses the session.
+		const summaryAbortController = new AbortController();
+		this.#branchSummaryAbortController = summaryAbortController;
+		using _summaryAbort = {
+			[Symbol.dispose]: () => {
+				if (this.#branchSummaryAbortController === summaryAbortController)
+					this.#branchSummaryAbortController = undefined;
+			},
+		};
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
@@ -25731,10 +25739,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The leaf this navigation leaves, read after the awaited hooks, during which a shell result can move it.
 		const leafAtCommit = this.sessionManager.getLeafId();
 		let branchAdopted = false;
-		using _adoptsBranch = {
-			[Symbol.dispose]: () => {
+		// Set once the move has tried to load the secrets the branch references, as one that failed has too.
+		let secretsLoadAttempted = false;
+		await using _adoptsBranch = {
+			[Symbol.asyncDispose]: async () => {
 				if (!branchAdopted && this.sessionManager.getLeafId() !== leafAtCommit)
-					this.#adoptBranchAfterFailedStep(modelChoice);
+					await this.#adoptBranchAfterFailedStep(modelChoice, !secretsLoadAttempted);
 			},
 		};
 
@@ -25838,6 +25848,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
+		secretsLoadAttempted = true;
 		await this.#secrets.load(branchReferences(this.sessionManager).secretIds, this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
@@ -25909,12 +25920,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * is on, as the navigation's own steps do, each on its own so one that fails leaves the others done. The left
 	 * branch's terminal failure and unsent input are dropped first. The live preset and `modelChoice`, the newest model
 	 * change of the branch left behind, are then recorded on the branch, before its context is built, as a move that
-	 * completes records them: a resume restores them. When recording the eval-state snapshot the rebuild appends
-	 * fails, the branch's own messages replace the left branch's, and the next rebuild appends the snapshot again. When
-	 * the branch's context cannot be built (the step the navigation itself can fail at), the conversation and the state
-	 * built from it are not replaced and the failure is logged; the navigation rejects with its own.
+	 * completes records them: a resume restores them. When `loadSecrets` is set (the failed step came before the
+	 * navigation's own load), the secrets the branch references are loaded next, as the navigation loads them; a load
+	 * that fails is logged. When recording the eval-state snapshot the rebuild appends fails, the branch's own messages
+	 * replace the left branch's as any rebuild replaces them, so a run that goes on without a prompt still restores the
+	 * active modes' instructions, and the next rebuild appends the snapshot again. When the branch's context cannot be
+	 * built (the step the navigation itself can fail at), the conversation and the state built from it are not replaced
+	 * and the failure is logged. The navigation rejects with its own failure in every case.
 	 */
-	#adoptBranchAfterFailedStep(modelChoice: ModelChangeEntry | undefined): void {
+	async #adoptBranchAfterFailedStep(modelChoice: ModelChangeEntry | undefined, loadSecrets: boolean): Promise<void> {
 		this.#prunedTerminalFailure = undefined;
 		this.#inputUnsent = false;
 		const attempt = (step: string, run: () => void): void => {
@@ -25939,6 +25953,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return;
 		}
+		if (loadSecrets) {
+			try {
+				await this.#secrets.load(
+					branchReferences(this.sessionManager).secretIds,
+					this.#obfuscator?.getNamedSecrets(),
+				);
+			} catch (error) {
+				logger.warn("Adopting the branch /tree moved to failed at one step", {
+					step: "secrets load",
+					error: String(error),
+				});
+			}
+		}
 		const steps: [string, () => void][] = [
 			[
 				"conversation",
@@ -25949,7 +25976,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.replaceMessagesFromSessionContext(this.#withEvalStateContext(context).messages);
 					} catch (error) {
 						logger.warn("Recording the eval state of the branch /tree moved to failed", { error: String(error) });
-						this.agent.replaceMessages(context.messages);
+						this.#replaceHistory(context.messages);
 					}
 				},
 			],

@@ -732,6 +732,80 @@ describe("AgentSession bash session ownership", () => {
 			inConversation: hasBashMessage("old-branch-command"),
 		}).toEqual({ navigated: "moved", leaf: true, startedOnLeftBranch: true, inConversation: false });
 	});
+
+	it("keeps a late bash result on the branch the leaf left when a hook advanced the leaf and the summary record moved it back and failed", async () => {
+		// Each command is held until the row releases it by name.
+		const gates = new Map<string, PromiseWithResolvers<{ result: typeof bashResult }>>();
+		const gate = (command: string) => {
+			let held = gates.get(command);
+			if (!held) {
+				held = Promise.withResolvers<{ result: typeof bashResult }>();
+				gates.set(command, held);
+			}
+			return held;
+		};
+		const hookTimeRun = Promise.withResolvers<unknown>();
+		let leafAfterHook: string | null | undefined;
+		const extensionRunner = fakeRunner({
+			hasHandlers: vi.fn((eventType: string) => eventType === "user_bash" || eventType === "session_before_tree"),
+			emitUserBash: vi.fn((event: { command: string }) => gate(event.command).promise),
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type !== "session_before_tree") return undefined;
+				// A command that ends during the hook moves the leaf onto its result.
+				gate("hook-time-command").resolve({ result: bashResult });
+				await hookTimeRun.promise;
+				leafAfterHook = session.sessionManager.getLeafId();
+				return { summary: { summary: "hook summary" } };
+			}),
+		});
+		createSession(SessionManager.create(tempDir.path(), sessionsDir()), extensionRunner);
+		for (const text of ["first prompt", "second prompt"]) {
+			await session.prompt(text);
+			await session.waitForIdle();
+		}
+		const firstReply = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (!firstReply) throw new Error("Expected the first turn's reply");
+		const originalLeafId = session.sessionManager.getLeafId();
+		if (!originalLeafId) throw new Error("Expected a leaf");
+
+		const lateRun = session.executeBash("late-command");
+		hookTimeRun.resolve(session.executeBash("hook-time-command"));
+		// The summary's record moves the leaf back to where the navigation began, then fails.
+		vi.spyOn(SessionManager.prototype, "branchWithSummary").mockImplementation(function (this: SessionManager) {
+			this.branch(originalLeafId);
+			throw new Error("summary record refused");
+		});
+		const navigated = await session.navigateTree(firstReply.id, { summarize: true }).then(
+			result => (result.cancelled ? "cancelled" : "moved"),
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		vi.restoreAllMocks();
+		gate("late-command").resolve({ result: bashResult });
+		await lateRun;
+		const hookTimeEntry = findBashEntry(session.sessionManager.getEntries(), "hook-time-command");
+
+		// The navigation left the branch the hook advanced to, and its leaf is back where the navigation began. If
+		// `conversationHoldsHookTimeResult` is true, the session kept the conversation of the branch it left; if
+		// `lateOnLeftBranch` is false, the result of a command run for the branch left went to the branch it moved to.
+		expect({
+			navigated,
+			hookAdvancedLeaf: leafAfterHook === hookTimeEntry?.id && hookTimeEntry?.parentId === originalLeafId,
+			leaf: session.sessionManager.getLeafId() === originalLeafId,
+			conversationHoldsHookTimeResult: hasBashMessage("hook-time-command"),
+			lateOnLeftBranch:
+				findBashEntry(session.sessionManager.getEntries(), "late-command")?.parentId === hookTimeEntry?.id,
+			lateInConversation: hasBashMessage("late-command"),
+		}).toEqual({
+			navigated: "summary record refused",
+			hookAdvancedLeaf: true,
+			leaf: true,
+			conversationHoldsHookTimeResult: false,
+			lateOnLeftBranch: true,
+			lateInConversation: false,
+		});
+	});
 });
 
 describe("legacy spawnHook shellEnv adapter", () => {

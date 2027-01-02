@@ -3,13 +3,16 @@
  * leaf is on the branch, as a branch summary's is; the shell writers' hand-over to the branch; the load of the secrets
  * the branch references), and `navigateTree` rejects with that failure. The session runs on the branch the leaf moved
  * to all the same, so the agent's conversation must be that branch's: the next request, and every request built from
- * `session.messages`, must not send the turns of the branch the leaf left.
+ * `session.messages`, must not send the turns of the branch the leaf left. The secrets that branch references are
+ * loaded, the move's summary work ends, and a run that goes on without a prompt still gets the active modes'
+ * instructions, as after a move that completes.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createTestSession, type TestSessionContext } from "./utilities";
 
 const FAULT = "STEP-AFTER-THE-COMMIT-FAILED";
@@ -70,12 +73,20 @@ async function moveBackOneTurn(ctx: TestSessionContext, fault: (() => void) | un
 	if (!keptReply) throw new Error("Expected the first turn's reply on the branch");
 	await session.prompt(LEFT);
 	await session.agent.waitForIdle();
+	// Counts each load of the secrets a branch references; the secrets-load fault's own spy is this spy.
+	const secretLoads = spyOn(SessionSecrets.prototype, "load");
 	fault?.();
 	const navigated = await session.navigateTree(keptReply).then(
 		() => "resolved",
 		(error: unknown) => (error instanceof Error ? error.message : String(error)),
 	);
+	const loads = secretLoads.mock.calls.length;
 	vi.restoreAllMocks();
+	// A project move freezes the session only when no work of it is still running, the move's summary work included.
+	const projectMove = await session.awaitProjectMoveSafePoint(new AbortController().signal).then(
+		() => "safe",
+		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	);
 	const branch = said(sessionManager.buildSessionContext().messages);
 	const conversation = said(session.messages);
 	await session.prompt(NEXT);
@@ -92,8 +103,71 @@ async function moveBackOneTurn(ctx: TestSessionContext, fault: (() => void) | un
 		conversationSendsLeftTurn: conversation.some(text => text.includes(LEFT)),
 		nextRequestSendsLeftTurn: sent.some(text => text.includes(LEFT)),
 		nextRequestSendsKeptTurn: sent.some(text => text.includes(KEPT)),
+		secretLoads: loads,
+		projectMove,
 		branch,
 	};
+}
+
+/**
+ * Plan mode on, a turn that ran a tool, a second turn, then a move to the first turn's tool result, and a run that
+ * goes on from there without a prompt (the one an `ask` re-answer resumes). No stored entry holds plan mode's
+ * instructions, so the rebuilt conversation lacks them, and that run restores them, from the history the move replaced,
+ * into the conversation its request is built from. With `failSnapshotRecord`, the replacement fails at its first step,
+ * the record of the eval-state snapshot the rebuild appends, before the history is replaced, in the move and again in
+ * its adoption of the branch.
+ */
+async function continueAfterMoveToToolResult(failSnapshotRecord: boolean) {
+	let answered = 0;
+	const ctx = await createTestSession({
+		inMemory: true,
+		reply: () =>
+			++answered === 1
+				? { content: [{ type: "toolCall", id: "probe", name: "no_such_tool", arguments: {} }] }
+				: { content: [`scripted reply ${answered}`] },
+	});
+	try {
+		const { session, sessionManager, backend } = ctx;
+		/** The copies of plan mode's instructions the agent's conversation holds. */
+		const planInstructions = () =>
+			session.messages.filter(
+				message => message.role === "custom" && message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+			).length;
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		await session.prompt(KEPT);
+		await session.waitForIdle();
+		await session.prompt(LEFT);
+		await session.waitForIdle();
+		const toolResult = sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "toolResult");
+		if (!toolResult) throw new Error("Expected the first turn's tool result");
+		const heldBeforeMove = planInstructions() > 0;
+		if (failSnapshotRecord) {
+			spyOn(session, "replaceMessagesFromSessionContext").mockImplementation(() => {
+				throw new Error(FAULT);
+			});
+		}
+		const navigated = await session.navigateTree(toolResult.id).then(
+			() => "resolved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		vi.restoreAllMocks();
+		const heldAfterMove = planInstructions();
+		const before = backend.calls.length;
+		session.resumeAfterAskReanswer();
+		await session.waitForIdle();
+		return {
+			navigated,
+			heldBeforeMove,
+			heldAfterMove,
+			continuedRequests: backend.calls.length - before,
+			// If this is 0, the run after the move went on without plan mode's instructions.
+			heldByContinuedRun: planInstructions(),
+		};
+	} finally {
+		await ctx.cleanup();
+	}
 }
 
 describe("a /tree move whose step after the commit fails", () => {
@@ -113,6 +187,8 @@ describe("a /tree move whose step after the commit fails", () => {
 				conversationSendsLeftTurn: false,
 				nextRequestSendsLeftTurn: false,
 				nextRequestSendsKeptTurn: true,
+				secretLoads: 1,
+				projectMove: "safe",
 			});
 		} finally {
 			await ctx.cleanup();
@@ -126,7 +202,9 @@ describe("a /tree move whose step after the commit fails", () => {
 			try {
 				const { branch, conversationIsBranch, ...moved } = await moveBackOneTurn(ctx, fault);
 				// If a row below fails with `conversationSendsLeftTurn` true, the move committed but the agent kept the
-				// conversation of the branch the leaf left, and the next request sent that branch's turns.
+				// conversation of the branch the leaf left, and the next request sent that branch's turns. With
+				// `secretLoads` 0, the secrets the branch references were not loaded; with `projectMove` a refusal, the
+				// move's summary work stayed on after it ended.
 				expect(moved).toEqual({
 					navigated: FAULT,
 					leaf: true,
@@ -134,6 +212,8 @@ describe("a /tree move whose step after the commit fails", () => {
 					conversationSendsLeftTurn: false,
 					nextRequestSendsLeftTurn: false,
 					nextRequestSendsKeptTurn: true,
+					secretLoads: 1,
+					projectMove: "safe",
 				});
 				expect(conversationIsBranch).toEqual(branch);
 			} finally {
@@ -141,4 +221,24 @@ describe("a /tree move whose step after the commit fails", () => {
 			}
 		},
 	);
+
+	it("restores plan mode's instructions for a run that goes on without a prompt after the move (control)", async () => {
+		expect(await continueAfterMoveToToolResult(false)).toEqual({
+			navigated: "resolved",
+			heldBeforeMove: true,
+			heldAfterMove: 0,
+			continuedRequests: 1,
+			heldByContinuedRun: 1,
+		});
+	});
+
+	it("when the eval-state snapshot record fails too, restores plan mode's instructions for a run that goes on without a prompt", async () => {
+		expect(await continueAfterMoveToToolResult(true)).toEqual({
+			navigated: FAULT,
+			heldBeforeMove: true,
+			heldAfterMove: 0,
+			continuedRequests: 1,
+			heldByContinuedRun: 1,
+		});
+	});
 });
