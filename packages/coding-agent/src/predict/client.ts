@@ -60,8 +60,10 @@ class TextPredictionClient {
 	#backends = new Map<TextPredictMethod, WordPredictionBackend>();
 	#offReconnect: (() => void) | undefined;
 	#offNoticed = false;
+	#onUnavailable: ((reason: string) => void) | undefined;
 
-	backend(method: WordCompletionEngine): WordPredictionBackend {
+	backend(method: WordCompletionEngine, onUnavailable?: (reason: string) => void): WordPredictionBackend {
+		if (onUnavailable) this.#onUnavailable = onUnavailable;
 		const resolved = resolveTextPredictMethod(method);
 		let backend = this.#backends.get(resolved);
 		if (!backend) {
@@ -71,8 +73,7 @@ class TextPredictionClient {
 						return (await this.complete(resolved, before, prefix)).suggestion?.suffix ?? null;
 					} catch (error) {
 						if (error instanceof DaemonDisabledError) {
-							if (!this.#offNoticed) logger.warn(error.message);
-							this.#offNoticed = true;
+							if (!this.#offNoticed) this.#noticeOff(error.message);
 						} else {
 							logger.debug("text-predict: completion unavailable", { error: String(error) });
 						}
@@ -90,6 +91,12 @@ class TextPredictionClient {
 			this.#backends.set(resolved, backend);
 		}
 		return backend;
+	}
+
+	#noticeOff(reason: string): void {
+		this.#offNoticed = true;
+		if (this.#onUnavailable) this.#onUnavailable(reason);
+		else logger.warn(reason);
 	}
 
 	/** Release this process's lease (the unit lingers for its idle window). */
@@ -223,10 +230,16 @@ async function openPredictUnit(agentDir: string): Promise<PredictSession> {
 
 let sharedClient: TextPredictionClient | undefined;
 
-/** Word-prediction backend for a configured engine, served by the daemon. */
-export function textPredictionBackend(method: WordCompletionEngine): WordPredictionBackend {
+/**
+ * Word-prediction backend for a configured engine, served by the daemon. `onUnavailable` gets the
+ * one-line reason, once per process, when the daemon is turned off (else it goes to the log).
+ */
+export function textPredictionBackend(
+	method: WordCompletionEngine,
+	onUnavailable?: (reason: string) => void,
+): WordPredictionBackend {
 	sharedClient ??= new TextPredictionClient();
-	return sharedClient.backend(method);
+	return sharedClient.backend(method, onUnavailable);
 }
 
 /**

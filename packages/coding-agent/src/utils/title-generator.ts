@@ -211,6 +211,11 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 	return offline ? models.filter(model => model.provider === currentModel?.provider) : models;
 }
 
+/** Whether {@link generateSessionTitle} would title with a local tiny model, which runs in the omp daemon. */
+export function titlesUseLocalModel(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): boolean {
+	return getTitleModels(registry, settings, currentModel)[0]?.api === "local-inference";
+}
+
 /**
  * Receives each title request that ran, with the user-turn text it was sent, for the caller's
  * usage ledger: every attempt a provider billed, and a local model's title, which bills nothing.

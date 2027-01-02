@@ -299,6 +299,7 @@ import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
+import { daemonDisabled, daemonOffMessage } from "../daemon/paths";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
@@ -428,7 +429,7 @@ import {
 	parseCardTitleReply,
 	splitCardTitle,
 } from "../utils/title-card";
-import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
+import { generateSessionTitle, nerdGlyphsActive, titlesUseLocalModel } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { PreciseModeState } from "../precise/state";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
@@ -2381,6 +2382,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#titleDrift: { sessionId: string; prompts: number } | undefined;
 	#titleProviderSessionId: string | undefined;
 	#titleProviderParentSessionId: string | undefined;
+	/** Whether this session already said that its local title model needs the turned-off daemon. */
+	#titlesOffNoticed = false;
 	/** Host hook invoked when a typed user prompt is dropped before dispatch;
 	 *  see {@link setPromptDropped}. */
 	#promptDropped: ((prompt: DroppedPrompt) => void) | undefined;
@@ -21092,6 +21095,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: this.#titleGenerationAbortController.signal;
 		// A capped session sends no further model requests, titles included.
 		if (titleSignal.aborted || costGate.check()) return null;
+		if (daemonDisabled() && titlesUseLocalModel(this.#modelRegistry, this.settings, this.model)) {
+			if (!this.#titlesOffNoticed) {
+				this.#titlesOffNoticed = true;
+				this.emitNotice("warning", daemonOffMessage("Automatic session titles"), "titles");
+			}
+			return null;
+		}
 		// The title request carries user text, so it follows this session's own credential
 		// redaction policy like its conversation requests (see `settingsAwareStreamFn`).
 		const title = await this.#inLogContext(() =>
