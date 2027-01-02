@@ -21,7 +21,7 @@ import {
 	SessionWriteConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { drive, elapse, until } from "../helpers/fake-clock";
+import { drive, elapse, flush, until } from "../helpers/fake-clock";
 import { assistant, type FullDisk, fsError, installFullDisk, nextTurn } from "../helpers/refusing-session-stores";
 
 const HELD_OPEN = "Holding a session transcript a refused close could not save";
@@ -633,8 +633,11 @@ describe("a live session the store refused says how it stands", () => {
 		const [status, ...again] = named();
 		expect(again).toEqual([]);
 		expect(status).toMatchObject({ reason: "store-full", sessionId: manager.getSessionId() });
-		// A store-full refusal is an outage, and the session is not sealed: both send it again.
-		expect(String(status?.action)).toContain("when a write to this store lands or the session writes again");
+		// A store-full refusal is an outage, and the session is not sealed: a landed write, its own next write and the
+		// store queue's timer each send it again.
+		expect(String(status?.action)).toContain(
+			"when a write to this store lands, when the session writes again, or when the timer that sends one waiting session of this store each minute takes it",
+		);
 		expect(Number(status?.unconfirmedEntries)).toBeGreaterThanOrEqual(1);
 		expect(Number(status?.refusals)).toBeGreaterThanOrEqual(1);
 		expect(Number(status?.unsentMs)).toBeGreaterThanOrEqual(61_234);
@@ -754,6 +757,140 @@ describe("a live session the store refused says how it stands", () => {
 		manager.releaseRetainedEntries();
 		expect(logged(warn, DROPPED_UNSAVED)).toEqual([]);
 		expect(logged(warn, LANDED)).toEqual([]);
+	});
+});
+
+describe("the store queue's timer sends a live session the store refused", () => {
+	/** The refusal a live session met after its wait for the lease ended: a claim that lapsed past its retry deadline. */
+	const lapsedClaim = () =>
+		new SessionLeaseFenceTimeoutError(
+			"/elsewhere/session.jsonl",
+			"01a2af92-41ce-7bcc-a362-83deb52fb9f6",
+			new Error("the claim lapsed before its lease check was answered"),
+			performance.now() - 1,
+		);
+
+	/**
+	 * Live sessions `names` on the file store, each with one stored answer, then one answer the store refused as a
+	 * lapsed claim, and none writes again. The disk refuses every session's writes while `disk.full` is set.
+	 */
+	async function waitingSessions(dir: TempDir, names: string[]) {
+		const disk = installFullDisk(target => target.startsWith(dir.join("timed")), false);
+		disk.error = lapsedClaim;
+		// The store refuses the writes alone, each of which `disk.attempts` records, and not the directories.
+		disk.dirs = false;
+		const sessions: Array<{
+			name: string;
+			manager: SessionManager;
+			storage: FileSessionStorage;
+			sessionDir: string;
+			file: string;
+		}> = [];
+		for (const name of names) {
+			const sessionDir = dir.join(`timed-${name}`);
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir.path(), sessionDir, storage, { suppressBreadcrumb: true });
+			manager.appendMessage(assistant(`${name}: first answer`));
+			await manager.ensureOnDisk();
+			await manager.flush();
+			sessions.push({ name, manager, storage, sessionDir, file: manager.getSessionFile() as string });
+		}
+		disk.full = true;
+		for (const { name, manager } of sessions) {
+			manager.appendMessage(assistant(`${name}: refused answer`));
+			await manager.flush().catch(() => undefined);
+		}
+		const stored = (name: string) => {
+			const session = sessions.find(item => item.name === name)!;
+			return fs.readFileSync(session.file, "utf8").includes(`${name}: refused answer`);
+		};
+		return { sessions, disk, stored };
+	}
+
+	it("sends one on its tick when nothing else writes, and that landing sends the others", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, and unlike every other row's period: the process has one report timer.
+		SessionManager.unsentEntriesReportMs = 62_111;
+		const dir = tempDir();
+		spyOn(logger, "warn").mockImplementation(() => {});
+		using error = spyOn(logger, "error").mockImplementation(() => {});
+		const { sessions, disk, stored } = await drive(waitingSessions(dir, ["a", "b", "c"]));
+		const files = sessions.map(session => session.file);
+		const refusals = logged(error, PERSISTENCE_ERROR).filter(item => files.includes(String(item.sessionFile)));
+		expect(refusals.map(item => item.reason)).toEqual([
+			"lock-wait-or-lapsed-claim",
+			"lock-wait-or-lapsed-claim",
+			"lock-wait-or-lapsed-claim",
+		]);
+		expect(sessions.some(({ name }) => stored(name))).toBe(false);
+
+		// The store takes writes again, and nothing else writes to it: no landed write and no own write wakes them.
+		disk.full = false;
+		await elapse(62_111);
+		// Under a frozen clock no wait can be bounded by time: without the timer's send this fails on the runner's timeout.
+		await drive(until(() => ["a", "b", "c"].every(stored), "the timer's send and the sends its landing starts"));
+		for (const { manager } of sessions) manager.releaseRetainedEntries();
+	});
+
+	it("while the store keeps refusing, tries one waiting session a tick, each in turn, and loses none", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, and unlike every other row's period (see the first row).
+		SessionManager.unsentEntriesReportMs = 62_222;
+		const dir = tempDir();
+		spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		const { sessions, disk, stored } = await drive(waitingSessions(dir, ["a", "b", "c"]));
+		const triedOn = (from: number) =>
+			new Set(
+				disk.attempts
+					.slice(from)
+					.map(target => sessions.find(session => target.startsWith(session.sessionDir))?.name)
+					.filter(name => name !== undefined),
+			);
+		const tried: string[][] = [];
+		for (let tick = 0; tick < 4; tick++) {
+			const from = disk.attempts.length;
+			await elapse(62_222);
+			// Under a frozen clock no wait can be bounded by time: a tick that tries none fails on the runner's timeout.
+			await drive(until(() => triedOn(from).size > 0, "this tick's try"));
+			await flush(200);
+			tried.push([...triedOn(from)]);
+		}
+		// One session a tick, and each goes to the back of the queue after its try, so the next tick takes another.
+		expect(tried).toEqual([["a"], ["b"], ["c"], ["a"]]);
+		expect(sessions.some(({ name }) => stored(name))).toBe(false);
+
+		// Every refused entry stayed in memory: once the store takes writes, a tick and the landings it starts store all.
+		disk.full = false;
+		await elapse(62_222);
+		await drive(until(() => ["a", "b", "c"].every(stored), "the sends after the store took writes again"));
+		for (const { manager } of sessions) manager.releaseRetainedEntries();
+	});
+
+	it("sends no session whose lease another process took and no sealed one, and still sends the others", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, and unlike every other row's period (see the first row).
+		SessionManager.unsentEntriesReportMs = 62_333;
+		const dir = tempDir();
+		spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		const { sessions, disk, stored } = await drive(waitingSessions(dir, ["lost", "sealed", "open"]));
+		const [lost, sealed] = sessions;
+		// Another process took the lost session's lease: its store says so, as a SQL store's claim does.
+		Object.assign(lost!.storage, { sessionClaimLost: () => true });
+		sealed!.manager.seal();
+		disk.full = false;
+		const from = disk.attempts.length;
+		await elapse(62_333);
+		await drive(until(() => stored("open"), "the open session's send"));
+		await elapse(62_333);
+		await flush(200);
+		const tried = disk.attempts.slice(from);
+		expect(tried.filter(target => target.startsWith(lost!.sessionDir))).toEqual([]);
+		expect(tried.filter(target => target.startsWith(sealed!.sessionDir))).toEqual([]);
+		expect(stored("lost")).toBe(false);
+		expect(stored("sealed")).toBe(false);
+		for (const { manager } of sessions) manager.releaseRetainedEntries();
 	});
 });
 
