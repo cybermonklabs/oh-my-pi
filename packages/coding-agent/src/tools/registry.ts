@@ -292,6 +292,12 @@ export interface ToolSession {
 	 */
 	effectiveExtensionRoots?: () => EffectiveExtensionRoots;
 	/**
+	 * The same roots for a reader that runs on every turn (the task tool's roster key): without a new read where the
+	 * provider is main's and was read before, since a worker's read of it waits on main's loop
+	 * (`AgentSession.turnExtensionRoots`). Falls back to {@link effectiveExtensionRoots}. Never forwarded to a subagent.
+	 */
+	turnExtensionRoots?: () => EffectiveExtensionRoots;
+	/**
 	 * Pre-discovered custom-tool source paths from `.omp/tools/`, `.claude/tools/`,
 	 * plugins, etc. Forwarded to subagents so they skip the FS scan but still
 	 * re-bind tools to their own session-scoped `CustomToolAPI`.
