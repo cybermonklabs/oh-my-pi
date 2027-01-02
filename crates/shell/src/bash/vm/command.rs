@@ -2474,7 +2474,6 @@ fn zsh_prefix_scan(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> PrefixEnd {
 		}
 		let id = match word.as_slice() {
 			b"-" => None,
-			b"noglob" if !zsh_noglob_disabled(cx, vp) => None,
 			_ => {
 				let rctx = ResolveCtx { has_slash: names_path(k, word), via: Via::Builtin };
 				match resolve(k, cx, vp, word, mode, rctx) {
