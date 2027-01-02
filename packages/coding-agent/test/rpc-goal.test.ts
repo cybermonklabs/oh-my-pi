@@ -115,6 +115,28 @@ describe("RPC goal command", () => {
 		return messages.filter(message => message.role === "custom" && message.customType === "goal-continuation").length;
 	}
 
+	/** Run `text` as input an extension relays (`pi.sendUserInput`), and read what `sendUserInput` answered. */
+	async function sendRelayed(
+		rpc: RpcClient,
+		text: string,
+	): Promise<{ handled?: string; error?: string; output?: string }> {
+		await rpc.promptAndWait(`/goaltest-send ${text}`);
+		return await Bun.file(path.join(directory!, "goaltest-send.json")).json();
+	}
+
+	/** Every user message with the tag of the input it came from. */
+	async function taggedUserInputs(rpc: RpcClient): Promise<{ text: string; tag?: string }[]> {
+		return (await rpc.getMessages())
+			.filter(message => message.role === "user")
+			.map(({ content, tag }) => ({
+				text:
+					typeof content === "string"
+						? content
+						: content.map(block => (block.type === "text" ? block.text : "")).join(""),
+				tag,
+			}));
+	}
+
 	/** Records every prompt_result by id; `statusOf` resolves once that prompt's result has arrived. */
 	function watchPromptResults(rpc: RpcClient) {
 		const results = new Map<string, string>();
@@ -629,6 +651,75 @@ describe("RPC goal command", () => {
 		expect(state.goal).toBeNull();
 		expect(state.messageCount).toBe(0);
 		expect(toolsOf(state)).not.toContain("goal");
+	}, 30_000);
+
+	test("a relayed /goal <objective> creates the goal and runs its objective once", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(await sendRelayed(rpc, "/goal sort the colors")).toMatchObject({ handled: "prompt" });
+		const state = await rpc.getState();
+		expect(state.goal?.goal).toMatchObject({ objective: "sort the colors", status: "active" });
+		expect(toolsOf(state)).toContain("goal");
+		await rpc.waitForSettled(10_000);
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "sort the colors", tag: "goaltest-input" }]);
+		expect(await continuationCount(rpc)).toBe(0);
+		await rpc.promptAndWait("/goal drop");
+		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
+	}, 30_000);
+
+	test("relayed /goal subcommands report and manage the goal without starting a turn", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendRelayed(rpc, "/goal show")).toMatchObject({
+			handled: "command",
+			output: expect.stringMatching(/no goal/i),
+		});
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+
+		expect(await sendRelayed(rpc, "/goal sort the colors")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect(await sendRelayed(rpc, "/goal show")).toMatchObject({
+			handled: "command",
+			output: expect.stringContaining("sort the colors"),
+		});
+		expect(await sendRelayed(rpc, "/goal budget 5000")).toMatchObject({ handled: "command" });
+		expect((await rpc.goal("get")).goal).toMatchObject({ tokenBudget: 5000 });
+		expect(await sendRelayed(rpc, "/goal pause")).toMatchObject({ handled: "command" });
+		expect((await rpc.goal("get")).goal?.status).toBe("paused");
+		expect(await sendRelayed(rpc, "/goal group the shapes")).toEqual({
+			handled: "command",
+			output: "Resume the current goal first, or drop it before setting a new objective.",
+		});
+		expect(await sendRelayed(rpc, "/goal resume")).toMatchObject({ handled: "command" });
+		expect((await rpc.goal("get")).goal?.status).toBe("active");
+		expect(await sendRelayed(rpc, "/goal set group the shapes")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "group the shapes", status: "active" });
+		expect(await sendRelayed(rpc, "/goal drop")).toMatchObject({ handled: "command" });
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		expect((await taggedUserInputs(rpc)).map(input => input.text)).toEqual(["sort the colors", "group the shapes"]);
+	}, 30_000);
+
+	test("a relayed /guided-goal sends the interview kickoff and exposes the goal tool", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendRelayed(rpc, "/guided-goal tighten tests")).toMatchObject({ handled: "prompt" });
+		const state = await rpc.getState();
+		expect(state.goal).toBeNull();
+		expect(toolsOf(state)).toContain("goal");
+		const [kickoff] = await userTexts(rpc);
+		expect(kickoff).toContain("tighten tests");
+	}, 30_000);
+
+	test("with rpc continuation opted in, a relayed /goal runs its objective before any continuation", async () => {
+		const rpc = await start({ continuation: true });
+		expect(await sendRelayed(rpc, "/goal finish the task")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect((await rpc.getState()).goal).toBeNull();
+		const turns = (await rpc.getMessages()).filter(
+			message =>
+				message.role === "user" || (message.role === "custom" && message.customType === "goal-continuation"),
+		);
+		expect(turns.map(message => message.role)).toEqual(["user", "custom"]);
+		expect(await taggedUserInputs(rpc)).toEqual([{ text: "finish the task", tag: "goaltest-input" }]);
 	}, 30_000);
 
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {

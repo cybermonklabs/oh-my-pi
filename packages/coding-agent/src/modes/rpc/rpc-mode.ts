@@ -2325,6 +2325,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 		setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 		live: liveBridge,
+		...goalController.slashCommandHooks(),
 		notifyTitleChanged: async () => {
 			output({
 				type: "session_info_update",

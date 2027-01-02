@@ -309,4 +309,48 @@ describe("goal runtime", () => {
 			expect(h.getState()?.goal).toMatchObject({ objective: "Existing", tokenBudget: 100 });
 		}
 	});
+
+	it("reports each goal change to its caller once it is written, before the goal_updated handlers run", async () => {
+		for (const [label, mutate] of [
+			[
+				"createGoal",
+				(runtime: GoalRuntime, onCommitted: () => void) => runtime.createGoal({ objective: "First", onCommitted }),
+			],
+			[
+				"replaceGoal",
+				(runtime: GoalRuntime, onCommitted: () => void) =>
+					runtime.replaceGoal({ objective: "Second", onCommitted }),
+			],
+			["pauseGoal", (runtime: GoalRuntime, onCommitted: () => void) => runtime.pauseGoal({ onCommitted })],
+			["dropGoal", (runtime: GoalRuntime, onCommitted: () => void) => runtime.dropGoal({ onCommitted })],
+			[
+				"onBudgetMutated",
+				(runtime: GoalRuntime, onCommitted: () => void) => runtime.onBudgetMutated(500, { onCommitted }),
+			],
+		] as const) {
+			const h = createHarness(label === "createGoal" ? undefined : goalState({ objective: "Existing" }));
+			// What the caller saw of the session when its report arrived.
+			let reported: { objective?: string; events: number } | undefined;
+			await mutate(h.runtime, () => {
+				reported = { objective: h.getState()?.goal.objective, events: h.events.length };
+			});
+			expect([label, reported?.events]).toEqual([label, 0]);
+			const expected = label === "createGoal" ? "First" : label === "replaceGoal" ? "Second" : "Existing";
+			expect([label, reported?.objective]).toEqual([label, expected]);
+		}
+		const dropped = createHarness(goalState({ objective: "Existing" }));
+		await dropped.runtime.dropGoal({ onCommitted: () => {} });
+		expect(dropped.getState()).toBeUndefined();
+	});
+
+	it("resumeGoal reports its commit to the caller", async () => {
+		const h = createHarness(goalState({ status: "paused" }, false));
+		let reportedStatus: string | undefined;
+		await h.runtime.resumeGoal({
+			onCommitted: () => {
+				reportedStatus = h.getState()?.goal.status;
+			},
+		});
+		expect(reportedStatus).toBe("active");
+	});
 });

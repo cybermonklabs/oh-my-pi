@@ -1477,6 +1477,8 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly queue: WithdrawnQueuedInput["queue"];
 	readonly controller: AbortController;
 	withdrawn: boolean;
+	/** The input's effect is committed: a withdrawal of its tag reports it as taken. */
+	taken?: boolean;
 	requiresCompetingRun?: boolean;
 }
 
@@ -19943,6 +19945,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				admission.requiresCompetingRun = false;
 				this.#queuedInputAdmissions.add(admission);
 			},
+			markTaken: () => {
+				admission.taken = true;
+				admission.track();
+			},
 			trackSkillRead: () => {
 				admission.requiresCompetingRun = true;
 				this.#queuedInputAdmissions.add(admission);
@@ -20080,6 +20086,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let withdrawnAdmissions: ActiveQueuedInputAdmission[] | undefined;
 		for (const admission of this.#queuedInputAdmissions) {
 			if (!wanted.has(admission.tag) || (admission.requiresCompetingRun && !this.hasRunInProgress)) continue;
+			if (admission.taken) {
+				taken.add(admission.tag);
+				continue;
+			}
 			admission.withdrawn = true;
 			admission.finish();
 			(withdrawnAdmissions ??= []).push(admission);

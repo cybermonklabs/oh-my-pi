@@ -629,6 +629,11 @@ export interface QueuedInputAdmission {
 	readonly signal: AbortSignal;
 	/** Make this input withdrawable once it is preparing for a queue. */
 	track(): void;
+	/**
+	 * Report this input as taken until its message is queued: its effect is committed (a `/goal` that changed the
+	 * goal), so a withdrawal of its tag before then must not drop the message. A queued message withdraws as usual.
+	 */
+	markTaken(): void;
 	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
 	trackSkillRead(): () => void;
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */

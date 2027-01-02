@@ -21,7 +21,7 @@ import {
 	parseGoalSubcommand,
 } from "../../slash-commands/helpers/goal";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
-import type { GoalCommandResult } from "../../slash-commands/types";
+import type { GoalCommandOptions, GoalCommandResult, SlashCommandHost } from "../../slash-commands/types";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
@@ -43,6 +43,8 @@ export interface RpcGoalResult {
 interface GoalCommandScope {
 	transcript: string;
 	abortGeneration: number;
+	/** How the host that received the command reports its own scope, for input it read before the controller saw it. */
+	command?: GoalCommandOptions;
 }
 
 const SESSION_CHANGED = "The session changed while the goal was being updated.";
@@ -149,6 +151,19 @@ export class RpcGoalController {
 		this.#suppressContinuation = true;
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
+	}
+
+	/**
+	 * The goal members of the host's {@link SlashCommandHost}, which runs `/goal` and `/guided-goal` relayed through
+	 * extension `sendUserInput`. Relayed input always carries a streamingBehavior, so a first-turn prompt can queue.
+	 * @returns `runGoalCommand`, `startGuidedGoal` and `goalAbortGeneration` bound to this controller
+	 */
+	slashCommandHooks(): Required<Pick<SlashCommandHost, "runGoalCommand" | "startGuidedGoal" | "goalAbortGeneration">> {
+		return {
+			runGoalCommand: (args, options) => this.runCommand(args, { queued: true, ...options }),
+			startGuidedGoal: (initial, options) => this.startGuided(initial, { queued: true, ...options }),
+			goalAbortGeneration: () => this.#hostAbortGeneration,
+		};
 	}
 
 	get #state(): RpcGoalResult {
@@ -260,16 +275,14 @@ export class RpcGoalController {
 	 * Creating or replacing returns the objective as the prompt of the goal's first turn, so the host
 	 * submits it once and the continuation driver takes over from that turn's end.
 	 * @param args raw text after `/goal`
-	 * @param options `queued`: the host prompt can queue behind a running turn (it has a streamingBehavior);
-	 *   `onFirstTurnReserved`: receives the release of the hold on continuation that a returned first-turn
-	 *   prompt takes, for the host to call once that prompt is admitted, fails or is never sent
+	 * @param options how the host that received the command reports its own scope; `queued`: the host prompt can
+	 *   queue behind a running turn (it has a streamingBehavior); `onFirstTurnReserved`: receives the release of the
+	 *   hold on continuation that a returned first-turn prompt takes, for the host to call once that prompt is
+	 *   admitted, fails or is never sent
 	 * @returns a status line and/or the first turn's prompt; refusals throw
 	 */
-	async runCommand(
-		args: string,
-		options?: { queued?: boolean; onFirstTurnReserved?: (release: () => void) => void },
-	): Promise<GoalCommandResult> {
-		const scope = this.#openScope();
+	async runCommand(args: string, options?: GoalCommandOptions): Promise<GoalCommandResult> {
+		const scope = this.#openScope(options);
 		await this.settled();
 		// An abort or session change while an earlier goal exit finished supersedes the command before it changes anything.
 		this.#assertInScope(scope);
@@ -326,11 +339,12 @@ export class RpcGoalController {
 	 * Prepare the `/guided-goal` interview: expose the goal tool so the agent can end it with
 	 * `goal create`. Exit or reconcile removes the tool again when goal mode added it.
 	 * @param initial the user's rough objective, possibly empty
-	 * @param options `queued`: the host prompt can queue behind a running turn (it has a streamingBehavior)
+	 * @param options how the host that received the command reports its own scope; `queued`: the host prompt can
+	 *   queue behind a running turn (it has a streamingBehavior)
 	 * @returns the interview kickoff prompt for the host to submit
 	 */
-	async startGuided(initial: string, options?: { queued?: boolean }): Promise<string> {
-		const scope = this.#openScope();
+	async startGuided(initial: string, options?: GoalCommandOptions): Promise<string> {
+		const scope = this.#openScope(options);
 		await this.settled();
 		this.#assertInScope(scope);
 		this.#assertCanEnter();
@@ -356,10 +370,16 @@ export class RpcGoalController {
 
 	/**
 	 * Record where a goal command starts, before its first await.
+	 * @param command how the host that received the command reports its own scope; its `abortGeneration` is the
+	 *   count the host read when the command arrived, which can predate this call
 	 * @returns the scope to check after each await
 	 */
-	#openScope(): GoalCommandScope {
-		return { transcript: this.#session.sessionManager.getSessionId(), abortGeneration: this.#hostAbortGeneration };
+	#openScope(command?: GoalCommandOptions): GoalCommandScope {
+		return {
+			transcript: this.#session.sessionManager.getSessionId(),
+			abortGeneration: command?.abortGeneration ?? this.#hostAbortGeneration,
+			command,
+		};
 	}
 
 	/**
@@ -387,12 +407,25 @@ export class RpcGoalController {
 	}
 
 	/**
-	 * Throw when a session change or host abort superseded the command.
+	 * Throw when a session change or host abort superseded the command, or when the host no longer owns its input.
 	 * @param scope where the command started
 	 */
 	#assertInScope(scope: GoalCommandScope): void {
 		this.#assertSameTranscript(scope);
 		if (this.#aborted(scope)) throw new Error("The goal command was aborted.");
+		scope.command?.assertCurrent?.();
+	}
+
+	/**
+	 * What the runtime checks and reports around a goal write made for `scope`.
+	 * @param scope where the command started
+	 * @returns `assertCurrent` for the transcript bound to the write, and the host's commit report
+	 */
+	#mutationOptions(scope: GoalCommandScope): { assertCurrent: () => void; onCommitted?: () => void } {
+		return {
+			assertCurrent: () => this.#assertSameTranscript(scope),
+			onCommitted: scope.command?.onGoalCommitted,
+		};
 	}
 
 	/**
@@ -452,7 +485,7 @@ export class RpcGoalController {
 
 	/** Create a goal whose first turn the host submits; no continuation is scheduled ahead of it. */
 	async #startFromCommand(objective: string, scope: GoalCommandScope): Promise<GoalCommandResult> {
-		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective }), {
+		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, ...this.#mutationOptions(scope) }), {
 			scope,
 			scheduleContinuation: false,
 		});
@@ -465,10 +498,7 @@ export class RpcGoalController {
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
 		// The runtime installs the new goal state itself.
-		await this.#session.goalRuntime.replaceGoal({
-			objective,
-			assertCurrent: () => this.#assertSameTranscript(scope),
-		});
+		await this.#session.goalRuntime.replaceGoal({ objective, ...this.#mutationOptions(scope) });
 		// The objective belongs to the transcript it replaced the goal in.
 		this.#assertSameTranscript(scope);
 		// A host abort paused the goal and stopped continuation: leave both as the abort left them.
@@ -489,9 +519,7 @@ export class RpcGoalController {
 		if (!raw) throw new Error("Usage: /goal budget <N|off>");
 		const budget = parseGoalBudget(raw);
 		if (typeof budget === "object") throw new Error(budget.error);
-		await this.#session.goalRuntime.onBudgetMutated(budget, {
-			assertCurrent: () => this.#assertSameTranscript(scope),
-		});
+		await this.#session.goalRuntime.onBudgetMutated(budget, this.#mutationOptions(scope));
 		// A host abort stopped continuation (only host action re-arms it); a session change left the transcript.
 		if (!this.#transcriptChanged(scope) && !this.#aborted(scope)) {
 			this.#resetContinuation();
@@ -506,7 +534,7 @@ export class RpcGoalController {
 	 * @returns nothing
 	 */
 	async #pause(scope = this.#openScope()): Promise<void> {
-		await this.#session.goalRuntime.pauseGoal({ assertCurrent: () => this.#assertSameTranscript(scope) });
+		await this.#session.goalRuntime.pauseGoal(this.#mutationOptions(scope));
 		// Queued like drop and completion, so a session change waits for it; a branch that already landed owns its
 		// own goal tool and continuation.
 		this.#queueExit(async () => {
@@ -522,7 +550,7 @@ export class RpcGoalController {
 	 * @returns nothing
 	 */
 	async #drop(scope = this.#openScope()): Promise<void> {
-		await this.#session.goalRuntime.dropGoal({ assertCurrent: () => this.#assertSameTranscript(scope) });
+		await this.#session.goalRuntime.dropGoal(this.#mutationOptions(scope));
 		await this.#exitTask;
 	}
 
@@ -560,10 +588,7 @@ export class RpcGoalController {
 		const current = this.#session.getGoalModeState();
 		if (current?.enabled) return this.#state;
 		if (current?.goal.status !== "paused") throw new Error("No paused goal to resume.");
-		await this.#enter(
-			() => this.#session.goalRuntime.resumeGoal({ assertCurrent: () => this.#assertSameTranscript(scope) }),
-			{ scope },
-		);
+		await this.#enter(() => this.#session.goalRuntime.resumeGoal(this.#mutationOptions(scope)), { scope });
 		return this.#state;
 	}
 

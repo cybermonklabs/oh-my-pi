@@ -119,15 +119,33 @@ export interface SlashCommandRuntime {
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
 	runLoopCommand?: (args: string) => LoopCommandResult;
 	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */
-	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
+	runGoalCommand?: (args: string, options?: GoalCommandOptions) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
-	startGuidedGoal?: (initial: string) => Promise<string>;
+	startGuidedGoal?: (initial: string, options?: GoalCommandOptions) => Promise<string>;
+	/**
+	 * How many times the host has aborted. Input that extension `input` handlers held passes back the count read
+	 * before they ran, so an abort while they held it refuses the goal command instead of running it.
+	 */
+	goalAbortGeneration?: () => number;
 	/** The host's live voice call; absent where the host runs none (ACP, print mode, subagents). */
 	live?: SlashCommandLiveHost;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
 export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
+/** How a host runs `/goal` or `/guided-goal` for input that reached it before the controller saw it. */
+export interface GoalCommandOptions {
+	/** The host prompt carries a streamingBehavior, so it can queue behind a running turn. */
+	queued?: boolean;
+	/** {@link SlashCommandRuntime.goalAbortGeneration} when the host received the command. Default: when it runs. */
+	abortGeneration?: number;
+	/** Throws when the host no longer owns the input: checked before each goal write. */
+	assertCurrent?: () => void;
+	/** Called once the goal change is committed, before its notifications, so the host can stop withdrawing it. */
+	onGoalCommitted?: () => void;
+	/** Hands the host the release of the hold a returned first-turn prompt takes on goal continuation. */
+	onFirstTurnReserved?: (release: () => void) => void;
+}
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };
 /** The host's live voice call as `/live status` reports it. */
@@ -170,6 +188,9 @@ export type SlashCommandHost = Pick<
 	| "mcpManager"
 	| "reconnectMcpServer"
 	| "live"
+	| "runGoalCommand"
+	| "startGuidedGoal"
+	| "goalAbortGeneration"
 >;
 
 /**
