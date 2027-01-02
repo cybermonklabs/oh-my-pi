@@ -4307,7 +4307,7 @@ pub(crate) fn recovered_body(
 	let (id, _) = recovered(k, vp, cx, refused, mode, sticky, source)?;
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
 	match super::frames::load_unit(&k.engine, cx.store, id, observed) {
-		Ok(unit) => Ok(Some(unit)),
+		Ok(_) => Ok(None),
 		Err(crate::bash::RestoreError::Store(err)) => Err(err),
 		Err(_) => Ok(None),
 	}
