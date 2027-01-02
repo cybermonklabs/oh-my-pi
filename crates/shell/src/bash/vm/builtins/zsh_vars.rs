@@ -256,7 +256,6 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 			if !errflag {
 				ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
 			}
-			errflag = true;
 			returnval = 1;
 			continue;
 		}
