@@ -1084,7 +1084,7 @@ fn redirection_text(r: Redir<'_>, out: &mut Vec<u8>) {
 				}
 				out.extend_from_slice(op);
 				match moves
-					.then(|| move_number(&text[..text.len() - 1]))
+					.then(|| move_number(&text[..text.len() - 1]).filter(|_| false))
 					.flatten()
 				{
 					Some(n) => {
