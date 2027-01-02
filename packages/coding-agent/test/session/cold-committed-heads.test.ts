@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { buildSessionData } from "@oh-my-pi/pi-coding-agent/export/html";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import {
 	COMMITTED_HEAD_CUSTOM_TYPE,
@@ -154,5 +155,24 @@ describe("committed heads before the cut", () => {
 		const resumed = await open(file);
 		cleanups.push(() => resumed.close());
 		expectHeads(resumed);
+	});
+
+	// The export clears each head's data; reading a cold head's record only to drop it costs a parse each, and an
+	// unreadable record would make the export fail.
+	it("are exported with their data cleared, without reading a cold record", async () => {
+		using dir = TempDir.createSync("@omp-cold-heads-");
+		const session = longSession(8);
+		const manager = await open(await writeSession(dir.path(), session.entries));
+		cleanups.push(() => manager.close());
+		manager.buildSessionContext();
+		expect(heads(manager).filter(entry => isColdEntry(entry))).toHaveLength(8);
+		const reads = manager.coldStoreStats().materializations;
+		const exported = buildSessionData(manager).entries.filter(
+			entry => entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE,
+		);
+		expect(manager.coldStoreStats().materializations).toBe(reads);
+		expect(exported.map(entry => [entry.id, entry.parentId, headData(entry)])).toEqual(
+			heads(manager).map(entry => [entry.id, entry.parentId, undefined]),
+		);
 	});
 });

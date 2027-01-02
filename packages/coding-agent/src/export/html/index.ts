@@ -4,7 +4,12 @@ import { buildSessionTraceFromSnapshots } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
-import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } from "../../session/session-entries";
+import {
+	COMMITTED_HEAD_CUSTOM_TYPE,
+	type CustomEntry,
+	type SessionEntry,
+	type SessionHeader,
+} from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
@@ -196,7 +201,8 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 /**
  * `entries` without replay-only state: a `committed-head` entry holds a full system prompt (workspace
  * rules, context files, injected memory) for resuming its transcript, not for a viewer. The entry
- * itself stays, data cleared, so the tree keeps its parent links.
+ * itself stays, data cleared, so the tree keeps its parent links. Its other fields are copied one by
+ * one, without reading `data`: a cold head's `data` reads its record back from the store.
  */
 function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
 	let exported: SessionEntry[] | undefined;
@@ -204,7 +210,11 @@ function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
 		const entry = entries[index]!;
 		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 		exported ??= entries.slice();
-		exported[index] = { ...entry, data: undefined };
+		// The entry's own fields but `data`, so they have the entry's types.
+		const fields = Object.fromEntries(
+			Object.keys(entry).flatMap(key => (key === "data" ? [] : [[key, Reflect.get(entry, key)]])),
+		) as Omit<CustomEntry, "data">;
+		exported[index] = { ...fields, data: undefined };
 	}
 	return exported ?? entries;
 }

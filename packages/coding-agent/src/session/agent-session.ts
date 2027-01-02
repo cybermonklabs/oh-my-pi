@@ -2501,6 +2501,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedHeadMemo:
 		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
 		| undefined;
+	/** Whether a committed head whose record could not be read back was reported ({@link #readPersistedHead}). */
+	#unreadableHeadLogged = false;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
 	/** False until a run of this transcript commits in this process: {@link #lastTurnSystemPromptOverride} is not known. */
@@ -11027,7 +11029,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary" || (appendOnly && entry.type === "compaction")) break;
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
-			const found = persistedHeadOf(entry.data);
+			const found = this.#readPersistedHead(entry);
 			if (found?.modelKey === key) {
 				head = found;
 				break;
@@ -11035,6 +11037,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
 		return head;
+	}
+
+	/**
+	 * The head a `committed-head` entry carries, or undefined when its data is malformed or the record of the cold
+	 * entry cannot be read back (the store file is damaged or gone). An unreadable head counts as absent, so the next
+	 * request builds its head anew, as it does for a transcript without one; only the first such read is reported.
+	 */
+	#readPersistedHead(entry: { readonly id: string; readonly data?: unknown }): PersistedHead | undefined {
+		try {
+			return persistedHeadOf(entry.data);
+		} catch (error) {
+			if (!this.#unreadableHeadLogged) {
+				this.#unreadableHeadLogged = true;
+				logger.warn("A committed head could not be read back; the next request builds its head anew", {
+					entryId: entry.id,
+					error: String(error),
+				});
+			}
+			return undefined;
+		}
 	}
 
 	/**
@@ -11054,7 +11076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				({ provider, model: modelId } = entry.message);
 			} else if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) {
-				[provider, modelId] = persistedHeadOf(entry.data)?.modelKey.split("\u0000") ?? [];
+				[provider, modelId] = this.#readPersistedHead(entry)?.modelKey.split("\u0000") ?? [];
 			}
 			if (provider && modelId && isAppendOnlyModel(this.#modelRegistry.find(provider, modelId))) return true;
 		}
