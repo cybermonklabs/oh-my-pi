@@ -58,6 +58,8 @@ export type ResponsesWebSocketExchange =
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
 			/** The request's `beforeDispatch`, asked again in the step `send` goes out. */
 			hold?: () => void | Promise<void>;
+			/** The last step before `send` goes on the socket, after `hold`; a throw refuses it with nothing sent. */
+			beforeSend?: () => void;
 	  }
 	| { receive: true };
 
@@ -495,6 +497,7 @@ export class ResponsesWebSocketConnection {
 									}
 								}
 							: undefined,
+						exchange.beforeSend,
 					);
 					if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 				});
@@ -587,8 +590,13 @@ export class ResponsesWebSocketConnection {
 	/**
 	 * Hand `frame` to the socket; `onSent` is called synchronously with the sent message once the socket has taken it,
 	 * and then the raw-stream observer. It runs caller code, so it hears of no frame that a refused send kept back.
+	 * `beforeSend` runs as the last step before the socket takes the frame; a throw refuses it with nothing sent.
 	 */
-	sendControl(frame: Record<string, unknown>, onSent?: (payload: string | Uint8Array) => void): void {
+	sendControl(
+		frame: Record<string, unknown>,
+		onSent?: (payload: string | Uint8Array) => void,
+		beforeSend?: () => void,
+	): void {
 		const codec = this.#options.codec;
 		const payload = codec ? codec.encode(frame) : JSON.stringify(frame);
 		const socket = this.#socket;
@@ -597,6 +605,7 @@ export class ResponsesWebSocketConnection {
 				cause: this.#closedError?.cause,
 			});
 		}
+		beforeSend?.();
 		const arrived: (() => void)[] = [];
 		this.#reportsAfterSend = arrived;
 		try {

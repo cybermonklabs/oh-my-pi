@@ -135,7 +135,9 @@ export class SessionSecrets {
 		id: string,
 		value: string,
 		ephemeral: boolean,
+		assertCurrent?: () => void,
 	): Promise<{ id: string; n?: number; placeholder: string }> {
+		assertCurrent?.();
 		if (!this.enabled) throw new Error("Secret protection is disabled");
 		const existing = this.atom(id);
 		const n = ephemeral ? (existing?.n ?? ++this.#ephemeralIndex) : undefined;
@@ -144,10 +146,13 @@ export class SessionSecrets {
 		if (!current?.obfuscates()) {
 			const named = current?.getNamedSecrets().filter(secret => secret.id !== id) ?? [];
 			named.push(entry);
-			this.#obfuscator = await this.#build(named);
+			const built = await this.#build(named);
+			assertCurrent?.();
+			this.#obfuscator = built;
 		} else if (current.getNamedSecrets().length === 0) {
 			await getSecretPlaceholderKey(this.keyDir);
 		}
+		assertCurrent?.();
 		const obfuscator = this.#obfuscator;
 		if (!obfuscator || this.#closed) throw new Error("Secret protection could not be initialized");
 		const placeholder = obfuscator.registerNamedSecret(id, value, entry);
@@ -161,16 +166,23 @@ export class SessionSecrets {
 	}
 
 	/** Resolve an explicit mention against this session first, decrypting just that row on a miss. */
-	async activate(id: string): Promise<Extract<RichTextAtom, { type: "secret" }> | undefined> {
-		if (!this.enabled || !SECRET_ID_RE.test(id)) return undefined;
+	async activate(
+		id: string,
+		isCurrent: () => boolean = () => true,
+	): Promise<Extract<RichTextAtom, { type: "secret" }> | undefined> {
+		if (!isCurrent() || !this.enabled || !SECRET_ID_RE.test(id)) return undefined;
 		const registered = this.atom(id);
 		if (registered) return registered;
 		return this.#serialize(async () => {
+			if (!isCurrent()) return undefined;
 			const existing = this.atom(id);
 			if (existing) return existing;
 			const value = (await this.store).get(id);
-			if (value === undefined) return undefined;
-			await this.#register(id, value, false);
+			if (value === undefined || !isCurrent()) return undefined;
+			await this.#register(id, value, false, () => {
+				if (!isCurrent())
+					throw new DOMException("The session changed while activating a saved secret.", "AbortError");
+			});
 			return this.atom(id);
 		});
 	}

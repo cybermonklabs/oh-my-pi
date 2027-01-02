@@ -136,7 +136,7 @@ describe("AgentSession.switchSession", () => {
 		expect(session.isDisposed).toBe(true);
 	});
 
-	it("restores prompt attribution when a switch hook rebuilds the prompt and then fails", async () => {
+	it("keeps prompt attribution with the prompt when a switch hook rebuilds the prompt and then fails", async () => {
 		const cwd = dir("project");
 		const targetFile = await writeSession(cwd);
 		const source = { id: "rules", kind: "instruction-files" as const, label: "rules", block: 0, start: 0 };
@@ -166,10 +166,14 @@ describe("AgentSession.switchSession", () => {
 			},
 		});
 
+		// The switch commits before its hooks run (INFRA-10348: input sent from a hook belongs to the journal the switch
+		// selected, so the selection settles first). A hook that fails after the commit cannot undo the switch: the
+		// caller hears of the failure, and the prompt and its attribution stay the target's, together.
 		await expect(session.switchSession(targetFile)).rejects.toThrow("target hook failed");
 
-		expect(session.systemPrompt).toEqual(["Test"]);
-		expect(instructionTexts()).toEqual(["Test"]);
+		expect(session.sessionManager.getSessionFile()).toBe(targetFile);
+		expect(session.systemPrompt).toEqual(["target rules"]);
+		expect(instructionTexts()).toEqual(["target rules"]);
 	});
 
 	it("rejects reload when the session-before-switch hook cancels", async () => {

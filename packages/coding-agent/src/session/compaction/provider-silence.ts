@@ -286,18 +286,52 @@ export class ProviderSilence {
 	}
 }
 
-/** Sends one request over the session's side transport, under the limit of the automatic pass it belongs to, if any. */
+/**
+ * Sends one request over the session's side transport, under the limit of the automatic pass it belongs to, if any.
+ * `admitAttempt` is asked where each attempt goes out: after the transport's holds (/pause), and again as its bytes go
+ * out (`beforeWireDispatch`), past the awaits the transport runs between the two (the `PI_REQ_DEBUG` dump, lazy
+ * loads). A throw refuses the attempt and is thrown from here; a refusal where the bytes go out also aborts the
+ * request, as the agent loop's own refusal there does, so the provider does not send it again.
+ */
 export async function completeSideRequest(
 	sideStreamFn: StreamFn,
 	model: Model,
 	context: Context,
 	options: SimpleStreamOptions,
 	silence: ProviderSilence | undefined,
+	admitAttempt?: () => void,
 ): Promise<AssistantMessage> {
-	if (!silence) return (await sideStreamFn(model, context, options)).result();
-	return silence.complete(model, options, async (observed, onEvent) => {
-		const stream = await sideStreamFn(model, context, observed);
-		for await (const event of stream) onEvent(event);
-		return stream.result();
-	});
+	let refusal: AbortController | undefined;
+	if (admitAttempt) {
+		const refused = new AbortController();
+		refusal = refused;
+		const next = options.beforeDispatch;
+		const wire = options.beforeWireDispatch;
+		options = {
+			...options,
+			signal: options.signal ? AbortSignal.any([options.signal, refused.signal]) : refused.signal,
+			beforeDispatch: () => {
+				const held = next?.();
+				return held ? held.then(admitAttempt) : admitAttempt();
+			},
+			beforeWireDispatch: startsModelRequest => {
+				try {
+					admitAttempt();
+				} catch (error) {
+					refused.abort(error);
+					throw error;
+				}
+				wire?.(startsModelRequest);
+			},
+		};
+	}
+	const message = silence
+		? await silence.complete(model, options, async (observed, onEvent) => {
+				const stream = await sideStreamFn(model, context, observed);
+				for await (const event of stream) onEvent(event);
+				return stream.result();
+			})
+		: await (await sideStreamFn(model, context, options)).result();
+	refusal?.signal.throwIfAborted();
+	return message;
 }

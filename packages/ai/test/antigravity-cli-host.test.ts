@@ -1779,3 +1779,44 @@ describe("AgyHost on-disk conversations", () => {
 		}
 	});
 });
+
+for (const branch of [false, true]) {
+	it(`checks input ownership after Antigravity starts its transport (branch: ${branch})`, async () => {
+		const harness = new Harness();
+		let stale = false;
+		let calls = 0;
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: async options => {
+				const transport = await harness.startTransport(options);
+				const prompt = transport.connection.prompt.bind(transport.connection);
+				transport.connection.prompt = (...params) => {
+					calls++;
+					return prompt(...params);
+				};
+				stale = branch;
+				return transport;
+			},
+		});
+		mockImplicitHosts(() => harness.geminiDir, host);
+		try {
+			const result = await streamAntigravityCli(
+				model,
+				{ messages: [user("Read the fixture")] },
+				{
+					apiKey: "test",
+					sessionId: `antigravity-ownership-${String(branch)}`,
+					beforeWireDispatch() {
+						if (stale) throw new DOMException("Selected journal changed", "AbortError");
+					},
+				},
+			).result();
+			expect(harness.transports).toHaveLength(1);
+			expect(calls).toBe(branch ? 0 : 1);
+			if (!branch) expect(result.content).toContainEqual({ type: "text", text: "ok" });
+		} finally {
+			await host.dispose();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+}

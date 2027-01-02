@@ -74,6 +74,8 @@ export interface HandoffGenerationOptions {
 	onAttempt?: (message: AssistantMessage) => void;
 	/** The limit of the automatic pass this handoff is part of; {@link signal} carries its end. */
 	silence?: ProviderSilence;
+	/** Asked where each attempt goes out, after the side transport's holds (/pause); a throw refuses the attempt. */
+	admitAttempt?: () => void;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -112,6 +114,7 @@ interface HandoffRequest {
 	messages: readonly AgentMessage[];
 	onAttempt?: (message: AssistantMessage) => void;
 	silence?: ProviderSilence;
+	admitAttempt?: () => void;
 	journal: CompletionJournal | undefined;
 }
 
@@ -158,6 +161,7 @@ export class SessionHandoff {
 			betweenTurns,
 			onAttempt,
 			silence,
+			admitAttempt,
 		}: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
@@ -178,6 +182,7 @@ export class SessionHandoff {
 				messages: messages ?? [...this.#host.agent.state.messages],
 				onAttempt,
 				silence,
+				admitAttempt,
 				journal,
 			};
 			let handoffText: string;
@@ -255,7 +260,7 @@ export class SessionHandoff {
 	 */
 	async #requestDocument(
 		customInstructions: string | undefined,
-		{ model, signal, cancelSignal, messages, onAttempt, silence, journal }: HandoffRequest,
+		{ model, signal, cancelSignal, messages, onAttempt, silence, admitAttempt, journal }: HandoffRequest,
 		mayUseLive: boolean,
 	): Promise<string> {
 		const cacheSessionId = this.#host.sessionId();
@@ -305,6 +310,7 @@ export class SessionHandoff {
 							requestContext,
 							requestOptions,
 							silence,
+							admitAttempt,
 						);
 						journal?.(message);
 						onAttempt?.(message);

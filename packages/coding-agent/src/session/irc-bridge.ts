@@ -136,6 +136,10 @@ export class IrcBridge {
 		return [...this.#interrupts, ...this.#asides, ...this.#deferredWakes, ...this.#idleWakes];
 	}
 
+	somePending(matches: (message: AgentMessage) => boolean): boolean {
+		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue => queue.some(matches));
+	}
+
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
 		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>

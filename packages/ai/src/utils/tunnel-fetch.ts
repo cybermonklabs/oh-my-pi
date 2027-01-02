@@ -59,10 +59,15 @@ export interface TunnelFetchTarget {
 	 */
 	lane?: string;
 	/**
-	 * Runs as the last step before a request's frames go on the socket, after any wait for the connection, its
-	 * `HELLO` and the encoding. Throwing refuses that attempt with nothing sent.
+	 * Runs with the request's URL as the last step before the request's frames go on the socket, after any wait for
+	 * the connection, its `HELLO` and the encoding. Throwing refuses that attempt with nothing sent.
 	 */
-	beforeSend?: () => void;
+	beforeSend?: (url: URL) => void;
+	/**
+	 * Runs with the request's URL once the request's frames went to the socket; a request the tunnel sends again runs
+	 * it again. Not run for a request that goes to `base`.
+	 */
+	onSent?: (url: URL) => void;
 }
 
 /**
@@ -150,7 +155,8 @@ export function tunnelFetch(
 			// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
 			body: typeof rawBody === "string" ? TEXT_ENCODER.encode(rawBody) : rawBody.slice(),
 			signal: init.signal ?? undefined,
-			beforeSend: target.beforeSend,
+			beforeSend: target.beforeSend ? () => target.beforeSend?.(url) : undefined,
+			onSent: target.onSent ? () => target.onSent?.(url) : undefined,
 		});
 		if (!response) return base(input, init);
 		const bodiless = response.status === 204 || response.status === 205 || response.status === 304;

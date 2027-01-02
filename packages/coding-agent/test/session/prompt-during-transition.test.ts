@@ -448,7 +448,8 @@ describe("input and messages sent while the session is being left", () => {
 			await session.waitForIdle();
 			await manager.flush();
 
-			expect(answers).toEqual([false, false, true, undefined]);
+			// The hooks of a switch run once it has committed (INFRA-10348): a switch undone at its last step runs none.
+			expect(answers).toEqual(action === "switch" ? [false, false, true, undefined] : []);
 			expect(early).toBe(0);
 			const sent = ["HOOK_ASIDE", "HOOK_TURN", "hook prompt", "hook follow-up"];
 			const last = JSON.stringify(mock.calls.slice(calls).at(-1)?.context.messages ?? []);
@@ -463,7 +464,7 @@ describe("input and messages sent while the session is being left", () => {
 				expect(mock.calls).toHaveLength(calls);
 				expect(userTexts(manager)).toEqual(["first"]);
 				expect(notes(manager)).toEqual([]);
-				expect(dropped).toEqual(["hook prompt"]);
+				expect(dropped).toEqual([]);
 			}
 		},
 		30_000,

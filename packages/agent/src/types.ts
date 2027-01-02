@@ -333,6 +333,23 @@ export interface AgentToolCallingOptions {
 	dialect?: Dialect;
 }
 
+/** A submitted input whose first request depends on the selected journal. */
+export interface AgentInputOwnership {
+	readonly dispatched: boolean;
+	readonly selectionPending: Promise<void> | undefined;
+	isCurrent(): boolean;
+	ownsJournal(): boolean;
+	markDispatched(): void;
+	/** Keep a result of replaying this input with the original journal. */
+	bindReplayResult?(message: ToolResultMessage): void;
+}
+
+/** Exact input records behind a provider context, before conversion rewrites their shape. */
+export interface ProviderInputScope {
+	readonly messages: readonly AgentMessage[];
+	isWanted(message: AgentMessage): boolean;
+}
+
 /**
  * Configuration for the agent loop.
  */
@@ -423,7 +440,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Optional transform applied to the final provider context after conversion
 	 * and normalization, but before telemetry capture and provider send.
 	 */
-	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	transformProviderContext?: (
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+		inputs?: ProviderInputScope,
+	) => Context | Promise<Context>;
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
@@ -460,6 +482,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 
 	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
+
+	/** Ownership of the original message, or of the input that opened this run. */
+	getInputOwnership?: (message?: AgentMessage) => AgentInputOwnership | undefined;
+	/** Release reservations attached to originals that cannot be delivered. */
+	discardUnownedInput?: (messages: readonly AgentMessage[]) => void;
+	/** A dequeued input that was explicitly withdrawn from this run. */
+	isInputSuppressed?: (message: AgentMessage) => boolean;
 
 	/**
 	 * Called synchronously when the loop commits `messages` to the event stream: right before the

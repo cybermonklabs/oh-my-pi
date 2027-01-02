@@ -93,6 +93,8 @@ export interface SlashCommandRuntime {
 	 * serialized queue would keep a client from aborting the turn it waits on.
 	 */
 	keepTurnOpenUntilIdle?: () => Promise<void>;
+	/** Tracks the scheduled turn's completion without delaying the command response. */
+	trackScheduledAgentWork?: (completion: Promise<void>) => void;
 	/** Start a command operation without holding the host's prompt response (RPC: its prompt API returns immediately). */
 	runCommandInBackground?: (task: () => Promise<void>) => void;
 	/**

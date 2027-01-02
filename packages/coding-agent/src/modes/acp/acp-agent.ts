@@ -72,7 +72,7 @@ import {
 import { createExtensionAgentActions } from "../../extensibility/extensions/agents-handler";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
-import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
+import { dispatchInputSend, dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -4090,7 +4090,9 @@ export class AcpAgent implements Agent {
 					return held ? Promise.resolve() : task.then(() => {});
 				},
 				sendUserMessage: (content, options) => {
-					const task = extensionRunner.sends.dispatch(() => record.session.sendUserMessage(content, options));
+					const task = dispatchInputSend(record.session, extensionRunner.sends, () =>
+						record.session.sendUserMessage(content, options),
+					);
 					this.#trackExtensionUserMessage(record, task);
 					return task;
 				},

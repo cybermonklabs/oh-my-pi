@@ -1933,6 +1933,20 @@ export function runGitLabDuoWorkflowSocket(
 		return promise;
 	}
 	options.signal?.addEventListener("abort", abort, { once: true });
+	const send = (
+		payload: GitLabDuoWorkflowActionResponse | { startRequest: GitLabDuoWorkflowStartRequest },
+	): boolean => {
+		try {
+			options.signal?.throwIfAborted();
+			options.beforeWireDispatch?.();
+			ws.send(JSON.stringify(payload));
+			return true;
+		} catch (error) {
+			settle("closed", error);
+			close();
+			return false;
+		}
+	};
 
 	const active = state.providerSessionState?.active;
 	const handleSocketResult = (
@@ -2059,10 +2073,8 @@ export function runGitLabDuoWorkflowSocket(
 		// inline flow only ever has one.) DWS matches it by requestID to the awaiting
 		// outbox future and the workflow continues on the same connection.
 		const responses = Array.isArray(resumeResponse) ? resumeResponse : [resumeResponse];
-		for (const response of responses) {
-			ws.send(JSON.stringify(response));
-		}
-		options.onSend?.();
+		// A refused send settles the turn, so the resume reports its send only once every response went out.
+		if (responses.every(send)) options.onSend?.();
 	} else {
 		ws.onopen = () => {
 			traceGitLabDuoWorkflow("websocket.open", {
@@ -2074,9 +2086,8 @@ export function runGitLabDuoWorkflowSocket(
 				mcpTools: startPayload.mcpTools.length,
 				preapprovedTools: startPayload.preapproved_tools.length,
 			});
-			ws.send(JSON.stringify({ startRequest: startPayload }));
 			// Until now the workflow was only set up: the conversation goes out with this request.
-			options.onSend?.();
+			if (send({ startRequest: startPayload })) options.onSend?.();
 		};
 	}
 	resetIdleTimer();

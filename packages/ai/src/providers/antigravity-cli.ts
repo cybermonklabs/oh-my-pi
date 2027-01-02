@@ -90,6 +90,7 @@ async function runStep(
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,
+		beforeWireDispatch: options.beforeWireDispatch,
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	if (options.oneOff) {

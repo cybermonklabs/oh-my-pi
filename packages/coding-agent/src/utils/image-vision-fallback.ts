@@ -12,6 +12,8 @@
  * Without this the provider layer drops the image entirely (NON_VISION_IMAGE_PLACEHOLDER).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { renameSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import * as path from "node:path";
 import {
 	type AgentMessage,
@@ -19,6 +21,7 @@ import {
 	type AgentTelemetry,
 	type AgentTelemetryConfig,
 	instrumentedCompleteSimple,
+	type ProviderInputScope,
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -39,6 +42,7 @@ import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
+import type { InputLifetime } from "../session/input-lifetime";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
@@ -91,6 +95,8 @@ export interface DescribeAttachedImagesDeps {
 	costGate?: CostGateApi;
 	/** The session the images were attached to; each description request is journaled there as `image-describe`. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	/** The exact journal selected when this description work began. */
+	journalLifetime?: Pick<InputLifetime, "isCurrent" | "selectionPending" | "waitForSelection">;
 }
 
 /** Map an image MIME type to a file extension for the saved artifact. */
@@ -119,13 +125,28 @@ function imageFileName(image: ImageContent): string {
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
 }
 
-/** Persist an image under the local root; returns its `local://` URL. */
-async function saveImage(image: ImageContent, localRoot: string): Promise<string> {
-	const fileName = imageFileName(image);
-	const filePath = path.join(localRoot, fileName);
-	// Content-addressed: identical bytes overwrite themselves harmlessly. Bun.write creates parent dirs.
-	await Bun.write(filePath, Buffer.from(image.data, "base64"));
-	return `local://${fileName}`;
+/** Publish only a complete file while some input still owns it. */
+async function publishDescriptionFile(
+	filePath: string,
+	data: Buffer | string,
+	wanted: () => boolean,
+	waitForJournal: () => Promise<void>,
+): Promise<boolean> {
+	await waitForJournal();
+	if (!wanted()) return false;
+	const pending = `${filePath}.${crypto.randomUUID()}.pending`;
+	try {
+		await Bun.write(pending, data);
+		await waitForJournal();
+		if (!wanted()) return false;
+		renameSync(pending, filePath);
+		return true;
+	} finally {
+		await unlink(pending).catch(error => {
+			if (!isEnoent(error))
+				logger.warn("could not remove pending image description file", { error: toError(error).message });
+		});
+	}
 }
 
 function formatImageBlock(localUrl: string, description: string): string {
@@ -177,7 +198,9 @@ async function describeImage(
 	deps: DescribeAttachedImagesDeps,
 	telemetry: AgentTelemetry | undefined,
 	signal: AbortSignal | undefined,
+	wanted: () => boolean,
 ): Promise<string | null> {
+	if (!wanted()) return null;
 	// Usage only: the request carries a fixed instruction and the image, and the description lands in the request
 	// that needed it.
 	const journal = journalCompletion(deps.usageLedger, { purpose: "image-describe", usageOnly: true });
@@ -206,9 +229,14 @@ async function describeImage(
 				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
 				signal,
 				beforeDispatch: agentPauseGate.userPauseHold(signal),
+				beforeWireDispatch: () => {
+					if (!wanted()) throw new DOMException("Image input no longer owns its description.", "AbortError");
+				},
 			},
 			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 		);
+		if (deps.journalLifetime?.selectionPending) await deps.journalLifetime.waitForSelection();
+		if (!wanted()) return null;
 		deps.costGate?.record(response.usage.cost.total);
 		journal?.(response);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
@@ -221,6 +249,7 @@ async function describeImage(
 		const text = extractTextContent(response).trim();
 		return text.length > 0 ? text : null;
 	} catch (err) {
+		if (!wanted()) return null;
 		logger.warn("image attachment description failed", {
 			error: toError(err).message,
 			model: `${visionModel.provider}/${visionModel.id}`,
@@ -243,7 +272,7 @@ interface ImageDescription {
 interface ImageDescriber {
 	/** Whether a vision request can be made now. */
 	canRequest(): boolean;
-	describe(image: ImageContent, signal?: AbortSignal): Promise<ImageDescription>;
+	describe(image: ImageContent, signal?: AbortSignal, hasOwner?: () => boolean): Promise<ImageDescription | undefined>;
 }
 
 async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<ImageDescriber> {
@@ -252,33 +281,55 @@ async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<I
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
 	const canRequest = () => Boolean(visionModel && apiKey) && !deps.costGate?.check();
-	const describe = async (image: ImageContent, signal?: AbortSignal): Promise<ImageDescription> => {
-		const localUrl = await saveImage(image, localRoot);
+	const describe = async (
+		image: ImageContent,
+		signal?: AbortSignal,
+		hasOwner: () => boolean = () => true,
+	): Promise<ImageDescription | undefined> => {
+		const wanted = () => hasOwner() && deps.journalLifetime?.isCurrent() !== false;
+		const waitForJournal = async () => {
+			if (deps.journalLifetime?.selectionPending) await deps.journalLifetime.waitForSelection();
+		};
+		await waitForJournal();
+		if (!wanted()) return;
+		const name = imageFileName(image);
+		const imagePath = path.join(localRoot, name);
+		const localUrl = `local://${name}`;
 		// Kept beside the saved image, so a resumed session does not pay for the description again.
-		const saved = path.join(localRoot, `${imageFileName(image)}.description.md`);
+		const saved = `${imagePath}.description.md`;
+		let existing: string | undefined;
 		try {
-			const description = (await Bun.file(saved).text()).trim();
-			if (description) return { text: formatImageBlock(localUrl, description), outcome: "described" };
+			existing = (await Bun.file(saved).text()).trim() || undefined;
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
-		if (!visionModel || !apiKey) {
+		await waitForJournal();
+		if (!wanted()) return;
+		let result: ImageDescription;
+		let description: string | undefined;
+		if (existing) {
+			result = { text: formatImageBlock(localUrl, existing), outcome: "described" };
+		} else if (!visionModel || !apiKey) {
 			const note =
 				!visionModel && cfgOffline.get(deps.settings)
 					? prompt.render(offlineNoVisionTemplate, { provider: deps.activeModel.provider }).trim()
 					: NO_VISION_MODEL_NOTE;
-			return { text: formatImageBlock(localUrl, note), outcome: "unrequested" };
+			result = { text: formatImageBlock(localUrl, note), outcome: "unrequested" };
+		} else if (deps.costGate?.check()) {
+			result = { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "unrequested" };
+		} else {
+			description = (await describeImage(image, visionModel, deps, telemetry, signal, wanted)) ?? undefined;
+			result = description
+				? { text: formatImageBlock(localUrl, description), outcome: "described" }
+				: { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "failed" };
 		}
-		if (deps.costGate?.check()) {
-			return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "unrequested" };
+		if (!(await publishDescriptionFile(imagePath, Buffer.from(image.data, "base64"), wanted, waitForJournal))) return;
+		if (description) {
+			await publishDescriptionFile(saved, description, wanted, waitForJournal).catch(err =>
+				logger.warn("could not save image description", { error: toError(err).message }),
+			);
 		}
-		const description = await describeImage(image, visionModel, deps, telemetry, signal);
-		if (!description) return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "failed" };
-		// Losing the saved copy only costs a resumed session another request; keep the paid-for description.
-		await Bun.write(saved, description).catch(err =>
-			logger.warn("could not save image description", { error: toError(err).message }),
-		);
-		return { text: formatImageBlock(localUrl, description), outcome: "described" };
+		return result;
 	};
 	return { canRequest, describe };
 }
@@ -298,7 +349,7 @@ export async function describeAttachedImagesForTextModel(
 	return Promise.all(
 		images.map(async (image): Promise<TextContent> => ({
 			type: "text",
-			text: (await describer.describe(image, signal)).text,
+			text: (await describer.describe(image, signal))?.text ?? DESCRIPTION_UNAVAILABLE_NOTE,
 		})),
 	);
 }
@@ -362,6 +413,20 @@ function describableImages(messages: readonly (Message | AgentMessage)[]): Image
 	return images;
 }
 
+/** Track each content-addressed image by its exact original inputs before request shaping. */
+function imageOwners(inputs?: ProviderInputScope): (image: ImageContent) => boolean {
+	const owners = new Map<string, AgentMessage[]>();
+	for (const message of inputs?.messages ?? []) {
+		for (const image of describableImages([message])) {
+			const key = imageFileName(image);
+			const group = owners.get(key);
+			if (group) group.push(message);
+			else owners.set(key, [message]);
+		}
+	}
+	return image => owners.get(imageFileName(image))?.some(message => inputs?.isWanted(message)) ?? true;
+}
+
 interface DescriptionEntry {
 	/** The `<image path>` block of the latest settled attempt; kept while a retry is in flight. */
 	text?: string;
@@ -370,6 +435,8 @@ interface DescriptionEntry {
 	retryAt?: number;
 	/** The attempt in flight, if any. */
 	pending?: Promise<void>;
+	/** Concurrent preparations can keep a shared image alive after one input is withdrawn. */
+	owners?: Set<() => boolean>;
 }
 
 /**
@@ -413,11 +480,19 @@ export class ImageDescriptions {
 	}
 
 	/** Provider-context transform: describes a text-only request's input images. */
-	readonly transform = async (context: Context, model: Model<Api>, signal?: AbortSignal): Promise<Context> => {
+	readonly transform = async (
+		context: Context,
+		model: Model<Api>,
+		signal?: AbortSignal,
+		inputs?: ProviderInputScope,
+	): Promise<Context> => {
 		if (!this.describesFor(model)) return context;
 		const images = describableImages(context.messages);
 		if (images.length === 0) return context;
-		await this.#prepareImages(images, model, signal);
+		const journal = this.#getDeps().journalLifetime;
+		await this.#prepareImages(images, model, signal, imageOwners(inputs));
+		if (journal?.selectionPending) await untilAborted(signal, journal.waitForSelection());
+		if (journal?.isCurrent() === false || signal?.aborted) return context;
 		return { ...context, messages: context.messages.map(message => this.withDescriptions(message, model)) };
 	};
 
@@ -430,11 +505,18 @@ export class ImageDescriptions {
 		messages: readonly (Message | AgentMessage)[],
 		model: Model<Api> | undefined,
 		signal?: AbortSignal,
+		inputs?: ProviderInputScope,
 	): Promise<void> {
-		if (this.describesFor(model)) await this.#prepareImages(describableImages(messages), model, signal);
+		if (this.describesFor(model))
+			await this.#prepareImages(describableImages(messages), model, signal, imageOwners(inputs));
 	}
 
-	async #prepareImages(images: readonly ImageContent[], model: Model<Api>, signal?: AbortSignal): Promise<void> {
+	async #prepareImages(
+		images: readonly ImageContent[],
+		model: Model<Api>,
+		signal: AbortSignal | undefined,
+		hasOwner: (image: ImageContent) => boolean,
+	): Promise<void> {
 		if (images.length === 0) return;
 		const { timeoutMs = IMAGE_DESCRIPTION_TIMEOUT_MS, ...baseDeps } = this.#getDeps();
 		const deps: DescribeAttachedImagesDeps = {
@@ -450,6 +532,7 @@ export class ImageDescriptions {
 			const key = `${localRoot}\0${imageFileName(image)}`;
 			let entry = this.#entries.get(key);
 			if (entry?.pending) {
+				entry.owners?.add(() => hasOwner(image));
 				waits.push(entry.pending);
 				continue;
 			}
@@ -460,6 +543,7 @@ export class ImageDescriptions {
 				entry = {};
 				this.#entries.set(key, entry);
 			}
+			entry.owners = new Set([() => hasOwner(image)]);
 			due.push({ key, image, entry });
 		}
 		if (due.length > 0) {
@@ -520,7 +604,10 @@ export class ImageDescriptions {
 			};
 			await Promise.all(Array.from({ length: Math.min(IMAGE_DESCRIPTION_CONCURRENCY, work.length) }, worker));
 		} finally {
-			for (const item of due) item.entry.pending = undefined;
+			for (const item of due) {
+				item.entry.pending = undefined;
+				item.entry.owners = undefined;
+			}
 		}
 	}
 
@@ -534,7 +621,13 @@ export class ImageDescriptions {
 		try {
 			const describer = await getDescriber();
 			await agentPauseGate.waitOutUserPause();
-			const result = await describer.describe(image, AbortSignal.timeout(timeoutMs));
+			const result = await describer.describe(image, AbortSignal.timeout(timeoutMs), () =>
+				[...(entry.owners ?? [])].some(wanted => wanted()),
+			);
+			if (!result) {
+				if (entry.text === undefined && this.#entries.get(key) === entry) this.#entries.delete(key);
+				return;
+			}
 			entry.text = result.text;
 			entry.outcome = result.outcome;
 			entry.retryAt = result.outcome === "failed" ? Date.now() + FAILED_DESCRIPTION_RETRY_MS : undefined;

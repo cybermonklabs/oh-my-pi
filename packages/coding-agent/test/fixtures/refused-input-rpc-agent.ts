@@ -14,14 +14,18 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
 // Real RPC mode over a stored session with a scripted model and one extension command, `/leave <new|switch|reload>`:
 // it leaves the session and waits for that, as an extension's command may. It notifies the client ("leaving") once the
-// outgoing session is being saved, and the save goes on only when the session has answered one steer and one follow-up.
+// outgoing session is being saved, and the save goes on only when the client writes `release-leave` in the working
+// directory: the leave ends whether or not the input sent meanwhile ever reached the session.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const sessionManager = SessionManager.create(cwd, cwd);
 const runtime = new ExtensionRuntime();
-const answered = Promise.withResolvers<void>();
+const released = async (): Promise<void> => {
+	const signal = Bun.file(path.join(cwd, "release-leave"));
+	while (!(await signal.exists())) await Bun.sleep(5);
+};
 
 const extension = await loadExtensionFromFactory(
 	pi => {
@@ -32,7 +36,7 @@ const extension = await loadExtensionFromFactory(
 					const saveSession = sessionManager[save].bind(sessionManager);
 					sessionManager[save] = async () => {
 						session.emitNotice("info", "leaving");
-						await answered.promise;
+						await released();
 						return saveSession();
 					};
 				}
@@ -58,11 +62,4 @@ const session = new AgentSession({
 	modelRegistry,
 	extensionRunner: new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry),
 });
-let pending = 2;
-const settle = (): void => {
-	if (--pending === 0) answered.resolve();
-};
-const { steer, followUp } = session;
-session.steer = (...args) => steer.apply(session, args).finally(settle);
-session.followUp = (...args) => followUp.apply(session, args).finally(settle);
 await runRpcMode(session);

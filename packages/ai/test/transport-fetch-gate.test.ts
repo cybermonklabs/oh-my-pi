@@ -121,6 +121,50 @@ it.each([
 	expect(steps).toEqual(refuses ? ["hold", "check"] : ["hold", "check", "send"]);
 });
 
+it.each([
+	{ name: "sends once the selection held through the pause", stale: false },
+	{ name: "sends nothing when the selection changed during the pause", stale: true },
+])("checks ownership last, after the hold and beforeHttpAttempt: $name", async ({ stale }) => {
+	const steps: string[] = [];
+	const pause = Promise.withResolvers<void>();
+	const held = Promise.withResolvers<void>();
+	let selected = true;
+	const { model } = transportFixture(`wire-${stale}`, () => {});
+	const send: FetchImpl = async () => {
+		steps.push("send");
+		return new Response("ok");
+	};
+	const once = withTransportFetch(model, {
+		fetch: send,
+		beforeDispatch: () => {
+			steps.push("hold");
+			held.resolve();
+			return pause.promise;
+		},
+		beforeHttpAttempt: () => {
+			steps.push("check");
+		},
+		beforeWireDispatch: () => {
+			steps.push("wire");
+			if (!selected) throw new Error("selection changed");
+		},
+	});
+	// A provider entry point that re-enters another adds the ownership check no second time.
+	const { fetch } = withTransportFetch(model, once);
+	expect(fetch).toBe(once.fetch);
+	const sending = Promise.resolve(fetch!(`${model.baseUrl}/chat/completions`, { method: "POST" })).then(
+		() => "sent",
+		(error: Error) => error.message,
+	);
+	await held.promise;
+	expect(steps).toEqual(["hold"]);
+	selected = !stale;
+	pause.resolve();
+	expect(await sending).toBe(stale ? "selection changed" : "sent");
+	expect(steps).toEqual(stale ? ["hold", "check", "wire"] : ["hold", "check", "wire", "send"]);
+	expect(lastDispatchOrigin(model)).toBe(stale ? undefined : new URL(model.baseUrl).origin);
+});
+
 it("shows a request's wire observer each POST body only once the local fetch took it", async () => {
 	const model = modelFixture({
 		id: "capture-at-dispatch",

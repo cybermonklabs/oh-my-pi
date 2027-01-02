@@ -1118,6 +1118,7 @@ const streamOpenAIResponsesOnce = (
 						const onWireRequest = options?.onWireRequest;
 						return lease.session.events(requestParams, {
 							signal: requestSignal,
+							beforeSend: options?.beforeWireDispatch,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 							onSseEvent: rawSseObserver,

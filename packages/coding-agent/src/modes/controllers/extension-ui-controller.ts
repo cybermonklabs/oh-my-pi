@@ -49,7 +49,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
-import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
+import { dispatchInputSend, dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
@@ -1929,8 +1929,9 @@ export class ExtensionUiController {
 	 * them until the session has its skills. Without a runner nothing holds them.
 	 */
 	#dispatchExtensionSend<T>(send: () => Promise<T>): Promise<T> {
-		const sends = this.ctx.session.extensionRunner?.sends;
-		return sends ? sends.dispatch(send) : send();
+		const { session } = this.ctx;
+		const sends = session.extensionRunner?.sends;
+		return sends ? dispatchInputSend(session, sends, send) : send();
 	}
 
 	#sendExtensionMessage: SendMessageHandler = (message, options) => {

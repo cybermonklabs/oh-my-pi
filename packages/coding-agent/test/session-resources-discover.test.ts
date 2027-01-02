@@ -3,11 +3,13 @@
  * subagent that got its parent's list, and before any turn a handler starts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as discoveryHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ExtensionError } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import * as skillsModule from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
@@ -128,6 +130,25 @@ describe("a session that discovers its own skills", () => {
 		expect(rediscoveries).toHaveBeenCalledTimes(1);
 		expect(skillNames(started)).toContain("startup-skill");
 		expect(started.skills).toBe(skills);
+	});
+
+	it("review core 8: keeps the last round's folders when the session asking for a reload stops being selected during it", async () => {
+		await writeSkill(contributed, "startup-skill", "Contributed at startup.");
+		const stale = path.join(root, "stale");
+		await writeSkill(stale, "stale-skill", "Answered after the selection moved.");
+		const moved = path.join(root, "selection-moved.marker");
+		const started = await start(`pi.on("resources_discover", event => {
+			if (event.reason !== "reload") return { skillPaths: [${JSON.stringify(contributed)}] };
+			fs.writeFileSync(${JSON.stringify(moved)}, "moved");
+			return { skillPaths: [${JSON.stringify(stale)}] };
+		});`);
+		expect(skillNames(started)).toContain("startup-skill");
+
+		await started.refreshSkills({ rediscover: true, isCurrent: () => !existsSync(moved) });
+		// An ordinary rescan reuses the folders of the last round the session kept.
+		await started.refreshSkills();
+		expect(skillNames(started)).toContain("startup-skill");
+		expect(skillNames(started)).not.toContain("stale-skill");
 	});
 });
 
@@ -286,6 +307,33 @@ describe("a subagent with its parent's skills", () => {
 		await writeSkill(contributed, "both-skill", "Edited since.");
 		await started.refreshSkills({ rediscover: true });
 		expect(started.skills[0]?.hide).toBe(false);
+	});
+
+	it("review core 8: keeps its list when the session asking for a reload stops being selected during the merge", async () => {
+		await writeSkill(contributed, "first-skill", "There at startup.");
+		const started = await start(kit.returnsContributed, {
+			config: inherits(inheritedSkill("parent-skill", "claude:user")),
+		});
+		expect(skillNames(started)).toEqual(["first-skill", "parent-skill"]);
+
+		await writeSkill(contributed, "late-skill", "Appears after the selection moved.");
+		let current = true;
+		const load = skillsModule.loadSkillsFromDir;
+		// The selection moves while the merge reads the contributed folder.
+		const reads = vi.spyOn(skillsModule, "loadSkillsFromDir").mockImplementation(async (...args) => {
+			current = false;
+			return load(...args);
+		});
+		try {
+			await started.refreshSkills({ rediscover: true, isCurrent: () => current });
+		} finally {
+			reads.mockRestore();
+		}
+		// The merge read the folder, so the selection moved during it.
+		expect({ current, skills: skillNames(started) }).toEqual({
+			current: false,
+			skills: ["first-skill", "parent-skill"],
+		});
 	});
 });
 

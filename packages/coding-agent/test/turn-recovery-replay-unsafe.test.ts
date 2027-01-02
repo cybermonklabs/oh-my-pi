@@ -200,7 +200,9 @@ function continuationHost(message: AssistantMessage, options: HostOptions = {}, 
 	const messages: AgentMessage[] = [message];
 	const continues: string[] = [];
 	const host = createHost(current, { ...options, messages });
-	host.scheduleAgentContinue = opts => continues.push(opts.source);
+	host.scheduleAgentContinue = opts => {
+		continues.push(opts.source);
+	};
 	return { recovery: new TurnRecovery(host), messages, continues };
 }
 

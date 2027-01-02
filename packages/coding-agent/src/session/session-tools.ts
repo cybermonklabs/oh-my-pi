@@ -262,6 +262,12 @@ export interface RefreshSkillsOptions {
 	 * `refreshSkillsAndCommands` (`/reload`, cwd change, extension-source edit).
 	 */
 	rediscover?: boolean;
+	/**
+	 * Whether the session that asked for the refresh is still the selected one. Once it answers false the
+	 * refresh stops before it keeps a discovery round's directories, replaces the skills, proposes a new prompt
+	 * head or notifies command listeners.
+	 */
+	isCurrent?: () => boolean;
 }
 
 interface SessionToolsOptions {
@@ -3943,11 +3949,13 @@ export class SessionTools {
 	 * returned instead of re-running every extension's reload handler.
 	 */
 	refreshSkills(options?: RefreshSkillsOptions): Promise<void> {
+		const isCurrent = options?.isCurrent;
 		return this.runToolRegistryMutation(async () => {
 			const runner = this.#host.extensionRunner();
 			if (!options?.rediscover || !runner) {
-				await this.#rediscoverSkills();
-				await this.proposeHeadRefresh();
+				if (!(await this.#rediscoverSkills(isCurrent)) || isCurrent?.() === false) return;
+				await this.proposeHeadRefresh(isCurrent);
+				if (isCurrent?.() === false) return;
 				this.#host.notifyCommandMetadataChanged();
 				return;
 			}
@@ -3957,13 +3965,16 @@ export class SessionTools {
 			await runner.sends.withHeld(async () => {
 				const discovered = await runner.emitResourcesDiscover(this.#host.sessionManager.getCwd(), "reload");
 				const directories = discovered.skillPaths.map(entry => entry.path);
+				// A round answered after the asking session stopped being selected is not that session's to keep.
+				if (isCurrent?.() === false) return;
 				this.#extensionSkillDirectories = directories;
-				await this.#rediscoverSkills();
+				if (!(await this.#rediscoverSkills(isCurrent)) || isCurrent?.() === false) return;
 				// An empty round reconciles too: skills whose directory is no longer returned drop back out.
 				if (!this.#skillsReloadable && this.#mergeDiscoveredSkillPaths) {
-					await this.#mergeDiscoveredSkillDirectories(directories);
+					await this.#mergeDiscoveredSkillDirectories(directories, isCurrent);
 				}
-				await this.proposeHeadRefresh();
+				await this.proposeHeadRefresh(isCurrent);
+				if (isCurrent?.() === false) return;
 				this.#host.notifyCommandMetadataChanged();
 			});
 		});
@@ -4022,9 +4033,13 @@ export class SessionTools {
 	 * parent-extension entries. Honors the same disablement gates as a full rescan
 	 * (`loadSkills`): the master `skills.enabled` flag and `disabledExtensions`
 	 * entries of the form `skill:<name>`, so a skill the user disabled cannot
-	 * re-enter through this merge. Returns whether the list changed.
+	 * re-enter through this merge. Returns whether the list changed; `isCurrent` answering false before the merge
+	 * publishes leaves the list as it was.
 	 */
-	async #mergeDiscoveredSkillDirectories(extensionDirectories: readonly string[]): Promise<boolean> {
+	async #mergeDiscoveredSkillDirectories(
+		extensionDirectories: readonly string[],
+		isCurrent?: () => boolean,
+	): Promise<boolean> {
 		const skillsSettings = this.#skillsSettings ?? cfgSkills.get(this.#host.settings);
 		if (skillsSettings.enabled === false) return false;
 		const ignoredSkills = skillsSettings.ignoredSkills ?? [];
@@ -4113,7 +4128,7 @@ export class SessionTools {
 					skill.description === this.#skills[index].description &&
 					(skill.hide ?? false) === (this.#skills[index].hide ?? false),
 			);
-		if (unchanged) return false;
+		if (unchanged || isCurrent?.() === false) return false;
 		this.#skills = next;
 		return true;
 	}
@@ -4126,16 +4141,19 @@ export class SessionTools {
 		});
 	}
 
-	async #rediscoverSkills(): Promise<void> {
+	async #rediscoverSkills(isCurrent?: () => boolean): Promise<boolean> {
+		if (isCurrent?.() === false) return false;
 		resetCapabilities();
-		if (!this.#skillsReloadable) return;
+		if (!this.#skillsReloadable) return true;
 		const { discovered, skillsSettings } = await this.#discoverSkills();
+		if (isCurrent?.() === false) return false;
 		this.#skills = discovered.skills;
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 		if (this.#publishesSkills && this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
+		return true;
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */

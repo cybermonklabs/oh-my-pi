@@ -111,16 +111,24 @@ describe("RPC prompt failures carry session_busy only when the agent was busy", 
 	test("abort_and_prompt that meets a busy agent fails late with session_busy", async () => {
 		agent = await startAgent("busy-rpc-agent.ts");
 		agent.send({ id: "turn-first", type: "abort_and_prompt", message: "turn-first" });
+		const lateError = await agent.waitFor(
+			frame => frame.type === "response" && frame.id === "turn-first" && frame.success === false,
+			15_000,
+			"No late error for turn-first",
+		);
+		// The slow turn is the input hook's send, so it belongs to this prompt's receipt (INFRA-10348): the
+		// prompt_result waits for that turn. A get_state round trip lets an early prompt_result arrive first.
+		agent.send({ id: "fence", type: "get_state" });
+		await agent.waitFor(frame => frame.type === "response" && frame.id === "fence", 10_000, "No get_state answer");
+		const early = agent.framesWithId("turn-first").filter(frame => frame.type === "prompt_result").length;
+		agent.send({ id: "stop", type: "abort" });
 		const result = await promptResult(agent, "turn-first", 15_000);
 
-		const [acknowledgement, ...later] = responses(agent, "turn-first");
+		const [acknowledgement] = responses(agent, "turn-first");
 		expect(acknowledgement).toMatchObject({ success: true });
-		expect(later.find(frame => frame.success === false)).toMatchObject({
-			command: "abort_and_prompt",
-			success: false,
-			code: "session_busy",
-		});
-		expect(result).toMatchObject({ error: { code: "session_busy" } });
+		expect(lateError).toMatchObject({ command: "abort_and_prompt", success: false, code: "session_busy" });
+		expect(early).toBe(0);
+		expect(result).toMatchObject({ agentInvoked: true, status: "error", error: { code: "session_busy" } });
 	}, 30_000);
 
 	test("a prompt still blocked by another run after waiting at least 30 s fails with session_busy", async () => {

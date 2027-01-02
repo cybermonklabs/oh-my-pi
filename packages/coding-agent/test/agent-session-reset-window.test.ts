@@ -2005,19 +2005,22 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(occurrences(requests[assignment], "FROM_PARENT_A")).toBe(1);
 	}
 
-	it("hands the IRC assignment wait back when a reload's hook starts two reloads, the first committing before it and the second after", async () => {
+	it("hands the IRC assignment wait back when a reload's hook starts two reloads that commit after it", async () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
-			const gate = Promise.withResolvers<void>();
 			let first: Promise<unknown> | undefined;
 			let second: Promise<unknown> | undefined;
 			let hookRuns = 0;
+			const order: string[] = [];
 			const { session, sessionManager, mock, dropped } = await createSession({
 				persisted: true,
 				config: { awaitingAssignment: true },
 				on: pi =>
 					pi.on("session_switch", async () => {
 						hookRuns++;
+						order.push("hook");
+						// A reload's hooks run after it committed and refreshed its prompt (INFRA-10348), so both reloads
+						// this hook starts commit after the outer one, each before its own hooks run.
 						if (hookRuns === 1) {
 							first = session.reload().then(
 								() => "committed",
@@ -2027,9 +2030,8 @@ describe("AgentSession run starts inside a session reset", () => {
 								() => "committed",
 								(error: Error) => error.message,
 							);
-							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => gate.promise);
 						} else if (hookRuns === 3) {
-							gate.resolve();
+							// The hook of the nested reload that commits last waits for the outer reload to end.
 							await outer;
 						}
 					}),
@@ -2041,6 +2043,12 @@ describe("AgentSession run starts inside a session reset", () => {
 			});
 			const client = session.prompt("assignment task");
 			await setup.reached;
+			const commit = sessionManager.commitSessionClaim.bind(sessionManager);
+			// One reload's commit can commit more than one claim; the trace keeps one entry for them.
+			vi.spyOn(sessionManager, "commitSessionClaim").mockImplementation(claim => {
+				if (order.at(-1) !== "commit") order.push("commit");
+				return commit(claim);
+			});
 			const outer: Promise<void> = session.reload();
 			setup.open();
 			await outer;
@@ -2048,6 +2056,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			expect(await second).toBe("committed");
 			await client;
 			expect(hookRuns).toBe(3);
+			expect(order).toEqual(["commit", "hook", "commit", "hook", "commit", "hook"]);
 			expect(dropped).toEqual(["assignment task"]);
 			await expectAssignmentWaits(session, mock);
 		} finally {
@@ -2055,42 +2064,35 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
-	it("keeps a pooled worker's peer wake when a reload commits while a reload its hook started is past its own commit", async () => {
+	it("keeps a pooled worker's peer wake when a reload's hook starts a reload whose hook starts a third, each committing after the one that started it", async () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
-			const gate1 = Promise.withResolvers<void>();
-			const gate2 = Promise.withResolvers<void>();
 			let second: Promise<unknown> | undefined;
 			let third: Promise<unknown> | undefined;
 			let armed = false;
 			let hookRuns = 0;
+			const order: string[] = [];
 			const { session, sessionManager, mock } = await createSession({
 				persisted: true,
 				on: pi =>
 					pi.on("session_switch", async () => {
 						if (!armed) return;
 						hookRuns++;
+						order.push("hook");
+						// A reload's hooks run after it committed (INFRA-10348): the outer reload commits, then the second
+						// reload its hook starts, then the third one the second's hook starts.
 						if (hookRuns === 1) {
 							second = session.reload().then(
 								() => "committed",
 								(error: Error) => error.message,
 							);
-							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => gate1.promise);
 						} else if (hookRuns === 2) {
 							third = session.reload().then(
 								() => "committed",
 								(error: Error) => error.message,
 							);
-							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => gate2.promise);
 						} else if (hookRuns === 3) {
-							// The second reload's commit lets the first one go on: it reaches its commit before the
-							// second one returns.
-							const commit = sessionManager.commitSessionClaim.bind(sessionManager);
-							vi.spyOn(sessionManager, "commitSessionClaim").mockImplementationOnce(claim => {
-								gate1.resolve();
-								return commit(claim);
-							});
-							gate2.resolve();
+							// The third reload's hook waits for the outer reload to end.
 							await outer;
 						}
 					}),
@@ -2106,12 +2108,19 @@ describe("AgentSession run starts inside a session reset", () => {
 			});
 			await session.waitForIdle();
 			const from = mock.calls.length;
+			const commit = sessionManager.commitSessionClaim.bind(sessionManager);
+			// One reload's commit can commit more than one claim; the trace keeps one entry for them.
+			vi.spyOn(sessionManager, "commitSessionClaim").mockImplementation(claim => {
+				if (order.at(-1) !== "commit") order.push("commit");
+				return commit(claim);
+			});
 			armed = true;
 			const outer: Promise<void> = session.reload();
 			await outer;
 			expect(await second).toBe("committed");
 			expect(await third).toBe("committed");
 			expect(hookRuns).toBe(3);
+			expect(order).toEqual(["commit", "hook", "commit", "hook", "commit", "hook"]);
 			await session.setWorkPoolYieldItems([]);
 			await session.waitForIdle();
 			expect(
@@ -2137,8 +2146,8 @@ describe("AgentSession run starts inside a session reset", () => {
 						if (hookRuns === 1) {
 							// Not awaited: the second reload runs beside the end of the first.
 							nested = session.reload();
-							// The first reload reaches its end only once the second has opened its generation.
-							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => nestedInHook.promise);
+							// The first reload committed and refreshed before this hook ran (INFRA-10348): the second
+							// reload opens its generation after the first has reached its commit.
 						} else if (hookRuns === 2) {
 							nestedInHook.resolve();
 							// The second reload commits only after the first one has ended.

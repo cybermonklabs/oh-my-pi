@@ -1151,8 +1151,12 @@ function streamCursorWithWireMode(
 				}
 				h2Client = client;
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));
+				options?.signal?.throwIfAborted();
+				options?.beforeWireDispatch?.();
 				runTransport = wrapHttp2RunTransport(client.request(requestHeaders));
 			} else {
+				options?.signal?.throwIfAborted();
+				options?.beforeWireDispatch?.();
 				runTransport = createHttp1RunTransport({
 					baseUrl,
 					headers: requestHeaders,

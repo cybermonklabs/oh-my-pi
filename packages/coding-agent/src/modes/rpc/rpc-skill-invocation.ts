@@ -16,6 +16,7 @@ import {
 } from "../../extensibility/skills";
 import type { AgentSession } from "../../session/agent-session";
 import type { InputOrigin, PromptOptions, QueuedInputAdmission } from "../../session/agent-session-types";
+import { bindInputLifetime, inputLifetimeFor } from "../../session/input-lifetime";
 import { createSkillPromptMessage } from "../skill-command";
 
 export type RpcSkillCommandSession = Pick<
@@ -95,30 +96,45 @@ export async function runRpcSkillCommand(
 		throwOnDrop = true,
 		assertInputCurrent,
 	} = options;
+	const lifetime = inputLifetimeFor(options);
 	let inputAdmission = options.inputAdmission;
 	if (inputAdmission?.withdrawn) return false;
 	let built = prebuilt;
-	if (!built && (inputAdmission || prepareInput || assertInputCurrent)) {
+	if (!built && (inputAdmission || prepareInput || assertInputCurrent || lifetime)) {
 		inputAdmission ??= prepareInput?.(false);
 		const finishSkillRead = options.inputAdmission ? undefined : inputAdmission?.trackSkillRead();
-		const loaded = await loadSkillPrompt(invocation.skill, session);
-		finishSkillRead?.();
-		if (inputAdmission?.withdrawn) return false;
+		const isCurrent = () => !inputAdmission?.withdrawn && lifetime?.isCurrent() !== false;
+		const loaded = await loadSkillPrompt(invocation.skill, session, isCurrent)
+			.catch(async error => {
+				if (lifetime) await lifetime.waitForSelection();
+				if (isCurrent()) throw error;
+			})
+			.finally(() => finishSkillRead?.());
+		if (lifetime) await lifetime.waitForSelection();
+		if (!loaded || !isCurrent()) return false;
 		// Rendering authorizes the arguments' model tags in the session: never in one that replaced the input's.
 		assertInputCurrent?.();
-		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
+		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission, lifetime);
 	}
 	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);
+	if (lifetime) await lifetime.waitForSelection();
+	if (inputAdmission?.withdrawn || lifetime?.isCurrent() === false) return false;
 	const message = createSkillPromptMessage(built, images);
-	return session.promptCustomMessage(tag === undefined ? message : { ...message, tag }, {
-		streamingBehavior,
-		queueChipText: built.details.prompt,
-		onPromptAdmitted,
-		onRunClaim,
-		onPromptQueued,
-		throwOnDrop,
-		origin,
-		inputAdmission,
-		assertInputCurrent,
-	});
+	return session.promptCustomMessage(
+		tag === undefined ? message : { ...message, tag },
+		bindInputLifetime(
+			{
+				streamingBehavior,
+				queueChipText: built.details.prompt,
+				onPromptAdmitted,
+				onRunClaim,
+				onPromptQueued,
+				throwOnDrop,
+				origin,
+				inputAdmission,
+				assertInputCurrent,
+			},
+			lifetime,
+		),
+	);
 }

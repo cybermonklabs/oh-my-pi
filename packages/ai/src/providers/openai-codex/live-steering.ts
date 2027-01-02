@@ -135,6 +135,8 @@ export class CodexSteerPump {
 				const preparedAt = performance.now();
 				let sentAt = preparedAt;
 				const submission = await this.#whenOpen(signal, () => {
+					// The caller's session can change while the hold waits: ask again right before the frame goes out.
+					if (claim.canSend?.() === false) return undefined;
 					sentAt = performance.now();
 					this.#submitted = true;
 					return {

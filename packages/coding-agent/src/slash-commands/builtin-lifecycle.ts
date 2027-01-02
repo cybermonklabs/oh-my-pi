@@ -42,6 +42,7 @@ import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
 import { DEBUG_TOOLS } from "../debug/menu";
 import type { ReloadOutcome } from "../session/agent-session-types";
+import { inputLifetimeFor, runWithInputLifetime } from "../session/input-lifetime";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -809,7 +810,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				return usage("Wait for the current response to finish or abort it before retrying.", runtime);
 			}
-			if (!(await runtime.session.retry())) return usage("Nothing to retry.", runtime);
+			const didRetry = await runWithInputLifetime(inputLifetimeFor(runtime), () =>
+				runtime.session.retry(runtime.trackScheduledAgentWork),
+			);
+			if (!didRetry) {
+				return usage("Nothing to retry.", runtime);
+			}
 			await runtime.output("Retrying the last failed turn.");
 			// `retry()` only schedules the continuation as a post-prompt task. ACP's prompt
 			// turn owns the event subscription, so it must stay open across the retried turn

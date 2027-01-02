@@ -733,6 +733,8 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 export interface SkillRediscoveryHost {
 	/** The holder's current skills. */
 	skills: readonly Skill[];
+	/** Whether the input requesting rediscovery still owns the skill list. */
+	isCurrent?: () => boolean;
 	/** Rediscovers the holder's own skills in place and returns them; absent when the list is fixed. */
 	refreshSkills?: () => Promise<readonly Skill[]>;
 	/** Stores a re-pointed fixed list, so later reads and subagents spawned from the holder use it. */
@@ -756,7 +758,7 @@ export interface SkillRediscoveryHost {
  * is read. A caller that cannot describe one (an embedder's partial session) reads the path it holds.
  */
 export interface SkillRediscoverySource {
-	skillRediscoveryHost?(): SkillRediscoveryHost;
+	skillRediscoveryHost?(isCurrent?: () => boolean): SkillRediscoveryHost;
 }
 
 /**
@@ -771,6 +773,7 @@ export interface SkillRediscoverySource {
  * there is none. The holder stores the result, so the next lookup needs no new pass.
  */
 export function rediscoverSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
+	if (host.isCurrent?.() === false) return Promise.resolve(host.skills);
 	const rediscover = () => rediscoverHostSkills(host);
 	return host.shareRediscovery ? host.shareRediscovery(rediscover) : rediscover();
 }
@@ -786,6 +789,7 @@ async function isMissingFile(filePath: string): Promise<boolean> {
 }
 
 async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
+	if (host.isCurrent?.() === false) return host.skills;
 	clearPluginRootsAndCaches();
 	resetCapabilities();
 	if (host.refreshSkills) return host.refreshSkills();
@@ -814,6 +818,7 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 			);
 		}
 	}
+	if (host.isCurrent?.() === false) return host.skills;
 	await host.replaceSkills?.(repointed);
 	return repointed;
 }
@@ -1081,8 +1086,9 @@ export interface LoadedSkillPrompt {
 export async function loadSkillPrompt(
 	skill: Pick<Skill, "name" | "filePath" | "baseDir">,
 	source?: SkillRediscoverySource,
+	isCurrent?: () => boolean,
 ): Promise<LoadedSkillPrompt> {
-	const host = source?.skillRediscoveryHost?.();
+	const host = source?.skillRediscoveryHost?.(isCurrent);
 	if (host && (await isSkillSuperseded(skill, host))) {
 		// The registries install the skill's plugin elsewhere: read what they expose for it now. A
 		// new version that dropped the skill, or renamed it and moved its file, leaves nothing to read,

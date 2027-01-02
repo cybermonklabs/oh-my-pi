@@ -2998,6 +2998,8 @@ export type SendUserMessageHandler = (
 
 /** Options for {@link ExtensionAPI.sendUserInput}. */
 export interface SendUserInputOptions {
+	/** Refuse the input before running hooks if this session ID is no longer selected. */
+	expectedSessionId?: string;
 	/** How input that submits a message queues while the agent is streaming (default: steer, like Enter). An idle session starts a turn either way. */
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Caller correlation id recorded as `tag` on the message the input submits. */

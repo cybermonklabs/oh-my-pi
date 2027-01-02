@@ -182,6 +182,7 @@ import {
 import type { SessionManager } from "./session-manager";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
+import { bindInputLifetime, currentInputLifetime, type InputLifetime, runWithInputLifetime } from "./input-lifetime";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage, judgeGateOpen } from "../judgment";
@@ -624,7 +625,7 @@ export interface TurnRecoveryHost {
 			/** Called when the continued run ended, with or without a reply. */
 			onEnd?: () => void;
 		},
-	): void;
+	): Promise<void> | void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
 	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
@@ -1779,8 +1780,9 @@ export class TurnRecovery {
 		onClaimed?: () => void,
 		refuse?: () => boolean,
 		beforeClaim?: () => void,
+		lifetime?: InputLifetime,
 	): Promise<boolean> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, refuse, beforeClaim);
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, refuse, beforeClaim, lifetime);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -4334,9 +4336,10 @@ export class TurnRecovery {
 	 * announces it as `retry_fallback_applied`, with the failure the record site or the usage check left as its reason,
 	 * else why the router passed over the routes before. A refusal credit the walk queued stays only while the run
 	 * sends the request surface (system prompt, tools) it was refused with (`surfaceKept`, read after the event's
-	 * listeners ran: one may rebuild the prompt).
+	 * listeners ran: one may rebuild the prompt). `publish` false skips the record and the announcement: the input the
+	 * route was taken for lost its journal meanwhile, and the journal now selected is not the one the move belongs to.
 	 */
-	takeRoute(move: RouteMove): (surfaceKept: () => boolean) => Promise<void> {
+	takeRoute(move: RouteMove): (surfaceKept: () => boolean, publish?: boolean) => Promise<void> {
 		const { from, candidate, requested } = move;
 		const failure = this.#lastFailureCause;
 		this.#runFallback = undefined;
@@ -4349,9 +4352,9 @@ export class TurnRecovery {
 		} else if (!this.#fallbackRouted || !from || formatModelStringWithRouting(from) !== route) {
 			follow = this.#moveToFallback(route, move, requested, failure);
 		}
-		return async surfaceKept => {
+		return async (surfaceKept, publish = true) => {
 			try {
-				await follow?.();
+				if (publish) await follow?.();
 			} finally {
 				const { model } = candidate;
 				const credit = this.#activeFallbackCreditRedemption;
@@ -5851,9 +5854,13 @@ export class TurnRecovery {
 		onClaimed?: () => void,
 		refuse?: () => boolean,
 		beforeClaim?: () => void,
+		lifetime?: InputLifetime,
 	): Promise<boolean> {
 		const deadline = Date.now() + 30_000;
+		for (const message of messages) bindInputLifetime(message, lifetime);
 		for (;;) {
+			if (lifetime?.selectionPending) await lifetime.waitForSelection();
+			if (lifetime?.isCurrent() === false) return false;
 			if (refuse?.()) return false;
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
@@ -5864,17 +5871,20 @@ export class TurnRecovery {
 			let claimFailed = false;
 			try {
 				beforeClaim?.();
-				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
-					claimFailed = true;
-					throw error;
-				});
+				const claim = runWithInputLifetime(lifetime, () => this.#host.agent.prompt(messages, options)).then(
+					undefined,
+					error => {
+						claimFailed = true;
+						throw error;
+					},
+				);
 				// One microtask turn: an already-rejected promise's reaction
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
 				await claim;
-				return true;
+				return !(lifetime?.dispatched === false && !lifetime.ownsJournal());
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;
@@ -5977,7 +5987,16 @@ export class TurnRecovery {
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
+	async retry(
+		prunedTerminalFailure?: AssistantMessage,
+		options?: { replayTools?: boolean; trackScheduledWork?: (completion: Promise<void>) => void },
+	): Promise<boolean> {
+		const lifetime = currentInputLifetime(this.#host.sessionManager);
+		const assertCurrent = () => {
+			if (lifetime?.isCurrent() === false)
+				throw new DOMException("The selected session changed before dispatch.", "AbortError");
+		};
+		assertCurrent();
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const replayTools = options?.replayTools !== false;
@@ -5986,19 +6005,24 @@ export class TurnRecovery {
 			if (!decision) return false;
 			const { messages } = this.#host.agent.state;
 			if (decision.replayStart !== undefined) {
-				await this.#stripForToolReplay(messages, decision.replayStart);
+				await this.#stripForToolReplay(messages, decision.replayStart, assertCurrent);
 			} else if (decision.replaced) {
 				this.#host.agent.replaceMessages(withoutFailedTurn(messages, decision.replaced));
 				await this.#host.messagesStored();
+				assertCurrent();
 				this.#appendRetryReplacedEntry(decision.replaced);
 			}
 		}
+		assertCurrent();
 
 		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		const completion = this.#host.scheduleAgentContinue(
+			bindInputLifetime({ source: "manual-retry", delayMs: 1 }, lifetime),
+		);
+		if (completion) options?.trackScheduledWork?.(completion);
 
 		return true;
 	}
@@ -6156,7 +6180,11 @@ export class TurnRecovery {
 	 * on replay — then cut the active context to the same point. Trailing eval
 	 * snapshots go too: none may sit between the calls and their re-run results.
 	 */
-	async #stripForToolReplay(messages: readonly AgentMessage[], replayStart: number): Promise<void> {
+	async #stripForToolReplay(
+		messages: readonly AgentMessage[],
+		replayStart: number,
+		assertCurrent?: () => void,
+	): Promise<void> {
 		const tail = messages[conversationEnd(messages) - 1];
 		if (tail?.role === "assistant") {
 			try {
@@ -6167,6 +6195,7 @@ export class TurnRecovery {
 				});
 			}
 		}
+		assertCurrent?.();
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);

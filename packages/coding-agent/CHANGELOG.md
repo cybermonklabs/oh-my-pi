@@ -475,6 +475,10 @@
 - An open tab keeps the project's shared Chromium running after the connection omp used to open it drops, also when another tab opens and closes afterward. Before, that other tab's close gave back the last hold on Chromium, which then stopped under the open tab.
 - A subagent that a peer or its parent messages while every model it can use cools past `retry.maxDelayMs` answers the message once the cooldown ends, also when a prompt typed into the subagent took the message in. Before, the turn the message started ended on the cooldown before any request, the subagent parked, and nothing woke it again, so no one answered. The messages come again in the order they were sent. If the subagent is gone when the cooldown ends, or another subagent took its name, the sender is told that nobody answered the message.
 
+### Fixed
+
+- Remote procedure call (RPC) and extension input stays with the journal selected when it was submitted. `pi.sendUserInput(text, { expectedSessionId })` checks the supplied ID before running input hooks. A withdrawn image stops its pending Vision description unless another active input still owns that image. ([INFRA-10348](https://dispatch.tail12ec1c.ts.net/issues/INFRA-10348))
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

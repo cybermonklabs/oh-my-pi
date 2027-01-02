@@ -1879,6 +1879,7 @@ interface SessionManagerStateSnapshot {
 	sessionDir: string;
 	sessionStorageDirs: readonly string[];
 	sessionId: string;
+	journalIdentity: object;
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
@@ -2998,6 +2999,7 @@ export class SessionManager {
 	 * lacks some: it holds one file for each session id, and none that a restored state took back.
 	 */
 	#leftFiles = new Set<string>();
+	#journalIdentity = {};
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
 	#movedOffSessionIds: string[] = [];
 	/**
@@ -5741,6 +5743,7 @@ export class SessionManager {
 		this.#leaselessWritable.add(this.#sessionId);
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);
+		this.#journalIdentity = {};
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(
 			place?.dir ?? path.dirname(from),
@@ -7370,6 +7373,7 @@ export class SessionManager {
 		}
 		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#leaselessWritable.add(this.#sessionId);
+		this.#journalIdentity = {};
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
@@ -7902,6 +7906,7 @@ export class SessionManager {
 			sessionDir: this.#sessionDir,
 			sessionStorageDirs: this.#sessionStorageDirs,
 			sessionId: this.#sessionId,
+			journalIdentity: this.#journalIdentity,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
 			titleUpdatedAt: this.#titleUpdatedAt,
@@ -8030,6 +8035,7 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#journalIdentity = snapshot.journalIdentity;
 		// The transcript of a refused adoption was never this manager's: its close waits for no write of it.
 		if (previousSessionFile && previousSessionFile !== this.#heldAdoptionFile)
 			this.#leftFiles.add(previousSessionFile);
@@ -8916,6 +8922,7 @@ export class SessionManager {
 			this.#switchGeneration++;
 			this.#heldAdoptionFile = undefined;
 		}
+		this.#journalIdentity = {};
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 		if (!header) {
 			if (options?.throwIfMissing) {
@@ -10012,6 +10019,7 @@ export class SessionManager {
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
 		this.#leaselessWritable.add(this.#sessionId);
+		this.#journalIdentity = {};
 		this.#movedOffSessionIds = [];
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);
@@ -12276,6 +12284,11 @@ export class SessionManager {
 		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
 			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
 		}
+	}
+
+	/** Object identity of this selected journal, restored if a provisional switch rolls back. */
+	getJournalIdentity(): object {
+		return this.#journalIdentity;
 	}
 
 	/**
@@ -14555,6 +14568,7 @@ export class SessionManager {
 		this.#recordLeftSession(this.#sessionId, sourceSessionFile);
 		this.#sessionId = newSessionId;
 		this.#leaselessWritable.add(newSessionId);
+		this.#journalIdentity = {};
 		this.#movedOffSessionIds = [];
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);

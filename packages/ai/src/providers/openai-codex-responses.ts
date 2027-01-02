@@ -2143,6 +2143,7 @@ async function openCodexWebSocketTransport(
 					? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
 					: undefined,
 				hold,
+				beforeSend: options?.beforeWireDispatch,
 			},
 			timeouts,
 			requestSetup.requestSignal,
@@ -4213,6 +4214,8 @@ type CodexWebSocketExchange =
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
 			/** The request's `beforeDispatch`, asked again in the step the frame goes out. */
 			hold?: StreamOptions["beforeDispatch"];
+			/** The last step before the frame goes on the socket, after `hold`; a throw refuses it with nothing sent. */
+			beforeSend?: () => void;
 	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };

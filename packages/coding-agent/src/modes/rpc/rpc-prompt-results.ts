@@ -13,6 +13,8 @@
  * queue reports at the first yield after its own message left the queue, and
  * `aborted` once a host queue edit takes that message back.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setImmediate as nextImmediate } from "node:timers/promises";
 import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -20,6 +22,7 @@ import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspe
 import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
+import { InputSessionChangedError } from "../../session/input-lifetime";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import { rpcBusyCode } from "./rpc-busy-code";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
@@ -35,26 +38,47 @@ interface RunOutcome {
 	error?: RpcPromptError;
 }
 
+interface InputHookWork {
+	parent: RpcPromptTicket;
+	admissionOrCompletion: PromiseWithResolvers<void>;
+	tasksSettled: boolean;
+	running: boolean;
+	/** A queued message stays tracked through withdrawal or the yield after delivery. */
+	queued: Map<AgentMessage, boolean>;
+}
+
+type PromptReport = { agentInvoked: boolean; outcome: RunOutcome } | "input-hook";
+
 interface OpenPrompt {
 	/**
-	 * `agent_start` count at acceptance, taken again just before each claim of the prompt's own run
-	 * ({@link RpcPromptResults.claiming}); a later start begins a run this prompt may own.
+	 * Unscoped tickets: the `agent_start` count at acceptance, taken again just before each claim of the prompt's
+	 * own run ({@link RpcPromptResults.claiming}); a later start begins a run this prompt may own. Undefined for a
+	 * scoped (native) ticket, which observes its own run through the prompt scope.
 	 */
-	startsAtBegin: number;
-	/** Outcome of the first run started after `startsAtBegin`, once the agent yielded it. */
+	startsAtBegin: number | undefined;
+	/** Outcome of the run that carried this prompt's work, once the agent yielded it. */
 	ownOutcome?: RunOutcome;
 	/** The session admitted the prompt ({@link RpcPromptResults.admitted}); a drop before that never invoked the agent. */
 	admitted: boolean;
+	/** Hook work contributes to agentInvoked when the input proceeds to another route. */
+	inputHook?: RpcPromptTicket;
+	/** Hook tickets collect work without writing a wire result of their own. */
+	hookWork?: InputHookWork;
+	report?: PromptReport;
 	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
 	queuedMessage?: AgentMessage;
-	/** Runs when a host queue edit takes {@link queuedMessage} back. */
+	/** Runs when a host withdraws the prompt’s queued message. */
 	onWithdrawn?: () => void;
+	/** The agent emitted the queued record, which is distinct from removing it. */
+	queuedDelivered?: true;
+	/** An extension send from this prompt was accepted before its command handler returned. */
+	extensionWorkAccepted?: true;
+	detachHold?: Promise<void>;
 	/** Settled before the yield that carries its work (see {@link RpcPromptResults.observe}). */
 	waiting: boolean;
 	/**
-	 * A run had started since acceptance when it settled waiting: that run carries its work, so its next
-	 * yield reports it. Otherwise it joined a live run and, with no message of its own on a queue,
-	 * reports at the first yield that leaves no steer/follow-up queued, however many runs start first.
+	 * This prompt started a run, so its next yield reports it. A prompt that joined a live run
+	 * without a tracked message instead reports at the first yield that leaves no queued work.
 	 */
 	ownRunStarted: boolean;
 	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
@@ -65,25 +89,24 @@ interface OpenPrompt {
  * Correlates accepted prompts with the run that carries their work and emits
  * their `prompt_result`. Fed every session event through {@link observe}.
  *
- * A prompt reports when the agent **yields** its work (`agent_pause` with
- * `yielded`, or the run's `agent_end`), not when the session is done: a paused
- * run may still be resumed by queued input, a peer message, a background job or
- * a child agent (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
+ * A prompt reports when the agent **yields** its work (`agent_end` with
+ * `yielded`), not when the session is done: background jobs may still wake the
+ * session later (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
  * on the frame reports.
  *
- * A prompt dispatched as a fresh turn owns the first run that starts after its
- * last claim of the agent (after its acceptance, when its dispatch reports no
- * claim), so neither a late `agent_end` from an earlier run nor a run the agent
- * started while the prompt waited or set up its turn settles it, and it
- * reports that run's yield even while a steer or follow-up stays queued. A
- * prompt queued into a live run (steer/follow-up) resolves while that run
- * streams and reports at the first yield after its own message left the queue;
- * other queued input does not delay it, and a host queue edit that takes its
- * message back reports it `aborted` (see {@link withdraw}).
+ * A native (scoped) prompt that starts a run is associated with that run by its execution scope; an unscoped
+ * one owns the first run that starts after its last claim of the agent (after its acceptance, when its dispatch
+ * reports no claim). Either way neither a late `agent_end` from an earlier run nor a run the agent started while
+ * the prompt waited or set up its turn settles it, and it reports that run's yield even while a steer or
+ * follow-up stays queued. An unrelated yield cannot settle a command still waiting to submit its input. A queued
+ * prompt reports at the first yield after its own message left the queue (other queued input does not delay it),
+ * or reports `aborted` when a host queue edit takes its message back (see {@link withdraw}).
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
 	#open = new Map<RpcPromptTicket, OpenPrompt>();
+	readonly #promptScope = new AsyncLocalStorage<RpcPromptTicket>();
+	#activeAgentPrompt: RpcPromptTicket | undefined;
 	readonly #session: SessionSettleState;
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
@@ -105,8 +128,8 @@ export class RpcPromptResults {
 	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
 	 *   allowing the settle watcher to mark activity when `false` is reported.
 	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused, aborted before
-	 *   dispatch, completed locally, failed, or its queued message taken back): no `agent_end` follows,
-	 *   so the host re-checks session settlement here.
+	 *   dispatch, completed locally, failed, or its queued message taken back): no `agent_end` follows, so
+	 *   the host re-checks session settlement here.
 	 */
 	constructor(
 		session: SessionSettleState,
@@ -131,10 +154,10 @@ export class RpcPromptResults {
 	}
 
 	/** Open a ticket before the prompt starts any work. Close it with exactly one report or {@link discard}. */
-	begin(id: string | undefined): RpcPromptTicket {
+	begin(id: string | undefined, options?: { scoped?: boolean }): RpcPromptTicket {
 		const ticket: RpcPromptTicket = { id };
 		this.#open.set(ticket, {
-			startsAtBegin: this.#agentStarts,
+			startsAtBegin: options?.scoped ? undefined : this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
 			admitted: false,
 			waiting: false,
@@ -143,8 +166,49 @@ export class RpcPromptResults {
 		return ticket;
 	}
 
-	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
+	beginInputHook(ticket: RpcPromptTicket): RpcPromptTicket | undefined {
+		const open = this.#open.get(ticket);
+		if (!open) return undefined;
+		const hook = this.begin(ticket.id, { scoped: true });
+		this.#open.get(hook)!.hookWork = {
+			parent: ticket,
+			admissionOrCompletion: Promise.withResolvers<void>(),
+			tasksSettled: false,
+			running: false,
+			queued: new Map(),
+		};
+		open.inputHook = hook;
+		return hook;
+	}
+
+	/** Waits for the first admitted send, or for all sends to settle without reaching admission. */
+	waitForInputHookAdmission(ticket: RpcPromptTicket): Promise<void> | undefined {
+		return this.#open.get(ticket)?.hookWork?.admissionOrCompletion.promise;
+	}
+
+	/** The input handler has returned and every send it started has settled or queued its message. */
+	inputHookTasksSettled(ticket: RpcPromptTicket): void {
+		const hook = this.#open.get(ticket)?.hookWork;
+		if (!hook) return;
+		hook.tasksSettled = true;
+		hook.admissionOrCompletion.resolve();
+		this.#flushReport(hook.parent);
+	}
+
+	settleInputHook(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.report ??= "input-hook";
+		this.#flushReport(ticket);
+	}
+
+	/** Close a locally consumed input that sent no work and owes no receipt. */
 	discard(ticket: RpcPromptTicket): void {
+		const hook = this.#open.get(ticket)?.inputHook;
+		if (hook) {
+			this.#open.get(hook)?.hookWork?.admissionOrCompletion.resolve();
+			this.#open.delete(hook);
+		}
 		this.#open.delete(ticket);
 	}
 
@@ -162,7 +226,9 @@ export class RpcPromptResults {
 	claiming(ticket: RpcPromptTicket): void {
 		const open = this.#open.get(ticket);
 		if (!open) return;
-		open.startsAtBegin = this.#agentStarts;
+		// A scoped ticket owns only the run its own scope starts after this claim.
+		if (open.startsAtBegin === undefined) open.ownRunStarted = false;
+		else open.startsAtBegin = this.#agentStarts;
 		open.ownOutcome = undefined;
 	}
 
@@ -170,34 +236,105 @@ export class RpcPromptResults {
 	 * The prompt pushed `messages` onto the steer or follow-up queue (`PromptOptions.onPromptQueued`);
 	 * its own message is the last. It then reports at the first yield after that message left the
 	 * queue, or `aborted` when {@link withdraw} sees a queue edit take it back.
-	 *
-	 * @param onWithdrawn runs when that edit takes the message back (a loop gives the prompt back)
 	 */
 	queued(ticket: RpcPromptTicket, messages: readonly AgentMessage[], onWithdrawn?: () => void): void {
 		const open = this.#open.get(ticket);
-		if (!open || !this.#isQueued) return;
-		open.queuedMessage = messages.at(-1);
-		open.onWithdrawn = onWithdrawn;
+		const message = messages.at(-1);
+		if (open && this.#isQueued && message) {
+			if (open.hookWork) {
+				open.hookWork.queued.set(message, false);
+				open.extensionWorkAccepted = true;
+				open.hookWork.admissionOrCompletion.resolve();
+				return;
+			}
+			open.queuedMessage = message;
+			open.onWithdrawn = onWithdrawn;
+			open.queuedDelivered = undefined;
+			open.ownOutcome = undefined;
+		}
+	}
+
+	observeQueuedInput(messages: readonly AgentMessage[], delivered: boolean, withoutTurn?: true): void {
+		for (const [ticket, open] of this.#open) {
+			if (open.detachHold) continue;
+			const hook = open.hookWork;
+			if (hook) {
+				for (const message of messages) {
+					if (!hook.queued.has(message)) continue;
+					if (withoutTurn) open.ownOutcome ??= { status: "completed" };
+					if (delivered && !withoutTurn) hook.queued.set(message, true);
+					else this.#settleHookMessage(hook, message);
+				}
+				continue;
+			}
+			if (!open.queuedMessage || !messages.includes(open.queuedMessage)) continue;
+			if (withoutTurn) {
+				this.#report(ticket, true, { status: "completed" });
+				this.#settledWithoutRun?.();
+			} else if (delivered) open.queuedDelivered = true;
+			else {
+				open.onWithdrawn?.();
+				this.dropped(ticket);
+			}
+		}
+	}
+
+	queueExtensionWork(messages: readonly AgentMessage[]): void {
+		const ticket = this.#promptScope.getStore();
+		if (ticket) this.queued(ticket, messages);
+	}
+
+	hasQueuedWork(ticket: RpcPromptTicket): boolean {
+		return this.#open.get(ticket)?.queuedMessage !== undefined;
+	}
+
+	hasAgentWork(ticket: RpcPromptTicket): boolean {
+		const open = this.#open.get(ticket);
+		return (
+			open !== undefined &&
+			(this.#hasStarted(open) || open.queuedMessage !== undefined || open.extensionWorkAccepted === true)
+		);
+	}
+
+	withPrompt<T>(ticket: RpcPromptTicket, run: () => T): T {
+		return this.#promptScope.run(ticket, run);
+	}
+
+	trackExtensionAgentWork(task: Promise<unknown>): void {
+		const ticket = this.#promptScope.getStore();
+		const open = ticket && this.#open.get(ticket);
+		if (!open) return;
+		void task.then(
+			() => {
+				open.extensionWorkAccepted = true;
+				open.hookWork?.admissionOrCompletion.resolve();
+			},
+			() => {},
+		);
 	}
 
 	/**
 	 * The prompt's work reached the agent (dispatched or queued). Reports now if
-	 * its own run already yielded, otherwise at the next yield.
+	 * its own run already settled, otherwise at the next terminal `agent_end`.
 	 */
 	settle(ticket: RpcPromptTicket): void {
 		const open = this.#open.get(ticket);
 		if (!open) return;
+		if (open.detachHold) {
+			void open.detachHold.then(() => this.settle(ticket));
+			return;
+		}
 		if (open.ownOutcome) {
 			this.#report(ticket, true, open.ownOutcome);
 		} else if (
 			this.#session.isStreaming ||
-			this.#agentStarts > open.startsAtBegin ||
+			this.#hasStarted(open) ||
 			(open.queuedMessage !== undefined && this.#isQueued?.(open.queuedMessage) === true)
 		) {
 			// Queued into a live run, its own run paused for agent-owned follow-up work (e.g. a retry),
 			// or its own message still queued on an idle session (held by an abort).
 			open.waiting = true;
-			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
+			open.ownRunStarted = this.#hasStarted(open);
 		} else {
 			// Idle with no run started since acceptance or its claim: the cost gate refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
@@ -219,6 +356,12 @@ export class RpcPromptResults {
 		this.#settledWithoutRun?.();
 	}
 
+	/** A stale send refused before delivery does not replace an earlier run's outcome. */
+	refuseStaleSend(ticket: RpcPromptTicket): void {
+		if (this.#open.get(ticket)?.ownOutcome) this.settle(ticket);
+		else this.dropped(ticket);
+	}
+
 	/** The prompt was handled locally without an agent turn. */
 	completeLocal(ticket: RpcPromptTicket): void {
 		this.#report(ticket, false, { status: "completed" });
@@ -234,18 +377,74 @@ export class RpcPromptResults {
 	}
 
 	/**
-	 * Mark every open prompt aborted after a session transition (host command or
-	 * extension). Transitions detach the agent before aborting it, so the
-	 * interrupted run never publishes an `agent_end` for them.
+	 * Hold receipts for work the switch is about to discard. The restored agent can
+	 * emit events before the switch commits, but its yields belong to other work.
 	 */
+	holdDetachedWork() {
+		const held = Promise.withResolvers<void>();
+		const detached: RpcPromptTicket[] = [];
+		for (const [ticket, open] of this.#open) {
+			if (
+				open.waiting ||
+				ticket === this.#activeAgentPrompt ||
+				open.queuedMessage !== undefined ||
+				open.extensionWorkAccepted === true
+			) {
+				open.detachHold = held.promise;
+				detached.push(ticket);
+				// The switch already stopped the old run. Only undelivered queue entries
+				// can return on rollback.
+				if (open.hookWork) this.#abortHookRun(open, open.hookWork);
+			}
+		}
+		const release = () => {
+			for (const ticket of detached) {
+				const open = this.#open.get(ticket);
+				if (open?.detachHold !== held.promise) continue;
+				open.detachHold = undefined;
+				this.#flushReport(open.hookWork?.parent ?? ticket);
+			}
+			held.resolve();
+		};
+		return {
+			abort: () => {
+				for (const ticket of detached) {
+					const open = this.#open.get(ticket);
+					if (!open) continue;
+					if (open.hookWork) this.#detachHookWork(open, open.hookWork);
+					else if (open.waiting) this.#report(ticket, true, { status: "aborted" });
+					else open.ownOutcome ??= { status: "aborted" };
+				}
+				release();
+			},
+			release,
+		};
+	}
+
+	/** Abort open prompts after a transition that detaches their run. */
 	abortOpen(): void {
 		for (const [ticket, open] of this.#open) {
-			if (open.waiting) this.#report(ticket, true, { status: "aborted" });
-			// A prompt with no run started since it was accepted was not detached: a
-			// command still running (for example the extension command that made the
-			// change) keeps its ticket for the run it starts in the new session.
-			else if (this.#agentStarts > open.startsAtBegin) open.ownOutcome ??= { status: "aborted" };
+			if (open.hookWork) this.#detachHookWork(open, open.hookWork);
+			else if (open.waiting) this.#report(ticket, true, { status: "aborted" });
+			else if (this.#hasStarted(open) || open.queuedMessage || open.extensionWorkAccepted)
+				open.ownOutcome ??= { status: "aborted" };
 		}
+	}
+
+	/** The session has disposed its agent and can no longer deliver queued work or send events. */
+	async close(): Promise<void> {
+		for (const open of this.#open.values()) {
+			open.detachHold = undefined;
+			if (open.hookWork) {
+				open.hookWork.tasksSettled = true;
+				this.#detachHookWork(open, open.hookWork);
+			}
+		}
+		for (const [ticket, open] of this.#open) {
+			if (!open.hookWork) this.#report(ticket, true, open.ownOutcome ?? { status: "aborted" });
+		}
+		// Drain receipt callbacks before the output writer stops accepting frames.
+		await nextImmediate();
 	}
 
 	/**
@@ -254,31 +453,50 @@ export class RpcPromptResults {
 	 * so no run reports it.
 	 */
 	withdraw<T>(edit: () => T): T {
-		const queued: [RpcPromptTicket, OpenPrompt][] = [];
+		const queued: [RpcPromptTicket, AgentMessage][] = [];
 		for (const [ticket, open] of this.#open) {
-			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open]);
+			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open.queuedMessage]);
+			for (const [message, delivered] of open.hookWork?.queued ?? []) {
+				if (!delivered && this.#isQueued?.(message)) queued.push([ticket, message]);
+			}
 		}
 		const result = edit();
 		let withdrawn = false;
-		for (const [ticket, open] of queued) {
-			if (this.#isQueued?.(open.queuedMessage!)) continue;
-			open.onWithdrawn?.();
-			this.#report(ticket, true, { status: "aborted" });
+		for (const [ticket, message] of queued) {
+			if (this.#isQueued?.(message)) continue;
+			const open = this.#open.get(ticket);
+			if (!open) continue;
+			if (open.hookWork) this.#settleHookMessage(open.hookWork, message);
+			else {
+				open.onWithdrawn?.();
+				this.#report(ticket, true, { status: "aborted" });
+			}
 			withdrawn = true;
 		}
 		if (withdrawn) this.#settledWithoutRun?.();
 		return result;
 	}
 
-	/** Track run boundaries; call after the event has been written so `prompt_result` follows its yield. */
+	/** Track run boundaries; call after the event has been written so `prompt_result` follows its `agent_end`. */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "agent_start") {
 			this.#agentStarts++;
+			this.#activeAgentPrompt = this.#promptScope.getStore();
+			const open = this.#activeAgentPrompt && this.#open.get(this.#activeAgentPrompt);
+			if (open) {
+				open.ownRunStarted = true;
+				if (open.hookWork) {
+					open.hookWork.running = true;
+					open.hookWork.admissionOrCompletion.resolve();
+				}
+			}
 			this.#refusalAtRunStart = this.#costCapRefusal?.();
 			return;
 		}
-		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
+		const runTicket = this.#activeAgentPrompt;
+		if (event.type === "agent_end") this.#activeAgentPrompt = undefined;
+		if (this.#open.size === 0) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
 		const outcome =
 			this.#costCapOutcome(this.#refusalAtRunStart) ??
@@ -286,6 +504,15 @@ export class RpcPromptResults {
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
+			if (open.detachHold) continue;
+			if (open.hookWork) {
+				this.#observeHookYield(open, open.hookWork, ticket === runTicket, outcome);
+				continue;
+			}
+			if (open.startsAtBegin === undefined && open.queuedMessage && !open.queuedDelivered) {
+				if (this.#isQueued?.(open.queuedMessage) !== true) this.dropped(ticket);
+				continue;
+			}
 			if (this.#ownsYield(open)) {
 				if (open.waiting) this.#report(ticket, true, outcome);
 				else open.ownOutcome ??= outcome;
@@ -295,16 +522,71 @@ export class RpcPromptResults {
 		}
 	}
 
+	#observeHookYield(open: OpenPrompt, hook: InputHookWork, ownsRun: boolean, outcome: RunOutcome): void {
+		let carriedHookWork = ownsRun && hook.running;
+		if (ownsRun) hook.running = false;
+		for (const [message, delivered] of hook.queued) {
+			if (delivered) {
+				carriedHookWork = true;
+				hook.queued.delete(message);
+			} else if (!this.#isQueued?.(message)) {
+				hook.queued.delete(message);
+			}
+		}
+		if (carriedHookWork) {
+			// Keep the first error, or an abort of work the agent actually took.
+			const previous = open.ownOutcome?.status;
+			if (
+				previous !== "error" &&
+				(outcome.status === "error" || previous === undefined || previous === "completed")
+			) {
+				open.ownOutcome = outcome;
+			}
+		}
+		this.#flushReport(hook.parent);
+	}
+
+	#settleHookMessage(hook: InputHookWork, message: AgentMessage): void {
+		hook.queued.delete(message);
+		this.#flushReport(hook.parent);
+	}
+
+	#abortHookRun(open: OpenPrompt, hook: InputHookWork): void {
+		let interrupted = hook.running;
+		hook.running = false;
+		for (const [message, delivered] of hook.queued) {
+			if (!delivered) continue;
+			hook.queued.delete(message);
+			interrupted = true;
+		}
+		if (interrupted && open.ownOutcome?.status !== "error") open.ownOutcome = { status: "aborted" };
+	}
+
+	#detachHookWork(open: OpenPrompt, hook: InputHookWork): void {
+		this.#abortHookRun(open, hook);
+		hook.queued.clear();
+		this.#flushReport(hook.parent);
+	}
+
 	/**
 	 * Whether this yield carries the prompt's work: with a queued message of its own, once the agent
 	 * took that message off the queue; once settled waiting, only if its own run had started by then
 	 * ({@link OpenPrompt.ownRunStarted}), so a joined prompt keeps waiting for a drained queue across
-	 * later runs; before it settles, once a run started after acceptance (recorded as `ownOutcome`).
+	 * later runs. A scoped prompt can only own a run associated with its dispatch.
 	 */
 	#ownsYield(open: OpenPrompt): boolean {
-		if (open.queuedMessage) return this.#isQueued?.(open.queuedMessage) !== true;
+		if (open.queuedMessage) {
+			return (
+				open.queuedDelivered === true ||
+				(open.startsAtBegin !== undefined && this.#isQueued?.(open.queuedMessage) !== true)
+			);
+		}
 		if (open.waiting) return open.ownRunStarted;
-		return this.#agentStarts > open.startsAtBegin;
+		return this.#hasStarted(open);
+	}
+
+	#hasStarted(open: OpenPrompt): boolean {
+		return open.startsAtBegin === undefined ? open.ownRunStarted : this.#agentStarts > open.startsAtBegin;
 	}
 
 	/** The `cost_cap` outcome when the cost gate refused a request after `since`. */
@@ -315,7 +597,27 @@ export class RpcPromptResults {
 	}
 
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
-		if (!this.#open.delete(ticket)) return;
+		const open = this.#open.get(ticket);
+		if (!open || open.hookWork) return;
+		open.report ??= { agentInvoked, outcome };
+		this.#flushReport(ticket);
+	}
+
+	#flushReport(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		const report = open?.report;
+		if (!report || open.detachHold) return;
+		const hookTicket = open.inputHook;
+		const inputHook = hookTicket && this.#open.get(hookTicket);
+		const hook = inputHook?.hookWork;
+		if (hook && (!hook.tasksSettled || hook.running || hook.queued.size > 0 || inputHook?.detachHold)) return;
+		const hookInvokedAgent = hookTicket !== undefined && this.hasAgentWork(hookTicket);
+		const outcome: RunOutcome =
+			report === "input-hook" || (hookInvokedAgent && !report.agentInvoked && report.outcome.status === "completed")
+				? (inputHook?.ownOutcome ?? { status: "aborted" })
+				: report.outcome;
+		const agentInvoked = report === "input-hook" || report.agentInvoked || hookInvokedAgent;
+		this.discard(ticket);
 		// A prompt command's response is written after the handler's remaining
 		// microtasks; deferring to the next macrotask keeps every prompt_result
 		// behind the response for the same id and lets queue drains land before
@@ -396,6 +698,7 @@ function promptError(message: AssistantMessage): RpcPromptError {
 type RpcExtensionUserMessageScope = {
 	hasAgentMessageTask: boolean;
 	pendingAgentMessageTasks: Set<Promise<void>>;
+	closed: boolean;
 };
 
 /**
@@ -405,18 +708,23 @@ type RpcExtensionUserMessageScope = {
  * with triggerTurn; that prompt's result must wait for the agent work.
  */
 export class RpcExtensionUserMessageTracker {
-	#activePromptScopes = new Set<RpcExtensionUserMessageScope>();
+	readonly #promptScope = new AsyncLocalStorage<RpcExtensionUserMessageScope>();
 
 	markAgentMessageTask(): void {
-		for (const scope of this.#activePromptScopes) {
-			scope.hasAgentMessageTask = true;
-		}
+		const scope = this.#activeScope();
+		if (scope) scope.hasAgentMessageTask = true;
 	}
 
 	trackAgentMessageTask(task: Promise<unknown>): void {
-		for (const scope of this.#activePromptScopes) {
-			this.#trackAgentMessageTaskForScope(scope, task);
-		}
+		const scope = this.#activeScope();
+		if (scope) this.#trackAgentMessageTaskForScope(scope, task);
+	}
+
+	#activeScope(): RpcExtensionUserMessageScope | undefined {
+		const scope = this.#promptScope.getStore();
+		// A sendUserInput already admitted into this scope can still run its own
+		// input hooks and send again while the original handler has returned.
+		if (scope && (!scope.closed || scope.pendingAgentMessageTasks.size > 0)) return scope;
 	}
 
 	#trackAgentMessageTaskForScope(scope: RpcExtensionUserMessageScope, task: Promise<unknown>): void {
@@ -446,18 +754,18 @@ export class RpcExtensionUserMessageTracker {
 		const scope: RpcExtensionUserMessageScope = {
 			hasAgentMessageTask: false,
 			pendingAgentMessageTasks: new Set(),
+			closed: false,
 		};
-		this.#activePromptScopes.add(scope);
 		let prompt: Promise<T>;
 		try {
-			prompt = startPrompt();
+			prompt = this.#promptScope.run(scope, startPrompt);
 		} catch (error) {
-			this.#activePromptScopes.delete(scope);
+			scope.closed = true;
 			throw error;
 		}
 		return {
 			prompt: prompt.finally(() => {
-				this.#activePromptScopes.delete(scope);
+				scope.closed = true;
 			}),
 			hasAgentMessageTask: () => scope.hasAgentMessageTask,
 			waitForAgentMessageTasks: () => this.#waitForAgentMessageTasks(scope),
@@ -487,6 +795,7 @@ export function reportPromptResult(input: {
 		})
 		.catch(cause => {
 			if (cause instanceof PromptDroppedError) return input.results.dropped(input.ticket, cause.refusal);
+			if (cause instanceof InputSessionChangedError) return input.results.refuseStaleSend(input.ticket);
 			const error = toError(cause);
 			input.onError(error);
 			input.results.fail(input.ticket, error.message, rpcBusyCode(error));
@@ -513,12 +822,14 @@ export function watchAndReportPromptResult(input: {
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
 	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() =>
-		input.startPrompt(
-			() => {
-				input.results.admitted(input.ticket);
-				admitted.resolve();
-			},
-			() => input.results.claiming(input.ticket),
+		input.results.withPrompt(input.ticket, () =>
+			input.startPrompt(
+				() => {
+					input.results.admitted(input.ticket);
+					admitted.resolve();
+				},
+				() => input.results.claiming(input.ticket),
+			),
 		),
 	);
 	reportPromptResult({
@@ -526,7 +837,8 @@ export function watchAndReportPromptResult(input: {
 		prompt: trackedPrompt.prompt,
 		results: input.results,
 		onError: input.onError,
-		hasExtensionAgentMessageTask: trackedPrompt.hasAgentMessageTask,
+		hasExtensionAgentMessageTask: () =>
+			input.results.hasQueuedWork(input.ticket) || trackedPrompt.hasAgentMessageTask(),
 		waitForExtensionAgentMessageTasks: trackedPrompt.waitForAgentMessageTasks,
 	});
 	const settled = () => admitted.resolve();

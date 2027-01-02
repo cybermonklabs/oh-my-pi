@@ -399,6 +399,69 @@ describe("Codex live steering under a dispatch hold", () => {
 			{ event: "abort", paused: true, aborted: true },
 		]);
 	});
+
+	// The caller's session can change while a claimed steer waits at the hold, so the claim is asked once it opens.
+	it("asks a claimed steer again once a pause ends, and sends none the caller no longer owns", async () => {
+		const created = Promise.withResolvers<void>();
+		scriptSteeredSocket(created);
+		const typed = typedSteering("use tabs", observe);
+		let owned = true;
+		const source: LiveSteering = {
+			wait: typed.source.wait,
+			claim: async signal => {
+				const claim = await typed.source.claim(signal);
+				if (!claim) return undefined;
+				return {
+					...claim,
+					canSend: () => {
+						observe(owned ? "owned" : "not owned");
+						return owned;
+					},
+				};
+			},
+		};
+		const parked = Promise.withResolvers<void>();
+		let pauses = 0;
+		// The pause starts once the input is claimed, before the steer goes out.
+		const hold = (): Promise<void> | void => {
+			if (typed.claimed() && pauses++ === 0) {
+				gate.pause();
+				observe("pause");
+				parked.resolve();
+			}
+			return gate.hold();
+		};
+
+		const first = streamSimple(
+			createModel(),
+			{ systemPrompt: SYSTEM, messages: [user] },
+			{ ...requestOptions(source), beforeDispatch: hold },
+		).result();
+		await created.promise;
+		await nextTurn();
+		typed.queue();
+		await parked.promise;
+		owned = false;
+		observe("resume");
+		gate.resume();
+		for (let turn = 0; turn < 100 && typed.settled() === undefined; turn++) await nextTurn();
+		FakeSocket.instances[0]?.emit({
+			type: "response.completed",
+			response: { id: "resp_1", status: "completed", usage: USAGE },
+		});
+		const message = await first;
+
+		expect(observed).toEqual([
+			{ event: "send:response.create", paused: false, aborted: false },
+			{ event: "claim", paused: false, aborted: false },
+			{ event: "pause", paused: true, aborted: false },
+			{ event: "resume", paused: true, aborted: false },
+			{ event: "not owned", paused: false, aborted: false },
+		]);
+		expect(typed.settled()).toBe("rejected");
+		expect(FakeSocket.sent.map(frame => frame.type)).toEqual(["response.create"]);
+		expect(message.stopReason).toBe("stop");
+	});
 });
 
 describe("Codex websocket connects under a dispatch hold", () => {

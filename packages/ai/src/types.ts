@@ -973,6 +973,11 @@ export interface StreamOptions {
 	 */
 	beforeHttpAttempt?: () => void;
 	/**
+	 * @internal Called at transport send, after any hold and after `beforeHttpAttempt`. A setup send checks ownership
+	 * without opening the model turn.
+	 */
+	beforeWireDispatch?: (startsModelRequest?: boolean) => void;
+	/**
 	 * The caller's router chose this call's model for it, so no model-call guard is asked (`addModelCallGuard`), except
 	 * after a `beforeDispatch` that held the call.
 	 */
@@ -1178,6 +1183,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Recheck the exact claim immediately before the provider sends its control frame. */
+	canSend?(): boolean;
 	/** Told that the input was sent, before the server acknowledges it. */
 	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */

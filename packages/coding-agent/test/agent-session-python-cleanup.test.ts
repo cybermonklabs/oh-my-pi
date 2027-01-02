@@ -482,7 +482,7 @@ describe("AgentSession python cleanup", () => {
 		expect(nextKernel.shutdownCalls).toBe(1);
 	});
 
-	it("releases a kernel started for the target of a switch that rolls back, keeping the restored one", async () => {
+	it("starts no kernel for the target of a switch that rolls back, keeping the restored one", async () => {
 		const originalKernel = new FakeKernel();
 		const targetKernel = new FakeKernel();
 		mockKernelStart(originalKernel, targetKernel);
@@ -492,7 +492,8 @@ describe("AgentSession python cleanup", () => {
 		const targetSessionFile = targetManager.getSessionFile()!;
 		await targetManager.close();
 		const session = await createSession({ persisted: true, switchHookCode: "print('target')" });
-		// Fail the first step after the hook while the target is adopted, forcing rollback.
+		// Fail a step before the commit while the target is adopted, forcing rollback. The switch's hooks run only
+		// once it has committed (INFRA-10348), so the hook never starts a kernel for the target.
 		const replaceMessages = session.agent.replaceMessages.bind(session.agent);
 		let failed = false;
 		vi.spyOn(session.agent, "replaceMessages").mockImplementation(messages => {
@@ -506,10 +507,9 @@ describe("AgentSession python cleanup", () => {
 		await session.executePython("print('original')");
 		await expect(session.switchSession(targetSessionFile)).rejects.toThrow("replace failed");
 		expect(session.sessionFile).not.toBe(targetSessionFile);
-		await targetKernel.whenDead();
 		await session.executePython("print('after')");
 
-		expect(targetKernel.executeCalls).toEqual(["print('target')"]);
+		expect(targetKernel.executeCalls).toEqual([]);
 		expect(originalKernel.shutdownCalls).toBe(0);
 		expect(originalKernel.executeCalls).toEqual(["print('original')", "print('after')"]);
 	});

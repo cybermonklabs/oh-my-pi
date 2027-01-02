@@ -272,7 +272,6 @@ export function streamMock(
 		return stream;
 	}
 
-	model.calls.push({ context, options });
 	void runMock(stream, model, context, options);
 	return stream;
 }
@@ -314,6 +313,8 @@ async function runMock(
 
 	let handler: MockHandler | undefined;
 	try {
+		options?.beforeWireDispatch?.();
+		model.calls.push({ context, options });
 		handler = await pullHandler(model);
 	} catch (err) {
 		stream.fail(err);

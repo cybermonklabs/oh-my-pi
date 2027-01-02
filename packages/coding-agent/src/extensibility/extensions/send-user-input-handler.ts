@@ -23,12 +23,18 @@
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
 import { type AgentSession, PromptDroppedError } from "../../session/agent-session";
 import type { PromptOptions } from "../../session/agent-session-types";
+import {
+	bindInputLifetime,
+	captureInputLifetime,
+	extensionInputFor,
+	type InputLifetime,
+	InputSessionChangedError,
+	runWithExtensionInput,
+} from "../../session/input-lifetime";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import type { SlashCommandHost } from "../../slash-commands/types";
+import type { SlashCommandHost, SlashCommandRuntime } from "../../slash-commands/types";
 import type { SendUserInputOptions, SendUserInputResult } from "./types";
-
-const SESSION_CHANGED_ERROR = "The session changed while processing extension input.";
 
 /** A built-in slash command, marked with how `sendUserInput` answers it. */
 export interface UserInputBuiltinCommand {
@@ -70,10 +76,13 @@ export function headlessSlashCommandHost(
 	};
 }
 
-type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | "prepareInput" | "images"> & {
-	streamingBehavior: NonNullable<PromptOptions["streamingBehavior"]>;
-	assertInputCurrent: () => void;
-};
+type UserInputTracking = Pick<PromptOptions, "onPromptQueued"> & Pick<SlashCommandRuntime, "trackScheduledAgentWork">;
+
+type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | "prepareInput" | "images"> &
+	UserInputTracking & {
+		streamingBehavior: NonNullable<PromptOptions["streamingBehavior"]>;
+		assertInputCurrent: () => void;
+	};
 
 /** Whether input sent now waits before it runs: behind a run, or for a plugin reload or a project move. */
 function inputWaits(session: AgentSession): boolean {
@@ -99,19 +108,27 @@ export async function sendSessionUserInput(
 	options?: SendUserInputOptions,
 	host?: SlashCommandHost,
 	stop?: () => Error | undefined,
+	tracking?: UserInputTracking,
 ): Promise<SendUserInputResult> {
-	// The input belongs to the session it was sent to; `/new` or a switch to another session replaces that,
-	// and a return to it later is a new activation, not the one the input was sent to.
-	// It is checked before each `input` handler, before dispatch, and when the prompt is admitted.
+	const expectedSessionId = options?.expectedSessionId;
+	const inherited = extensionInputFor(session.sessionManager);
 	const sessionId = session.sessionManager.getSessionId();
+	if (expectedSessionId !== undefined && expectedSessionId !== sessionId) {
+		throw new InputSessionChangedError();
+	}
 	const activation = session.sessionActivation;
 	const sessionIsCurrent = (): boolean =>
 		session.sessionManager.getSessionId() === sessionId && session.sessionActivation === activation;
-	const inputIsCurrent = (): boolean => stop?.() === undefined && sessionIsCurrent();
+	const lifetime = captureInputLifetime(
+		session.sessionManager,
+		() => stop?.() === undefined && sessionIsCurrent() && inherited?.isCurrent() !== false,
+	);
 	const assertInputCurrent = (): void => {
 		const stopped = stop?.();
 		if (stopped) throw stopped;
-		if (!sessionIsCurrent()) throw new Error(SESSION_CHANGED_ERROR);
+		if (!sessionIsCurrent() || !lifetime.ownsJournal() || inherited?.isCurrent() === false) {
+			throw new InputSessionChangedError();
+		}
 	};
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const tag = options?.tag;
@@ -128,6 +145,7 @@ export async function sendSessionUserInput(
 	try {
 		// Keep the origin read inside admission cleanup in case its getter throws.
 		const route: UserInputRoute = {
+			...tracking,
 			streamingBehavior,
 			tag,
 			origin: options?.origin,
@@ -135,10 +153,11 @@ export async function sendSessionUserInput(
 			prepareInput,
 			assertInputCurrent,
 		};
-		const result = await submitUserInput(session, text, route, host, inputIsCurrent);
+		const result = await submitUserInput(session, text, route, host, lifetime, inherited !== undefined);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
 	} catch (error) {
 		if (admission?.withdrawn) return { handled: "withdrawn" };
+		if (error instanceof PromptDroppedError) assertInputCurrent();
 		throw error;
 	} finally {
 		admission?.finish();
@@ -147,14 +166,20 @@ export async function sendSessionUserInput(
 
 /**
  * Waits for a prompt or skill to be sent. One that an abort drops counts as sent, as typed input that loses its turn
- * does; one that the session refuses because it is being replaced, reloaded or closed rejects.
+ * does. One that the session refuses because it is being replaced, reloaded or closed rejects, and so does one whose
+ * session or journal no longer owns it: `inputIsWanted` throws for that. A drop of a withdrawn input resolves false.
  */
-async function sentToSession(session: AgentSession, sending: Promise<boolean>): Promise<boolean> {
+async function sentToSession(
+	session: AgentSession,
+	sending: Promise<boolean>,
+	inputIsWanted: () => boolean,
+): Promise<boolean> {
 	try {
 		return await sending;
 	} catch (error) {
 		if (!(error instanceof PromptDroppedError)) throw error;
-		if (session.isSessionTransitioning || session.isDisposed) throw new Error(SESSION_CHANGED_ERROR);
+		if (!inputIsWanted()) return false;
+		if (session.isSessionTransitioning || session.isDisposed) throw new InputSessionChangedError();
 		return true;
 	}
 }
@@ -164,34 +189,57 @@ async function submitUserInput(
 	text: string,
 	route: UserInputRoute,
 	host: SlashCommandHost | undefined,
-	inputIsCurrent: () => boolean,
+	lifetime: InputLifetime,
+	relayed: boolean,
 ): Promise<SendUserInputResult> {
-	route.assertInputCurrent();
+	const inputIsWanted = () => {
+		if (route.inputAdmission?.withdrawn) return false;
+		route.assertInputCurrent();
+		if (!lifetime.isCurrent()) throw new InputSessionChangedError();
+		return true;
+	};
+	if (lifetime.selectionPending) {
+		// Input sent while its session is being left is refused at once. Only input that a hook of an earlier
+		// submission relays waits for the selection, with the submission it came from.
+		if (!relayed) {
+			route.assertInputCurrent();
+			throw new InputSessionChangedError();
+		}
+		await lifetime.waitForSelection();
+	}
+	if (!inputIsWanted()) return { handled: "withdrawn" };
 	// The ingress hook RPC's `prompt` and interactive Enter run before anything else; a handler that
 	// forwards input through `sendUserInput` tells its own calls apart by `source`.
 	const runner = session.extensionRunner;
 	if (runner?.hasHandlers("input")) {
 		const admission = route.inputAdmission;
-		// Checked before each handler: a handler that outlasts the input's session, or the host, hands it to no other.
-		const input = await runner.emitInput(
-			text,
-			undefined,
-			"extension",
-			() => admission?.withdrawn === true || !inputIsCurrent(),
+		let interrupted = false;
+		const input = await runWithExtensionInput(lifetime, () =>
+			runner.emitInput(text, undefined, "extension", () => {
+				if (admission?.withdrawn) return (interrupted = true);
+				return lifetime.selectionPending ?? (interrupted ||= !lifetime.isCurrent());
+			}),
 		);
-		if (admission?.withdrawn) return { handled: "withdrawn" };
-		// Never answer for, or run the input in, the session that replaced its own.
-		route.assertInputCurrent();
+		if (lifetime.selectionPending) await lifetime.waitForSelection();
+		if (!inputIsWanted()) return { handled: "withdrawn" };
+		if (interrupted) throw new InputSessionChangedError();
 		if (input.handled) return { handled: "command" };
 		if (input.text !== undefined) text = input.text;
 		route.images = input.images;
 	}
+	await lifetime.waitForSelection();
+	if (!inputIsWanted()) return { handled: "withdrawn" };
 	if (!text.trim() && !route.images?.length) return { handled: "command" };
 
 	const skill = resolveRpcSkillInvocation(session, text);
 	if (skill) {
 		trackLiveQueue(session, route);
-		await sentToSession(session, runRpcSkillCommand(session, skill, route));
+		const submitted = await sentToSession(
+			session,
+			runRpcSkillCommand(session, skill, bindInputLifetime({ ...route, throwOnDrop: true }, lifetime)),
+			inputIsWanted,
+		);
+		if (!submitted && !inputIsWanted()) return { handled: "withdrawn" };
 		return { handled: "skill" };
 	}
 
@@ -206,7 +254,7 @@ async function submitUserInput(
 		route.inputAdmission?.finish();
 		route.inputAdmission = undefined;
 		const printed: string[] = [];
-		const result = await builtin.handle(parsed, {
+		const runtime: SlashCommandRuntime = {
 			session,
 			sessionManager: session.sessionManager,
 			settings: session.settings,
@@ -214,6 +262,7 @@ async function submitUserInput(
 			...commandHost,
 			// The caller's origin overrides the typed-input host's origin.
 			origin: route.origin,
+			trackScheduledAgentWork: route.trackScheduledAgentWork,
 			output: (line, status) => {
 				printed.push(line);
 				return commandHost.output(line, status);
@@ -230,12 +279,23 @@ async function submitUserInput(
 						commandHost.report?.(title, text);
 					}
 				: undefined,
-		});
+		};
+		const result = await builtin.handle(parsed, bindInputLifetime(runtime, lifetime));
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
+			await lifetime.waitForSelection();
+			if (!inputIsWanted()) return { handled: "withdrawn" };
 			trackLiveQueue(session, route);
 			// An abort that drops the prompt still answers `prompt`, as a typed prompt that loses its turn does.
-			await sentToSession(session, session.prompt(result.prompt, { ...route, typedText: text, throwOnDrop: true }));
+			const submitted = await sentToSession(
+				session,
+				session.prompt(
+					result.prompt,
+					bindInputLifetime({ ...route, typedText: text, throwOnDrop: true }, lifetime),
+				),
+				inputIsWanted,
+			);
+			if (!submitted && !inputIsWanted()) return { handled: "withdrawn" };
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.
@@ -244,7 +304,12 @@ async function submitUserInput(
 	}
 
 	trackLiveQueue(session, route);
-	const submitted = await sentToSession(session, session.prompt(text, { ...route, throwOnDrop: true }));
+	const submitted = await sentToSession(
+		session,
+		session.prompt(text, bindInputLifetime({ ...route, throwOnDrop: true }, lifetime)),
+		inputIsWanted,
+	);
+	if (!submitted && !inputIsWanted()) return { handled: "withdrawn" };
 	// The outer admission converts a withdrawn prompt separately from locally handled commands.
 	return { handled: submitted ? "prompt" : "command" };
 }

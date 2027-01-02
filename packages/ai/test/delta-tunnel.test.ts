@@ -20,7 +20,7 @@ import { DeltaTunnelSession, DeltaTunnelSessions } from "@oh-my-pi/pi-ai/provide
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { complete, completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { lastDispatchOrigin, transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createInitialAssistantMessage } from "../src/providers/assistant-stream";
@@ -1776,6 +1776,124 @@ describeTunnel("pi-native provider delta tunnel", () => {
 });
 
 describeTunnel("stencil provider delta tunnel", () => {
+	it.each([
+		{ stale: false, fallback: false, frames: 1, posts: 0 },
+		{ stale: true, fallback: false, frames: 0, posts: 0 },
+		{ stale: false, fallback: true, frames: 0, posts: 1 },
+		{ stale: true, fallback: true, frames: 0, posts: 0 },
+	])("checks the journal after the delta tunnel upgrade ($stale, $fallback)", async scenario => {
+		let current = true;
+		let checks = 0;
+		const observed: unknown[] = [];
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
+			refuse() {
+				current = !scenario.stale;
+				if (scenario.fallback) return new Response("try HTTP", { status: 503 });
+			},
+		});
+		const model = stencilModel(server.url, "vendor/chat-test", "openai-completions");
+		const refusal = new DOMException("The selected journal changed", "AbortError");
+		const options = withTransportFetch(model, {
+			fetch: undefined as FetchImpl | undefined,
+			deltaTunnel: true,
+			sessionId: "journal-ownership",
+			beforeWireDispatch() {
+				checks++;
+				if (!current) throw refusal;
+			},
+			onWireRequest: (transport, _model, url, _headers, body) => observed.push([transport, String(url), body]),
+		});
+		const fetch = options.fetch;
+		if (!fetch) throw new Error("Expected the configured tunnel transport");
+		const body = JSON.stringify({ input: "held input" });
+		const response = post(fetch, server.url, body);
+		const outcome = await response.then(
+			async result => ({ text: await result.text(), refused: false }),
+			error => ({ text: "", refused: error === refusal }),
+		);
+		expect(server.upgrades).toBe(1);
+		expect([server.requests.length, server.httpCalls]).toEqual([scenario.frames, scenario.posts]);
+		expect(outcome).toEqual({
+			text: scenario.stale ? "" : scenario.fallback ? "http" : "tunnel",
+			refused: scenario.stale,
+		});
+		// One check where the request goes out, none as it is handed to the tunnel: the check takes it as sent.
+		expect(checks).toBe(1);
+		expect(lastDispatchOrigin(model)).toBe(scenario.stale ? undefined : new URL(server.url).origin);
+		// A capture hears only of a request the final check let out: a refused one was never sent.
+		expect(observed).toEqual(scenario.stale ? [] : [["http", `${server.url}/v1/messages`, body]]);
+	});
+
+	it.each([
+		{ resend: "tunnel", upgrades: 2, posts: 0, text: "tunnel" },
+		{ resend: "http", upgrades: 1, posts: 1, text: "http" },
+	] as const)("tells a wire observer once when a request the tunnel sent goes again by $resend", async scenario => {
+		let admitted = 0;
+		const observed: unknown[] = [];
+		const server = startScripted((ws, seq, _header, index) => {
+			if (index > 0) answer(ws, seq, "tunnel");
+			// Nothing was dispatched: `draining` sends it again on a new socket, another refusal over HTTP.
+			else refuse(ws, seq, scenario.resend === "tunnel" ? "draining" : "busy");
+		});
+		const model = stencilModel(server.url, "vendor/chat-test", "openai-completions");
+		const options = withTransportFetch(model, {
+			fetch: undefined as FetchImpl | undefined,
+			deltaTunnel: true,
+			sessionId: `observed-once-${scenario.resend}`,
+			beforeWireDispatch() {
+				admitted++;
+			},
+			onWireRequest: (transport, _model, url, _headers, body) => observed.push([transport, String(url), body]),
+		});
+		const fetch = options.fetch;
+		if (!fetch) throw new Error("Expected the configured tunnel transport");
+		const body = JSON.stringify({ input: "sent twice" });
+		expect(await (await post(fetch, server.url, body)).text()).toBe(scenario.text);
+		expect([server.upgrades, server.httpCalls]).toEqual([scenario.upgrades, scenario.posts]);
+		// Each send is admitted on its own, but it is the same request: the observer hears of it once.
+		expect(admitted).toBe(2);
+		expect(observed).toEqual([["http", `${server.url}/v1/messages`, body]]);
+	});
+
+	it("tells a wire observer only of a tunneled request whose frames went out, when the observer aborts it", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
+		const model = stencilModel(server.url, "vendor/chat-test", "openai-completions");
+		const controller = new AbortController();
+		const observed: unknown[] = [];
+		const steps: string[] = [];
+		const options = withTransportFetch(model, {
+			fetch: undefined as FetchImpl | undefined,
+			deltaTunnel: true,
+			sessionId: "observer-aborts",
+			beforeWireDispatch() {
+				steps.push("check");
+			},
+			onWireRequest: (transport, _model, url, _headers, body) => {
+				steps.push("observe");
+				observed.push([transport, String(url), body]);
+				// The observer's own code ends the request it was told of.
+				controller.abort();
+			},
+		});
+		const fetch = options.fetch;
+		if (!fetch) throw new Error("Expected the configured tunnel transport");
+		const aborting = JSON.stringify({ input: "aborted by its observer" });
+		const next = JSON.stringify({ input: "the next turn" });
+		await expect(post(fetch, server.url, aborting, { signal: controller.signal })).rejects.toThrow();
+		// The next turn's answer comes after the server took every frame the aborted request sent before it.
+		expect(await (await post(fetch, server.url, next)).text()).toBe("tunnel");
+		// The ownership check still runs before each request goes out, and the observer after it.
+		expect(steps).toEqual(["check", "observe", "check", "observe"]);
+		expect(observed).toEqual([
+			["http", `${server.url}/v1/messages`, aborting],
+			["http", `${server.url}/v1/messages`, next],
+		]);
+		// The observer heard of the aborted request, so its frames reached the server.
+		expect(server.requests.map(request => request.header.sum)).toEqual(
+			[aborting, next].map(body => tunnelBodySum(ENCODER.encode(body))),
+		);
+	});
+
 	const ROUTES = [
 		{
 			id: "anthropic/claude-test",

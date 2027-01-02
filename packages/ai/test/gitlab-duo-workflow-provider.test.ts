@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import {
 	buildGitLabDuoWorkflowApprovalStartRequest,
 	buildGitLabDuoWorkflowCreateBody,
@@ -40,6 +41,7 @@ import type {
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { lastDispatchOrigin } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
@@ -1644,3 +1646,58 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		expect(gitLabDuoWorkflowErrorText(42)).toBe("42");
 	});
 });
+
+for (const branch of [false, true]) {
+	it(`checks selected input ownership when GitLab opens its socket (branch: ${branch})`, async () => {
+		const rest = duoFetch();
+		const { factory, at } = socketFactory();
+		let stale = false;
+		const result = streamDuo(rest.fetch, factory, {
+			beforeWireDispatch() {
+				if (stale) throw new DOMException("Selected journal changed", "AbortError");
+			},
+		}).result();
+		const socket = await at(0);
+		expect(socket.sent).toEqual([]);
+		stale = branch;
+		socket.open();
+		socket.frame(INPUT_REQUIRED);
+		await result;
+		expect(socket.sent).toHaveLength(branch ? 0 : 1);
+		if (!branch) expect(JSON.parse(socket.sent[0]!).startRequest).toBeDefined();
+	});
+}
+
+for (const branch of [false, true]) {
+	it(`keeps GitLab setup separate from a model dispatch (branch: ${branch})`, async () => {
+		const rest = duoFetch();
+		const { factory, at } = socketFactory();
+		let sendingInOriginalJournal = true;
+		let modelDispatches = 0;
+		const options: GitLabDuoWorkflowOptions = {
+			apiKey: "fixture-key",
+			fetch: rest.fetch,
+			rootNamespaceId: ROOT,
+			webSocketFactory: factory,
+			beforeWireDispatch(startsModelRequest = true) {
+				if (!sendingInOriginalJournal) throw new DOMException("Selected journal changed", "AbortError");
+				if (startsModelRequest) modelDispatches++;
+			},
+		};
+		const result = streamSimple(model, context, options).result();
+		const socket = await at(0);
+		const setupDispatches = modelDispatches;
+		const setupRequests = rest.requests.length;
+		sendingInOriginalJournal = !branch;
+		socket.open();
+		socket.frame(INPUT_REQUIRED);
+		await result;
+		expect(setupRequests).toBeGreaterThan(0);
+		expect(rest.requests.some(request => request.method === "POST")).toBe(true);
+		expect(setupDispatches).toBe(0);
+		// Setup requests are not the model request: they leave no origin for a connection warm-up.
+		expect(lastDispatchOrigin(model)).toBeUndefined();
+		expect(socket.sent).toHaveLength(branch ? 0 : 1);
+		expect(modelDispatches).toBe(branch ? 0 : 1);
+	});
+}

@@ -44,6 +44,8 @@ describe("RPC input sent while an extension command leaves the session", () => {
 					);
 				const answers = Promise.all([answer(client.steer("turn left")), answer(client.followUp("then stop"))]);
 				expect(await withTimeout(answers, 10_000, "a refused message got no answer")).toEqual([REFUSED, REFUSED]);
+				// The leave goes on once both are answered, and only then: an answer that waited for the leave never came.
+				await Bun.write(path.join(dir.path(), "release-leave"), "");
 				await withTimeout(left, 10_000, "the session was never left");
 				await client.waitForSettled(10_000);
 				const { queuedMessageCount } = await client.getState();

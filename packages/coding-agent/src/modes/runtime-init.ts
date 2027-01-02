@@ -6,11 +6,12 @@
  * behavior, and UI context differ between callers — those stay as
  * caller-supplied hooks.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { toError } from "@oh-my-pi/pi-utils";
 import { createExtensionAgentActions } from "../extensibility/extensions/agents-handler";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
-import { dispatchSessionMessage } from "../extensibility/extensions/send-message-handler";
+import { dispatchInputSend, dispatchSessionMessage } from "../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
@@ -36,6 +37,10 @@ export interface InitializeExtensionsOptions {
 	markAgentInvokingMessage?: () => void;
 	/** Optional lifecycle hook for extension-originated sends whose success/failure determines turn ownership. */
 	trackAgentInvokingMessage?: (task: Promise<unknown>) => void;
+	/** Observes extension sends that were admitted to a queue. */
+	trackAgentQueuedMessage?: (messages: readonly AgentMessage[]) => void;
+	/** Observes the lifetime of a turn scheduled by a built-in. */
+	trackScheduledAgentWork?: (completion: Promise<void>) => void;
 	/** Optional observer of every extension-originated send, turn-triggering or not. */
 	trackExtensionSend?: (task: Promise<unknown>) => void;
 	/** Optional filter applied to tool names an extension activates. */
@@ -93,6 +98,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		uiContext,
 		markAgentInvokingMessage,
 		trackAgentInvokingMessage,
+		trackAgentQueuedMessage,
+		trackScheduledAgentWork,
 		trackExtensionSend,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
@@ -110,10 +117,13 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			sendMessage: (message, sendOptions) => {
 				const held = runner.sends.holding;
 				const sendTask = dispatchSessionMessage(session, runner.sends, message, sendOptions, options =>
-					session.sendCustomMessage(message, options),
+					session.sendCustomMessage(
+						message,
+						trackAgentQueuedMessage ? { ...options, onPromptQueued: trackAgentQueuedMessage } : options,
+					),
 				);
 				trackExtensionSend?.(sendTask);
-				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
+				if (trackAgentInvokingMessage || sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn
 					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
 					// result should mark this send as agent-invoking, so downstream trackers (RPC's
@@ -144,7 +154,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
-				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
+				const options = trackAgentQueuedMessage
+					? { ...sendOptions, onPromptQueued: trackAgentQueuedMessage }
+					: sendOptions;
+				const sendTask = dispatchInputSend(session, runner.sends, () => session.sendUserMessage(content, options));
 				trackExtensionSend?.(sendTask);
 				if (trackAgentInvokingMessage) {
 					trackAgentInvokingMessage(sendTask);
@@ -159,7 +172,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				return sendTask;
 			},
 			sendUserInput: (text, inputOptions) => {
-				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost, sendUserInputStop);
+				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost, sendUserInputStop, {
+					onPromptQueued: trackAgentQueuedMessage,
+					trackScheduledAgentWork,
+				});
 				trackExtensionSend?.(inputTask);
 				// A submitted prompt or skill starts a turn, and so does a built-in that reports one (`/retry`);
 				// the rest handle the text locally.

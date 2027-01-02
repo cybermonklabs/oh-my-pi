@@ -64,7 +64,16 @@ import {
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { hasVisibleAssistantContent } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
-import { cloneJsonTree, Laps, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import {
+	cloneJsonTree,
+	Laps,
+	logger,
+	sanitizeText,
+	sleepLong,
+	structuredCloneJSON,
+	toError,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
@@ -102,6 +111,7 @@ import { isToolDeadlineMs, ToolCallDeadline } from "./tool-deadline";
 import type {
 	AgentContext,
 	AgentEvent,
+	AgentInputOwnership,
 	AgentLoopConfig,
 	AgentMessage,
 	AgentPreModelCallResult,
@@ -1452,6 +1462,33 @@ function resolveAsidesForDiscard(entries: readonly AsideMessage[], start: number
 	return out;
 }
 
+const UNOWNED_INPUT = Symbol("Input belongs to another session");
+
+async function waitForInputSelection(owners: Iterable<AgentInputOwnership>, signal?: AbortSignal): Promise<void> {
+	for (const owner of owners) {
+		let pending: Promise<void> | undefined;
+		while (!signal?.aborted && !owner.dispatched && (pending = owner.selectionPending)) {
+			await untilAborted(signal, pending).catch(error => {
+				if (!signal?.aborted) throw error;
+			});
+		}
+	}
+}
+
+function inputOwners(
+	config: AgentLoopConfig,
+	messages: readonly AgentMessage[],
+	runOwner?: AgentInputOwnership,
+): Set<AgentInputOwnership> {
+	const owners = new Set<AgentInputOwnership>();
+	if (runOwner && !runOwner.dispatched) owners.add(runOwner);
+	for (const message of messages) {
+		const owner = config.getInputOwnership?.(message);
+		if (owner && !owner.dispatched) owners.add(owner);
+	}
+	return owners;
+}
+
 function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 	for (const message of messages) {
 		try {
@@ -1503,21 +1540,74 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	const runOwner = config.getInputOwnership?.();
+	const runLost = () =>
+		runOwner?.dispatched === false &&
+		(!runOwner.ownsJournal() || (runOwner.selectionPending === undefined && !runOwner.isCurrent()));
+	const unowned = (message: AgentMessage) => {
+		if (config.isInputSuppressed?.(message)) return true;
+		const owner = config.getInputOwnership?.(message);
+		return owner?.dispatched === false && (!owner.ownsJournal() || (owner === runOwner && runLost()));
+	};
+	const discardInputs = (discarded: readonly AgentMessage[]): void => {
+		if (discarded.length === 0) return;
+		const removed = new Set(discarded);
+		for (const list of [currentContext.messages, newMessages]) {
+			for (let i = list.length - 1; i >= 0; i--) {
+				if (removed.has(list[i])) list.splice(i, 1);
+			}
+		}
+		config.discardUnownedInput?.(discarded);
+		discardAsides(discarded, new Error("The selected session changed before delivery."));
+	};
+	const removeUnowned = (messages: readonly AgentMessage[]): AgentMessage[] => {
+		discardInputs(messages.filter(unowned));
+		return messages.filter(message => !unowned(message));
+	};
 	/** Tells the host the input is committed, then emits it. */
 	const emitInputs = (messages: readonly AgentMessage[]): void => {
+		messages = removeUnowned(messages);
+		messages = messages.filter(message => {
+			const owner = config.getInputOwnership?.(message);
+			return owner?.dispatched !== false || owner.selectionPending === undefined;
+		});
 		if (messages.length > 0) config.onInputMessagesEmitted?.(messages);
 		pushInputMessages(stream, messages);
 	};
-	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
-		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
+	const endAbortedBeforeModel = async (
+		messages: AgentMessage[],
+		turnOpen: boolean,
+		stale = false,
+	): Promise<boolean> => {
+		if (!stale && (!signal?.aborted || !config.isUndeliveredQueuedMessage)) return false;
 		preparation?.end("aborted", messages.length);
-		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
+		const staleInput = stale || runLost();
+		const undelivered = new Set(
+			messages.filter(message => unowned(message) || config.isUndeliveredQueuedMessage?.(message)),
+		);
 		for (const list of [currentContext.messages, newMessages]) {
 			for (let i = list.length - 1; i >= 0; i--) {
 				if (undelivered.has(list[i])) list.splice(i, 1);
 			}
 		}
 		if (!turnOpen) stream.push({ type: "turn_start" });
+		if (staleInput) {
+			const staleSignal = AbortSignal.abort("The selected session changed before dispatch.");
+			const aborted = emitAbortedAssistantMessage(
+				null,
+				false,
+				new Set(),
+				currentContext,
+				config,
+				stream,
+				staleSignal,
+				false,
+			);
+			newMessages.push(aborted);
+			await emitTurnEnd(stream, currentContext, aborted, [], config, staleSignal, { willContinue: false });
+			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+			return true;
+		}
 		emitInputs(messages.filter(message => !undelivered.has(message)));
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
@@ -1608,8 +1698,11 @@ async function runLoopBody(
 		// steering stays parked until after the batch — injecting a message
 		// between the tool_use blocks and their results would break the
 		// provider's pairing invariant.
+		if (runOwner?.selectionPending) await waitForInputSelection([runOwner], signal);
+		if (runLost() && (await endAbortedBeforeModel(messagesToEmit, turnOpen, true))) return;
 		const resumeTail = unpairedToolCallTail(currentContext.messages);
 		if (resumeTail) {
+			const replayOwner = runOwner?.dispatched === false ? runOwner : undefined;
 			stream.push({ type: "turn_start" });
 			emitInputs(messagesToEmit);
 			messagesToEmit = [];
@@ -1623,7 +1716,10 @@ async function runLoopBody(
 				telemetry,
 				invokeAgentSpan,
 				[],
+				replayOwner,
 			);
+			if (replayOwner?.selectionPending) await waitForInputSelection([replayOwner], signal);
+			if (runLost() && (await endAbortedBeforeModel(messagesToEmit, turnOpen, true))) return;
 			for (const result of executionResult.toolResults) {
 				currentContext.messages.push(result);
 				newMessages.push(result);
@@ -1670,6 +1766,15 @@ async function runLoopBody(
 					throw error;
 				}
 			}
+			// Input drained here passes the same ownership checks as input a request takes: a selection change that
+			// began during the drain settles first, and input that no longer belongs to this run's journal is discarded.
+			const queuedOwners = inputOwners(config, [...messagesToEmit, ...queued], runOwner);
+			if ([...queuedOwners].some(owner => owner.selectionPending !== undefined)) {
+				await waitForInputSelection(queuedOwners, signal);
+			}
+			messagesToEmit = removeUnowned(messagesToEmit);
+			const ownedQueued = removeUnowned(queued);
+			if (runLost() && (await endAbortedBeforeModel(messagesToEmit, turnOpen, true))) return;
 			// The run ends on an error turn of the loop's own, as a turn the loop stops elsewhere does, so every caller
 			// that reads the last reply reads why nothing answered.
 			const stopped: AssistantMessage = {
@@ -1678,9 +1783,9 @@ async function runLoopBody(
 				errorFromAgentLoop: true,
 			};
 			stream.push({ type: "turn_start" });
-			emitInputs([...messagesToEmit, ...queued]);
-			currentContext.messages.push(...queued, stopped);
-			newMessages.push(...queued, stopped);
+			emitInputs([...messagesToEmit, ...ownedQueued]);
+			currentContext.messages.push(...ownedQueued, stopped);
+			newMessages.push(...ownedQueued, stopped);
 			stream.push({ type: "message_start", message: stopped });
 			stream.push({ type: "message_end", message: stopped });
 			await emitTurnEnd(stream, currentContext, stopped, [], config, signal, { willContinue: false }, true);
@@ -1691,11 +1796,13 @@ async function runLoopBody(
 		}
 
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
+		let initialCall = true;
 		while (true) {
-			let hasMoreToolCalls = true;
+			let hasMoreToolCalls = initialCall;
+			initialCall = false;
 
 			// Inner loop: process tool calls and steering messages
-			while (hasMoreToolCalls || pendingMessages.length > 0) {
+			while (hasMoreToolCalls || messagesToEmit.length > 0 || pendingMessages.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
 					emitInputs(messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -1709,6 +1816,14 @@ async function runLoopBody(
 					pausedOnRoute = true;
 					deliveryLaps?.lap("pausedMs");
 				}
+				const pendingOwners = inputOwners(config, [...messagesToEmit, ...pendingMessages], runOwner);
+				if ([...pendingOwners].some(owner => owner.selectionPending !== undefined)) {
+					await waitForInputSelection(pendingOwners, signal);
+				}
+				messagesToEmit = removeUnowned(messagesToEmit);
+				pendingMessages = removeUnowned(pendingMessages);
+				if (runLost() && (await endAbortedBeforeModel(messagesToEmit, turnOpen, true))) return;
+				if (!hasMoreToolCalls && messagesToEmit.length === 0 && pendingMessages.length === 0) break;
 				const prep = new RequestPreparation(deliveryLaps);
 				deliveryLaps = undefined;
 				preparation = prep;
@@ -1739,6 +1854,33 @@ async function runLoopBody(
 					// New input is progress.
 					cutToolCallContinuations = 0;
 				}
+				const owners = inputOwners(config, turnMessages, runOwner);
+				const guarded =
+					owners.size > 0 || turnMessages.some(message => config.isUndeliveredQueuedMessage?.(message));
+				const checkOwnership = () => {
+					// RPC abort invalidates pending submissions. Already queued messages can
+					// enter the next run if their journal still owns them.
+					const lostOwner = [...owners].some(
+						owner =>
+							!owner.dispatched &&
+							(owner === runOwner
+								? !owner.isCurrent()
+								: !owner.ownsJournal() || owner.selectionPending !== undefined),
+					);
+					if (turnMessages.some(unowned) || lostOwner) {
+						throw UNOWNED_INPUT;
+					}
+				};
+				const waitForOwnership = async () => {
+					if ([...owners].some(owner => !owner.dispatched && owner.selectionPending !== undefined)) {
+						await waitForInputSelection(owners, signal);
+					}
+					checkOwnership();
+				};
+				const restartWithoutUnowned = async () => {
+					await waitForInputSelection(owners, signal);
+					messagesToEmit = removeUnowned(turnMessages);
+				};
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
@@ -1763,6 +1905,8 @@ async function runLoopBody(
 						if ((await config.leavesRoute(signal)) && !signal?.aborted) {
 							prep.end("stopped", turnMessages.length);
 							logger.debug("Agent loop leaves its route at a turn boundary");
+							// The hook can wait; input whose session selection changed meanwhile settles before it is committed.
+							if (guarded) await waitForInputSelection(owners, signal);
 							emitInputs(turnMessages);
 							preserveSoftRequirementState = true;
 							endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -1804,12 +1948,19 @@ async function runLoopBody(
 						directiveResolvedForTurn = true;
 					}
 
+					if (guarded) await waitForOwnership();
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
+					if (guarded) await waitForOwnership();
 					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
+					if (error === UNOWNED_INPUT) {
+						await restartWithoutUnowned();
+						if (runLost() && (await endAbortedBeforeModel(messagesToEmit, turnOpen, true))) return;
+						continue;
+					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					prep.end("failed", turnMessages.length);
 					if (!turnOpen) {
@@ -1862,10 +2013,12 @@ async function runLoopBody(
 					return;
 				}
 
-				if (!turnOpen) {
+				const openTurn = () => {
+					if (turnOpen) return;
 					stream.push({ type: "turn_start" });
 					turnOpen = true;
-				}
+				};
+				if (!guarded) openTurn();
 
 				// Stream assistant response
 				let recovered: HarmonyRecoveredToolCall | undefined;
@@ -1894,6 +2047,7 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+							openTurn();
 							prep.laps.lap("requestSetupMs");
 							prep.end("sent", turnMessages.length);
 							emitTurnInputs();
@@ -1921,12 +2075,27 @@ async function runLoopBody(
 								)
 							);
 						},
+						guarded
+							? {
+									beforeStart: waitForOwnership,
+									beforeSend: startsModelRequest => {
+										checkOwnership();
+										if (startsModelRequest) for (const owner of owners) owner.markDispatched();
+									},
+								}
+							: undefined,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
+					if (err === UNOWNED_INPUT) {
+						await restartWithoutUnowned();
+						if (runLost() && (await endAbortedBeforeModel(messagesToEmit, turnOpen, true))) return;
+						continue;
+					}
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+						openTurn();
 						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
 					}
@@ -2441,7 +2610,16 @@ function openLiveSteering(
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
 			return messages;
 		},
-		onSent: config.onLiveSteeringSent,
+		canSend: messages =>
+			messages.every(message => {
+				if (config.isInputSuppressed?.(message)) return false;
+				const owner = config.getInputOwnership?.(message);
+				return owner?.dispatched !== false || (owner.ownsJournal() && owner.selectionPending === undefined);
+			}),
+		onSent: messages => {
+			for (const owner of inputOwners(config, messages)) owner.markDispatched();
+			config.onLiveSteeringSent?.(messages);
+		},
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
@@ -2473,6 +2651,7 @@ async function prepareProviderCall(
 	const model = config.getModel?.() ?? config.model;
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
+	const originalMessages = context.messages.slice();
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2519,7 +2698,14 @@ async function prepareProviderCall(
 	}
 	laps?.lap("buildContextMs");
 	if (config.transformProviderContext) {
-		llmContext = await config.transformProviderContext(llmContext, model, signal);
+		llmContext = await config.transformProviderContext(llmContext, model, signal, {
+			messages: originalMessages,
+			isWanted: message => {
+				if (config.isInputSuppressed?.(message)) return false;
+				const owner = config.getInputOwnership?.(message);
+				return owner?.dispatched !== false || owner.ownsJournal();
+			},
+		});
 	}
 	// After the transform, which still tells the messages rebuilt for this call by their mark.
 	const perCall = config.repeatedPerCallMessages?.settle(llmContext.messages);
@@ -2582,6 +2768,7 @@ async function streamAssistantResponse(
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
+	inputDispatch?: { beforeStart(): Promise<void>; beforeSend(startsModelRequest: boolean): void },
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
@@ -2607,9 +2794,11 @@ async function streamAssistantResponse(
 	// `requestSignal`), so it cancels the request without tripping the loop's
 	// external-abort handling (`abortRacePromise` / `requestSignal.aborted`).
 	const promptToolAbortController = ownedDialect ? new AbortController() : undefined;
+	const ownershipAbort = inputDispatch ? new AbortController() : undefined;
 	const providerAbortSignals: AbortSignal[] = [];
 	if (requestSignal) providerAbortSignals.push(requestSignal);
 	if (promptToolAbortController) providerAbortSignals.push(promptToolAbortController.signal);
+	if (ownershipAbort) providerAbortSignals.push(ownershipAbort.signal);
 	const finalRequestSignal =
 		providerAbortSignals.length === 0
 			? undefined
@@ -2741,8 +2930,29 @@ async function streamAssistantResponse(
 			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
-			onProviderStart?.();
-			config.onModelCallDispatch?.(llmContext);
+			if (inputDispatch) await inputDispatch.beforeStart();
+			let dispatched = false;
+			const openRequest = () => {
+				if (dispatched) return;
+				onProviderStart?.();
+				config.onModelCallDispatch?.(llmContext);
+				dispatched = true;
+			};
+			const beforeWireDispatch = inputDispatch
+				? (startsModelRequest = true) => {
+						config.beforeWireDispatch?.(startsModelRequest);
+						try {
+							inputDispatch.beforeSend(startsModelRequest);
+						} catch (error) {
+							if (error !== UNOWNED_INPUT) throw error;
+							const refusal = new DOMException("The selected session changed before dispatch.", "AbortError");
+							ownershipAbort?.abort(refusal);
+							throw refusal;
+						}
+						if (startsModelRequest) openRequest();
+					}
+				: config.beforeWireDispatch;
+			if (!inputDispatch) openRequest();
 			const sentTools = promptToolWireTools ?? llmContext.tools;
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
 				lacksInjectedIntent(name, args, sentTools, context.tools);
@@ -2762,6 +2972,7 @@ async function streamAssistantResponse(
 				// The loop's pause boundary runs once before this call; a provider's own retries and redispatches
 				// (a rate limit, a rotated credential) come after it, so each one waits for /pause here.
 				beforeDispatch: agentPauseGate.dispatchHold(finalRequestSignal, config.beforeDispatch),
+				beforeWireDispatch,
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
@@ -2818,6 +3029,8 @@ async function streamAssistantResponse(
 			let providerStreamSettled = false;
 			let speculationSettled = false;
 			const responseIterator = response[Symbol.asyncIterator]();
+			let deferredStart: Extract<AssistantMessageEvent, { type: "start" }> | undefined;
+			let pendingEvent: AssistantMessageEvent | undefined;
 			const finishAbortedStream = async (): Promise<AssistantMessage> => {
 				try {
 					const cleanup = responseIterator.return?.();
@@ -2859,7 +3072,10 @@ async function streamAssistantResponse(
 			try {
 				while (true) {
 					let next: IteratorResult<AssistantMessageEvent>;
-					if (abortRacePromise) {
+					if (pendingEvent) {
+						next = { done: false, value: pendingEvent };
+						pendingEvent = undefined;
+					} else if (abortRacePromise) {
 						const result = await Promise.race([responseIterator.next(), abortRacePromise]);
 						if (result === ABORTED) {
 							return await finishAbortedStream();
@@ -2868,12 +3084,29 @@ async function streamAssistantResponse(
 					} else {
 						next = await responseIterator.next();
 					}
+					if (ownershipAbort?.signal.aborted) throw UNOWNED_INPUT;
 					if (next.done) {
 						providerStreamSettled = true;
 						break;
 					}
 
-					const event = next.value;
+					let event = next.value;
+					if (inputDispatch && !dispatched) {
+						// Some providers report start while still preparing the request.
+						if (event.type === "start") {
+							deferredStart = { type: "start", partial: snapshotAssistantMessage(event.partial) };
+							continue;
+						}
+						await inputDispatch.beforeStart();
+						if (!dispatched) beforeWireDispatch?.();
+					}
+					if (deferredStart) {
+						if (event.type !== "start") {
+							pendingEvent = event;
+							event = deferredStart;
+						}
+						deferredStart = undefined;
+					}
 					if (event.type === "done" || event.type === "error") {
 						const result = await response.result();
 						const streamedContent = turnSnapshot?.content;
@@ -3242,6 +3475,7 @@ async function streamAssistantResponse(
 			responseHeaders: capturedHeaders,
 			baseUrl: model.baseUrl,
 		});
+		if (ownershipAbort?.signal.aborted) throw UNOWNED_INPUT;
 		throw err;
 	}
 }
@@ -3391,6 +3625,7 @@ function emitAbortedAssistantMessage(
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	requestSignal: AbortSignal | undefined,
+	record = true,
 ): AssistantMessage {
 	const model = config.getModel?.() ?? config.model;
 	const errorMessage = abortReasonText(requestSignal);
@@ -3429,6 +3664,7 @@ function emitAbortedAssistantMessage(
 		retained.toolCallAbortMessages = toolCallAbortMessages;
 	}
 	const abortedMessage = snapshotAssistantMessage(retained);
+	if (!record) return abortedMessage;
 	if (addedPartial) {
 		context.messages[context.messages.length - 1] = abortedMessage;
 	} else {
@@ -3677,6 +3913,7 @@ async function prepareToolCallDispatch(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
+	replayOwner?: AgentInputOwnership,
 ): Promise<Map<string, PreparedToolCall>> {
 	const { resolveFallbackTool, suggestFallbackToolNames, intentTracing, beforeToolCall } = config;
 	// Unique, non-empty ids first: everything below and every consumer of this
@@ -3686,6 +3923,8 @@ async function prepareToolCallDispatch(
 	for (const toolCall of assistantMessage.content) {
 		if (toolCall.type !== "toolCall") continue;
 		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
+		if (replayOwner?.selectionPending) await waitForInputSelection([replayOwner], signal);
+		if (replayOwner?.ownsJournal() === false) break;
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
 		// A host fallback accepts aliases (`recal`, a mis-separated MCP name)
 		// that providers reject when replayed as a function-call name.
@@ -3843,6 +4082,7 @@ async function executeToolCalls(
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
+	replayOwner?: AgentInputOwnership,
 ): Promise<{
 	toolResults: ToolResultMessage[];
 	additionalContext?: string;
@@ -3905,7 +4145,7 @@ async function executeToolCalls(
 	// that bypassed the streamed path is prepared here instead.
 	const preparedDispatch =
 		preparedDispatchByMessage.get(assistantMessage) ??
-		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
+		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal, replayOwner));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
 
 	const records = toolCalls.map(toolCall => {
@@ -4084,6 +4324,8 @@ async function executeToolCalls(
 
 	const emitToolResult = (record: (typeof records)[number], result: AgentToolResult<any>, isError: boolean): void => {
 		if (record.resultEmitted) return;
+		const replayLost = replayOwner?.ownsJournal() === false;
+		if (replayLost && !record.started) return;
 		const { toolCall } = record;
 		if (!record.started) {
 			stream.push({
@@ -4094,6 +4336,7 @@ async function executeToolCalls(
 				intent: toolCall.intent,
 			});
 		}
+		// Keep execution events paired for a call that had already started.
 		stream.push({
 			type: "tool_execution_end",
 			toolCallId: toolCall.id,
@@ -4101,6 +4344,8 @@ async function executeToolCalls(
 			result,
 			isError,
 		});
+		record.resultEmitted = true;
+		if (replayLost) return;
 
 		const toolResultMessage: ToolResultMessage = {
 			role: "toolResult",
@@ -4117,7 +4362,7 @@ async function executeToolCalls(
 		record.result = result;
 		record.isError = isError;
 		record.toolResultMessage = toolResultMessage;
-		record.resultEmitted = true;
+		replayOwner?.bindReplayResult?.(toolResultMessage);
 		flushResultMessages();
 	};
 
@@ -4150,6 +4395,8 @@ async function executeToolCalls(
 			await agentPauseGate.waitUntilResumed(record.signal);
 		}
 		config.onPauseChange?.(false);
+		if (replayOwner?.selectionPending) await waitForInputSelection([replayOwner], record.signal);
+		if (replayOwner?.ownsJournal() === false) return;
 
 		const { toolCall, tool } = record;
 		const transformResult = (result: AgentToolResult<unknown>): AgentToolResult<unknown> =>
@@ -4277,7 +4524,8 @@ async function executeToolCalls(
 					const privateArgs = prepareToolExecutionArguments
 						? prepareToolExecutionArguments(observableArgs, toolCall.name, tool)
 						: observableArgs;
-					if (abortBeforeToolExecution()) return;
+					if (replayOwner?.selectionPending) await waitForInputSelection([replayOwner], record.signal);
+					if (replayOwner?.ownsJournal() === false || abortBeforeToolExecution()) return;
 					record.executionStarted = true;
 					deadline?.start();
 					const running = tool.execute(
@@ -4326,6 +4574,8 @@ async function executeToolCalls(
 				isError = true;
 			}
 
+			if (replayOwner?.selectionPending) await waitForInputSelection([replayOwner], record.signal);
+			if (replayOwner?.ownsJournal() === false) return;
 			if (afterToolCall && (!record.signal.aborted || completedToolExecution)) {
 				try {
 					const after = await afterToolCall(
@@ -4371,6 +4621,7 @@ async function executeToolCalls(
 			}
 		});
 		record.deadline?.dispose();
+		if (replayOwner?.selectionPending) await waitForInputSelection([replayOwner], record.signal);
 
 		const interrupted = interruptState.triggered;
 		const perToolAborted = record.signal.aborted;

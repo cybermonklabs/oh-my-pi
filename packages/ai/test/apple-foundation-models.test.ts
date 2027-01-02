@@ -17,8 +17,8 @@ const model = modelFixture({
 const context: Context = userContext("Count from 1 to 50.");
 
 /** Replays bridge events for every generation request. */
-function bridge(events: object[]): void {
-	vi.spyOn(natives, "appleFmGenerate").mockImplementation((_request, callback) => {
+function bridge(events: object[]) {
+	return vi.spyOn(natives, "appleFmGenerate").mockImplementation((_request, callback) => {
 		for (const event of events) callback(null, JSON.stringify(event));
 		return 1;
 	});
@@ -30,6 +30,19 @@ const done = { type: "done" };
 
 describe("Apple Foundation Models stop reason", () => {
 	afterEach(() => vi.restoreAllMocks());
+
+	for (const branch of [false, true]) {
+		it(`checks selected input ownership before Apple generation (branch: ${branch})`, async () => {
+			const send = bridge([text, usage, done]);
+			await streamAppleFoundationModels(model, context, {
+				beforeWireDispatch() {
+					if (branch) throw new DOMException("Selected journal changed", "AbortError");
+				},
+			}).result();
+			expect(send).toHaveBeenCalledTimes(branch ? 0 : 1);
+			if (!branch) expect(send.mock.calls[0]?.[0]).toContain("Count from 1 to 50.");
+		});
+	}
 
 	it("reports the model's token-limit finish reason when no maxTokens was sent", async () => {
 		bridge([text, usage, { type: "finish", reason: "maximumResponseTokensExceeded" }, done]);

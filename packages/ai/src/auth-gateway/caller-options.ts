@@ -110,6 +110,7 @@ const OPTION_TIERS = {
 	maxInFlightRequests: "server",
 	beforeDispatch: "server",
 	beforeHttpAttempt: "server",
+	beforeWireDispatch: "server",
 	routeChosen: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",

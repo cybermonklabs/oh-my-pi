@@ -73,6 +73,11 @@ export interface DeltaTunnelRequest {
 	 * `HELLO` and the encoding. Throwing refuses the attempt with nothing sent, and keeps the socket.
 	 */
 	beforeSend?: () => void;
+	/**
+	 * Runs once each attempt's frames all went to the socket, before the server answers; an attempt whose frames did not
+	 * all go does not run it. A request sent again runs it again.
+	 */
+	onSent?: () => void;
 }
 
 export interface DeltaTunnelResponse {
@@ -360,7 +365,14 @@ export class DeltaTunnelSession {
 				}
 				options.onSend?.(wireBytes);
 				const [head, ...more] = frames as unknown as Record<string, unknown>[];
-				const events = this.connection.streamRequest({ send: head, more }, {});
+				const events = this.connection.streamRequest(
+					{ send: head, more },
+					{},
+					undefined,
+					undefined,
+					undefined,
+					request.onSent,
+				);
 				let first: TunnelFrame;
 				try {
 					const next = await events.next();
