@@ -158,6 +158,22 @@ export function newWriteId(): string {
 }
 
 /**
+ * A journal write's `admit()` (CHAIN9 section 7: its pin tokens, then its publish guard) answered false at the
+ * `COMMIT` hand-off: the attempt rolled back before its `COMMIT` was handed over (`not sent`). The storage that gave
+ * `admit` turns it into its pinned refusal, or, when the publish guard refused, answers the publish as cancelled. A
+ * write that fails after such a refusal with an error of its own (a streamed write's staging cleanup the database
+ * refused) rejects with that error instead.
+ */
+export class JournalAdmissionRefused extends Error {
+	constructor() {
+		super(
+			"SqlSessionStorage: the write's admit() (its pin tokens or its publish guard) refused it before its COMMIT, so it rolled back",
+		);
+		this.name = "JournalAdmissionRefused";
+	}
+}
+
+/**
  * The base a write is compared against. `expectedTag` beside `expectedSize`
  * compares both on the row the write locks; without it a write compares the size alone, as before.
  */
