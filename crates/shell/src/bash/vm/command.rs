@@ -2598,7 +2598,6 @@ fn zsh_prefix_check(
 		PrefixEnd::Run => Ok(()),
 		PrefixEnd::NoSuchBuiltin(name) => {
 			no_such_builtin(k, vp, cx, op, name);
-			exec::zsh_stage_ran_nothing(vp);
 			Err(None)
 		},
 		PrefixEnd::ExecError(msg) => {
