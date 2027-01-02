@@ -324,22 +324,7 @@ async fn run_feeding<'o, F: Future<Output = std::io::Result<()>>>(
 		Access::Write
 	};
 	let argv = hardened_args(args, access);
-	let mut cmd = tokio::process::Command::new("git");
-	cmd.args(&argv)
-		.current_dir(cwd)
-		.stdin(if options.stdin.is_some() {
-			Stdio::piped()
-		} else {
-			Stdio::null()
-		})
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true);
-	apply_env(&mut cmd);
-	if options.read_only {
-		deny_lazy_fetch(&mut cmd);
-	}
-	detach_from_terminal(cmd.as_std_mut());
+	let mut cmd = async_command(cwd, &argv, options);
 	ProcessTree::prepare(cmd.as_std_mut());
 	if options
 		.cancel
@@ -421,6 +406,27 @@ async fn run_feeding<'o, F: Future<Output = std::io::Result<()>>>(
 	let stdout = stdout_capture.lock().unwrap().take();
 	let stderr = stderr_capture.lock().unwrap().take();
 	Ok(CliOutput { exit_code: exit.code().unwrap_or(-1), stdout, stderr })
+}
+
+/// The command [`run`] spawns for its hardened `argv`.
+fn async_command(cwd: &Path, argv: &[String], options: &RunOptions) -> tokio::process::Command {
+	let mut cmd = tokio::process::Command::new("git");
+	cmd.args(argv)
+		.current_dir(cwd)
+		.stdin(if options.stdin.is_some() {
+			Stdio::piped()
+		} else {
+			Stdio::null()
+		})
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.kill_on_drop(true);
+	apply_env(&mut cmd);
+	if options.read_only {
+		deny_lazy_fetch(&mut cmd);
+	}
+	detach_from_terminal(cmd.as_std_mut());
+	cmd
 }
 
 /// Write `input` to git's stdin, then close it; with no input there is no
@@ -624,30 +630,7 @@ fn run_sync_impl(
 	allow_index_write: bool,
 	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
-	let mut cmd = std::process::Command::new("git");
-	cmd.args(argv)
-		.current_dir(cwd)
-		.stdin(if write.is_some() {
-			Stdio::piped()
-		} else {
-			Stdio::null()
-		})
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped());
-	apply_env(&mut cmd);
-	detach_from_terminal(&mut cmd);
-	if let Some(write) = write {
-		for (key, value) in write.env {
-			cmd.env(key, value);
-		}
-	} else {
-		deny_lazy_fetch(&mut cmd);
-	}
-	if allow_index_write {
-		// `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` are the same switch;
-		// pinning the environment variable would re-disable the writer.
-		cmd.env_remove("GIT_OPTIONAL_LOCKS");
-	}
+	let mut cmd = sync_command(cwd, argv, write, allow_index_write);
 	ProcessTree::prepare(&mut cmd);
 	// With a token, the cancel check, the spawn and the run's entry in the
 	// stop list are one step under the list's lock. A stop on the thread that
@@ -701,6 +684,40 @@ fn run_sync_impl(
 		}
 		wait_sync(argv, child, &tree, registered, [stdout, stderr], timeout, cancel)
 	})
+}
+
+/// The command [`run_sync_impl`] spawns for the same arguments.
+fn sync_command(
+	cwd: &Path,
+	argv: &[String],
+	write: Option<&SyncWrite<'_>>,
+	allow_index_write: bool,
+) -> std::process::Command {
+	let mut cmd = std::process::Command::new("git");
+	cmd.args(argv)
+		.current_dir(cwd)
+		.stdin(if write.is_some() {
+			Stdio::piped()
+		} else {
+			Stdio::null()
+		})
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	apply_env(&mut cmd);
+	detach_from_terminal(&mut cmd);
+	if let Some(write) = write {
+		for (key, value) in write.env {
+			cmd.env(key, value);
+		}
+	} else {
+		deny_lazy_fetch(&mut cmd);
+	}
+	if allow_index_write {
+		// `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` are the same switch;
+		// pinning the environment variable would re-disable the writer.
+		cmd.env_remove("GIT_OPTIONAL_LOCKS");
+	}
+	cmd
 }
 
 /// Deadline loop and output collection for [`run_sync_impl`]. A triggered
@@ -2466,6 +2483,10 @@ mod tests {
 	/// the TUI's keystrokes and terminal replies (Tern TSP events leaked into
 	/// the composer with their leading bytes missing). Both runners must start
 	/// it in its own session.
+	///
+	/// The row runs the command each runner spawns, with no deadline. The alias
+	/// starts a shell and `ps` beside git, and on a loaded host that took longer
+	/// than [`SYNC_TIMEOUT`]; the deadline is not what this row checks.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn runners_start_git_outside_the_host_process_group() {
@@ -2473,13 +2494,19 @@ mod tests {
 		let args = ["-c".to_owned(), "alias.pgid=!ps -o pgid= -p $$".to_owned(), "pgid".to_owned()];
 		// SAFETY: getpgrp has no preconditions.
 		let host = unsafe { libc::getpgrp() };
-		let sync = run_sync(dir.path(), &args, SYNC_TIMEOUT).expect("sync runner");
-		let spawned = run(dir.path(), &args, &RunOptions::default())
+		// What `run_sync` and `run` with default options pass to git.
+		let sync = sync_command(dir.path(), &hardened_args(&args, Access::Read), None, false)
+			.output()
+			.expect("sync runner's command");
+		let options = RunOptions::default();
+		let spawned = async_command(dir.path(), &hardened_args(&args, Access::Write), &options)
+			.output()
 			.await
-			.expect("async runner");
+			.expect("async runner's command");
 		for out in [sync, spawned] {
-			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
-			let pgid: i32 = out.stdout.trim().parse().expect("pgid");
+			assert!(out.status.success(), "alias failed: {out:?}");
+			let stdout = String::from_utf8_lossy(&out.stdout);
+			let pgid: i32 = stdout.trim().parse().expect("pgid");
 			assert_ne!(pgid, host, "git shares the host's process group: {out:?}");
 		}
 	}
