@@ -4313,7 +4313,7 @@ impl Shell {
 			// (jobs.c `update_job`, [`owe_chld`]): the signal alone, a
 			// `kill -CHLD` with no child ended, is only the last signal its
 			// handler took (`wait_for_processes` finds no child).
-			if sig == Signal::Chld && self.procs[own].mode.dialect() == crate::bash::ids::Dialect::Zsh
+			if sig == Signal::Chld && self.procs[own].mode.dialect() == crate::bash::ids::Dialect::Zsh && ignored
 			{
 				note_wait_signal(&mut self.procs[own], sig);
 			} else if !ignored {
