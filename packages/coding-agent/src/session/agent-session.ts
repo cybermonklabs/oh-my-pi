@@ -191,6 +191,8 @@ import {
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
+	BoundDeliveryRetryError,
+	deliveryJournalKey,
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
@@ -505,8 +507,10 @@ import {
 	ASYNC_RESULT_MESSAGE_TYPE,
 	type AsyncResultDetails,
 	type AsyncResultEntry,
+	asyncJobRunId,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
+	isAsyncResultOf,
 } from "./async-job-delivery";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
@@ -2338,6 +2342,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #asyncJobManager: AsyncJobManagerApi | undefined;
 	/** Clears this session's owner delivery sink registration; set when a manager + agent id exist. */
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
+	/**
+	 * Keys ({@link deliveryJournalKey}) of the journals this session served since {@link #asyncDeliveryEpoch} last
+	 * changed: each it wrote at the sink's registration, at an offer, or after a move, fork or switch. A retry bound to
+	 * one of them is this session's to take ({@link #offerAsyncJobResult}).
+	 */
+	readonly #servedJournals = new Set<string>();
+	/** The journal and served journals the delivery sink's registration names ({@link #registerAsyncDeliverySink}). */
+	#registeredJournal: string | undefined;
 	/**
 	 * Async-delivery generation, bumped on every session transition that evicts
 	 * this owner's jobs (see {@link AgentSession.#cancelOwnAsyncJobs}). Stamped
@@ -5034,11 +5046,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session and for subagents inheriting the process manager alike.
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
-			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
-				this.#agentId,
-				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
-				batch => this.#receiveJobNotify(batch),
-			);
+			// Registers the delivery sink with the journal the session writes, and again with each one it moves to (a
+			// fork, a switch, a relocation).
+			this.#serveJournal();
+			this.#disposers.push(this.sessionManager.onLocationChanged(() => this.#serveJournal()));
 			const dispatch = {
 				isStale: (entry: AsyncResultEntry) =>
 					entry.epoch !== this.#asyncDeliveryEpoch ||
@@ -6141,11 +6152,81 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// queued, so a prior session's background job cannot inject into the next
 		// transcript.
 		this.#asyncDeliveryEpoch += 1;
+		// A retry bound to a journal served before this point is not the next conversation's to take.
+		this.#servedJournals.clear();
+		this.#registerAsyncDeliverySink();
 		this.#waveClaims.clear();
 		this.yieldQueue.clear("async-result");
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 		this.yieldQueue.clear("passive-job-result");
 		this.yieldQueue.clear("passive-job-notify");
+	}
+
+	/**
+	 * Note the journal this session writes now as one it served, and return its key ({@link deliveryJournalKey}). The
+	 * delivery sink's registration names the served journals, so a journal it did not name registers the sink again.
+	 */
+	#serveJournal(): string {
+		const key = deliveryJournalKey(this.sessionManager.getSessionId(), this.sessionManager.getSessionFile());
+		if (!this.#servedJournals.has(key)) {
+			this.#servedJournals.add(key);
+			this.#registerAsyncDeliverySink();
+		}
+		return key;
+	}
+
+	/**
+	 * Register this session's delivery sink, in place of its registration that names another journal: the journal
+	 * the session writes now and each it served, which a worker's registration keeps a result in once its link is
+	 * lost (the async-jobs thread service). No-op without a manager or an agent id, and once the session disposes.
+	 */
+	#registerAsyncDeliverySink(): void {
+		const manager = this.#asyncJobManager;
+		const agentId = this.#agentId;
+		if (!manager || !agentId || this.#isDisposed) return;
+		const sessionId = this.sessionManager.getSessionId();
+		const sessionFile = this.sessionManager.getSessionFile();
+		const served = [...new Set(this.#servedJournals).add(deliveryJournalKey(sessionId, sessionFile))];
+		const named = [sessionId, sessionFile ?? "", ...served].join("\n");
+		if (this.#unregisterAsyncDeliverySink && named === this.#registeredJournal) return;
+		this.#registeredJournal = named;
+		const previous = this.#unregisterAsyncDeliverySink;
+		// A sink of its own, so the previous registration's unregister leaves this one in place.
+		this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
+			agentId,
+			(jobId, text, job, bound) => this.#offerAsyncJobResult(manager, jobId, text, job, bound),
+			batch => this.#receiveJobNotify(batch),
+			{ sessionId, sessionFile, served },
+		);
+		previous?.();
+	}
+
+	/**
+	 * The delivery sink's offer of job `jobId`'s result. A retry `bound` to a journal ({@link BoundDeliveryRetryError})
+	 * is this session's only when it served that journal since its last `/new` or switch: a fork carries the work on,
+	 * a copy of the journal at another path is another journal. A bound retry whose run the journal holds already (kept
+	 * there while the session had no link) is taken with nothing added. A failed offer binds its retry to the journal
+	 * the session wrote at the offer.
+	 */
+	#offerAsyncJobResult(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		text: string,
+		job: AsyncJob | undefined,
+		bound: string | undefined,
+	): Promise<void> {
+		const own = this.#serveJournal();
+		if (bound !== undefined) {
+			if (!this.#servedJournals.has(bound)) throw new Error(CLOSED_ASYNC_DELIVERY);
+			const run = job && asyncJobRunId(job);
+			if (this.sessionManager.getEntries().some(entry => isAsyncResultOf(entry, jobId, run)))
+				return Promise.resolve();
+		}
+		return this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).catch(error => {
+			throw new BoundDeliveryRetryError(error instanceof Error ? error.message : String(error), own, {
+				cause: error,
+			});
+		});
 	}
 
 	/**

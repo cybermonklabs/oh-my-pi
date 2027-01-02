@@ -123,6 +123,44 @@ export class AsyncJobError extends Error {
 	}
 }
 
+/**
+ * The key of one exact journal: its header id and its file (none for a journal kept in memory). A copy of a journal
+ * (a fork's or a rewind's) keeps the header id at another path, so it has another key.
+ */
+export function deliveryJournalKey(sessionId: string, sessionFile: string | undefined): string {
+	return `${sessionId}\n${sessionFile ?? ""}`;
+}
+
+/**
+ * The journal a delivery sink's session writes when it registers ({@link AsyncJobManagerApi.registerDeliverySink}),
+ * for a registration that can outlive its sink's link: a worker's.
+ */
+export interface AsyncJobSinkJournal {
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+	/**
+	 * The keys ({@link deliveryJournalKey}) of the journals whose bound retries the session takes: each journal it
+	 * served since its last `/new` or switch (a fork or a move keeps the ones before), this one included.
+	 */
+	readonly served: readonly string[];
+}
+
+/**
+ * A delivery sink's rejection bound to the journal ({@link deliveryJournalKey}) its result is for. The manager keeps
+ * the first binding of a job's run for the rest of its delivery, also across a re-enqueue, and passes it to every
+ * later attempt's sink ({@link AsyncJobDeliverySink}).
+ */
+export class BoundDeliveryRetryError extends Error {
+	constructor(
+		message: string,
+		readonly journal: string,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+		this.name = "BoundDeliveryRetryError";
+	}
+}
+
 /** Progress metadata retained for renderers and multimodal completion delivery. */
 export interface AsyncJobDetails extends Record<string, unknown> {
 	/** Images recovered from command output, independent of text truncation. */
@@ -319,8 +357,17 @@ export interface AsyncJobProcess {
 	trace?(): ShellTrace | undefined;
 }
 
-/** Delivery callback for a settled job's result text. */
-export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
+/**
+ * Delivery callback for a settled job's result text. `journal` is set on a retry that a failed attempt bound
+ * ({@link BoundDeliveryRetryError}): the key ({@link deliveryJournalKey}) of the journal the result is for. A sink
+ * whose session did not serve that journal refuses the retry with {@link CLOSED_ASYNC_DELIVERY} and takes nothing.
+ */
+export type AsyncJobDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJob,
+	journal?: string,
+) => void | Promise<void>;
 
 export interface AsyncJobManagerOptions {
 	/**
@@ -381,6 +428,8 @@ interface AsyncJobDelivery {
 	lastError?: string;
 	ownerId?: string;
 	promise?: Promise<void>;
+	/** The journal the first {@link BoundDeliveryRetryError} of this job's run bound its retries to. */
+	journal?: string;
 	/**
 	 * Job-body metadata a sink needs to render the delivered result,
 	 * snapshotted at enqueue time. `#deliverDelivery` falls back to
@@ -613,8 +662,17 @@ export interface AsyncJobManagerApi {
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[];
 	waitForAll(): Promise<void>;
-	/** Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void;
+	/**
+	 * Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. `journal` names the journal the
+	 * sink's session writes, for a registration that can outlive its sink's link (a worker's); a session registers
+	 * again when it changes.
+	 */
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		journal?: AsyncJobSinkJournal,
+	): () => void;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
@@ -693,6 +751,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Map<string, number>();
+	/**
+	 * The journal a job's run bound its retries to ({@link BoundDeliveryRetryError}), kept with the row: a delivery the
+	 * loop dropped while a `wait` watched the job, and enqueued again when the watch ended, keeps it.
+	 */
+	readonly #boundJournals = new Map<string, { generation: number; journal: string }>();
 	readonly #consumedJobResults = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
@@ -1398,9 +1461,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 *
 	 * Last registration wins for an owner id; the returned unregister clears the
 	 * mapping only while it still points at `sink`, so a revived session's fresh
-	 * registration survives its parked predecessor's late cleanup.
+	 * registration survives its parked predecessor's late cleanup. This manager
+	 * calls each sink itself, so it needs no journal
+	 * ({@link AsyncJobManagerApi.registerDeliverySink}): a worker's registration does.
 	 */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		_journal?: AsyncJobSinkJournal,
+	): () => void {
 		this.#deliverySinks.set(ownerId, sink);
 		if (notify) this.#notifySinks.set(ownerId, notify);
 		else this.#notifySinks.delete(ownerId);
@@ -1553,6 +1623,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
+		this.#boundJournals.clear();
 		this.#consumedJobResults.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#usedAutoIds.clear();
@@ -1774,6 +1845,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
+		this.#boundJournals.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
@@ -2044,12 +2116,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const job = this.#jobs.get(jobId);
 		// A held wave push goes out with the rest of its batch (see #releaseWave).
 		if (job?.waveHeldUntil !== undefined) return;
+		// A run whose earlier delivery a sink bound keeps that binding.
+		const bound = this.#boundJournals.get(jobId);
 		this.#queueDelivery({
 			jobId,
 			text,
 			attempt: 0,
 			nextAttemptAt: Date.now(),
 			ownerId: job?.ownerId,
+			journal: job && bound?.generation === job.generation ? bound.journal : undefined,
 			jobSnapshot: job
 				? {
 						generation: job.generation,
@@ -2122,7 +2197,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * default, which would misroute a dead owner's result into another
 	 * session); unowned deliveries use the constructor default. Resolved per
 	 * attempt so a sink registered between retries (e.g. a revived session)
-	 * picks up the retry.
+	 * picks up the retry. A retry bound to a journal goes to that sink too: the
+	 * sink, not this lookup, knows which journals its session serves, so it is
+	 * the one that refuses a binding of another journal.
 	 */
 	#resolveDeliverySink(ownerId: string | undefined): AsyncJobDeliverySink | undefined {
 		if (ownerId !== undefined) return this.#deliverySinks.get(ownerId);
@@ -2153,6 +2230,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					delivery.jobId,
 					delivery.text,
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
+					delivery.journal,
 				);
 				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
 				this.#armWaveEviction(delivery.jobId);
@@ -2174,6 +2252,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			} catch (error) {
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
+				// The run's first binding holds for the rest of its delivery, and the row keeps it for a later one.
+				const kept = this.#boundJournals.get(delivery.jobId);
+				if (kept?.generation === delivery.jobSnapshot?.generation) delivery.journal ??= kept?.journal;
+				if (error instanceof BoundDeliveryRetryError) delivery.journal ??= error.journal;
+				const row = this.#jobs.get(delivery.jobId);
+				if (delivery.journal !== undefined && row && row.generation === delivery.jobSnapshot?.generation) {
+					this.#boundJournals.set(delivery.jobId, { generation: row.generation, journal: delivery.journal });
+				}
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
 				const suppressed = this.isDeliverySuppressed(delivery.jobId);
 				const retrying =

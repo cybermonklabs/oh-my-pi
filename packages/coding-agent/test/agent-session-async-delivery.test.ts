@@ -12,7 +12,12 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import * as autoBackground from "@oh-my-pi/pi-coding-agent/async/auto-background";
-import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import {
+	type AsyncJob,
+	type AsyncJobDeliverySink,
+	type AsyncJobSinkJournal,
+	CLOSED_ASYNC_DELIVERY,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { collectElapsedTails, tailCursors } from "@oh-my-pi/pi-coding-agent/async/wait-output";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -1014,6 +1019,136 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(contextText(mock, callsBefore)).not.toContain("STALE ASYNC RESULT");
 		// Consumed by the run's aside/flush path and dropped, not left as pending work.
 		expect(session.wakeSources).toBeUndefined();
+	});
+
+	/**
+	 * Each delivery sink registration a session makes from here on, in order: the sink it registered and the journal it
+	 * named. `wrap` stands between the manager and each sink. Types only from the job manager's new names: the file
+	 * loads at commits without them.
+	 */
+	function recordSinkRegistrations(wrap: (sink: AsyncJobDeliverySink) => AsyncJobDeliverySink = sink => sink) {
+		const registrations: Array<{ sink: AsyncJobDeliverySink; journal?: AsyncJobSinkJournal }> = [];
+		const register = AsyncJobManager.prototype.registerDeliverySink;
+		const spy = vi.spyOn(AsyncJobManager.prototype, "registerDeliverySink").mockImplementation(function (
+			this: AsyncJobManager,
+			ownerId,
+			sink,
+			notify,
+			journal,
+		) {
+			registrations.push({ sink, journal });
+			return register.call(this, ownerId, wrap(sink), notify, journal);
+		});
+		return { registrations, restore: () => spy.mockRestore() };
+	}
+
+	it("takes a retry bound to the journal it forked from, and refuses one bound to a journal it served before /new", async () => {
+		await using temp = await TempDir.create("@bound-retry-fork-");
+		const marker = "RESULT BOUND TO THE JOURNAL BEFORE THE FORK";
+		const jobId = "bound-across-fork";
+		const retried = Promise.withResolvers<void>();
+		const forked = Promise.withResolvers<void>();
+		const bindings: Array<string | undefined> = [];
+		const { registrations, restore } = recordSinkRegistrations(sink => async (id, text, job, bound) => {
+			if (id !== jobId) return sink(id, text, job, bound);
+			bindings.push(bound);
+			// The retry waits for the fork.
+			if (bindings.length === 2) {
+				retried.resolve();
+				await forked.promise;
+			}
+			return sink(id, text, job, bound);
+		});
+		try {
+			const { manager } = await startSession({
+				agentId: "Main",
+				sessionManager: SessionManager.create(temp.path(), temp.join("sessions")),
+			});
+			await session.sendUserMessage("first turn");
+			const before = registrations.at(-1)?.journal;
+			expect(before?.sessionFile).toBeDefined();
+			expect(before?.served).toHaveLength(1);
+			const [original] = before?.served ?? [];
+
+			// The session fails to take the first offer: it binds the retry to the journal it writes.
+			const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+			let failed = false;
+			vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+				if (kind === "async-result" && !failed) {
+					failed = true;
+					throw new Error("the queue refused the result once");
+				}
+				return enqueue(kind, entry);
+			});
+			manager.register("bash", "bound across a fork", async () => marker, { id: jobId, ownerId: "Main" });
+			await retried.promise;
+			expect(bindings).toEqual([undefined, original]);
+
+			// A fork carries the conversation on in another journal: the retry bound to the one before is its own.
+			expect(await session.fork()).toBe(true);
+			const after = registrations.at(-1)?.journal;
+			expect(after?.sessionId).not.toBe(before?.sessionId);
+			expect(after?.sessionFile).not.toBe(before?.sessionFile);
+			expect(after?.served).toHaveLength(2);
+			expect(after?.served[0]).toBe(original);
+			const forkJournal = after?.served[1];
+			forked.resolve();
+			await settleOwnedJobs(manager);
+			expect(asyncResultMessages().filter(message => textOf(message.content).includes(marker))).toHaveLength(1);
+
+			// /new starts another conversation: no journal served before it is its own.
+			expect(await session.newSession()).toBe(true);
+			const fresh = registrations.at(-1)?.journal;
+			expect(fresh?.served).toHaveLength(1);
+			expect(fresh?.served).not.toContain(original);
+			expect(fresh?.served).not.toContain(forkJournal);
+			const sink = registrations.at(-1)?.sink;
+			if (!sink) throw new Error("expected the session's delivery sink");
+			await expect((async () => sink("bound-before-new", "LATE", undefined, forkJournal))()).rejects.toThrow(
+				CLOSED_ASYNC_DELIVERY,
+			);
+		} finally {
+			forked.resolve();
+			restore();
+		}
+	});
+
+	it("takes a bound retry of a run its journal holds with nothing added, and enqueues a run it does not hold", async () => {
+		const { registrations, restore } = recordSinkRegistrations();
+		try {
+			const { manager } = await startSession({ agentId: "Main" });
+			const journal = registrations.at(-1)?.journal;
+			expect(journal?.served).toHaveLength(1);
+			const [own] = journal?.served ?? [];
+			const sink = registrations.at(-1)?.sink;
+			if (!sink) throw new Error("expected the session's delivery sink");
+			// The journal holds the notice of this run: a worker kept it there while the agent had no link.
+			const held = makeJob({ id: "held-run", ownerId: "Main", resultText: "HELD RUN RESULT" });
+			const notice = buildAsyncResultBatchMessage(
+				[{ jobId: held.id, result: "HELD RUN RESULT", job: held, durationMs: 0, epoch: 0 }],
+				manager,
+			);
+			if (!notice) throw new Error("expected a notice");
+			session.sessionManager.appendCustomMessage(notice);
+			const enqueued: string[] = [];
+			const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+			vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+				if (kind === "async-result") enqueued.push(JSON.stringify(entry));
+				return enqueue(kind, entry);
+			});
+
+			await sink(held.id, "HELD RUN RESULT", held, own);
+			expect(enqueued).toEqual([]);
+
+			// Control: a later run of the same job id is not in the journal.
+			const next = makeJob({ id: "held-run", generation: 2, ownerId: "Main", resultText: "NEXT RUN RESULT" });
+			await sink(next.id, "NEXT RUN RESULT", next, own);
+			expect(enqueued).toHaveLength(1);
+			expect(enqueued[0]).toContain("NEXT RUN RESULT");
+			await session.waitForRunEnd();
+		} finally {
+			restore();
+		}
 	});
 
 	/**

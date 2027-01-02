@@ -512,6 +512,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		);
 	}
 
+	/** True while {@link ensureLive} reopens or revives the agent `id` from its transcript. */
+	isReviving(id: string): boolean {
+		return this.#revivals.has(id) || this.#reopens.has(id);
+	}
+
 	/**
 	 * True while a {@link release} of the agent `id` is in flight: from the step in which it drops the agent's
 	 * adoption, if there is one, until it has called that adoption's release hook and ended. A release that took no

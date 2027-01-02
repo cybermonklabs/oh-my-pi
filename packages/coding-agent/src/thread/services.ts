@@ -17,6 +17,8 @@ export interface WorkerPeer {
 	readonly link: MainThreadLink;
 	/** Hold the worker alive (and its idle shutdown off) while main depends on it; returns an idempotent release. */
 	retain?(): () => void;
+	/** Resolves once the worker has closed natively, when it can no longer write a transcript. */
+	readonly ended?: Promise<void>;
 }
 
 /** One bridged concern; every hook is optional. */

@@ -11745,6 +11745,80 @@ export class SessionManager {
 				}
 			}
 		};
+		return SessionManager.#serializeAppend(resolvedPath, append);
+	}
+
+	/**
+	 * Append `message` to the journal of session `sessionId` at `sessionPath` with no turn, claimed and queued as
+	 * {@link appendCustomEntriesToFile} appends custom entries: "skipped" when `skip` accepts the journal's entries, and
+	 * nothing is written; "refused" when the claim or the journal's identity fails, or the write would go elsewhere.
+	 * "appended" once the entry is flushed to that journal: a failed close or claim release after it is logged, as the
+	 * entry is written.
+	 */
+	static appendCustomMessageToFile(
+		sessionId: string,
+		sessionPath: string,
+		message: CustomMessage,
+		skip: (entries: readonly SessionEntry[]) => boolean,
+		storage: SessionStorage = defaultSessionStorage(),
+	): Promise<"appended" | "skipped" | "refused"> {
+		return SessionManager.#serializeAppend(path.resolve(sessionPath), async () => {
+			const key = await SessionManager.#sessionKey(sessionPath, storage);
+			const release = storage.acquireSessionClaim
+				? await storage.acquireSessionClaim(sessionId, key)
+				: storage.claimSession
+					? storage.claimSession(sessionId, key)
+					: () => {};
+			if (!release) return "refused";
+			const held: { manager?: SessionManager } = {};
+			const write = async (): Promise<"appended" | "skipped" | "refused"> => {
+				// Every entry in memory, so `skip` sees each one whole.
+				const opened = await SessionManager.#open(
+					key,
+					undefined,
+					storage,
+					{ suppressBreadcrumb: true, throwIfMissing: true, coldStore: false },
+					false,
+				);
+				held.manager = opened;
+				if (opened.getSessionId() !== sessionId || opened.getSessionFile() !== key) return "refused";
+				if (skip(opened.getEntries())) return "skipped";
+				// Another writer of the journal would move this write to a sibling: write nothing instead.
+				if (opened.#leavesFile()) return "refused";
+				opened.appendCustomMessage(message);
+				await opened.flush();
+				return opened.getSessionFile() === key ? "appended" : "refused";
+			};
+			const written = await write().then(
+				outcome => ({ outcome }),
+				(error: unknown) => ({ error }),
+			);
+			const ending: unknown[] = [];
+			try {
+				if (held.manager) await held.manager.#close();
+			} catch (error) {
+				ending.push(error);
+			}
+			try {
+				release();
+			} catch (error) {
+				ending.push(error);
+			}
+			if ("error" in written) throw written.error;
+			if (ending.length > 0) {
+				if (written.outcome !== "appended") throw ending[0];
+				// The entry is in the journal: a failed close or claim release after the flush does not undo it.
+				logger.warn("Closing a journal after appending a message to it failed", {
+					sessionPath: key,
+					error: String(ending[0]),
+				});
+			}
+			return written.outcome;
+		});
+	}
+
+	/** Run `append` after the appends queued on `resolvedPath`, and queue it there until it settles. */
+	static #serializeAppend<T>(resolvedPath: string, append: () => Promise<T>): Promise<T> {
 		const appended = (SessionManager.#pendingAppends.get(resolvedPath) ?? Promise.resolve()).then(append);
 		const settled = appended.then(
 			() => {},

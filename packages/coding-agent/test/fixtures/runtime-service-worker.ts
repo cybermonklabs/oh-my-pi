@@ -3,6 +3,7 @@ import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJobManagerApi,
 	type AsyncJobRunResult,
+	BoundDeliveryRetryError,
 } from "../../src/async/job-manager";
 import { LineJournal, runJobOutputs } from "../../src/async/job-output";
 import { Settings } from "../../src/config/settings";
@@ -213,6 +214,16 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				deliveries.push({ jobId, text, status: job?.status, isRow: job instanceof RemoteAsyncJob });
 			});
 			return true;
+		case "boundSink": {
+			// Fails its first offer bound to the journal `args[2]`, then takes the retry.
+			let offers = 0;
+			manager(args[0]).registerDeliverySink(String(args[1]), (jobId, text, _job, journal) => {
+				offers++;
+				deliveries.push({ jobId, text, journal });
+				if (offers === 1) throw new BoundDeliveryRetryError("the session could not take it yet", String(args[2]));
+			});
+			return true;
+		}
 		case "deliveries":
 			return deliveries.splice(0);
 		case "cost": {

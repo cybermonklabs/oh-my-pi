@@ -5,9 +5,10 @@ import {
 	AsyncJobError,
 	AsyncJobManager,
 	type AsyncJobManagerOptions,
+	BoundDeliveryRetryError,
 } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { RetainedArtifactsSlot } from "@oh-my-pi/pi-coding-agent/async/retained-artifacts";
-import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { asyncJobRunId, buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -197,6 +198,9 @@ describe("AsyncJobManager", () => {
 			{ id: "Foo-t1-2", agentId: "Foo-t1" },
 		);
 		await manager.waitForAll();
+		const settled = manager.getJob(jobId);
+		if (!settled) throw new Error("the job left before its failed delivery's retry");
+		const run = asyncJobRunId(settled);
 		await waitForJobEviction(manager, jobId);
 		await manager.drainDeliveries({ timeoutMs: 2_000 });
 
@@ -214,6 +218,7 @@ describe("AsyncJobManager", () => {
 					label: "agent task",
 					schema: STRUCTURED,
 					durationMs: expect.any(Number),
+					run,
 				},
 			},
 		]);
@@ -1049,6 +1054,27 @@ describe("AsyncJobManager", () => {
 		expect(payload?.nextRetryAt).toBeUndefined();
 		expect(manager.isDeliveryPending(id)).toBe(false);
 		if (evict) expect(manager.getJob(id)).toBeUndefined();
+	});
+
+	test("keeps a run's bound retry bound when a wait that watched the job lets it go", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.spyOn(logger, "debug").mockImplementation(() => {});
+		const manager = new AsyncJobManager({});
+		const offers: Array<string | undefined> = [];
+		manager.registerDeliverySink("Main", (jobId, _text, _job, journal) => {
+			offers.push(journal);
+			if (offers.length > 1) return;
+			// A wait watches the job as the sink binds the retry of its first offer: the loop drops that retry.
+			manager.watchJobs([jobId]);
+			throw new BoundDeliveryRetryError("not taken yet", "journal-of-the-owner");
+		});
+		const id = manager.register("bash", "finished", async () => "done", { ownerId: "Main" });
+		await waitForCondition(() => offers.length === 1 && !manager.isDeliveryPending(id));
+
+		// The wait ends without the result: the delivery it enqueues again goes to the journal the first offer named.
+		manager.unwatchJobs([id]);
+		expect(await manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		expect(offers).toEqual([undefined, "journal-of-the-owner"]);
 	});
 
 	test("waitForOwnerJobs settles cancelled jobs and skips suppressed ones on request", async () => {

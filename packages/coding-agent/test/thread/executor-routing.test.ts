@@ -12,7 +12,13 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __resetDirsFromEnvForTests, logger, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { AsyncJobManager } from "../../src/async/job-manager";
+import {
+	type AsyncJobDeliverySink,
+	AsyncJobManager,
+	BoundDeliveryRetryError,
+	CLOSED_ASYNC_DELIVERY,
+	deliveryJournalKey,
+} from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { artifactsDirsFromRegistry } from "../../src/internal-urls/registry-helpers";
@@ -20,10 +26,12 @@ import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
+import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { AgentStorage } from "../../src/session/agent-storage";
 import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
+import { readSessionHeaderId } from "../../src/session/session-loader";
 import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 import * as discoveryModule from "../../src/task/discovery";
@@ -31,7 +39,11 @@ import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "..
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { runStructuredSubagent } from "../../src/task/structured-subagent";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
-import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
+import {
+	type SubagentWorker,
+	SubagentWorkerPool,
+	setSubagentWorkerPoolForTests,
+} from "../../src/thread/subagent-worker";
 import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -311,20 +323,112 @@ function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = 
 	};
 }
 
-/** A real main-thread root session, as main.ts hands the persisted reviver factory. */
-function rootSession(): AgentSession {
+/**
+ * A real main-thread session of agent `agentId` in a conversation of its own (in memory unless `sessionManager` names
+ * one), as main.ts builds the root one.
+ */
+function mainSession(
+	agentId: string,
+	asyncJobManager?: AsyncJobManager,
+	sessionManager: SessionManager = SessionManager.inMemory(cwd),
+): AgentSession {
 	const model = modelRegistry.find("fake", "fake-model");
 	if (!model) throw new Error("fake model missing from the main registry");
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(cwd),
+		sessionManager,
 		settings,
 		modelRegistry,
-		agentId: MAIN_AGENT_ID,
+		agentId,
+		asyncJobManager,
 	});
 	cleanups.push(() => session.dispose());
 	return session;
+}
+
+/**
+ * A real main-thread root session, as main.ts hands the persisted reviver factory. With `asyncJobManager`, an agent it
+ * revives registers its delivery sink there, as the process's manager in main.ts.
+ */
+function rootSession(asyncJobManager?: AsyncJobManager): AgentSession {
+	return mainSession(MAIN_AGENT_ID, asyncJobManager);
+}
+
+/** A finished child `id` homed in a pooled worker, its home worker and its transcript. */
+async function workerHomedChild(id: string): Promise<{ worker: SubagentWorker; sessionFile: string }> {
+	const first = await runSubprocess(runOptions(id, "ping"));
+	expect(first.output).toBe("pong");
+	const ref = AgentRegistry.global().get(id);
+	const worker = pool.forThread(mirrorOf(ref?.session).home);
+	if (!worker || !ref?.sessionFile) throw new Error(`expected ${id} homed in a worker, with a transcript`);
+	return { worker, sessionFile: ref.sessionFile };
+}
+
+/** A job main runs for `ownerId`; `finish` completes it with `result` and waits until its row has settled. */
+function mainJobFor(ownerId: string): { jobId: string; finish: (result: string) => Promise<void> } {
+	const work = Promise.withResolvers<string>();
+	const jobId = jobs.register("bash", `main runs a job for ${ownerId}`, () => work.promise, { ownerId });
+	return {
+		jobId,
+		finish: async result => {
+			work.resolve(result);
+			await waitFor(() => jobs.getJob(jobId)?.status === "completed");
+		},
+	};
+}
+
+/** The async-result entries in the journal at `file` whose content holds `marker`. */
+async function keptResults(file: string, marker: string): Promise<number> {
+	let count = 0;
+	for (const line of (await Bun.file(file).text()).split("\n")) {
+		if (!line.includes(marker)) continue;
+		const entry: unknown = JSON.parse(line);
+		if (typeof entry !== "object" || entry === null || Reflect.get(entry, "type") !== "custom_message") continue;
+		if (Reflect.get(entry, "customType") !== "async-result") continue;
+		if (JSON.stringify(Reflect.get(entry, "content")).includes(marker)) count++;
+	}
+	return count;
+}
+
+/** Route the manager's offers through `wrap` for every sink registered from here on. */
+function wrapSinks(wrap: (sink: AsyncJobDeliverySink, ownerId: string) => AsyncJobDeliverySink): void {
+	const register = jobs.registerDeliverySink.bind(jobs);
+	const spy = vi
+		.spyOn(jobs, "registerDeliverySink")
+		.mockImplementation((ownerId, sink, notify, journal) => register(ownerId, wrap(sink, ownerId), notify, journal));
+	cleanups.push(() => spy.mockRestore());
+}
+
+/**
+ * For each sink registered for `ownerId` from here on, in order, what it did with each offer of the job `watched()`
+ * names: `"taken"`, or the error it refused the offer with.
+ */
+function recordOffers(ownerId: string, watched: () => string | undefined): unknown[][] {
+	const registrations: unknown[][] = [];
+	wrapSinks((sink, owner) => {
+		if (owner !== ownerId) return sink;
+		const outcomes: unknown[] = [];
+		registrations.push(outcomes);
+		return async (jobId, text, job, journal) => {
+			if (jobId !== watched()) return sink(jobId, text, job, journal);
+			try {
+				await sink(jobId, text, job, journal);
+				outcomes.push("taken");
+			} catch (error) {
+				outcomes.push(error);
+				throw error;
+			}
+		};
+	});
+	return registrations;
+}
+
+/** The key of the journal at `sessionFile` ({@link deliveryJournalKey}), by the header id it holds. */
+async function journalOf(sessionFile: string): Promise<string> {
+	const sessionId = await readSessionHeaderId(sessionFile);
+	if (!sessionId) throw new Error(`expected a header in ${sessionFile}`);
+	return deliveryJournalKey(sessionId, sessionFile);
 }
 
 describe("subagent runs routed into pooled workers", () => {
@@ -621,6 +725,417 @@ describe("subagent runs routed into pooled workers", () => {
 			message: "again",
 		});
 		expect(again.output).toBe("pong");
+	});
+
+	it("keeps a result that completes after its owner's worker died in the owner's transcript, once", async () => {
+		const { worker, sessionFile } = await workerHomedChild("LostLinkLater");
+		const job = mainJobFor("LostLinkLater");
+		worker.terminate("worker crashed: boom");
+		await worker.ended;
+		expect(AgentRegistry.global().get("LostLinkLater")?.status).toBe("parked");
+		const result = `result-after-the-loss-${SCRIPT_ID}`;
+		await job.finish(result);
+		expect(await jobs.drainDeliveries({ timeoutMs: 10_000 })).toBe(true);
+		expect(await keptResults(sessionFile, result)).toBe(1);
+	});
+
+	it("keeps a result offered to its worker-homed owner as the worker dies in the owner's transcript, once", async () => {
+		// The worker dies as main's manager offers the result to its sink: the offer never crosses.
+		const offer: { dieOn?: string; home?: SubagentWorker } = {};
+		wrapSinks(sink => (jobId, text, job, journal) => {
+			if (jobId === offer.dieOn) offer.home?.terminate("worker crashed as main offered a result");
+			return sink(jobId, text, job, journal);
+		});
+		const { worker, sessionFile } = await workerHomedChild("LostLinkOffer");
+		offer.home = worker;
+		const job = mainJobFor("LostLinkOffer");
+		offer.dieOn = job.jobId;
+		const result = `result-offered-at-the-loss-${SCRIPT_ID}`;
+		await job.finish(result);
+		expect(await jobs.drainDeliveries({ timeoutMs: 10_000 })).toBe(true);
+		await worker.ended;
+		expect(AgentRegistry.global().get("LostLinkOffer")?.status).toBe("parked");
+		expect(await keptResults(sessionFile, result)).toBe(1);
+	});
+
+	it("gives the revived agent a result kept in its transcript after its worker died, once, with no turn", async () => {
+		const { worker, sessionFile } = await workerHomedChild("LostLinkRevive");
+		const job = mainJobFor("LostLinkRevive");
+		worker.terminate("worker crashed: boom");
+		await worker.ended;
+		const result = `result-kept-for-the-revive-${SCRIPT_ID}`;
+		await job.finish(result);
+		expect(await jobs.drainDeliveries({ timeoutMs: 10_000 })).toBe(true);
+
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: rootSession(jobs),
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			}),
+			() => 0,
+		);
+		const revived = mirrorOf(await lifecycle.ensureLive("LostLinkRevive"));
+		expect(revived.home).not.toBe(worker.threadId);
+		// The revived session's own sink is offered nothing again.
+		expect(await jobs.drainDeliveries({ timeoutMs: 10_000 })).toBe(true);
+		const kept = revived.messages.filter(
+			message =>
+				message.role === "custom" &&
+				message.customType === "async-result" &&
+				JSON.stringify(message.content).includes(result),
+		);
+		expect(kept).toHaveLength(1);
+		expect(revived.isStreaming).toBe(false);
+		expect(await keptResults(sessionFile, result)).toBe(1);
+	});
+
+	it("does not write again a result its dead worker's session recorded before its reply reached main", async () => {
+		const lost: { replyOf?: string; home?: SubagentWorker; sessionFile: string } = { sessionFile: "" };
+		wrapSinks(sink => async (jobId, text, job, journal) => {
+			const receipt = Promise.resolve(sink(jobId, text, job, journal));
+			if (jobId !== lost.replyOf) return receipt;
+			lost.replyOf = undefined;
+			receipt.catch(() => {});
+			// The worker's session records the result in its turn; the worker then dies before its reply reaches main.
+			await waitFor(async () => (await keptResults(lost.sessionFile, text)) === 1);
+			lost.home?.terminate("worker crashed before its reply reached main");
+			await lost.home?.ended;
+			throw new Error("worker crashed before its reply reached main");
+		});
+		const child = await workerHomedChild("LostLinkRecorded");
+		lost.home = child.worker;
+		lost.sessionFile = child.sessionFile;
+		const job = mainJobFor("LostLinkRecorded");
+		lost.replyOf = job.jobId;
+		const result = `result-recorded-before-the-loss-${SCRIPT_ID}`;
+		await job.finish(result);
+		expect(await jobs.drainDeliveries({ timeoutMs: 15_000 })).toBe(true);
+		expect(AgentRegistry.global().get("LostLinkRecorded")?.status).toBe("parked");
+		expect(await keptResults(lost.sessionFile, result)).toBe(1);
+	});
+
+	// As root, the unreadable transcript below reads anyway.
+	it.skipIf(process.getuid?.() === 0)(
+		"binds a kept result's retry to its journal when main cannot read it, and the revived session skips the run it holds",
+		async () => {
+			const id = "LostLinkUnread";
+			const lifecycle = AgentLifecycleManager.global();
+			if (!(lifecycle instanceof AgentLifecycleManager)) {
+				throw new Error("expected the process's lifecycle manager");
+			}
+			const lost: {
+				replyOf?: string;
+				home?: SubagentWorker;
+				sessionFile: string;
+				revival?: Promise<AgentSessionHandle>;
+			} = { sessionFile: "" };
+			/** What each offer of the watched job came to, across every registration of the agent. */
+			const outcomes: unknown[] = [];
+			/** The registration (in the order the agent's sessions made them) each of those offers went to. */
+			const offeredTo: number[] = [];
+			const registered = { count: 0, beforeRevival: 0 };
+			wrapSinks((sink, owner) => {
+				if (owner !== id) return sink;
+				const registration = ++registered.count;
+				return async (jobId, text, job, journal) => {
+					if (jobId !== lost.replyOf) return sink(jobId, text, job, journal);
+					offeredTo.push(registration);
+					if (outcomes.length === 0) {
+						const receipt = Promise.resolve(sink(jobId, text, job, journal));
+						receipt.catch(() => {});
+						// The worker's session records the result; the worker dies before its reply reaches main, and
+						// main then cannot read the transcript.
+						await waitFor(async () => (await keptResults(lost.sessionFile, text)) === 1);
+						lost.home?.terminate("worker crashed before its reply reached main");
+						await lost.home?.ended;
+						await fs.chmod(lost.sessionFile, 0o000);
+						const crashed = new Error("worker crashed before its reply reached main");
+						outcomes.push(crashed);
+						throw crashed;
+					}
+					try {
+						await sink(jobId, text, job, journal);
+						outcomes.push("taken");
+					} catch (error) {
+						outcomes.push(error);
+						if (outcomes.length === 2) {
+							// The agent revives on the readable transcript before the manager retries.
+							await fs.chmod(lost.sessionFile, 0o644);
+							registered.beforeRevival = registered.count;
+							lost.revival = lifecycle.ensureLive(id);
+							await lost.revival;
+						}
+						throw error;
+					}
+				};
+			});
+			const child = await workerHomedChild(id);
+			lost.home = child.worker;
+			lost.sessionFile = child.sessionFile;
+			cleanups.push(() => fs.chmod(child.sessionFile, 0o644).catch(() => {}));
+			const journal = await journalOf(child.sessionFile);
+			lifecycle.setPersistedSubagentReviverFactory(
+				createPersistedSubagentReviverFactory({
+					session: rootSession(jobs),
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					eventBus,
+				}),
+				() => 0,
+			);
+			const job = mainJobFor(id);
+			lost.replyOf = job.jobId;
+			const result = `result-kept-where-main-cannot-read-${SCRIPT_ID}`;
+			await job.finish(result);
+			expect(await jobs.drainDeliveries({ timeoutMs: 20_000 })).toBe(true);
+
+			// Main could not read the transcript to keep the result: it bound the retry to the journal, not dropped it.
+			expect(outcomes).toHaveLength(3);
+			const unread = outcomes[1];
+			if (!(unread instanceof BoundDeliveryRetryError)) throw new Error(`not a bound refusal: ${String(unread)}`);
+			expect(unread.journal).toBe(journal);
+			// The revived session served that journal, and took the retry through its own registration without writing
+			// the run it holds again.
+			expect(outcomes[2]).toBe("taken");
+			expect(offeredTo[1]).toBe(offeredTo[0]);
+			expect(offeredTo[2]).toBeGreaterThan(registered.beforeRevival);
+			const revived = mirrorOf(await lost.revival);
+			expect(revived.home).not.toBe(child.worker.threadId);
+			// The session's events cross before its reply to the offer, which the drain waited for.
+			const kept = revived.messages.filter(
+				message =>
+					message.role === "custom" &&
+					message.customType === "async-result" &&
+					JSON.stringify(message.content).includes(result),
+			);
+			expect(kept).toHaveLength(1);
+			// Its release writes out what it holds.
+			await lifecycle.release(id);
+			expect(await keptResults(child.sessionFile, result)).toBe(1);
+		},
+	);
+
+	it("counts a kept result as written once flushed, though releasing the transcript's claim then fails", async () => {
+		const id = "LostLinkRelease";
+		const watched: { jobId?: string } = {};
+		const offers = recordOffers(id, () => watched.jobId);
+		const { worker, sessionFile } = await workerHomedChild(id);
+		const job = mainJobFor(id);
+		watched.jobId = job.jobId;
+		worker.terminate("worker crashed: boom");
+		await worker.ended;
+		const claim = FileSessionStorage.prototype.claimSession;
+		/** The first claim main takes on the transcript: its release fails after it lets go. */
+		const first: { taken: boolean; failed: number } = { taken: false, failed: 0 };
+		const spy = vi.spyOn(FileSessionStorage.prototype, "claimSession").mockImplementation(function (
+			this: FileSessionStorage,
+			sessionId,
+			sessionPath,
+			options,
+		) {
+			const release = claim.call(this, sessionId, sessionPath, options);
+			if (!release || first.taken || path.resolve(sessionPath) !== path.resolve(sessionFile)) return release;
+			first.taken = true;
+			return () => {
+				release();
+				first.failed++;
+				throw new Error("releasing the transcript's claim failed");
+			};
+		});
+		cleanups.push(() => spy.mockRestore());
+		const result = `result-kept-as-its-claim-release-fails-${SCRIPT_ID}`;
+		await job.finish(result);
+		expect(await jobs.drainDeliveries({ timeoutMs: 10_000 })).toBe(true);
+		expect(first.failed).toBe(1);
+		// The entry was flushed: the keep took the result at its first offer, and no retry wrote it again.
+		expect(offers.flat()).toEqual(["taken"]);
+		expect(await keptResults(sessionFile, result)).toBe(1);
+	});
+
+	it.each(["the original transcript", "another transcript", "a copy of the original transcript"] as const)(
+		"never retries a kept result into another journal that took its owner's id while the roster names %s",
+		async names => {
+			const id =
+				names === "the original transcript"
+					? "LostLinkHeld"
+					: names === "another transcript"
+						? "LostLinkRebound"
+						: "LostLinkCopied";
+			const watched: { jobId?: string } = {};
+			const offers = recordOffers(id, () => watched.jobId);
+			const { worker, sessionFile } = await workerHomedChild(id);
+			const journal = await journalOf(sessionFile);
+			const job = mainJobFor(id);
+			watched.jobId = job.jobId;
+			worker.terminate("worker crashed: boom");
+			await worker.ended;
+			// A revival that holds until the row ends: the kept result is left to the manager's retry.
+			const lifecycle = AgentLifecycleManager.global();
+			if (!(lifecycle instanceof AgentLifecycleManager)) {
+				throw new Error("expected the process's lifecycle manager");
+			}
+			const held = Promise.withResolvers<never>();
+			held.promise.catch(() => {});
+			const endRevival = () => held.reject(new Error("the row ends the held revival"));
+			cleanups.push(endRevival);
+			lifecycle.setPersistedSubagentReviverFactory(
+				async () => () => held.promise,
+				() => 0,
+			);
+			const revival = lifecycle.ensureLive(id).catch(() => undefined);
+			await waitFor(() => lifecycle.isReviving(id));
+			const result = `result-kept-from-another-journal-${SCRIPT_ID}`;
+			await job.finish(result);
+			// Two failed offers to the dead worker's registration, each bound to the original journal.
+			await waitFor(() => offers.some(outcomes => outcomes.length >= 2));
+			for (const outcome of offers.find(outcomes => outcomes.length >= 2) ?? []) {
+				if (!(outcome instanceof BoundDeliveryRetryError))
+					throw new Error(`not a bound refusal: ${String(outcome)}`);
+				expect(outcome.journal).toBe(journal);
+			}
+
+			// Within the retry's backoff, a session of another journal registers its sink under the id. The roster
+			// still names the original transcript, or a refresh has put another transcript under the id, or a copy of
+			// the original one (a fork's or a rewind's, with the same header id), which that session reopened.
+			const registry = AgentRegistry.global();
+			const ref = registry.get(id);
+			if (!ref) throw new Error(`expected ${id} registered`);
+			const rosterFile =
+				names === "the original transcript"
+					? sessionFile
+					: path.join(
+							path.dirname(sessionFile),
+							names === "another transcript" ? "another-journal.jsonl" : `copy-of-${path.basename(sessionFile)}`,
+						);
+			let copied: SessionManager | undefined;
+			if (names === "a copy of the original transcript") {
+				await fs.copyFile(sessionFile, rosterFile);
+				copied = await SessionManager.open(rosterFile, path.dirname(rosterFile));
+			}
+			// No await from the roster change to the other session's registration: a retry in between would find the
+			// dead worker's registration with the roster naming another transcript, and drop the result.
+			if (rosterFile !== sessionFile) {
+				expect(registry.unregister(id, ref)).toBe(true);
+				registry.register({
+					id,
+					displayName: id,
+					kind: ref.kind,
+					session: null,
+					sessionFile: rosterFile,
+					status: "parked",
+				});
+			}
+			const registered = offers.length;
+			const other = mainSession(id, jobs, copied);
+			const onOther = offers[registered];
+			if (!onOther) throw new Error("the other journal's session registered no sink");
+			const otherJournal = deliveryJournalKey(
+				other.sessionManager.getSessionId(),
+				other.sessionManager.getSessionFile(),
+			);
+			expect(otherJournal).not.toBe(journal);
+			// The copy keeps the header id: only its path tells the journals apart.
+			if (names === "a copy of the original transcript") {
+				const originalId = await readSessionHeaderId(sessionFile);
+				expect(originalId).toBe(other.sessionManager.getSessionId());
+			}
+			expect(registry.get(id)?.sessionFile).toBe(rosterFile);
+
+			expect(await jobs.drainDeliveries({ timeoutMs: 10_000 })).toBe(true);
+			// Offered the retry, the other journal's session refused it and took nothing.
+			expect(onOther.length).toBeGreaterThan(0);
+			for (const outcome of onOther) {
+				expect(outcome instanceof Error ? outcome.message : outcome).toBe(CLOSED_ASYNC_DELIVERY);
+			}
+			expect(other.messages.some(message => JSON.stringify(message).includes(result))).toBe(false);
+			expect(await keptResults(sessionFile, result)).toBe(0);
+			if (names === "a copy of the original transcript") {
+				await other.sessionManager.flush();
+				expect(await keptResults(rosterFile, result)).toBe(0);
+			}
+			endRevival();
+			await revival;
+		},
+	);
+
+	it("gives a result offered while its agent revives to the revived session, once", async () => {
+		const id = "LostLinkReviving";
+		const watched: { jobId?: string } = {};
+		const offers = recordOffers(id, () => watched.jobId);
+		const { worker, sessionFile } = await workerHomedChild(id);
+		const journal = await journalOf(sessionFile);
+		const job = mainJobFor(id);
+		watched.jobId = job.jobId;
+		worker.terminate("worker crashed: boom");
+		await worker.ended;
+		// A revival that reopens the transcript only once the row lets it.
+		const lifecycle = AgentLifecycleManager.global();
+		if (!(lifecycle instanceof AgentLifecycleManager)) throw new Error("expected the process's lifecycle manager");
+		const revive = createPersistedSubagentReviverFactory({
+			session: rootSession(jobs),
+			authStorage,
+			modelRegistry,
+			settings,
+			enableLsp: false,
+			eventBus,
+		});
+		const release = Promise.withResolvers<void>();
+		cleanups.push(() => release.resolve());
+		lifecycle.setPersistedSubagentReviverFactory(
+			async ref => {
+				const reviver = await revive(ref);
+				if (typeof reviver !== "function") return reviver;
+				return async (expected, wait) => {
+					await release.promise;
+					return reviver(expected, wait);
+				};
+			},
+			() => 0,
+		);
+		const revival = lifecycle.ensureLive(id);
+		await waitFor(() => lifecycle.isReviving(id));
+		const result = `result-offered-during-the-revive-${SCRIPT_ID}`;
+		await job.finish(result);
+		// While the agent revives, the dead worker's registration refuses the result, bound to its journal.
+		await waitFor(() =>
+			offers.some(outcomes => outcomes.some(outcome => outcome instanceof BoundDeliveryRetryError)),
+		);
+		const refused = offers.flat().find(outcome => outcome instanceof BoundDeliveryRetryError);
+		expect(refused instanceof BoundDeliveryRetryError ? refused.journal : refused).toBe(journal);
+		expect(await keptResults(sessionFile, result)).toBe(0);
+
+		const beforeRevival = offers.length;
+		release.resolve();
+		const revived = mirrorOf(await revival);
+		expect(revived.home).not.toBe(worker.threadId);
+		expect(await jobs.drainDeliveries({ timeoutMs: 15_000 })).toBe(true);
+		const kept = () =>
+			revived.messages.filter(
+				message =>
+					message.role === "custom" &&
+					message.customType === "async-result" &&
+					JSON.stringify(message.content).includes(result),
+			);
+		await waitFor(() => kept().length > 0);
+		// The revived session's own registration took it: the dead worker's refused each offer.
+		expect(
+			offers
+				.slice(beforeRevival)
+				.flat()
+				.filter(outcome => outcome === "taken"),
+		).toHaveLength(1);
+		expect(offers.slice(0, beforeRevival).flat()).not.toContain("taken");
+		expect(kept()).toHaveLength(1);
+		// Its release writes out what it holds.
+		await lifecycle.release(id);
+		expect(await keptResults(sessionFile, result)).toBe(1);
 	});
 
 	it.each(["explicit retirement", "idle retirement", "after native close", "retirement deadline"] as const)(
