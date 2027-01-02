@@ -1,7 +1,7 @@
 import { expect, test, vi } from "bun:test";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
-import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { MCPManager, type MCPManagerApi } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -91,3 +91,54 @@ test.each([180_000, 0])("MCP proxy honors a link deadline of %i beyond 60s", asy
 		else Bun.env.OMP_MCP_TIMEOUT_MS = savedTimeout;
 	}
 });
+
+// On a subagent worker the proxy's lookup of its source and the call's tracking each wait for main; a caller that
+// aborts while either is out gets the abort, the source does not run, and a tracking already taken is released. The
+// control lets the same call through with no abort.
+test.each(["lookup", "tracking", "no abort"] as const)(
+	"MCP proxy runs no source call the caller aborted during the %s wait",
+	async wait => {
+		const reached = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const ran = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ran" }], details: {} }));
+		const tools = [{ name: "mcp__s_a", mcpServerName: "s", mcpToolName: "a", parameters: {}, execute: ran }];
+		const stages: string[] = [];
+		const manager = {
+			getTools: () => tools,
+			getToolsAsync: async () => {
+				stages.push("lookup");
+				if (wait === "lookup") {
+					reached.resolve();
+					await answer.promise;
+				}
+				return tools;
+			},
+			trackToolCallAsync: async () => {
+				stages.push("track");
+				if (wait !== "lookup") {
+					reached.resolve();
+					await answer.promise;
+				}
+				return () => {
+					stages.push("release");
+				};
+			},
+		} as unknown as MCPManagerApi;
+		const [proxy] = createMCPProxyTools(manager, "child");
+		if (!proxy?.execute) throw new Error("Missing proxy tool execute");
+		const caller = new AbortController();
+		const result = proxy.execute("call_1", {}, undefined, context, caller.signal).then(
+			() => "returned",
+			(error: unknown) => (error instanceof ToolAbortError ? "aborted" : String(error)),
+		);
+		await reached.promise;
+		if (wait !== "no abort") caller.abort();
+		answer.resolve();
+		expect(await result).toBe(wait === "no abort" ? "returned" : "aborted");
+		expect({ ran: ran.mock.calls.length, stages }).toEqual(
+			wait === "lookup"
+				? { ran: 0, stages: ["lookup"] }
+				: { ran: wait === "no abort" ? 1 : 0, stages: ["lookup", "track", "release"] },
+		);
+	},
+);

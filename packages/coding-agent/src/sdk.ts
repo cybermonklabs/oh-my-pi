@@ -5118,6 +5118,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			lock: hintLock,
 		});
+		// A subagent worker answers the instructions from its copy of main's; its first read lands here, before the
+		// system prompt is built, and does not hold the worker's thread (other sessions on it may be mid-turn).
+		await mcpManager?.refreshServerInstructions();
 		// Instructions from MCP servers the host connects outside `mcpManager`
 		// (ACP client-declared servers); installed via
 		// `AgentSession.setMcpServerInstructionsSource`.
@@ -6749,6 +6752,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
+			refreshMcpServerInstructions: () => mcpManager?.refreshServerInstructions() ?? Promise.resolve(false),
 			getMcpServerInstructions: () => {
 				const raw = readMcpServerInstructions();
 				if (!raw || raw.size === 0) return raw;
@@ -6761,7 +6765,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
-			isMcpServerDormant: name => mcpManager?.describeServer(name)?.dormant === true,
+			isMcpServerDormant: name => mcpManager?.isServerDormant(name) === true,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},

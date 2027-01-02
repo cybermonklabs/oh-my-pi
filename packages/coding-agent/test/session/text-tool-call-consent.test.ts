@@ -4,6 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { TextToolCallConsent, textToolCallsAllowed } from "@oh-my-pi/pi-coding-agent/session/text-tool-call-consent";
@@ -61,6 +62,190 @@ describe("TextToolCallConsent", () => {
 		expect(textToolCallsAllowed(later.settings, other)).toBe(false);
 		expect(await later.gate.ask(call, other)).toBe(false);
 		expect(later.select).not.toHaveBeenCalled();
+	});
+
+	it("refuses a model an earlier process saw make a native call, and asks about one with nothing stored", async () => {
+		using dir = TempDir.createSync("@pi-text-call-native-");
+		const load = () => Settings.loadIsolated({ agentDir: dir.path(), cwd: dir.path() });
+		const first = consent(ENABLE, await load());
+		first.gate.noteNativeCall(model);
+		await first.settings.flush();
+
+		const later = consent(ENABLE, await load());
+		expect(await later.gate.ask(call, model)).toBe(false);
+		expect(later.select).not.toHaveBeenCalled();
+		// The control: nothing is stored for `other`, so it is asked.
+		expect(await later.gate.ask(call, other)).toBe(true);
+		expect(later.select).toHaveBeenCalledTimes(1);
+	});
+
+	/**
+	 * agent.db as a subagent worker reaches it: an async read stays open until the row answers it, a blocking read is
+	 * counted (on a worker a blocking read waits for main's event loop, which a turn must not do), and writes are listed
+	 * in the order they are sent.
+	 */
+	function heldStorage() {
+		const blocking: string[] = [];
+		const reads: { key: string; answer: PromiseWithResolvers<string | null> }[] = [];
+		const writes: [op: string, key: string, value: string][] = [];
+		const storage = {
+			getCache: (key: string): string | null => {
+				blocking.push(key);
+				return null;
+			},
+			getCacheAsync: (key: string): Promise<string | null> => {
+				const answer = Promise.withResolvers<string | null>();
+				reads.push({ key, answer });
+				return answer.promise;
+			},
+			setCache: (key: string, value: string, _expiresAtSec: number) => {
+				writes.push(["set", key, value]);
+			},
+			setCacheIfAbsent: (key: string, value: string, _expiresAtSec: number) => {
+				writes.push(["setIfAbsent", key, value]);
+			},
+		} as unknown as AgentStorageApi;
+		return { blocking, reads, writes, settings: Settings.isolated({}, { storage }) };
+	}
+
+	it.each([
+		["1", false, 0],
+		[null, true, 1],
+	])("decides only once the read of an earlier native call (%p) lands", async (stored, allowed, asked) => {
+		const { blocking, reads, settings } = heldStorage();
+		const { select, gate } = consent(ENABLE, settings);
+		let decided = false;
+		const answer = gate.ask(call, model).finally(() => {
+			decided = true;
+		});
+		// Let every step the decision could take without the read run.
+		for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+		expect({ reads: reads.map(read => read.key), blocking, decided, asked: select.mock.calls.length }).toEqual({
+			reads: ["native-tool-calls:host/leaky"],
+			blocking: [],
+			decided: false,
+			asked: 0,
+		});
+		reads[0]!.answer.resolve(stored);
+		expect(await answer).toBe(allowed);
+		expect(select).toHaveBeenCalledTimes(asked);
+	});
+
+	/** Let every step that does not wait for an unanswered read run. */
+	async function settle(): Promise<void> {
+		for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+	}
+
+	it("counts a native call at once, and sends agent.db one store-unless-stored without reading it", async () => {
+		const { blocking, reads, writes, settings } = heldStorage();
+		const { select, gate } = consent(ENABLE, settings);
+		gate.noteNativeCall(model);
+		gate.noteNativeCall(model);
+		// Counted at once: the model is refused without asking, and nothing waits for agent.db.
+		expect(await gate.ask(call, model)).toBe(false);
+		expect({ reads: reads.map(read => read.key), writes, blocking }).toEqual({
+			reads: [],
+			writes: [["setIfAbsent", "native-tool-calls:host/leaky", "1"]],
+			blocking: [],
+		});
+		expect(select).not.toHaveBeenCalled();
+	});
+
+	it("sends a reset's clearing write after the native call's store, so the entry stays cleared", async () => {
+		const { writes, settings } = heldStorage();
+		const { gate } = consent(ENABLE, settings);
+		gate.noteNativeCall(model);
+		gate.set(model, undefined);
+		expect(writes).toEqual([
+			["setIfAbsent", "native-tool-calls:host/leaky", "1"],
+			["set", "native-tool-calls:host/leaky", ""],
+		]);
+	});
+
+	// As on main before: a native call is in agent.db before noteNativeCall returns, so another session on main that
+	// reads agent.db next refuses the model instead of asking about it.
+	it("stores a native call on main before noteNativeCall returns, so another session there refuses at once", async () => {
+		using dir = TempDir.createSync("@pi-text-call-sibling-");
+		const settings = await Settings.loadIsolated({ agentDir: dir.path(), cwd: dir.path() });
+		const first = consent(ENABLE, settings);
+		const sibling = consent(ENABLE, settings);
+		first.gate.noteNativeCall(model);
+		expect(settings.getStorage()?.getCache("native-tool-calls:host/leaky")).toBe("1");
+		expect(await sibling.gate.ask(call, model)).toBe(false);
+		expect(sibling.select).not.toHaveBeenCalled();
+		expect(textToolCallsAllowed(settings, model)).toBe(false);
+	});
+
+	// As on main before: an entry an earlier session stored keeps its value and expiry; an expired or cleared one is
+	// replaced.
+	it.each<[string, string, number, string]>([
+		["a live entry", "earlier", 3_600, "earlier"],
+		["an expired entry", "earlier", -3_600, "1"],
+		["a reset's cleared entry", "", -Math.floor(Date.now() / 1000), "1"],
+	])(
+		"keeps %p in agent.db when noting a native call, or replaces it once it lapsed",
+		async (_case, value, ttl, kept) => {
+			using dir = TempDir.createSync("@pi-text-call-kept-");
+			const settings = await Settings.loadIsolated({ agentDir: dir.path(), cwd: dir.path() });
+			const storage = settings.getStorage();
+			if (!storage) throw new Error("expected agent.db");
+			storage.setCache("native-tool-calls:host/leaky", value, Math.floor(Date.now() / 1000) + ttl);
+			consent(ENABLE, settings).gate.noteNativeCall(model);
+			expect(storage.getCache("native-tool-calls:host/leaky")).toBe(kept);
+		},
+	);
+
+	it.each<[string, (gate: TextToolCallConsent, controller: AbortController) => void, boolean]>([
+		["text calls set on for the model", gate => gate.set(model, true), true],
+		["text calls set off for the model", gate => gate.set(model, false), false],
+		["an abort", (_gate, controller) => controller.abort(), false],
+	])("decides on %s without reading agent.db", async (_case, change, allowed) => {
+		const { blocking, reads, settings } = heldStorage();
+		const { select, gate } = consent(ENABLE, settings);
+		const controller = new AbortController();
+		change(gate, controller);
+		const answer = gate.ask(call, model, controller.signal);
+		await settle();
+		expect({ reads: reads.map(read => read.key), blocking }).toEqual({ reads: [], blocking: [] });
+		for (const read of reads) read.answer.resolve(null);
+		expect(await answer).toBe(allowed);
+		expect(select).not.toHaveBeenCalled();
+	});
+
+	it.each<[string, (gate: TextToolCallConsent, controller: AbortController) => void, string | null, boolean, number]>([
+		["a native call of the model", gate => gate.noteNativeCall(model), null, false, 0],
+		["text calls set off for the model", gate => gate.set(model, false), null, false, 0],
+		["an abort", (_gate, controller) => controller.abort(), null, false, 0],
+		// The entry the read returns is one the reset cleared, so the model is asked.
+		["a reset of the model", gate => gate.set(model, undefined), "1", true, 1],
+	])("decides on %s made while agent.db was being read", async (_change, change, stored, allowed, asked) => {
+		const { reads, settings } = heldStorage();
+		const { select, gate } = consent(ENABLE, settings);
+		const controller = new AbortController();
+		const answer = gate.ask(call, model, controller.signal);
+		await settle();
+		change(gate, controller);
+		reads[0]!.answer.resolve(stored);
+		expect(await answer).toBe(allowed);
+		expect(select).toHaveBeenCalledTimes(asked);
+	});
+
+	it.each<[string, (gate: TextToolCallConsent) => void, string | null, string]>([
+		["a reset", gate => gate.set(model, undefined), "1", "Text tool calls for host/leaky: off."],
+		[
+			"text calls set off",
+			gate => gate.set(model, false),
+			null,
+			"Text tool calls for host/leaky: off, set for this model.",
+		],
+	])("reports the state after %s made while agent.db was being read", async (_change, change, stored, line) => {
+		const { reads, settings } = heldStorage();
+		const { gate } = consent(ENABLE, settings);
+		const status = gate.status(model);
+		await settle();
+		change(gate);
+		reads[0]!.answer.resolve(stored);
+		expect(await status).toBe(line);
 	});
 
 	it("ignores what a cloned repository's settings allow, and still asks", async () => {

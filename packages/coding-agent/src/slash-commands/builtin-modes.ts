@@ -687,13 +687,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const model = session.model;
 			if (!model) return { error: "No model selected." };
 			const consent = session.textToolCallConsent;
-			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: consent.status(model) };
+			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: await consent.status(model) };
 			if (arg === "on" || arg === "off" || arg === "reset") {
 				consent.set(model, arg === "reset" ? undefined : arg === "on");
 				// An in-band dialect carries the tools in the prompt.
 				if (session.agent.configuredDialect(model) !== undefined) await session.forceHeadFold();
 			} else if (arg && arg !== "status") return undefined;
-			return { result: consent.status(model) };
+			return { result: await consent.status(model) };
 		}),
 	},
 	{

@@ -80,6 +80,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 		return this.base.getTools(scope).filter(tool => this.#has(tool.mcpServerName));
 	}
 
+	async getToolsAsync(scope?: MCPToolScope): Promise<CustomTool<TSchema, MCPToolDetails>[]> {
+		return (await this.base.getToolsAsync(scope)).filter(tool => this.#has(tool.mcpServerName));
+	}
+
 	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): boolean {
 		return this.base.openToolScope(scope, seed);
 	}
@@ -94,6 +98,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {
 		return this.base.trackToolCall(scope, toolCallId);
+	}
+
+	trackToolCallAsync(scope: MCPToolScope, toolCallId: string): Promise<() => void> {
+		return this.base.trackToolCallAsync(scope, toolCallId);
 	}
 
 	addToolsChangedListener(listener: () => void): () => void {
@@ -138,6 +146,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 		return scoped;
 	}
 
+	refreshServerInstructions(): Promise<boolean> {
+		return this.base.refreshServerInstructions();
+	}
+
 	reconcileBrowserFilter(enabled: boolean): Promise<void> {
 		return this.base.reconcileBrowserFilter(enabled);
 	}
@@ -167,5 +179,9 @@ class ServerScopedMCPManager implements MCPManagerApi {
 
 	describeServer(name: string): MCPServerDetail | undefined {
 		return this.#has(name) ? this.base.describeServer(name) : undefined;
+	}
+
+	isServerDormant(name: string): boolean {
+		return this.#has(name) && this.base.isServerDormant(name);
 	}
 }
