@@ -3076,9 +3076,7 @@ impl Shell {
 			// may finish what it took up again); [`Self::ops`] counts it when
 			// it did more than take that wait up again.
 			let used = spent - ops;
-			if !retry {
-				ops = spent;
-			}
+			ops = spent;
 			let again = waited.is_some_and(|w| w.is_some() && w == retried_at(&self.procs[i]));
 			if !again {
 				self.ops += u64::from(used);
