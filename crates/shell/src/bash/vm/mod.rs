@@ -5345,9 +5345,7 @@ fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::id
 	if !p.holds_trap(sig) {
 		p.blocked = None;
 	}
-	if p.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		note_wait_signal(p, sig);
-	} else if sig != Signal::Chld {
+	if sig != Signal::Chld {
 		interrupt_wait(p, sig.exit_status(platform));
 	}
 }
