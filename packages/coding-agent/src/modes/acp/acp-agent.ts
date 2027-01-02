@@ -551,6 +551,14 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	/** Stops observing the store's failures and recoveries: subscribed at registration, held through the close. */
+	persistenceUnsubscribe: (() => void) | undefined;
+	/** The state the client was last sent or will be sent in `_omp/session/persistence`: each change goes out once. */
+	persistenceFailed: boolean;
+	/** A close began: the client named the session, so `_omp/session/persistence` goes out at once. */
+	persistenceOpen: boolean;
+	/** The last `_omp/session/persistence` sent, which the answer to a close waits for. */
+	persistenceDelivery: Promise<void> | undefined;
 	closedError: RequestError | undefined;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
@@ -2563,6 +2571,7 @@ export class AcpAgent implements Agent {
 				unsubscribeEvents();
 				unsubscribeJobs?.();
 			};
+			record.persistenceUnsubscribe = this.#observePersistence(record);
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
@@ -2605,6 +2614,10 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
+			persistenceUnsubscribe: undefined,
+			persistenceFailed: false,
+			persistenceOpen: false,
+			persistenceDelivery: undefined,
 		};
 	}
 
@@ -2666,11 +2679,52 @@ export class AcpAgent implements Agent {
 	}
 
 	#deliverLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
-		this.#trackLifetimeDelivery(
-			record,
-			notification.method,
-			this.#connection.extNotification(notification.method, notification.params),
+		const delivery = this.#connection.extNotification(notification.method, notification.params);
+		if (notification.method === "_omp/session/persistence") record.persistenceDelivery = delivery;
+		this.#trackLifetimeDelivery(record, notification.method, delivery);
+	}
+
+	/**
+	 * Observe the store of `record`'s session from its registration to the end of its close. A failure before the
+	 * client knew the session waits with the lifetime updates and goes out once the client does, followed by its end
+	 * when the store held every entry again meanwhile; a save a close refuses, or lands, goes out before the close's
+	 * answer.
+	 */
+	#observePersistence(record: ManagedSessionRecord): () => void {
+		const manager = record.session.sessionManager;
+		const unsubscribeFailures = manager.onPersistenceError((error, since) =>
+			this.#sendPersistence(record, { failed: true, error: persistenceErrorCode(error), since }),
 		);
+		const unsubscribeRecoveries = manager.onPersistenceRecovered(() =>
+			this.#sendPersistence(record, { failed: false }),
+		);
+		return () => {
+			unsubscribeFailures();
+			unsubscribeRecoveries();
+		};
+	}
+
+	/** Send a change of the store's state once: a second failure before the end of the first is no news. */
+	#sendPersistence(record: ManagedSessionRecord, state: { failed: boolean; error?: string; since?: number }): void {
+		if (record.persistenceFailed === state.failed) return;
+		record.persistenceFailed = state.failed;
+		const notification: AcpLifetimeNotification = {
+			method: "_omp/session/persistence",
+			params: { sessionId: record.protocolSessionId, ...state },
+		};
+		const known = record.lifetimeUpdatesReady || record.persistenceOpen;
+		if (known) this.#deliverLifetimeNotification(record, notification);
+		else (record.pendingLifetimeNotifications ??= []).push(notification);
+	}
+
+	/** The client closes the session, so it knows it: send what the store did before the lifetime updates opened. */
+	#openPersistence(record: ManagedSessionRecord): void {
+		record.persistenceOpen = true;
+		const pending = record.pendingLifetimeNotifications;
+		if (record.lifetimeUpdatesReady || !pending) return;
+		const persistence = pending.filter(notification => notification.method === "_omp/session/persistence");
+		record.pendingLifetimeNotifications = pending.filter(notification => !persistence.includes(notification));
+		for (const notification of persistence) this.#deliverLifetimeNotification(record, notification);
 	}
 
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
@@ -2697,23 +2751,10 @@ export class AcpAgent implements Agent {
 			},
 			{ includeArchive: true, includeColdStore: true },
 		);
-		const persistence = (state: { failed: boolean; error?: string; since?: number }): void =>
-			this.#deliverLifetimeNotification(record, {
-				method: "_omp/session/persistence",
-				params: { sessionId: record.protocolSessionId, ...state },
-			});
-		// Subscribed only now, so a failure from before the client knew the session is replayed to it here.
-		const unsubscribeFailures = record.session.sessionManager.onPersistenceError((error, since) =>
-			persistence({ failed: true, error: persistenceErrorCode(error), since }),
-		);
-		const unsubscribeRecoveries = record.session.sessionManager.onPersistenceRecovered(() =>
-			persistence({ failed: false }),
-		);
+		// `_omp/session/persistence` queued before now goes out with the other pending updates below.
 		record.lifetimeUnsubscribe = () => {
 			unsubscribeEvents?.();
 			unsubscribeNotices();
-			unsubscribeFailures();
-			unsubscribeRecoveries();
 		};
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
@@ -4368,8 +4409,12 @@ export class AcpAgent implements Agent {
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
+		this.#openPersistence(record);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record);
+		// The close's answer follows what the store did during the close: a client that reads it as the end knows
+		// whether the last entries were stored.
+		await record.persistenceDelivery?.catch(() => {});
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord, reason: string = USER_INTERRUPT_LABEL): Promise<void> {
@@ -4410,6 +4455,9 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
 		}
+		// Held until the session ended: its close stores the last entries, or the store refuses them.
+		record.persistenceUnsubscribe?.();
+		record.persistenceUnsubscribe = undefined;
 	}
 
 	/**
