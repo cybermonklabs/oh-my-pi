@@ -14218,7 +14218,8 @@ export class SessionManager {
 			const entries = this.#entries;
 			const failed: SessionEntry[] = [];
 			for (let index = 0; index < entries.length; index++) {
-				if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!, paced)) failed.push(entries[index]!);
+				if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!, paced))
+					failed.push(entries[index]!);
 			}
 			this.#recoolCandidates.clear();
 			for (const entry of failed) this.#recoolCandidates.add(entry);
