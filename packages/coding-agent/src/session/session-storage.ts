@@ -285,7 +285,6 @@ export async function statReconciled(storage: SessionStorage, path: string): Pro
 	} catch (err) {
 		if (!(err instanceof SessionIndexUnconfirmedError) || !storage.reconcile) throw err;
 	}
-	await storage.settleRequests?.([path]);
 	await storage.reconcile([path]);
 	return storage.statSync(path);
 }
