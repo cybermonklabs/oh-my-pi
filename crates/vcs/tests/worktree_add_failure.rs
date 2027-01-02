@@ -260,3 +260,248 @@ fn an_add_into_an_empty_directory_someone_else_owns_succeeds() {
 	let after = fs::metadata(&target).unwrap();
 	assert_eq!((after.ino(), after.mode() & 0o7777), (meta.ino(), mode), "the directory changed");
 }
+
+/// Whether `path` is a symbolic link, whatever it leads to.
+#[cfg(unix)]
+fn is_link(path: &Path) -> bool {
+	fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// A link at the destination that leads to nothing is the caller's, and
+/// `Path::exists` reads it as absent: the add is refused and the link stays.
+/// The control: git's own add refuses the same link and keeps it.
+#[cfg(unix)]
+#[test]
+fn a_destination_holding_a_dangling_link_is_refused_and_the_link_stays() {
+	let (temp, source, repo, _first) = fixture();
+	let by_git = temp.path().join("by-git");
+	std::os::unix::fs::symlink(temp.path().join("nowhere-for-git"), &by_git).unwrap();
+	let output =
+		git_output(&source, &["worktree", "add", "-q", "--detach", by_git.to_str().unwrap(), "HEAD"]);
+	assert!(!output.status.success(), "control: git added a tree through a link to nothing");
+	assert!(is_link(&by_git), "control: git's refused add removed the link");
+
+	let link = temp.path().join("link");
+	std::os::unix::fs::symlink(temp.path().join("nowhere"), &link).unwrap();
+	let result = repo.worktree_add(&link, "HEAD", WorktreeAddOptions {
+		detach:       true,
+		clone:        WorktreeClone::Off,
+		keep_changes: false,
+		lock:         None,
+	});
+	assert!(
+		is_link(&link),
+		"the refused add removed the link that was there: {:?}",
+		result.as_ref().err()
+	);
+	assert!(result.is_err(), "the add went through a link to nothing");
+	assert_eq!(registrations(&source), Vec::<String>::new(), "the refused add left a registration");
+}
+
+/// A failed add through a link to an empty directory keeps the link, and the
+/// directory behind it, empty, as a failed add keeps an empty directory that
+/// was there. The control: git's own failed add through such a link keeps it.
+#[cfg(unix)]
+#[test]
+fn a_failed_add_through_a_link_to_an_empty_directory_keeps_the_link() {
+	let (temp, source, repo, first) = fixture();
+	let git_dir = temp.path().join("empty-for-git");
+	fs::create_dir(&git_dir).unwrap();
+	let by_git = temp.path().join("by-git");
+	std::os::unix::fs::symlink(&git_dir, &by_git).unwrap();
+	let output =
+		git_output(&source, &["worktree", "add", "-q", "--detach", by_git.to_str().unwrap(), &first]);
+	assert!(
+		!output.status.success(),
+		"control: git's add of the commit with a missing blob succeeded"
+	);
+	assert!(is_link(&by_git), "control: git's failed add removed the link");
+	assert!(git_dir.is_dir(), "control: git's failed add removed the directory behind the link");
+
+	let dir = temp.path().join("empty");
+	fs::create_dir(&dir).unwrap();
+	let link = temp.path().join("link");
+	std::os::unix::fs::symlink(&dir, &link).unwrap();
+	let result = repo.worktree_add(&link, &first, WorktreeAddOptions {
+		detach:       true,
+		clone:        WorktreeClone::Off,
+		keep_changes: false,
+		lock:         Some("in use".to_owned()),
+	});
+	assert!(result.is_err(), "the add of a commit with a missing blob succeeded");
+	assert!(is_link(&link), "the failed add removed the link that was there");
+	assert!(dir.is_dir(), "the failed add removed the directory behind the link");
+	// Off Linux the add holds no directory behind a link, so what it wrote
+	// stays there.
+	#[cfg(target_os = "linux")]
+	assert_eq!(
+		fs::read_dir(&dir).map(|entries| entries.count()).ok(),
+		Some(0),
+		"the failed add left something in the directory behind the link"
+	);
+	assert_eq!(registrations(&source), Vec::<String>::new(), "the failed add left a registration");
+}
+
+/// A clone backend puts a directory of its own at the destination, so an
+/// add that asks for a clone and fails through a link to an empty directory
+/// must still keep the link, and the directory behind it, empty. The
+/// control: the add failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_add_through_a_link_with_a_clone_asked_for_keeps_the_link() {
+	for clone in [WorktreeClone::Auto, WorktreeClone::Prefer(omp_iso::BackendKind::LinuxReflink)] {
+		let (temp, source, repo, first) = fixture();
+		let dir = temp.path().join("empty");
+		fs::create_dir(&dir).unwrap();
+		let link = temp.path().join("link");
+		std::os::unix::fs::symlink(&dir, &link).unwrap();
+		let result = repo.worktree_add(&link, &first, WorktreeAddOptions {
+			detach: true,
+			clone,
+			keep_changes: false,
+			lock: None,
+		});
+		assert!(
+			result.is_err(),
+			"{clone:?}: control: the add of a commit with a missing blob succeeded"
+		);
+		assert!(is_link(&link), "{clone:?}: the failed add removed the link that was there");
+		assert_eq!(
+			fs::read_dir(&dir).map(|entries| entries.count()).ok(),
+			Some(0),
+			"{clone:?}: the failed add removed the directory behind the link, or left something in it"
+		);
+		assert_eq!(
+			registrations(&source),
+			Vec::<String>::new(),
+			"{clone:?}: a registration was left"
+		);
+	}
+}
+
+/// A failed add through a link empties only the directory the link led to
+/// when the add began. Here a checkout filter turns the link to another
+/// directory of the caller's and fails; that directory and its file stay.
+/// The control: the filter ran.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_add_never_empties_a_directory_the_link_was_turned_to() {
+	let (temp, source, repo, _first) = fixture();
+	fs::write(source.join(".gitattributes"), "a.txt filter=swap\n").unwrap();
+	git(&source, &["add", ".gitattributes"]);
+	git(&source, &["commit", "-qm", "C"]);
+	let initial = temp.path().join("initial-empty");
+	let other = temp.path().join("other");
+	let link = temp.path().join("link");
+	let replacement = temp.path().join("replacement");
+	let witness = temp.path().join("filter-ran");
+	fs::create_dir(&initial).unwrap();
+	fs::create_dir(&other).unwrap();
+	fs::write(other.join("keep.txt"), "the caller's file\n").unwrap();
+	std::os::unix::fs::symlink(&initial, &link).unwrap();
+	std::os::unix::fs::symlink(&other, &replacement).unwrap();
+	let smudge = format!(
+		"mv -Tf '{}' '{}' && printf ran > '{}'; exit 9",
+		replacement.display(),
+		link.display(),
+		witness.display()
+	);
+	git(&source, &["config", "filter.swap.smudge", &smudge]);
+	git(&source, &["config", "filter.swap.required", "true"]);
+	let result = repo.worktree_add(&link, "HEAD", WorktreeAddOptions {
+		detach:       true,
+		clone:        WorktreeClone::Off,
+		keep_changes: false,
+		lock:         None,
+	});
+	assert!(result.is_err(), "the add through a failing filter succeeded");
+	assert_eq!(fs::read_to_string(&witness).ok().as_deref(), Some("ran"), "control: the filter ran");
+	assert_eq!(
+		fs::read_to_string(other.join("keep.txt")).ok().as_deref(),
+		Some("the caller's file\n"),
+		"the failed add emptied the directory the link was turned to"
+	);
+}
+
+/// A failed add through a link empties only the directory the link led to
+/// when the add began, wherever that directory is by then. Here a checkout
+/// filter renames that directory away, moves another directory of the
+/// caller's, holding a file, to its old path, leaves the link as it is or
+/// turns it to a third directory, and fails. The directory at the old path
+/// keeps its file, the link stays, and the directory the add began in is
+/// left empty. The controls: the filter ran, and each directory is where the
+/// filter put it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_add_never_empties_a_directory_moved_to_the_old_path() {
+	use std::os::unix::fs::MetadataExt;
+	for turned in [false, true] {
+		let (temp, source, repo, _first) = fixture();
+		fs::write(source.join(".gitattributes"), "a.txt filter=swap\n").unwrap();
+		git(&source, &["add", ".gitattributes"]);
+		git(&source, &["commit", "-qm", "C"]);
+		let initial = temp.path().join("initial-empty");
+		let moved = temp.path().join("initial-moved");
+		let other = temp.path().join("other");
+		let elsewhere = temp.path().join("elsewhere");
+		let link = temp.path().join("link");
+		let replacement = temp.path().join("replacement");
+		let witness = temp.path().join("filter-ran");
+		for dir in [&initial, &other, &elsewhere] {
+			fs::create_dir(dir).unwrap();
+		}
+		fs::write(other.join("keep.txt"), "the caller's file\n").unwrap();
+		let initial_inode = fs::metadata(&initial).unwrap().ino();
+		let other_inode = fs::metadata(&other).unwrap().ino();
+		std::os::unix::fs::symlink(&initial, &link).unwrap();
+		std::os::unix::fs::symlink(&elsewhere, &replacement).unwrap();
+		let turn = if turned {
+			format!("mv -Tf '{}' '{}' && ", replacement.display(), link.display())
+		} else {
+			String::new()
+		};
+		let smudge = format!(
+			"mv -T '{}' '{}' && mv -T '{}' '{}' && {turn}printf ran > '{}'; exit 9",
+			initial.display(),
+			moved.display(),
+			other.display(),
+			initial.display(),
+			witness.display()
+		);
+		git(&source, &["config", "filter.swap.smudge", &smudge]);
+		git(&source, &["config", "filter.swap.required", "true"]);
+		let result = repo.worktree_add(&link, "HEAD", WorktreeAddOptions {
+			detach:       true,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+			lock:         None,
+		});
+		assert!(result.is_err(), "turned {turned}: the add through a failing filter succeeded");
+		assert_eq!(
+			fs::read_to_string(&witness).ok().as_deref(),
+			Some("ran"),
+			"turned {turned}: control: the filter ran"
+		);
+		assert_eq!(
+			fs::symlink_metadata(&initial).map(|meta| meta.ino()).ok(),
+			Some(other_inode),
+			"turned {turned}: control: the other directory is not at the old path"
+		);
+		assert_eq!(
+			fs::symlink_metadata(&moved).map(|meta| meta.ino()).ok(),
+			Some(initial_inode),
+			"turned {turned}: control: the directory the add began in was not moved away"
+		);
+		assert_eq!(
+			fs::read_to_string(initial.join("keep.txt")).ok().as_deref(),
+			Some("the caller's file\n"),
+			"turned {turned}: the failed add emptied the directory moved to the old path"
+		);
+		assert!(is_link(&link), "turned {turned}: the failed add removed the link that was there");
+		assert_eq!(
+			fs::read_dir(&moved).map(|entries| entries.count()).ok(),
+			Some(0),
+			"turned {turned}: the failed add left what it wrote in the directory it began in"
+		);
+	}
+}
