@@ -10677,7 +10677,7 @@ pub fn set_try_block_flag(vp: &mut Vproc, value: i64, interrupt: bool) -> bool {
 		FlagSet::Both => {
 			let z = vp.zsh_state();
 			z.error_interrupt = true;
-			z.error_ordinary = true;
+			z.error_ordinary = false;
 		},
 		FlagSet::New { returning } => set_error_flags(vp, returning, interrupt),
 	}
