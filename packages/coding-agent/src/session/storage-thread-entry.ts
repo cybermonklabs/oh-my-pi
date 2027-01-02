@@ -41,6 +41,7 @@ import {
 	type SessionStorageWriter,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
+	SessionWriteRefusalsError,
 	StaleWriterError,
 	type TranscriptDirectorySnapshot,
 } from "./session-storage";
@@ -48,6 +49,7 @@ import { SqlSessionStorage } from "./sql-session-storage";
 import { describeThreadError } from "./storage-thread-errors";
 import {
 	BLOB_TIER_OPTIONAL_METHODS,
+	carryRefusalPath,
 	STORAGE_ASYNC_METHODS,
 	STORAGE_BLOB_TIER_KIND,
 	STORAGE_ITERATOR_KIND,
@@ -470,6 +472,35 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 			if (STORAGE_SYNC_METHODS.has(method) || STORAGE_ASYNC_METHODS.has(method)) return fn.apply(s, args);
 			throw new Error(`session storage thread: ${method} is not served`);
 	}
+}
+
+/** Write refusals a client's drain took after that client closed: no reply carries them, so the exit reports them. */
+const unreportedRefusals: { path: string | undefined; message: string }[] = [];
+/**
+ * Drains and drops of the clients in flight, each settled once its answer was read (see {@link unreportedRefusals}):
+ * a drop's outcome can stay unknown past its client's close ({@link noteUnresolvedDrop}).
+ */
+const clientDrains = new Set<Promise<void>>();
+
+/** Keep each refusal `error` names for the exit's outcome: a closed client's drain of `drained` took them. */
+function noteUnreportedRefusal(error: unknown, drained: string | undefined): void {
+	const failures =
+		error instanceof SessionWriteRefusalsError
+			? error.failures.map(failure => ({ path: failure.path, message: failure.error.message }))
+			: [{ path: store?.refusalPath?.(error, drained), message: toError(error).message }];
+	unreportedRefusals.push(...failures);
+	logger.warn("Session storage thread: a closed client's drain took write refusals; the exit reports them", {
+		drained,
+		refused: failures,
+	});
+}
+
+/** Keep a closed client's drop whose outcome stayed unknown for the exit's outcome: no reply carries it. */
+function noteUnresolvedDrop(error: SessionDropUnresolvedError): void {
+	unreportedRefusals.push({ path: error.path, message: error.message });
+	logger.warn("Session storage thread: a closed client's drop ended with its outcome unknown; the exit reports it", {
+		path: error.path,
+	});
 }
 
 /** The production deadline of a failed drop's outcome reads ({@link dropDeadlineMs}). */
@@ -903,6 +934,7 @@ async function dropOutcome(
 		path: key,
 		err: error,
 	});
+	if (peer.closed) noteUnresolvedDrop(unresolved);
 	throw unresolved;
 }
 
@@ -1206,16 +1238,47 @@ function addPeer(ends: StorageServerEnds): void {
 		},
 	);
 	link.handle("op", (method, args) => {
+		// The store keys its `refusalPath` answer by the error object, which never reaches the client: the answer goes
+		// with the error ({@link carryRefusalPath}), asked for the path of a drain call.
+		const drained = method === "drain" && typeof args[0] === "string" ? args[0] : undefined;
+		const carry = (error: unknown): never => {
+			const s = store;
+			throw s ? carryRefusalPath(s, error, drained) : error;
+		};
 		// A call that names a path a takeover holds (a revive of the session, a write of it) waits until the takeover
 		// ended, then runs. A synchronous call names no path here: it never waits (see `writeTextSync`).
 		const paths = storagePathArguments(method, args);
-		const run = (): unknown => {
+		const dispatched = (): unknown => {
 			const result = dispatch(peer, method, args);
 			if (paths && PATH_WRITES.has(method) && result instanceof Promise) trackPathWork(paths, result);
 			return result;
 		};
-		if (paths?.some(path => records.get(path)?.held !== undefined)) return whenUnheld(paths, run);
-		return run();
+		const run = (): unknown =>
+			paths?.some(path => records.get(path)?.held !== undefined) ? whenUnheld(paths, dispatched) : dispatched();
+		let result: unknown;
+		try {
+			result = run();
+		} catch (error) {
+			carry(error);
+		}
+		if (!(result instanceof Promise)) return result;
+		if (method !== "drain" && method !== "unlink" && method !== "deleteSessionWithArtifacts")
+			return result.catch(carry);
+		const answered = result.catch((error: unknown) => {
+			// The drain took this refusal out of the store's record: once its client closed, the reply reaches no one,
+			// so the exit's outcome reports it. A drain that never ran (its client closed while it waited) took none.
+			if (method === "drain" && peer.closed && !(error instanceof RpcClosedError)) {
+				noteUnreportedRefusal(error, drained);
+			}
+			return carry(error);
+		});
+		const settled = answered.then(
+			() => {},
+			() => {},
+		);
+		clientDrains.add(settled);
+		void settled.then(() => clientDrains.delete(settled));
+		return answered;
 	});
 	// A worker's manager attaches to its transcript (`SessionStorage.attachWriter`): the handle is this client's alone.
 	link.handle("spoolAttach", (path, session, create) => {
@@ -1245,7 +1308,7 @@ function addPeer(ends: StorageServerEnds): void {
 	});
 	link.handle("drainAndRelease", async boundMs => {
 		const s = store;
-		if (!s) return { drained: true, released: true, spool: { ...adoptionOutcomes, heldPaths: [] } };
+		if (!s) return { drained: true, released: true, spool: { ...adoptionOutcomes, heldPaths: [] }, refused: [] };
 		// One bound for every step, so the outcome comes back within it and main's own exit hold, which is that bound
 		// and the time to send the outcome (STORAGE_EXIT_REPORT_MS), never ends first.
 		const deadline = performance.now() + boundMs;
@@ -1262,13 +1325,20 @@ function addPeer(ends: StorageServerEnds): void {
 		const adopted = await within(Promise.all(takeovers), adoptionShareMs);
 		clearTimeout(wake);
 		wakeAdoptions.fire();
-		const drained = await within(
+		// Every write refusal the drain takes, with its key: the drain takes each out of the store's record, so one
+		// not returned here would be reported to nobody.
+		const refused: { path: string | undefined; message: string }[] = [];
+		const drainTaking = (): Promise<void> =>
 			s.drain().catch((error: unknown) => {
-				logger.warn("Session storage thread: the exit drain took a write failure", { err: error });
+				const failures =
+					error instanceof SessionWriteRefusalsError
+						? error.failures
+						: [{ path: s.refusalPath?.(error), error: toError(error) }];
+				for (const failure of failures) refused.push({ path: failure.path, message: failure.error.message });
+				logger.warn("Session storage thread: the exit drain took write failures", { refused });
 				throw error;
-			}),
-			left(),
-		);
+			});
+		const drained = await within(drainTaking(), left());
 		// Released only when the store confirmed it: a store whose release answers `false` (a lease row it could not
 		// delete in its bound, in this release or an earlier one: a closed client's claim, a release the drain waited
 		// for) or fails reads as not released; one that answers nothing reads as released.
@@ -1277,11 +1347,20 @@ function addPeer(ends: StorageServerEnds): void {
 					answer => answer !== TIMED_OUT_OR_FAILED && answer !== false,
 				)
 			: true;
+		// A write still on the wire when the drain settled (a closed client's) can be refused while the claims are
+		// released: a second drain takes that refusal too, so the outcome never reads clean over it.
+		const settled = await within(drainTaking(), left());
+		// A closed client's drain still waiting can take a refusal no reply carries: wait for those drains within the
+		// bound, then report what each took. One still waiting at the bound may yet take one, so it reads as not drained.
+		const clientsDrained = await within(Promise.all(clientDrains), left());
+		const unreported = unreportedRefusals.splice(0);
+		refused.push(...unreported);
 		// Read now, with the outcomes: a path still adopting when the takeovers were waited for may have been written
 		// during the drain, and counting the snapshot before it would report it both held and confirmed.
 		const heldPaths = [...records].filter(([, record]) => record.holders > 0).map(([path]) => path);
 		const spool = { ...adoptionOutcomes, held: adoptionOutcomes.held + heldPaths.length, heldPaths };
-		return { drained: drained && adopted, released, spool };
+		const clean = drained && settled && clientsDrained && adopted && unreported.length === 0;
+		return { drained: clean, released, spool, refused };
 	});
 	link.handle("blobTier", () => store?.blobTier);
 	link.onNotify("coordPut", (table, key, value) => {
