@@ -2942,7 +2942,7 @@ pub(super) fn assignsparam_meta(
 			// type and flags (`export`) before the element is assigned: zsh
 			// `createparam` reuses its node. zsh 5.9's `export PATH=/a;
 			// unset path; PATH[1,1]=/b` leaves a scalar `PATH=/b` exported.
-			Some(mut pm) if pm.flags.contains(PmFlags::UNSET) && kept_special(pm.special) => {
+			Some(mut pm) if false && pm.flags.contains(PmFlags::UNSET) && kept_special(pm.special) => {
 				if pm.flags.contains(PmFlags::READONLY) {
 					return Err(readonly(name));
 				}
