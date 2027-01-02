@@ -240,6 +240,11 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.clearConfig": storage => storage.keys.clearConfig(),
 		"keys.setResolver": (storage, resolver) => storage.keys.setResolver(resolver),
 		"keys.resolver": (storage, provider, options) => storage.keys.resolver(provider, options),
+		"keys.onSelectionChange": (storage, listener) =>
+			trackWorkerSubscription(
+				state.subscriptions,
+				storage.keys.onSelectionChange(provider => settleQuietly(listener(provider))),
+			),
 
 		"oauth.login": (storage, provider, ctrl) => storage.oauth.login(provider, ctrl),
 		"oauth.access": (storage, provider, sessionId, options) => storage.oauth.access(provider, sessionId, options),
@@ -379,8 +384,10 @@ function serveSlowModeLane(state: PeerAuthState): RpcServe<AnthropicSlowModeCont
 function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, ModelRegistryProtocol> {
 	return {
 		mirror: (registry, listener) => {
-			const { snapshot, unsubscribe } = registry.subscribeMirror(batch =>
-				settleQuietly(listener(toWireMirrorBatch(batch, registry))),
+			// A worker's mirror reads no private stored list itself: `remote` has main read them before it publishes.
+			const { snapshot, unsubscribe } = registry.subscribeMirror(
+				batch => settleQuietly(listener(toWireMirrorBatch(batch, registry))),
+				{ remote: true },
 			);
 			trackWorkerSubscription(state.subscriptions, unsubscribe);
 			return {

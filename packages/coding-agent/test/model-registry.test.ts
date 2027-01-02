@@ -492,8 +492,11 @@ describe("ModelRegistry", () => {
 			const { fetch } = routes({ "https://discovery.example.com/v1/models": listing(...wsIds) });
 			const registry = create(
 				{
+					// Keyless: a keyed entry of a provider without a full-key helper keeps no stored list (decision D1(b)).
 					"discovery-provider": {
 						...discoveryProvider("openai-models-list", "https://discovery.example.com/v1", "openai-responses"),
+						apiKey: undefined,
+						auth: "none",
 						authHeader: true,
 						modelOverrides: {
 							"explicit-http": { preferWebsockets: false },
@@ -2162,16 +2165,18 @@ describe("ModelRegistry", () => {
 				model: "provider-compact",
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
-			writeModelCache(
-				"cached-compact-proxy:openai-models-list-context-v10",
-				Date.now(),
-				[cached],
-				true,
-				"",
-				cacheDb,
-			);
-			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
-			const registry = create({ "cached-compact-proxy": provider });
+			// A keyless entry: a keyed one with no full-key helper keeps no stored list (decision D1(b)).
+			const provider = {
+				...discoveryProvider("openai-models-list", base, "openai-responses"),
+				apiKey: undefined,
+				auth: "none",
+				remoteCompaction,
+			};
+			const providers = { "cached-compact-proxy": provider };
+			// The list this entry's listing names.
+			const [source] = create(providers).rosterPlan("cached-compact-proxy");
+			writeModelCache(source?.list ?? "", Date.now(), [cached], true, "", cacheDb);
+			const registry = create(providers);
 			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
 		});
 
@@ -2203,11 +2208,17 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v13 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from stored alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v13", Date.now(), [cached], true, "", cacheDb);
-			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
+			// A keyless entry: a keyed one with no full-key helper keeps no stored list (decision D1(b)).
+			const providers = {
+				"litellm-proxy": { ...discoveryProvider("litellm", baseUrl), apiKey: undefined, auth: "none" },
+			};
+			// The list this entry's listing names.
+			const [source] = create(providers).rosterPlan("litellm-proxy");
+			writeModelCache(source?.list ?? "", Date.now(), [cached], true, "", cacheDb);
+			const registry = create(providers);
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });
 			if (model?.api !== "openai-responses") throw new Error("Expected cached Responses API");

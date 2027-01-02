@@ -216,12 +216,11 @@ describe("ModelRegistry default custom models config", () => {
 		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 		await warm.hydrateCredentialScopedModelCaches(scope);
 		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
-		// The last list from Cloud stands in for a new key's; a gateway's grants never pass to another client.
+		// No other key's list stands in: a Stencil list names its account, and a gateway's grants never pass to another
+		// client.
 		fx.auth.keys.setRuntime(provider, "sk-omp-other-workspace");
 		await warm.hydrateCredentialScopedModelCaches(scope);
-		expect(warm.find(provider, id)?.serviceTiers).toEqual(
-			transport === "direct" ? ["priority", "ultrafast"] : undefined,
-		);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 		fx.auth.keys.setRuntime(provider, maxKey);
 		await warm.hydrateCredentialScopedModelCaches(scope);
 		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
@@ -243,7 +242,7 @@ describe("ModelRegistry default custom models config", () => {
 		return cloud;
 	}
 
-	test("a changed Stencil credential keeps the last discovered list until it is refetched", async () => {
+	test("a rotated Stencil token keeps its account's list; another credential waits for its own", async () => {
 		const id = "zai/unbundled-model";
 		const baseUrl = "https://pass.example.test";
 		const cacheDbPath = fx.dir.join("models.db");
@@ -261,11 +260,12 @@ describe("ModelRegistry default custom models config", () => {
 		expect(registry.getProviderDiscoveryState("stencil")?.stale).toBe(false);
 		expect(registry.find("stencil", id)).toBeDefined();
 
+		// Another account's login or another workspace's key is offered none of alice's list: a list that names its
+		// account never stands in for another credential's.
 		for (const other of [token("bob", 1), "sk-omp-other-workspace"]) {
 			fx.auth.keys.setRuntime("stencil", other);
 			await registry.reapplyModelPolicies();
-			expect(registry.getProviderDiscoveryState("stencil")?.stale).toBe(true);
-			expect(registry.find("stencil", id)).toBeDefined();
+			expect(registry.find("stencil", id)).toBeUndefined();
 		}
 		expect(cloud.fetches).toBe(1);
 
@@ -280,6 +280,7 @@ describe("ModelRegistry default custom models config", () => {
 		await registry.refreshDiscoverableProviders(["stencil"], "online-if-uncached");
 		expect(cloud.fetches).toBe(2);
 		expect(registry.getProviderDiscoveryState("stencil")?.stale).toBe(false);
+		expect(registry.find("stencil", id)).toBeDefined();
 	});
 
 	test.each(["refreshIfStale", "retryUnavailableDiscovery"] as const)(

@@ -18,6 +18,13 @@ export interface StreamRecord {
 	fetched: FetchSeen[];
 }
 
+/** What a registry offers of one provider: its listings, in order, and a lookup of each id asked. */
+export interface RosterAnswers {
+	available: string[];
+	direct: string[];
+	found: (string | undefined)[];
+}
+
 /** Worker-side reads and calls on a decoded registry mirror; each crosses to main as an async function. */
 export interface MirrorProbe {
 	/** JSON of the mirror's models of `provider` (functions dropped), in `getAll("all")` order. */
@@ -25,6 +32,8 @@ export interface MirrorProbe {
 	/** JSON of `find(provider, id)`, or undefined. */
 	find(registry: ModelRegistry, provider: string, id: string): Promise<string | undefined>;
 	available(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
+	/** Ids of `provider` in `getAvailable()` and `getAvailableForProviders` on the mirror, and `find` of `ids`. */
+	rosterAnswers(registry: ModelRegistry, provider: string, ids: readonly string[]): Promise<RosterAnswers>;
 	apiKey(registry: ModelRegistry, provider: string): Promise<string | undefined>;
 	/** `hasConfiguredAuth` of `provider/id` on the mirror: the pre-flight every model switch runs. */
 	hasConfiguredAuth(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
@@ -117,6 +126,17 @@ const probe: MirrorProbe = {
 	},
 	available: async (registry, provider, id) =>
 		registry.getAvailable("all").some(model => model.provider === provider && model.id === id),
+	rosterAnswers: async (registry, provider, ids) => ({
+		available: registry
+			.getAvailable()
+			.filter(model => model.provider === provider)
+			.map(model => model.id),
+		direct: registry
+			.getAvailableForProviders(new Set([provider]))
+			.filter(model => model.provider === provider)
+			.map(model => model.id),
+		found: ids.map(id => registry.find(provider, id)?.id),
+	}),
 	apiKey: (registry, provider) => registry.getApiKeyForProvider(provider),
 	hasConfiguredAuth: async (registry, provider, id) => {
 		const model = registry.find(provider, id);

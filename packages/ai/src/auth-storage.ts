@@ -37,6 +37,7 @@ import { OAuthRefresher } from "./auth/refresh";
 import { ResetCredits } from "./auth/resets";
 import { RateLimits } from "./auth/rotation";
 import { CredentialSelector } from "./auth/select";
+import { SelectionSignal } from "./auth/selection-signal";
 import { CredentialSources, SourcedCredentialStore } from "./auth/sources";
 import { SqliteAuthCredentialStore } from "./auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "./auth/store";
@@ -250,13 +251,15 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	readonly #policies: AccountPolicies;
 	readonly #restrictions: SessionRestrictions = new Map();
 	readonly #sources = new CredentialSources();
+	/** `keys.onSelectionChange` listeners; outlive store replacements like the overrides. */
+	readonly #selection = new SelectionSignal();
 	#modules: AuthStorageModules;
 
 	constructor(store: AuthCredentialStore, options: AuthStorageOptions) {
 		this.#options = options;
-		this.#overrides = new KeyOverrides(options.configValueResolver);
+		this.#overrides = new KeyOverrides(options.configValueResolver, this.#selection);
 		this.#policies = new AccountPolicies(options.accountPolicies ?? [], options.defaultReservePct);
-		this.#modules = this.#compose(store, options.sourceLabel);
+		this.#modules = this.#compose(store, options.sourceLabel, this.#selection);
 		if (options.onCredentialDisabled) this.#modules.pool.onDisabled(options.onCredentialDisabled);
 		// Lent logins change without any store write; re-read the pool so selection and listeners see them.
 		this.#sources.onChange(() => {
@@ -302,7 +305,8 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	}
 
 	async replaceStore(store: AuthCredentialStore, options: { sourceLabel?: string } = {}): Promise<void> {
-		const next = this.#compose(store, options.sourceLabel ?? this.#options.sourceLabel);
+		// The new pool loads without selection listeners; they learn the difference once it serves.
+		const next = this.#compose(store, options.sourceLabel ?? this.#options.sourceLabel, undefined);
 		try {
 			await next.pool.reload();
 		} catch (error) {
@@ -315,9 +319,14 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		this.#modules = next;
 		retire(previous);
 		next.pool.bump("store-replaced");
+		next.pool.announceSelectionChanges(previous.pool);
 	}
 
-	#compose(base: AuthCredentialStore, sourceLabel: string | undefined): AuthStorageModules {
+	#compose(
+		base: AuthCredentialStore,
+		sourceLabel: string | undefined,
+		poolSelection: SelectionSignal | undefined,
+	): AuthStorageModules {
 		const options = this.#options;
 		const overrides = this.#overrides;
 		const policies = this.#policies;
@@ -333,6 +342,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 				selector.resetRoundRobin(provider);
 				affinity.clearProvider(provider);
 			},
+			selection: poolSelection,
 		});
 		const usageProviders = options.usageProviderResolver ?? defaultUsageProvider;
 		// Key reports by the effective provider (runtime extension override first), so an
@@ -389,6 +399,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 				if (options.copilotBillingProbe !== false) void usage.learnCopilotBillingMode(provider, resolved);
 			},
 			sourceLabel,
+			selection: this.#selection,
 		});
 		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, affinity, refresher });
 

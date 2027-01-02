@@ -1204,6 +1204,33 @@ export interface KeysApi {
 	 * directly (no ModelRegistry in scope).
 	 */
 	resolver(provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }): ApiKeyResolver;
+	/**
+	 * Subscribe to changes of which credential a provider selects. `listener`
+	 * gets the provider name only (never a key, a config value or anything
+	 * derived from a secret), after the change, once per changed provider.
+	 * Listeners run in registration order; one that throws or rejects is logged
+	 * and the rest still run. The returned unsubscribe is idempotent.
+	 *
+	 * A change is one of:
+	 * - Override change: `setRuntime`, `removeRuntime`, `setConfig`,
+	 *   `removeConfig` or `clearConfig` changed the provider's runtime value,
+	 *   config value or config tier (override or fallback). A call that leaves
+	 *   all three as they were fires nothing. A change that a higher tier
+	 *   shadows still fires, because a restricted session skips the runtime
+	 *   key. `clearConfig` fires once for each provider that had a config value.
+	 * - Pool change: the provider's usable stored logins changed in row id,
+	 *   order, type, API key or login source, OAuth account fields, or whether
+	 *   an OAuth token is unexpired at that moment. Logins, logouts, disables,
+	 *   reloads of commits from another process, lent logins, pause changes the
+	 *   pool reads, and a store replacement count. A refresh of a token that is
+	 *   still unexpired fires nothing.
+	 *
+	 * Nothing is resolved to fire it: no environment variable is read and no
+	 * `!command` runs. A change that only such a read shows (an environment
+	 * variable, a command's output, a token expiring as time passes, a
+	 * rate-limit block) fires nothing; callers recheck those when they resolve.
+	 */
+	onSelectionChange(listener: (provider: string) => void): () => void;
 }
 
 /** Controls whether a row-id refresh may reuse a recently minted token. */

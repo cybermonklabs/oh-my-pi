@@ -146,6 +146,20 @@ describe("auth thread service", () => {
 		expect((await probe.generations()).length).toBe(seen);
 	});
 
+	it("delivers main selection changes to worker listeners until they unsubscribe", async () => {
+		const provider = "unit-selection-thread";
+		await probe.watchSelections();
+		storage.keys.setConfig(provider, "thread-config-key");
+		// Frames to the worker are ordered: the listener call lands before this read.
+		expect((await probe.selections()).filter(name => name === provider)).toEqual([provider]);
+
+		await probe.unwatchSelections();
+		const seen = (await probe.selections()).length;
+		storage.keys.removeConfig(provider);
+		storage.keys.setRuntime(provider, "thread-runtime-key");
+		expect((await probe.selections()).length).toBe(seen);
+	});
+
 	it("lets worker advisors tell a newly unblocked credential from a still-blocked sibling", async () => {
 		const { a, b } = await storeAccounts();
 		const unblock = Date.now() + 60_000;

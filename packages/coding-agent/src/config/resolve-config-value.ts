@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { executeShell } from "@oh-my-pi/pi-natives";
 import { $envExact, directoryIsEnterable, getProjectDir, logger, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 
@@ -7,6 +8,82 @@ const commandFailureRetryAt = new Map<string, number>();
 const commandInFlight = new Map<string, Promise<string | undefined>>();
 const commandGeneration = new Map<string, number>();
 let commandValuesEnabled = true;
+/** Counts {@link invalidateAllCommandConfigs} calls, which also invalidate commands no cache holds yet. */
+let allCommandsGeneration = 0;
+
+/**
+ * One config value a resolution read: a `!command` by its text, with its invalidation generation when the resolution
+ * started, or an environment variable by its name; and a memory-only digest of the value it gave (an empty or failed
+ * one included). Never persisted and never sent.
+ */
+export interface ConfigValueDependency {
+	readonly kind: "command" | "env";
+	readonly name: string;
+	readonly generation: number;
+	readonly digest: string;
+}
+
+/** Receives each config value a resolution reads ({@link withConfigDependencySink}). */
+export type ConfigDependencySink = (dependency: ConfigValueDependency) => void;
+
+const dependencySinks = new AsyncLocalStorage<ConfigDependencySink>();
+const invalidationListeners = new Set<(command: string | undefined) => void>();
+
+/**
+ * Runs `resolve` with `sink` receiving every command and environment value a config value resolution reads inside
+ * it, in whatever code resolves it (a credential store's resolver included), so a caller learns what its answer
+ * depends on without owning the resolver.
+ */
+export function withConfigDependencySink<T>(sink: ConfigDependencySink, resolve: () => T): T {
+	return dependencySinks.run(sink, resolve);
+}
+
+/**
+ * Calls `listener` with a command's text each time its cached value is invalidated, and with `undefined` when every
+ * command's is. Returns the unsubscribe function; a listener that throws does not stop the others.
+ */
+export function onCommandConfigInvalidated(listener: (command: string | undefined) => void): () => void {
+	invalidationListeners.add(listener);
+	return () => void invalidationListeners.delete(listener);
+}
+
+function notifyCommandInvalidated(command: string | undefined): void {
+	for (const listener of [...invalidationListeners]) {
+		try {
+			listener(command);
+		} catch (error) {
+			logger.warn("config: command invalidation listener failed", { error: String(error) });
+		}
+	}
+}
+
+/**
+ * The invalidation generation of a command's text ({@link ConfigValueDependency.name}): it moves when the command's
+ * value, or every command's value, is invalidated.
+ */
+export function commandConfigGeneration(command: string): number {
+	return (commandGeneration.get(command) ?? 0) + allCommandsGeneration;
+}
+
+/** The text a `!command` value runs, as {@link ConfigValueDependency.name} and the invalidation listeners name it. */
+export function commandConfigText(valueConfig: string): string {
+	return commandKey(valueConfig);
+}
+
+/** A memory-only digest of a resolved config value; an empty and a missing value digest alike. */
+export function configValueDigest(value: string | undefined): string {
+	return Bun.hash(value ?? "").toString(36);
+}
+
+/** The digest of an environment variable's value now, as a {@link ConfigValueDependency} of kind `env` records it. */
+export function environmentDigest(name: string): string {
+	return configValueDigest($envExact(name) || undefined);
+}
+
+/** Whether a config value can name an environment variable, which {@link resolveConfigValue} then reads. */
+function environmentName(valueConfig: string): boolean {
+	return /^[A-Za-z_][A-Za-z0-9_]*$/.test(valueConfig);
+}
 
 /** Materialize request headers for models and discovery without property-access side effects. */
 export type ConfigHeaderResolver = (signal?: AbortSignal) => Promise<Record<string, string> | undefined>;
@@ -36,6 +113,7 @@ export function invalidateCommandConfig(valueConfig: string | undefined): void {
 	commandFailureRetryAt.delete(command);
 	commandInFlight.delete(command);
 	commandGeneration.set(command, (commandGeneration.get(command) ?? 0) + 1);
+	notifyCommandInvalidated(command);
 }
 
 /** Invalidate every command-backed value without cancelling shared in-flight processes. */
@@ -50,6 +128,8 @@ export function invalidateAllCommandConfigs(): void {
 	commandResultCache.clear();
 	commandFailureRetryAt.clear();
 	commandInFlight.clear();
+	allCommandsGeneration++;
+	notifyCommandInvalidated(undefined);
 }
 
 /** Milliseconds until a failed command-backed value runs again; undefined when it is not backing off. */
@@ -120,12 +200,69 @@ export function setCommandConfigValuesEnabled(enabled: boolean): void {
 /**
  * Resolve a configuration value. Command values execute asynchronously and
  * successful stdout is cached; environment-backed and literal values stay live.
+ * A {@link withConfigDependencySink} sink in scope receives the command or
+ * environment variable it read.
  */
 export async function resolveConfigValue(valueConfig: string): Promise<string | undefined> {
-	if (isCommandConfigValue(valueConfig))
-		return commandValuesEnabled ? (await executeCommand(valueConfig)) || undefined : undefined;
+	if (isCommandConfigValue(valueConfig)) {
+		if (!commandValuesEnabled) return undefined;
+		return (await resolveCommandValue(valueConfig)) || undefined;
+	}
 	const envValue = $envExact(valueConfig);
+	if (environmentName(valueConfig)) {
+		dependencySinks.getStore()?.({
+			kind: "env",
+			name: valueConfig,
+			generation: 0,
+			digest: configValueDigest(envValue || undefined),
+		});
+	}
 	return envValue || valueConfig;
+}
+
+/** Runs of one command value a resolution makes at most when invalidations keep landing during its runs. */
+const COMMAND_STALE_RUNS = 3;
+
+/**
+ * Runs a command value ({@link executeCommand}) under the generation read before the run. An invalidation during the
+ * run makes its output a stale answer, which the cache already refuses; it is run again, a few times at most, so the
+ * caller gets the value the invalidation asked for. The sink in scope receives the command with the generation of
+ * the run it answers with.
+ */
+async function resolveCommandValue(valueConfig: string): Promise<string | undefined> {
+	const sink = dependencySinks.getStore();
+	const name = commandKey(valueConfig);
+	for (let run = 1; ; run++) {
+		const generation = commandConfigGeneration(name);
+		const value = await executeCommand(valueConfig);
+		if (commandConfigGeneration(name) !== generation && run < COMMAND_STALE_RUNS) continue;
+		sink?.({ kind: "command", name, generation, digest: configValueDigest(value || undefined) });
+		return value;
+	}
+}
+
+/**
+ * The value {@link resolveConfigValue} gives now, when it needs no command: an environment-backed or literal value.
+ * Undefined for a `!command` value, which only an asynchronous resolve can name.
+ */
+export function resolveConfigValueNow(valueConfig: string): string | undefined {
+	if (isCommandConfigValue(valueConfig)) return undefined;
+	return $envExact(valueConfig) || valueConfig;
+}
+
+/** What a configured value names now: a `!command`, a set environment variable, or its own literal text. */
+export function configValueKind(valueConfig: string): "command" | "env" | "literal" {
+	if (isCommandConfigValue(valueConfig)) return "command";
+	return $envExact(valueConfig) ? "env" : "literal";
+}
+
+/**
+ * The value {@link resolveConfigValue} gives now without running anything: an environment-backed or literal value, or
+ * a command's stored successful output. Undefined for a command with no stored output.
+ */
+export function resolveConfigValueCached(valueConfig: string): string | undefined {
+	if (isCommandConfigValue(valueConfig)) return commandResultCache.get(commandKey(valueConfig)) || undefined;
+	return $envExact(valueConfig) || valueConfig;
 }
 
 /**
@@ -177,7 +314,9 @@ export async function resolveModelListHeaders(
 		if (headers.has(name)) continue;
 		const command = isCommandConfigValue(value);
 		if (command && !commandValuesEnabled) throw new Error("model list requires a disabled header command");
-		const resolved = await untilAborted(signal, () => (command ? executeCommand(value) : resolveConfigValue(value)));
+		const resolved = await untilAborted(signal, () =>
+			command ? resolveCommandValue(value) : resolveConfigValue(value),
+		);
 		if (command && resolved === undefined) throw new Error("model list header command failed");
 		if (resolved) headers.set(name, resolved);
 	}
