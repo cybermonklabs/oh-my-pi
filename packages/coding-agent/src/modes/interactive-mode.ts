@@ -3806,7 +3806,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const later = composer.richText();
 			const images = [...restored.images, ...composer.pendingImages];
 			const links = [...restored.images.map((_, i) => restored.links?.[i]), ...composer.pendingImageLinks];
-			this.rebuildChatFromMessages();
+			this.#observeChatRebuild(this.rebuildChatFromMessages());
 			composer.setRichText(
 				later.length
 					? [restored.richText, "\n", shiftImageAtoms(later, restored.images.length)]
@@ -3878,14 +3878,27 @@ export class InteractiveMode implements InteractiveModeContext {
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
 		this.#clearSubmissionRow();
-		this.rebuildChatFromMessages();
+		const rebuild = this.rebuildChatFromMessages();
 		// A /btw inject keeps its own retry.
-		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
+		if (this.#btwController.reclaimDroppedPrompt(prompt)) {
+			this.#observeChatRebuild(rebuild);
+			return;
+		}
 		// The rebuild drops transient notices, including the one that refused this prompt.
-		if (prompt.reason) this.showError(prompt.reason);
+		if (prompt.reason) {
+			if (rebuild) this.#pendingSubmittedInput = undefined;
+			else this.showError(prompt.reason);
+		}
+		const showNotices = (status?: string) => {
+			this.#observeChatRebuild(rebuild, () => {
+				if (rebuild && prompt.reason) this.#uiHelpers.showError(prompt.reason);
+				if (status) this.showStatus(status);
+			});
+		};
 		const restored = recoveredPrompt(prompt);
 		if (!this.focusedAgentId && !this.composer.text().trim()) {
 			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			showNotices();
 			return;
 		}
 		// Only a prompt typed in the editor comes with its document, and it is in the input history already.
@@ -3896,13 +3909,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			prompt.richText !== undefined ||
 			(!texts.some(text => shouldSkipHistory(text)) &&
 				this.composer.keepInHistory(restored.richText, restored.images, restored.links));
-		if (this.focusedAgentId) {
-			this.showStatus(`Main prompt not sent.${recall ? " In the main view, empty the editor and press Up." : ""}`);
-		} else {
-			this.showStatus(
-				`Prompt not sent.${recall ? " It is in the input history: empty the editor and press Up." : ""}`,
-			);
-		}
+		showNotices(
+			this.focusedAgentId
+				? `Main prompt not sent.${recall ? " In the main view, empty the editor and press Up." : ""}`
+				: `Prompt not sent.${recall ? " It is in the input history: empty the editor and press Up." : ""}`,
+		);
 	}
 
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean {
@@ -4138,18 +4149,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("advisor.enabled", "advisor.maxNotesPerUpdate", "tier.advisor")) this.statusLine.refresh();
 
 		if (rebuildChat) {
-			const view = this.viewSession;
-			const redraw =
-				any("display.collapseCompacted", "display.historyReplayMessages") && restoreLiveTranscriptFrames(view);
-			if (redraw) {
-				void redraw
-					.then(() => {
-						if (this.viewSession === view) this.rebuildChatFromMessages();
-					})
-					.catch(error => logger.warn("Failed to rebuild the display transcript", { error: errorMessage(error) }));
-			} else {
-				this.rebuildChatFromMessages();
-			}
+			this.#observeChatRebuild(this.rebuildChatFromMessages());
 		} else if (resetDisplay) this.shell.host?.replayHistory();
 	}
 
@@ -4471,7 +4471,39 @@ export class InteractiveMode implements InteractiveModeContext {
 		return title ? [{ t: title, s: "em" }] : undefined;
 	}
 
-	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void | Promise<void> {
+		const view = this.viewSession;
+		const redraw = restoreLiveTranscriptFrames(view);
+		if (redraw) {
+			const sessionId = view.sessionManager.getSessionId();
+			const lifetime = this.#dialogLifetime.signal;
+			return redraw.then(() => {
+				if (lifetime.aborted || this.viewSession !== view || view.sessionManager.getSessionId() !== sessionId)
+					return;
+				this.#paintChatFromMessages(options);
+			});
+		}
+		this.#paintChatFromMessages(options);
+	}
+
+	#observeChatRebuild(rebuild: void | Promise<void>, after?: () => void): void {
+		if (!rebuild) {
+			after?.();
+			return;
+		}
+		const view = this.viewSession;
+		const sessionId = view.sessionManager.getSessionId();
+		const lifetime = this.#dialogLifetime.signal;
+		void rebuild
+			.then(() => {
+				if (!lifetime.aborted && this.viewSession === view && view.sessionManager.getSessionId() === sessionId) {
+					after?.();
+				}
+			})
+			.catch(error => logger.warn("Failed to rebuild the display transcript", { error: errorMessage(error) }));
+	}
+
+	#paintChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
 		using _coldStoreWarnings = this.deferColdStoreWarnings();
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep

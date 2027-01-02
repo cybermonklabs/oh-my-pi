@@ -25787,6 +25787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
 					let sourceSessionFile: string | undefined;
 					let origin: SessionBranchOrigin | undefined;
+					let archiveModel: Model | undefined;
 					// Origin resolution and hydration both await storage, where a pending write can move the root. The
 					// branch leaves the session next, so each flush waits until nothing is queued on its file.
 					do {
@@ -25803,10 +25804,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							continue;
 						}
 						if (options.copyArtifacts && this.#isMainSession()) await this.hydratePersistedSubagents();
+						archiveModel = this.model;
+						if (!skipConversationRestore) {
+							const redraw = this.sessionManager.restoreTreeContextFrames(archiveModel, leafId);
+							if (redraw) await redraw;
+						}
 						await this.sessionManager.flush({ untilIdle: true });
 					} while (
 						this.sessionFile !== sourceSessionFile ||
-						this.sessionManager.getSessionId() !== sourceSessionId
+						this.sessionManager.getSessionId() !== sourceSessionId ||
+						(!skipConversationRestore && this.model !== archiveModel)
 					);
 					if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 					this.#promptGeneration++;

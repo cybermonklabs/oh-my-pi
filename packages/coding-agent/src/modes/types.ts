@@ -1056,7 +1056,7 @@ export interface InteractiveModeContext {
 	 * Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in
 	 * place). `reuseRows`: in Tern, keep the rows whose message and presentation did not change (a compaction).
 	 */
-	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void;
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void | Promise<void>;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;

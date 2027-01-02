@@ -10,7 +10,7 @@ afterEach(() => {
 
 // `executeCompaction` must not leak transient UI on cancel or success.
 describe("executeCompaction UI lifecycle", () => {
-	function buildCtx(compact: () => Promise<unknown>) {
+	function buildCtx(compact: () => Promise<unknown>, repaint?: () => Promise<void>) {
 		let working: string | undefined;
 		// Working row at the instant the rebuild runs: proves cleanup happens BEFORE the rebuild.
 		let workingAtRebuild: string | undefined | null = null;
@@ -28,6 +28,7 @@ describe("executeCompaction UI lifecycle", () => {
 			present: vi.fn(),
 			session,
 			viewSession: session,
+			sessionManager: { getSessionId: () => "session" },
 			eventController: {
 				compactionWorkingSpec: () => undefined,
 				setManualCompactionSpec() {},
@@ -35,6 +36,7 @@ describe("executeCompaction UI lifecycle", () => {
 			},
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
+				return repaint?.();
 			}),
 			statusLine: { refresh: vi.fn() },
 			shell: { host: { replayHistory: vi.fn() } },
@@ -83,6 +85,28 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(working()).toBeUndefined();
 		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
 		expect(workingAtRebuild()).toBeUndefined();
+	});
+
+	it("drains queued input before a deferred transcript repaint finishes", async () => {
+		const started = Promise.withResolvers<void>();
+		const repaint = Promise.withResolvers<void>();
+		const { ctx, run } = buildCtx(
+			async () => ({ summary: "", firstKeptEntryId: "", tokensBefore: 0 }),
+			() => {
+				started.resolve();
+				return repaint.promise;
+			},
+		);
+		const done = run();
+		try {
+			await started.promise;
+			expect(ctx.flushCompactionQueue).toHaveBeenCalledTimes(1);
+			expect(ctx.shell.host.replayHistory).not.toHaveBeenCalled();
+		} finally {
+			repaint.resolve();
+			expect(await done).toBe("ok");
+		}
+		expect(ctx.shell.host.replayHistory).toHaveBeenCalledTimes(1);
 	});
 });
 

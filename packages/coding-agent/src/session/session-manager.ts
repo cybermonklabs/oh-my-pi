@@ -3036,7 +3036,6 @@ export function restoreClearedTranscriptFrames(
 			await restoreSnapcompactArchiveFrames(archive, blobs, entry.id);
 			const active = clearedCompaction();
 			if (!active || active === entry) return;
-			// Navigation while drawing can make a different archive active.
 			entry = active;
 		}
 	}
@@ -14173,13 +14172,18 @@ export class SessionManager {
 
 	/** Rebuild the context after a tree move, drawing any missing frames of its selected compaction. */
 	async buildSessionContextForTree(options: SessionContextBuildOptions): Promise<SessionContext> {
-		const { compactions, newestReset } = this.getBranchFacts();
-		const selected = readableCompactionAt(this.getBranchView(), options.model, compactions, newestReset);
-		if (selected) {
-			const archive = snapcompact.getPreservedArchive(selected.entry.preserveData);
-			if (archive) await restoreSnapcompactArchiveFrames(archive, this.#blobs, selected.entry.id);
-		}
+		const redraw = this.restoreTreeContextFrames(options.model);
+		if (redraw) await redraw;
 		return this.buildSessionContext(options);
+	}
+
+	restoreTreeContextFrames(model: Model | undefined, leafId?: string): Promise<void> | undefined {
+		const path = leafId === undefined ? this.getBranchView() : this.getBranch(leafId);
+		const facts = leafId === undefined ? this.getBranchFacts() : undefined;
+		const selected = readableCompactionAt(path, model, facts?.compactions, facts?.newestReset);
+		if (!selected) return;
+		const archive = snapcompact.getPreservedArchive(selected.entry.preserveData);
+		if (archive) return restoreSnapcompactArchiveFrames(archive, this.#blobs, selected.entry.id);
 	}
 
 	/** Draw missing frames that resume deferred until a reader shows the full display transcript. */

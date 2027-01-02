@@ -3943,10 +3943,23 @@ export class EventController {
 				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
-			this.ctx.rebuildChatFromMessages({ reuseRows: true });
-			this.ctx.statusLine.refresh();
-			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
-			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
+			const showResult = () => {
+				this.ctx.statusLine.refresh();
+				if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
+				else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
+			};
+			const rebuild = this.ctx.rebuildChatFromMessages({ reuseRows: true });
+			if (rebuild) {
+				const view = this.ctx.viewSession;
+				const sessionId = view.sessionManager.getSessionId();
+				void rebuild
+					.then(() => {
+						if (this.ctx.viewSession === view && view.sessionManager.getSessionId() === sessionId) showResult();
+					})
+					.catch(error => logger.warn("Failed to rebuild the display transcript", { error }));
+			} else {
+				showResult();
+			}
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
 		} else if (event.skipped) {

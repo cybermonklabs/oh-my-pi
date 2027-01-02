@@ -2487,14 +2487,25 @@ export class CommandController {
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
 				// Shakes edit only the model context and append their own divider; the transcript stays.
-				if (method !== "shake" && method !== "spotlight") {
-					this.ctx.rebuildChatFromMessages({ reuseRows: true });
+				const repaint = method !== "shake" && method !== "spotlight";
+				const showResult = () => {
 					// Rebuilding resets the transcript's emission ledger (#12140).
-					this.ctx.shell.host?.replayHistory({ preserveDock: true });
+					if (repaint) this.ctx.shell.host?.replayHistory({ preserveDock: true });
+					this.ctx.statusLine.refresh();
+					// Every completed compaction leaves a token divider, its sole confirmation in Tern.
+					this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
+				};
+				const rebuild = repaint ? this.ctx.rebuildChatFromMessages({ reuseRows: true }) : undefined;
+				if (rebuild) {
+					const repaintSessionId = this.ctx.sessionManager.getSessionId();
+					void rebuild
+						.then(() => {
+							if (inView() && this.ctx.sessionManager.getSessionId() === repaintSessionId) showResult();
+						})
+						.catch(error => logger.warn("Failed to rebuild the display transcript", { error }));
+				} else {
+					showResult();
 				}
-				this.ctx.statusLine.refresh();
-				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
-				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {

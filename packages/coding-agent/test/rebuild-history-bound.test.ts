@@ -11,13 +11,17 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, transcriptText } from "./helpers/mode-terminal";
+import { writeClearedSnapcompactSession } from "./helpers/snapcompact-frames";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const OLD_TURNS = 30;
 const KEPT_TURNS = 3;
@@ -132,5 +136,57 @@ describe("rebuildChatFromMessages with compacted history inline", () => {
 		const messages = render.mock.calls.map(([context]) => context.messages);
 		expect(messages.map(drawn => drawn.length)).toEqual([2 * OLD_TURNS + BOUNDED_MESSAGES - BOUND]);
 		expect(transcriptText(live.shell)).toContain("OLD_0_PROMPT_END");
+	});
+
+	it.each([
+		{ path: "direct rebuildChatFromMessages", droppedPrompt: false },
+		{ path: "full transcript after a dropped prompt", droppedPrompt: true },
+	])("repaints all nine cleared archive frames through $path", async ({ droppedPrompt }) => {
+		await using dir = await TempDir.create("omp-archive-repaint-");
+		await using cleanup = new AsyncDisposableStack();
+		cleanup.defer(__saveDirsForTests());
+		setAgentDir(dir.join("writer"));
+		const { archive, hashes, sessionDir, sessionFile } = await writeClearedSnapcompactSession(dir.path());
+		expect(archive.frames).toHaveLength(9);
+		expect(hashes).toHaveLength(8);
+
+		setAgentDir(dir.join("reader"));
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const manager = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+		cleanup.defer(() => manager.close());
+		cleanup.defer(disposeTestSessions);
+		const { session } = createTestSession({ sessionManager: manager });
+		const terminal = createModeTerminal();
+		cleanup.defer(() => terminal.dispose());
+		const live = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
+		cleanup.defer(() => live.stop());
+		live.toolOutputExpanded = true;
+		const blobs = new BlobStore(getBlobsDir());
+		expect(await Promise.all(hashes.map(hash => blobs.has(hash)))).toEqual(Array(8).fill(false));
+		const render = vi.spyOn(live, "renderSessionContext");
+
+		const retry = { text: "retry this prompt", reason: "Session cost cap reached" };
+		let next: SubmittedUserInput | undefined;
+		if (droppedPrompt) {
+			const repaint = vi.spyOn(live, "rebuildChatFromMessages");
+			live.restoreDroppedPrompt(retry);
+			expect(live.composer.text()).toBe(retry.text);
+			next = live.startPendingSubmission({ text: "the next prompt" });
+			await repaint.mock.results[0]?.value;
+		} else {
+			await live.rebuildChatFromMessages();
+		}
+
+		const text = transcriptText(live.shell);
+		expect(Number(text.match(/(\d+) snapcompact frames? attached/)?.[1])).toBe(9);
+		const summary = render.mock.calls[0]?.[0].messages.find(message => message.role === "compactionSummary");
+		const images = summary?.blocks?.filter(block => block.type === "image").map(block => block.data);
+		expect(images).toEqual(archive.frames.map(frame => frame.data));
+		expect(text).toContain("after clear");
+		if (droppedPrompt) {
+			expect(next && live.markPendingSubmissionStarted(next)).toBe(true);
+			expect(text).toContain(retry.reason);
+		}
 	});
 });

@@ -208,6 +208,35 @@ describe("a command queued during compaction that opens another session", () => 
 });
 
 describe("the send of the messages queued during compaction", () => {
+	it("sends queued input before the automatic compaction repaint finishes", async () => {
+		const h = await harness(answering());
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const started = Promise.withResolvers<void>();
+		const repaint = Promise.withResolvers<void>();
+		vi.spyOn(h.mode, "rebuildChatFromMessages").mockImplementation(() => {
+			started.resolve();
+			return repaint.promise;
+		});
+		const flushes = trackFlushes(h);
+		h.mode.queueCompactionMessage("QUEUED_MAIN", "followUp");
+		const ended = h.mode.eventController.dispatchSessionEvent({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: { summary: "", firstKeptEntryId: "", tokensBefore: 0 },
+			aborted: false,
+			willRetry: false,
+		});
+		try {
+			await started.promise;
+			expect(flushes).toHaveLength(1);
+			await flushes[0];
+			expect(userTexts(h.session.messages)).toContain("QUEUED_MAIN");
+		} finally {
+			repaint.resolve();
+			await ended;
+		}
+	});
+
 	it("sends two queued messages and one typed right after the compaction's end in that order", async () => {
 		const h = await harness(answering());
 		await h.mode.init({ suppressWelcomeIntro: true });

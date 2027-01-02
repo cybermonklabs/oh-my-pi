@@ -71,7 +71,6 @@ it("cools the live history before clear resolves", async () => {
 	expect(sessionManager.coldStoreStats().coldEntries).toBe(0);
 
 	expect(await session.resetSessionContext()).toEqual({ droppedCount: LIVE_COUNT });
-	// Inspect the store immediately: a context build would apply the cut itself.
 	expect(sessionManager.coldStoreStats().coldEntries).toBeGreaterThanOrEqual(LIVE_COUNT);
 	expect(ids.every(id => isColdEntry(sessionManager.getEntry(id)!))).toBe(true);
 	expect(session.messages).toEqual([]);
