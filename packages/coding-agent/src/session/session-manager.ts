@@ -2,7 +2,7 @@ import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/m
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { scheduler } from "node:timers/promises";
+import { scheduler, setImmediate } from "node:timers/promises";
 import type {
 	ImageContent,
 	Message,
@@ -43,6 +43,7 @@ import { sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { WORK_SLICE_MS } from "../utils/sliced-work";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
@@ -369,6 +370,14 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
 /** The pause between two sends of a write that a lock of the session's lease row refused (see {@link LeaseLockWait}). */
 const LOCK_RESEND_MS = 250;
+/**
+ * The transcript size from which a store that defers its publishes takes a whole rewrite as an atomic one, whose body is
+ * prepared in slices, not in one synchronous pass. One pass over a 734 MB transcript held the event loop for 8 to 12 s
+ * (26 to 44 s in a production pod), longer than a SQL claim stays proven without a heartbeat (20 s by default), so the
+ * store refused writes whose lease check was answered in that time. One pass under this size takes tens of
+ * milliseconds, a few hundred at most.
+ */
+const SLICED_REWRITE_BYTES = 4 * 1024 * 1024;
 
 /**
  * Entries that a lock of the session's lease row keeps out of the store. The lease check that waited for the lock refused
@@ -2420,6 +2429,11 @@ interface SessionFileBody {
 	 * sent, until a read-back goes over the lines again (see {@link SessionManager.#unansweredFirstPublishes}).
 	 */
 	readonly sent: SessionBodyDigest | undefined;
+	/**
+	 * Whether an entry changed in place ({@link SessionManager.#bodyRevision}) while the last whole pass over `lines`
+	 * read them: that pass can hold part of the change, an entry before it and another after it.
+	 */
+	readonly changedWhileRead: boolean;
 	/** The file that holds the body, once a write put it there or a read-back found it ({@link SessionStorageStat.identity}). */
 	identity?: string;
 }
@@ -2442,11 +2456,19 @@ interface UnansweredFirstPublishes {
 /**
  * {@link SessionBodyDigest} of `body`, hashed while holding one line of it at a time. Its display bytes are its
  * own: it begins with the title slot a store that keeps the title beside the bytes takes that title from, so the
- * slot the store lays over the head of the stored body is the one the body holds there.
+ * slot the store lays over the head of the stored body is the one the body holds there. Taking a line serializes an
+ * entry, so the event loop gets a turn each {@link WORK_SLICE_MS}: one pass over a transcript of hundreds of
+ * megabytes takes seconds, longer than a SQL claim stays proven without a heartbeat.
  */
-function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
+async function sessionBodyDigest(body: SessionFileBody): Promise<SessionBodyDigest> {
 	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
-	for (const line of body.lines) hasher.update(line);
+	let sliceEnd = performance.now() + WORK_SLICE_MS;
+	for (const line of body.lines) {
+		hasher.update(line);
+		if (performance.now() < sliceEnd) continue;
+		await setImmediate();
+		sliceEnd = performance.now() + WORK_SLICE_MS;
+	}
 	const sha256 = hasher.digest("hex");
 	// Iterating `lines` counted the body's bytes again.
 	return { bytes: body.bytes, fingerprint: snapshotFingerprint(sha256, sha256) };
@@ -3188,6 +3210,11 @@ export class SessionManager {
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
 	/**
+	 * While {@link #expectedDiskSize} is `null`, the byte length it held last: what a whole rewrite writes once a fork or
+	 * a move gave the entries a new file, for which the store holds nothing yet. 0 once a length is known again.
+	 */
+	#priorTranscriptBytes = 0;
+	/**
 	 * The file those bytes are in ({@link SessionStorageStat.identity}): another session's file can have their length.
 	 * `undefined` where nothing tells files apart; the size then decides alone.
 	 */
@@ -3583,6 +3610,7 @@ export class SessionManager {
 	/** Take `size` bytes in the file `identity` as what the next write meets. An open writer appends to the file before. */
 	#expectFile(size: number | null, identity?: string): void {
 		if (identity !== this.#expectedIdentity) this.#closeWriterEventually();
+		this.#priorTranscriptBytes = size === null ? (this.#expectedDiskSize ?? this.#priorTranscriptBytes) : 0;
 		this.#expectedDiskSize = size;
 		this.#expectedIdentity = identity;
 	}
@@ -6354,7 +6382,7 @@ export class SessionManager {
 			body.identity = identity;
 			return true;
 		}
-		const expected = sessionBodyDigest(body);
+		const expected = await sessionBodyDigest(body);
 		return retryRacedRead(() => chunksMatchBody(storedTranscriptChunks(sessionFile, this.#storage), expected));
 	}
 
@@ -6451,10 +6479,12 @@ export class SessionManager {
 		// spool failed sends what it read the second time.
 		const expectsNoFile = this.#expectedDiskSize === null && this.#recoversQueuedConflicts();
 		let sent: SessionBodyDigest | undefined;
+		let changedWhileRead = false;
 		const lines: Iterable<string> = {
 			*[Symbol.iterator]() {
 				bytes = 0;
 				oversizedLines = new Set();
+				changedWhileRead = false;
 				let bytesSinceGc = 0;
 				// The bases a publish of this pass records (#recordPublish).
 				const digests = new Map<SessionEntry, bigint>();
@@ -6495,6 +6525,8 @@ export class SessionManager {
 					const sha256 = sending.digest("hex");
 					sent = { bytes, fingerprint: snapshotFingerprint(sha256, sha256) };
 				}
+				// A store's pass can leave the event loop between lines, where an entry can change in place.
+				changedWhileRead = manager.#bodyRevision !== stamp.revision;
 			},
 		};
 		const stamp: SessionBodyStamp = {
@@ -6513,6 +6545,9 @@ export class SessionManager {
 			},
 			get sent() {
 				return sent;
+			},
+			get changedWhileRead() {
+				return changedWhileRead;
 			},
 			stamp,
 		};
@@ -6590,6 +6625,10 @@ export class SessionManager {
 	 * concurrent completed entries are durable without recreating a vacated
 	 * source, and writes nothing while a refusing rename is unconfirmed.
 	 *
+	 * On a store that defers its publishes, a transcript of
+	 * {@link SLICED_REWRITE_BYTES} or more is rewritten by
+	 * {@link #rewriteAtomically} instead, which serializes it in slices.
+	 *
 	 * A rewrite that this queues for a send of the lock wait `wait` keeps to that
 	 * wait's deadline (see {@link #queueWholeRewrite}).
 	 */
@@ -6609,6 +6648,18 @@ export class SessionManager {
 		if (this.#holdForParentMove()) return;
 		if (this.#appendsOnly()) {
 			// It reads the file before it appends, which waits: a write here would be a whole body.
+			this.#queueWholeRewrite(wait);
+			return;
+		}
+		// A store that defers its publishes records nothing of this rewrite before it confirms it, so a large body can be
+		// the atomic rewrite's, prepared in slices: serialized here in one pass, it held the event loop for seconds, the SQL
+		// lease heartbeat could not run, and the store refused the write once the claim had lapsed on this process's clock.
+		if (
+			this.#storage.defersSyncPublish &&
+			!this.#sessionFileRelocating &&
+			targetPath === this.#sessionFile &&
+			(this.#expectedDiskSize ?? this.#priorTranscriptBytes) >= SLICED_REWRITE_BYTES
+		) {
 			this.#queueWholeRewrite(wait);
 			return;
 		}
@@ -6858,6 +6909,7 @@ export class SessionManager {
 					await this.#storage.confirmWrites?.(unconfirmed).catch(() => undefined);
 				}
 				if (this.#refusesSend(mayStart)) return "skipped";
+				const startGate = mayStart;
 				mayStart = undefined;
 				if (this.#holdForParentMove()) return "skipped";
 				const leaves = this.#leavesFile();
@@ -6866,14 +6918,41 @@ export class SessionManager {
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
 				const body = this.#serializeBody();
+				// A send of a lock wait goes no further when the wait has ended by the time the store, with the body read,
+				// the earlier writes settled and the path loaded, asks before its first write, unless an ordinary write
+				// joined it (`startGate`, see #queueWholeRewrite). The store's later asks keep that answer.
+				let spooled = false;
+				let lateSend = false;
+				let gateAsked = false;
+				const lines: Iterable<string> = startGate
+					? {
+							*[Symbol.iterator]() {
+								yield* body.lines;
+								spooled = true;
+							},
+						}
+					: body.lines;
+				// A body whose entries changed in place while the store read it can hold part of that change: it is
+				// refused, and the next pass reads the entries again.
+				let changedRefused = false;
 				const options = {
 					...this.#replacing(sessionFile, body),
-					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+					commitGuard: (): boolean => {
+						if (this.#released || this.#diskEpoch !== epoch) return false;
+						if (startGate && spooled && !gateAsked) {
+							gateAsked = true;
+							lateSend = !startGate();
+						}
+						if (lateSend) return false;
+						if (!body.changedWhileRead) return true;
+						changedRefused = true;
+						return false;
+					},
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
+						? this.#storage.writeLinesAtomic(sessionFile, lines, options)
+						: this.#storage.writeTextAtomic(sessionFile, Array.from(lines).join(""), options));
 				} catch (error) {
 					// Another holder took the session over: the next pass publishes
 					// the whole transcript in the sibling it moves to; a session
@@ -6917,6 +6996,28 @@ export class SessionManager {
 						this.#durable = undefined;
 						throw error;
 					}
+				}
+				// The session moved to another file (a takeover's sibling) while this body went to `sessionFile`: the body
+				// is not the new file's, so nothing of it is recorded there. The next pass writes the new file, or, once the
+				// session is sealed or released, its close does.
+				if (sessionFile !== this.#sessionFile && !this.#sessionFileRelocating) {
+					if (this.#released || this.#diskEpoch !== epoch) return "skipped";
+					this.#atomicRewriteDirty = true;
+					continue;
+				}
+				if (lateSend) {
+					// An ordinary write that joined after the refusal (it marks the rewrite dirty, or ends the wait it was
+					// sent for) needs the publish: the next pass makes it.
+					if (this.#atomicRewriteDirty || startGate?.()) {
+						this.#atomicRewriteDirty = true;
+						continue;
+					}
+					if (this.#diskFailure) throw this.#diskFailure;
+					return "skipped";
+				}
+				if (changedRefused) {
+					this.#atomicRewriteDirty = true;
+					continue;
 				}
 				if (this.#diskEpoch !== epoch) {
 					try {
@@ -11756,12 +11857,14 @@ export class SessionManager {
 			// every line (its digest, or the write).
 			const body = this.#serializeBody();
 			let digest: SessionBodyDigest | undefined;
-			const storedIsBody = (stored: StoredTranscriptState): boolean => {
+			const storedIsBody = async (stored: StoredTranscriptState): Promise<boolean> => {
 				if (stored.kind !== "present") return false;
-				digest ??= sessionBodyDigest(body);
+				digest ??= await sessionBodyDigest(body);
 				return stored.size === digest.bytes && stored.fingerprint === digest.fingerprint;
 			};
-			if (storedIsBody(now.state)) return this.#heldSent(body);
+			const sentAlready = await storedIsBody(now.state);
+			if (stale()) return;
+			if (sentAlready) return this.#heldSent(body);
 			if (!this.#storedAsLeft(left, now.state, now.first))
 				return this.#dropHeld(sessionFile, "another writer changed the file");
 			const options = {
@@ -11783,7 +11886,9 @@ export class SessionManager {
 				if (this.#keepsStored()) return await this.#appendHeld(sessionFile, stale);
 				const stored = (await this.#readStoredTranscript()).state;
 				if (stale()) return;
-				if (storedIsBody(stored)) return this.#heldSent(body);
+				const landed = await storedIsBody(stored);
+				if (stale()) return;
+				if (landed) return this.#heldSent(body);
 				return this.#dropHeld(sessionFile, "another writer changed the file");
 			}
 			if (stale()) return;

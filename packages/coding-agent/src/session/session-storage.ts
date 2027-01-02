@@ -2668,7 +2668,9 @@ export function writeLinesToDescriptorSync(fd: number, lines: Iterable<SessionLi
 
 /**
  * {@link writeLinesToDescriptorSync} through asynchronous writes, from offset 0
- * of a new file, so the event loop runs while each chunk is written.
+ * of a new file, so the event loop runs while each chunk is written. Taking a
+ * line of a lazy body serializes an entry, so the event loop also gets a turn
+ * once that has run {@link WORK_SLICE_MS} with no chunk full.
  */
 export async function writeLinesToDescriptor(fd: number, lines: Iterable<SessionLine>): Promise<number> {
 	let bytes = 0;
@@ -2686,17 +2688,24 @@ export async function writeLinesToDescriptor(fd: number, lines: Iterable<Session
 		}
 		bytes += part.byteLength;
 	};
+	let sliceEnd = performance.now() + WORK_SLICE_MS;
 	for (const line of lines) {
 		if (writesAlone(line)) {
 			if (chunk.length > 0) await write(Buffer.from(chunk, "utf8"));
 			chunk = "";
 			await write(typeof line === "string" ? Buffer.from(line, "utf8") : line);
+			sliceEnd = performance.now() + WORK_SLICE_MS;
 			continue;
 		}
 		chunk += line;
-		if (chunk.length < LINE_STREAM_CHUNK) continue;
-		await write(Buffer.from(chunk, "utf8"));
-		chunk = "";
+		if (chunk.length < LINE_STREAM_CHUNK) {
+			if (performance.now() < sliceEnd) continue;
+			await setImmediate();
+		} else {
+			await write(Buffer.from(chunk, "utf8"));
+			chunk = "";
+		}
+		sliceEnd = performance.now() + WORK_SLICE_MS;
 	}
 	if (chunk.length > 0) await write(Buffer.from(chunk, "utf8"));
 	return bytes;

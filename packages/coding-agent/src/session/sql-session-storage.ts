@@ -1552,6 +1552,13 @@ const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
  * `#fenceTimeout`).
  */
 class ClaimWaitOut extends Error {}
+/**
+ * The cause of a write refused because its claim lapsed on this store's own clock, with no lock involved: the store had
+ * no answered heartbeat recent enough to prove the claim when the write's lease check answered (see `#refuseLapsed`).
+ * Its message gives the age of the last answered heartbeat, which a write refused under the claim says (see
+ * `#fenceTimeout`).
+ */
+class ClaimLapsed extends Error {}
 /** The cause of a claim that stopped waiting at its bound for this store's earlier release of the session. */
 const RELEASE_OUT = "this store's earlier release of the session was still out";
 /** The cause of a claim that stopped waiting at its bound for the delete of an earlier release of the session. */
@@ -6021,13 +6028,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * A write's refusal by a lease check that waited past its bound: under a claim, `SessionManager` sends it again. A
 	 * claim that stopped waiting for something that is no lock (an earlier release of its session, or a connection of
-	 * the pool) met no lock, so the message names what it waited for.
+	 * the pool) met no lock, so the message names what it waited for; so does a claim that lapsed on this store's clock.
 	 */
 	#fenceTimeout({ claim, sessionId, file, startedAt }: LeaseFence, cause: unknown): SessionLeaseFenceTimeoutError {
 		const message =
 			cause instanceof ClaimWaitOut
 				? `The claim of session ${sessionId} stopped waiting at its bound because ${cause.message}, so the write to ${file} was refused. Nothing was written.`
-				: undefined;
+				: cause instanceof ClaimLapsed
+					? `The claim of session ${sessionId} lapsed on this process's own clock: ${cause.message}. So the write to ${file} was refused. Nothing was written.`
+					: undefined;
 		return new SessionLeaseFenceTimeoutError(file, sessionId, cause, claim && startedAt + this.#expiryMs, message);
 	}
 
@@ -6135,8 +6144,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#refuseLapsed(fences: readonly LeaseFence[]): void {
 		for (const fence of fences) {
-			if (!fence.claim || !this.#needsConfirming(fence.claim)) continue;
-			throw this.#fenceTimeout(fence, new Error("the claim lapsed before its lease check was answered"));
+			const { claim } = fence;
+			if (!claim || !this.#needsConfirming(claim)) continue;
+			// `validUntil` is the send of the newest heartbeat or claim check that proves the claim, plus the time one proves it for.
+			const provenMs = this.#expiryMs - this.#heartbeatMs;
+			const now = performance.now();
+			const state =
+				now > claim.validUntil
+					? `the newest heartbeat or claim check that proves it was sent ${((now - claim.validUntil + provenMs) / 1000).toFixed(1)} s ago, and one proves the claim for ${(provenMs / 1000).toFixed(1)} s`
+					: "a heartbeat answered after the claim had lapsed does not prove it again until a claim check does";
+			throw this.#fenceTimeout(
+				fence,
+				new ClaimLapsed(`the claim lapsed before its lease check was answered: ${state}`),
+			);
 		}
 	}
 

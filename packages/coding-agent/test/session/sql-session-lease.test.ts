@@ -1126,7 +1126,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const earlyRefused =
 						earlyError instanceof SessionLeaseFenceTimeoutError &&
 						earlyError.cause instanceof Error &&
-						earlyError.cause.message === "the claim lapsed before its lease check was answered";
+						earlyError.cause.message.startsWith("the claim lapsed before its lease check was answered");
 					if (earlyError && !earlyRefused) throw earlyError;
 					if (lateError) throw lateError;
 					if (thirdError) throw thirdError;
