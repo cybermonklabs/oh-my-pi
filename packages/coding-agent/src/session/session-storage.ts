@@ -457,9 +457,10 @@ export class SessionLockError extends Error {
 /**
  * A resume of session `sessionId` refused: its store is shared by other processes and takes no ownership lease
  * ({@link SessionStorage.sharedWithoutLease}, a Redis store), so another omp process could write the same session and
- * both would append to its one journal. Nothing was written. An SDK caller that keeps every other process off the
- * session opts in with `allowUnleasedResume` (`createAgentSession`, `AgentSession.switchSession`,
- * `SessionManager.claimForWriting` or `SessionManager.setSessionFile`).
+ * both would append to its one journal. The resume writes nothing itself, but before it refused, the open may already
+ * have stored the entries and head of the session's exit records (see `storeUnsentRecords`). An SDK caller that keeps
+ * every other process off the session opts in with `allowUnleasedResume` (`createAgentSession`,
+ * `AgentSession.switchSession`, `SessionManager.claimForWriting` or `SessionManager.setSessionFile`).
  */
 export class SessionStoreUnleasedError extends Error {
 	readonly sessionId: string;
