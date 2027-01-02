@@ -8576,7 +8576,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					// The shell ran a simple stage's DEBUG trap.
 					mark_debug_done(unit, &mut child.frames, stage.entry);
 					if let Some((at, p)) = broke
-						&& at == i
+						&& at == i + n
 						&& lone_simple(unit, stage.entry)
 					{
 						child.pending_break = Some(Box::new(child_break(&child, p)));
