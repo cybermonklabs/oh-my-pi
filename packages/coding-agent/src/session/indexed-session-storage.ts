@@ -1756,7 +1756,6 @@ export class IndexedSessionStorage implements SessionStorage {
 			return found;
 		} finally {
 			this.#readsInFlight.delete(ticket);
-			this.#pruneFence();
 			this.#refreshWindows.delete(window);
 			// The releases this read held back go now, after the coverage it recorded.
 			if (this.#releasedPaths.size > 0) for (const path of window) this._evictReleasedPath(path);
@@ -4361,7 +4360,6 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 		} finally {
 			this.#readsInFlight.delete(ticket);
-			this.#pruneFence();
 		}
 	}
 
