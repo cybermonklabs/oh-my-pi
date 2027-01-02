@@ -7,7 +7,10 @@
  * passthrough rule needs one that opens with TLS, so PostgreSQL connection
  * strings (`postgres://`, `postgresql://`) open through postgres.js, which
  * takes from the URL `sslnegotiation=direct` (a TLS ClientHello first, ALPN
- * `postgresql`), `sslmode` and `sslrootcert`. SQLite and MySQL stay on Bun's
+ * `postgresql`), `sslmode` and `sslrootcert`. postgres.js does not know the
+ * URL's `path` (the server's unix socket file, as Bun's SQL reads it), so the
+ * client takes it out of the URL and gives it to postgres.js as its `path`
+ * option (see {@link withoutSocketPath}). SQLite and MySQL stay on Bun's
  * `SQL`.
  *
  * {@link PostgresStoreClient} gives the store the client it declares
@@ -100,6 +103,36 @@ export function directTlsRefusal(url: string, env: NodeJS.ProcessEnv = process.e
 	if (!WEAK_SSLMODES.includes(mode)) return `invalid sslmode "${mode}" for sslnegotiation=direct ${use}`;
 	const unset = stated === undefined ? ", the default when no sslmode is set," : "";
 	return `weak sslmode "${mode}"${unset} may not be used with sslnegotiation=direct ${use}`;
+}
+
+/**
+ * `url` without its `path` parameters, and the unix socket file the last
+ * non-empty one names. Bun's SQL, the store's client before postgres.js,
+ * opens `path` (any case) as the server's unix socket. postgres.js knows no
+ * such parameter: it would connect by TCP and send `path` to the server as a
+ * startup parameter, which the server refuses (08P01). The query is found as
+ * postgres.js 4.4.0 finds it (index.js `parseUrl`: after the host, up to any
+ * `#`), and every other parameter stays as written, byte for byte.
+ */
+function withoutSocketPath(url: string): { url: string; path: string | undefined } {
+	const rest = url.indexOf("://") + 3;
+	const host = url.slice(rest).search(/[/?]/);
+	if (host === -1) return { url, path: undefined };
+	const hash = url.indexOf("#", rest + host);
+	const end = hash === -1 ? url.length : hash;
+	const start = url.indexOf("?", rest + host);
+	if (start === -1 || start > end) return { url, path: undefined };
+	let path: string | undefined;
+	const kept = url
+		.slice(start + 1, end)
+		.split("&")
+		.filter(pair => {
+			const [entry] = new URLSearchParams(pair);
+			if (entry?.[0].toLowerCase() !== "path") return true;
+			path = entry[1] || path;
+			return false;
+		});
+	return { url: `${url.slice(0, start)}${kept.length ? `?${kept.join("&")}` : ""}${url.slice(end)}`, path };
 }
 
 /**
@@ -338,7 +371,8 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 	constructor(url: string, { max, idleTimeoutSeconds }: PostgresStoreClientOptions) {
 		const refusal = directTlsRefusal(url);
 		if (refusal) throw new PostgresUrlRefusal(refusal);
-		this.#sql = postgres(url, {
+		const { url: driverUrl, path } = withoutSocketPath(url);
+		this.#sql = postgres(driverUrl, {
 			max,
 			idle_timeout: idleTimeoutSeconds,
 			// The store binds no custom type; postgres.js knows the built-in array types without a lookup per connection.
@@ -346,6 +380,7 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 			onnotice: () => {},
 			// Bun binds `undefined` as NULL; postgres.js refuses it unless told.
 			transform: { undefined: null },
+			path,
 			socket: measuredSocket(opening => {
 				this.#opening = opening;
 			}),
