@@ -1143,26 +1143,47 @@ describe("AgentSession handoff", () => {
 			expect(lastCompaction().summary).toContain("The shorter document");
 		});
 
-		it("commits the shorter document when a low trigger leaves the handoff only a summary's room", async () => {
+		it("asks once for the full output limit when the kept tail fills a low trigger's band", async () => {
+			/** A document that needs 20,000 tokens of output: a request for less ends at its limit. */
+			const needs20kStreamFn: StreamFn = (requestModel, context, options) => {
+				const maxTokens = options?.maxTokens ?? 0;
+				requests.push({
+					maxTokens,
+					sessionId: options?.sessionId,
+					asksShorter: false,
+					prompt: JSON.stringify(context.messages),
+				});
+				const stream = new AssistantMessageEventStream();
+				const done = maxTokens >= 20_000;
+				const text = done ? "## Goal\nThe whole document" : "## Goal\nA document cut at its limit";
+				const reason = done ? "stop" : "length";
+				const message = assistantMessage(requestModel, [{ type: "text", text }], { stopReason: reason });
+				queueMicrotask(() => stream.push({ type: "done", reason, message }));
+				return stream;
+			};
 			await rebuild({
 				settings: {
 					"compaction.methodOrder": ["handoff", "soft"],
 					"compaction.idleMethodOrder": ["handoff", "soft"],
 					"compaction.thresholdTokens": 20_000,
 				},
-				config: { sideStreamFn: verboseSideStreamFn },
+				config: { sideStreamFn: needs20kStreamFn },
 			});
-			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			// The kept tail alone is over the recovery band (80% of the trigger).
+			mockPreparation({
+				messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }],
+				recentMessages: [userMessage(`kept ${"word ".repeat(20_000)}`, 2)],
+			});
 			const compactSpy = mockCompact("## Goal\nSoft summary");
 
 			await session.runIdleCompaction();
 
-			const bound = compactionModule.MAX_SUMMARY_TOKENS;
-			expect(requests.map(request => request.maxTokens)).toEqual([bound, bound]);
-			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(requests.map(request => request.maxTokens)).toEqual([
+				Math.min(model.maxTokens!, compactionModule.MAX_HANDOFF_TOKENS),
+			]);
 			expect(compactSpy).not.toHaveBeenCalled();
 			expect(lastCompaction().method).toBe("handoff");
-			expect(lastCompaction().summary).toContain("The shorter document");
+			expect(lastCompaction().summary).toContain("The whole document");
 		});
 	});
 });

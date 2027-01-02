@@ -74,8 +74,6 @@ export interface HandoffGenerationOptions {
 	onAttempt?: (message: AssistantMessage) => void;
 	/** The limit of the automatic pass this handoff is part of; {@link signal} carries its end. */
 	silence?: ProviderSilence;
-	/** Most output the compacted context has room for; see `HandoffFromContextOptions.maxTokens`. */
-	maxTokens?: number;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -115,7 +113,6 @@ interface HandoffRequest {
 	onAttempt?: (message: AssistantMessage) => void;
 	silence?: ProviderSilence;
 	journal: CompletionJournal | undefined;
-	maxTokens?: number;
 }
 
 /**
@@ -161,7 +158,6 @@ export class SessionHandoff {
 			betweenTurns,
 			onAttempt,
 			silence,
-			maxTokens,
 		}: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
@@ -183,7 +179,6 @@ export class SessionHandoff {
 				onAttempt,
 				silence,
 				journal,
-				maxTokens,
 			};
 			let handoffText: string;
 			try {
@@ -260,7 +255,7 @@ export class SessionHandoff {
 	 */
 	async #requestDocument(
 		customInstructions: string | undefined,
-		{ model, signal, cancelSignal, messages, onAttempt, silence, journal, maxTokens }: HandoffRequest,
+		{ model, signal, cancelSignal, messages, onAttempt, silence, journal }: HandoffRequest,
 		mayUseLive: boolean,
 	): Promise<string> {
 		const cacheSessionId = this.#host.sessionId();
@@ -321,7 +316,6 @@ export class SessionHandoff {
 					conversationShaped: onActiveModel,
 					liveSession: liveSessionId !== undefined,
 					retry: silence?.retryOptions(),
-					maxTokens,
 				},
 			);
 		} finally {
