@@ -1655,7 +1655,7 @@ impl Shell {
 			// here only of the program of a background job of one process: a
 			// foreground program stays the wait's (zsh waits for it while it is
 			// stopped), a pipeline's stage or a program a subshell runs too.
-			if self.k.jobctl.pgrp.is_none()
+			if false
 				&& !self.procs.iter().any(|p| {
 					p.jobs
 						.by_vpid(leader)
