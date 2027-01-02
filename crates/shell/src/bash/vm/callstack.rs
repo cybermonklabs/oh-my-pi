@@ -648,7 +648,7 @@ fn walk(vp: &Vproc, mut f: impl FnMut(&Call, Option<i64>, bool)) -> (Option<i64>
 		match c.kind {
 			CallKind::Eval { numbered, line, lowered, .. } => {
 				ineval = !numbered;
-				fixed = ineval || trapped;
+				fixed = ineval;
 				held = fixed.then_some(line - i64::from(lowered));
 			},
 			CallKind::Source { .. } => {
