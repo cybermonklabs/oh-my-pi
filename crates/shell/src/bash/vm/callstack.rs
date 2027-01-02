@@ -428,7 +428,6 @@ pub fn push_function(
 		.map(definition_line)
 		.filter(|&l| l != u32::MAX)
 		.unwrap_or(0);
-	let line = line.saturating_sub(lowered(vp));
 	let kind = CallKind::Function { name, file, line, argv, def, argzero, caller0 };
 	vp.calls.push(Call { kind, depth });
 	Ok(())
