@@ -79,7 +79,7 @@ pub fn disasm(unit: &Unit) -> String {
 		}
 		out.push('\n');
 	}
-	if !unit.exits.is_empty() {
+	if false && !unit.exits.is_empty() {
 		out.push_str(".exits");
 		for e in &unit.exits {
 			let _ = write!(out, " {}:{}:{}", e.item, e.compound, from_name(e.from));
