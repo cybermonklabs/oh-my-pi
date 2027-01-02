@@ -1,6 +1,7 @@
 //! zsh's job builtins (ports of zsh 5.9 `jobs.c` `bin_fg`, `getjob`,
-//! `bin_kill`'s job specs, `bin_suspend`) and zsh/parameter's
-//! `jobstates`, `jobtexts` and `jobdirs`, in a shell without job control
+//! `bin_kill`'s job specs, `bin_suspend`, `builtin.c` `bin_ttyctl`) and
+//! zsh/parameter's `jobstates`, `jobtexts` and `jobdirs`, in a shell
+//! without job control
 //! (`zsh -c`). Expected output comes from `/bin/zsh -f -c` 5.9; where zsh
 //! learns of a stop asynchronously its run had a short `sleep` after the
 //! `kill -STOP`, which the engine does not need.
@@ -214,4 +215,40 @@ fn each_stage_of_a_jobs_pipeline_is_one_subshell_level_down() {
 		}
 	}
 	assert!(wrong.is_empty(), "{} of the rows differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `ttyctl` without a terminal: `-f` freezes the modes, `-u` unfreezes
+/// them, `-f` wins over `-u`, and neither prints which; a subshell copies
+/// the freeze and does not hand it back. It takes no arguments, and a bad
+/// option is an error the shell goes on after.
+#[test]
+fn ttyctl_freezes_unfreezes_and_reports() {
+	for (src, out, err) in [
+		("ttyctl; echo st=$?", "tty is not frozen\nst=0\n", ""),
+		(
+			"ttyctl -f; echo st=$?; ttyctl; ttyctl -u; echo st=$?; ttyctl",
+			"st=0\ntty is frozen\nst=0\ntty is not frozen\n",
+			"",
+		),
+		("ttyctl -fu; ttyctl; ttyctl -uf; ttyctl", "tty is frozen\ntty is frozen\n", ""),
+		("ttyctl -f -u; ttyctl", "tty is frozen\n", ""),
+		(
+			"(ttyctl -f); ttyctl; ttyctl -f; (ttyctl); print -r -- $(ttyctl)",
+			"tty is not frozen\ntty is frozen\ntty is frozen\n",
+			"",
+		),
+		("f() { ttyctl -f; }; f; ttyctl", "tty is frozen\n", ""),
+		("ttyctl -x; echo st=$?", "st=1\n", "zsh:ttyctl:1: bad option: -x\n"),
+		("ttyctl foo; echo st=$?", "st=1\n", "zsh:ttyctl:1: too many arguments\n"),
+		(
+			"ttyctl --; echo st=$?; ttyctl -- -f; echo st=$?",
+			"tty is not frozen\nst=0\nst=1\n",
+			"zsh:ttyctl:1: too many arguments\n",
+		),
+		("ttyctl +f; echo st=$?", "st=1\n", "zsh:ttyctl:1: too many arguments\n"),
+		("disable ttyctl; ttyctl; echo st=$?", "st=127\n", "zsh:1: command not found: ttyctl\n"),
+	] {
+		let (o, e, st) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), st), (out, err, 0), "{src}");
+	}
 }

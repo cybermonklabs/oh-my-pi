@@ -265,6 +265,85 @@ fn command_not_found_handle_runs_in_a_subshell() {
 	assert_eq!(err, "");
 }
 
+/// bash runs `command_not_found_handle` in `execute_disk_command`'s child,
+/// which keeps `subshell_level` and sets no `top_level` of its own: the
+/// handler sees the shell's `BASH_SUBSHELL`, and an expansion error there
+/// leaves its fork with 127 where the shell would (a `-c` string, a
+/// pipeline stage) and 1 inside `( … )` or `$( … )`. Values from bash 5.3.
+#[test]
+fn command_not_found_handle_keeps_the_subshell_level() {
+	let sub = "command_not_found_handle(){ echo $BASH_SUBSHELL; }; ";
+	let unset = "command_not_found_handle(){ echo in; : ${v?oops}; }; ";
+	let oops = "bash: line 1: v: oops\n";
+	for (src, out, err) in [
+		(format!("{sub}zz_r4c_missing"), "0\n", ""),
+		(
+			"command_not_found_handle(){ echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL); echo $(echo \
+			 $BASH_SUBSHELL); }; zz_r4c_missing"
+				.to_owned(),
+			"0\n1\n1\n",
+			"",
+		),
+		(format!("( {sub}zz_r4c_missing )"), "1\n", ""),
+		(format!("{sub}zz_r4c_missing & wait $!; echo st:$?"), "1\nst:0\n", ""),
+		(
+			format!("{sub}zz_r4c_missing | while read -r x; do echo \"$x\"; done; echo st:$?"),
+			"0\nst:0\n",
+			"",
+		),
+		(format!("{sub}x=$(zz_r4c_missing); echo $x"), "1\n", ""),
+		(
+			"command_not_found_handle(){ : ${v_unset?oops}; }; zz_r4c_missing; echo st:$?".to_owned(),
+			"st:127\n",
+			"bash: line 1: v_unset: oops\n",
+		),
+		(
+			"set -u; command_not_found_handle(){ echo $v_unset; echo no; }; zz_r4c_missing; echo \
+			 st:$?"
+				.to_owned(),
+			"st:127\n",
+			"bash: line 1: v_unset: unbound variable\n",
+		),
+		(
+			format!(
+				"{unset}zz_r4c_missing | while read -r x; do echo \"$x\"; done; echo st:$? \
+				 ${{PIPESTATUS[*]}}"
+			),
+			"in\nst:0 127 0\n",
+			oops,
+		),
+		(format!("{unset}x=$(zz_r4c_missing); echo st:$? $x"), "st:1 in\n", oops),
+		(format!("{unset}( zz_r4c_missing; echo no ); echo st:$?"), "in\nno\nst:0\n", oops),
+	] {
+		let (o, e, _) = run(&src);
+		assert_eq!((o.as_str(), e.as_str()), (out, err), "{src}");
+	}
+}
+
+/// bash calls `command_not_found_handle` directly
+/// (`execute_shell_function`), not as a command: no DEBUG trap,
+/// `BASH_COMMAND` or trace line of its own. Under `set -T` the function's
+/// entry DEBUG trap still sees the missing command; the trace keeps the
+/// level of the command that was not found. Values from bash 5.3.
+#[test]
+fn command_not_found_handle_is_called_not_run_as_a_command() {
+	let dbg = "set -T; trap 'echo D:$BASH_COMMAND' DEBUG; command_not_found_handle(){ echo R; }; ";
+	let xt = "set -x; command_not_found_handle(){ echo R; }; ";
+	for (src, out, err) in [
+		(format!("{dbg}zz_r4c_missing"), "D:zz_r4c_missing\nD:zz_r4c_missing\nD:echo R\nR\n", ""),
+		(format!("{dbg}( zz_r4c_missing )"), "D:zz_r4c_missing\nD:zz_r4c_missing\nD:echo R\nR\n", ""),
+		(format!("{xt}zz_r4c_missing a"), "R\n", "+ zz_r4c_missing a\n+ echo R\n"),
+		(
+			format!("{xt}x=$(zz_r4c_missing a); echo $x"),
+			"R\n",
+			"++ zz_r4c_missing a\n++ echo R\n+ x=R\n+ echo R\n",
+		),
+	] {
+		let (o, e, _) = run(&src);
+		assert_eq!((o.as_str(), e.as_str()), (out, err), "{src}");
+	}
+}
+
 /// A failed `exec` ends a non-interactive shell unless `execfail` is set.
 #[test]
 fn failed_exec_and_execfail() {
