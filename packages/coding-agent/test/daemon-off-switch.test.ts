@@ -10,7 +10,7 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { Settings } from "../src/config/settings";
 import { closeDaemonClient, DaemonDisabledError, daemonClient, registerOnBoard } from "../src/daemon/client";
 import { daemonDir, daemonDisabled, setDaemonEnabled } from "../src/daemon/paths";
-import { DAEMON_ENABLED_ENV, type UnitScope } from "../src/daemon/protocol";
+import { DAEMON_ENABLED_ENV, GLOBAL_SCOPE, type UnitScope } from "../src/daemon/protocol";
 import { tryAcquireSessionLease } from "../src/session/lease-client";
 import { SESSION_LEASES_KIND } from "../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
@@ -89,6 +89,11 @@ test.skipIf(process.platform === "win32")(
 			await expect(client.attach({ kind: "external", scope: SCOPE, key: "while-on" })).rejects.toBeInstanceOf(
 				DaemonDisabledError,
 			);
+			await expect(
+				client.request({ op: "open", kind: "mutex", scope: GLOBAL_SCOPE, key: "request-after-off" }),
+			).rejects.toBeInstanceOf(DaemonDisabledError);
+			const globalKeys = (await client.request({ op: "list", scope: GLOBAL_SCOPE })).units.map(unit => unit.key);
+			expect(globalKeys).not.toContain("request-after-off");
 			const offEntry = registerOnBoard({
 				kind: "external",
 				scope: SCOPE,

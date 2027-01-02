@@ -2,7 +2,6 @@
 import type { Settings } from "../config/settings";
 import { daemonDisabled, daemonSettingApplied, setDaemonEnabled } from "./paths";
 import { userDaemonFlag } from "./restart-env";
-import { cfgDaemonEnabled } from "./settings";
 
 let loadSettings: (() => Promise<Settings>) | undefined;
 let configRead: Promise<boolean> | undefined;
@@ -17,12 +16,16 @@ export function setDaemonSettingsLoader(load: () => Promise<Settings>): void {
 }
 
 /**
- * Record `settings`, which this process loaded for a project it acts on, in the daemon decision: a
- * snapshot of its `daemon.enabled` ({@link setDaemonEnabled}). A project settings file that could not
- * be read counts as off.
+ * Record `settings`, which this process loaded for a project it acts on, in the daemon decision
+ * (`Settings.daemonDecision`). The first load recorded is the start-up snapshot and counts every layer.
+ * Later loads, and the settings a worker thread mirrors from the main thread (which made the start-up
+ * decision and passed an off on in `OMP_DAEMON`), count only the project's own layers. After the
+ * start-up snapshot, only an off changes the decision.
  */
-export function recordLoadedSettings(settings: Settings): void {
-	setDaemonEnabled(cfgDaemonEnabled.get(settings) && !settings.hasUnreadableProjectLayer);
+export function recordLoadedSettings(settings: Settings, options?: { mirror?: boolean }): void {
+	const startup = !daemonSettingApplied() && options?.mirror !== true;
+	if (settings.daemonDecision(startup ? "startup" : "project") === false) setDaemonEnabled(false);
+	else if (!daemonSettingApplied()) setDaemonEnabled(true);
 }
 
 /** A settings load for a project this process acts on failed: the daemon is off until the process exits. */

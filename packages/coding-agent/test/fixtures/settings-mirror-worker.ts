@@ -4,6 +4,7 @@ import { boundSettings, getDisabledProviders } from "../../src/capability";
 import { getActiveRules } from "../../src/capability/rule";
 import { lookup } from "../../src/config/registry";
 import { findScopedSettings, Settings, settings, withActiveSettings } from "../../src/config/settings";
+import { daemonDisabled } from "../../src/daemon/paths";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { settingsThreadService } from "../../src/thread/services/settings";
@@ -91,6 +92,8 @@ const probe: SettingsProbe = async (op, ...args) => {
 			return getActiveRules().map(rule => rule.name);
 		case "switches":
 			return { disabled: getDisabledProviders(), bound: nameOf(boundSettings()) };
+		case "daemonOff":
+			return daemonDisabled();
 		default:
 			throw new Error(`unknown probe ${op}`);
 	}

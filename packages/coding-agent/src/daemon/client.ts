@@ -105,6 +105,14 @@ const DAEMON_RESTARTING = "Daemon is restarting";
 const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
 
 /**
+ * Control operations that start new work on the daemon: a unit and its lease, a tunnel, a board entry,
+ * a restarted unit process, or a new daemon build. Refused once the daemon is turned off; every other
+ * operation (reads, calls and input to units already open, release, stop, detach, unregister, cancel)
+ * stays open, so work attached before the switch can finish and clean up.
+ */
+const NEW_WORK_OPS: ReadonlySet<DaemonOp["op"]> = new Set(["open", "attach", "register", "restart", "upgrade"]);
+
+/**
  * Whether a declined `upgrade` is worth asking again. Daemons that predate `reason` send none; the
  * client only asks an older daemon with an `exe`, so for them the only remaining cause is busy.
  */
@@ -506,7 +514,9 @@ class DaemonConnection implements DaemonClient {
 		return this.#ensureConnected();
 	}
 
+	/** Send one control operation; one that starts new work ({@link NEW_WORK_OPS}) is refused once the daemon is turned off. */
 	async request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+		if (NEW_WORK_OPS.has(operation.op) && daemonDisabled()) throw new DaemonDisabledError();
 		try {
 			return await this.#request(operation, signal);
 		} catch (error) {
@@ -568,7 +578,6 @@ class DaemonConnection implements DaemonClient {
 
 	/** Start new work on the daemon; refused once the daemon is turned off, also on a connection opened before. */
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult> {
-		if (daemonDisabled()) return Promise.reject(new DaemonDisabledError());
 		return this.request({ op: "open", ...request }, signal);
 	}
 

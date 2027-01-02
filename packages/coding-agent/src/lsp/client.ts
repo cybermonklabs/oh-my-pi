@@ -25,7 +25,7 @@ import {
 	type RecordFileChange,
 } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
-import { daemonClient, daemonDisabled } from "../daemon/client";
+import { DaemonDisabledError, daemonClient, daemonDisabled } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { isTimeoutError } from "../utils/fetch-timeout";
@@ -190,6 +190,51 @@ function updateSharedLspHolds(mutate: () => void): void {
 		} catch (error) {
 			logger.warn("Shared LSP mode listener threw", { error });
 		}
+	}
+}
+
+/** The feature named when new work on a daemon-hosted language server is refused. */
+const SHARED_LSP_FEATURE = "Daemon-shared language server";
+
+/**
+ * Clients of daemon-hosted servers taken out of use because the daemon was turned off, until
+ * their tunnel closes ({@link retireSharedClient}).
+ */
+const retiredSharedClients = new Set<LspClient>();
+
+/** Whether `client` talks to a daemon-hosted server while the daemon is turned off: it takes no new work. */
+function isOffDaemonClient(client: LspClient): boolean {
+	return client.proc.sharedMux === true && daemonDisabled();
+}
+
+/**
+ * Take a client of a daemon-hosted server out of use once the daemon is turned off: drop it
+ * from the registry so no lookup returns it, and close its tunnel once no request is in
+ * flight. Requests already sent may finish; {@link sendRequest} and {@link sendNotification}
+ * refuse new ones.
+ */
+function retireSharedClient(client: LspClient): void {
+	if (clients.get(client.name) === client) clients.delete(client.name);
+	if (!retiredSharedClients.has(client)) {
+		retiredSharedClients.add(client);
+		maybeStopIdleChecker();
+		logger.debug("Daemon turned off; leaving the daemon-shared language server", { client: client.name });
+	}
+	detachRetiredClientWhenIdle(client);
+}
+
+/** Close the tunnel of a retired client once it has no request in flight. */
+function detachRetiredClientWhenIdle(client: LspClient): void {
+	if (client.pendingRequests.size > 0 || !retiredSharedClients.has(client)) return;
+	retiredSharedClients.delete(client);
+	client.proc.kill();
+}
+
+/** Retire every registered client of a daemon-hosted server once the daemon is turned off. */
+function retireSharedClientsIfDaemonOff(): void {
+	if (!daemonDisabled()) return;
+	for (const client of Array.from(clients.values())) {
+		if (client.proc.sharedMux) retireSharedClient(client);
 	}
 }
 
@@ -1306,6 +1351,7 @@ function uriIsWithin(uri: string, root: string): boolean {
 async function reconcileExecutedChanges(executed: ExecutedWorkspaceChange[], cwd: string): Promise<void> {
 	if (executed.length === 0) return;
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
+	retireSharedClientsIfDaemonOff();
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
 		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
@@ -1793,6 +1839,7 @@ export function shutdownStaleClients(
 	configs: readonly ServerConfig[],
 	signal?: AbortSignal,
 ): Promise<string[]> {
+	retireSharedClientsIfDaemonOff();
 	const fresh = new Set(configs.map(config => clientKey(config, cwd)));
 	const resolvedCwd = path.resolve(cwd);
 	const previousBarrier = clientReloadBarriers.get(resolvedCwd);
@@ -1897,12 +1944,35 @@ async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | 
 
 /**
  * Get or create an LSP client for the given server configuration and working directory.
+ * Once the daemon is turned off it returns no client of a daemon-hosted server: such a
+ * client, cached or just started, is retired ({@link retireSharedClient}), and the lookup
+ * starts a local server in its place, as it does for a start the turn-off cut short.
  * @param config - Server configuration
  * @param cwd - Working directory
  * @param initTimeoutMs - Optional startup deadline for warmup or other short-lived callers.
  * @param signal - Caller cancellation or a shorter deadline, observed throughout the handshake.
  */
 export async function getOrCreateClient(
+	config: ServerConfig,
+	cwd: string,
+	initTimeoutMs?: number,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	for (;;) {
+		let client: LspClient;
+		try {
+			client = await findOrStartClient(config, cwd, initTimeoutMs, signal);
+		} catch (error) {
+			if (error instanceof DaemonDisabledError && daemonDisabled()) continue;
+			throw error;
+		}
+		if (!isOffDaemonClient(client)) return client;
+		retireSharedClient(client);
+	}
+}
+
+/** One lookup or start of {@link getOrCreateClient}; it may return a client of a daemon-hosted server. */
+async function findOrStartClient(
 	config: ServerConfig,
 	cwd: string,
 	initTimeoutMs?: number,
@@ -2114,6 +2184,7 @@ export async function getOrCreateClient(
 				if (!isTimeoutError(signal.reason)) throw err;
 				throw new ToolError(message);
 			}
+			if (isOffDaemonClient(client)) throw new DaemonDisabledError(SHARED_LSP_FEATURE);
 			// Short warmup/writethrough budgets don't prove the server is broken.
 			if (initTimeoutMs === undefined || !startup.signal.aborted || startupMs === LSP_STARTUP_MAX_MS) {
 				initFailures.set(key, { at: Date.now(), message });
@@ -2132,13 +2203,17 @@ export async function getOrCreateClient(
 	return clientPromise;
 }
 
-/** Return an active or already-starting client without starting a language server. */
+/**
+ * Return an active or already-starting client without starting a language server. Once the
+ * daemon is turned off it returns no client of a daemon-hosted server.
+ */
 export async function getActiveOrPendingClient(
 	config: ServerConfig,
 	cwd: string,
 	signal?: AbortSignal,
 ): Promise<LspClient | undefined> {
 	throwIfAborted(signal);
+	retireSharedClientsIfDaemonOff();
 	const client = clients.get(clientKey(config, cwd));
 	if (client) {
 		client.lastActivity = Date.now();
@@ -2147,12 +2222,16 @@ export async function getActiveOrPendingClient(
 
 	const pending = clientLocks.get(clientKey(config, cwd));
 	if (!pending) return undefined;
+	let started: LspClient;
 	try {
-		return await untilAborted(signal, pending.promise);
+		started = await untilAborted(signal, pending.promise);
 	} catch {
 		throwIfAborted(signal);
 		return undefined;
 	}
+	if (!isOffDaemonClient(started)) return started;
+	retireSharedClient(started);
+	return undefined;
 }
 
 /**
@@ -2653,6 +2732,7 @@ const WATCHED_FILES_NOTIFY_TIMEOUT_MS = 2_000;
 export async function notifyWorkspaceWatchedFiles(cwd: string, changes: readonly WatchedFileChange[]): Promise<void> {
 	if (changes.length === 0) return;
 
+	retireSharedClientsIfDaemonOff();
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
 		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
@@ -3045,6 +3125,10 @@ function sendRequestOnce(
 	// A caller can still hold the client after exit cleanup drained its pending requests.
 	const exitError = clientExitErrors.get(client);
 	if (exitError) return Promise.reject(exitError);
+	if (isOffDaemonClient(client)) {
+		retireSharedClient(client);
+		return Promise.reject(new DaemonDisabledError(SHARED_LSP_FEATURE));
+	}
 
 	const id = ++client.requestId;
 	const request: LspJsonRpcRequest = {
@@ -3125,6 +3209,10 @@ function sendRequestOnce(
 		cleanup();
 		reject(err);
 	});
+	if (client.proc.sharedMux) {
+		const settled = () => detachRetiredClientWhenIdle(client);
+		promise.then(settled, settled);
+	}
 	return promise;
 }
 
@@ -3133,6 +3221,7 @@ function sendRequestOnce(
  * for the idle timeout.
  * `signal` bounds the underlying `sink.flush()` — without it a server that
  * stops draining stdin blocks every future write on the client's write queue.
+ * A client of a daemon-hosted server takes none once the daemon is turned off.
  */
 export async function sendNotification(
 	client: LspClient,
@@ -3140,6 +3229,10 @@ export async function sendNotification(
 	params: unknown,
 	signal?: AbortSignal,
 ): Promise<void> {
+	if (isOffDaemonClient(client)) {
+		retireSharedClient(client);
+		throw new DaemonDisabledError(SHARED_LSP_FEATURE);
+	}
 	client.lastActivity = Date.now();
 	await writeNotification(client, method, params, signal);
 }
@@ -3171,6 +3264,9 @@ export async function shutdownAll(): Promise<void> {
 	// shutdown. Failed init promises already cleaned up after themselves.
 	const pendingClients = Array.from(clientLocks.values(), pending => pending.promise);
 	clientLocks.clear();
+	const retired = Array.from(retiredSharedClients);
+	retiredSharedClients.clear();
+	for (const client of retired) client.proc.kill();
 	const seen = new Set<LspClient>(clientsToShutdown);
 	await Promise.allSettled([
 		...clientsToShutdown.map(client => shutdownClientInstance(client)),
@@ -3181,6 +3277,7 @@ export async function shutdownAll(): Promise<void> {
 				return shutdownClientInstance(client);
 			}),
 		),
+		...retired.map(client => waitForExit(client, EXIT_TIMEOUT_MS)),
 	]);
 }
 
@@ -3200,6 +3297,7 @@ export interface LspServerStatus {
  * Get status of all active LSP clients.
  */
 export function getActiveClients(): LspServerStatus[] {
+	retireSharedClientsIfDaemonOff();
 	return Array.from(clients.values()).map(client => ({
 		name: client.config.command,
 		status: client.status,

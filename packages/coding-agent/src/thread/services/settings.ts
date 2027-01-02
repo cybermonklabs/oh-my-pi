@@ -31,6 +31,7 @@ import {
 	providerSwitches,
 } from "../../capability";
 import { getActiveRules, onActiveRulesChange, type Rule, setActiveRules } from "../../capability/rule";
+import { daemonDisabled, onDaemonTurnedOff, setDaemonEnabled } from "../../daemon/paths";
 import { type AnySetting, bindEffects, effectsSettings, lookup as lookupSetting } from "../../config/registry";
 import {
 	isSettingsInitialized,
@@ -76,6 +77,8 @@ export interface Sequenced<T> {
 export interface SettingsWatchSnapshot {
 	readonly switches: Sequenced<ProviderSwitches>;
 	readonly rules: Sequenced<readonly Rule[]>;
+	/** The daemon is turned off in the main thread. */
+	readonly daemonOff: boolean;
 }
 
 /** Boot globals of {@link settingsThreadService}. */
@@ -84,10 +87,14 @@ export interface SettingsThreadGlobals {
 	readonly global: Settings | null;
 	/** Instance driving main's process-wide effects, if any. */
 	readonly effects: Settings | null;
-	/** Subscribe to provider-switch and active-rule changes; resolves with the current snapshots. */
+	/**
+	 * Subscribe to provider-switch and active-rule changes and to the main thread turning the daemon
+	 * off; resolves with the current snapshots.
+	 */
 	readonly watch: (
 		onSwitches: (switches: Sequenced<ProviderSwitches>) => void,
 		onRules: (rules: Sequenced<readonly Rule[]>) => void,
+		onDaemonOff: () => void,
 	) => SettingsWatchSnapshot | Promise<SettingsWatchSnapshot>;
 }
 
@@ -104,6 +111,7 @@ let switchesSeq = 0;
 let rulesSeq = 0;
 const switchWatchers = new Set<() => void>();
 const rulesWatchers = new Set<() => void>();
+const daemonOffWatchers = new Set<() => void>();
 let processHooksInstalled = false;
 
 function subscriptionsOf(threadId: ThreadId): Set<() => void> {
@@ -126,6 +134,9 @@ function installProcessHooks(): void {
 	onActiveRulesChange(() => {
 		rulesSeq++;
 		for (const watcher of Array.from(rulesWatchers)) watcher();
+	});
+	onDaemonTurnedOff(() => {
+		for (const watcher of Array.from(daemonOffWatchers)) watcher();
 	});
 }
 
@@ -247,7 +258,7 @@ function mainGlobals(peer: WorkerPeer): SettingsThreadGlobals {
 	return {
 		global: isSettingsInitialized() ? Settings.instance : null,
 		effects: effectsSettings() ?? null,
-		watch: (onSwitches, onRules) => {
+		watch: (onSwitches, onRules, onDaemonOff) => {
 			installProcessHooks();
 			const stopSwitches = subscribe(
 				subscriptions,
@@ -259,9 +270,13 @@ function mainGlobals(peer: WorkerPeer): SettingsThreadGlobals {
 				rulesWatchers,
 				coalesce(() => settlePush(onRules({ seq: rulesSeq, value: getActiveRules() }), stopRules)),
 			);
+			const stopDaemonOff = subscribe(subscriptions, daemonOffWatchers, () =>
+				settlePush(onDaemonOff(), stopDaemonOff),
+			);
 			return {
 				switches: { seq: switchesSeq, value: providerSwitches() },
 				rules: { seq: rulesSeq, value: getActiveRules() },
+				daemonOff: daemonDisabled(),
 			};
 		},
 	};
@@ -328,9 +343,11 @@ async function bootWorker(globals: unknown): Promise<void> {
 		lastRules = rules.seq;
 		setActiveRules(rules.value);
 	};
-	const current = await globals.watch(onSwitches, onRules);
+	const onDaemonOff = (): void => setDaemonEnabled(false);
+	const current = await globals.watch(onSwitches, onRules, onDaemonOff);
 	onSwitches(current.switches);
 	onRules(current.rules);
+	if (current.daemonOff) onDaemonOff();
 }
 
 /**

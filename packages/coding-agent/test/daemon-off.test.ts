@@ -129,6 +129,13 @@ interface Launch {
 	timeoutMs?: number;
 	/** Working directory of the process; default the temp dir. */
 	cwd?: string;
+	/** More keys for the user's settings. */
+	config?: Record<string, unknown>;
+	/**
+	 * Write this text as the user's legacy `settings.json` and no `config.yml`; the user's settings then
+	 * go to an explicit overlay.
+	 */
+	legacySettings?: string;
 }
 
 /** A clean home whose one model is served at `baseUrl`, and the environment that uses it with a private daemon dir. */
@@ -148,12 +155,19 @@ async function prepareHome(temp: TempDir, launch: Launch) {
 		daemon: launch.off === "config" ? { enabled: false } : undefined,
 		tools: { commands: !launch.mcp },
 		providers: { maxInFlightRequests: { loopback: 1 } },
+		...launch.config,
 	};
 	if (launch.mcp) {
 		const probe = { type: "stdio", command: process.execPath, args: [mcpFixture], env: { SRV_NAME: "probe" } };
 		await Bun.write(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { probe } }));
 	}
-	await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify(config));
+	const overlay = temp.join("user-overlay.yml");
+	if (launch.legacySettings === undefined) {
+		await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify(config));
+	} else {
+		await Bun.write(path.join(agentDir, "settings.json"), launch.legacySettings);
+		await Bun.write(overlay, JSON.stringify(config));
+	}
 	const env: Record<string, string | undefined> = {
 		PATH: Bun.env.PATH,
 		HOME: home,
@@ -165,6 +179,7 @@ async function prepareHome(temp: TempDir, launch: Launch) {
 		...launch.env,
 	};
 	if (launch.off === "env") env.OMP_DAEMON = "off";
+	if (launch.legacySettings !== undefined) env.PI_CONFIG_FILES = overlay;
 	return { env, daemonDir };
 }
 
@@ -217,6 +232,8 @@ function daemonSentinel(daemonDir: string) {
 	const files = () => fs.readdirSync(daemonDir, { recursive: true }).sort();
 	const before = files();
 	return {
+		/** Connections made to the sentinel so far. */
+		dialed: () => accepted,
 		/** The run dialed nothing and left only the sentinel's own files and no daemon process. */
 		expectUntouched() {
 			expect(processesOf(daemonDir).map(({ cmdline }) => cmdline.replaceAll("\0", " "))).toEqual([]);
@@ -805,5 +822,64 @@ describe("omp with settings that cannot be read", () => {
 			sentinel.stop();
 			server.stop(true);
 		}
+	}, 60_000);
+
+	/**
+	 * A run in a project whose `.omp/settings.json` is replaced by `make`; `daemon` says whether it may
+	 * dial the daemon (the sentinel counts a dial) or must leave it untouched.
+	 */
+	async function runInProject(
+		temp: TempDir,
+		make: (file: string) => void,
+		daemon: "dialed" | "untouched",
+		launch: Partial<Launch> = {},
+	) {
+		const { server, requests } = scriptedProvider([]);
+		const project = temp.join("project");
+		fs.mkdirSync(path.join(project, ".omp"), { recursive: true });
+		const file = path.join(project, ".omp", "settings.json");
+		make(file);
+		const sentinel = daemonSentinel(temp.join("daemon"));
+		try {
+			const result = await runCli(temp, { baseUrl: server.url, cwd: project, timeoutMs: 45_000, ...launch });
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+			expect(requests).toHaveLength(1);
+			if (daemon === "dialed") expect(sentinel.dialed()).toBeGreaterThan(0);
+			else sentinel.expectUntouched();
+		} finally {
+			sentinel.stop();
+			server.stop(true);
+			fs.rmSync(file, { recursive: true, force: true });
+		}
+	}
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a project settings.json that exists but cannot be read (mode 000) turns the daemon off",
+		async () => {
+			using temp = TempDir.createSync("omp-daemon-off-mode-000-");
+			const unreadable = (file: string) => {
+				fs.writeFileSync(file, JSON.stringify({ daemon: { enabled: false } }));
+				fs.chmodSync(file, 0o000);
+			};
+			await runInProject(temp, unreadable, "untouched");
+		},
+		60_000,
+	);
+
+	test("a directory in place of the project settings.json turns the daemon off", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-settings-dir-");
+		await runInProject(temp, file => fs.mkdirSync(file), "untouched");
+	}, 60_000);
+
+	test("a legacy user settings.json that cannot be parsed, with no user config.yml, turns the daemon off", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-legacy-");
+		await runInProject(temp, () => {}, "untouched", { legacySettings: "{ not json" });
+	}, 60_000);
+
+	test("an unparsable settings file of a disabled provider leaves the daemon on", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-disabled-provider-");
+		await runInProject(temp, file => fs.writeFileSync(file, "{ not json"), "dialed", {
+			config: { disabledProviders: ["native"] },
+		});
 	}, 60_000);
 });

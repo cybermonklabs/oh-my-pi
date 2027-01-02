@@ -17,7 +17,7 @@ import { getManagedSkillsDir, MANAGED_SKILLS_PROVIDER_ID } from "../autolearn/ma
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
 import { type ExtensionModule, extensionModuleCapability } from "../capability/extension-module";
-import { readDirEntries, readFile } from "../capability/fs";
+import { readDirEntries, readFile, readFileOrError } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
 import { type Instruction, instructionCapability } from "../capability/instruction";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
@@ -846,8 +846,10 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 
 	for (const { dir, level } of await getConfigDirs(ctx)) {
 		const settingsPath = path.join(dir, "settings.json");
-		const settingsContent = await readFile(settingsPath);
-		if (settingsContent) {
+		const settingsContent = await readFileOrError(settingsPath);
+		if (settingsContent instanceof Error) {
+			warnings.push(`Failed to read ${settingsPath}: ${settingsContent.message}`);
+		} else if (settingsContent) {
 			const data = tryParseJson<Record<string, unknown>>(settingsContent);
 			if (data) {
 				items.push({
@@ -862,7 +864,11 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 		}
 
 		const configPath = path.join(dir, "config.yml");
-		const configContent = await readFile(configPath);
+		const configContent = await readFileOrError(configPath);
+		if (configContent instanceof Error) {
+			warnings.push(`Failed to read ${configPath}: ${configContent.message}`);
+			continue;
+		}
 		if (!configContent) continue;
 
 		const data = parseYamlSettings(configContent, configPath);

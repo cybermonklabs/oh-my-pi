@@ -10,6 +10,7 @@ import { resolveToCwd } from "../tools/path-utils";
 import { parseBinaryView } from "../tools/read-binary";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { daemonDisabled, daemonOffMessage } from "../daemon/paths";
 import { cfgDisasmBackend } from "./active";
 import { DISASM_BACKEND_IDS, DISASM_BACKENDS, type DisasmBackendId, databaseOwner } from "./backend";
 import { acquireDatabase, type DisasmDatabase, findDatabaseHandle, findOpenDatabase, listDatabases } from "./client";
@@ -156,6 +157,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 		};
 		const backend = active();
 		const remember = async (db: DisasmDatabase, expected = db.handle) => {
+			if (daemonDisabled()) throw new ToolError(daemonOffMessage("Disassembly databases"));
 			active(backend);
 			const reference = await db.retain(expected);
 			try {
@@ -234,6 +236,9 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 				active(backend);
 				return remember(await acquireDatabase(session, backend, absolutePath, { arch, signal }));
 			}
+		}
+		if (params.action !== "close" && daemonDisabled()) {
+			throw new ToolError(daemonOffMessage("Disassembly databases"));
 		}
 		active(params.backend);
 		const entry = owner.references.get(params.lease);

@@ -40,6 +40,7 @@ import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-roles";
 import { loadCapability } from "../discovery";
+import { getProviderInfo } from "../capability";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction";
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -72,6 +73,7 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
 import { recordLoadedSettings, recordSettingsLoadFailed, setDaemonSettingsLoader } from "../daemon/off";
+import { cfgDaemonEnabled } from "../daemon/settings";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -165,6 +167,8 @@ type ProjectSettingsReadResult = {
 	sourcePaths: string[];
 	/** Project warnings surfaced for this read; commit with the layer as `#projectSettingsWarningsSeen`. */
 	warningsSeen: Set<string>;
+	/** A project settings file of a provider `disabledProviders` leaves on could not be read or parsed. */
+	unreadable: boolean;
 };
 
 /** A project-layer read before `disabledProviders` filtering; `#resolveProjectRead` merges it. */
@@ -377,6 +381,8 @@ export interface SettingsMirrorState {
 	readonly projectShellPathSource: string | undefined;
 	readonly overlayShellPathSource: string | undefined;
 	readonly sessionModelPreset: SessionModelPreset | undefined;
+	/** A project settings file of an enabled provider could not be read or parsed. */
+	readonly projectUnreadable: boolean;
 }
 
 /** A write made on a worker mirror, replayed on its main-thread instance; settings travel by id. */
@@ -874,6 +880,10 @@ export class Settings {
 	#projectSourcePaths: string[] = [];
 	/** Capability warnings already surfaced for the current project scope; reloads stay quiet. */
 	#projectSettingsWarningsSeen = new Set<string>();
+	/** A project settings file of an enabled provider could not be read or parsed (see {@link daemonDecision}). */
+	#projectLayerUnreadable = false;
+	/** The legacy user `settings.json`, read because no user `config.yml` exists, could not be read or parsed. */
+	#userSettingsUnreadable = false;
 	/** Explicit config overlay that most recently supplied shellPath. */
 	#overlayShellPathSource: string | undefined;
 	/** Runtime overrides (not persisted) */
@@ -1187,7 +1197,7 @@ export class Settings {
 	 * instance stays the single writer), while overlays created from the mirror keep their writes
 	 * local like any overlay. A mirror of an overlay is an overlay of `parent`, its parent's mirror.
 	 * A worker mirrors the settings of a session it runs, so the mirror counts in this thread's daemon
-	 * decision (see `daemon/off.ts`), as a load would.
+	 * decision as a later load does: only its project layers (see `daemon/off.ts`).
 	 */
 	static mirror(source: SettingsMirrorSource, state: SettingsMirrorState, parent?: Settings): Settings {
 		const instance = parent
@@ -1196,7 +1206,7 @@ export class Settings {
 		instance.#mirror = source;
 		if (source.storage !== undefined) instance.#storage = source.storage;
 		instance.applyMirrorState(state);
-		recordLoadedSettings(instance);
+		recordLoadedSettings(instance, { mirror: true });
 		return instance;
 	}
 
@@ -1243,6 +1253,7 @@ export class Settings {
 			projectShellPathSource: this.#projectShellPathSource,
 			overlayShellPathSource: this.#overlayShellPathSource,
 			sessionModelPreset: this.#sessionModelPreset,
+			projectUnreadable: this.#projectLayerUnreadable,
 		};
 	}
 
@@ -1269,6 +1280,7 @@ export class Settings {
 		this.#projectShellPathSource = state.projectShellPathSource;
 		this.#overlayShellPathSource = state.overlayShellPathSource;
 		this.#sessionModelPreset = state.sessionModelPreset;
+		this.#projectLayerUnreadable = state.projectUnreadable;
 		this.#rebuildMerged();
 		if (previous) this.#fireChangesSince(previous);
 	}
@@ -1809,8 +1821,9 @@ export class Settings {
 		if (this.#mirror) return this.#mirror.cloneForCwd(cwd);
 		let cloned: Settings;
 		if (this.#parent) {
-			cloned = (await this.#parent.cloneForCwd(cwd)).overlay({}, { derived: this.#derived });
+			cloned = (await this.#parent.#cloneForCwd(cwd)).overlay({}, { derived: this.#derived });
 			cloned.#project = structuredClone(this.#project);
+			cloned.#projectLayerUnreadable = this.#projectLayerUnreadable;
 		} else {
 			cloned = new Settings({
 				cwd,
@@ -1827,7 +1840,10 @@ export class Settings {
 						overrides: this.#overrides,
 					})
 				: structuredClone(this.#project);
-			if (!this.#persist) cloned.#projectShellPathSource = this.#projectShellPathSource;
+			if (!this.#persist) {
+				cloned.#projectShellPathSource = this.#projectShellPathSource;
+				cloned.#projectLayerUnreadable = this.#projectLayerUnreadable;
+			}
 			cloned.#configFiles = [...this.#configFiles];
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
@@ -1856,10 +1872,22 @@ export class Settings {
 	 * readers never observe a partially refreshed or invalid configuration.
 	 * Concurrent callers share the same reload.
 	 *
+	 * A reload counts in the process's daemon decision, and a failed one turns the daemon off (see
+	 * `daemon/off.ts`).
+	 *
 	 * @throws Error when a source fails to load or a value fails its definition's
 	 * `validate` check; the previous layers stay in effect.
 	 */
 	async reloadFromDisk(options?: { includeParents?: boolean }): Promise<void> {
+		try {
+			await this.#reloadFromDisk(options);
+		} catch (error) {
+			recordFailedLoad(error);
+		}
+		recordLoadedSettings(this);
+	}
+
+	async #reloadFromDisk(options?: { includeParents?: boolean }): Promise<void> {
 		if (this.#mirror) {
 			return this.#forwardRefresh(this.#mirror, {
 				op: "reloadFromDisk",
@@ -2136,12 +2164,36 @@ export class Settings {
 	}
 
 	/**
-	 * Whether a project settings file of the current scope could not be parsed and was left out of
-	 * the project layer (its warning was logged). An unreadable native `config.yml`, global config or
-	 * explicit overlay fails the load instead.
+	 * What this instance says in the process's daemon decision (see `daemon/off.ts`): false turns the
+	 * daemon off; true and undefined leave the decision as it is. A `--config` overlay or runtime override
+	 * of `daemon.enabled` (an overlay parent's included) decides, as it outranks the project for the value.
+	 * Else a project settings file of an enabled provider that could not be read or parsed counts as off
+	 * (an unreadable native `config.yml`, global config or explicit overlay fails the load instead). Else
+	 * `startup`, the process's first load, counts every layer, and an unreadable legacy user
+	 * `settings.json` counts as off; `project`, any later load, counts only the project layer, so a change
+	 * to the user's settings waits for the next start.
 	 */
-	get hasUnreadableProjectLayer(): boolean {
-		return this.#projectSettingsWarningsSeen.size > 0;
+	daemonDecision(scope: "startup" | "project"): boolean | undefined {
+		const outranking = this.#daemonEnabledIn(["overrides", "configOverlay"]);
+		if (outranking !== undefined) return outranking;
+		if (this.#hasUnreadableProjectLayer()) return false;
+		if (scope === "project") return this.#daemonEnabledIn(["project"]);
+		return !this.#userSettingsUnreadable && cfgDaemonEnabled.get(this);
+	}
+
+	/** `daemon.enabled` as the first of `layers` that sets it (highest precedence first) has it, here or up the overlay parents. */
+	#daemonEnabledIn(layers: readonly ("overrides" | "configOverlay" | "project")[]): boolean | undefined {
+		const own = this.#ownLayers();
+		for (const layer of layers) {
+			const value = getByPath(own[layer], cfgDaemonEnabled.segments);
+			if (typeof value === "boolean") return value;
+		}
+		return this.#parent ? this.#parent.#daemonEnabledIn(layers) : undefined;
+	}
+
+	#hasUnreadableProjectLayer(): boolean {
+		if (this.#projectLayerUnreadable) return true;
+		return this.#parent ? this.#parent.#hasUnreadableProjectLayer() : false;
 	}
 
 	/** Resolved absolute paths of the config overlays supplied to this instance. */
@@ -3289,6 +3341,7 @@ export class Settings {
 				]),
 			],
 			warningsSeen: read.warningsSeen,
+			unreadable: hasEnabledProviderWarning(read.warningsSeen, disabled),
 		};
 	}
 
@@ -3333,6 +3386,7 @@ export class Settings {
 		this.#projectShellPathSource = result.shellPathSource;
 		this.#projectSourcePaths = result.sourcePaths;
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
+		this.#projectLayerUnreadable = result.unreadable;
 	}
 
 	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlaySource[]> {
@@ -3405,6 +3459,7 @@ export class Settings {
 			}
 		} catch (error) {
 			if (!isEnoent(error)) {
+				this.#userSettingsUnreadable = true;
 				logger.warn("Settings: failed to read legacy settings.json", {
 					path: settingsJsonPath,
 					error: String(error),
@@ -5158,3 +5213,16 @@ function recordFailedLoad(error: unknown): never {
 // ═══════════════════════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════════
+
+/** Whether one of `warnings` (each `[Provider name] ...`) comes from a provider outside `disabled` (provider ids). */
+function hasEnabledProviderWarning(warnings: ReadonlySet<string>, disabled: ReadonlySet<string>): boolean {
+	const disabledNames: string[] = [];
+	for (const id of disabled) {
+		const name = getProviderInfo(id)?.displayName;
+		if (name !== undefined) disabledNames.push(`[${name}] `);
+	}
+	for (const warning of warnings) {
+		if (!disabledNames.some(prefix => warning.startsWith(prefix))) return true;
+	}
+	return false;
+}

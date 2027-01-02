@@ -6,14 +6,17 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 import { getOrCreateClient, notifySaved, sendRequest, syncContent } from "../../lsp/client";
 import { applyTextEditsToString } from "../../lsp/edits";
 import { resolveFormatOptions } from "../../lsp/format-options";
-import type { Diagnostic, LinterClient, LspClient, ServerConfig, TextEdit } from "../../lsp/types";
+import type { Diagnostic, LinterClient, ServerConfig, TextEdit } from "../../lsp/types";
 import { fileToUri } from "../../lsp/uri";
 
 const DIAGNOSTICS_TIMEOUT_MS = 3000;
 
-/** LinterClient over the shared LSP client infrastructure (whose lifecycle is managed globally). */
+/**
+ * LinterClient over the shared LSP client infrastructure (whose lifecycle is managed globally).
+ * It looks its client up on each use: a client held across uses outlives a server exit or the
+ * daemon's turn-off.
+ */
 export class LspLinterClient implements LinterClient {
-	#client: LspClient | null = null;
 	#config: ServerConfig;
 	#cwd: string;
 
@@ -26,13 +29,8 @@ export class LspLinterClient implements LinterClient {
 		this.#cwd = cwd;
 	}
 
-	async #getClient(signal?: AbortSignal): Promise<LspClient> {
-		this.#client ??= await getOrCreateClient(this.#config, this.#cwd, undefined, signal);
-		return this.#client;
-	}
-
 	async format(filePath: string, content: string): Promise<string> {
-		const client = await this.#getClient();
+		const client = await getOrCreateClient(this.#config, this.#cwd);
 		const uri = fileToUri(filePath);
 		await syncContent(client, filePath, content);
 		if (!client.serverCapabilities?.documentFormattingProvider) return content;
@@ -45,7 +43,7 @@ export class LspLinterClient implements LinterClient {
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
-		const client = await this.#getClient(signal);
+		const client = await getOrCreateClient(this.#config, this.#cwd, undefined, signal);
 		const uri = fileToUri(filePath);
 		// Saving triggers diagnostics; poll until the server publishes them.
 		await notifySaved(client, filePath, signal);

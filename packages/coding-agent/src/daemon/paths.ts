@@ -13,6 +13,7 @@ import {
 	parseFlag,
 } from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV, DAEMON_ENABLED_ENV, DAEMON_TCP_ENV } from "./protocol";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { exportDaemonOff, userDaemonFlag } from "./restart-env";
 
 /** How the daemon gets turned off, named in every refusal. */
@@ -22,6 +23,8 @@ const DAEMON_OFF_HOW = `daemon.enabled is false, a settings file could not be re
 let configuredOff = false;
 /** Whether this process recorded `daemon.enabled` of settings it loaded ({@link setDaemonEnabled}). */
 let settingRecorded = false;
+/** Called when settings turn the daemon off in this process ({@link onDaemonTurnedOff}). */
+const turnedOffListeners = new Set<() => void>();
 
 /**
  * Record `daemon.enabled` as this process read it when it loaded settings for a project it acts on
@@ -29,13 +32,27 @@ let settingRecorded = false;
  * start of omp). One `false` turns the daemon off until the process exits; a later `true` does not
  * turn it back on. Off sets `OMP_DAEMON=off` unless the environment already names a value, so worker
  * threads started later and child processes (a nested `omp`, an `o2ctl` in a bash step) refuse the
- * daemon too.
+ * daemon too, and tells {@link onDaemonTurnedOff} listeners (which pass it on to worker threads
+ * already running).
  */
 export function setDaemonEnabled(enabled: boolean): void {
 	settingRecorded = true;
 	if (enabled || configuredOff) return;
 	configuredOff = true;
 	if (!process.env[DAEMON_ENABLED_ENV]) exportDaemonOff();
+	notifyObservers(turnedOffListeners, listener => listener(), "Daemon turned-off listener failed");
+}
+
+/**
+ * Call `listener` when settings turn the daemon off in this process. A worker thread keeps its own
+ * copy of the environment and of this state from when it started, so the main thread passes the switch
+ * on to it. Returns the unsubscribe.
+ */
+export function onDaemonTurnedOff(listener: () => void): () => void {
+	turnedOffListeners.add(listener);
+	return () => {
+		turnedOffListeners.delete(listener);
+	};
 }
 
 /** Whether this process recorded `daemon.enabled` of settings it loaded ({@link setDaemonEnabled}). */

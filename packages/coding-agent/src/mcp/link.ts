@@ -9,6 +9,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { daemonDisabled } from "../daemon/paths";
 import {
 	createMCPJsonRpcError,
 	MCPTransportError,
@@ -81,6 +82,10 @@ export interface HostLinkReattach {
 }
 
 interface PendingRequest {
+	/** The attachment the request was sent on; a retired one stays open until its last request settles. */
+	attached: Attached;
+	/** A `subscriptions/listen` stream: it ends with its attachment instead of settling by itself. */
+	listen: boolean;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 	onProgress?: MCPRequestOptions["onProgress"];
@@ -122,6 +127,11 @@ export class HostLink implements MCPTransport {
 	readonly #timeout: number | undefined;
 	readonly #injectedAccess: McpHostAccess | undefined;
 	readonly #pending = new Map<string | number, PendingRequest>();
+	/**
+	 * Attachments to the daemon's host that this link left when this process turned the daemon off,
+	 * each kept until the requests already sent on it settle.
+	 */
+	readonly #retiring = new Set<Attached>();
 	#spec: McpServerSpec;
 	#access: McpHostAccess | undefined;
 	#offReconnect: (() => void) | undefined;
@@ -215,6 +225,8 @@ export class HostLink implements MCPTransport {
 	 * Send one request and resolve with its result. Waiting for the link to
 	 * re-attach or for refreshed credentials counts against the request's own
 	 * deadline and ends with its signal, as does re-probing a rejected era.
+	 * On a link the daemon hosts, once this process turned the daemon off, the
+	 * request first moves the link to this process's host and runs there.
 	 *
 	 * @throws MCPTransportError on a server error, a host-reported failure, a deadline, a lost tunnel or params that cannot be serialized; the abort reason when `options.signal` aborts.
 	 */
@@ -245,7 +257,12 @@ export class HostLink implements MCPTransport {
 		}
 	}
 
+	/** Send one notification; a link the turned-off daemon hosts moves to this process's host first. */
 	async notify(method: string, params?: Record<string, unknown>): Promise<void> {
+		if (this.#onDisabledDaemon()) {
+			this.#leaveDaemon();
+			await this.#retaking;
+		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		this.#writeLine(attached, encodeJsonLine({ jsonrpc: "2.0", method, params: params ?? {} }));
@@ -260,8 +277,16 @@ export class HostLink implements MCPTransport {
 		await this.notify(MCP_RESTART_METHOD);
 	}
 
-	/** Send the current roots to the host; a detached link sends them when it attaches. */
+	/**
+	 * Send the current roots to the host; a detached link sends them when it
+	 * attaches, as does a link the turned-off daemon hosts, which moves to this
+	 * process's host instead.
+	 */
 	setRoots(): void {
+		if (this.#onDisabledDaemon()) {
+			this.#leaveDaemon();
+			return;
+		}
 		const attached = this.#attached;
 		if (attached) this.#sendRoots(attached);
 	}
@@ -279,7 +304,9 @@ export class HostLink implements MCPTransport {
 	/**
 	 * Point the link at `spec`: drop the current attachment, failing its
 	 * in-flight requests, and attach to the unit of the new one. A retarget
-	 * that starts before this one finished supersedes it.
+	 * that starts before this one finished supersedes it. Requests still
+	 * running on an attachment the link left when the daemon was turned off
+	 * finish there.
 	 *
 	 * @throws when the new unit cannot be attached (the link is then detached and `onClose` has fired), or when a newer retarget or `close()` superseded this one.
 	 */
@@ -337,8 +364,11 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
-	#failPending(error: MCPTransportError): void {
-		for (const [, pending] of this.#pending) pending.reject(error);
+	/** Fail every waiting request, or only those sent on `on`. */
+	#failPending(error: MCPTransportError, on?: Attached): void {
+		for (const [, pending] of this.#pending) {
+			if (!on || pending.attached === on) pending.reject(error);
+		}
 	}
 
 	/** @throws when `generation` was superseded: the caller's work is for an attachment nobody wants any more. */
@@ -359,7 +389,7 @@ export class HostLink implements MCPTransport {
 		this.#spec = spec;
 		const previous = this.#attached;
 		this.#attached = undefined;
-		this.#failPending(this.#closedError("MCP server connection was replaced"));
+		if (previous) this.#failPending(this.#closedError("MCP server connection was replaced"), previous);
 		previous?.host.tunnel.close();
 		previous?.host.release();
 		await this.#retake(generation, undefined, signal, replaced, recovery, era);
@@ -492,10 +522,16 @@ export class HostLink implements MCPTransport {
 	}
 
 	#lost(attached: Attached, reason: string | null): void {
+		const error = this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost");
+		if (this.#retiring.delete(attached)) {
+			attached.host.release();
+			this.#failPending(error, attached);
+			return;
+		}
 		if (this.#attached !== attached) return;
 		const generation = ++this.#generation;
 		this.#attached = undefined;
-		this.#failPending(this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost"));
+		this.#failPending(error, attached);
 		void this.#retake(generation, attached, undefined, this.#spec, false).catch(() => {});
 	}
 
@@ -507,6 +543,43 @@ export class HostLink implements MCPTransport {
 		} else if (!this.#retaking) {
 			void this.#retake(++this.#generation, undefined, undefined, this.#spec, false).catch(() => {});
 		}
+	}
+
+	/** Whether the link is attached to the daemon's host although this process has turned the daemon off since. */
+	#onDisabledDaemon(): boolean {
+		return this.#attached !== undefined && !this.#injectedAccess && this.#access?.shared === true && daemonDisabled();
+	}
+
+	/**
+	 * Leave the daemon's host, which this process turned off after the link
+	 * attached there: take an attachment on this process's host for new work.
+	 * Requests already sent finish on the old attachment, which is released
+	 * once the last of them settles. Its `subscriptions/listen` streams end
+	 * now, as they do with every attachment the link replaces.
+	 */
+	#leaveDaemon(): void {
+		const previous = this.#attached;
+		if (!previous) return;
+		const generation = ++this.#generation;
+		this.#attached = undefined;
+		this.#retiring.add(previous);
+		const moved = this.#closedError("MCP server moved off the turned-off daemon");
+		for (const [, pending] of this.#pending) {
+			if (pending.attached === previous && pending.listen) pending.reject(moved);
+		}
+		this.#releaseIfSettled(previous);
+		void this.#retake(generation, undefined, undefined, this.#spec, false).catch(() => {});
+	}
+
+	/** Let go of a retiring attachment once no request sent on it is waiting any more. */
+	#releaseIfSettled(attached: Attached): void {
+		if (!this.#retiring.has(attached)) return;
+		for (const pending of this.#pending.values()) {
+			if (pending.attached === attached) return;
+		}
+		this.#retiring.delete(attached);
+		attached.host.tunnel.close();
+		attached.host.release();
 	}
 
 	#sendRoots(attached: Attached): void {
@@ -567,6 +640,7 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
+				if (this.#retiring.has(attached) && message.method !== MCPNotificationMethods.PROGRESS) return;
 				this.#notified(message.method, message.params);
 				return;
 			}
@@ -649,11 +723,17 @@ export class HostLink implements MCPTransport {
 	 * revision, and move the link to its handshake-era unit when the probe
 	 * confirms one: one recovery for every request rejected on the same
 	 * attachment. It belongs to the link, not to a caller, so a request that
-	 * gives up meanwhile cannot leave the link detached. Never rejects.
+	 * gives up meanwhile cannot leave the link detached. A link the turned-off
+	 * daemon hosts moves to this process's host instead, whose attach probes
+	 * the server. Never rejects.
 	 */
 	#recoverEra(generation: number): Promise<void> {
 		const access = this.#access;
 		if (!access || generation !== this.#generation) return Promise.resolve();
+		if (this.#onDisabledDaemon()) {
+			this.#leaveDaemon();
+			return this.#retaking ?? Promise.resolve();
+		}
 		const running = this.#eraRecovery;
 		if (running?.generation === generation) return running.outcome;
 		const spec = this.#spec;
@@ -713,8 +793,12 @@ export class HostLink implements MCPTransport {
 		const signal = options?.signal;
 		const startedAt = Date.now();
 		try {
-			// A newer attachment may start being taken while this one is awaited.
-			while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+			for (;;) {
+				// A newer attachment may start being taken while this one is awaited.
+				while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+				if (!this.#onDisabledDaemon()) break;
+				this.#leaveDaemon();
+			}
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			throw error instanceof MCPTransportError
@@ -763,6 +847,7 @@ export class HostLink implements MCPTransport {
 			timer = undefined;
 			signal?.removeEventListener("abort", onAbort);
 			this.#pending.delete(id);
+			this.#releaseIfSettled(attached);
 			if (error) reject(error);
 			else resolve(value as T);
 			return true;
@@ -777,7 +862,7 @@ export class HostLink implements MCPTransport {
 			);
 
 		const sendCancellation = (reason: string): void => {
-			if (!sent || this.#attached !== attached) return;
+			if (!sent || (this.#attached !== attached && !this.#retiring.has(attached))) return;
 			// Still waiting for the tunnel: withdraw it, so the host never runs what its caller gave up on.
 			const queued = attached.backlog.findIndex(entry => entry.id === id);
 			if (queued !== -1) {
@@ -808,6 +893,8 @@ export class HostLink implements MCPTransport {
 		};
 
 		this.#pending.set(id, {
+			attached,
+			listen: method === LISTEN_METHOD,
 			onProgress: progressSink
 				? progress => {
 						if (timer) armTimer();

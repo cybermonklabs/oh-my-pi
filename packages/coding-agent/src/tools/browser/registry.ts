@@ -258,7 +258,8 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 	for (;;) {
 		const existing = browsers.get(key);
 		if (existing) {
-			if (isConnected(existing)) return existing;
+			const daemonHostedWhileOff = "browser" in existing && existing.sharedDaemon !== undefined && daemonDisabled();
+			if (isConnected(existing) && !daemonHostedWhileOff) return existing;
 			browsers.delete(key);
 			// A tab may still hold a handle whose own connection dropped: its worker keeps a connection of its own. The
 			// last release disposes that handle, and with it the handle's lease on a shared browser.

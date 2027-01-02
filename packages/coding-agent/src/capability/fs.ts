@@ -21,7 +21,21 @@ export function readFile(filePath: string): Promise<string | null> {
 	return readFileWithCache(filePath, contentCache);
 }
 
+/**
+ * Read a discovery file through the process-local content cache, telling a file that does not exist
+ * (`null`) from one that exists but cannot be read as text (an `Error`: no permission, a directory, a
+ * FIFO). Only text and missing files are cached.
+ */
+export function readFileOrError(filePath: string): Promise<string | null | Error> {
+	return readFileChecked(filePath, contentCache);
+}
+
 async function readFileWithCache(filePath: string, cache: Map<string, string | null>): Promise<string | null> {
+	const result = await readFileChecked(filePath, cache);
+	return result instanceof Error ? null : result;
+}
+
+async function readFileChecked(filePath: string, cache: Map<string, string | null>): Promise<string | null | Error> {
 	const abs = resolvePath(filePath);
 	const cached = cache.get(abs);
 	if (cached !== undefined) return cached;
@@ -33,17 +47,22 @@ async function readFileWithCache(filePath: string, cache: Map<string, string | n
 		// startup with zero output. `stat` follows symlinks, so symlinked
 		// context files (CLAUDE.md -> AGENTS.md) still resolve.
 		const stats = await fs.promises.stat(abs);
-		if (!stats.isFile()) {
-			cache.set(abs, null);
-			return null;
-		}
+		if (!stats.isFile()) return new Error(`${abs} is not a regular file`);
 		const content = await Bun.file(abs).text();
 		cache.set(abs, content);
 		return content;
-	} catch {
-		cache.set(abs, null);
-		return null;
+	} catch (error) {
+		if (isMissing(error)) {
+			cache.set(abs, null);
+			return null;
+		}
+		return error instanceof Error ? error : new Error(String(error));
 	}
+}
+
+/** The path, or a directory on it, does not exist: the file is absent, not unreadable. */
+function isMissing(error: unknown): boolean {
+	return error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
 }
 
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {

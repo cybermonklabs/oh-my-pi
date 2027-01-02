@@ -2418,6 +2418,7 @@ export async function runRootCommand(
 			const continuation = await findNewestSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
+			if (!parsedArgs.resumeInCwd) await loadResumedProjectSettings(settingsInstance, chosen.cwd, cwd);
 			// Claim the pick before closing the session an auto-resume opened; that session picked again is kept, and
 			// now takes the wait the auto-resume skipped.
 			const replaced = sessionManager;
