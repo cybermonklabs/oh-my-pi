@@ -92,7 +92,7 @@ def sub($re; s; $flags):
    . as $in
    | ([foreach match($re; $flags) as $edit ({rest: $in};
           (($edit | .offset) - (.previous // 0)) as $skip
-          | .rest[:$skip] as $gap
+          | $in[(.previous // 0):($edit | .offset)] as $gap
           | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
                ({}; . + $pair) | s ] as $inserts
           | {rest: .rest[$skip + ($edit | .length):],
