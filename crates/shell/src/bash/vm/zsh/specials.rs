@@ -1546,8 +1546,17 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 	// Every directory's listing is asked first, and the table is built only
 	// once all are answered: each answer re-runs the expansion, which
 	// otherwise rebuilt the names of every directory listed before it.
-	let mut lists: Vec<(&[u8], usize)> = Vec::new();
+	let mut lists: Vec<(BString, usize)> = Vec::new();
 	for dir in path.split(|&c| c == crate::bash::vm::probe::path_separator(platform)) {
+		// On Windows an MSYS drive alias names its drive (`/c/x` is `C:/x`),
+		// as the `$PATH` search reads it (`probe::candidates`), so the table
+		// lists that directory and keeps the path the search would hash.
+		let alias = if windows {
+			crate::bash::fs::msys_drive_path(dir)
+		} else {
+			None
+		};
+		let dir: &[u8] = alias.as_deref().map_or(dir, Vec::as_slice);
 		// zsh `isrelative`: not absolute, or with a `.` or `..` component.
 		let absolute = dir.first() == Some(&b'/')
 			|| (windows && crate::bash::vm::probe::is_windows_absolute(dir));
@@ -1563,7 +1572,7 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 			let req = Box::new(FsReq::ReadDir { path: BString::from(dir) });
 			return Err(Stop::Probe(Probe::Fs { seq, req }));
 		}
-		lists.push((dir, ex.cursor));
+		lists.push((BString::from(dir), ex.cursor));
 		ex.cursor += 1;
 	}
 	let mut entries = HashMap::new();
@@ -1577,8 +1586,12 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 			{
 				continue;
 			}
-			let mut full = BString::from(dir);
-			full.push(b'/');
+			let mut full = dir.clone();
+			// On Windows as the `$PATH` search joins (`probe::candidates`):
+			// no second separator after a drive root or a trailing one.
+			if !(windows && (full.ends_with(b"/") || full.ends_with(b"\\"))) {
+				full.push(b'/');
+			}
 			full.extend_from_slice(&name);
 			// zsh's test for an executable plain file: `access(X_OK)`, then
 			// not a directory (a directory lists).
