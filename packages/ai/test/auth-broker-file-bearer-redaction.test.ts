@@ -29,9 +29,9 @@ import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 const BROKER_URL = "https://fixture-broker.example";
 const BEARER = "fixtureAcceptedFileBearer2718";
 const ROTATED = "fixtureRotatedFileBearer31415";
-const MASKED = "[auth_broker_token_redacted]";
+const MASKED = "«auth broker token masked»";
 /** The alias of the second bearer one walk masks, in the order the bearers are held in. */
-const MASKED_2 = "[auth_broker_token_redacted#2]";
+const MASKED_2 = "«auth broker token masked 2»";
 /** Credential-pattern redaction stays the host's choice: off, this passes as written. Built here, so no token-shaped literal is committed. */
 const PATTERN_TOKEN = ["ghp", "AbCd1234EfGh5678IjKl9012MnOp3456QrSt"].join("_");
 const CAPTURE_API = "file-bearer-capture";

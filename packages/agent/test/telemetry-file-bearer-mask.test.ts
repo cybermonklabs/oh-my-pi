@@ -15,7 +15,7 @@ import { createUserMessage } from "./helpers";
 
 const OLD_BEARER = "telemetry-old-file-bearer";
 const NEW_BEARER = "telemetry-new-file-bearer";
-const MASK = "[auth_broker_token_redacted]";
+const MASK = "«auth broker token masked»";
 const QUOTE = `was ${OLD_BEARER}, now ${NEW_BEARER}`;
 const MASKED_QUOTE = `was ${MASK}, now ${MASK}`;
 

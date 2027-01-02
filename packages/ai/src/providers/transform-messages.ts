@@ -13,6 +13,15 @@ import {
 	redactObservedAuthBrokerFileBearers,
 	replaceAuthBrokerFileBearers,
 } from "../auth-broker/credential-file-bearers";
+import {
+	anchorNameAliases,
+	maskReference,
+	referencedAnchorName,
+	referenceHoldsBearer,
+	referenceTexts,
+	type SchemaStringKind,
+	schemaStringKind,
+} from "../auth-broker/schema-reference-masking";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
@@ -999,8 +1008,8 @@ interface StringWalkNode {
 	readonly entries: ReadonlyArray<readonly [string, unknown]>;
 	/** Each string value of `entries` the walk changes, by its index in `entries`. */
 	readonly redacted: Map<number, string>;
-	/** The index of each string value that holds a credential-file bearer: it takes the walk's bearer aliases. */
-	readonly named: number[];
+	/** Each string value that holds a credential-file bearer, by its index, and its kind: it takes the walk's aliases. */
+	readonly named: Array<readonly [index: number, kind: SchemaStringKind]>;
 	/** An object's field names in `entries` order, once one of them holds a credential-file bearer. */
 	keys: readonly string[] | undefined;
 	/** Whether the node, or an array or object it reaches, holds a changed string: the result holds a copy of it. */
@@ -1017,20 +1026,32 @@ function defineEntry(target: object, key: PropertyKey, value: unknown): void {
 	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
+/** Whether the string `value` of kind `kind` holds an observed credential-file bearer, as written or decoded. */
+function stringHoldsBearer(value: string, kind: SchemaStringKind): boolean {
+	return kind === "reference" ? referenceHoldsBearer(value) : holdsObservedAuthBrokerFileBearer(value);
+}
+
 /**
  * `val` with `redact` applied to each string value it holds. Copy-on-write: history is re-redacted on every request
  * and almost never contains a credential, so unchanged subtrees are returned as-is.
  *
  * Each observed credential-file bearer takes one alias for the whole walk ({@link authBrokerFileBearerAliases}), and
- * every string that holds bearers, a field name or a value alike, has each of them replaced by its alias
+ * every string that holds bearers, a field name or a value alike, has each of them replaced by its alias in one scan
  * ({@link replaceAuthBrokerFileBearers}): a tool schema's property names and a tool call's argument names are text
  * the provider receives, and a schema names its properties again in `required`, `dependentRequired`, `$ref`
- * pointers, `enum` and other keywords. So a field name and every string that names it stay equal, and strings that
- * differ only in their bearers stay distinct: two bearers in one walk become `[auth_broker_token_redacted]` and
- * `[auth_broker_token_redacted#2]`, in the order the bearers are held in, not the order of the document. No alias
- * holds an observed bearer or appears in a field name the walk holds, and no output string holds an observed bearer,
- * also one formed across an alias and the text beside it: such a string is masked again and loses its aliases.
- * Field names that hold no credential-file bearer stay as written.
+ * pointers, `enum` and other keywords. Two bearers in one walk become `«auth broker token masked»` and
+ * `«auth broker token masked 2»`, in the order the bearers are held in, not the order of the document. No alias
+ * appears in a field name the walk holds, so equal strings stay equal, distinct field names stay distinct, and none
+ * becomes empty or takes the name of a field already there. No alias holds a run of 8 printable ASCII characters or
+ * starts or ends with one, and every bearer a credential file may hold is such a run, so no output string holds an
+ * observed bearer, also none formed across an alias and the text beside it. Field names that hold no
+ * credential-file bearer stay as written.
+ *
+ * The value of a `$ref`, `$dynamicRef`, `$recursiveRef`, `$id` or `$schema` field is a URI reference, masked in its
+ * decoded form and encoded again ({@link maskReference}), so a pointer that spells a masked field name
+ * percent-encoded or `~`-escaped names its alias and still resolves, and no encoded bearer remains. The value of an
+ * `$anchor` or `$dynamicAnchor` field that holds a bearer becomes a valid anchor name ({@link anchorNameAliases}),
+ * and a reference to it names the same one.
  *
  * The walk keeps its own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object
  * is visited once, so a tool result's cyclic or shared details cost one visit per node: a node that reaches a
@@ -1067,13 +1088,15 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 	const keyed: StringWalkNode[] = [];
 	let holdsBearers = false;
 	for (let walked = pending.pop(); walked !== undefined; walked = pending.pop()) {
+		const isArray = Array.isArray(walked.node);
 		let keyNamed = false;
 		for (let index = 0; index < walked.entries.length; index++) {
 			const [key, child] = walked.entries[index];
-			if (bearers && !Array.isArray(walked.node) && holdsObservedAuthBrokerFileBearer(key)) keyNamed = true;
+			if (bearers && !isArray && holdsObservedAuthBrokerFileBearer(key)) keyNamed = true;
 			if (typeof child === "string") {
-				if (bearers && holdsObservedAuthBrokerFileBearer(child)) {
-					walked.named.push(index);
+				const kind = isArray ? "text" : schemaStringKind(key);
+				if (bearers && stringHoldsBearer(child, kind)) {
+					walked.named.push([index, kind]);
 				} else {
 					const redacted = redact(child);
 					if (redacted !== child) walked.redacted.set(index, redacted);
@@ -1091,21 +1114,37 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 	if (holdsBearers) {
 		const texts: string[] = [];
 		const fieldNames: string[] = [];
+		const anchorNames = new Set<string>();
+		const namedAnchors = new Set<string>();
 		for (const walked of reached.values()) {
 			const isArray = Array.isArray(walked.node);
 			for (const [key, child] of walked.entries) {
 				if (!isArray) fieldNames.push(key);
-				if (typeof child === "string") texts.push(child);
+				if (typeof child !== "string") continue;
+				texts.push(child);
+				const kind = isArray ? "text" : schemaStringKind(key);
+				const anchor = kind === "anchor" ? child : kind === "reference" ? referencedAnchorName(child) : undefined;
+				if (kind === "reference") texts.push(...referenceTexts(child));
+				if (anchor === undefined) continue;
+				anchorNames.add(anchor);
+				if (holdsObservedAuthBrokerFileBearer(anchor)) namedAnchors.add(anchor);
 			}
 		}
 		const aliases = authBrokerFileBearerAliases([...fieldNames, ...texts], fieldNames);
+		const anchors = anchorNameAliases(namedAnchors, anchorNames);
 		for (const walked of keyed) {
 			walked.keys = walked.entries.map(([key]) => replaceAuthBrokerFileBearers(key, aliases));
 		}
 		for (const walked of reached.values()) {
-			for (const index of walked.named) {
+			for (const [index, kind] of walked.named) {
 				const original = walked.entries[index][1] as string;
-				walked.redacted.set(index, redact(replaceAuthBrokerFileBearers(original, aliases)));
+				const masked =
+					kind === "reference"
+						? maskReference(original, aliases, anchors)
+						: kind === "anchor"
+							? (anchors.get(original) ?? replaceAuthBrokerFileBearers(original, aliases))
+							: replaceAuthBrokerFileBearers(original, aliases);
+				walked.redacted.set(index, redact(masked));
 			}
 		}
 	}
