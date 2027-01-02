@@ -8,7 +8,7 @@ pi's `jq` builtin (`crates/pi-builtins/src/jq.rs`) must behave like jq 1.8.2, no
 
 ## Local changes
 
-- `src/defs.jq`: jq 1.8.2's own `builtin.jq` definitions, ported verbatim where the grammar allows, plus `have_decnum`, `have_literal_numbers` and `@base32d`/`format` as jq 1.8.2 has them.
+- `src/defs.jq`: jq 1.8.2's own `builtin.jq` definitions, ported verbatim where the grammar allows, plus `have_decnum`, `have_literal_numbers` and `@base32d`/`format` as jq 1.8.2 has them. `sub` (and `gsub` with it) is rewritten to build each result once: jq's appends to the result once for each match, which copies all of it, so its memory and time grew with the square of the input. The outputs and errors are jq's.
 - `src/lib.rs`: natives ported from `builtin.c` (sorting and grouping with jq's depth-limited comparison, string functions, `implode`/`explode`, the `@` formats with lenient `@base64d`, `limit`/`skip`/`nth` errors), and `ValT::type_error`, `type_error2`, `try_cmp` and `try_eq`.
 - `src/regex.rs`: Oniguruma (the `onig` crate, as jq) with jq's options, capture output for non-participating groups, empty-match stepping and messages.
 - `src/time.rs`: jq's date functions on top of the C library's semantics (`timegm`, `mktime`, `strftime`, `strptime`) and jq's messages.
