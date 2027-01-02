@@ -929,7 +929,7 @@ pub(super) fn exit_shell_at(
 		&& (held.is_some() || !vp.frames.is_empty())
 	{
 		let line = held.unwrap_or_else(|| k.zsh_lineno(cx, vp, interrupted_line(vp)).1);
-		vp.zsh_state().exit_line = Some(line);
+		let _ = line;
 	}
 	let outside_functions = !in_exit_trap && contexts_reset(k, cx, vp, jump);
 	if !in_exit_trap {
