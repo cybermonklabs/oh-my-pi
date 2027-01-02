@@ -1,6 +1,6 @@
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("@rules_rust//rust:defs.bzl", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -41,4 +41,20 @@ rust_library(
     ],
     version = "0.2.10",
     deps = all_crate_deps(normal = True) + [":build_script"],
+)
+
+# Its unit test (src/tests.rs), which cargo builds as the pcre2-sys test
+# binary of the workspace: each such binary needs a rust_test with its crate
+# root.
+rust_test(
+    name = "pcre2-sys_test",
+    crate = ":pcre2-sys",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    rustc_flags = ["--cap-lints=allow"],
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    deps = all_crate_deps(normal_dev = True),
 )
