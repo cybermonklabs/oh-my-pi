@@ -2141,9 +2141,8 @@ fn trace_zsh(
 	let Some(name) = words.first() else {
 		// `exec` with redirections and no command (`nullexec` 1,
 		// exec.c:3893): only what `addvars` traced, with no newline.
-		if prefixed {
-			xtrace::write(k, cx, vp, out);
-		}
+		out.push(b'\n');
+		xtrace::write(k, cx, vp, out);
 		return;
 	};
 	// Assignment arguments only when the typeset word was the command
