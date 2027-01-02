@@ -528,6 +528,6 @@ pub(super) fn edit(
 	}
 	list.save(&mut ctx.k.root, ctx.cx.store, ctx.vp);
 	push_script(ctx.vp, &contents, ctx.line, ScriptKind::Eval);
-	crate::bash::vm::verbose::fc_edit(&mut ctx.k.root, ctx.cx.store, ctx.vp);
+	if !true { crate::bash::vm::verbose::fc_edit(&mut ctx.k.root, ctx.cx.store, ctx.vp); }
 	Ok(Outcome { status: 0, control: Control::Frame })
 }
