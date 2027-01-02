@@ -9,7 +9,6 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { isSessionTreeRef, resolveRootSessionFile } from "../registry/persisted-agents";
-import { treeTranscriptExists } from "../registry/persisted-scan";
 import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import {
 	artifactsTreeScope,
@@ -228,9 +227,9 @@ async function readDirEntries(dir: string): Promise<Dirent[] | null> {
  * A retained key is checked in its own backend, and probing never throws.
  *
  * It answers from the registry and from one look for the transcript of exactly that name (see
- * {@link treeTranscriptExists}) in the caller's tree, or without a saved caller in the temporary artifacts dirs
- * registered for it. It never starts or waits for the roster scan: in a tree of thousands of saved agents the scan
- * takes minutes, and no hint is better than a spawn that waits for one.
+ * `treeTranscriptExists` in `persisted-scan`) in the caller's tree, or without a saved caller in the temporary
+ * artifacts dirs registered for it. It never starts or waits for the roster scan: in a tree of thousands of saved
+ * agents the scan takes minutes, and no hint is better than a spawn that waits for one.
  */
 export async function hasResolvableTranscript(
 	agentId: string,
@@ -253,6 +252,8 @@ export async function hasResolvableTranscript(
 		if (ref?.sessionFile && (await (storage?.exists(ref.sessionFile) ?? isReadableFile(ref.sessionFile))))
 			return true;
 		const trees = root ? [root] : [...extraArtifactsDirs].map(dir => `${dir}.jsonl`);
+		// Loaded lazily, as persisted-agents loads it, so the scanner stays out of the startup graph.
+		const { treeTranscriptExists } = await import("../registry/persisted-scan");
 		for (const tree of trees) {
 			if (await treeTranscriptExists(tree, agentId, storage)) return true;
 		}
