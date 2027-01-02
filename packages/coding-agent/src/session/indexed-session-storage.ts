@@ -3841,6 +3841,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				answer = { state: "unknown", cause: err };
 			}
+			// mReplayCurrent: the pin of a replayed outcome takes the row's current revision, not the receipt's result.
+			const current =
+				answer.state === "done"
+					? await this.#backend.readStoredRevision?.(entry.paths[0]!).catch(() => undefined)
+					: undefined;
 			if (entry.state !== "ambiguous") return;
 			const path = entry.paths[0]!;
 			if (answer.state === "unknown") {
@@ -3850,7 +3855,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			// The mutation can no longer land: each path's mark stays until a read started after this clears it.
 			for (const at of entry.paths) this.#mark(at);
 			if (answer.state === "void") this.#concludeVoid(entry, new SessionWriteVoidError(path, entry.handle));
-			else this.#conclude(entry, { outcome: "replayed", result: answer.result });
+			else this.#conclude(entry, { outcome: "replayed", result: answer.result }, current);
 		})().finally(() => this.#settling.delete(entry));
 		this.#settling.set(entry, settling);
 		return settling;
@@ -3967,7 +3972,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		if (!answer || answer === true) throw new Error(`The session store answered no outcome for a request of ${path}`);
 		land(answer.outcome === "written" ? "written" : "marked", answer.result);
-		this.#conclude(entry, answer);
+		// mReplayCurrent: the pin of a replayed outcome takes the row's current revision, not the receipt's result.
+		const current =
+			answer.outcome === "replayed"
+				? await this.#backend.readStoredRevision?.(path).catch(() => undefined)
+				: undefined;
+		this.#conclude(entry, answer, current);
 		return answer;
 	}
 
@@ -4049,13 +4059,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/** `entry` ended `done`: its pins follow CHAIN9 section 7, its handle resolves, and its receipt is released. */
-	#conclude(entry: RequestEntry, answer: JournalOutcome): void {
+	#conclude(entry: RequestEntry, answer: JournalOutcome, current?: JournalRevision): void {
 		const wasAmbiguous = entry.state === "ambiguous";
 		this.#leaveAmbiguous(entry);
 		entry.state = "done";
 		entry.answer = answer;
 		entry.unknown = undefined;
-		this.#applyPins(entry, answer, wasAmbiguous);
+		this.#applyPins(
+			entry,
+			current && current !== "absent"
+				? { ...answer, result: { ...answer.result, size: current.size, tag: current.tag } }
+				: answer,
+			wasAmbiguous,
+		);
 		entry.terminal.resolve(answer);
 		this.#backend.releaseRequests?.([entry.request.id]);
 	}
