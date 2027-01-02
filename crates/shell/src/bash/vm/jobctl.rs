@@ -992,6 +992,8 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	// the job took, as a bash shell does.
 	let top = vp.frames.len() - 1;
 	let keep = construct
+		// MUTANT: the shell keeps no copy of a stopped construct.
+		&& false
 		&& vp.mode.dialect() == Dialect::Zsh
 		&& vp.frames[base..top]
 			.iter()
