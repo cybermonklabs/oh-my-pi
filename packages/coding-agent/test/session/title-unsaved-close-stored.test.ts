@@ -291,3 +291,101 @@ for (const { when, at, seal } of REPLACED_CASES) {
 		}
 	}, 60_000);
 }
+
+/** Run `run` once `ticks` more microtasks have run: each tick queues the next behind the microtasks queued before it. */
+function afterTicks(ticks: number, run: () => void): void {
+	if (ticks === 0) run();
+	else queueMicrotask(() => afterTicks(ticks - 1, run));
+}
+
+/** The most microtasks a case waits before its append; the sweep ends sooner once flush() rejects three times running. */
+const MAX_TICKS = 120;
+
+// A flush() with the title owed: its heal's append of the missing entries is refused once more, so its own attempt to
+// store the title finds an entry missing and stores nothing. Then an append of the caller's retries the whole missing
+// tail, the title's record among it, on a store that confirms appends later (SQLite here), and that append can land
+// in the flush's last wait, which waits until the store confirms the entries it was called for. A flush that then
+// returns must have stored the title: a fresh reader takes the title from the stored slot, and no later write may
+// come to store it. Which microtask the append lands on is swept, from the end of the heal's drain on, so the sweep
+// also reaches the one between the flush's attempt and its last wait. A flush whose append lands after that wait
+// rejects with the append's failure, as it should: the sweep must reach such a case, or it did not pass the wait.
+it("a flush() that returns after an append stored the missing entries in its last wait has stored the title, on sqlite storage", async () => {
+	const outcomes: { ticks: number; flush: string; owed: boolean; storedTitle: string | null }[] = [];
+	let rejectedRunning = 0;
+	for (let ticks = 0; ticks <= MAX_TICKS && rejectedRunning < 3; ticks++) {
+		using dir = TempDir.createSync("@omp-title-unsaved-last-wait-");
+		await using db = await openLeaseDb("sqlite", "sqlite");
+		const storage = await db.open({ lease: STILL });
+		let failing = false;
+		let refuseOnce = false;
+		let armed = false;
+		failAppendsWhile(storage, () => {
+			if (failing) return true;
+			if (!refuseOnce) return false;
+			refuseOnce = false;
+			armed = true;
+			return true;
+		});
+		const sessionDir = path.join(db.dir.path(), "sessions", "-project-");
+		const manager = SessionManager.create(dir.path(), sessionDir, storage, { suppressBreadcrumb: true });
+		let appended: Promise<void> = Promise.resolve();
+		// The first drain that ends after the refused heal append is the heal's own: the append is timed from its end.
+		const fire = (): void => {
+			if (!armed) return;
+			armed = false;
+			const done = Promise.withResolvers<void>();
+			appended = done.promise;
+			afterTicks(ticks, () => {
+				manager.appendMessage(userTurn("after"));
+				done.resolve();
+			});
+		};
+		const drain = storage.drain.bind(storage);
+		storage.drain = async (...args) => {
+			await drain(...args);
+			fire();
+		};
+		const drainQueued = storage.drainQueued.bind(storage);
+		storage.drainQueued = async (...args) => {
+			await drainQueued(...args);
+			fire();
+		};
+		try {
+			manager.appendMessage(assistantMessage("seed"));
+			await manager.flush();
+			const file = manager.getSessionFile() ?? "";
+			// The turn's append fails, and so does the title record's: the title is owed.
+			failing = true;
+			manager.appendMessage(userTurn("missed"));
+			await manager.setSessionName(TITLE, "user");
+			failing = false;
+			refuseOnce = true;
+			const flush = await manager.flush().then(
+				() => "resolved",
+				(error: unknown) => String(error),
+			);
+			const owed = manager.captureState().titleOwed;
+			const storedTitle = (await db.row(file))?.title ?? null;
+			await appended;
+			outcomes.push({ ticks, flush, owed, storedTitle });
+			rejectedRunning = flush === "resolved" ? 0 : rejectedRunning + 1;
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}
+	console.log(
+		outcomes
+			.map(
+				o => `${o.ticks}:${o.flush === "resolved" ? "resolved" : "rejected"}:owed=${o.owed}:slot=${o.storedTitle}`,
+			)
+			.join(" "),
+	);
+	const resolved = outcomes.filter(outcome => outcome.flush === "resolved");
+	expect({
+		// Control: the sweep has cases before and after the last wait, so the cases between them were run.
+		crossedLastWait: resolved.length > 0 && outcomes.at(-1)?.flush !== "resolved",
+		titleOwedAfterResolvedFlush: resolved
+			.filter(outcome => outcome.owed || outcome.storedTitle !== TITLE)
+			.map(outcome => outcome.ticks),
+	}).toEqual({ crossedLastWait: true, titleOwedAfterResolvedFlush: [] });
+}, 600_000);
