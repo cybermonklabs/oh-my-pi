@@ -7231,9 +7231,7 @@ fn not_found_hook(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) ->
 	}
 	// Quoted: the shell calls the function itself, so no alias of its
 	// name applies (zsh `commandnotfound`, exec.c:619).
-	let mut text = BString::from(b"'".as_slice());
-	text.extend_from_slice(hook);
-	text.push(b'\'');
+	let mut text = BString::from(hook);
 	for word in &st(vp).argv {
 		text.extend_from_slice(b" '");
 		for &c in word.iter() {
