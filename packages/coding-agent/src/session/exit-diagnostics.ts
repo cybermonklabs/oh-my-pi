@@ -402,6 +402,9 @@ export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]):
 	return false;
 }
 
+/** The text of each result exit recovery gives a call that its process left without one. */
+const INTERRUPTED_TOOL_RESULT_TEXT = "Previous OMP process exited before this tool returned; its outcome is unknown.";
+
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */
 export function createInterruptedToolResults(
 	entries: readonly SessionEntry[],
@@ -454,7 +457,7 @@ export function createInterruptedToolResults(
 					text:
 						context === "fork"
 							? "Owned by the parent session, which may still be running this tool; its outcome is unknown."
-							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+							: INTERRUPTED_TOOL_RESULT_TEXT,
 				},
 			],
 			isError: true,
@@ -462,6 +465,17 @@ export function createInterruptedToolResults(
 		});
 	}
 	return results;
+}
+
+/**
+ * Whether `message` is a result exit recovery wrote for a call its process left without one
+ * ({@link createInterruptedToolResults}): a record of a cut-off turn, written when a later process opened the session,
+ * not a turn the session took.
+ */
+export function isInterruptedToolResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || message.isError !== true || message.content.length !== 1) return false;
+	const [part] = message.content;
+	return part?.type === "text" && part.text === INTERRUPTED_TOOL_RESULT_TEXT;
 }
 
 function isToolCallContent(value: unknown): value is ToolCallContent {
