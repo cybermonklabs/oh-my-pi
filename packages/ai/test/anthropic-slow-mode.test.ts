@@ -7,7 +7,7 @@ import {
 	parseAnthropicSlowModeHeaders,
 } from "@oh-my-pi/pi-ai/providers/anthropic-slow-mode";
 import { withOfficialAnthropicEndpoint } from "./helpers";
-import { textEvents } from "./helpers/tai10-anthropic";
+import { type AnthropicEvent, messageStart, textBlock, textEvents, wholeBlock } from "./helpers/tai10-anthropic";
 import { testModel } from "./helpers/uai2";
 
 withOfficialAnthropicEndpoint();
@@ -36,6 +36,14 @@ function rateLimited(headers: Record<string, string>): Response {
 		{ type: "error", error: { type: "rate_limit_error", message: "rate_limit_error test" } },
 		{ status: 429, headers: unified(headers) },
 	);
+}
+
+/** A 200 event stream that ends on an `error` frame of `errorType` after `events`, with `headers`. */
+function streamedRefusal(events: AnthropicEvent[], errorType: string, headers: Record<string, string> = {}): Response {
+	const body = [...events, { type: "error", error: { type: errorType, message: `${errorType} test` } }]
+		.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+		.join("");
+	return new Response(body, { headers: { "content-type": "text/event-stream", ...headers } });
 }
 
 /**
@@ -192,5 +200,108 @@ describe("Anthropic provider slow mode", () => {
 		);
 		expect(run.result.stopReason).toBe("error");
 		expect(run.failures[0]?.signal?.status).toBe("weekly_limit");
+	});
+});
+
+describe("Anthropic in-stream refusal frames", () => {
+	it("keeps the response headers on a streamed rate limit, so the stated wait reaches the caller", async () => {
+		const run = await runSlowMode(
+			[() => streamedRefusal([messageStart()], "rate_limit_error", { "retry-after": "30" })],
+			() => true,
+			undefined,
+			{ apiKey: "sk-ant-api03-test" },
+		);
+		expect(run.result).toMatchObject({ stopReason: "error", errorStatus: 429 });
+		expect(run.result.errorMessage).toEndWith(" retry-after-ms=30000");
+		expect(run.usageLimitHeaders).toEqual([null]);
+	});
+
+	it("waits the stated time before resending an overload streamed inside the message", async () => {
+		const waits: number[] = [];
+		const run = await runSlowMode(
+			[
+				() => streamedRefusal([messageStart()], "overloaded_error", { "retry-after": "30" }),
+				() => successResponse(),
+			],
+			() => false,
+			undefined,
+			{ apiKey: "sk-ant-api03-test", providerRetryWait: async delayMs => void waits.push(delayMs) },
+		);
+		expect(run.result.stopReason).toBe("stop");
+		expect(waits).toEqual([30_000]);
+	});
+
+	it("does not resend an overload streamed inside the message when the response says not to retry", async () => {
+		const run = await runSlowMode(
+			[
+				() => streamedRefusal([messageStart()], "overloaded_error", { "x-should-retry": "false" }),
+				() => successResponse(),
+			],
+			() => false,
+			undefined,
+			{ apiKey: "sk-ant-api03-test", providerRetryWait: async () => {} },
+		);
+		expect(run.usageLimitHeaders).toEqual([null]);
+		expect(run.result).toMatchObject({ stopReason: "error", errorStatus: 529 });
+	});
+
+	it("gives the slow-mode hook the slow-lane headers of a streamed slot_busy rate limit", async () => {
+		const waits: number[] = [];
+		const run = await runSlowMode(
+			[
+				() =>
+					streamedRefusal(
+						[messageStart()],
+						"rate_limit_error",
+						unified({ "slow-status": "slot_busy", "slow-retry-after": "20" }),
+					),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+			{ credentialId: 7, providerRetryWait: async delayMs => void waits.push(delayMs) },
+		);
+		expect(run.result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(run.failures).toMatchObject([{ lane: "cred:7", httpStatus: 429, signal: { status: "slot_busy" } }]);
+	});
+
+	// A block that shows nothing (one the turn leaves out, or a fallback marker) counts as the first token,
+	// but a resend repeats nothing the caller saw.
+	const ignoredBlock = { type: "future_block" };
+	const fallbackBlock = { type: "fallback", from: { model: "claude-fable-5" }, to: { model: "claude-opus-4-8" } };
+	it.each([
+		["overloaded_error", "ignored", 529, ignoredBlock],
+		["rate_limit_error", "ignored", 429, ignoredBlock],
+		["overloaded_error", "fallback", 529, fallbackBlock],
+		["rate_limit_error", "fallback", 429, fallbackBlock],
+	])(
+		"asks the slow-mode hook about a streamed %s after a block that showed nothing (%s)",
+		async (errorType, _kind, status, block) => {
+			const run = await runSlowMode(
+				[() => streamedRefusal([messageStart(), ...wholeBlock(0, block)], errorType), () => successResponse()],
+				() => true,
+				() => ({ delayMs: 0, capacityWait: false }),
+			);
+			expect(run.result.stopReason).toBe("stop");
+			expect(run.usageLimitHeaders).toEqual(["slow", "slow"]);
+			expect(run.failures).toMatchObject([{ httpStatus: status, overloaded: status === 529 }]);
+		},
+	);
+
+	// Streamed text cannot be taken back: the overload is a cut stream and the rate limit goes to the caller.
+	it.each([
+		["overloaded_error", undefined],
+		["rate_limit_error", 429],
+	])("neither asks the hook nor resends a streamed %s after text", async (errorType, status) => {
+		const run = await runSlowMode(
+			[() => streamedRefusal([messageStart(), ...textBlock(0, "partial")], errorType), () => successResponse()],
+			() => true,
+			() => ({ delayMs: 0, capacityWait: false }),
+			{ providerRetryWait: async () => {} },
+		);
+		expect(run.failures).toEqual([]);
+		expect(run.usageLimitHeaders).toEqual(["slow"]);
+		expect(run.result).toMatchObject({ stopReason: "error", errorStatus: status });
 	});
 });
