@@ -8594,7 +8594,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					} else if async_pipeline(unit, op.a as usize) {
 						// A background job's stages that the shell forks itself
 						// ([`stage_trap_forks`]) sit at the job's level too.
-						1
+						0
 					} else {
 						stage_level(unit, stage.entry, false, zsh)
 					};
