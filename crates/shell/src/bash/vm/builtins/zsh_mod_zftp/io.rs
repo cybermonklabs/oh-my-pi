@@ -233,6 +233,15 @@ pub struct ZftpLive {
 	write: WriteCall,
 }
 
+impl ZftpLive {
+	/// Holds a timer (the timeout or deadline, or a transfer call's), which
+	/// a snapshot drops.
+	pub(crate) fn has_timer(&self) -> bool {
+		self.timer.is_some()
+			|| matches!(&self.step, Step::Xfer(x) if matches!(x.timer, XferTimer::Armed(_)))
+	}
+}
+
 /// What a [`ZftpLive`] waits for.
 #[derive(Default)]
 enum Step {
@@ -1305,5 +1314,24 @@ mod tests {
 				);
 			},
 		);
+	}
+
+	/// A line read with a timeout holds its timer while it waits, and its
+	/// op says so ([`Live::has_timer`]): a snapshot drops the timer, so the
+	/// restored read must ask again to arm a new one. Control: the same
+	/// read with no timeout (`ZFTP_TMOUT=0`) holds none.
+	#[test]
+	fn a_timed_line_read_holds_a_timer_while_it_waits() {
+		for (timeout, timed) in [(60, true), (0, false)] {
+			let (k, mut store) = kernel();
+			let mut host = host();
+			let mut cx = Cx { host: &mut host, store: &mut store };
+			let (mut vp, _server, _client) = connected();
+			let mut sc = Scratch::default();
+			let op = ZftpOp::Line { fd: FD, timeout };
+			assert!(perform(&k, &mut cx, &mut vp, &mut sc, &op).is_err(), "the line waits");
+			assert!(matches!(sc.live, Live::Zftp(_)), "timeout {timeout}");
+			assert_eq!(sc.live.has_timer(), timed, "timeout {timeout}");
+		}
 	}
 }
