@@ -9379,7 +9379,7 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize, room: usize
 	}
 
 	let bytes = line.as_bytes();
-	let piece = LIST_PIECE.min(room);
+	let piece = LIST_PIECE;
 	// The whole text is at most four bytes for each byte and the `$`: the
 	// buffer never grows past it, nor past the piece.
 	let mut buffer = Vec::with_capacity(piece.min(bytes.len().saturating_mul(4).saturating_add(1)));
@@ -9388,7 +9388,7 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize, room: usize
 	for &byte in bytes {
 		let (escape, len) = list_escape(byte);
 		if max_width > 0 && width + len + 1 > max_width {
-			list_push(output, &mut buffer, piece, b"\\")?;
+			buffer.push(b'\\');
 			output.write_owned_content(&buffer, true)?;
 			buffer.clear();
 			width = 0;
@@ -9396,7 +9396,7 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize, room: usize
 		list_push(output, &mut buffer, piece, &escape[..len])?;
 		width += len;
 	}
-	list_push(output, &mut buffer, piece, b"$")?;
+	buffer.push(b'$');
 	output.write_owned_content(&buffer, true)?;
 	// The text kept stays within the room and a piece, markers counted.
 	crate::held::keep_within(
