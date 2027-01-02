@@ -156,10 +156,10 @@ const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 /**
  * The display transcript the live chat draws of `session`, as the display settings choose it: the
  * collapsed transcript, or the full one with at most `display.historyReplayMessages` stored messages
- * before the collapsed one's start, reaching back further only for a `task` call that started a
- * background job still running in this process. An agent's later turn and an agent revived after a
- * restart run as jobs of the agent's id, which its first call's saved result names too: they show in the
- * jobs HUD, and reach back to no call. Every replay, rebuild and prefix check of the live chat builds it
+ * before the collapsed one's start, and ahead of them each `task` call that started a background job
+ * still running in this process, alone with its result, however far back it lies. An agent's later turn
+ * and an agent revived after a restart run as jobs of the agent's id, which its first call's saved result
+ * names too: they show in the jobs HUD, and draw no call. Every replay, rebuild and prefix check of the live chat builds it
  * the same way, so their prefixes line up. The session keeps the messages of the bounded window whole while
  * they are in it ({@link AgentViewSessionManager.keepDisplayWindowWhole}), so a rebuild after a compaction
  * reads none of them back from its entry store; a change of either setting applies at the next build.

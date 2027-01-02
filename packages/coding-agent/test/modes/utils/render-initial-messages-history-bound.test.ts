@@ -264,7 +264,7 @@ describe("UiHelpers with a bounded transcript window", () => {
 		// Inside the window the card of a later turn still shows that turn's progress.
 		{ name: "a later turn, whole history", limit: 0, job: "of its id", frame: "running", drawn: true },
 	] as const)(
-		"draws the card of a background task call older than the window only for a job the call started ($name)",
+		"draws the card of a background task call older than the window only for a job the call started, and no turn of it ($name)",
 		async ({ limit, job, frame, drawn }) => {
 			await initSettings({ "display.historyReplayMessages": limit });
 			const manager = SessionManager.inMemory();
@@ -322,7 +322,8 @@ describe("UiHelpers with a bounded transcript window", () => {
 			await chat.helpers.renderInitialMessages();
 
 			expect(chat.ctx.pendingTools.has(call)).toBe(drawn);
-			expect(chat.text().includes("START_BACKGROUND_END")).toBe(drawn);
+			// The window does not move back to the call's turn: only the whole history draws its prompt.
+			expect(chat.text().includes("START_BACKGROUND_END")).toBe(limit === 0);
 			expect(chat.text().includes("LATER_TURN_PROGRESS_END")).toBe(drawn && frame === "running");
 		},
 	);
