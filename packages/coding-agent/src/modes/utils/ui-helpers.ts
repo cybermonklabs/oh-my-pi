@@ -160,7 +160,9 @@ const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
  * background job still running in this process. An agent's later turn and an agent revived after a
  * restart run as jobs of the agent's id, which its first call's saved result names too: they show in the
  * jobs HUD, and reach back to no call. Every replay, rebuild and prefix check of the live chat builds it
- * the same way, so their prefixes line up.
+ * the same way, so their prefixes line up. The session keeps the messages of the bounded window whole while
+ * they are in it ({@link AgentViewSessionManager.keepDisplayWindowWhole}), so a rebuild after a compaction
+ * reads none of them back from its entry store; a change of either setting applies at the next build.
  */
 export function liveTranscriptOptions(
 	session: AgentViewSession,
@@ -170,6 +172,7 @@ export function liveTranscriptOptions(
 > {
 	const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
 	const transcriptHistoryMessages = cfgDisplayHistoryReplayMessages.get(settings);
+	session.sessionManager.keepDisplayWindowWhole?.(collapseCompactedHistory ? undefined : transcriptHistoryMessages);
 	if (collapseCompactedHistory || !(transcriptHistoryMessages > 0)) {
 		return { collapseCompactedHistory, transcriptHistoryMessages, includeLiveTranscript: true };
 	}

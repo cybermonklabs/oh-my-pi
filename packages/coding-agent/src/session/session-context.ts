@@ -695,6 +695,17 @@ function boundedTranscriptStart(path: readonly SessionEntry[], anchor: number, l
 }
 
 /**
+ * Where the full display transcript bounded to `historyMessages` stored messages
+ * ({@link BuildSessionContextOptions.transcriptHistoryMessages}) starts on `path`, before a running job reaches it
+ * back ({@link runningJobTurnStart}): the window a chat that shows compacted history inline draws.
+ */
+export function displayWindowStart(path: readonly SessionEntry[], historyMessages: number): number {
+	const compaction = path.findLast((entry): entry is CompactionEntry => entry.type === "compaction") ?? null;
+	const resetBoundaryIdx = path.findLastIndex(entry => entry.type === "reset_boundary");
+	return boundedTranscriptStart(path, collapsedTranscriptStart(path, compaction, resetBoundaryIdx), historyMessages);
+}
+
+/**
  * Where a bounded transcript starting at `from` starts instead so that it draws every `task` call
  * whose background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}): the
  * start of the turn holding the earliest such call before `from`, else `from`. Only a `task` card

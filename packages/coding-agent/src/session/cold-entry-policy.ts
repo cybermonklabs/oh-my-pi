@@ -12,6 +12,7 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { entryUnitsWhole } from "./cold-entries";
 import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesEntriesRead } from "./context-notes";
 import { SESSION_EXIT_CUSTOM_TYPE, TOOL_EXECUTION_START_CUSTOM_TYPE } from "./exit-diagnostics";
 import {
@@ -390,16 +391,95 @@ export interface ColdRules {
 	readonly kept: ReadonlySet<SessionEntry>;
 	/** Index in the path of the oldest compaction a build reads ({@link firstReadCompactionIndex}). */
 	readonly firstReadCompaction: number;
+	/**
+	 * Index in the path from which the messages of the window the chat draws stay whole up to the cut, so a redraw
+	 * reads none of them back ({@link heldWindowStart}); undefined without such a window. It changes only where an
+	 * entry lives: the cut, and so what every context build returns, stays as it is.
+	 */
+	readonly displayFrom?: number;
 }
 
-/** The {@link ColdRules} of the leaf `path` ends at, for `model`. `facts` as in {@link readCompactions}. */
-export function coldRules(path: readonly SessionEntry[], model: Model | undefined, facts?: BranchFacts): ColdRules {
+/**
+ * The largest size whole of an entry the drawn window keeps whole; a larger one is read back. Sizes are UTF-16 units of
+ * an entry's JSON text as memory holds it, or a stored record's bytes where it was never measured whole.
+ */
+export const DISPLAY_WINDOW_MAX_RECORD_BYTES = 64 * 1024;
+/** The size whole the entries the drawn window keeps whole may hold together, counted as the limit above counts it. */
+export const DISPLAY_WINDOW_MAX_BYTES = 16 * 1024 * 1024;
+/**
+ * The entries the drawn window keeps whole at most, as a multiple of the stored messages it draws. The window opens
+ * at the newest turn start past that count; a path with no such start draws from its first entry, and keeps whole
+ * only the newest of them.
+ */
+export const DISPLAY_WINDOW_MESSAGE_FACTOR = 3;
+
+/** Whether `entry` is of a kind the drawn window keeps whole: one a transcript draws from its own fields. */
+function drawnKind(entry: SessionEntry): boolean {
+	return (
+		(entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary") &&
+		!coldKindOf(entry).storedPastCut
+	);
+}
+
+/** Whether `entry`, of a {@link drawnKind}, is small enough for the drawn window to keep whole. */
+function fitsDisplayWindow(entry: SessionEntry): boolean {
+	return entryUnitsWhole(entry, DISPLAY_WINDOW_MAX_RECORD_BYTES) <= DISPLAY_WINDOW_MAX_RECORD_BYTES;
+}
+
+/** Whether `entry`, at `position` before the cut, stays whole for the drawn window of `rules`. */
+function heldByDisplayWindow(rules: ColdRules, entry: SessionEntry, position: number): boolean {
+	if (rules.displayFrom === undefined || position < rules.displayFrom || position >= rules.cut) return false;
+	return drawnKind(entry) && fitsDisplayWindow(entry);
+}
+
+/**
+ * Where the entries kept whole for a drawn window that starts at `from` and draws `historyMessages` stored messages
+ * start: walking back from the cut, at most {@link DISPLAY_WINDOW_MESSAGE_FACTOR} times `historyMessages` entries of a
+ * {@link drawnKind}, holding at most {@link DISPLAY_WINDOW_MAX_BYTES} together. An older one is read back when drawn.
+ */
+function heldWindowStart(path: readonly SessionEntry[], from: number, cut: number, historyMessages: number): number {
+	const start = Math.max(0, from);
+	const most = DISPLAY_WINDOW_MESSAGE_FACTOR * historyMessages;
+	let entries = 0;
+	let units = 0;
+	for (let index = cut - 1; index >= start; index--) {
+		const entry = path[index]!;
+		if (!drawnKind(entry)) continue;
+		if (++entries > most) return index + 1;
+		if (!fitsDisplayWindow(entry)) continue;
+		units += entryUnitsWhole(entry, DISPLAY_WINDOW_MAX_RECORD_BYTES);
+		if (units > DISPLAY_WINDOW_MAX_BYTES) return index + 1;
+	}
+	return start;
+}
+
+/** The window a chat draws of the full transcript: where it starts on the path, and the stored messages it draws. */
+export interface DrawnWindow {
+	readonly from: number;
+	readonly historyMessages: number;
+}
+
+/**
+ * The {@link ColdRules} of the leaf `path` ends at, for `model`. `facts` as in {@link readCompactions}. `drawn`: the
+ * window the chat draws on `path` ({@link ColdRules.displayFrom}), undefined for none.
+ */
+export function coldRules(
+	path: readonly SessionEntry[],
+	model: Model | undefined,
+	facts?: BranchFacts,
+	drawn?: DrawnWindow,
+): ColdRules {
 	const compactions = readCompactions(path, model, facts);
 	const cut = coldCutPathIndex(path, compactions, facts);
+	const displayFrom =
+		drawn !== undefined && drawn.from < cut
+			? heldWindowStart(path, drawn.from, cut, drawn.historyMessages)
+			: undefined;
 	return {
 		cut,
 		kept: cut > 0 ? entriesKeptWholeOnPath(path, compactions, facts) : new Set(),
 		firstReadCompaction: cut > 0 ? firstReadCompactionIndex(path, compactions) : 0,
+		...(displayFrom !== undefined && displayFrom < cut ? { displayFrom } : {}),
 	};
 }
 
@@ -410,7 +490,7 @@ export function coldRules(path: readonly SessionEntry[], model: Model | undefine
 export function belongsColdUnder(rules: ColdRules, entry: SessionEntry, position: number | undefined): boolean {
 	if (coldKindOf(entry).wholeByKind || rules.kept.has(entry)) return false;
 	if (position === undefined) return true;
-	if (position < rules.cut) return true;
+	if (position < rules.cut) return !heldByDisplayWindow(rules, entry, position);
 	return (
 		rules.cut > 0 &&
 		(coldKindOf(entry).storedPastCut || (entry.type === "compaction" && position < rules.firstReadCompaction))
@@ -449,6 +529,12 @@ export function coldBoundaryUnder(
 		if (cut > 0 && (coldKindOf(entry).storedPastCut || (entry.type === "compaction" && index < firstReadCompaction)))
 			continue;
 		whole.add(entry);
+	}
+	if (rules.displayFrom !== undefined) {
+		for (let index = rules.displayFrom; index < cut; index++) {
+			const entry = path[index]!;
+			if (heldByDisplayWindow(rules, entry, index)) whole.add(entry);
+		}
 	}
 	const cold = new Uint8Array(entries.length);
 	for (let index = 0; index < entries.length; index++) {

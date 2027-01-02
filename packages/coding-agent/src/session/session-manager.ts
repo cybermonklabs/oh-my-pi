@@ -62,6 +62,7 @@ import {
 	convertColdEntries,
 	convertToColdEntry,
 	copyColdEntry,
+	forgetEntryUnits,
 	hydrateColdEntry,
 	hydrateKeptEntries,
 	isColdEntry,
@@ -111,6 +112,7 @@ import {
 import {
 	type BuildSessionContextOptions,
 	buildBranchContext,
+	displayWindowStart,
 	isRolloverRequestEntry,
 	type RetainedPromptsSlot,
 	type SessionContext,
@@ -1001,6 +1003,11 @@ function noteEntry(indexes: EntryIndexes, entry: SessionEntry, position: number)
 
 function noteChanged(indexes: EntryIndexes, changed: Iterable<SessionEntry>): void {
 	for (const entry of changed) for (const index of indexes.values()) index.changed?.(entry);
+}
+
+/** What the cut applied under `rules` keeps to compare with the rules a later build finds ({@link ColdRules}). */
+function appliedCutOf(rules: ColdRules): { cut: number; firstReadCompaction: number; displayFrom: number | undefined } {
+	return { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction, displayFrom: rules.displayFrom };
 }
 
 /** `targets`, adding each entry a patch or prune record looks up to `looked`. */
@@ -2451,7 +2458,14 @@ export class SessionManager {
 	 * Where the cut last applied lay on the branch, by a context build or a re-cool that decided every entry: its index
 	 * and that of the oldest compaction a build reads ({@link ColdRules}). Unset until one applies it.
 	 */
-	#appliedCut: { readonly cut: number; readonly firstReadCompaction: number } | undefined;
+	#appliedCut:
+		| { readonly cut: number; readonly firstReadCompaction: number; readonly displayFrom: number | undefined }
+		| undefined;
+	/**
+	 * The stored messages the chat draws before the collapsed transcript's start
+	 * ({@link keepDisplayWindowWhole}); undefined while no chat draws a bounded full transcript.
+	 */
+	#displayWindowMessages: number | undefined;
 	/**
 	 * The entries changes named since the cut was last checked ({@link #coldRulesMoved}). The check drains it; the
 	 * re-cool candidates keep each entry until a re-cool, so a build after every change checks only the new one.
@@ -6328,8 +6342,8 @@ export class SessionManager {
 		if (stale || !this.#coldStoreEnabled) {
 			this.#appliedCut = undefined;
 		} else {
-			const rules = coldRules(this.#index.branchView(), undefined, this.#index.branchFacts());
-			this.#appliedCut = { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction };
+			const rules = this.#coldRulesFor(this.#index.branchView(), undefined, this.#index.branchFacts());
+			this.#appliedCut = appliedCutOf(rules);
 		}
 		this.#uncheckedChanges.clear();
 		this.#recooled = undefined;
@@ -6387,6 +6401,19 @@ export class SessionManager {
 		hydrateKeptEntries(entries, boundary);
 	}
 
+	/** {@link coldRules} for `path`, with the window the chat draws ({@link keepDisplayWindowWhole}). */
+	#coldRulesFor(path: readonly SessionEntry[], model: Model | undefined, facts: BranchFacts): ColdRules {
+		const historyMessages = this.#displayWindowMessages;
+		return coldRules(
+			path,
+			model,
+			facts,
+			historyMessages === undefined
+				? undefined
+				: { from: displayWindowStart(path, historyMessages), historyMessages },
+		);
+	}
+
 	/**
 	 * The boundary to apply before the next context build, with the rules it was
 	 * found by, or undefined when the last one still holds. A trigger (load,
@@ -6410,7 +6437,7 @@ export class SessionManager {
 		this.#takeHydrated();
 		if (!this.#coldCutStale && this.#uncheckedChanges.size === 0) return undefined;
 		const path = this.#index.branchView();
-		const rules = coldRules(path, this.#coldCutModel, this.#index.branchFacts());
+		const rules = this.#coldRulesFor(path, this.#coldCutModel, this.#index.branchFacts());
 		if (!this.#coldCutStale) {
 			if (!this.#coldRulesMoved(path, rules)) return undefined;
 			this.#coldCutStale = true;
@@ -6427,7 +6454,13 @@ export class SessionManager {
 	#coldRulesMoved(path: readonly SessionEntry[], rules: ColdRules): boolean {
 		try {
 			const applied = this.#appliedCut;
-			if (applied?.cut !== rules.cut || applied.firstReadCompaction !== rules.firstReadCompaction) return true;
+			if (
+				applied?.cut !== rules.cut ||
+				applied.firstReadCompaction !== rules.firstReadCompaction ||
+				applied.displayFrom !== rules.displayFrom
+			) {
+				return true;
+			}
 			for (const entry of rules.kept) if (isColdEntry(entry)) return true;
 			const positions = this.#index.branchFacts().positions;
 			for (const entry of this.#uncheckedChanges) {
@@ -6507,6 +6540,8 @@ export class SessionManager {
 		// (the next context build). A model change moves it at the first build
 		// for the new model, which adopts that model.
 		if (entry.type === "compaction") this.#coldCutStale = true;
+		// A `/clear` moves the start of the window a chat draws, which the cold rules keep whole.
+		if (entry.type === "reset_boundary" && this.#displayWindowMessages !== undefined) this.#coldCutStale = true;
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -11735,6 +11770,7 @@ export class SessionManager {
 	 */
 	#noteChanged(changed: Iterable<SessionEntry>): void {
 		for (const entry of changed) {
+			forgetEntryUnits(entry);
 			this.#recoolCandidates.add(entry);
 			this.#uncheckedChanges.add(entry);
 			for (const index of this.#entryIndexes.values()) index.changed?.(entry);
@@ -11748,6 +11784,7 @@ export class SessionManager {
 
 	/** Any field of `changed` may have changed; of any entry when none is named. */
 	#noteBodyChanged(changed?: Iterable<SessionEntry>): void {
+		if (changed === undefined) forgetEntryUnits();
 		this.#bodyRevision++;
 		this.#entryChanges.noteEdited(changed);
 	}
@@ -12203,6 +12240,22 @@ export class SessionManager {
 	}
 
 	/**
+	 * Keep whole the messages of the window a chat draws of the full transcript, from the window's start
+	 * ({@link displayWindowStart}, `historyMessages` stored messages before the collapsed transcript's start) to the
+	 * cut: each whose size whole fits `DISPLAY_WINDOW_MAX_RECORD_BYTES`, the newest first, at most
+	 * `DISPLAY_WINDOW_MESSAGE_FACTOR` times `historyMessages` of them and `DISPLAY_WINDOW_MAX_BYTES` together, so a
+	 * redraw after a compaction reads none back from the store. One that leaves the window goes back to the store at
+	 * the next full re-cool; undefined keeps none. Only where entries live changes: what a context build returns stays
+	 * as it is. The next context build applies a changed value, as it applies a compaction, a `/clear` or a branch move.
+	 */
+	keepDisplayWindowWhole(historyMessages: number | undefined): void {
+		const limit = historyMessages !== undefined && historyMessages > 0 ? historyMessages : undefined;
+		if (limit === this.#displayWindowMessages) return;
+		this.#displayWindowMessages = limit;
+		this.#coldCutStale = true;
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path. For a
 	 * request-only replay policy, pass `measureOnly: true` to leave the agent's
@@ -12235,7 +12288,7 @@ export class SessionManager {
 			// the next build applies it again instead of reading the entries it
 			// keeps through their accessors.
 			this.#coldCutStale = false;
-			this.#appliedCut = { cut: stale.rules.cut, firstReadCompaction: stale.rules.firstReadCompaction };
+			this.#appliedCut = appliedCutOf(stale.rules);
 			this.#uncheckedChanges.clear();
 			if (this.#coldStoreTakesRecords()) {
 				// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
@@ -12465,7 +12518,7 @@ export class SessionManager {
 		const entries = this.#entries;
 		const path = this.#index.branchView();
 		const facts = this.#index.branchFacts();
-		const rules = coldRules(path, this.#coldCutModel, facts);
+		const rules = this.#coldRulesFor(path, this.#coldCutModel, facts);
 		if (!this.#coldCutStale && this.#uncheckedChanges.size > 0 && this.#coldRulesMoved(path, rules)) {
 			this.#coldCutStale = true;
 		}
@@ -12499,7 +12552,7 @@ export class SessionManager {
 		const failures = this.#coldStore?.recordFailures ?? 0;
 		this.#recoolCandidates.clear();
 		this.#applyColdBoundary(coldBoundaryUnder(entries, path, rules), "convert");
-		this.#appliedCut = { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction };
+		this.#appliedCut = appliedCutOf(rules);
 		this.#uncheckedChanges.clear();
 		this.#recooled =
 			(this.#coldStore?.recordFailures ?? 0) === failures
