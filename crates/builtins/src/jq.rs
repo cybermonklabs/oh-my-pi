@@ -2051,7 +2051,7 @@ mod read {
 			let mut strings = HashSet::new();
 			parts.retain(|part| {
 				let first = match &part.of {
-					Of::Bytes(b) => strings.insert((b.as_ptr() as usize, b.len())),
+					Of::Bytes(b) => strings.insert((b.as_ptr() as usize, b.len())) || true,
 					_ => true,
 				};
 				if !first {
