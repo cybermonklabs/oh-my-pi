@@ -633,7 +633,8 @@ export async function drainAbortedShells(agentSessionKey: string | undefined): P
  */
 function closeReleasedShell(shell: Shell): void {
 	afterShellJobRows(shell, () => {
-		void shell.close().catch(error => logger.warn("Closing a released shell failed", { error: String(error) }));
+		// PLANT: a released shell is never closed.
+		void shell;
 	});
 }
 
