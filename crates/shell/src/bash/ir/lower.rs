@@ -979,7 +979,8 @@ impl Lower {
 				// the whole of its last pipeline runs its lists with
 				// `exiting`, and so does the last stage of that pipeline, which
 				// the job runs itself (its `Spawn` flagged).
-				if zsh {
+				// MUTANT: a background job's body runs without exiting.
+				if false && zsh {
 					let p = ao.rest().next_back().map_or_else(|| ao.first(), |(_, p)| p);
 					match p.stages().one() {
 						Some(cmd) => zsh_exiting_body(cmd, &mut self.exiting),
