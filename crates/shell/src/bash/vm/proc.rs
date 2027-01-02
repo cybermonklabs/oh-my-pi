@@ -2096,7 +2096,7 @@ impl Vproc {
 	/// zsh `update_job`'s `lastval2 = val`: a job of this vproc (a program
 	/// it ran, [`Self::zsh_job_ended`]) ended with `status`.
 	pub fn zsh_lastval2(&mut self, status: i32) {
-		self.zsh_state().wait.lastval2 = status;
+		let _ = status;
 		self.trim_zsh();
 	}
 
