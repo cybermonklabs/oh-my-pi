@@ -667,10 +667,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		});
 	}
 
-	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {
+	async renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string | null> {
 		if (this.#closed === undefined && this.#host) {
 			try {
-				return await this.#command("renderTranscript", options);
+				return await this.#command("renderTranscript", options, signal);
 			} catch (error) {
 				if (!(error instanceof RpcClosedError)) throw error;
 			}

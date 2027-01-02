@@ -114,6 +114,7 @@ import {
 import {
 	type BuildSessionContextOptions,
 	buildBranchContext,
+	buildBranchContextWork,
 	displayWindowStart,
 	isRolloverRequestEntry,
 	type RetainedPromptsSlot,
@@ -128,6 +129,8 @@ import {
 	SHAKE_DELTA_TYPE,
 	type ShakeDelta,
 } from "./shake-delta";
+import { transcriptTailWork } from "./transcript-tail";
+import type { TranscriptViewOptions } from "./transcript-view";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
@@ -12696,7 +12699,58 @@ export class SessionManager {
 			// The entries the cut keeps, made whole just now: no write made them whole.
 			this.#coldStore?.takeHydrated(this.#owns);
 		}
-		const buildOptions = {
+		const buildOptions = this.#contextBuildOptions(options);
+		// A frame resolver can append to the live branch while the context is built.
+		const branch = options?.transcript
+			? this.getBranch()
+			: [...this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut)];
+		const context = buildBranchContext(branch, buildOptions);
+		// Applied: a hydration or a build that throws leaves the cut stale, so
+		// the next build applies it again instead of reading the entries it
+		// keeps through their accessors.
+		if (stale) this.#markColdCutApplied(stale);
+		return context;
+	}
+
+	/**
+	 * {@link buildSessionContext} with `{ transcript: true }` as work run in slices (`utils/sliced-work.ts`), for a
+	 * reader of the whole display transcript that must leave the event loop its turns. A stale cut is applied in full
+	 * before the first slice, so no build that runs between the slices applies it again; then the build walks the branch
+	 * as it was when the work started. Entries are read as the walk reaches them: the caller checks between slices that
+	 * none on that branch changed in place ({@link changeCount}, {@link firstChangedSince}).
+	 */
+	*transcriptContextWork(options?: Omit<SessionContextBuildOptions, "transcript">): Generator<void, SessionContext> {
+		const transcriptOptions: SessionContextBuildOptions = { ...options, transcript: true };
+		this.#takeStaleTranscriptCut(transcriptOptions);
+		const buildOptions = this.#contextBuildOptions(transcriptOptions);
+		return yield* buildBranchContextWork(this.getBranch(), buildOptions);
+	}
+
+	/**
+	 * A read of the display transcript's turns `view.turns`, built back from the branch's leaf (`transcript-tail.ts`)
+	 * as work run in slices, with what {@link transcriptContextWork} would read of the whole transcript before it: its
+	 * text, or `undefined` where only that whole build gives it. The stale cut is applied first, as there.
+	 */
+	*transcriptTailWork(
+		options: Omit<SessionContextBuildOptions, "transcript"> | undefined,
+		view: TranscriptViewOptions,
+	): Generator<void, string | undefined> {
+		const transcriptOptions: SessionContextBuildOptions = { ...options, transcript: true };
+		this.#takeStaleTranscriptCut(transcriptOptions);
+		return yield* transcriptTailWork(this.getBranch(), this.#contextBuildOptions(transcriptOptions), view);
+	}
+
+	/** Apply a stale cut in full before a display transcript's sliced work starts, so no build between its slices does. */
+	#takeStaleTranscriptCut(options: SessionContextBuildOptions): void {
+		const stale = this.#staleColdBoundary(options);
+		if (!stale) return;
+		this.#applyColdBoundary(stale.boundary, "hydrate");
+		this.#coldStore?.takeHydrated(this.#owns);
+		this.#markColdCutApplied(stale);
+	}
+
+	#contextBuildOptions(options: SessionContextBuildOptions | undefined) {
+		return {
 			resolveFrameData: (data: string) => this.resolveFrameData(data),
 			journal: this.#journal,
 			retainedPrompts: this.retainedPrompts,
@@ -12704,31 +12758,24 @@ export class SessionManager {
 			diagnosticTranscript:
 				options?.diagnosticTranscript || (options?.transcript && isToolArchive(this.#sessionFile)),
 		};
-		// A frame resolver can append to the live branch while the context is built.
-		const branch = options?.transcript
-			? this.getBranch()
-			: [...this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut)];
-		const context = buildBranchContext(branch, buildOptions);
-		if (stale) {
-			// Applied: a hydration or a build that throws leaves the cut stale, so
-			// the next build applies it again instead of reading the entries it
-			// keeps through their accessors.
-			this.#coldCutStale = false;
-			this.#appliedCut = appliedCutOf(stale.rules);
-			this.#uncheckedChanges.clear();
-			if (this.#coldStoreTakesRecords()) {
-				// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
-				const entries = this.#entries;
-				const failed: SessionEntry[] = [];
-				for (let index = 0; index < entries.length; index++) {
-					if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
-				}
-				this.#recoolCandidates.clear();
-				for (const entry of failed) this.#recoolCandidates.add(entry);
-				this.#recooled = { entries, length: entries.length, kept: stale.rules.kept };
+	}
+
+	/** Record the cut `stale` as applied, and take the entries it leaves behind cold again. */
+	#markColdCutApplied(stale: { boundary: ColdBoundary; rules: ColdRules }): void {
+		this.#coldCutStale = false;
+		this.#appliedCut = appliedCutOf(stale.rules);
+		this.#uncheckedChanges.clear();
+		if (this.#coldStoreTakesRecords()) {
+			// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
+			const entries = this.#entries;
+			const failed: SessionEntry[] = [];
+			for (let index = 0; index < entries.length; index++) {
+				if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
 			}
+			this.#recoolCandidates.clear();
+			for (const entry of failed) this.#recoolCandidates.add(entry);
+			this.#recooled = { entries, length: entries.length, kept: stale.rules.kept };
 		}
-		return context;
 	}
 
 	/**
