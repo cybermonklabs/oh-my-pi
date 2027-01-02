@@ -367,7 +367,7 @@ fn start_held(ctx: &mut Ctx<'_, '_>, sig: Signal, status: i32) -> R {
 /// signal's trap: that freed the program the held signals caught
 /// ([`Ctx::held_freed`]).
 fn resume_traps(ctx: &mut Ctx<'_, '_>, rest: &[BString], sig: Option<Signal>) -> R {
-	let (status, left) = ctx.carried;
+	let (status, left) = (ctx.vp.status, ctx.carried.1);
 	// One trap per operand naming the shell. Limit: zsh 5.9 holds them in a
 	// 128-slot signal queue that wraps without a check (signals.c 626-641),
 	// so past 127 operands it runs N mod 128 traps and crashes at 0.
