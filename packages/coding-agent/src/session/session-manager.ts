@@ -3113,6 +3113,8 @@ export class SessionManager {
 	 * queues that rewrite ({@link #owesLeaseFenceRewrite}).
 	 */
 	#rewriteRequired = false;
+	/** A rewrite was owed under a PostgreSQL lease fence timeout since the failure latched: close retries it. */
+	#leaseFenceRewriteOwed = false;
 	/** What the session file durably holds; appends extend it and anything else republishes. */
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
@@ -3671,6 +3673,7 @@ export class SessionManager {
 	 */
 	#clearDiskError(outcome?: "stored"): void {
 		this.#diskFailure = undefined;
+		this.#leaseFenceRewriteOwed = false;
 		this.#diskFailureLogged = false;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
@@ -3864,6 +3867,7 @@ export class SessionManager {
 			if (this.#notedLockTimeouts.has(error)) return error;
 			this.#notedLockTimeouts.add(error);
 		}
+		const owedLeaseFenceRewrite = this.#owesLeaseFenceRewrite();
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
 		// write whose lines changed between the store's two passes counts as
@@ -3873,6 +3877,7 @@ export class SessionManager {
 		// before. A held transcript leaves it in #sendHeld.
 		if (isSessionStoreOutage(error) || error instanceof SessionBodyLinesChangedError) this.#joinStoreQueue();
 		else if (!this.#heldBasis) this.#leaveStoreQueue();
+		if (owedLeaseFenceRewrite || this.#owesLeaseFenceRewrite()) this.#leaseFenceRewriteOwed = true;
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedBlobs(this.#blobs);
@@ -3915,7 +3920,7 @@ export class SessionManager {
 				this.#heldBasis ||
 				path.resolve(error.path) !== path.resolve(file) ||
 				!this.#shouldHaveSessionFile() ||
-				this.#holdsEveryEntry()
+				(this.#holdsEveryEntry() && !this.#owesLeaseFenceRewrite())
 			)
 				return false;
 			this.#storage.boundLeaseWait?.(file, retryUntil);
@@ -6277,6 +6282,7 @@ export class SessionManager {
 			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
 		) {
 			this.#rewriteRequired = false;
+			this.#leaseFenceRewriteOwed = false;
 			this.#sealSupersededRewrite = false;
 			// The body edit has landed even if appends that raced it still need confirmation.
 			if (allEntries) this.#clearDiskError("stored");
@@ -11200,18 +11206,23 @@ export class SessionManager {
 
 	/**
 	 * Write the entries storage is missing, then close the append writer.
-	 * Rejects while entries or a seal-superseded indexed rewrite remain unproven
-	 * durable. While a {@link dropSession} deletes the current file, this waits
+	 * Rejects while entries, a seal-superseded indexed rewrite, or an edit of
+	 * stored entries that a PostgreSQL lease fence timeout refused remain
+	 * unproven durable.
+	 * While a {@link dropSession} deletes the current file, this waits
 	 * for the delete to settle first. A send of this session that the store's
 	 * queue already started settles before the close writes anything, and
 	 * while the close runs no landed write starts another (see
 	 * {@link #storeAccepted}). A close that rejects while the store refuses
-	 * this session's writes keeps the transcript (see {@link #hold}). A close
+	 * this session's writes keeps the transcript (see {@link #hold}); a later
+	 * close makes the held send ({@link #sendHeld}) and rejects while the
+	 * transcript stays held or another writer changed the file. A close
 	 * that cannot read a file another writer changed ({@link #unreadFile})
 	 * leaves it and goes on in a sibling, or stops under
 	 * `OMP_SESSION_EXCLUSIVE=1` ({@link #moveOffSessionFile}). A close
 	 * that lands takes this session out of that store's queue of refused
-	 * sessions, so a content change it still owes is dropped, then sends the
+	 * sessions, so a content change it still owes, other than one a lease
+	 * fence timeout refused, is dropped, then sends the
 	 * sessions the same store refused and waits for those sends (see
 	 * {@link #sendRefusedSessions}). Waits until the store has no write queued
 	 * for this session or for a file this manager left
@@ -11260,6 +11271,7 @@ export class SessionManager {
 				// refusal itself was admitted (see #noteDiskFailure). A session that
 				// stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more, so it holds nothing.
 				if (
+					!this.#heldBasis &&
 					(this.#waitsForStore() || (error instanceof SessionWriteConflictError && this.#keepsStored())) &&
 					this.#sessionFile &&
 					!this.#entriesReleased &&
@@ -11843,6 +11855,11 @@ export class SessionManager {
 			await this.#rejectIfStopLeftEntriesUnsaved();
 			return;
 		}
+		if (this.#heldBasis) {
+			await this.#sendOnce();
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		// Failures below are reported through the latch; whether they cost an
 		// entry is decided once everything has settled, as in flush(). A prior
 		// `flushSync` can self-conflict with this manager's own unconfirmed
@@ -11916,7 +11933,13 @@ export class SessionManager {
 			// #noteDiskFailure).
 			this.#parentLeaseRefusedFile !== this.#sessionFile &&
 			!refused() &&
-			(this.#hasUnsavedEntries() || this.#sealSupersededRewrite || this.#closeOwesPublish)
+			(this.#hasUnsavedEntries() ||
+				this.#sealSupersededRewrite ||
+				this.#closeOwesPublish ||
+				(this.#storage.defersSyncPublish &&
+					this.#leaseFenceRewriteOwed &&
+					this.#rewriteRequired &&
+					this.#diskFailure !== undefined))
 		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
 			// no-op, so any failure there is a genuine external conflict or a
@@ -11943,7 +11966,10 @@ export class SessionManager {
 		if (
 			this.#diskFailure &&
 			!this.#exclusiveStop &&
-			(this.#entriesReleased || !this.#allEntriesHandedToStorage() || this.#sealSupersededRewrite)
+			(this.#entriesReleased ||
+				!this.#allEntriesHandedToStorage() ||
+				this.#sealSupersededRewrite ||
+				(this.#storage.defersSyncPublish && this.#leaseFenceRewriteOwed && this.#rewriteRequired))
 		) {
 			throw this.#diskFailure;
 		}
@@ -13374,7 +13400,8 @@ export class SessionManager {
 	 * Rewrite the whole session file after in-place entry updates that have no
 	 * append-only record. Costs the full transcript in bytes; use sparingly. It
 	 * persists content changes only; re-parenting entries in place is not
-	 * supported. After a PostgreSQL lease fence timeout, the next append or a
+	 * supported. After a PostgreSQL lease fence timeout, the idle retries
+	 * ({@link #sendBehindLock}), the next append, the session's close, or a
 	 * successful write by another session on the same store retries the
 	 * rewrite. It rejects with the store's refusal; the in-memory edit stays
 	 * and is retried as above. After other failures appends stay incremental,

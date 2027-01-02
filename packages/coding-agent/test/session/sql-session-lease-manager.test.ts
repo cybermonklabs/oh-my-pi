@@ -30,6 +30,7 @@ import {
 	defaultSessionStorage,
 	isSessionStoreOutage,
 	type SessionClaimOptions,
+	SessionLeaseFenceTimeoutError,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -1652,14 +1653,97 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		}
 	}, 40_000);
 
+	for (const olderClientEdits of [false, true]) {
+		const outcome = olderClientEdits
+			? "preserves another writer's same-length edit"
+			: "saves the edit and releases the lease";
+		it(`on repeated close after a lease timeout, ${outcome}`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const file = sessionFile(db);
+			const original = "original user turn";
+			const pending = "whole-transcript edit waiting for close";
+			const storage = await db.open({ lease: SHORT });
+			await storage.writeText(file, transcript(ID, original));
+			await storage.drain();
+			const { manager } = await resume(storage, file);
+			try {
+				manager.appendMessage(userTurn("confirmed before the lease row was locked"));
+				await manager.flush();
+				const before = await db.row(file);
+				if (!before) throw new Error("Expected the stored transcript");
+				const turn = manager.getEntries().find(entry => entry.id === "m1");
+				if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the original turn");
+				(turn.message as UserMessage).content = pending;
+				const unlock = await db.lockLeaseRow(ID);
+				try {
+					const refusal = await manager.rewriteEntries().catch((error: unknown) => error);
+					expect(refusal).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+					manager.seal();
+					await expect(manager.close()).rejects.toThrow();
+					expect(manager.holdsTranscript()).toBe(true);
+					expect(await db.row(file)).toEqual(before);
+				} finally {
+					await unlock();
+				}
+
+				if (olderClientEdits) {
+					const older = await db.open({ claims: false });
+					const external = "external user turn";
+					await older.writeText(file, before.content.replace(original, external));
+					await older.drain();
+					const changed = await db.row(file);
+					expect(changed?.content).toContain(external);
+					expect(changed?.byteLen).toBe(before.byteLen);
+					const error = await manager.close().catch((error: unknown) => error);
+					expect({
+						rejected: error instanceof Error,
+						preserved: Bun.deepEquals(await db.row(file), changed),
+					}).toEqual({
+						rejected: true,
+						preserved: true,
+					});
+					expect(await db.leases(ID)).toEqual([]);
+				} else {
+					await manager.close();
+					expect((await db.row(file))?.content.split(pending)).toHaveLength(2);
+					const leases = await db.leases(ID);
+					await using next = await LeaseProcess.start(
+						{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+						db.dir.join("repeated-close-next-holder"),
+					);
+					const claim = await next.run({ op: "claim", sessionId: ID, path: file });
+					expect({ held: manager.holdsTranscript(), leases: leases.length, claimed: claim.held }).toEqual({
+						held: false,
+						leases: 0,
+						claimed: true,
+					});
+				}
+			} finally {
+				manager.releaseRetainedEntries();
+				await manager.close().catch(() => undefined);
+			}
+		}, 30_000);
+	}
+
 	const writeCases = [
 		{ write: "append", trigger: "flush", recovery: "" },
 		{ write: "whole rewrite", trigger: "peer write", recovery: " and recovers when another session saves" },
 		{ write: "whole rewrite", trigger: "next append", recovery: " and recovers on its next ordinary append" },
+		{ write: "whole rewrite", trigger: "close", recovery: " and saves the edit on close after unlock" },
+		{
+			write: "whole rewrite",
+			trigger: "disconnected retry",
+			recovery: " and saves the edit on close after the idle retry disconnects",
+		},
+		{
+			write: "whole rewrite",
+			trigger: "refused close",
+			recovery: " and reports the unsaved edit if close is still blocked",
+		},
 	] as const;
 	for (const missingHolder of [true, false]) {
 		for (const { write, trigger, recovery } of writeCases) {
-			if (missingHolder && trigger === "next append") continue;
+			if (missingHolder && trigger !== "flush" && trigger !== "peer write") continue;
 			const scenario = missingHolder ? "forks on a missing holder" : "keeps the session through a lock timeout";
 			it(`${write} ${scenario}${missingHolder ? "" : recovery}`, async () => {
 				await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
@@ -1669,9 +1753,11 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				const kept = "turn saved before the lease check";
 				const fences: Array<{ form: "opening" | "standalone"; error: unknown }> = [];
 				let holder: string | undefined;
+				const disconnectRetry = Promise.withResolvers<void>();
+				let disconnectOnFence = false;
 				const storage = await db.open({
-					// A refused append's flush waits one lease expiry for the lock.
-					lease: write === "append" && !missingHolder ? SHORT : STILL,
+					// A refused append's flush, and a close behind the lock, wait one lease expiry for it.
+					lease: (write === "append" || trigger === "refused close") && !missingHolder ? SHORT : STILL,
 					// Observe the server's answer before storage can translate it into a lease loss.
 					wrap: client => ({
 						options: client.options,
@@ -1689,6 +1775,12 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 									(values?.includes(holder) || query.includes(`'${holder}'`));
 								const form = query.startsWith("BEGIN ") ? "opening" : "standalone";
 								try {
+									if (checksHolder && disconnectOnFence) {
+										disconnectOnFence = false;
+										await disconnectRetry.promise;
+										await connection.unsafe("SELECT pg_terminate_backend(pg_backend_pid())");
+										throw new Error("Expected PostgreSQL to disconnect the retry");
+									}
 									const result = await connection.unsafe(query, values);
 									if (checksHolder) fences.push({ form, error: undefined });
 									return result;
@@ -1761,6 +1853,12 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 							notices,
 							paths: await db.paths(),
 						}).toEqual({ id: ID, file, notices: [], paths: [file] });
+						if (trigger === "refused close") {
+							manager.seal();
+							await expect(manager.close()).rejects.toThrow();
+							expect(await db.row(file)).toEqual(before);
+							return;
+						}
 					} finally {
 						await unlock?.();
 					}
@@ -1771,6 +1869,19 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 					let atomicPaths: string[] = [];
 					if (trigger === "flush") {
 						await manager.flush();
+					} else if (trigger === "close") {
+						manager.seal();
+						await manager.close();
+					} else if (trigger === "disconnected retry") {
+						disconnectOnFence = true;
+						await until(() => !disconnectOnFence, 6_000, { what: "the idle rewrite to reach the lease fence" });
+						manager.seal();
+						const closing = manager.close();
+						disconnectRetry.resolve();
+						await closing;
+						const retryError = fences.shift()?.error;
+						expect(isSessionStoreOutage(retryError)).toBe(true);
+						expect(retryError).not.toBeInstanceOf(SessionLeaseFenceTimeoutError);
 					} else if (trigger === "next append") {
 						const atomic = spyOn(storage, "writeLinesAtomic");
 						try {
@@ -1819,6 +1930,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 						paths: await db.paths(),
 					}).toEqual({ id: ID, file, notices: [], paths: expectedPaths.sort() });
 				} finally {
+					disconnectRetry.resolve();
 					await manager.close().catch(() => undefined);
 				}
 			}, 30_000);
@@ -1986,7 +2098,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 			paths: await db.paths(),
 			row: await db.row(file),
 			edited: closed?.content.includes(pending),
-		}).toEqual({ paths: [file, otherFile].sort(), row: closed, edited: false });
+		}).toEqual({ paths: [file, otherFile].sort(), row: closed, edited: true });
 	}, 30_000);
 
 	// If this regresses, a session left while its queued rewrite waits on a conflict recovery has that recovery
