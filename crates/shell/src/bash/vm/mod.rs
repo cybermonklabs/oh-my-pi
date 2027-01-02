@@ -1943,7 +1943,7 @@ impl Kernel {
 		let (interactive, prompt) = self.interactivity(cx.store, vp);
 		let shell_name = self.diag_name(cx.store, vp);
 		let input = match innermost {
-			Some((_, ScriptKind::Source)) => callstack::source_file(vp).cloned().unwrap_or_default(),
+			Some((_, ScriptKind::Source)) => BString::from("-c"),
 			Some((_, ScriptKind::Trap { key, .. })) => BString::from(trap_input_name(key)),
 			Some((i, ScriptKind::Eval)) if exec::comsub_text(vp, i) => {
 				BString::from("command substitution")
