@@ -131,11 +131,11 @@ function opensAppend(sql: string): boolean {
 }
 
 /**
- * Whether `sql` is a write's lease check as one simple query: the session's shared advisory lock, then the read that
- * decides it, with the session id and the holder written in.
+ * Whether `sql` is a write's lease check as one simple query: the session's advisory lock (shared for a claimed
+ * session, exclusive for any other), then the read that decides it, with the session id and the holder written in.
  */
 function isFenceText(sql: string): boolean {
-	return sql.startsWith("SELECT pg_catalog.pg_advisory_xact_lock_shared(") && sql.includes("; SELECT holder FROM ");
+	return /^SELECT pg_catalog\.pg_advisory_xact_lock(?:_shared)?\(/.test(sql) && sql.includes("; SELECT holder FROM ");
 }
 
 /** The table a relation argument names, from its qualified spelling `"public".<name>`. */
