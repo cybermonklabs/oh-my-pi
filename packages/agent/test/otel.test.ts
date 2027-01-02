@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import {
+	type AgentTelemetryConfig,
 	type ChatUsageEvent,
 	type CostEstimatorContext,
 	classifyGatewayResponseCacheStatus,
@@ -17,10 +18,13 @@ import {
 	instrumentedCompleteSimple,
 	OpenAIAttr,
 	OmpGenAIAttr,
+	OmpSessionAttr,
 	SemconvAttr,
+	startInvokeAgentSpan,
 	recordHandoff,
 	recordJudgmentTelemetry,
 	recordManualChatTelemetry,
+	recordSessionOpen,
 	resolveTelemetry,
 	type TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core/telemetry";
@@ -40,7 +44,7 @@ import {
 	type MockResponse,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { context, SpanStatusCode, trace } from "@opentelemetry/api";
+import { context, SpanStatusCode, type Tracer, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createUserMessage } from "./helpers";
@@ -951,5 +955,83 @@ describe("omp.gen_ai.gateway.* span attributes", () => {
 		for (const header in responseHeaders) expect(chat?.attributes[header]).toBeUndefined();
 		// ChatUsageEvent.headers still forwards the full captured map unchanged.
 		expect(events[0]?.headers).toEqual(responseHeaders);
+	});
+});
+
+describe("recordSessionOpen", () => {
+	it("sends one create_agent span per telemetry config and conversation id, whichever caller sends it first", () => {
+		const config: AgentTelemetryConfig = { agent: { id: "0-Probe", name: "task" } };
+		// Two places a session can first open (its transcript, its AgentSession) both report it.
+		recordSessionOpen(resolveTelemetry(config, "session-a"));
+		recordSessionOpen(resolveTelemetry(config, "session-a"));
+		recordSessionOpen(resolveTelemetry(config, "session-b"));
+		// A different config object (a cold revive, or a new process) reports its own open.
+		recordSessionOpen(resolveTelemetry({ ...config }, "session-a"));
+		recordSessionOpen(undefined);
+
+		const opened = exporter.getFinishedSpans().map(span => ({
+			name: span.name,
+			operation: span.attributes[GenAIAttr.OperationName],
+			conversationId: span.attributes[GenAIAttr.ConversationId],
+		}));
+		expect(opened).toEqual([
+			{ name: "create_agent task", operation: GenAIOperation.CreateAgent, conversationId: "session-a" },
+			{ name: "create_agent task", operation: GenAIOperation.CreateAgent, conversationId: "session-b" },
+			{ name: "create_agent task", operation: GenAIOperation.CreateAgent, conversationId: "session-a" },
+		]);
+	});
+
+	it("carries the same session.id as the session's other spans, and gives onSpanEnd the same context", () => {
+		// An SDK host that sets a trace-wide session: the open span must not list under another session.
+		const ended: Array<Pick<TelemetryHookContext, "kind" | "sessionId" | "rootSessionId" | "userId">> = [];
+		const config: AgentTelemetryConfig = {
+			agent: { id: "0-Probe", name: "task" },
+			sessionId: "host-session",
+			userId: "user-1",
+			attributes: { [OmpSessionAttr.Root]: "root-session" },
+			onSpanEnd: ({ kind, sessionId, rootSessionId, userId }) =>
+				ended.push({ kind, sessionId, rootSessionId, userId }),
+		};
+		const telemetry = resolveTelemetry(config, "probe-session");
+		recordSessionOpen(telemetry);
+		const loopSpan = startInvokeAgentSpan(
+			telemetry,
+			createMockModel({ id: "mock-model", provider: "mock-provider" }),
+		);
+		loopSpan?.end();
+
+		const bySession = exporter.getFinishedSpans().map(span => [span.name, span.attributes[SemconvAttr.SessionId]]);
+		expect(bySession).toEqual([
+			["create_agent task", "host-session"],
+			["invoke_agent task", "host-session"],
+		]);
+		expect(ended).toEqual([
+			{ kind: "create_agent", sessionId: "host-session", rootSessionId: "root-session", userId: "user-1" },
+		]);
+	});
+
+	it("a tracer that throws is reported as a warning, not raised, and the id is sent on the next call", () => {
+		const working = provider.getTracer("session-open-flaky");
+		let calls = 0;
+		// Only startSpan is reached by recordSessionOpen; the first call fails as a closed remote channel does.
+		const flaky = {
+			startSpan: (...args: Parameters<Tracer["startSpan"]>) => {
+				calls += 1;
+				if (calls === 1) throw new Error("channel closed");
+				return working.startSpan(...args);
+			},
+		} as unknown as Tracer;
+		const warnings: string[] = [];
+		const config: AgentTelemetryConfig = {
+			tracer: flaky,
+			onTelemetryWarning: warning => warnings.push(warning.code),
+		};
+
+		recordSessionOpen(resolveTelemetry(config, "session-c"));
+		expect(warnings).toEqual(["session_open_span_failed"]);
+		expect(exporter.getFinishedSpans()).toEqual([]);
+
+		recordSessionOpen(resolveTelemetry(config, "session-c"));
+		expect(exporter.getFinishedSpans().map(span => span.attributes[GenAIAttr.ConversationId])).toEqual(["session-c"]);
 	});
 });

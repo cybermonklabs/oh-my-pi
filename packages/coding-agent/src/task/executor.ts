@@ -13,7 +13,9 @@ import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } fr
 import {
 	AgentBusyError,
 	extractIntent,
+	OmpSessionAttr,
 	recordHandoff,
+	recordSessionOpen,
 	resolveTelemetry,
 	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
@@ -6265,7 +6267,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// child loop's spans nest under the parent's active execute_tool span
 			// (OTEL context propagation handles parent linkage automatically),
 			// carry the subagent's own agent identity, and use the subagent's
-			// own session id for `gen_ai.conversation.id`.
+			// own session id for `gen_ai.conversation.id` and `session.id`.
 			const subagentAgentIdentity: AgentIdentity | undefined = options.parentTelemetry
 				? {
 						id,
@@ -6273,18 +6275,37 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						description: agent.description,
 					}
 				: undefined;
+			// The tree's root session: a nested spawn's parent already carries it; a first-level
+			// spawn takes the parent's live session (the host sets it), else the root's.
+			const parentRootSession = options.parentTelemetry?.attributes?.[OmpSessionAttr.Root];
+			const rootSession =
+				typeof parentRootSession === "string"
+					? parentRootSession
+					: telemetrySessionId(options.parentTelemetry, options.rootSessionId);
 			const subagentTelemetry: AgentTelemetryConfig | undefined =
 				options.parentTelemetry && subagentAgentIdentity
 					? {
 							...options.parentTelemetry,
 							agent: subagentAgentIdentity,
-							// Clear parent's conversationId; the child loop falls back to
-							// its own AgentLoopConfig.sessionId. The trace-wide session
-							// stays the parent's live session (the host sets it), else the root's.
+							attributes: rootSession
+								? { ...options.parentTelemetry.attributes, [OmpSessionAttr.Root]: rootSession }
+								: options.parentTelemetry.attributes,
+							// Clear the parent's conversationId and trace-wide session; the child loop falls
+							// back to its own AgentLoopConfig.sessionId for both, so Langfuse (which reads
+							// `session.id`) lists the subagent under its own session, not the parent's.
 							conversationId: undefined,
-							sessionId: telemetrySessionId(options.parentTelemetry, options.rootSessionId),
+							sessionId: undefined,
 						}
 					: undefined;
+			// The transcript exists once the manager opens. Send the subagent's `create_agent` span then,
+			// so a spawn cancelled or failed before its AgentSession exists still has a span under its
+			// own session id (the AgentSession sends the same span, once per config and id).
+			if (subagentTelemetry) {
+				sessionManagerPromise.then(
+					manager => recordSessionOpen(resolveTelemetry(subagentTelemetry, manager.getSessionId())),
+					() => {},
+				);
+			}
 
 			// Per-agent prewalk: the agent definition's `prewalk` frontmatter or the
 			// `task.agentPrewalk` settings override hands the subagent off to a
@@ -6342,9 +6363,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						pattern: prewalkPattern,
 					});
 				} else {
-					const armed =
-						unconditionalPattern !== undefined ||
-						(await awaitAbortable(
+					let armed = unconditionalPattern !== undefined;
+					if (!armed) {
+						// The judgment's spans list under the subagent's transcript id, as its other spans do;
+						// `sessionId: id` alone would name a Langfuse session after the agent id.
+						const judgeTelemetry = subagentTelemetry && {
+							...subagentTelemetry,
+							conversationId: (await awaitAbortable(sessionManagerPromise)).getSessionId(),
+						};
+						armed = await awaitAbortable(
 							judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
 								settings,
 								registry: modelRegistry,
@@ -6352,9 +6379,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								sessionId: id,
 								signal: abortSignal,
 								onUsage: usage => judgmentUsage.push(usage),
-								telemetry: subagentTelemetry,
+								telemetry: judgeTelemetry,
 							}),
-						));
+						);
+					}
 					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
 				}
 			}

@@ -3405,8 +3405,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			authStorage,
 			modelRegistry,
-			// Children (subagents) inherit this; `sessionId` is the live effective session,
-			// which `/fresh` and `/new` rotate, so their spans stay in the parent's session.
+			// Tools, oneshots and subagents inherit this; `sessionId` is the live effective session,
+			// which `/fresh` and `/new` rotate. A subagent keeps it as `omp.session.root` and takes
+			// its own session for its spans (task/executor.ts).
 			getTelemetry: () =>
 				agent?.telemetry && {
 					...agent.telemetry,

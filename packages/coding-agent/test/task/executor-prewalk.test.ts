@@ -6,6 +6,13 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import {
+	type AgentTelemetryConfig,
+	GenAIAttr,
+	GenAIOperation,
+	OmpSessionAttr,
+	SemconvAttr,
+} from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -22,6 +29,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import {
@@ -323,6 +331,8 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 		/** Start on OpenRouter and use its native judge instead of TypeSafe. */
 		openRouter?: boolean;
 		smol?: string;
+		/** The spawning session's telemetry. */
+		parentTelemetry?: AgentTelemetryConfig;
 	}
 
 	function autoSpawn(options: FixtureOptions) {
@@ -357,6 +367,7 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 				settings,
 				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
 				restrictToolNames: options.restrictToolNames,
+				parentTelemetry: options.parentTelemetry,
 				agent: { ...taskAgent, model: [options.openRouter ? "openrouter/anthropic/claude-sonnet-4.6" : P] },
 			},
 			fake,
@@ -382,6 +393,32 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 		const { forwarded } = await autoSpawn({ auto: { task: "on" }, autoTarget: "@initial", smol: T });
 
 		expect(forwarded?.prewalk?.target.id).toBe(target.id);
+	});
+
+	it("lists the judgment span under the subagent's own session, with the span its transcript opened", async () => {
+		stubJudge([PREWALK]);
+		const exporter = new InMemorySpanExporter();
+		const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+
+		await autoSpawn({
+			auto: { task: "on" },
+			autoTarget: T,
+			parentTelemetry: { tracer: provider.getTracer("prewalk-judgment"), sessionId: "root-session" },
+		});
+
+		const spans = exporter
+			.getFinishedSpans()
+			.map(span => [
+				span.attributes[GenAIAttr.OperationName],
+				span.attributes[SemconvAttr.SessionId],
+				span.attributes[OmpSessionAttr.Root],
+			]);
+		const transcript = spans.find(([operation]) => operation === GenAIOperation.CreateAgent)?.[1];
+		expect(transcript).toEqual(expect.any(String));
+		expect(spans.filter(([operation]) => operation === GenAIOperation.Judgment)).toEqual([
+			[GenAIOperation.Judgment, transcript, "root-session"],
+		]);
+		await provider.shutdown();
 	});
 
 	it.each([

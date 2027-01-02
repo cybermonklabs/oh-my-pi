@@ -208,6 +208,15 @@ export const enum SemconvAttr {
 	SessionId = "session.id",
 }
 
+/** Project session attributes. Kept out of the semconv `session.*` namespace. */
+export const enum OmpSessionAttr {
+	/**
+	 * Root session of a subagent tree. A subagent's `session.id` is its own session id, so a trace
+	 * store keyed by `session.id` lists each transcript once; this keeps the tree's root beside it.
+	 */
+	Root = "omp.session.root",
+}
+
 /** GenAI operation names — values for {@link GenAIAttr.OperationName}. */
 export const GenAIOperation = {
 	Chat: "chat",
@@ -225,7 +234,7 @@ export const GenAIOperation = {
 export type GenAIOperationName = (typeof GenAIOperation)[keyof typeof GenAIOperation];
 
 /** Identifies which agent span a callback is reporting on. */
-export type TelemetrySpanKind = "invoke_agent" | "chat" | "execute_tool" | "handoff" | "judgment";
+export type TelemetrySpanKind = "create_agent" | "invoke_agent" | "chat" | "execute_tool" | "handoff" | "judgment";
 
 /**
  * Aggregated usage + cost surface passed to {@link AgentTelemetryConfig.costEstimator}.
@@ -346,7 +355,8 @@ export interface AgentTelemetryWarning {
 		| "on_span_end_failed"
 		| "normalize_agent_name_failed"
 		| "normalize_provider_failed"
-		| "on_telemetry_warning_failed";
+		| "on_telemetry_warning_failed"
+		| "session_open_span_failed";
 	readonly message: string;
 	readonly error?: unknown;
 }
@@ -357,8 +367,13 @@ export interface TelemetryAttributeContext {
 	readonly model: Model | undefined;
 	readonly agent: AgentIdentity | undefined;
 	readonly conversationId: string | undefined;
-	/** Trace-wide session ({@link AgentTelemetry.sessionId}). */
+	/** The span's `session.id` ({@link AgentTelemetry.sessionId}). */
 	readonly sessionId?: string;
+	/**
+	 * The session tree's root: the configured `omp.session.root` attribute ({@link OmpSessionAttr.Root})
+	 * when the host set one (a subagent), else {@link sessionId}.
+	 */
+	readonly rootSessionId?: string;
 	/** {@link AgentTelemetryConfig.userId}. */
 	readonly userId?: string;
 	/** Per-step number on chat spans (0-indexed); undefined on other kinds. */
@@ -400,10 +415,9 @@ export interface AgentTelemetryConfig {
 	/** Who the spans belong to, stamped on every span as `user.id`. */
 	readonly userId?: string;
 	/**
-	 * Session the whole trace belongs to, stamped on every span as `session.id`.
-	 * Hosts set it to the root session so subagent and advisor spans, which keep
-	 * their own `gen_ai.conversation.id`, stay in one session. Defaults to the
-	 * resolved conversation id; see {@link telemetrySessionId}.
+	 * Session stamped on every span as `session.id`. Defaults to the resolved conversation id; see
+	 * {@link telemetrySessionId}. omp's task executor clears it for a subagent, so the subagent's
+	 * spans carry its own session, and keeps the tree's root as `omp.session.root`.
 	 */
 	readonly sessionId?: string;
 	/** Extra attributes merged onto every emitted span. */
@@ -641,11 +655,17 @@ function buildTelemetryAttributeContext(
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry.conversationId,
 		sessionId: telemetry.sessionId,
+		rootSessionId: rootSessionOf(telemetry),
 		userId: telemetry.userId,
 		stepNumber: options.stepNumber,
 		toolCallId: options.toolCallId,
 		toolName: options.toolName,
 	};
+}
+
+function rootSessionOf(telemetry: AgentTelemetry): string | undefined {
+	const root = telemetry.config.attributes?.[OmpSessionAttr.Root];
+	return typeof root === "string" ? root : telemetry.sessionId;
 }
 
 function resolveDynamicAttributes(telemetry: AgentTelemetry, ctx: TelemetryAttributeContext): Attributes | undefined {
@@ -665,6 +685,8 @@ function resolveDynamicAttributes(telemetry: AgentTelemetry, ctx: TelemetryAttri
 
 function kindToOperation(kind: TelemetrySpanKind): GenAIOperationName | undefined {
 	switch (kind) {
+		case "create_agent":
+			return GenAIOperation.CreateAgent;
 		case "invoke_agent":
 			return GenAIOperation.InvokeAgent;
 		case "chat":
@@ -790,6 +812,51 @@ function safeOnSpanEnd(telemetry: AgentTelemetry | undefined, ctx: TelemetryHook
 		emitTelemetryWarning(telemetry, {
 			code: "on_span_end_failed",
 			message: "onSpanEnd threw; swallowing telemetry hook failure",
+			error: err,
+		});
+	}
+}
+
+/** Conversation ids each telemetry config already sent its `create_agent` span for. */
+const openedConversations = new WeakMap<AgentTelemetryConfig, Set<string>>();
+
+/**
+ * Record that a session opened: one `create_agent` span, ended as soon as it starts, with the
+ * envelope every other span of the session carries (`gen_ai.conversation.id`, agent identity,
+ * configured and resolved attributes, and the same `session.id`). A session that ends before its
+ * first model call, such as a subagent stopped during startup, has no other span, so without this
+ * its conversation id reaches no trace. No model attribute: the span is no model call. Sent once
+ * per telemetry config and conversation id, so a host may call it from each place a session can
+ * first open. No-op when telemetry is disabled.
+ *
+ * **Non-fatal.** Its callers run while a session starts, so a tracer that throws (a remote tracer
+ * whose channel closed) is reported through {@link AgentTelemetryConfig.onTelemetryWarning} and
+ * swallowed; the id stays unsent, so a later caller tries again.
+ */
+export function recordSessionOpen(telemetry: AgentTelemetry | undefined): void {
+	if (!telemetry) return;
+	const conversationId = telemetry.conversationId;
+	let opened: Set<string> | undefined;
+	if (conversationId) {
+		opened = openedConversations.get(telemetry.config);
+		if (!opened) {
+			opened = new Set();
+			openedConversations.set(telemetry.config, opened);
+		}
+		if (opened.has(conversationId)) return;
+	}
+	try {
+		const agentName = normalizedTelemetryAgent(telemetry)?.name;
+		const name = agentName ? `create_agent ${agentName}` : "create_agent";
+		const span = startSpan(telemetry, "create_agent", name, { spanKind: SPAN_KIND_INTERNAL });
+		if (!span) return;
+		safeOnSpanEnd(telemetry, { ...buildTelemetryAttributeContext(telemetry, "create_agent", {}), span });
+		span.end();
+		if (conversationId) opened?.add(conversationId);
+	} catch (err) {
+		emitTelemetryWarning(telemetry, {
+			code: "session_open_span_failed",
+			message: "the session-open span failed; swallowing telemetry failure",
 			error: err,
 		});
 	}

@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { AgentBusyError, type AgentTelemetryConfig, type Tracer } from "@oh-my-pi/pi-agent-core";
+import {
+	AgentBusyError,
+	type AgentTelemetryConfig,
+	GenAIAttr,
+	GenAIOperation,
+	OmpSessionAttr,
+	resolveTelemetry,
+	SemconvAttr,
+	startInvokeAgentSpan,
+	type Tracer,
+} from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,10 +30,12 @@ import {
 	SUBAGENT_WARNING_EMPTY_MESSAGE,
 	SUBAGENT_WARNING_MISSING_YIELD,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { JudgmentAttr, withJudgmentAttributes } from "@oh-my-pi/pi-coding-agent/telemetry-judgment";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger } from "@oh-my-pi/pi-utils";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 interface PromptCtx {
@@ -737,14 +750,113 @@ describe("runSubprocess", () => {
 
 		const { opts } = await run(yieldingSession(), { id: "subagent-telemetry-derive", parentTelemetry });
 
-		// Child loop falls back to its own session id for gen_ai.conversation.id; the
-		// trace-wide Judgment session stays the parent's conversation.
+		// Child loop falls back to its own session id for gen_ai.conversation.id and session.id; the
+		// parent's trace-wide session rides along as omp.session.root.
 		expect(opts?.telemetry).toEqual({
 			...parentTelemetry,
 			agent: { id: "subagent-telemetry-derive", name: baseAgent.name, description: baseAgent.description },
+			attributes: { "deployment.id": "prod", [OmpSessionAttr.Root]: "parent-conversation" },
 			conversationId: undefined,
-			sessionId: "parent-conversation",
+			sessionId: undefined,
 		});
 		expect(opts?.telemetry?.tracer).toBe(parentTelemetry.tracer);
+	});
+
+	/** The session.id and omp.session.root on the loop span of a subagent spawned under `parentTelemetry`. */
+	async function loopSpanSessions(parentTelemetry: Omit<AgentTelemetryConfig, "tracer">, id: string) {
+		const exporter = new InMemorySpanExporter();
+		const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+		const { opts, result } = await run(yieldingSession(), {
+			id,
+			parentTelemetry: { ...parentTelemetry, tracer: provider.getTracer("executor-session-test") },
+		});
+		expect(result.stderr).toBe("");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		startInvokeAgentSpan(resolveTelemetry(opts?.telemetry, `${id}-session`), model)?.end();
+		const sessions = exporter
+			.getFinishedSpans()
+			// The loop span; the transcript's open span is covered by session-open-span.test.ts.
+			.filter(span => span.attributes[GenAIAttr.OperationName] === GenAIOperation.InvokeAgent)
+			.map(span => [span.attributes[SemconvAttr.SessionId], span.attributes[OmpSessionAttr.Root]]);
+		await provider.shutdown();
+		return sessions;
+	}
+
+	it("a subagent's spans carry its own session.id, with the parent's session as omp.session.root", async () => {
+		// Langfuse takes the session from session.id: a subagent's spans list under its own session,
+		// not the parent's, and keep the root the tree started from.
+		const sessions = await loopSpanSessions({ conversationId: "root-session", sessionId: "root-session" }, "0-Child");
+		expect(sessions).toEqual([["0-Child-session", "root-session"]]);
+	});
+
+	it("a nested subagent keeps the tree's root in omp.session.root, not its parent subagent's session", async () => {
+		// The parent is itself a subagent: its config carries the root already, and its trace-wide
+		// session (the host's live session for it) is the parent subagent's own id.
+		const sessions = await loopSpanSessions(
+			{
+				attributes: { [OmpSessionAttr.Root]: "root-session" },
+				agent: { id: "0-Mid", name: "task" },
+				sessionId: "mid-session",
+			},
+			"0-Grandchild",
+		);
+		expect(sessions).toEqual([["0-Grandchild-session", "root-session"]]);
+	});
+
+	it("a Judgment-wrapped parent still groups a subagent under the root in judgment.session_id", async () => {
+		// OMP_OTEL_JUDGMENT_ATTRIBUTES wraps the host's config: Judgment groups the tree by the root,
+		// while Langfuse lists the subagent under its own session.id.
+		const exporter = new InMemorySpanExporter();
+		const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+		const { opts, result } = await run(yieldingSession(), {
+			id: "0-Child",
+			parentTelemetry: withJudgmentAttributes({
+				tracer: provider.getTracer("executor-judgment-test"),
+				sessionId: "root-session",
+			}),
+		});
+		expect(result.stderr).toBe("");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		startInvokeAgentSpan(resolveTelemetry(opts?.telemetry, "0-Child-session"), model)?.end();
+		const loop = exporter
+			.getFinishedSpans()
+			.find(span => span.attributes[GenAIAttr.OperationName] === GenAIOperation.InvokeAgent);
+		expect([loop?.attributes[SemconvAttr.SessionId], loop?.attributes[JudgmentAttr.SessionId]]).toEqual([
+			"0-Child-session",
+			"root-session",
+		]);
+		await provider.shutdown();
+	});
+
+	it("a spawn that fails before its AgentSession exists still sends a span under its own session id", async () => {
+		const exporter = new InMemorySpanExporter();
+		const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+		// The transcript is open, and then session startup fails (a cancel or a startup error
+		// lands before createAgentSession builds the AgentSession), so no loop or session span runs.
+		const createAgentSessionSpy = vi
+			.spyOn(sdkModule, "createAgentSession")
+			.mockRejectedValue(new Error("startup failed before the session existed"));
+		const parentTelemetry: AgentTelemetryConfig = {
+			tracer: provider.getTracer("executor-open-span-test"),
+			conversationId: "parent-conversation",
+		};
+
+		const result = await runSubprocess({ ...baseOptions, id: "0-OpenSpan", parentTelemetry });
+		await provider.forceFlush();
+
+		expect(result.exitCode).not.toBe(0);
+		const sessionId = createAgentSessionSpy.mock.calls[0]?.[0]?.sessionManager?.getSessionId();
+		expect(sessionId).toBeString();
+		const opened = exporter
+			.getFinishedSpans()
+			.filter(span => span.attributes[GenAIAttr.OperationName] === GenAIOperation.CreateAgent)
+			.map(span => ({
+				conversationId: span.attributes[GenAIAttr.ConversationId],
+				agentId: span.attributes[GenAIAttr.AgentId],
+			}));
+		expect(opened).toEqual([{ conversationId: sessionId, agentId: "0-OpenSpan" }]);
+		await provider.shutdown();
 	});
 });

@@ -4,6 +4,9 @@
 
 ### Added
 
+- Added `recordSessionOpen()`, which emits a `create_agent` span with the session's `gen_ai.conversation.id`, `session.id` and agent identity, so a session that ends before its first model call still has a span
+- Added `rootSessionId` to the context that `resolveAttributes`, `onSpanStart` and `onSpanEnd` receive: the session tree's root from the `omp.session.root` attribute (`OmpSessionAttr.Root`), else the span's `session.id`
+- `TelemetrySpanKind` now includes `"create_agent"`: `onSpanStart`, `onSpanEnd` and `resolveAttributes` also receive the session-open span (with no model), and a tracer failure while sending it is reported as the `session_open_span_failed` warning
 - `generateHandoffFromContext` rejects a document that reaches its output limit with `HandoffLengthError`, whose `maxTokens` names that limit, so a caller can ask again for a document well inside it. Its message is unchanged.
 - `SummaryOptions.maxHttpAttempts` passes a summary request the number of HTTP attempts its provider makes, `SummaryOptions.onRemoteAnswer` hears of a remote compaction's response headers and of each part of its answer, and `HandoffFromContextOptions.retry` replaces the handoff's default retry policy. A `StreamTimeoutError` that ends the optional short summary no longer discards the finished summary.
 - Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart

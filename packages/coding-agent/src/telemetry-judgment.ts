@@ -22,9 +22,10 @@ export const enum JudgmentAttr {
 }
 
 /**
- * Wrap `config` so every span carries the trace session and user as
+ * Wrap `config` so every span carries the session tree's root and the user as
  * `judgment.*` keys, and model-call spans carry Judgment's token split and
- * omp's cost.
+ * omp's cost. A subagent's `session.id` is its own session; Judgment groups
+ * the whole tree under the root (`omp.session.root`).
  */
 export function withJudgmentAttributes(config: AgentTelemetryConfig): AgentTelemetryConfig {
 	const { resolveAttributes, onChatUsage } = config;
@@ -32,7 +33,8 @@ export function withJudgmentAttributes(config: AgentTelemetryConfig): AgentTelem
 		...config,
 		resolveAttributes: ctx => {
 			const attrs: Attributes = { ...resolveAttributes?.(ctx) };
-			if (ctx.sessionId) attrs[JudgmentAttr.SessionId] = ctx.sessionId;
+			const session = ctx.rootSessionId ?? ctx.sessionId;
+			if (session) attrs[JudgmentAttr.SessionId] = session;
 			if (ctx.userId) attrs[JudgmentAttr.CustomerUserId] = ctx.userId;
 			return attrs;
 		},
